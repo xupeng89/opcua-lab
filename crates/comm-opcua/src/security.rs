@@ -5,7 +5,7 @@
 
 use anyhow::{Context, Result};
 use comm_config::OpcuaConfig;
-use open62541::{Certificate, CustomCertificateVerification, PrivateKey, ua};
+use open62541::{Certificate, DataType as _, PrivateKey, ua};
 use std::{
     collections::HashSet,
     fs,
@@ -271,25 +271,29 @@ fn read_der_files(dir: &Path) -> Result<Vec<Vec<u8>>> {
     Ok(certificates)
 }
 
-/// 按 DER 字节精确匹配信任证书；不校验证书链、有效期与 CRL。
-pub struct TrustListVerifier {
-    certificates: Vec<Vec<u8>>,
-}
-
-impl TrustListVerifier {
-    pub fn new(certificates: Vec<Vec<u8>>) -> Self {
-        Self { certificates }
-    }
-}
-
-impl CustomCertificateVerification for TrustListVerifier {
-    fn verify_certificate(&self, certificate: &ua::ByteString) -> ua::StatusCode {
-        match certificate.as_bytes() {
-            Some(bytes) if self.certificates.iter().any(|trusted| trusted == bytes) => {
-                ua::StatusCode::GOOD
-            }
-            _ => ua::StatusCode::BADSECURITYCHECKSFAILED,
-        }
+impl SecuritySettings {
+    /// 用信任目录里的证书构建链校验器。
+    ///
+    /// 底层是 mbedtls memory store：校验签名链与有效期；CRL 仍未启用。
+    /// 信任目录应放根 CA（或直接信任的叶子）证书，不再要求与被校验证书逐字节相同。
+    pub fn certificate_verification(&self) -> Result<ua::CertificateVerification> {
+        let certificates = self.trust_certificates()?;
+        let trusted: Vec<ua::String> = certificates
+            .iter()
+            .map(|der| {
+                // DER 可能包含 NUL 字节，不能走 ua::String::new（它按 C 字符串语义构造）。
+                // SAFETY: ByteString 与 String 底层都是 UA_String，转换只改变语义。
+                unsafe { ua::String::from_raw(ua::ByteString::new(der).into_raw()) }
+            })
+            .collect();
+        let trust_list = ua::TrustListDataType::init().with_trusted_certificates(&trusted);
+        Ok(ua::CertificateVerification::memory_store(
+            &ua::NodeId::numeric(
+                0,
+                open62541_sys::UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP,
+            ),
+            Some(&trust_list),
+        ))
     }
 }
 
@@ -348,20 +352,18 @@ mod tests {
     }
 
     #[test]
-    fn trust_list_verifier_matches_exact_der() {
-        let trusted = b"trusted-certificate".to_vec();
-        let verifier = TrustListVerifier::new(vec![trusted.clone()]);
+    fn pem_trust_certificates_are_rejected() {
+        let dir = std::env::temp_dir().join(format!("opcua-lab-trust-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("ca.pem"), b"-----BEGIN CERTIFICATE-----\n").unwrap();
 
-        assert!(
-            verifier
-                .verify_certificate(&ua::ByteString::new(&trusted))
-                .is_good()
-        );
-        assert!(
-            verifier
-                .verify_certificate(&ua::ByteString::new(b"unknown"))
-                .is_bad()
-        );
+        let settings = SecuritySettings {
+            trust_list: Some(dir.clone()),
+            ..SecuritySettings::default()
+        };
+        assert!(settings.trust_certificates().is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

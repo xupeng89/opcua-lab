@@ -171,7 +171,7 @@ fn prepare_secure_config(
     let (client_certificate, client_key) =
         make_certificate(&pki, "client", "urn:dtsp:opcua:client")?;
 
-    // 信任目录只放服务端证书（DER 精确匹配）。
+    // 信任目录放服务端证书：自签名证书作为直接信任锚，链校验走 mbedtls memory store。
     std::fs::copy(&server_certificate, trust.join("server.der"))?;
 
     let mut security_section = format!(

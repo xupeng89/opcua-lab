@@ -1,4 +1,4 @@
-use crate::security::{SecuritySettings, TrustListVerifier};
+use crate::security::SecuritySettings;
 use anyhow::{Context, Result};
 use comm_config::SubscriptionConfig;
 use comm_core::PointQuality;
@@ -45,9 +45,7 @@ fn build_secure_client(endpoint: &str, security: &SecuritySettings) -> Result<As
     builder = if security.accept_all {
         builder.accept_all()
     } else {
-        builder.certificate_verification(ua::CertificateVerification::custom(
-            TrustListVerifier::new(security.trust_certificates()?),
-        ))
+        builder.certificate_verification(security.certificate_verification()?)
     };
 
     if let (Some(username), Some(password)) = (&security.username, &security.password) {
