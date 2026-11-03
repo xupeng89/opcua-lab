@@ -28,6 +28,12 @@ pub struct PointConfig {
     pub data_type: PointDataType,
     pub initial_value: toml::Value,
     pub access: PointAccess,
+    /// 允许读取该点位的角色；缺省表示所有已登录用户可读。
+    #[serde(default)]
+    pub read_roles: Option<Vec<String>>,
+    /// 允许写入该点位的角色；缺省表示所有已登录用户可写（仍受 access=read_only 限制）。
+    #[serde(default)]
+    pub write_roles: Option<Vec<String>>,
     pub simulation: Option<SimulationConfig>,
 }
 

@@ -149,6 +149,7 @@ dependencies = [
  "open62541",
  "open62541-sys",
  "tokio",
+ "toml",
 ]
 
 [[package]]

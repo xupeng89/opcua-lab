@@ -21,8 +21,20 @@ security_mode = "SignAndEncrypt"
 certificate = "config/pki/server.der"
 private_key = "config/pki/server.key"
 accept_all = true                     # 当前封装不支持服务端信任列表，仅实验
+# username = "operator"
+# password = "secret"
+
+# 多用户 + 点位角色授权（可选）。启用时删除上面的 username/password，二者不能同时配置。
+# role = "admin" 为内置全权限角色；其他角色名需与 points.toml 的 read_roles/write_roles 对应。
+[[connections.opcua.security.users]]
 username = "operator"
-password = "secret"
+password = "operator-secret"
+role = "operator"
+
+[[connections.opcua.security.users]]
+username = "viewer"
+password = "viewer-secret"
+role = "viewer"
 
 [[connections]]
 id = "mqtt-publisher"

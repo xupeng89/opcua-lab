@@ -1,3 +1,4 @@
+use crate::authorization::Authorization;
 use crate::data_source::PointDataSource;
 use crate::security::SecuritySettings;
 use anyhow::{Context, Result};
@@ -7,8 +8,8 @@ use comm_config::{
 use comm_core::PointMetadata;
 use comm_core::{PointStore, PointValue};
 use open62541::{
-    Attributes, DEFAULT_PORT_NUMBER, DefaultAccessControlWithLoginCallback, ObjectNode, Server,
-    ServerBuilder, ServerRunner, VariableNode, ua,
+    Attributes, DEFAULT_PORT_NUMBER, ObjectNode, Server, ServerBuilder, ServerRunner, VariableNode,
+    ua,
 };
 use open62541_sys::{
     UA_NS0ID_BASEDATAVARIABLETYPE, UA_NS0ID_BASEOBJECTTYPE, UA_NS0ID_BOOLEAN, UA_NS0ID_DOUBLE,
@@ -73,8 +74,12 @@ fn point_ua_data_type(data_type: PointDataType) -> ua::NodeId {
 }
 
 /// 按配置创建 Server：启用安全策略时加载本端证书并接受客户端证书（仅实验），
-/// 配置了用户名密码时启用登录回调，其余情况保持默认匿名访问。
-fn build_server(endpoint: &str, security: &SecuritySettings) -> Result<(Server, ServerRunner)> {
+/// 配置了用户时启用角色授权，其余情况保持默认匿名访问。
+fn build_server(
+    endpoint: &str,
+    security: &SecuritySettings,
+    authorization: Option<&Authorization>,
+) -> Result<(Server, ServerRunner)> {
     let builder = if security.is_secure() {
         // open62541 Rust 封装未暴露服务端信任列表/自定义校验，只能接受任意客户端证书。
         anyhow::ensure!(
@@ -94,24 +99,10 @@ fn build_server(endpoint: &str, security: &SecuritySettings) -> Result<(Server, 
         ServerBuilder::default().server_urls(&[endpoint])
     };
 
-    let builder = if let (Some(username), Some(password)) = (&security.username, &security.password)
-    {
-        let username = username.clone();
-        let password = password.clone();
+    let builder = if let Some(authorization) = authorization {
         builder
-            .access_control(DefaultAccessControlWithLoginCallback::new(
-                false,
-                move |user: &ua::String, pass: &ua::ByteString| {
-                    let user_matches = user.as_str() == Some(username.as_str());
-                    let pass_matches = pass.as_bytes() == Some(password.as_bytes());
-                    if user_matches && pass_matches {
-                        ua::StatusCode::GOOD
-                    } else {
-                        ua::StatusCode::BADUSERACCESSDENIED
-                    }
-                },
-            ))
-            .context("配置用户名密码访问控制失败")?
+            .access_control(authorization.access_control())
+            .context("配置节点级访问控制失败")?
     } else {
         builder
     };
@@ -143,7 +134,8 @@ pub fn run_server(app: &AppConfig, points: &PointsConfig) -> Result<()> {
     }
 
     let security = SecuritySettings::from_config(opcua)?;
-    let (server, runner) = build_server(endpoint, &security)?;
+    let authorization = Authorization::from_config(&security, points)?;
+    let (server, runner) = build_server(endpoint, &security, authorization.as_ref())?;
 
     // 3. 注册命名空间
     let ns = server.add_namespace(&opcua.namespace_uri);
@@ -215,10 +207,11 @@ pub fn run_server(app: &AppConfig, points: &PointsConfig) -> Result<()> {
         };
 
         let display_name = ua::LocalizedText::new("zh-CN", &point.display_name)?;
+        let point_node_id = ua::NodeId::string(ns, &point.id);
 
         server.add_data_source_variable_node(
             VariableNode {
-                requested_new_node_id: Some(ua::NodeId::string(ns, &point.id)),
+                requested_new_node_id: Some(point_node_id.clone()),
                 parent_node_id: parent.clone(),
                 reference_type_id: ua::NodeId::ns0(UA_NS0ID_HASCOMPONENT),
                 browse_name: ua::QualifiedName::new(ns, &point.browse_name),
@@ -235,6 +228,10 @@ pub fn run_server(app: &AppConfig, points: &PointsConfig) -> Result<()> {
                 writable: matches!(point.access, PointAccess::ReadWrite),
             },
         )?;
+
+        if let Some(authorization) = &authorization {
+            authorization.register_point(point_node_id, point);
+        }
     }
 
     // 7. 启动运行时

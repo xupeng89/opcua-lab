@@ -11,3 +11,6 @@ comm-config = { path = "../comm-config" }
 comm-core = { path = "../comm-core" }
 tokio = { workspace = true }
 futures-util = "0.3"
+
+[dev-dependencies]
+toml.workspace = true

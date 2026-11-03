@@ -1,7 +1,9 @@
 use anyhow::{Context, Result};
 use comm_config::{OpcuaRole, load_config};
 use comm_opcua::{
-    client_api::SubscriptionOptions, reliability::ReliabilitySettings, security::SecuritySettings,
+    client_api::SubscriptionOptions,
+    reliability::ReliabilitySettings,
+    security::{ADMIN_ROLE, SecuritySettings},
 };
 use comm_tui::{input::spawn_keyboard, runtime::run, state::App, terminal::TerminalGuard};
 use std::{
@@ -41,7 +43,21 @@ fn main() -> Result<()> {
     let opcua = config
         .enabled_opcua(OpcuaRole::Server)
         .context("未找到启用的 OPC UA Server 配置")?;
-    let security = SecuritySettings::from_config(opcua)?;
+    let mut security = SecuritySettings::from_config(opcua)?;
+    // 监控客户端复用服务端配置：多用户模式下取 admin（优先）或第一个用户登录，
+    // 否则没有用户名密码会导致监控连接一直重连。
+    let monitor_credentials = security
+        .users
+        .iter()
+        .find(|user| user.role == ADMIN_ROLE)
+        .or_else(|| security.users.first())
+        .map(|user| (user.username.clone(), user.password.clone()));
+    if security.username.is_none()
+        && let Some((username, password)) = monitor_credentials
+    {
+        security.username = Some(username);
+        security.password = Some(password);
+    }
 
     let mut server = launch_server()?;
     let mut terminal = TerminalGuard::new()?;

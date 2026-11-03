@@ -125,9 +125,22 @@ pub struct SecurityConfig {
     pub trust_list: Option<String>,
     /// 跳过证书校验（仅实验环境；服务端当前只支持该方式）。
     pub accept_all: bool,
-    /// 用户名；与 password 同时配置才启用。
+    /// 用户名；与 password 同时配置才启用，角色固定为 admin（全部权限）。
     pub username: Option<String>,
     pub password: Option<String>,
+    /// 多用户与角色；服务端按 role 与点位 read_roles/write_roles 做节点级授权。
+    /// 配置该项时不能再同时配置 username/password。
+    #[serde(default)]
+    pub users: Vec<UserConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UserConfig {
+    pub username: String,
+    pub password: String,
+    /// 角色名；`admin` 为内置全权限角色。
+    pub role: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]

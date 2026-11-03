@@ -40,4 +40,4 @@ private_key = "config/pki/client.key"
 trust_list = "config/pki/trust-client"
 accept_all = false
 username = "operator"
-password = "secret"
+password = "operator-secret"

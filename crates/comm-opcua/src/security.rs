@@ -7,6 +7,7 @@ use anyhow::{Context, Result};
 use comm_config::OpcuaConfig;
 use open62541::{Certificate, CustomCertificateVerification, PrivateKey, ua};
 use std::{
+    collections::HashSet,
     fs,
     path::{Path, PathBuf},
 };
@@ -74,6 +75,17 @@ impl SecurityMode {
     }
 }
 
+/// 内置全权限角色：不受点位 read_roles/write_roles 限制。
+pub const ADMIN_ROLE: &str = "admin";
+
+/// 已解析的用户凭据。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserAccount {
+    pub username: String,
+    pub password: String,
+    pub role: String,
+}
+
 /// 客户端/服务端共用的安全配置。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SecuritySettings {
@@ -86,6 +98,8 @@ pub struct SecuritySettings {
     pub accept_all: bool,
     pub username: Option<String>,
     pub password: Option<String>,
+    /// 多用户凭据；服务端用于角色授权，客户端只使用 username/password。
+    pub users: Vec<UserAccount>,
 }
 
 impl Default for SecuritySettings {
@@ -100,6 +114,7 @@ impl Default for SecuritySettings {
             accept_all: false,
             username: None,
             password: None,
+            users: Vec::new(),
         }
     }
 }
@@ -134,7 +149,46 @@ impl SecuritySettings {
             "security.username 与 security.password 必须同时配置"
         );
         anyhow::ensure!(
-            security.username.is_none() || policy != SecurityPolicy::None,
+            security.users.is_empty()
+                || (security.username.is_none() && security.password.is_none()),
+            "security.users 不能与 security.username/password 同时配置"
+        );
+
+        let mut users: Vec<UserAccount> = security
+            .users
+            .iter()
+            .map(|user| UserAccount {
+                username: user.username.clone(),
+                password: user.password.clone(),
+                role: user.role.clone(),
+            })
+            .collect();
+
+        let mut usernames = HashSet::new();
+        for user in &users {
+            anyhow::ensure!(!user.username.is_empty(), "security.users 用户名不能为空");
+            anyhow::ensure!(!user.password.is_empty(), "security.users 密码不能为空");
+            anyhow::ensure!(!user.role.is_empty(), "security.users 角色不能为空");
+            anyhow::ensure!(
+                usernames.insert(user.username.as_str()),
+                "security.users 用户名重复: {}",
+                user.username
+            );
+        }
+
+        // 兼容旧的单用户配置：username/password 视为 admin，拥有全部权限。
+        if users.is_empty()
+            && let (Some(username), Some(password)) = (&security.username, &security.password)
+        {
+            users.push(UserAccount {
+                username: username.clone(),
+                password: password.clone(),
+                role: ADMIN_ROLE.into(),
+            });
+        }
+
+        anyhow::ensure!(
+            users.is_empty() || policy != SecurityPolicy::None,
             "用户名密码登录必须配合安全策略（不支持明文令牌）"
         );
 
@@ -148,6 +202,7 @@ impl SecuritySettings {
             accept_all: security.accept_all,
             username: security.username,
             password: security.password,
+            users,
         })
     }
 
@@ -156,7 +211,7 @@ impl SecuritySettings {
     }
 
     pub fn has_credentials(&self) -> bool {
-        self.username.is_some() && self.password.is_some()
+        !self.users.is_empty()
     }
 
     /// 载入本端证书与私钥（DER/PEM 均可）。
@@ -241,7 +296,7 @@ impl CustomCertificateVerification for TrustListVerifier {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use comm_config::{OpcuaConfig, SecurityConfig};
+    use comm_config::{OpcuaConfig, SecurityConfig, UserConfig};
 
     fn opcua(policy: &str, mode: &str, security: Option<SecurityConfig>) -> OpcuaConfig {
         OpcuaConfig {
@@ -316,5 +371,60 @@ mod tests {
             ..SecurityConfig::default()
         };
         assert!(SecuritySettings::from_config(&opcua("None", "None", Some(only_user))).is_err());
+    }
+
+    fn secure_config(security: SecurityConfig) -> OpcuaConfig {
+        opcua(
+            "Basic256Sha256",
+            "SignAndEncrypt",
+            Some(SecurityConfig {
+                certificate: Some("cert.der".into()),
+                private_key: Some("key.der".into()),
+                ..security
+            }),
+        )
+    }
+
+    #[test]
+    fn single_credentials_become_admin() {
+        let security = SecurityConfig {
+            username: Some("operator".into()),
+            password: Some("secret".into()),
+            ..SecurityConfig::default()
+        };
+        let settings = SecuritySettings::from_config(&secure_config(security)).unwrap();
+
+        assert!(settings.has_credentials());
+        assert_eq!(settings.users.len(), 1);
+        assert_eq!(settings.users[0].role, ADMIN_ROLE);
+    }
+
+    #[test]
+    fn users_and_single_credentials_cannot_be_combined() {
+        let security = SecurityConfig {
+            username: Some("operator".into()),
+            password: Some("secret".into()),
+            users: vec![UserConfig {
+                username: "viewer".into(),
+                password: "viewer".into(),
+                role: "viewer".into(),
+            }],
+            ..SecurityConfig::default()
+        };
+        assert!(SecuritySettings::from_config(&secure_config(security)).is_err());
+    }
+
+    #[test]
+    fn duplicate_usernames_are_rejected() {
+        let user = UserConfig {
+            username: "operator".into(),
+            password: "secret".into(),
+            role: "operator".into(),
+        };
+        let security = SecurityConfig {
+            users: vec![user.clone(), user],
+            ..SecurityConfig::default()
+        };
+        assert!(SecuritySettings::from_config(&secure_config(security)).is_err());
     }
 }

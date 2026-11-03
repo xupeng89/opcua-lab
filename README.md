@@ -262,7 +262,24 @@ cargo run -p opcua-client-tui
 2. 服务端与客户端的证书、私钥、信任目录路径在 `config/server.toml`、`config/client.toml` 的 `[connections.opcua.security]` 中配置。
 3. 用户名密码必须与安全策略同时启用（不支持明文通道上的令牌）。如需回到本地无加密模式，把 `security_policy` / `security_mode` 改为 `None` 并删除 `[connections.opcua.security]` 段。
 
-当前限制：客户端信任列表按 DER 精确匹配，不校验证书链、有效期和 CRL；服务端封装未暴露信任列表接口，只能 `accept_all = true`（启动时会强制检查），因此服务端会接受任意客户端证书。证书自动更新/吊销未实现。
+### 角色与节点级授权
+
+服务端可在 `[connections.opcua.security]` 下用 `[[connections.opcua.security.users]]` 配置多用户：
+
+```toml
+[[connections.opcua.security.users]]
+username = "operator"
+password = "operator-secret"
+role = "operator"
+```
+
+- `role = "admin"` 为内置全权限角色；单用户 `username`/`password` 也按 admin 处理。
+- 点位可在 `points.toml` 中配置 `read_roles` / `write_roles`；缺省表示所有已登录用户可读写，`Some([])` 表示除 admin 外都不可操作。
+- 角色规则只对已配置 `security.users` 的服务端生效；点位引用了未配置的角色会在启动时报错。
+- 客户端发现点位时会过滤掉当前用户不可读的节点，避免订阅因权限失败整体重连。
+- 浏览（Browse）仍对所有已登录用户开放，权限只裁剪节点值的读/写位；`access = "read_only"` 对所有人仍然禁写。
+
+当前限制：客户端信任列表按 DER 精确匹配，不校验证书链、有效期和 CRL；服务端封装未暴露信任列表接口，只能 `accept_all = true`（启动时会强制检查），因此服务端会接受任意客户端证书。证书自动更新/吊销未实现。节点级授权通过覆盖 open62541 默认访问控制回调实现，属于实验性封装。
 
 从目前 `opcua-lab` 的实现来看，你已经完成了 OPC UA 通信原型 + 双 TUI 调试工具的基础架构。
 
@@ -294,7 +311,7 @@ cargo run -p opcua-client-tui
 | PointStore                                | 已实现         | 并发、质量、时间戳     |
 | Client TUI                                | 基础版本       | 工业调试体验           |
 | Server TUI                                | 基础版本       | 真实服务端状态监控     |
-| 安全认证                                  | 基础加密与登录 | 证书链、细粒度授权、更新 |
+| 安全认证                                  | 加密+角色授权  | 证书链、浏览级授权、更新 |
 | 自动化测试                                | 部分手工验证   | 集成、压力、故障测试   |
 | 工业部署                                  | 尚未验证       | 可观测、可恢复、可维护 |
 
@@ -304,7 +321,7 @@ cargo run -p opcua-client-tui
 
 P0 · 必须
 
-已支持 `Basic256Sha256` + `SignAndEncrypt` + 用户名密码登录，客户端可配置 DER 信任列表；默认仍为 `None/None`。距离工业要求还缺：证书链/有效期校验、服务端信任列表（当前封装只支持 `accept_all`）、读写权限模型、证书轮换与 CRL。这些需在后续阶段补齐。
+已支持 `Basic256Sha256` + `SignAndEncrypt` + 用户名密码登录，客户端可配置 DER 信任列表，服务端按用户角色控制点位读写。距离工业要求还缺：证书链/有效期校验、服务端信任列表（当前封装只支持 `accept_all`）、浏览级过滤、证书轮换与 CRL。这些需在后续阶段补齐。
 
 2\. 连接与会话管理
 
@@ -364,7 +381,7 @@ P0 · 必须
 
 安全与权限
 
-证书、加密、认证、节点级授权（加密与用户名登录已完成，节点级授权待做）
+证书、加密、认证、节点级授权（加密、登录、角色授权已完成；证书链/CRL 待做）
 
 优先
 

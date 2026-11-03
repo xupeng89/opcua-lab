@@ -5,7 +5,7 @@
 
 use anyhow::{Context, Result, bail};
 use comm_opcua::{
-    client_api::{connect_checked, resolve_namespace},
+    client_api::{connect_checked, read_typed_value, resolve_namespace, write_typed_value},
     security::{SecurityMode, SecurityPolicy, SecuritySettings},
 };
 use open62541::{AsyncClient, ua};
@@ -21,12 +21,49 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const WAIT_TIMEOUT: Duration = Duration::from_secs(15);
 const NAMESPACE_ARRAY_NODE: u32 = 2255;
 
-fn workspace_root() -> Result<PathBuf> {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .canonicalize()
-        .context("解析仓库根目录失败")
-}
+/// 测试专用点位：不依赖仓库里可能被本地改造的 config/points.toml。
+const DEFAULT_POINTS: &str = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "DTSP Process"
+
+[[points]]
+id = "Temperature"
+parent = "Process"
+browse_name = "Temperature"
+display_name = "Temperature"
+data_type = "double"
+initial_value = 25.0
+access = "read_write"
+"#;
+
+/// 带角色规则的点位：Temperature 读写分离，Pressure 仅 operator 可读。
+const ROLE_POINTS: &str = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "DTSP Process"
+
+[[points]]
+id = "Temperature"
+parent = "Process"
+browse_name = "Temperature"
+display_name = "Temperature"
+data_type = "double"
+initial_value = 25.0
+access = "read_write"
+read_roles = ["operator", "viewer"]
+write_roles = ["operator"]
+
+[[points]]
+id = "Pressure"
+parent = "Process"
+browse_name = "Pressure"
+display_name = "Pressure"
+data_type = "double"
+initial_value = 1.2
+access = "read_write"
+read_roles = ["operator"]
+"#;
 
 fn free_port() -> Result<u16> {
     let listener = TcpListener::bind("127.0.0.1:0").context("分配临时端口失败")?;
@@ -97,32 +134,32 @@ security_mode = "{mode}"
 }
 
 impl TempConfig {
-    fn write(root: &Path, port: u16, server_toml: &str) -> Result<Self> {
+    fn write(port: u16, server_toml: &str, points_toml: &str) -> Result<Self> {
         let dir = temp_dir(port);
         let config_dir = dir.join("config");
         std::fs::create_dir_all(&config_dir).context("创建临时配置目录失败")?;
         std::fs::write(config_dir.join("server.toml"), server_toml)?;
-        std::fs::copy(
-            root.join("config/points.toml"),
-            config_dir.join("points.toml"),
-        )?;
+        std::fs::write(config_dir.join("points.toml"), points_toml)?;
 
         Ok(Self(dir))
     }
 
-    fn prepare(root: &Path, port: u16) -> Result<Self> {
-        Self::write(root, port, &server_config(port, "None", "None", ""))
+    fn prepare(port: u16) -> Result<Self> {
+        Self::write(
+            port,
+            &server_config(port, "None", "None", ""),
+            DEFAULT_POINTS,
+        )
     }
 }
 
-/// 安全配置的服务端：自签名服务端证书、Basic256Sha256 + 用户名密码。
-/// 返回服务端配置目录与可直接连接的服务端客户端设置。
+/// 安全配置的服务端：自签名证书、Basic256Sha256 + 多用户。
+/// 返回服务端配置目录，以及按 users 顺序对应的客户端设置。
 fn prepare_secure_config(
-    root: &Path,
     port: u16,
-    username: &str,
-    password: &str,
-) -> Result<(TempConfig, SecuritySettings)> {
+    users: &[(&str, &str, &str)],
+    points_toml: &str,
+) -> Result<(TempConfig, Vec<SecuritySettings>)> {
     let dir = temp_dir(port);
     let pki = dir.join("pki");
     let trust = dir.join("trust");
@@ -137,26 +174,38 @@ fn prepare_secure_config(
     // 信任目录只放服务端证书（DER 精确匹配）。
     std::fs::copy(&server_certificate, trust.join("server.der"))?;
 
-    let security_section = format!(
-        "\n[connections.opcua.security]\ncertificate = \"{}\"\nprivate_key = \"{}\"\naccept_all = true\nusername = \"{username}\"\npassword = \"{password}\"\n",
+    let mut security_section = format!(
+        "\n[connections.opcua.security]\ncertificate = \"{}\"\nprivate_key = \"{}\"\naccept_all = true\n",
         server_certificate.display(),
         server_key.display()
     );
+    for (username, password, role) in users {
+        security_section.push_str(&format!(
+            "\n[[connections.opcua.security.users]]\nusername = \"{username}\"\npassword = \"{password}\"\nrole = \"{role}\"\n"
+        ));
+    }
     let server_toml = server_config(port, "Basic256Sha256", "SignAndEncrypt", &security_section);
 
-    let settings = SecuritySettings {
-        policy: SecurityPolicy::Basic256Sha256,
-        mode: SecurityMode::SignAndEncrypt,
-        application_uri: "urn:dtsp:opcua:client".into(),
-        certificate: Some(client_certificate),
-        private_key: Some(client_key),
-        trust_list: Some(trust),
-        accept_all: false,
-        username: Some(username.into()),
-        password: Some(password.into()),
-    };
+    let settings = users
+        .iter()
+        .map(|(username, password, _)| SecuritySettings {
+            policy: SecurityPolicy::Basic256Sha256,
+            mode: SecurityMode::SignAndEncrypt,
+            application_uri: "urn:dtsp:opcua:client".into(),
+            certificate: Some(client_certificate.clone()),
+            private_key: Some(client_key.clone()),
+            trust_list: Some(trust.clone()),
+            accept_all: false,
+            username: Some((*username).into()),
+            password: Some((*password).into()),
+            users: Vec::new(),
+        })
+        .collect();
 
-    Ok((TempConfig::write(root, port, &server_toml)?, settings))
+    Ok((
+        TempConfig::write(port, &server_toml, points_toml)?,
+        settings,
+    ))
 }
 
 impl Drop for TempConfig {
@@ -234,10 +283,9 @@ async fn disconnect(client: AsyncClient) {
 
 #[tokio::test]
 async fn server_restart_reconnects() -> Result<()> {
-    let root = workspace_root()?;
     let port = free_port()?;
     let endpoint = format!("opc.tcp://127.0.0.1:{port}");
-    let config = TempConfig::prepare(&root, port)?;
+    let config = TempConfig::prepare(port)?;
 
     // 1. 首次连接可用
     let mut first_server = spawn_server(&config.0)?;
@@ -267,10 +315,9 @@ async fn server_restart_reconnects() -> Result<()> {
 
 #[tokio::test]
 async fn session_count_tracks_connected_clients() -> Result<()> {
-    let root = workspace_root()?;
     let port = free_port()?;
     let endpoint = format!("opc.tcp://127.0.0.1:{port}");
-    let config = TempConfig::prepare(&root, port)?;
+    let config = TempConfig::prepare(port)?;
 
     let mut server = spawn_server(&config.0)?;
     let first = wait_connectable(&endpoint, &SecuritySettings::default()).await?;
@@ -292,10 +339,11 @@ async fn session_count_tracks_connected_clients() -> Result<()> {
 
 #[tokio::test]
 async fn secure_login_accepts_valid_credentials_and_rejects_wrong_password() -> Result<()> {
-    let root = workspace_root()?;
     let port = free_port()?;
     let endpoint = format!("opc.tcp://127.0.0.1:{port}");
-    let (config, security) = prepare_secure_config(&root, port, "operator", "secret")?;
+    let (config, settings) =
+        prepare_secure_config(port, &[("operator", "secret", "admin")], DEFAULT_POINTS)?;
+    let security = settings.into_iter().next().context("缺少客户端安全设置")?;
 
     let mut server = spawn_server(&config.0)?;
     let client = wait_connectable(&endpoint, &security).await?;
@@ -314,6 +362,70 @@ async fn secure_login_accepts_valid_credentials_and_rejects_wrong_password() -> 
         "错误密码应被拒绝，实际: {result:?}"
     );
 
+    let _ = server.kill();
+    let _ = server.wait();
+    Ok(())
+}
+
+#[tokio::test]
+async fn role_authorization_restricts_read_and_write() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let (config, settings) = prepare_secure_config(
+        port,
+        &[
+            ("operator", "secret", "operator"),
+            ("viewer", "viewer", "viewer"),
+        ],
+        ROLE_POINTS,
+    )?;
+    let operator = &settings[0];
+    let viewer = &settings[1];
+
+    let mut server = spawn_server(&config.0)?;
+    let operator_client = wait_connectable(&endpoint, operator).await?;
+    let viewer_client = wait_connectable(&endpoint, viewer).await?;
+
+    let ns = resolve_namespace(&operator_client, "urn:dtsp:opcua:lab").await?;
+    let temperature = ua::NodeId::string(ns, "Temperature");
+    let pressure = ua::NodeId::string(ns, "Pressure");
+
+    // operator：Temperature 可读写，Pressure 可读。
+    assert_eq!(
+        read_typed_value(&operator_client, &temperature).await?,
+        "25.000"
+    );
+    write_typed_value(&operator_client, &temperature, "30").await?;
+    assert_eq!(
+        read_typed_value(&operator_client, &temperature).await?,
+        "30.000"
+    );
+    read_typed_value(&operator_client, &pressure).await?;
+
+    // viewer：Temperature 可读不可写，Pressure 不可读。
+    assert_eq!(
+        read_typed_value(&viewer_client, &temperature).await?,
+        "30.000"
+    );
+    let denied_write = write_typed_value(&viewer_client, &temperature, "35").await;
+    assert!(
+        denied_write.is_err(),
+        "viewer 不应能写 Temperature: {denied_write:?}"
+    );
+    let denied_read = read_typed_value(&viewer_client, &pressure).await;
+    assert!(
+        denied_read.is_err(),
+        "viewer 不应能读 Pressure: {denied_read:?}"
+    );
+
+    // 被拒的写入不能改变点位值。
+    assert_eq!(
+        read_typed_value(&operator_client, &temperature).await?,
+        "30.000"
+    );
+
+    disconnect(viewer_client).await;
+    disconnect(operator_client).await;
     let _ = server.kill();
     let _ = server.wait();
     Ok(())

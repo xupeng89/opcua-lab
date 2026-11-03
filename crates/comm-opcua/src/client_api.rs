@@ -334,7 +334,15 @@ pub async fn browse_objects(client: &AsyncClient, ns: u16) -> Result<HashMap<Str
         let prefix = format!("{ns}:");
 
         if let Some(name) = browse_name.strip_prefix(&prefix) {
-            discovered_nodes.insert(name.to_string(), child.node_id().node_id().clone());
+            let node_id = child.node_id().node_id().clone();
+
+            // 过滤当前用户不可读的点位：否则订阅会因 BadUserAccessDenied 整体失败。
+            let readable = read_user_access_level(client, &node_id)
+                .await
+                .is_ok_and(|level| level & 0x01 != 0);
+            if readable {
+                discovered_nodes.insert(name.to_string(), node_id);
+            }
         }
     }
 
