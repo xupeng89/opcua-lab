@@ -560,6 +560,8 @@ dependencies = [
  "anyhow",
  "comm-config",
  "comm-opcua",
+ "open62541",
+ "tokio",
 ]
 
 [[package]]

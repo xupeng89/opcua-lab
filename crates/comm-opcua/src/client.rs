@@ -5,18 +5,13 @@ use crate::client_api::{
     PointUpdate, SubscriptionOptions, SubscriptionSession, browse_objects, connect_checked,
     resolve_namespace,
 };
-use crate::reliability::{ConnectionStateMachine, RetryPolicy};
+use crate::reliability::{ConnectionStateMachine, ReliabilitySettings, RetryPolicy};
 use open62541::{AsyncClient, ua};
 use std::collections::HashMap;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::task::LocalSet;
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const CONNECT_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
-const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(3);
-const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(2);
-const MAX_HEARTBEAT_FAILURES: u32 = 2;
 const TARGET_NAMESPACE_URI: &str = "urn:dtsp:opcua:lab";
 
 /// CLI 客户端生命周期：连接 → 初始化会话 → 心跳/订阅保活 → 异常退避重连。
@@ -30,6 +25,7 @@ pub async fn run_client(app: &AppConfig, points: &PointsConfig) -> Result<()> {
 
     let endpoint = opcua.endpoint.clone();
     let subscription_options = SubscriptionOptions::from_config(opcua.subscription.as_ref())?;
+    let settings = ReliabilitySettings::from_config(opcua.reliability.as_ref())?;
     let policy = RetryPolicy::default();
     let mut connection = ConnectionStateMachine::new();
 
@@ -37,8 +33,8 @@ pub async fn run_client(app: &AppConfig, points: &PointsConfig) -> Result<()> {
         connection.begin_connect();
 
         let client = match tokio::time::timeout(
-            CONNECT_TIMEOUT,
-            connect_checked(&endpoint, CONNECT_PROBE_TIMEOUT),
+            settings.connect_timeout,
+            connect_checked(&endpoint, settings.probe_timeout),
         )
         .await
         {
@@ -62,7 +58,7 @@ pub async fn run_client(app: &AppConfig, points: &PointsConfig) -> Result<()> {
             }
         };
 
-        let outcome = run_connected_session(&client, points, subscription_options).await;
+        let outcome = run_connected_session(&client, points, subscription_options, settings).await;
 
         // 会话内的订阅/监控项在此之前已随 run_connected_session 返回而 drop。
         client.disconnect().await;
@@ -114,6 +110,7 @@ async fn run_connected_session(
     client: &AsyncClient,
     points: &PointsConfig,
     options: SubscriptionOptions,
+    settings: ReliabilitySettings,
 ) -> Result<SessionOutcome> {
     let local = LocalSet::new();
 
@@ -141,7 +138,7 @@ async fn run_connected_session(
             let drain_updates = async move { while rx.recv().await.is_some() {} };
             tokio::pin!(drain_updates);
 
-            let heartbeat = heartbeat_loop(client);
+            let heartbeat = heartbeat_loop(client, settings);
             tokio::pin!(heartbeat);
 
             // select 的每个分支都是会话终态，无需循环：
@@ -173,9 +170,9 @@ async fn initialize_session(client: &AsyncClient) -> Result<HashMap<String, ua::
 
 /// 周期读取 Server 标准节点 NamespaceArray（ns=0;i=2255）探测连接。
 /// 连续失败达到阈值后返回，由调用方判定会话丢失。
-async fn heartbeat_loop(client: &AsyncClient) {
+async fn heartbeat_loop(client: &AsyncClient, settings: ReliabilitySettings) {
     let heartbeat_node = ua::NodeId::numeric(0, 2255);
-    let mut interval = tokio::time::interval(HEARTBEAT_INTERVAL);
+    let mut interval = tokio::time::interval(settings.heartbeat_interval);
     // interval 首次 tick 立即就绪，跳过这个合成 tick。
     interval.tick().await;
 
@@ -184,14 +181,17 @@ async fn heartbeat_loop(client: &AsyncClient) {
     loop {
         interval.tick().await;
 
-        let probe =
-            tokio::time::timeout(HEARTBEAT_TIMEOUT, client.read_value(&heartbeat_node)).await;
+        let probe = tokio::time::timeout(
+            settings.heartbeat_timeout,
+            client.read_value(&heartbeat_node),
+        )
+        .await;
 
         if probe.is_ok_and(|result| result.is_ok()) {
             failures = 0;
         } else {
             failures = failures.saturating_add(1);
-            if failures >= MAX_HEARTBEAT_FAILURES {
+            if failures >= settings.max_heartbeat_failures {
                 return;
             }
         }

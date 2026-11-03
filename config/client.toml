@@ -23,3 +23,11 @@ queue_size = 1
 discard_oldest = true
 lifetime_count = 10000
 max_keep_alive_count = 10
+
+# 连接/心跳可靠性参数（可选；缺省值如下）
+[connections.opcua.reliability]
+connect_timeout_ms = 5000
+probe_timeout_ms = 4000
+heartbeat_interval_ms = 3000
+heartbeat_timeout_ms = 2000
+max_heartbeat_failures = 2

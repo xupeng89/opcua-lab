@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use comm_config::{OpcuaRole, load_config, validate_config};
-use comm_opcua::client_api::SubscriptionOptions;
+use comm_opcua::{client_api::SubscriptionOptions, reliability::ReliabilitySettings};
 use comm_tui::{input::spawn_keyboard, runtime::run, state::App, terminal::TerminalGuard};
 use tokio::{sync::mpsc, task::LocalSet};
 
@@ -11,6 +11,7 @@ fn main() -> Result<()> {
         .enabled_opcua(OpcuaRole::Client)
         .context("未找到启用的 OPC UA Client 配置")?;
     let subscription_options = SubscriptionOptions::from_config(opcua.subscription.as_ref())?;
+    let reliability = ReliabilitySettings::from_config(opcua.reliability.as_ref())?;
 
     let mut terminal = TerminalGuard::new()?;
     let (tx, mut keys) = mpsc::unbounded_channel();
@@ -30,6 +31,7 @@ fn main() -> Result<()> {
             &mut keys,
             &mut terminal,
             subscription_options,
+            reliability,
         ),
     )
 }

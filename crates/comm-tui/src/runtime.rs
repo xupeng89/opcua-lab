@@ -12,18 +12,12 @@ use comm_opcua::{
         PointUpdate, SubscriptionOptions, SubscriptionSession, browse_objects, browse_tree,
         connect_checked, read_typed_value, resolve_namespace, write_typed_value,
     },
-    reliability::{ConnectionStateMachine, RetryPolicy},
+    reliability::{ConnectionStateMachine, ReliabilitySettings, RetryPolicy},
 };
 use crossterm::event;
 use open62541::{AsyncClient, ua};
 use std::time::Duration;
 use tokio::sync::mpsc;
-
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const CONNECT_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
-const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(3);
-const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(2);
-const MAX_HEARTBEAT_FAILURES: u32 = 2;
 
 async fn connect(
     namespace: &str,
@@ -61,6 +55,7 @@ async fn session(
     terminal: &mut TerminalGuard,
     connection: &mut ConnectionStateMachine,
     subscription_options: SubscriptionOptions,
+    settings: ReliabilitySettings,
 ) -> Result<()> {
     let points = connect(namespace, client, app).await?;
     app.connected = true;
@@ -72,7 +67,7 @@ async fn session(
     let mut subscription =
         SubscriptionSession::start(client, &points, tx, subscription_options).await?;
 
-    let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
+    let mut heartbeat = tokio::time::interval(settings.heartbeat_interval);
     // interval ticks immediately on its first poll; skip that synthetic first tick.
     heartbeat.tick().await;
     let mut failures = 0u32;
@@ -91,7 +86,7 @@ async fn session(
                 if let Some(command) = handle_key(app, key) {
                     match command {
                         Command::Read(name, id) => {
-                            match tokio::time::timeout(HEARTBEAT_TIMEOUT, read_typed_value(client, &id)).await {
+                            match tokio::time::timeout(settings.heartbeat_timeout, read_typed_value(client, &id)).await {
                                 Ok(Ok(value)) => {
                                     app.values.insert(
                                         name.clone(),
@@ -107,7 +102,7 @@ async fn session(
                             }
                         }
                         Command::Write(name, id, value) => {
-                            match tokio::time::timeout(HEARTBEAT_TIMEOUT, write_typed_value(client, &id, &value)).await {
+                            match tokio::time::timeout(settings.heartbeat_timeout, write_typed_value(client, &id, &value)).await {
                                 Ok(Ok(())) => app.log(format!("Write requested: {name} = {value}")),
                                 Ok(Err(error)) => app.log(format!("Write {name} rejected/failed: {error:#}")),
                                 Err(_) => app.log(format!("Write {name} timed out; result may be unknown")),
@@ -138,7 +133,7 @@ async fn session(
             }
             _ = heartbeat.tick() => {
                 let probe = tokio::time::timeout(
-                    HEARTBEAT_TIMEOUT,
+                    settings.heartbeat_timeout,
                     client.read_value(&ua::NodeId::numeric(0, 2255)),
                 ).await;
 
@@ -154,18 +149,18 @@ async fn session(
                     Ok(Err(error)) => {
                         failures = failures.saturating_add(1);
                         connection.probe_failed(format!("heartbeat read failed: {error}"));
-                        app.status = format!("Degraded ({failures}/{MAX_HEARTBEAT_FAILURES})");
-                        app.log(format!("Heartbeat read failed ({failures}/{MAX_HEARTBEAT_FAILURES}): {error}"));
+                        app.status = format!("Degraded ({failures}/{})", settings.max_heartbeat_failures);
+                        app.log(format!("Heartbeat read failed ({failures}/{}): {error}", settings.max_heartbeat_failures));
                     }
                     Err(_) => {
                         failures = failures.saturating_add(1);
                         connection.probe_failed("heartbeat timeout");
-                        app.status = format!("Degraded ({failures}/{MAX_HEARTBEAT_FAILURES})");
-                        app.log(format!("Heartbeat timeout ({failures}/{MAX_HEARTBEAT_FAILURES})"));
+                        app.status = format!("Degraded ({failures}/{})", settings.max_heartbeat_failures);
+                        app.log(format!("Heartbeat timeout ({failures}/{})", settings.max_heartbeat_failures));
                     }
                 }
 
-                if failures >= MAX_HEARTBEAT_FAILURES {
+                if failures >= settings.max_heartbeat_failures {
                     return Err(anyhow::anyhow!("Heartbeat lost after {failures} consecutive failures"));
                 }
             }
@@ -174,6 +169,8 @@ async fn session(
     }
 }
 
+// 与 session 相同：参数由调用方直接提供，无中间结构体收益。
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     endpoint: &str,
     namespace: &str,
@@ -182,6 +179,7 @@ pub async fn run(
     keys: &mut mpsc::UnboundedReceiver<event::KeyEvent>,
     terminal: &mut TerminalGuard,
     subscription_options: SubscriptionOptions,
+    settings: ReliabilitySettings,
 ) -> Result<()> {
     let policy = RetryPolicy::default();
     let mut connection = ConnectionStateMachine::new();
@@ -197,8 +195,8 @@ pub async fn run(
         app.log(format!("Connection attempt {attempt}: {endpoint}"));
 
         let connected = tokio::time::timeout(
-            CONNECT_TIMEOUT,
-            connect_checked(endpoint, CONNECT_PROBE_TIMEOUT),
+            settings.connect_timeout,
+            connect_checked(endpoint, settings.probe_timeout),
         )
         .await;
 
@@ -216,6 +214,7 @@ pub async fn run(
                     terminal,
                     &mut connection,
                     subscription_options,
+                    settings,
                 )
                 .await;
                 client.disconnect().await;
@@ -244,7 +243,10 @@ pub async fn run(
                 connection.connection_lost(message, policy)
             }
             Err(_) => {
-                let message = format!("connect timeout after {}s", CONNECT_TIMEOUT.as_secs());
+                let message = format!(
+                    "connect timeout after {}ms",
+                    settings.connect_timeout.as_millis()
+                );
                 app.log(message.clone());
                 connection.connection_lost(message, policy)
             }

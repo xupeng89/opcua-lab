@@ -7,3 +7,7 @@ edition = "2024"
 anyhow.workspace = true
 comm-config = { path = "../crates/comm-config" }
 comm-opcua = { path = "../crates/comm-opcua" }
+
+[dev-dependencies]
+tokio = { workspace = true }
+open62541.workspace = true

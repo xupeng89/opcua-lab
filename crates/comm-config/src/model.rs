@@ -104,6 +104,47 @@ pub struct OpcuaConfig {
     /// 订阅/采样参数；缺省时使用 UA 默认值（500ms 发布、队列 1、丢弃最旧）。
     #[serde(default)]
     pub subscription: Option<SubscriptionConfig>,
+    /// 连接与心跳的可靠性参数；缺省时使用内置默认值。
+    #[serde(default)]
+    pub reliability: Option<ReliabilityConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReliabilityConfig {
+    /// 单次连接尝试的总超时。
+    #[serde(default = "default_connect_timeout_ms")]
+    pub connect_timeout_ms: u64,
+    /// 连接地址探测（读取 NamespaceArray）的超时。
+    #[serde(default = "default_probe_timeout_ms")]
+    pub probe_timeout_ms: u64,
+    #[serde(default = "default_heartbeat_interval_ms")]
+    pub heartbeat_interval_ms: u64,
+    #[serde(default = "default_heartbeat_timeout_ms")]
+    pub heartbeat_timeout_ms: u64,
+    /// 连续心跳失败达到该次数即判定连接丢失。
+    #[serde(default = "default_max_heartbeat_failures")]
+    pub max_heartbeat_failures: u32,
+}
+
+fn default_connect_timeout_ms() -> u64 {
+    5_000
+}
+
+fn default_probe_timeout_ms() -> u64 {
+    4_000
+}
+
+fn default_heartbeat_interval_ms() -> u64 {
+    3_000
+}
+
+fn default_heartbeat_timeout_ms() -> u64 {
+    2_000
+}
+
+fn default_max_heartbeat_failures() -> u32 {
+    2
 }
 
 #[derive(Debug, Clone, Deserialize)]

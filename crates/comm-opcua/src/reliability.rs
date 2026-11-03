@@ -3,6 +3,8 @@
 //! This module intentionally does not own an AsyncClient. It models observable
 //! connection state and retry policy so transport code can drive it explicitly.
 
+use anyhow::Result;
+use comm_config::ReliabilityConfig;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +60,66 @@ impl RetryPolicy {
             }
         }
         delay.min(self.max_delay)
+    }
+}
+
+/// 连接与心跳的时间参数，来自 `[connections.opcua.reliability]` 或内置默认值。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReliabilitySettings {
+    pub connect_timeout: Duration,
+    pub probe_timeout: Duration,
+    pub heartbeat_interval: Duration,
+    pub heartbeat_timeout: Duration,
+    pub max_heartbeat_failures: u32,
+}
+
+impl Default for ReliabilitySettings {
+    fn default() -> Self {
+        Self {
+            connect_timeout: Duration::from_secs(5),
+            probe_timeout: Duration::from_secs(4),
+            heartbeat_interval: Duration::from_secs(3),
+            heartbeat_timeout: Duration::from_secs(2),
+            max_heartbeat_failures: 2,
+        }
+    }
+}
+
+impl ReliabilitySettings {
+    /// 从配置构建；缺省段沿用默认值，零值或非法组合直接报错。
+    pub fn from_config(config: Option<&ReliabilityConfig>) -> Result<Self> {
+        let Some(config) = config else {
+            return Ok(Self::default());
+        };
+
+        anyhow::ensure!(
+            config.connect_timeout_ms > 0,
+            "reliability.connect_timeout_ms 必须大于 0"
+        );
+        anyhow::ensure!(
+            config.probe_timeout_ms > 0,
+            "reliability.probe_timeout_ms 必须大于 0"
+        );
+        anyhow::ensure!(
+            config.heartbeat_interval_ms > 0,
+            "reliability.heartbeat_interval_ms 必须大于 0"
+        );
+        anyhow::ensure!(
+            config.heartbeat_timeout_ms > 0,
+            "reliability.heartbeat_timeout_ms 必须大于 0"
+        );
+        anyhow::ensure!(
+            config.max_heartbeat_failures >= 1,
+            "reliability.max_heartbeat_failures 必须至少为 1"
+        );
+
+        Ok(Self {
+            connect_timeout: Duration::from_millis(config.connect_timeout_ms),
+            probe_timeout: Duration::from_millis(config.probe_timeout_ms),
+            heartbeat_interval: Duration::from_millis(config.heartbeat_interval_ms),
+            heartbeat_timeout: Duration::from_millis(config.heartbeat_timeout_ms),
+            max_heartbeat_failures: config.max_heartbeat_failures,
+        })
     }
 }
 
@@ -222,6 +284,40 @@ mod tests {
         assert_eq!(snapshot.last_error.as_deref(), Some("heartbeat timeout"));
         assert!(snapshot.retry_in.is_some());
         assert_eq!(delay, Duration::from_secs(1));
+    }
+
+    #[test]
+    fn reliability_settings_follow_config_and_validate() {
+        assert_eq!(
+            ReliabilitySettings::from_config(None).unwrap(),
+            ReliabilitySettings::default()
+        );
+
+        let config = ReliabilityConfig {
+            connect_timeout_ms: 1_000,
+            probe_timeout_ms: 500,
+            heartbeat_interval_ms: 2_000,
+            heartbeat_timeout_ms: 800,
+            max_heartbeat_failures: 3,
+        };
+        let settings = ReliabilitySettings::from_config(Some(&config)).unwrap();
+        assert_eq!(settings.connect_timeout, Duration::from_millis(1_000));
+        assert_eq!(settings.probe_timeout, Duration::from_millis(500));
+        assert_eq!(settings.heartbeat_interval, Duration::from_millis(2_000));
+        assert_eq!(settings.heartbeat_timeout, Duration::from_millis(800));
+        assert_eq!(settings.max_heartbeat_failures, 3);
+
+        let invalid = ReliabilityConfig {
+            heartbeat_interval_ms: 0,
+            ..config.clone()
+        };
+        assert!(ReliabilitySettings::from_config(Some(&invalid)).is_err());
+
+        let no_failures = ReliabilityConfig {
+            max_heartbeat_failures: 0,
+            ..config
+        };
+        assert!(ReliabilitySettings::from_config(Some(&no_failures)).is_err());
     }
 
     #[test]
