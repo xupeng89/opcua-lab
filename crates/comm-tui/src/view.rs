@@ -30,13 +30,20 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
         Constraint::Length(3),
     ])
     .split(area);
-    let header = Paragraph::new(format!("{}  |  {}  |  {}", role, endpoint, app.status))
-        .block(Block::default().borders(Borders::ALL).title(" Connection "))
-        .style(Style::default().fg(if app.connected {
-            Color::Green
-        } else {
-            Color::Yellow
-        }));
+    let sessions = app
+        .client_sessions
+        .map(|count| format!("  |  Sessions: {count} (incl. monitor)"))
+        .unwrap_or_default();
+    let header = Paragraph::new(format!(
+        "{}  |  {}  |  {}{sessions}",
+        role, endpoint, app.status
+    ))
+    .block(Block::default().borders(Borders::ALL).title(" Connection "))
+    .style(Style::default().fg(if app.connected {
+        Color::Green
+    } else {
+        Color::Yellow
+    }));
     frame.render_widget(header, vertical[0]);
     let columns = Layout::horizontal([
         Constraint::Percentage(32),

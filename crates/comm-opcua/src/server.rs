@@ -9,7 +9,7 @@ use open62541::{Attributes, ObjectNode, ServerBuilder, VariableNode, ua};
 use open62541_sys::{
     UA_NS0ID_BASEDATAVARIABLETYPE, UA_NS0ID_BASEOBJECTTYPE, UA_NS0ID_BOOLEAN, UA_NS0ID_DOUBLE,
     UA_NS0ID_HASCOMPONENT, UA_NS0ID_INT32, UA_NS0ID_INT64, UA_NS0ID_OBJECTSFOLDER,
-    UA_NS0ID_ORGANIZES, UA_NS0ID_STRING,
+    UA_NS0ID_ORGANIZES, UA_NS0ID_STRING, UA_NS0ID_UINT32,
 };
 use std::{
     collections::HashMap,
@@ -95,6 +95,21 @@ pub fn run_server(app: &AppConfig, points: &PointsConfig) -> Result<()> {
 
     // 3. 注册命名空间
     let ns = server.add_namespace(&opcua.namespace_uri);
+
+    // 3.1 会话数诊断变量：由后台线程每秒写入，供 TUI 显示真实客户端连接数。
+    let session_count_name = ua::LocalizedText::new("zh-CN", "ClientSessionCount")?;
+    let session_count_node = server.add_variable_node(VariableNode {
+        requested_new_node_id: Some(ua::NodeId::string(ns, crate::SESSION_COUNT_NODE_ID)),
+        parent_node_id: ua::NodeId::ns0(UA_NS0ID_OBJECTSFOLDER),
+        reference_type_id: ua::NodeId::ns0(UA_NS0ID_ORGANIZES),
+        browse_name: ua::QualifiedName::new(ns, "ClientSessionCount"),
+        type_definition: ua::NodeId::ns0(UA_NS0ID_BASEDATAVARIABLETYPE),
+        attributes: ua::VariableAttributes::default()
+            .with_data_type(&ua::NodeId::ns0(UA_NS0ID_UINT32))
+            .with_access_level(&ua::AccessLevelType::NONE.with_current_read(true))
+            .with_display_name(&session_count_name)
+            .with_value_rank(-1),
+    })?;
 
     // 4. 初始化统一点位存储
     let point_store = PointStore::new(1024);
@@ -247,6 +262,31 @@ pub fn run_server(app: &AppConfig, points: &PointsConfig) -> Result<()> {
             }
         });
 
+        // 7.2 会话数诊断线程：UA_Server_getStatistics 线程安全，按秒刷新变量节点。
+        let stats_server = &server;
+        let stats_running = &running;
+        let stats_node = session_count_node.clone();
+
+        let stats_thread = scope.spawn(move || {
+            let mut last = None;
+            while stats_running.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_secs(1));
+
+                let count = stats_server.statistics().ss().current_session_count();
+                if last == Some(count) {
+                    continue;
+                }
+
+                let value = u32::try_from(count).unwrap_or(u32::MAX);
+                if let Err(err) = stats_server
+                    .write_value(&stats_node, &ua::Variant::scalar(ua::UInt32::new(value)))
+                {
+                    eprintln!("[Diagnostics] 写入会话数失败: {err:#}");
+                }
+                last = Some(count);
+            }
+        });
+
         // 8. 主线程运行 OPC UA Server
         let result = runner.run_until_interrupt();
 
@@ -254,6 +294,7 @@ pub fn run_server(app: &AppConfig, points: &PointsConfig) -> Result<()> {
         running.store(false, Ordering::Relaxed);
 
         simulation_thread.join().expect("Simulation 线程异常");
+        stats_thread.join().expect("Diagnostics 线程异常");
 
         result?;
 

@@ -50,7 +50,7 @@ fn main() -> Result<()> {
     let local = LocalSet::new();
     let mut app = App::new();
     app.log("Server process started; OPC UA monitor uses a local client connection");
-    app.log("Connected status reflects monitor connection, NOT external client count");
+    app.log("Sessions count includes this monitor's own client connection");
 
     local.block_on(&runtime, async {
         tokio::select! {

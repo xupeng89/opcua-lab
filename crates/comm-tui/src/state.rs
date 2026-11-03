@@ -40,6 +40,8 @@ impl LiveValue {
 pub struct App {
     pub connected: bool,
     pub status: String,
+    /// 服务端当前会话数（含本监控客户端）；非本仓库 Server 或未读到时为 None。
+    pub client_sessions: Option<usize>,
     pub entries: Vec<Entry>,
     pub values: HashMap<String, LiveValue>,
     pub selected: usize,
@@ -52,6 +54,7 @@ impl App {
         Self {
             connected: false,
             status: "Connecting".into(),
+            client_sessions: None,
             entries: vec![],
             values: HashMap::new(),
             selected: 0,

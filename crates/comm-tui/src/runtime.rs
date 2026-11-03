@@ -23,7 +23,7 @@ async fn connect(
     namespace: &str,
     client: &AsyncClient,
     app: &mut App,
-) -> Result<Vec<(String, ua::NodeId)>> {
+) -> Result<(Vec<(String, ua::NodeId)>, u16)> {
     let ns = resolve_namespace(client, namespace).await?;
     let discovered = browse_objects(client, ns).await?;
     let tree = browse_tree(client, ua::NodeId::numeric(0, 85), ns, 5).await?;
@@ -39,7 +39,20 @@ async fn connect(
     ));
     let mut points: Vec<_> = discovered.into_iter().collect();
     points.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(points)
+    Ok((points, ns))
+}
+
+/// 读取本仓库 Server 暴露的会话数节点；外部 Server 没有该节点时返回 None。
+async fn read_session_count(
+    client: &AsyncClient,
+    node: &ua::NodeId,
+    timeout_duration: Duration,
+) -> Option<usize> {
+    let value = tokio::time::timeout(timeout_duration, read_typed_value(client, node))
+        .await
+        .ok()?
+        .ok()?;
+    value.parse().ok()
 }
 
 // 参数虽多，但每个都直接参与单次会话循环（连接描述 / UI 状态 / 输入 / 状态机），
@@ -57,9 +70,13 @@ async fn session(
     subscription_options: SubscriptionOptions,
     settings: ReliabilitySettings,
 ) -> Result<()> {
-    let points = connect(namespace, client, app).await?;
+    let (points, ns) = connect(namespace, client, app).await?;
     app.connected = true;
     app.status = "Connected".into();
+
+    let session_count_node = ua::NodeId::string(ns, comm_opcua::SESSION_COUNT_NODE_ID);
+    app.client_sessions =
+        read_session_count(client, &session_count_node, settings.heartbeat_timeout).await;
 
     let (tx, mut updates) = mpsc::unbounded_channel::<PointUpdate>();
     // 创建订阅/监控项失败直接返回 Err，由外层按断线处理（退避重连）。
@@ -163,6 +180,13 @@ async fn session(
                 if failures >= settings.max_heartbeat_failures {
                     return Err(anyhow::anyhow!("Heartbeat lost after {failures} consecutive failures"));
                 }
+
+                if let Some(count) =
+                    read_session_count(client, &session_count_node, settings.heartbeat_timeout)
+                        .await
+                {
+                    app.client_sessions = Some(count);
+                }
             }
             _ = tokio::time::sleep(Duration::from_millis(120)) => {}
         }
@@ -188,6 +212,7 @@ pub async fn run(
         connection.begin_connect();
         let attempt = connection.snapshot().attempt;
         app.connected = false;
+        app.client_sessions = None;
         app.status = format!("Connecting (attempt {attempt})");
         terminal
             .terminal
@@ -219,6 +244,7 @@ pub async fn run(
                 .await;
                 client.disconnect().await;
                 app.connected = false;
+                app.client_sessions = None;
 
                 if app.quit {
                     connection.stop();

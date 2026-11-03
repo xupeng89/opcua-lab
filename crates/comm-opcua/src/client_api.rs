@@ -82,6 +82,9 @@ pub fn variant_to_string(variant: &ua::Variant) -> String {
     if let Some(v) = variant.to_scalar::<ua::Int64>() {
         return v.value().to_string();
     }
+    if let Some(v) = variant.to_scalar::<ua::UInt32>() {
+        return v.value().to_string();
+    }
     if let Some(v) = variant.to_scalar::<ua::Double>() {
         return format!("{:.3}", v.value());
     }
