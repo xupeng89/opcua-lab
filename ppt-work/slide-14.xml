@@ -1,0 +1,64 @@
+<slide xmlns="https://www.larkoffice.com/sml/2.0">
+  <style>
+    <fill>
+      <fillColor color="rgb(255,255,255)"/>
+    </fill>
+  </style>
+  <data>
+    <shape type="text" topLeftX="60" topLeftY="34" width="500" height="26">
+      <content textType="caption" fontSize="12" color="rgba(71,85,101,1)">
+        <p>opcua-lab 工程实现 · 02</p>
+      </content>
+    </shape>
+    <shape type="text" topLeftX="60" topLeftY="60" width="840" height="56">
+      <content textType="headline" fontSize="30" color="rgba(0,28,84,1)">
+        <p>已知局限与下一步</p>
+      </content>
+    </shape>
+
+    <shape type="text" topLeftX="60" topLeftY="136" width="400" height="30">
+      <content textType="body" fontSize="16" bold="true" color="rgba(0,28,84,1)">
+        <p>当前已知局限</p>
+      </content>
+    </shape>
+    <shape type="text" topLeftX="60" topLeftY="178" width="420" height="250">
+      <content textType="body" fontSize="14" color="rgba(71,85,101,1)" textAlign="left" lineSpacing="multiple:1.42">
+        <ul>
+          <li><p>命名空间索引写死 <span fontFamily="JetBrains Mono" fontSize="12" color="rgba(0,48,135,1)">ns=2</span>，应动态查 NamespaceArray</p></li>
+          <li><p><span fontFamily="JetBrains Mono" fontSize="12" color="rgba(0,48,135,1)">limits</span> 与 <span fontFamily="JetBrains Mono" fontSize="12" color="rgba(0,48,135,1)">simulation</span> 未分离</p></li>
+          <li><p>当前仅支持 Double 变量</p></li>
+          <li><p>未暴露真实连接数 / 会话统计</p></li>
+        </ul>
+      </content>
+    </shape>
+
+    <line startX="480" startY="136" endX="480" endY="428">
+      <border color="rgb(212,229,247)" width="1"/>
+    </line>
+
+    <shape type="text" topLeftX="500" topLeftY="136" width="400" height="30">
+      <content textType="body" fontSize="16" bold="true" color="rgba(0,28,84,1)">
+        <p>下一步方向</p>
+      </content>
+    </shape>
+    <shape type="text" topLeftX="500" topLeftY="178" width="420" height="250">
+      <content textType="body" fontSize="14" color="rgba(71,85,101,1)" textAlign="left" lineSpacing="multiple:1.42">
+        <ul>
+          <li><p>扩展类型：Boolean / Int32 / Int64 / String</p></li>
+          <li><p>命名空间 URI 动态解析，去掉写死索引</p></li>
+          <li><p>历史数据访问 HistoryRead</p></li>
+          <li><p>写入来源、权限审计</p></li>
+          <li><p>服务端生命周期事件与连接统计接口</p></li>
+        </ul>
+      </content>
+    </shape>
+  </data>
+  <note>
+    <content textType="body">
+      <p>最后诚实交代当前项目的边界，避免过度包装。</p>
+      <p>最大的两个问题：命名空间索引写死了，安全限制和仿真区间混在一起。</p>
+      <p>下一步优先做多类型支持和命名空间动态解析，再考虑历史访问。</p>
+      <p>这份材料到此结束，后续按这些方向继续迭代。</p>
+    </content>
+  </note>
+</slide>

@@ -1,0 +1,99 @@
+[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "DTSP Process"
+
+[[points]]
+id = "Temperature"
+parent = "Process"
+browse_name = "Temperature"
+display_name = "Temperature"
+data_type = "double"
+initial_value = 25.0
+access = "read_write"
+
+[points.simulation]
+enabled = false
+interval_ms = 1000
+mode = "increment"
+step = 0.5
+min = 25.0
+max = 40.0
+
+[[points]]
+id = "Pressure"
+parent = "Process"
+browse_name = "Pressure"
+display_name = "Pressure"
+data_type = "double"
+initial_value = 1.2
+access = "read_only"
+
+[points.simulation]
+enabled = true
+interval_ms = 1000
+mode = "increment"
+step = 0.01
+min = 1.2
+max = 2.0
+
+[[points]]
+id = "FlowRate"
+parent = "Process"
+browse_name = "FlowRate"
+display_name = "FlowRate"
+data_type = "double"
+initial_value = 100.0
+access = "read_only"
+
+[points.simulation]
+enabled = false
+interval_ms = 1000
+mode = "increment"
+step = 2.0
+min = 100.0
+max = 150.0
+
+[[points]]
+id = "ValveOpening"
+parent = "Process"
+browse_name = "ValveOpening"
+display_name = "ValveOpening"
+data_type = "double"
+initial_value = 50.0
+access = "read_write"
+
+[points.simulation]
+enabled = false
+interval_ms = 1000
+mode = "increment"
+step = 1.0
+min = 0.0
+max = 100.0
+
+[[points]]
+id = "PumpRunning"
+parent = "Process"
+browse_name = "PumpRunning"
+display_name = "泵运行状态"
+data_type = "boolean"
+initial_value = false
+access = "read_write"
+
+[[points]]
+id = "BatchCount"
+parent = "Process"
+browse_name = "BatchCount"
+display_name = "批次数量"
+data_type = "int32"
+initial_value = 0
+access = "read_write"
+
+[[points]]
+id = "ProductName"
+parent = "Process"
+browse_name = "ProductName"
+display_name = "产品名称"
+data_type = "string"
+initial_value = "DTSP"
+access = "read_write"

@@ -1,0 +1,275 @@
+use crate::{
+    input::{Command, handle_key},
+    state::App,
+    terminal::TerminalGuard,
+    tree::flatten,
+    view::draw,
+};
+use anyhow::Result;
+use comm_opcua::{
+    client_api::{
+        PointUpdate, browse_objects, browse_tree, connect_checked, read_typed_value,
+        resolve_namespace, subscribe_forever, write_typed_value,
+    },
+    reliability::{ConnectionStateMachine, RetryPolicy},
+};
+use crossterm::event;
+use open62541::{AsyncClient, ua};
+use std::time::Duration;
+use tokio::sync::mpsc;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const CONNECT_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(3);
+const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_HEARTBEAT_FAILURES: u32 = 2;
+
+async fn connect(
+    namespace: &str,
+    client: &AsyncClient,
+    app: &mut App,
+) -> Result<Vec<(String, ua::NodeId)>> {
+    let ns = resolve_namespace(client, namespace).await?;
+    let discovered = browse_objects(client, ns).await?;
+    let tree = browse_tree(client, ua::NodeId::numeric(0, 85), ns, 5).await?;
+    let mut entries = Vec::new();
+    flatten(&tree, 0, &mut entries);
+    app.entries = entries;
+    app.selected = 0;
+    app.values.clear();
+    app.log(format!(
+        "Discovered {} points, namespace {}",
+        discovered.len(),
+        ns
+    ));
+    let mut points: Vec<_> = discovered.into_iter().collect();
+    points.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(points)
+}
+
+async fn session(
+    endpoint: &str,
+    namespace: &str,
+    role: &str,
+    client: &AsyncClient,
+    app: &mut App,
+    keys: &mut mpsc::UnboundedReceiver<event::KeyEvent>,
+    terminal: &mut TerminalGuard,
+    connection: &mut ConnectionStateMachine,
+) -> Result<()> {
+    let points = connect(namespace, client, app).await?;
+    app.connected = true;
+    app.status = "Connected".into();
+
+    let (tx, mut updates) = mpsc::unbounded_channel::<PointUpdate>();
+    let subscribe = subscribe_forever(client, &points, tx);
+    tokio::pin!(subscribe);
+
+    let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
+    // interval ticks immediately on its first poll; skip that synthetic first tick.
+    heartbeat.tick().await;
+    let mut failures = 0u32;
+
+    loop {
+        terminal
+            .terminal
+            .draw(|frame| draw(frame, app, endpoint, role))?;
+        tokio::select! {
+            key = keys.recv() => {
+                let Some(key) = key else {
+                    app.quit = true;
+                    return Ok(());
+                };
+
+                if let Some(command) = handle_key(app, key) {
+                    match command {
+                        Command::Read(name, id) => {
+                            match tokio::time::timeout(HEARTBEAT_TIMEOUT, read_typed_value(client, &id)).await {
+                                Ok(Ok(value)) => {
+                                    app.values.insert(name.clone(), value.clone());
+                                    app.log(format!("Read {name} = {value}"));
+                                }
+                                Ok(Err(error)) => app.log(format!("Read {name} failed: {error:#}")),
+                                Err(_) => app.log(format!("Read {name} timed out")),
+                            }
+                        }
+                        Command::Write(name, id, value) => {
+                            match tokio::time::timeout(HEARTBEAT_TIMEOUT, write_typed_value(client, &id, &value)).await {
+                                Ok(Ok(())) => app.log(format!("Write requested: {name} = {value}")),
+                                Ok(Err(error)) => app.log(format!("Write {name} rejected/failed: {error:#}")),
+                                Err(_) => app.log(format!("Write {name} timed out; result may be unknown")),
+                            }
+                        }
+                    }
+                }
+                if app.quit {
+                    return Ok(());
+                }
+            }
+            sub_result = &mut subscribe => {
+                return Err(anyhow::anyhow!("Subscription task ended: {sub_result:?}"));
+            }
+            update = updates.recv() => {
+                match update {
+                    Some(update) => {
+                        if let Some(value) = update.value {
+                            app.values.insert(update.point_id, value);
+                        } else {
+                            app.log(format!("{} has no value; status={}", update.point_id, update.status));
+                        }
+                    }
+                    None => return Err(anyhow::anyhow!("Subscription event channel closed")),
+                }
+            }
+            _ = heartbeat.tick() => {
+                let probe = tokio::time::timeout(
+                    HEARTBEAT_TIMEOUT,
+                    client.read_value(&ua::NodeId::numeric(0, 2255)),
+                ).await;
+
+                match probe {
+                    Ok(Ok(_)) => {
+                        if failures > 0 {
+                            connection.probe_succeeded();
+                            app.status = "Connected (recovered)".into();
+                            app.log("Heartbeat recovered");
+                        }
+                        failures = 0;
+                    }
+                    Ok(Err(error)) => {
+                        failures = failures.saturating_add(1);
+                        connection.probe_failed(format!("heartbeat read failed: {error}"));
+                        app.status = format!("Degraded ({failures}/{MAX_HEARTBEAT_FAILURES})");
+                        app.log(format!("Heartbeat read failed ({failures}/{MAX_HEARTBEAT_FAILURES}): {error}"));
+                    }
+                    Err(_) => {
+                        failures = failures.saturating_add(1);
+                        connection.probe_failed("heartbeat timeout");
+                        app.status = format!("Degraded ({failures}/{MAX_HEARTBEAT_FAILURES})");
+                        app.log(format!("Heartbeat timeout ({failures}/{MAX_HEARTBEAT_FAILURES})"));
+                    }
+                }
+
+                if failures >= MAX_HEARTBEAT_FAILURES {
+                    return Err(anyhow::anyhow!("Heartbeat lost after {failures} consecutive failures"));
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(120)) => {}
+        }
+    }
+}
+
+pub async fn run(
+    endpoint: &str,
+    namespace: &str,
+    role: &str,
+    app: &mut App,
+    keys: &mut mpsc::UnboundedReceiver<event::KeyEvent>,
+    terminal: &mut TerminalGuard,
+) -> Result<()> {
+    let policy = RetryPolicy::default();
+    let mut connection = ConnectionStateMachine::new();
+
+    while !app.quit {
+        connection.begin_connect();
+        let attempt = connection.snapshot().attempt;
+        app.connected = false;
+        app.status = format!("Connecting (attempt {attempt})");
+        terminal
+            .terminal
+            .draw(|frame| draw(frame, app, endpoint, role))?;
+        app.log(format!("Connection attempt {attempt}: {endpoint}"));
+
+        let connected = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            connect_checked(endpoint, CONNECT_PROBE_TIMEOUT),
+        )
+        .await;
+
+        let retry_delay = match connected {
+            Ok(Ok(client)) => {
+                connection.connected();
+                app.log("Endpoint probe succeeded");
+                let result = session(
+                    endpoint,
+                    namespace,
+                    role,
+                    &client,
+                    app,
+                    keys,
+                    terminal,
+                    &mut connection,
+                )
+                .await;
+                client.disconnect().await;
+                app.connected = false;
+
+                if app.quit {
+                    connection.stop();
+                    break;
+                }
+
+                match result {
+                    Ok(()) => {
+                        connection.mark_disconnected(None);
+                        policy.delay_for(1)
+                    }
+                    Err(error) => {
+                        let message = format!("{error:#}");
+                        app.log(format!("Session ended: {message}"));
+                        connection.connection_lost(message, policy)
+                    }
+                }
+            }
+            Ok(Err(error)) => {
+                let message = format!("connect/probe failed: {error:#}");
+                app.log(message.clone());
+                connection.connection_lost(message, policy)
+            }
+            Err(_) => {
+                let message = format!("connect timeout after {}s", CONNECT_TIMEOUT.as_secs());
+                app.log(message.clone());
+                connection.connection_lost(message, policy)
+            }
+        };
+
+        if app.quit {
+            connection.stop();
+            break;
+        }
+
+        let snapshot = connection.snapshot();
+        app.status = format!("Reconnecting in {}s", retry_delay.as_secs());
+        app.log(format!(
+            "Retry scheduled: phase={:?}, consecutive_failures={}, delay={}s",
+            snapshot.phase,
+            snapshot.consecutive_failures,
+            retry_delay.as_secs(),
+        ));
+
+        let retry = tokio::time::sleep(retry_delay);
+        tokio::pin!(retry);
+        loop {
+            terminal
+                .terminal
+                .draw(|frame| draw(frame, app, endpoint, role))?;
+            tokio::select! {
+                _ = &mut retry => break,
+                key = keys.recv() => {
+                    match key {
+                        Some(key) => {
+                            handle_key(app, key);
+                            if app.quit { break; }
+                        }
+                        None => { app.quit = true; break; }
+                    }
+                }
+            }
+        }
+    }
+
+    connection.stop();
+    app.connected = false;
+    app.status = "Stopped".into();
+    Ok(())
+}

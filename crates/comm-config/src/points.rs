@@ -1,0 +1,66 @@
+use serde::Deserialize;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PointsConfig {
+    #[serde(default)]
+    pub objects: Vec<ObjectConfig>,
+
+    #[serde(default)]
+    pub points: Vec<PointConfig>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObjectConfig {
+    pub id: String,
+    pub browse_name: String,
+    pub display_name: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PointConfig {
+    pub id: String,
+    pub parent: String,
+    pub browse_name: String,
+    pub display_name: String,
+    pub data_type: PointDataType,
+    pub initial_value: toml::Value,
+    pub access: PointAccess,
+    pub simulation: Option<SimulationConfig>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PointDataType {
+    Boolean,
+    Int32,
+    Int64,
+    Double,
+    String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PointAccess {
+    ReadOnly,
+    ReadWrite,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SimulationConfig {
+    pub enabled: bool,
+    pub interval_ms: u64,
+    pub mode: SimulationMode,
+    pub step: f64,
+    pub min: f64,
+    pub max: f64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SimulationMode {
+    Increment,
+}

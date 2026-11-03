@@ -1,0 +1,1373 @@
+<presentation id="A6W7sUzUcliVGVdgxaBcSyqbnIo" xmlns="https://www.larkoffice.com/sml/2.0" width="960" height="540">
+  <title>OPC UA 通信协议与 opcua-lab 实现</title>
+  <theme>
+    <textStyles>
+      <headline fontColor="rgba(31, 35, 41, 1)"/>
+      <sub-headline fontColor="rgba(31, 35, 41, 1)"/>
+      <body fontColor="rgba(31, 35, 41, 1)"/>
+      <caption fontColor="rgba(155, 158, 162, 1)" fontSize="14"/>
+    </textStyles>
+  </theme>
+  <slide id="pOO">
+    <style>
+      <fill id="fOO">
+        <fillColor color="rgba(255, 255, 255, 1)"/>
+      </fill>
+    </style>
+    <data>
+      <line id="bla" startX="60" startY="80" endX="900.0005952378843" endY="80">
+        <border color="rgba(0, 48, 135, 1)" width="3"/>
+      </line>
+      <shape width="840" height="220" topLeftX="60" topLeftY="140" type="text" id="blM">
+        <content textType="headline" fontSize="54" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="true" lineSpacing="multiple:1.12" textAlign="left">
+          <p>OPC UA 通信协议</p>
+          <p>与 opcua-lab 工程实现</p>
+        </content>
+      </shape>
+      <shape width="780" height="50" topLeftX="60" topLeftY="340" type="text" id="bll">
+        <content fontSize="19" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" textAlign="left">
+          <p>从地址空间、订阅模型，到可运行的 Rust 通信组件</p>
+        </content>
+      </shape>
+      <line id="blN" startX="60" startY="440" endX="900.0005952378843" endY="440">
+        <border color="rgba(212, 229, 247, 1)" width="1"/>
+      </line>
+      <shape width="780" height="40" topLeftX="60" topLeftY="460" type="text" id="blh">
+        <content fontSize="14" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)">
+          <p>opcua-lab · 版本 v0.1 · 2026-10-30 · 面向 DTSP 工业仿真通信层</p>
+        </content>
+      </shape>
+      <shape width="48" height="48" topLeftX="852" topLeftY="460" presetHandlers="6" type="rect" id="blt">
+        <fill>
+          <fillColor color="rgba(0, 48, 135, 1)"/>
+        </fill>
+        <content fontSize="16" fontFamily="思源黑体" color="rgba(31, 35, 41, 1)"/>
+      </shape>
+    </data>
+    <note id="bly">
+      <content>
+        <p>开场先点题：今天要讲两块内容——OPC UA 协议本身是什么，以及我们在 opcua-lab 里怎么落地实现。</p>
+        <p>一句话结论：OPC UA 解决的是工业系统之间的数据互通，我们基于它做了一个可运行的 Rust 通信组件。</p>
+        <p>这份材料面向团队内部技术分享，对象是参与 DTSP 项目的工程师。</p>
+        <p>后面会先讲协议的核心概念，再对照讲我们的工程实现。</p>
+      </content>
+    </note>
+  </slide>
+  <slide id="pOB">
+    <style>
+      <fill id="fOB">
+        <fillColor color="rgba(0, 48, 135, 1)"/>
+      </fill>
+    </style>
+    <data>
+      <shape width="800" height="120" topLeftX="80" topLeftY="150" type="text" id="blD">
+        <content textType="headline" fontSize="68" fontFamily="思源黑体" color="rgba(255, 255, 255, 1)" bold="true">
+          <p>01</p>
+        </content>
+      </shape>
+      <shape width="800" height="80" topLeftX="80" topLeftY="300" type="text" id="blH">
+        <content textType="headline" fontSize="38" fontFamily="思源黑体" color="rgba(255, 255, 255, 1)" bold="true">
+          <p>OPC UA 协议认知</p>
+        </content>
+      </shape>
+      <shape width="700" height="50" topLeftX="80" topLeftY="392" type="text" id="blx">
+        <content fontSize="19" fontFamily="思源黑体" color="rgba(212, 229, 247, 1)">
+          <p>统一架构：对象模型 + 服务 + 传输与安全机制</p>
+        </content>
+      </shape>
+    </data>
+    <note id="blJ">
+      <content>
+        <p>先花几分钟建立协议的整体认知，这一节不涉及我们的代码。</p>
+        <p>OPC UA 的精髓是：用一套标准化的对象模型描述数据，用一套服务读写它们，再用统一的传输与安全机制保证互通。</p>
+        <p>这一节会讲清楚四个核心概念：地址空间、端点、服务、订阅。</p>
+      </content>
+    </note>
+  </slide>
+  <slide id="pOm">
+    <style>
+      <fill id="fOm">
+        <fillColor color="rgba(255, 255, 255, 1)"/>
+      </fill>
+    </style>
+    <data>
+      <shape width="500" height="26" topLeftX="60" topLeftY="34" type="text" id="blf">
+        <content textType="caption" fontSize="12" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)">
+          <p>OPC UA 协议认知 · 01</p>
+        </content>
+      </shape>
+      <shape width="840" height="56" topLeftX="60" topLeftY="60" type="text" id="blX">
+        <content textType="headline" fontSize="30" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="true">
+          <p>OPC UA：跨平台、面向对象的工业通信标准</p>
+        </content>
+      </shape>
+      <table id="blO" width="840" height="268" topLeftX="60" topLeftY="136">
+        <colgroup>
+          <col span="1" width="150"/>
+          <col span="1" width="300"/>
+          <col span="1" width="390"/>
+        </colgroup>
+        <tr height="44">
+          <td id="blG">
+            <fill>
+              <fillColor color="rgba(0, 48, 135, 1)"/>
+            </fill>
+            <content fontSize="13" fontFamily="思源黑体" color="rgba(255, 255, 255, 1)" bold="true" textAlign="left">
+              <p>维度</p>
+            </content>
+          </td>
+          <td id="blo">
+            <fill>
+              <fillColor color="rgba(0, 48, 135, 1)"/>
+            </fill>
+            <content fontSize="13" fontFamily="思源黑体" color="rgba(255, 255, 255, 1)" bold="true" textAlign="left">
+              <p>OPC DA（旧）</p>
+            </content>
+          </td>
+          <td id="blS">
+            <fill>
+              <fillColor color="rgba(0, 48, 135, 1)"/>
+            </fill>
+            <content fontSize="13" fontFamily="思源黑体" color="rgba(255, 255, 255, 1)" bold="true" textAlign="left">
+              <p>OPC UA（新）</p>
+            </content>
+          </td>
+        </tr>
+        <tr height="56">
+          <td id="blP">
+            <content fontSize="13" fontFamily="思源黑体" textAlign="left">
+              <p>平台</p>
+            </content>
+          </td>
+          <td id="bln">
+            <content fontSize="13" fontFamily="思源黑体" textAlign="left">
+              <p>依赖 Windows COM / DCOM</p>
+            </content>
+          </td>
+          <td id="blC">
+            <content fontSize="13" fontFamily="思源黑体" textAlign="left">
+              <p>跨平台：Windows / Linux / Mac</p>
+            </content>
+          </td>
+        </tr>
+        <tr height="56">
+          <td id="blW">
+            <content fontSize="13" fontFamily="思源黑体" textAlign="left">
+              <p>传输</p>
+            </content>
+          </td>
+          <td id="blk">
+            <content fontSize="13" fontFamily="思源黑体" textAlign="left">
+              <p>微软私有 RPC</p>
+            </content>
+          </td>
+          <td id="bli">
+            <content fontSize="13" fontFamily="思源黑体" textAlign="left">
+              <p>开放二进制 TCP / XML HTTP</p>
+            </content>
+          </td>
+        </tr>
+        <tr height="56">
+          <td id="blj">
+            <content fontSize="13" fontFamily="思源黑体" textAlign="left">
+              <p>安全</p>
+            </content>
+          </td>
+          <td id="blK">
+            <content fontSize="13" fontFamily="思源黑体" textAlign="left">
+              <p>弱，依赖 COM 环境</p>
+            </content>
+          </td>
+          <td id="blA">
+            <content fontSize="13" fontFamily="思源黑体" textAlign="left">
+              <p>内置证书、签名加密、用户认证</p>
+            </content>
+          </td>
+        </tr>
+        <tr height="56">
+          <td id="blr">
+            <content fontSize="13" fontFamily="思源黑体" textAlign="left">
+              <p>数据模型</p>
+            </content>
+          </td>
+          <td id="blq">
+            <content fontSize="13" fontFamily="思源黑体" textAlign="left">
+              <p>扁平标签点（Item）</p>
+            </content>
+          </td>
+          <td id="blm">
+            <content fontSize="13" fontFamily="思源黑体" textAlign="left">
+              <p>面向对象地址空间（节点 + 引用）</p>
+            </content>
+          </td>
+        </tr>
+      </table>
+      <shape width="840" height="60" topLeftX="60" topLeftY="424" type="text" id="blV">
+        <content fontSize="15" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" textAlign="left">
+          <p>核心改变：从「按 Item 读写」升级为「面向对象的地址空间 + 标准服务」，并原生内置安全与跨平台能力。</p>
+        </content>
+      </shape>
+    </data>
+    <note id="blu">
+      <content>
+        <p>先给一个宏观对比，让大家理解 OPC UA 解决了老 OPC 的哪些问题。</p>
+        <p>老 OPC DA 深度绑定 Windows 的 COM 技术，跨平台困难，安全机制弱。</p>
+        <p>OPC UA 重写为跨平台协议，内置证书和加密，并把数据组织成面向对象的地址空间。</p>
+        <p>理解这个演进，才能明白为什么我们要在新项目里选 OPC UA。</p>
+      </content>
+    </note>
+  </slide>
+  <slide id="pOn">
+    <style>
+      <fill id="fOn">
+        <fillColor color="rgba(255, 255, 255, 1)"/>
+      </fill>
+    </style>
+    <data>
+      <shape width="500" height="26" topLeftX="60" topLeftY="34" type="text" id="blU">
+        <content textType="caption" fontSize="12" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)">
+          <p>OPC UA 协议认知 · 01</p>
+        </content>
+      </shape>
+      <shape width="840" height="56" topLeftX="60" topLeftY="60" type="text" id="blg">
+        <content textType="headline" fontSize="30" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="true">
+          <p>地址空间 = 节点 + 引用构成的网状图</p>
+        </content>
+      </shape>
+      <shape width="400" height="320" topLeftX="60" topLeftY="128" type="text" id="byl">
+        <content fontSize="15" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" lineSpacing="multiple:1.3" list="bullet" listStyle="circle-hollow-square" textAlign="left">
+          <ul>
+            <li>
+              <p><strong>节点类</strong>：Object（设备）、Variable（数据）、Method（方法）、类型</p>
+            </li>
+            <li>
+              <p><strong>NodeId</strong>：ns 命名空间 + 标识，如 <span color="rgba(0, 48, 135, 1)" fontSize="13" fontFamily="JetBrains Mono">ns=1;s=Temperature</span></p>
+            </li>
+            <li>
+              <p><strong>引用</strong>：HasComponent / HasProperty / Organizes</p>
+            </li>
+            <li>
+              <p><strong>DataValue</strong>：值 + 质量码 + 时间戳，质量码优先于数值</p>
+            </li>
+          </ul>
+        </content>
+      </shape>
+      <shape width="200" height="44" topLeftX="650" topLeftY="116" presetHandlers="0" type="rect" id="byM">
+        <fill>
+          <fillColor color="rgba(0, 48, 135, 1)"/>
+        </fill>
+        <content fontSize="16" fontFamily="思源黑体" color="rgba(31, 35, 41, 1)"/>
+      </shape>
+      <shape width="180" height="18" topLeftX="660" topLeftY="118" type="text" id="blz">
+        <content fontSize="14" fontFamily="思源黑体" color="rgba(255, 255, 255, 1)" textAlign="center">
+          <p>Objects Folder</p>
+        </content>
+      </shape>
+      <shape width="180" height="18" topLeftX="660" topLeftY="138" type="text" id="blw">
+        <content textType="caption" fontSize="10" fontFamily="思源黑体" color="rgba(212, 229, 247, 1)" textAlign="center">
+          <p>ns=0 · 内置</p>
+        </content>
+      </shape>
+      <line id="bls" startX="750" startY="160" endX="750" endY="198.0131556174964">
+        <border color="rgba(0, 112, 186, 1)"/>
+      </line>
+      <shape width="200" height="46" topLeftX="650" topLeftY="198" presetHandlers="4" type="rect" id="blQ">
+        <fill>
+          <fillColor color="rgba(212, 229, 247, 1)"/>
+        </fill>
+        <content fontSize="16" fontFamily="思源黑体" color="rgba(31, 35, 41, 1)"/>
+      </shape>
+      <shape width="180" height="22" topLeftX="660" topLeftY="204" type="text" id="bld">
+        <content fontSize="14" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" textAlign="center">
+          <p>Process</p>
+        </content>
+      </shape>
+      <shape width="180" height="20" topLeftX="660" topLeftY="224" type="text" id="bya">
+        <content textType="caption" fontSize="10" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" textAlign="center">
+          <p>Object · ns=1</p>
+        </content>
+      </shape>
+      <line id="byh" startX="750" startY="244" endX="750" endY="286.0119030752">
+        <border color="rgba(0, 112, 186, 1)"/>
+      </line>
+      <line id="blI" startX="630" startY="286" endX="870.0020833242911" endY="286">
+        <border color="rgba(0, 112, 186, 1)"/>
+      </line>
+      <shape width="140" height="20" topLeftX="560" topLeftY="266" type="text" id="blc">
+        <content textType="caption" fontSize="10" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" textAlign="center">
+          <p>HasComponent</p>
+        </content>
+      </shape>
+      <line id="blL" startX="535" startY="286" endX="535" endY="306.0249843945008">
+        <border color="rgba(0, 112, 186, 1)"/>
+      </line>
+      <line id="blv" startX="690" startY="286" endX="690" endY="306.0249843945008">
+        <border color="rgba(0, 112, 186, 1)"/>
+      </line>
+      <line id="ble" startX="844.9999999999999" startY="286" endX="844.9999999999999" endY="306.0249843945008">
+        <border color="rgba(0, 112, 186, 1)"/>
+      </line>
+      <shape width="130" height="46" topLeftX="470" topLeftY="306" presetHandlers="4" type="rect" id="blR">
+        <fill>
+          <fillColor color="rgba(255, 255, 255, 1)"/>
+        </fill>
+        <border color="rgba(0, 112, 186, 1)"/>
+        <content fontSize="16" fontFamily="思源黑体" color="rgba(31, 35, 41, 1)"/>
+      </shape>
+      <shape width="120" height="20" topLeftX="475" topLeftY="310" type="text" id="byN">
+        <content fontSize="13" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" textAlign="center">
+          <p>Temperature</p>
+        </content>
+      </shape>
+      <shape width="120" height="16" topLeftX="475" topLeftY="332" type="text" id="blB">
+        <content textType="caption" fontSize="10" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" textAlign="center">
+          <p>Variable Double</p>
+        </content>
+      </shape>
+      <shape width="130" height="46" topLeftX="625" topLeftY="306" presetHandlers="4" type="rect" id="blY">
+        <fill>
+          <fillColor color="rgba(255, 255, 255, 1)"/>
+        </fill>
+        <border color="rgba(0, 112, 186, 1)"/>
+        <content fontSize="16" fontFamily="思源黑体" color="rgba(31, 35, 41, 1)"/>
+      </shape>
+      <shape width="120" height="20" topLeftX="630" topLeftY="310" type="text" id="blT">
+        <content fontSize="13" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" textAlign="center">
+          <p>Pressure</p>
+        </content>
+      </shape>
+      <shape width="120" height="16" topLeftX="630" topLeftY="332" type="text" id="blE">
+        <content textType="caption" fontSize="10" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" textAlign="center">
+          <p>Variable · 只读</p>
+        </content>
+      </shape>
+      <shape width="130" height="46" topLeftX="780" topLeftY="306" presetHandlers="4" type="rect" id="blF">
+        <fill>
+          <fillColor color="rgba(255, 255, 255, 1)"/>
+        </fill>
+        <border color="rgba(0, 112, 186, 1)"/>
+        <content fontSize="16" fontFamily="思源黑体" color="rgba(31, 35, 41, 1)"/>
+      </shape>
+      <shape width="120" height="20" topLeftX="785" topLeftY="310" type="text" id="byy">
+        <content fontSize="13" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" textAlign="center">
+          <p>ValveOpening</p>
+        </content>
+      </shape>
+      <shape width="120" height="16" topLeftX="785" topLeftY="332" type="text" id="blp">
+        <content textType="caption" fontSize="10" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" textAlign="center">
+          <p>Variable · 可写</p>
+        </content>
+      </shape>
+      <shape width="440" height="40" topLeftX="470" topLeftY="380" type="text" id="blZ">
+        <content textType="caption" fontSize="11" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" textAlign="center">
+          <p>示意：opcua-lab 的地址空间（Object Process 下挂三个 Variable）</p>
+        </content>
+      </shape>
+    </data>
+    <note id="blb">
+      <content>
+        <p>地址空间是 OPC UA 最核心的概念，所有数据都组织成节点和引用。</p>
+        <p>节点类是 Object、Variable、Method 等；NodeId 是全局唯一标识，我们自定义业务通常用 ns=1 及以上。</p>
+        <p>注意 Variable 存的不只是数值，还有质量码和时间戳，判断数据要优先看质量码。</p>
+        <p>右边这个树就是我们项目里实际建出来的结构：Process 对象下面挂了温度、压力、阀门开度几个变量。</p>
+      </content>
+    </note>
+  </slide>
+  <slide id="pOZ">
+    <style>
+      <fill id="fOZ">
+        <fillColor color="rgba(255, 255, 255, 1)"/>
+      </fill>
+    </style>
+    <data>
+      <shape width="500" height="26" topLeftX="60" topLeftY="34" type="text" id="byJ">
+        <content textType="caption" fontSize="12" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)">
+          <p>OPC UA 协议认知 · 01</p>
+        </content>
+      </shape>
+      <shape width="840" height="56" topLeftX="60" topLeftY="60" type="text" id="byK">
+        <content textType="headline" fontSize="30" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="true">
+          <p>连接从 Endpoint 开始：安全策略 + 会话生命周期</p>
+        </content>
+      </shape>
+      <shape width="410" height="320" topLeftX="60" topLeftY="128" type="text" id="byX">
+        <content fontSize="15" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" lineSpacing="multiple:1.3" list="bullet" listStyle="circle-hollow-square" textAlign="left">
+          <ul>
+            <li>
+              <p><strong>端点 Endpoint</strong>：传输 + 安全策略 + 认证方式的组合</p>
+            </li>
+            <li>
+              <p>示例：<span color="rgba(0, 48, 135, 1)" fontSize="13" fontFamily="JetBrains Mono">opc.tcp://127.0.0.1:8840</span></p>
+            </li>
+            <li>
+              <p><strong>安全模式</strong>：None / Sign / SignAndEncrypt</p>
+            </li>
+            <li>
+              <p><strong>认证</strong>：匿名 / 用户名密码 / 客户端证书</p>
+            </li>
+            <li>
+              <p><strong>会话 Session</strong>：Open → Activate → 操作 → Close</p>
+            </li>
+          </ul>
+        </content>
+      </shape>
+      <shape width="400" height="30" topLeftX="500" topLeftY="128" type="text" id="byO">
+        <content fontSize="14" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="true">
+          <p>客户端建立会话的阶段</p>
+        </content>
+      </shape>
+      <shape width="360" height="52" topLeftX="520" topLeftY="168" presetHandlers="4" type="rect" id="byx">
+        <fill>
+          <fillColor color="rgba(0, 48, 135, 1)"/>
+        </fill>
+        <content fontSize="16" fontFamily="思源黑体" color="rgba(31, 35, 41, 1)"/>
+      </shape>
+      <shape width="330" height="36" topLeftX="536" topLeftY="176" type="text" id="byf">
+        <content fontSize="14" fontFamily="思源黑体" color="rgba(255, 255, 255, 1)" textAlign="left">
+          <p>1 · GetEndpoints 选择端点</p>
+        </content>
+      </shape>
+      <line id="byG" startX="700" startY="220" endX="700" endY="244.02082429892863">
+        <border color="rgba(0, 112, 186, 1)"/>
+        <endArrow type="solid-triangle"/>
+      </line>
+      <shape width="360" height="52" topLeftX="520" topLeftY="244" presetHandlers="4" type="rect" id="byH">
+        <fill>
+          <fillColor color="rgba(212, 229, 247, 1)"/>
+        </fill>
+        <content fontSize="16" fontFamily="思源黑体" color="rgba(31, 35, 41, 1)"/>
+      </shape>
+      <shape width="330" height="36" topLeftX="536" topLeftY="252" type="text" id="byV">
+        <content fontSize="14" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" textAlign="left">
+          <p>2 · OpenSession 建立会话</p>
+        </content>
+      </shape>
+      <line id="byW" startX="700" startY="296" endX="700" endY="320.02082429892863">
+        <border color="rgba(0, 112, 186, 1)"/>
+        <endArrow type="solid-triangle"/>
+      </line>
+      <shape width="360" height="52" topLeftX="520" topLeftY="320" presetHandlers="4" type="rect" id="byD">
+        <fill>
+          <fillColor color="rgba(212, 229, 247, 1)"/>
+        </fill>
+        <content fontSize="16" fontFamily="思源黑体" color="rgba(31, 35, 41, 1)"/>
+      </shape>
+      <shape width="330" height="36" topLeftX="536" topLeftY="328" type="text" id="byu">
+        <content fontSize="14" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" textAlign="left">
+          <p>3 · ActivateSession 激活 + 认证</p>
+        </content>
+      </shape>
+      <line id="byC" startX="699.9999999999999" startY="372" endX="699.9999999999999" endY="396.02082429892863">
+        <border color="rgba(0, 112, 186, 1)"/>
+        <endArrow type="solid-triangle"/>
+      </line>
+      <shape width="360" height="52" topLeftX="520" topLeftY="396" presetHandlers="4" type="rect" id="byA">
+        <fill>
+          <fillColor color="rgba(255, 255, 255, 1)"/>
+        </fill>
+        <border color="rgba(0, 112, 186, 1)"/>
+        <content fontSize="16" fontFamily="思源黑体" color="rgba(31, 35, 41, 1)"/>
+      </shape>
+      <shape width="330" height="36" topLeftX="536" topLeftY="404" type="text" id="byr">
+        <content fontSize="14" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" textAlign="left">
+          <p>4 · Browse / Read / Write / 订阅</p>
+        </content>
+      </shape>
+    </data>
+    <note id="byt">
+      <content>
+        <p>客户端连服务端不是直接读写，而是先走一套握手流程。</p>
+        <p>第一步 GetEndpoints 拿到所有端点，选择双方都支持的安全策略。</p>
+        <p>然后 OpenSession 建会话，ActivateSession 带上用户身份激活。</p>
+        <p>之后所有浏览、读写、订阅都跑在这个会话里。</p>
+        <p>我们的项目里就是把这个流程封装成了 client_api 模块。</p>
+      </content>
+    </note>
+  </slide>
+  <slide id="pOS">
+    <style>
+      <fill id="fOS">
+        <fillColor color="rgba(255, 255, 255, 1)"/>
+      </fill>
+    </style>
+    <data>
+      <shape width="500" height="26" topLeftX="60" topLeftY="34" type="text" id="byz">
+        <content textType="caption" fontSize="12" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)">
+          <p>OPC UA 协议认知 · 01</p>
+        </content>
+      </shape>
+      <shape width="840" height="56" topLeftX="60" topLeftY="60" type="text" id="byw">
+        <content textType="headline" fontSize="30" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="true">
+          <p>读是拉取，订阅才是推送</p>
+        </content>
+      </shape>
+      <table id="byb" width="840" height="236" topLeftX="60" topLeftY="136">
+        <colgroup>
+          <col span="1" width="250"/>
+          <col span="1" width="150"/>
+          <col span="1" width="440"/>
+        </colgroup>
+        <tr height="44">
+          <td id="byp">
+            <fill>
+              <fillColor color="rgba(0, 48, 135, 1)"/>
+            </fill>
+            <content fontSize="13" fontFamily="思源黑体" color="rgba(255, 255, 255, 1)" bold="true" textAlign="left">
+              <p>服务</p>
+            </content>
+          </td>
+          <td id="byZ">
+            <fill>
+              <fillColor color="rgba(0, 48, 135, 1)"/>
+            </fill>
+            <content fontSize="13" fontFamily="思源黑体" color="rgba(255, 255, 255, 1)" bold="true" textAlign="left">
+              <p>方向</p>
+            </content>
+          </td>
+          <td id="byT">
+            <fill>
+              <fillColor color="rgba(0, 48, 135, 1)"/>
+            </fill>
+            <content fontSize="13" fontFamily="思源黑体" color="rgba(255, 255, 255, 1)" bold="true" textAlign="left">
+              <p>说明</p>
+            </content>
+          </td>
+        </tr>
+        <tr height="48">
+          <td id="byE">
+            <content fontSize="13" fontFamily="思源黑体" textAlign="left">
+              <p>Browse</p>
+            </content>
+          </td>
+          <td id="byP">
+            <content fontSize="13" fontFamily="思源黑体" textAlign="left">
+              <p>拉取</p>
+            </content>
+          </td>
+          <td id="byB">
+            <content fontSize="13" fontFamily="思源黑体" textAlign="left">
+              <p>顺着引用浏览地址空间，找到子节点</p>
+            </content>
+          </td>
+        </tr>
+        <tr height="48">
+          <td id="byY">
+            <content fontSize="13" fontFamily="思源黑体" textAlign="left">
+              <p>Read / Write</p>
+            </content>
+          </td>
+          <td id="byL">
+            <content fontSize="13" fontFamily="思源黑体" textAlign="left">
+              <p>拉取 / 写入</p>
+            </content>
+          </td>
+          <td id="byv">
+            <content fontSize="13" fontFamily="思源黑体" textAlign="left">
+              <p>一次性读/写一批 DataValue</p>
+            </content>
+          </td>
+        </tr>
+        <tr height="48">
+          <td id="bye">
+            <content fontSize="13" fontFamily="思源黑体" textAlign="left">
+              <p>Call</p>
+            </content>
+          </td>
+          <td id="bym">
+            <content fontSize="13" fontFamily="思源黑体" textAlign="left">
+              <p>请求响应</p>
+            </content>
+          </td>
+          <td id="byI">
+            <content fontSize="13" fontFamily="思源黑体" textAlign="left">
+              <p>调用 Method，执行后返回结果</p>
+            </content>
+          </td>
+        </tr>
+        <tr height="48">
+          <td id="byc">
+            <content fontSize="13" fontFamily="思源黑体" textAlign="left">
+              <p>CreateSubscription + MonitoredItem</p>
+            </content>
+          </td>
+          <td id="bys">
+            <content fontSize="13" fontFamily="思源黑体" textAlign="left">
+              <p>推送</p>
+            </content>
+          </td>
+          <td id="byQ">
+            <content fontSize="13" fontFamily="思源黑体" textAlign="left">
+              <p>订阅变量，服务端主动推送变化</p>
+            </content>
+          </td>
+        </tr>
+      </table>
+      <line id="byU" startX="60" startY="392" endX="900.0005952378843" endY="392">
+        <border color="rgba(212, 229, 247, 1)" width="1"/>
+      </line>
+      <shape width="840" height="36" topLeftX="60" topLeftY="406" type="text" id="byS">
+        <content fontSize="15" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)">
+          <p>关键区分：<strong>采样间隔</strong>是服务端多久采一次值；<strong>发布间隔</strong>是订阅多久打包推送一次。</p>
+        </content>
+      </shape>
+      <shape width="840" height="36" topLeftX="60" topLeftY="446" type="text" id="byn">
+        <content fontSize="14" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)">
+          <p>工业监控用订阅而非轮询：数据变化才推送，配合死区（Deadband）减少流量。</p>
+        </content>
+      </shape>
+    </data>
+    <note id="byj">
+      <content>
+        <p>这一页讲清楚 OPC UA 两种取数方式的区别。</p>
+        <p>Read 是客户端主动拉取，一次性拿一批值；订阅是服务端主动推送，变化才发。</p>
+        <p>工业监控里订阅才是主力，能省掉大量轮询。</p>
+        <p>注意采样间隔和发布间隔是两个概念，一个控制采集频率，一个控制推送频率。</p>
+        <p>我们的客户端就是靠 subscribe_forever 实现订阅的。</p>
+      </content>
+    </note>
+  </slide>
+  <slide id="pOG">
+    <style>
+      <fill id="fOG">
+        <fillColor color="rgba(0, 48, 135, 1)"/>
+      </fill>
+    </style>
+    <data>
+      <shape width="800" height="120" topLeftX="80" topLeftY="150" type="text" id="byo">
+        <content textType="headline" fontSize="68" fontFamily="思源黑体" color="rgba(255, 255, 255, 1)" bold="true">
+          <p>02</p>
+        </content>
+      </shape>
+      <shape width="800" height="80" topLeftX="80" topLeftY="300" type="text" id="byq">
+        <content textType="headline" fontSize="38" fontFamily="思源黑体" color="rgba(255, 255, 255, 1)" bold="true">
+          <p>opcua-lab 工程实现</p>
+        </content>
+      </shape>
+      <shape width="700" height="50" topLeftX="80" topLeftY="392" type="text" id="byi">
+        <content fontSize="19" fontFamily="思源黑体" color="rgba(212, 229, 247, 1)">
+          <p>通信原型 + 双 TUI 调试工具：选型、架构、数据流与验证</p>
+        </content>
+      </shape>
+    </data>
+    <note id="byk">
+      <content>
+        <p>协议概念讲完，进入我们的工程实现部分。</p>
+        <p>opcua-lab 的目标是把协议落地成可运行的 Rust 通信组件，并且配上调试工具。</p>
+        <p>接下来讲选型、架构分层、核心数据流和验证方式。</p>
+      </content>
+    </note>
+  </slide>
+  <slide id="pOw">
+    <style>
+      <fill id="fOw">
+        <fillColor color="rgba(255, 255, 255, 1)"/>
+      </fill>
+    </style>
+    <data>
+      <shape width="500" height="26" topLeftX="60" topLeftY="34" type="text" id="byR">
+        <content textType="caption" fontSize="12" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)">
+          <p>opcua-lab 工程实现 · 02</p>
+        </content>
+      </shape>
+      <shape width="840" height="56" topLeftX="60" topLeftY="60" type="text" id="bNl">
+        <content textType="headline" fontSize="30" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="true">
+          <p>opcua-lab：通信原型 + 双 TUI 调试工具</p>
+        </content>
+      </shape>
+      <line id="bNN" startX="60" startY="136" endX="900.0005952378843" endY="136">
+        <border color="rgba(212, 229, 247, 1)" width="1"/>
+      </line>
+      <shape width="400" height="30" topLeftX="60" topLeftY="152" type="text" id="bNh">
+        <content fontSize="15" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="true">
+          <p>为什么用 open62541 绑定</p>
+        </content>
+      </shape>
+      <shape width="400" height="240" topLeftX="60" topLeftY="188" type="text" id="byF">
+        <content fontSize="14" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" lineSpacing="multiple:1.35" list="bullet" listStyle="circle-hollow-square" textAlign="left">
+          <ul>
+            <li>
+              <p>行业最流行的开源 C 实现，成熟稳定</p>
+            </li>
+            <li>
+              <p>Rust 绑定 API：<span color="rgba(0, 48, 135, 1)" fontSize="12" fontFamily="JetBrains Mono">ServerBuilder</span> / <span color="rgba(0, 48, 135, 1)" fontSize="12" fontFamily="JetBrains Mono">AsyncClient</span> / <span color="rgba(0, 48, 135, 1)" fontSize="12" fontFamily="JetBrains Mono">DataSource</span></p>
+            </li>
+            <li>
+              <p>不手写协议栈：地址空间、证书、编解码坑多</p>
+            </li>
+            <li>
+              <p>专注业务层：点位建模 + 数据流</p>
+            </li>
+          </ul>
+        </content>
+      </shape>
+      <line id="byd" startX="469.99999999999994" startY="152" endX="469.99999999999994" endY="428.0018115882575">
+        <border color="rgba(212, 229, 247, 1)" width="1"/>
+      </line>
+      <shape width="410" height="30" topLeftX="490" topLeftY="152" type="text" id="bNy">
+        <content fontSize="15" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="true">
+          <p>Workspace 组件构成</p>
+        </content>
+      </shape>
+      <shape width="420" height="240" topLeftX="490" topLeftY="188" type="text" id="bNa">
+        <content fontSize="14" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" lineSpacing="multiple:1.35" list="bullet" listStyle="circle-hollow-square" textAlign="left">
+          <ul>
+            <li>
+              <p><span color="rgba(0, 48, 135, 1)" fontSize="12" fontFamily="JetBrains Mono">comm-config</span>：点位配置加载 + 校验</p>
+            </li>
+            <li>
+              <p><span color="rgba(0, 48, 135, 1)" fontSize="12" fontFamily="JetBrains Mono">comm-core</span>：PointStore 数据层</p>
+            </li>
+            <li>
+              <p><span color="rgba(0, 48, 135, 1)" fontSize="12" fontFamily="JetBrains Mono">comm-opcua</span>：OPC UA 通信层</p>
+            </li>
+            <li>
+              <p><span color="rgba(0, 48, 135, 1)" fontSize="12" fontFamily="JetBrains Mono">comm-tui</span>：Ratatui 调试界面</p>
+            </li>
+            <li>
+              <p><span color="rgba(0, 48, 135, 1)" fontSize="12" fontFamily="JetBrains Mono">opcua-server / client</span>：CLI 入口</p>
+            </li>
+          </ul>
+        </content>
+      </shape>
+    </data>
+    <note id="byg">
+      <content>
+        <p>这一页介绍项目定位和技术选型。</p>
+        <p>我们选择了 open62541 的 Rust 绑定，而不是手写协议栈，因为协议底层坑非常多。</p>
+        <p>这样做让我们能把精力放在点位建模和数据流上。</p>
+        <p>整个项目是一个 Cargo workspace，按职责拆成了配置、核心、通信、TUI 四层。</p>
+      </content>
+    </note>
+  </slide>
+  <slide id="pOs">
+    <style>
+      <fill id="fOs">
+        <fillColor color="rgba(255, 255, 255, 1)"/>
+      </fill>
+    </style>
+    <data>
+      <shape width="500" height="26" topLeftX="60" topLeftY="34" type="text" id="bNj">
+        <content textType="caption" fontSize="12" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)">
+          <p>opcua-lab 工程实现 · 02</p>
+        </content>
+      </shape>
+      <shape width="840" height="56" topLeftX="60" topLeftY="60" type="text" id="bNz">
+        <content textType="headline" fontSize="30" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="true">
+          <p>四层依赖：配置 → 核心 → 通信 → TUI</p>
+        </content>
+      </shape>
+      <line id="bNw" startX="26" startY="430" endX="25.99999999999993" endY="131.99832215237444">
+        <border color="rgba(0, 112, 186, 1)"/>
+        <startArrow type="solid-triangle"/>
+      </line>
+      <shape width="60" height="40" topLeftX="8" topLeftY="470" type="text" id="bNb">
+        <content textType="caption" fontSize="10" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" textAlign="center">
+          <p>依赖自底向上</p>
+        </content>
+      </shape>
+      <shape width="800" height="56" topLeftX="80" topLeftY="120" presetHandlers="4" type="rect" id="bNU">
+        <fill>
+          <fillColor color="rgba(255, 255, 255, 1)"/>
+        </fill>
+        <border color="rgba(0, 112, 186, 1)"/>
+        <content fontSize="16" fontFamily="思源黑体" color="rgba(31, 35, 41, 1)"/>
+      </shape>
+      <shape width="180" height="30" topLeftX="100" topLeftY="132" type="text" id="bNq">
+        <content fontSize="16" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="true">
+          <p>入口层 (bin)</p>
+        </content>
+      </shape>
+      <shape width="570" height="28" topLeftX="290" topLeftY="136" type="text" id="bNm">
+        <content fontSize="13" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" textAlign="left">
+          <p>opcua-server · opcua-client · apps/opcua-client-tui · apps/opcua-server-tui</p>
+        </content>
+      </shape>
+      <line id="bNI" startX="480" startY="176" endX="480" endY="204.0178514522438">
+        <border color="rgba(0, 112, 186, 1)"/>
+        <endArrow type="solid-triangle"/>
+      </line>
+      <shape width="800" height="56" topLeftX="80" topLeftY="204" presetHandlers="4" type="rect" id="bNc">
+        <fill>
+          <fillColor color="rgba(212, 229, 247, 1)"/>
+        </fill>
+        <content fontSize="16" fontFamily="思源黑体" color="rgba(31, 35, 41, 1)"/>
+      </shape>
+      <shape width="180" height="30" topLeftX="100" topLeftY="216" type="text" id="bNs">
+        <content fontSize="16" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="true">
+          <p>TUI 层 comm-tui</p>
+        </content>
+      </shape>
+      <shape width="570" height="28" topLeftX="290" topLeftY="220" type="text" id="bNQ">
+        <content fontSize="13" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" textAlign="left">
+          <p>runtime / view / state / input / tree / terminal（Ratatui）</p>
+        </content>
+      </shape>
+      <line id="bNg" startX="480" startY="260" endX="480" endY="288.0178514522438">
+        <border color="rgba(0, 112, 186, 1)"/>
+        <endArrow type="solid-triangle"/>
+      </line>
+      <shape width="800" height="56" topLeftX="80" topLeftY="288" presetHandlers="4" type="rect" id="bNB">
+        <fill>
+          <fillColor color="rgba(0, 48, 135, 1)"/>
+        </fill>
+        <content fontSize="16" fontFamily="思源黑体" color="rgba(31, 35, 41, 1)"/>
+      </shape>
+      <shape width="220" height="30" topLeftX="100" topLeftY="300" type="text" id="bNY">
+        <content fontSize="16" fontFamily="思源黑体" color="rgba(255, 255, 255, 1)" bold="true">
+          <p>通信层 comm-opcua</p>
+        </content>
+      </shape>
+      <shape width="540" height="28" topLeftX="320" topLeftY="304" type="text" id="bNL">
+        <content fontSize="13" fontFamily="思源黑体" color="rgba(212, 229, 247, 1)" textAlign="left">
+          <p>server / data_source / client / client_api / reliability（open62541）</p>
+        </content>
+      </shape>
+      <line id="bNv" startX="480.00000000000006" startY="344" endX="480.00000000000006" endY="372.0178514522438">
+        <border color="rgba(0, 112, 186, 1)"/>
+        <endArrow type="solid-triangle"/>
+      </line>
+      <shape width="800" height="64" topLeftX="80" topLeftY="372" presetHandlers="4" type="rect" id="bNe">
+        <fill>
+          <fillColor color="rgba(255, 255, 255, 1)"/>
+        </fill>
+        <border color="rgba(0, 112, 186, 1)"/>
+        <content fontSize="16" fontFamily="思源黑体" color="rgba(31, 35, 41, 1)"/>
+      </shape>
+      <shape width="200" height="28" topLeftX="100" topLeftY="386" type="text" id="bNS">
+        <content fontSize="16" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="true">
+          <p>底座</p>
+        </content>
+      </shape>
+      <line id="bNP" startX="329.99999999999994" startY="380" endX="329.99999999999994" endY="428.0104155366312">
+        <border color="rgba(0, 112, 186, 1)" width="1"/>
+      </line>
+      <shape width="260" height="26" topLeftX="348" topLeftY="384" type="text" id="bNn">
+        <content fontSize="14" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="true">
+          <p>comm-config</p>
+        </content>
+      </shape>
+      <shape width="260" height="20" topLeftX="348" topLeftY="410" type="text" id="bNp">
+        <content textType="caption" fontSize="11" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)">
+          <p>model · loader · validator · points.toml</p>
+        </content>
+      </shape>
+      <shape width="260" height="26" topLeftX="600" topLeftY="384" type="text" id="bNZ">
+        <content fontSize="14" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="true">
+          <p>comm-core</p>
+        </content>
+      </shape>
+      <shape width="260" height="20" topLeftX="600" topLeftY="410" type="text" id="bNT">
+        <content textType="caption" fontSize="11" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)">
+          <p>point · store · error · PointEvent</p>
+        </content>
+      </shape>
+      <shape width="800" height="34" topLeftX="80" topLeftY="458" type="text" id="bNE">
+        <content fontSize="14" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)">
+          <p>Endpoint：<span color="rgba(0, 48, 135, 1)" fontSize="12" fontFamily="JetBrains Mono">opc.tcp://127.0.0.1:8840</span> · 安全 None · 业务命名空间 ns=2</p>
+        </content>
+      </shape>
+    </data>
+    <note id="bNi">
+      <content>
+        <p>这一页是项目的架构分层总览，之后每页都会回到这张图上定位。</p>
+        <p>底层是配置和核心数据层，中层是 OPC UA 通信层，上层是 TUI 和入口。</p>
+        <p>依赖方向是自底向上的：上层 crate 依赖下层。</p>
+        <p>通信层是我们实现协议的地方，也是全项目最关键的一层。</p>
+      </content>
+    </note>
+  </slide>
+  <slide id="pOC">
+    <style>
+      <fill id="fOC">
+        <fillColor color="rgba(255, 255, 255, 1)"/>
+      </fill>
+    </style>
+    <data>
+      <shape width="500" height="26" topLeftX="60" topLeftY="34" type="text" id="baK">
+        <content textType="caption" fontSize="12" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)">
+          <p>opcua-lab 工程实现 · 02</p>
+        </content>
+      </shape>
+      <shape width="840" height="56" topLeftX="60" topLeftY="60" type="text" id="baX">
+        <content textType="headline" fontSize="30" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="true">
+          <p>一条主线：PointStore → DataSource → UA Server</p>
+        </content>
+      </shape>
+      <shape width="360" height="28" topLeftX="150" topLeftY="122" type="text" id="bal">
+        <content fontSize="14" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="true">
+          <p>配置到地址空间的数据流</p>
+        </content>
+      </shape>
+      <shape width="300" height="40" topLeftX="170" topLeftY="158" presetHandlers="4" type="rect" id="bah">
+        <fill>
+          <fillColor color="rgba(255, 255, 255, 1)"/>
+        </fill>
+        <border color="rgba(0, 112, 186, 1)"/>
+        <content fontSize="16" fontFamily="思源黑体" color="rgba(31, 35, 41, 1)"/>
+      </shape>
+      <shape width="280" height="24" topLeftX="180" topLeftY="166" type="text" id="baD">
+        <content fontSize="13" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" textAlign="center">
+          <p>points.toml</p>
+        </content>
+      </shape>
+      <line id="bau" startX="320" startY="198" endX="320" endY="222.02082429892863">
+        <border color="rgba(0, 112, 186, 1)"/>
+        <endArrow type="solid-triangle"/>
+      </line>
+      <shape width="300" height="40" topLeftX="170" topLeftY="222" presetHandlers="4" type="rect" id="baf">
+        <fill>
+          <fillColor color="rgba(212, 229, 247, 1)"/>
+        </fill>
+        <content fontSize="16" fontFamily="思源黑体" color="rgba(31, 35, 41, 1)"/>
+      </shape>
+      <shape width="280" height="24" topLeftX="180" topLeftY="230" type="text" id="bNd">
+        <content fontSize="13" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" textAlign="center">
+          <p>PointStore.register（元数据 + 初值）</p>
+        </content>
+      </shape>
+      <line id="baa" startX="320" startY="262" endX="320" endY="286.02082429892863">
+        <border color="rgba(0, 112, 186, 1)"/>
+        <endArrow type="solid-triangle"/>
+      </line>
+      <shape width="300" height="40" topLeftX="170" topLeftY="286" presetHandlers="4" type="rect" id="bat">
+        <fill>
+          <fillColor color="rgba(0, 48, 135, 1)"/>
+        </fill>
+        <content fontSize="16" fontFamily="思源黑体" color="rgba(31, 35, 41, 1)"/>
+      </shape>
+      <shape width="280" height="24" topLeftX="180" topLeftY="294" type="text" id="baJ">
+        <content fontSize="13" fontFamily="思源黑体" color="rgba(255, 255, 255, 1)" textAlign="center">
+          <p>PointDataSource（read / write 回调）</p>
+        </content>
+      </shape>
+      <line id="baV" startX="320" startY="326" endX="320" endY="350.02082429892863">
+        <border color="rgba(0, 112, 186, 1)"/>
+        <endArrow type="solid-triangle"/>
+      </line>
+      <shape width="300" height="40" topLeftX="170" topLeftY="350" presetHandlers="4" type="rect" id="baW">
+        <fill>
+          <fillColor color="rgba(212, 229, 247, 1)"/>
+        </fill>
+        <content fontSize="16" fontFamily="思源黑体" color="rgba(31, 35, 41, 1)"/>
+      </shape>
+      <shape width="280" height="24" topLeftX="180" topLeftY="358" type="text" id="bNR">
+        <content fontSize="13" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" textAlign="center">
+          <p>open62541 Server 节点（ns=2）</p>
+        </content>
+      </shape>
+      <line id="baN" startX="319.99999999999994" startY="390" endX="319.99999999999994" endY="414.02082429892863">
+        <border color="rgba(0, 112, 186, 1)"/>
+        <endArrow type="solid-triangle"/>
+      </line>
+      <shape width="300" height="40" topLeftX="170" topLeftY="414" presetHandlers="4" type="rect" id="baM">
+        <fill>
+          <fillColor color="rgba(255, 255, 255, 1)"/>
+        </fill>
+        <border color="rgba(0, 112, 186, 1)"/>
+        <content fontSize="16" fontFamily="思源黑体" color="rgba(31, 35, 41, 1)"/>
+      </shape>
+      <shape width="290" height="24" topLeftX="180" topLeftY="422" type="text" id="bax">
+        <content fontSize="12" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" textAlign="center">
+          <p>外部 UA Client（Browse / Read / Subscribe）</p>
+        </content>
+      </shape>
+      <shape width="340" height="30" topLeftX="560" topLeftY="152" type="text" id="baC">
+        <content fontSize="15" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="true">
+          <p>双写入入口</p>
+        </content>
+      </shape>
+      <shape width="340" height="150" topLeftX="560" topLeftY="188" type="text" id="baA">
+        <content fontSize="14" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" lineSpacing="multiple:1.35" list="bullet" listStyle="circle-hollow-square" textAlign="left">
+          <ul>
+            <li>
+              <p><strong>内部更新</strong> <span color="rgba(0, 48, 135, 1)" fontSize="12" fontFamily="JetBrains Mono">update()</span>：仿真引擎写入</p>
+            </li>
+            <li>
+              <p><strong>外部写入</strong> <span color="rgba(0, 48, 135, 1)" fontSize="12" fontFamily="JetBrains Mono">write_external()</span>：协议写入，走权限 + 范围 + 类型校验</p>
+            </li>
+          </ul>
+        </content>
+      </shape>
+      <line id="bNF" startX="560" startY="340" endX="900.0014705850549" endY="340">
+        <border color="rgba(212, 229, 247, 1)" width="1"/>
+      </line>
+      <shape width="340" height="100" topLeftX="560" topLeftY="350" type="text" id="bay">
+        <content fontSize="14" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" lineSpacing="multiple:1.35" textAlign="left">
+          <p>每次成功更新递增 <strong>revision</strong>，并发布 <span color="rgba(0, 48, 135, 1)" fontSize="12" fontFamily="JetBrains Mono">RuntimeEvent::PointChanged</span>；拒绝写入不改值、不改修订号。</p>
+        </content>
+      </shape>
+    </data>
+    <note id="baH">
+      <content>
+        <p>这一页是运行时数据流的主线。</p>
+        <p>点位配置加载后注册进 PointStore，服务端通过 DataSource 回调桥接到 UA 节点。</p>
+        <p>外部客户端连上来之后，浏览、读取、订阅都落到这条链路上。</p>
+        <p>注意有两个写入口：内部仿真和外部协议，两者路径不同，外部写入要走完整校验。</p>
+      </content>
+    </note>
+  </slide>
+  <slide id="pOq">
+    <style>
+      <fill id="fOq">
+        <fillColor color="rgba(255, 255, 255, 1)"/>
+      </fill>
+    </style>
+    <data>
+      <shape width="500" height="26" topLeftX="60" topLeftY="34" type="text" id="bNW">
+        <content textType="caption" fontSize="12" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)">
+          <p>opcua-lab 工程实现 · 02</p>
+        </content>
+      </shape>
+      <shape width="840" height="56" topLeftX="60" topLeftY="60" type="text" id="bNG">
+        <content textType="headline" fontSize="30" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="true">
+          <p>PointStore：值 + 质量 + 修订号 + 事件</p>
+        </content>
+      </shape>
+      <shape width="360" height="28" topLeftX="80" topLeftY="136" type="text" id="bNO">
+        <content fontSize="15" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="true">
+          <p>PointState 结构</p>
+        </content>
+      </shape>
+      <shape width="360" height="220" topLeftX="80" topLeftY="172" presetHandlers="6" type="rect" id="bNk">
+        <fill>
+          <fillColor color="rgba(255, 255, 255, 1)"/>
+        </fill>
+        <border color="rgba(0, 48, 135, 1)"/>
+        <content fontSize="16" fontFamily="思源黑体" color="rgba(31, 35, 41, 1)"/>
+      </shape>
+      <shape width="340" height="32" topLeftX="100" topLeftY="190" type="text" id="bNC">
+        <content fontSize="15" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="true">
+          <p>PointStore（Arc + RwLock + broadcast）</p>
+        </content>
+      </shape>
+      <line id="bNf" startX="100" startY="226" endX="420.00156249618533" endY="226">
+        <border color="rgba(212, 229, 247, 1)" width="1"/>
+      </line>
+      <shape width="320" height="140" topLeftX="104" topLeftY="240" type="text" id="bNr">
+        <content fontSize="14" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" lineSpacing="multiple:1.45" textAlign="left">
+          <p>每个点位 PointState：</p>
+          <p>· value：数值类型</p>
+          <p>· quality：质量码</p>
+          <p>· timestamp：时间戳</p>
+          <p>· revision：修订号 u64</p>
+        </content>
+      </shape>
+      <line id="bNo" startX="460" startY="140" endX="460" endY="428.0017361058783">
+        <border color="rgba(212, 229, 247, 1)" width="1"/>
+      </line>
+      <shape width="410" height="30" topLeftX="490" topLeftY="136" type="text" id="bNV">
+        <content fontSize="15" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="true">
+          <p>为什么这样设计</p>
+        </content>
+      </shape>
+      <shape width="420" height="252" topLeftX="490" topLeftY="176" type="text" id="bNX">
+        <content fontSize="14" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" lineSpacing="multiple:1.4" list="bullet" listStyle="circle-hollow-square" textAlign="left">
+          <ul>
+            <li>
+              <p><strong>并发安全</strong>：<span color="rgba(0, 48, 135, 1)" fontSize="12" fontFamily="JetBrains Mono">Arc&lt;RwLock&gt;</span> 支撑多点位并发读写</p>
+            </li>
+            <li>
+              <p><strong>变化通知</strong>：tokio <span color="rgba(0, 48, 135, 1)" fontSize="12" fontFamily="JetBrains Mono">broadcast</span> 发布 RuntimeEvent</p>
+            </li>
+            <li>
+              <p><strong>质量码优先</strong>：断线时值可能是 0，但质量是 Bad，业务据此判断</p>
+            </li>
+            <li>
+              <p><strong>修订号</strong>：每次成功更新递增，支持增量同步与校验</p>
+            </li>
+          </ul>
+        </content>
+      </shape>
+    </data>
+    <note id="bNA">
+      <content>
+        <p>PointStore 是整个数据层的核心。</p>
+        <p>它用 Arc 和 RwLock 保证并发安全，用 broadcast channel 广播点位变化。</p>
+        <p>每个点位除了值，还带质量码、时间戳和修订号，这是工业数据的基本素养。</p>
+        <p>判断数据要优先看质量码而不是只看数值，这一点贯穿整个设计。</p>
+      </content>
+    </note>
+  </slide>
+  <slide id="pOF">
+    <style>
+      <fill id="fOF">
+        <fillColor color="rgba(255, 255, 255, 1)"/>
+      </fill>
+    </style>
+    <data>
+      <shape width="500" height="26" topLeftX="60" topLeftY="34" type="text" id="bND">
+        <content textType="caption" fontSize="12" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)">
+          <p>opcua-lab 工程实现 · 02</p>
+        </content>
+      </shape>
+      <shape width="840" height="56" topLeftX="60" topLeftY="60" type="text" id="bNx">
+        <content textType="headline" fontSize="30" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="true">
+          <p>服务端与客户端：校验、心跳与重连</p>
+        </content>
+      </shape>
+      <shape width="400" height="30" topLeftX="60" topLeftY="136" type="text" id="bNu">
+        <content fontSize="16" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="true">
+          <p>服务端 data_source.rs：三层校验</p>
+        </content>
+      </shape>
+      <shape width="420" height="252" topLeftX="60" topLeftY="178" type="text" id="bNt">
+        <content fontSize="14" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" lineSpacing="multiple:1.42" list="bullet" listStyle="circle-hollow-square" textAlign="left">
+          <ul>
+            <li>
+              <p><strong>权限</strong>：read_only 拒绝 → <span color="rgba(0, 48, 135, 1)" fontSize="12" fontFamily="JetBrains Mono">BadNotWritable</span></p>
+            </li>
+            <li>
+              <p><strong>范围</strong>：数值超限 → <span color="rgba(0, 48, 135, 1)" fontSize="12" fontFamily="JetBrains Mono">BadOutOfRange</span></p>
+            </li>
+            <li>
+              <p><strong>类型</strong>：类型不匹配 → <span color="rgba(0, 48, 135, 1)" fontSize="12" fontFamily="JetBrains Mono">BadTypeMismatch</span></p>
+            </li>
+            <li>
+              <p><span color="rgba(0, 48, 135, 1)" fontSize="12" fontFamily="JetBrains Mono">PointError</span> → <span color="rgba(0, 48, 135, 1)" fontSize="12" fontFamily="JetBrains Mono">StatusCode</span> 映射，统一返回标准错误码</p>
+            </li>
+          </ul>
+        </content>
+      </shape>
+      <line id="bNH" startX="480.00000000000006" startY="136" endX="480.0000000000001" endY="428.0017123237465">
+        <border color="rgba(212, 229, 247, 1)" width="1"/>
+      </line>
+      <shape width="400" height="30" topLeftX="500" topLeftY="136" type="text" id="bNJ">
+        <content fontSize="16" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="true">
+          <p>客户端 client.rs + reliability.rs</p>
+        </content>
+      </shape>
+      <shape width="420" height="252" topLeftX="500" topLeftY="178" type="text" id="bNK">
+        <content fontSize="14" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" lineSpacing="multiple:1.42" list="bullet" listStyle="circle-hollow-square" textAlign="left">
+          <ul>
+            <li>
+              <p><span color="rgba(0, 48, 135, 1)" fontSize="12" fontFamily="JetBrains Mono">AsyncClient</span> 主循环 + tokio <span color="rgba(0, 48, 135, 1)" fontSize="12" fontFamily="JetBrains Mono">LocalSet</span></p>
+            </li>
+            <li>
+              <p>心跳 3s / 超时 2s / 连续失败 2 次判断连</p>
+            </li>
+            <li>
+              <p>断线 3s 后自动重连</p>
+            </li>
+            <li>
+              <p><span color="rgba(0, 48, 135, 1)" fontSize="12" fontFamily="JetBrains Mono">client_api</span>：browse / read / write / <span color="rgba(0, 48, 135, 1)" fontSize="12" fontFamily="JetBrains Mono">subscribe_forever</span></p>
+            </li>
+            <li>
+              <p>订阅更新转发给 TUI 实时刷新</p>
+            </li>
+          </ul>
+        </content>
+      </shape>
+    </data>
+    <note id="bNM">
+      <content>
+        <p>这一页对照讲服务端和客户端两个侧面的实现要点。</p>
+        <p>服务端通过 DataSource 回调接入，写入要过权限、范围、类型三层校验，错误统一映射成标准 StatusCode。</p>
+        <p>客户端是异步主循环，带心跳和自动重连，断线能自己恢复。</p>
+        <p>client_api 把常用的浏览、读写、订阅封装成可复用 API，TUI 直接调它。</p>
+      </content>
+    </note>
+  </slide>
+  <slide id="pOp">
+    <style>
+      <fill id="fOp">
+        <fillColor color="rgba(255, 255, 255, 1)"/>
+      </fill>
+    </style>
+    <data>
+      <shape width="500" height="26" topLeftX="60" topLeftY="34" type="text" id="bav">
+        <content textType="caption" fontSize="12" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)">
+          <p>opcua-lab 工程实现 · 02</p>
+        </content>
+      </shape>
+      <shape width="840" height="56" topLeftX="60" topLeftY="60" type="text" id="bam">
+        <content textType="headline" fontSize="30" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="true">
+          <p>验证矩阵：UaExpert 交叉验证 + 写入测试</p>
+        </content>
+      </shape>
+      <table id="baI" width="840" height="224" topLeftX="60" topLeftY="136">
+        <colgroup>
+          <col span="1" width="300"/>
+          <col span="1" width="540"/>
+        </colgroup>
+        <tr height="44">
+          <td id="baP">
+            <fill>
+              <fillColor color="rgba(0, 48, 135, 1)"/>
+            </fill>
+            <content fontSize="13" fontFamily="思源黑体" color="rgba(255, 255, 255, 1)" bold="true" textAlign="left">
+              <p>外部写入</p>
+            </content>
+          </td>
+          <td id="baB">
+            <fill>
+              <fillColor color="rgba(0, 48, 135, 1)"/>
+            </fill>
+            <content fontSize="13" fontFamily="思源黑体" color="rgba(255, 255, 255, 1)" bold="true" textAlign="left">
+              <p>预期结果</p>
+            </content>
+          </td>
+        </tr>
+        <tr height="36">
+          <td id="baw">
+            <content fontSize="13" fontFamily="思源黑体" textAlign="left">
+              <p>Temperature = 35.0</p>
+            </content>
+          </td>
+          <td id="bab">
+            <content fontSize="13" fontFamily="思源黑体" textAlign="left">
+              <p>成功，读取返回 35.0</p>
+            </content>
+          </td>
+        </tr>
+        <tr height="36">
+          <td id="baU">
+            <content fontSize="13" fontFamily="思源黑体" textAlign="left">
+              <p>Temperature = 50.0</p>
+            </content>
+          </td>
+          <td id="ban">
+            <content fontSize="13" fontFamily="思源黑体" textAlign="left">
+              <p>拒绝，<span color="rgba(0, 48, 135, 1)" fontSize="12" fontFamily="JetBrains Mono">BadOutOfRange</span></p>
+            </content>
+          </td>
+        </tr>
+        <tr height="36">
+          <td id="bap">
+            <content fontSize="13" fontFamily="思源黑体" textAlign="left">
+              <p>Pressure = 1.5</p>
+            </content>
+          </td>
+          <td id="bac">
+            <content fontSize="13" fontFamily="思源黑体" textAlign="left">
+              <p>拒绝，<span color="rgba(0, 48, 135, 1)" fontSize="12" fontFamily="JetBrains Mono">BadNotWritable</span>（只读）</p>
+            </content>
+          </td>
+        </tr>
+        <tr height="36">
+          <td id="bas">
+            <content fontSize="13" fontFamily="思源黑体" textAlign="left">
+              <p>ValveOpening = 75.0</p>
+            </content>
+          </td>
+          <td id="baQ">
+            <content fontSize="13" fontFamily="思源黑体" textAlign="left">
+              <p>成功</p>
+            </content>
+          </td>
+        </tr>
+        <tr height="36">
+          <td id="baj">
+            <content fontSize="13" fontFamily="思源黑体" textAlign="left">
+              <p>ValveOpening = 150.0</p>
+            </content>
+          </td>
+          <td id="baz">
+            <content fontSize="13" fontFamily="思源黑体" textAlign="left">
+              <p>拒绝，<span color="rgba(0, 48, 135, 1)" fontSize="12" fontFamily="JetBrains Mono">BadOutOfRange</span></p>
+            </content>
+          </td>
+        </tr>
+      </table>
+      <line id="baY" startX="60" startY="392" endX="900.0005952378843" endY="392">
+        <border color="rgba(212, 229, 247, 1)" width="1"/>
+      </line>
+      <shape width="840" height="40" topLeftX="60" topLeftY="406" type="text" id="baZ">
+        <content fontSize="15" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)">
+          <p>关键：用 <strong>UaExpert</strong> 连接自建 Server 交叉验证，确认兼容主流 UA 客户端，不只自测自通。</p>
+        </content>
+      </shape>
+      <shape width="840" height="36" topLeftX="60" topLeftY="448" type="text" id="baT">
+        <content fontSize="14" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)">
+          <p>运行：<span color="rgba(0, 48, 135, 1)" fontSize="12" fontFamily="JetBrains Mono">cargo run -p opcua-server</span> · <span color="rgba(0, 48, 135, 1)" fontSize="12" fontFamily="JetBrains Mono">cargo run -p opcua-client</span> · <span color="rgba(0, 48, 135, 1)" fontSize="12" fontFamily="JetBrains Mono">cargo test -p comm-core</span></p>
+        </content>
+      </shape>
+    </data>
+    <note id="baL">
+      <content>
+        <p>验证分两部分：单元测试和交叉验证。</p>
+        <p>写入矩阵覆盖了成功、只读拒绝、超范围拒绝几种典型情况。</p>
+        <p>最关键是交叉验证：拿 UaExpert 去连我们写的服务端，能连上、能浏览读写订阅，说明协议实现是标准的。</p>
+        <p>只用自己的客户端测自己不够，因为两端可能犯同样的错误。</p>
+      </content>
+    </note>
+  </slide>
+  <slide id="pOx">
+    <style>
+      <fill id="fOx">
+        <fillColor color="rgba(255, 255, 255, 1)"/>
+      </fill>
+    </style>
+    <data>
+      <shape width="500" height="26" topLeftX="60" topLeftY="34" type="text" id="baG">
+        <content textType="caption" fontSize="12" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)">
+          <p>opcua-lab 工程实现 · 02</p>
+        </content>
+      </shape>
+      <shape width="840" height="56" topLeftX="60" topLeftY="60" type="text" id="bar">
+        <content textType="headline" fontSize="30" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="true">
+          <p>已知局限与下一步</p>
+        </content>
+      </shape>
+      <shape width="400" height="30" topLeftX="60" topLeftY="136" type="text" id="bao">
+        <content fontSize="16" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="true">
+          <p>当前已知局限</p>
+        </content>
+      </shape>
+      <shape width="420" height="250" topLeftX="60" topLeftY="178" type="text" id="baS">
+        <content fontSize="14" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" lineSpacing="multiple:1.42" list="bullet" listStyle="circle-hollow-square" textAlign="left">
+          <ul>
+            <li>
+              <p>命名空间索引写死 <span color="rgba(0, 48, 135, 1)" fontSize="12" fontFamily="JetBrains Mono">ns=2</span>，应动态查 NamespaceArray</p>
+            </li>
+            <li>
+              <p><span color="rgba(0, 48, 135, 1)" fontSize="12" fontFamily="JetBrains Mono">limits</span> 与 <span color="rgba(0, 48, 135, 1)" fontSize="12" fontFamily="JetBrains Mono">simulation</span> 未分离</p>
+            </li>
+            <li>
+              <p>当前仅支持 Double 变量</p>
+            </li>
+            <li>
+              <p>未暴露真实连接数 / 会话统计</p>
+            </li>
+          </ul>
+        </content>
+      </shape>
+      <line id="baO" startX="480.00000000000006" startY="136" endX="480.0000000000001" endY="428.0017123237465">
+        <border color="rgba(212, 229, 247, 1)" width="1"/>
+      </line>
+      <shape width="400" height="30" topLeftX="500" topLeftY="136" type="text" id="bak">
+        <content fontSize="16" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="true">
+          <p>下一步方向</p>
+        </content>
+      </shape>
+      <shape width="420" height="250" topLeftX="500" topLeftY="178" type="text" id="baq">
+        <content fontSize="14" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" lineSpacing="multiple:1.42" list="bullet" listStyle="circle-hollow-square" textAlign="left">
+          <ul>
+            <li>
+              <p>扩展类型：Boolean / Int32 / Int64 / String</p>
+            </li>
+            <li>
+              <p>命名空间 URI 动态解析，去掉写死索引</p>
+            </li>
+            <li>
+              <p>历史数据访问 HistoryRead</p>
+            </li>
+            <li>
+              <p>写入来源、权限审计</p>
+            </li>
+            <li>
+              <p>服务端生命周期事件与连接统计接口</p>
+            </li>
+          </ul>
+        </content>
+      </shape>
+    </data>
+    <note id="bai">
+      <content>
+        <p>最后诚实交代当前项目的边界，避免过度包装。</p>
+        <p>最大的两个问题：命名空间索引写死了，安全限制和仿真区间混在一起。</p>
+        <p>下一步优先做多类型支持和命名空间动态解析，再考虑历史访问。</p>
+        <p>这份材料到此结束，后续按这些方向继续迭代。</p>
+      </content>
+    </note>
+  </slide>
+</presentation>

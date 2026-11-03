@@ -1,0 +1,31 @@
+<slide xmlns="https://www.larkoffice.com/sml/2.0">
+  <style>
+    <fill>
+      <fillColor color="rgb(0,48,135)"/>
+    </fill>
+  </style>
+  <data>
+    <shape type="text" topLeftX="80" topLeftY="150" width="800" height="120">
+      <content textType="headline" fontSize="68" color="rgba(255,255,255,1)">
+        <p>01</p>
+      </content>
+    </shape>
+    <shape type="text" topLeftX="80" topLeftY="300" width="800" height="80">
+      <content textType="headline" fontSize="38" color="rgba(255,255,255,1)">
+        <p>OPC UA 协议认知</p>
+      </content>
+    </shape>
+    <shape type="text" topLeftX="80" topLeftY="392" width="700" height="50">
+      <content textType="body" fontSize="19" color="rgba(212,229,247,1)">
+        <p>统一架构：对象模型 + 服务 + 传输与安全机制</p>
+      </content>
+    </shape>
+  </data>
+  <note>
+    <content textType="body">
+      <p>先花几分钟建立协议的整体认知，这一节不涉及我们的代码。</p>
+      <p>OPC UA 的精髓是：用一套标准化的对象模型描述数据，用一套服务读写它们，再用统一的传输与安全机制保证互通。</p>
+      <p>这一节会讲清楚四个核心概念：地址空间、端点、服务、订阅。</p>
+    </content>
+  </note>
+</slide>

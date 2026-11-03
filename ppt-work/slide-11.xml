@@ -1,0 +1,74 @@
+<slide xmlns="https://www.larkoffice.com/sml/2.0">
+  <style>
+    <fill>
+      <fillColor color="rgb(255,255,255)"/>
+    </fill>
+  </style>
+  <data>
+    <shape type="text" topLeftX="60" topLeftY="34" width="500" height="26">
+      <content textType="caption" fontSize="12" color="rgba(71,85,101,1)">
+        <p>opcua-lab 工程实现 · 02</p>
+      </content>
+    </shape>
+    <shape type="text" topLeftX="60" topLeftY="60" width="840" height="56">
+      <content textType="headline" fontSize="30" color="rgba(0,28,84,1)">
+        <p>PointStore：值 + 质量 + 修订号 + 事件</p>
+      </content>
+    </shape>
+
+    <shape type="text" topLeftX="80" topLeftY="136" width="360" height="28">
+      <content textType="body" fontSize="15" bold="true" color="rgba(0,28,84,1)">
+        <p>PointState 结构</p>
+      </content>
+    </shape>
+    <shape type="rect" topLeftX="80" topLeftY="172" width="360" height="220" presetHandlers="6">
+      <fill><fillColor color="rgb(255,255,255)"/></fill>
+      <border color="rgb(0,48,135)" width="2"/>
+    </shape>
+    <shape type="text" topLeftX="100" topLeftY="190" width="340" height="32">
+      <content textType="body" fontSize="15" bold="true" color="rgba(0,28,84,1)">
+        <p>PointStore（Arc + RwLock + broadcast）</p>
+      </content>
+    </shape>
+    <line startX="100" startY="226" endX="420" endY="226">
+      <border color="rgb(212,229,247)" width="1"/>
+    </line>
+    <shape type="text" topLeftX="104" topLeftY="240" width="320" height="140">
+      <content textType="body" fontSize="14" color="rgba(71,85,101,1)" textAlign="left" lineSpacing="multiple:1.45">
+        <p>每个点位 PointState：</p>
+        <p>· value：数值类型</p>
+        <p>· quality：质量码</p>
+        <p>· timestamp：时间戳</p>
+        <p>· revision：修订号 u64</p>
+      </content>
+    </shape>
+
+    <line startX="460" startY="140" endX="460" endY="428">
+      <border color="rgb(212,229,247)" width="1"/>
+    </line>
+
+    <shape type="text" topLeftX="490" topLeftY="136" width="410" height="30">
+      <content textType="body" fontSize="15" bold="true" color="rgba(0,28,84,1)">
+        <p>为什么这样设计</p>
+      </content>
+    </shape>
+    <shape type="text" topLeftX="490" topLeftY="176" width="420" height="252">
+      <content textType="body" fontSize="14" color="rgba(71,85,101,1)" textAlign="left" lineSpacing="multiple:1.4">
+        <ul>
+          <li><p><strong>并发安全</strong>：<span fontFamily="JetBrains Mono" fontSize="12" color="rgba(0,48,135,1)">Arc&lt;RwLock&gt;</span> 支撑多点位并发读写</p></li>
+          <li><p><strong>变化通知</strong>：tokio <span fontFamily="JetBrains Mono" fontSize="12" color="rgba(0,48,135,1)">broadcast</span> 发布 RuntimeEvent</p></li>
+          <li><p><strong>质量码优先</strong>：断线时值可能是 0，但质量是 Bad，业务据此判断</p></li>
+          <li><p><strong>修订号</strong>：每次成功更新递增，支持增量同步与校验</p></li>
+        </ul>
+      </content>
+    </shape>
+  </data>
+  <note>
+    <content textType="body">
+      <p>PointStore 是整个数据层的核心。</p>
+      <p>它用 Arc 和 RwLock 保证并发安全，用 broadcast channel 广播点位变化。</p>
+      <p>每个点位除了值，还带质量码、时间戳和修订号，这是工业数据的基本素养。</p>
+      <p>判断数据要优先看质量码而不是只看数值，这一点贯穿整个设计。</p>
+    </content>
+  </note>
+</slide>

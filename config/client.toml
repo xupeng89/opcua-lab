@@ -1,0 +1,16 @@
+[application]
+name = "DTSP Communication Client"
+config_version = 1
+
+[[connections]]
+id = "opcua-client-main"
+protocol = "opcua"
+role = "client"
+enabled = true
+
+[connections.opcua]
+endpoint = "opc.tcp://127.0.0.1:8840"
+application_uri = "urn:dtsp:opcua:client"
+namespace_uri = "urn:dtsp:opcua:lab"
+security_policy = "None"
+security_mode = "None"

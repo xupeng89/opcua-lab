@@ -1,0 +1,31 @@
+[application]
+name = "DTSP Communication Server"
+config_version = 1
+
+[[connections]]
+id = "opcua-main"
+protocol = "opcua"
+role = "server"
+enabled = true
+
+[connections.opcua]
+endpoint = "opc.tcp://127.0.0.1:8840"
+application_uri = "urn:dtsp:opcua:server"
+namespace_uri = "urn:dtsp:opcua:lab"
+security_policy = "None"
+security_mode = "None"
+
+[[connections]]
+id = "mqtt-publisher"
+protocol = "mqtt"
+role = "publisher"
+enabled = false
+
+[connections.mqtt]
+broker = "127.0.0.1"
+port = 1883
+client_id = "dtsp-server"
+keep_alive_secs = 30
+topic_prefix = "dtsp/process"
+qos = 1
+retain = false

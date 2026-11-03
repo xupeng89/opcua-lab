@@ -1,0 +1,110 @@
+<slide xmlns="https://www.larkoffice.com/sml/2.0">
+  <style>
+    <fill>
+      <fillColor color="rgb(255,255,255)"/>
+    </fill>
+  </style>
+  <data>
+    <shape type="text" topLeftX="60" topLeftY="34" width="500" height="26">
+      <content textType="caption" fontSize="12" color="rgba(71,85,101,1)">
+        <p>opcua-lab 工程实现 · 02</p>
+      </content>
+    </shape>
+    <shape type="text" topLeftX="60" topLeftY="60" width="840" height="56">
+      <content textType="headline" fontSize="30" color="rgba(0,28,84,1)">
+        <p>四层依赖：配置 → 核心 → 通信 → TUI</p>
+      </content>
+    </shape>
+
+    <line startX="26" startY="430" endX="26" endY="132">
+      <border color="rgb(0,112,186)" width="2"/>
+      <startArrow type="solid-triangle"/>
+    </line>
+    <shape type="text" topLeftX="8" topLeftY="470" width="60" height="40">
+      <content textType="caption" fontSize="10" color="rgba(71,85,101,1)" textAlign="center"><p>依赖自底向上</p></content>
+    </shape>
+
+    <shape type="rect" topLeftX="80" topLeftY="120" width="800" height="56" presetHandlers="4">
+      <fill><fillColor color="rgb(255,255,255)"/></fill>
+      <border color="rgb(0,112,186)" width="2"/>
+    </shape>
+    <shape type="text" topLeftX="100" topLeftY="132" width="180" height="30">
+      <content textType="body" fontSize="16" bold="true" color="rgba(0,28,84,1)"><p>入口层 (bin)</p></content>
+    </shape>
+    <shape type="text" topLeftX="290" topLeftY="136" width="570" height="28">
+      <content textType="body" fontSize="13" color="rgba(71,85,101,1)" textAlign="left"><p>opcua-server · opcua-client · apps/opcua-client-tui · apps/opcua-server-tui</p></content>
+    </shape>
+
+    <line startX="480" startY="176" endX="480" endY="204">
+      <border color="rgb(0,112,186)" width="2"/>
+      <endArrow type="solid-triangle"/>
+    </line>
+
+    <shape type="rect" topLeftX="80" topLeftY="204" width="800" height="56" presetHandlers="4">
+      <fill><fillColor color="rgb(212,229,247)"/></fill>
+    </shape>
+    <shape type="text" topLeftX="100" topLeftY="216" width="180" height="30">
+      <content textType="body" fontSize="16" bold="true" color="rgba(0,28,84,1)"><p>TUI 层 comm-tui</p></content>
+    </shape>
+    <shape type="text" topLeftX="290" topLeftY="220" width="570" height="28">
+      <content textType="body" fontSize="13" color="rgba(71,85,101,1)" textAlign="left"><p>runtime / view / state / input / tree / terminal（Ratatui）</p></content>
+    </shape>
+
+    <line startX="480" startY="260" endX="480" endY="288">
+      <border color="rgb(0,112,186)" width="2"/>
+      <endArrow type="solid-triangle"/>
+    </line>
+
+    <shape type="rect" topLeftX="80" topLeftY="288" width="800" height="56" presetHandlers="4">
+      <fill><fillColor color="rgb(0,48,135)"/></fill>
+    </shape>
+    <shape type="text" topLeftX="100" topLeftY="300" width="220" height="30">
+      <content textType="body" fontSize="16" bold="true" color="rgba(255,255,255,1)"><p>通信层 comm-opcua</p></content>
+    </shape>
+    <shape type="text" topLeftX="320" topLeftY="304" width="540" height="28">
+      <content textType="body" fontSize="13" color="rgba(212,229,247,1)" textAlign="left"><p>server / data_source / client / client_api / reliability（open62541）</p></content>
+    </shape>
+
+    <line startX="480" startY="344" endX="480" endY="372">
+      <border color="rgb(0,112,186)" width="2"/>
+      <endArrow type="solid-triangle"/>
+    </line>
+
+    <shape type="rect" topLeftX="80" topLeftY="372" width="800" height="64" presetHandlers="4">
+      <fill><fillColor color="rgb(255,255,255)"/></fill>
+      <border color="rgb(0,112,186)" width="2"/>
+    </shape>
+    <shape type="text" topLeftX="100" topLeftY="386" width="200" height="28">
+      <content textType="body" fontSize="16" bold="true" color="rgba(0,28,84,1)"><p>底座</p></content>
+    </shape>
+    <line startX="330" startY="380" endX="330" endY="428">
+      <border color="rgb(0,112,186)" width="1"/>
+    </line>
+    <shape type="text" topLeftX="348" topLeftY="384" width="260" height="26">
+      <content textType="body" fontSize="14" bold="true" color="rgba(0,28,84,1)"><p>comm-config</p></content>
+    </shape>
+    <shape type="text" topLeftX="348" topLeftY="410" width="260" height="20">
+      <content textType="caption" fontSize="11" color="rgba(71,85,101,1)"><p>model · loader · validator · points.toml</p></content>
+    </shape>
+    <shape type="text" topLeftX="600" topLeftY="384" width="260" height="26">
+      <content textType="body" fontSize="14" bold="true" color="rgba(0,28,84,1)"><p>comm-core</p></content>
+    </shape>
+    <shape type="text" topLeftX="600" topLeftY="410" width="260" height="20">
+      <content textType="caption" fontSize="11" color="rgba(71,85,101,1)"><p>point · store · error · PointEvent</p></content>
+    </shape>
+
+    <shape type="text" topLeftX="80" topLeftY="458" width="800" height="34">
+      <content textType="body" fontSize="14" color="rgba(71,85,101,1)">
+        <p>Endpoint：<span fontFamily="JetBrains Mono" fontSize="12" color="rgba(0,48,135,1)">opc.tcp://127.0.0.1:8840</span> · 安全 None · 业务命名空间 ns=2</p>
+      </content>
+    </shape>
+  </data>
+  <note>
+    <content textType="body">
+      <p>这一页是项目的架构分层总览，之后每页都会回到这张图上定位。</p>
+      <p>底层是配置和核心数据层，中层是 OPC UA 通信层，上层是 TUI 和入口。</p>
+      <p>依赖方向是自底向上的：上层 crate 依赖下层。</p>
+      <p>通信层是我们实现协议的地方，也是全项目最关键的一层。</p>
+    </content>
+  </note>
+</slide>

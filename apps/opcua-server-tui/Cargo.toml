@@ -1,0 +1,8 @@
+[package]
+name = "opcua-server-tui"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+anyhow.workspace = true
+tokio = { workspace = true }
+comm-tui = { path = "../../crates/comm-tui" }

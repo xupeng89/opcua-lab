@@ -1,0 +1,13 @@
+[package]
+name = "comm-opcua"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow.workspace = true
+open62541.workspace = true
+open62541-sys.workspace = true
+comm-config = { path = "../comm-config" }
+comm-core = { path = "../comm-core" }
+tokio = { workspace = true }
+futures-util = "0.3"

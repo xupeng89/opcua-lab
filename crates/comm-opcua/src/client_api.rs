@@ -1,0 +1,367 @@
+use anyhow::{Context, Result};
+use open62541::{AsyncClient, ua};
+use std::collections::{HashMap, HashSet};
+
+use tokio::sync::mpsc;
+
+// 连接及可用性检查：创建 Client 后读取标准 NamespaceArray 节点。
+pub async fn connect_checked(endpoint: &str, timeout: std::time::Duration) -> Result<AsyncClient> {
+    let client = AsyncClient::new(endpoint)?;
+    let node = ua::NodeId::numeric(0, 2255);
+    tokio::time::timeout(timeout, client.read_value(&node)).await??;
+    Ok(client)
+}
+
+pub async fn resolve_namespace(client: &AsyncClient, uri: &str) -> Result<u16> {
+    let value = client.read_value(&ua::NodeId::numeric(0, 2255)).await?;
+    let variant = value.value().context("NamespaceArray 没有 Value")?;
+    let names = variant
+        .to_array::<ua::String>()
+        .context("NamespaceArray 不是 String 数组")?;
+    let index = names
+        .iter()
+        .position(|name| name.as_str() == Some(uri))
+        .with_context(|| format!("找不到 Namespace URI: {uri}"))?;
+    Ok(u16::try_from(index)?)
+}
+
+#[derive(Debug, Clone)]
+pub struct BrowseNode {
+    pub node_id: ua::NodeId,
+    pub browse_name: String,
+    pub node_class: ua::NodeClass,
+    pub data_type: Option<ua::NodeId>,
+    pub children: Vec<BrowseNode>,
+    pub access_level: Option<u8>,
+    pub user_access_level: Option<u8>,
+    pub value_rank: Option<i32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PointUpdate {
+    pub point_id: String,
+    pub value: Option<String>,
+    pub status: String,
+}
+
+pub fn variant_to_string(variant: &ua::Variant) -> String {
+    if let Some(v) = variant.to_scalar::<ua::Boolean>() {
+        return v.value().to_string();
+    }
+    if let Some(v) = variant.to_scalar::<ua::Int32>() {
+        return v.value().to_string();
+    }
+    if let Some(v) = variant.to_scalar::<ua::Int64>() {
+        return v.value().to_string();
+    }
+    if let Some(v) = variant.to_scalar::<ua::Double>() {
+        return format!("{:.3}", v.value());
+    }
+    if let Some(v) = variant.to_scalar::<ua::String>() {
+        return v.as_str().unwrap_or("<invalid UTF-8>").to_owned();
+    }
+    format!("{variant:?}")
+}
+
+pub fn parse_write_variant(data_type: &ua::NodeId, input: &str) -> Result<ua::Variant> {
+    Ok(match data_type_name(data_type) {
+        "Boolean" => ua::Variant::scalar(ua::Boolean::new(input.parse::<bool>()?)),
+        "Int32" => ua::Variant::scalar(ua::Int32::new(input.parse::<i32>()?)),
+        "Int64" => ua::Variant::scalar(ua::Int64::new(input.parse::<i64>()?)),
+        "Double" => {
+            let value = input.parse::<f64>()?;
+            anyhow::ensure!(value.is_finite(), "不能写入 NaN/Infinity");
+            ua::Variant::scalar(ua::Double::new(value))
+        }
+        "String" => ua::Variant::scalar(ua::String::new(input)?),
+        other => anyhow::bail!("暂不支持写入类型: {other}"),
+    })
+}
+
+pub async fn write_typed_value(
+    client: &AsyncClient,
+    node_id: &ua::NodeId,
+    input: &str,
+) -> Result<()> {
+    let access = read_user_access_level(client, node_id).await?;
+    anyhow::ensure!(access & 0x02 != 0, "当前用户没有写权限");
+    let rank = read_value_rank(client, node_id).await?;
+    anyhow::ensure!(rank == -1, "仅支持标量写入，ValueRank={rank}");
+    let data_type = read_data_type(client, node_id).await?;
+    let data_value = ua::DataValue::new(parse_write_variant(&data_type, input)?);
+    client.write_value(node_id, &data_value).await?;
+    Ok(())
+}
+
+pub async fn read_typed_value(client: &AsyncClient, node_id: &ua::NodeId) -> Result<String> {
+    let value = client.read_value(node_id).await?;
+    let variant = value.value().context("节点 Value 为空")?;
+    Ok(variant_to_string(variant))
+}
+
+// 在 LocalSet 中调用；持续保持 Subscription 存活直到 future 被取消。
+// 通过 mpsc 向 CLI / Ratatui / 其他上层应用发送结构化事件。
+pub async fn subscribe_forever(
+    client: &AsyncClient,
+    points: &[(String, ua::NodeId)],
+    tx: mpsc::UnboundedSender<PointUpdate>,
+) -> Result<()> {
+    let subscription = client.create_subscription().await?;
+    for (name, node_id) in points {
+        let monitored_item = subscription.create_monitored_item(node_id).await?;
+        let name = name.clone();
+        let tx = tx.clone();
+        tokio::task::spawn_local(async move {
+            let mut stream = monitored_item;
+            while let Some(data_value) = stream.next().await {
+                let update = PointUpdate {
+                    point_id: name.clone(),
+                    value: data_value.value().map(variant_to_string),
+                    status: format!("{:?}", data_value.status()),
+                };
+                if tx.send(update).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    // subscription 必须一直存活，否则订阅可能被取消。
+    std::future::pending::<()>().await;
+    #[allow(unreachable_code)]
+    Ok(())
+}
+
+pub async fn browse_objects(client: &AsyncClient, ns: u16) -> Result<HashMap<String, ua::NodeId>> {
+    // OPC UA 标准 ObjectsFolder：ns=0;i=85
+    let objects_node = ua::NodeId::numeric(0, 85);
+
+    let references = browse_all(client, &objects_node).await?;
+
+    // 从 ObjectsFolder 的 Browse 结果中查找 Process
+    let process_reference = references
+        .iter()
+        .find(|reference| reference.browse_name().to_string() == format!("{ns}:Process"))
+        .context("ObjectsFolder 下未找到 Process 对象")?;
+
+    // 确保节点属于当前 Server
+    if process_reference.node_id().server_index() != 0
+        || !process_reference.node_id().namespace_uri().is_null()
+    {
+        anyhow::bail!("Process 指向远程节点或使用 Namespace URI，暂不支持");
+    }
+
+    // 从 ExpandedNodeId 获取 NodeId
+    let process_node = process_reference.node_id().node_id().clone();
+
+    let children = browse_all(client, &process_node).await?;
+
+    let mut discovered_nodes = HashMap::new();
+    for child in &children {
+        // 只处理本地 Server 的节点
+        if child.node_id().server_index() != 0 || !child.node_id().namespace_uri().is_null() {
+            continue;
+        }
+
+        // 当前实验的变量 BrowseName 使用 ns:名称
+        let browse_name = child.browse_name().to_string();
+        let prefix = format!("{ns}:");
+
+        if let Some(name) = browse_name.strip_prefix(&prefix) {
+            discovered_nodes.insert(name.to_string(), child.node_id().node_id().clone());
+        }
+    }
+
+    Ok(discovered_nodes)
+}
+
+async fn browse_all(
+    client: &AsyncClient,
+    node_id: &ua::NodeId,
+) -> Result<Vec<ua::ReferenceDescription>> {
+    let description = ua::BrowseDescription::default().with_node_id(node_id);
+
+    let (mut references, mut continuation_point) = client.browse(&description).await?;
+
+    while let Some(point) = continuation_point {
+        let mut results = client.browse_next(&[point]).await?;
+
+        let result = results.pop().context("BrowseNext 没有返回结果")?;
+
+        let (next_references, next_point) = result?;
+
+        references.extend(next_references);
+        continuation_point = next_point;
+    }
+
+    Ok(references)
+}
+
+pub async fn browse_tree(
+    client: &AsyncClient,
+    root: ua::NodeId,
+    namespace_index: u16,
+    max_depth: usize,
+) -> Result<Vec<BrowseNode>> {
+    // 保存待处理节点及其在树中的路径
+    let mut stack = vec![(root, Vec::<usize>::new(), 0usize)];
+    let mut roots = Vec::<BrowseNode>::new();
+    let mut visited = HashSet::new();
+
+    while let Some((node_id, parent_path, depth)) = stack.pop() {
+        if !visited.insert(node_id.clone()) {
+            continue;
+        }
+
+        if depth >= max_depth {
+            continue;
+        }
+
+        let references = browse_all(client, &node_id).await?;
+
+        // 找到当前父节点对应的 children
+        let mut children = &mut roots;
+
+        for &index in &parent_path {
+            children = &mut children[index].children;
+        }
+
+        let mut pending = Vec::new();
+
+        for reference in references {
+            let expanded = reference.node_id();
+
+            if expanded.server_index() != 0 || !expanded.namespace_uri().is_null() {
+                continue;
+            }
+
+            let child_id = expanded.node_id().clone();
+
+            if child_id.namespace_index() != namespace_index {
+                continue;
+            }
+
+            let node_class = reference.node_class().clone();
+
+            let index = children.len();
+
+            let data_type = if node_class == ua::NodeClass::VARIABLE {
+                Some(read_data_type(client, &child_id).await?)
+            } else {
+                None
+            };
+
+            let access_level = if node_class == ua::NodeClass::VARIABLE {
+                Some(read_access_level(client, &child_id).await?)
+            } else {
+                None
+            };
+            let user_access_level = if node_class == ua::NodeClass::VARIABLE {
+                Some(read_user_access_level(client, &child_id).await?)
+            } else {
+                None
+            };
+
+            let value_rank = if node_class == ua::NodeClass::VARIABLE {
+                Some(read_value_rank(client, &child_id).await?)
+            } else {
+                None
+            };
+            children.push(BrowseNode {
+                node_id: child_id.clone(),
+                browse_name: reference.browse_name().to_string(),
+                node_class: node_class.clone(),
+                data_type,
+                children: Vec::new(),
+                access_level,
+                user_access_level,
+                value_rank,
+            });
+
+            if node_class == ua::NodeClass::OBJECT {
+                let mut path = parent_path.clone();
+                path.push(index);
+
+                pending.push((child_id, path, depth + 1));
+            }
+        }
+
+        // 反向压栈，保持遍历顺序
+        stack.extend(pending.into_iter().rev());
+    }
+
+    Ok(roots)
+}
+
+pub async fn read_data_type(client: &AsyncClient, node_id: &ua::NodeId) -> Result<ua::NodeId> {
+    let result = client
+        .read_attribute(node_id, ua::AttributeId::DATATYPE_T)
+        .await?;
+
+    let variant = result.value().context("DataType 属性没有返回值")?;
+
+    let data_type = variant
+        .to_scalar::<ua::NodeId>()
+        .context("DataType 属性不是 NodeId 类型")?;
+
+    Ok(data_type.clone())
+}
+
+pub fn data_type_name(data_type: &ua::NodeId) -> &'static str {
+    match format!("{data_type:?}").as_str() {
+        "\"i=1\"" => "Boolean",
+        "\"i=2\"" => "SByte",
+        "\"i=3\"" => "Byte",
+        "\"i=4\"" => "Int16",
+        "\"i=5\"" => "UInt16",
+        "\"i=6\"" => "Int32",
+        "\"i=7\"" => "UInt32",
+        "\"i=8\"" => "Int64",
+        "\"i=9\"" => "UInt64",
+        "\"i=10\"" => "Float",
+        "\"i=11\"" => "Double",
+        "\"i=12\"" => "String",
+        _ => "Unknown",
+    }
+}
+
+pub async fn read_access_level(client: &AsyncClient, node_id: &ua::NodeId) -> Result<u8> {
+    let result = client
+        .read_attribute(node_id, ua::AttributeId::ACCESSLEVEL_T)
+        .await?;
+
+    let variant = result.value().context("AccessLevel 属性没有返回值")?;
+
+    let access_level = variant
+        .to_scalar::<ua::Byte>()
+        .context("AccessLevel 属性类型错误")?;
+
+    Ok(access_level.value())
+}
+
+pub async fn read_user_access_level(client: &AsyncClient, node_id: &ua::NodeId) -> Result<u8> {
+    let result = client
+        .read_attribute(node_id, ua::AttributeId::USERACCESSLEVEL_T)
+        .await?;
+
+    let variant = result.value().context("UserAccessLevel 属性没有返回值")?;
+
+    let level = variant
+        .to_scalar::<ua::Byte>()
+        .context("UserAccessLevel 类型错误")?;
+
+    Ok(level.value())
+}
+
+pub async fn read_value_rank(client: &AsyncClient, node_id: &ua::NodeId) -> Result<i32> {
+    let result = client
+        .read_attribute(node_id, ua::AttributeId::VALUERANK_T)
+        .await?;
+
+    let variant = result.value().context("ValueRank 属性没有返回值")?;
+
+    let rank = variant
+        .to_scalar::<ua::Int32>()
+        .context("ValueRank 类型错误")?;
+
+    Ok(rank.value())
+}
