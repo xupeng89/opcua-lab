@@ -9,19 +9,29 @@ pub struct AppConfig {
 }
 
 impl AppConfig {
-    /// 第一个启用的、指定角色的 OPC UA 连接配置。
-    pub fn enabled_opcua(&self, role: OpcuaRole) -> Option<&OpcuaConfig> {
+    /// 所有启用的、指定角色的 OPC UA 连接配置，返回 `(连接 ID, 配置)`。
+    pub fn enabled_opcua_connections(
+        &self,
+        role: OpcuaRole,
+    ) -> impl Iterator<Item = (&str, &OpcuaConfig)> {
         self.connections
             .iter()
-            .find_map(|connection| match connection {
+            .filter_map(move |connection| match connection {
                 ConnectionConfig::Opcua {
+                    id,
                     role: configured_role,
                     enabled: true,
                     opcua,
-                    ..
-                } if *configured_role == role => Some(opcua),
+                } if *configured_role == role => Some((id.as_str(), opcua)),
                 _ => None,
             })
+    }
+
+    /// 第一个启用的、指定角色的 OPC UA 连接配置。
+    pub fn enabled_opcua(&self, role: OpcuaRole) -> Option<&OpcuaConfig> {
+        self.enabled_opcua_connections(role)
+            .next()
+            .map(|(_, opcua)| opcua)
     }
 }
 
@@ -238,4 +248,59 @@ pub struct MqttConfig {
 pub struct ModbusConfig {
     pub bind: String,
     pub unit_id: u8,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn opcua_config(endpoint: &str) -> OpcuaConfig {
+        OpcuaConfig {
+            endpoint: endpoint.into(),
+            application_uri: "urn:test".into(),
+            namespace_uri: "urn:test:ns".into(),
+            security_policy: "None".into(),
+            security_mode: "None".into(),
+            subscription: None,
+            reliability: None,
+            security: None,
+        }
+    }
+
+    fn connection(id: &str, role: OpcuaRole, enabled: bool) -> ConnectionConfig {
+        ConnectionConfig::Opcua {
+            id: id.into(),
+            role,
+            enabled,
+            opcua: opcua_config("opc.tcp://127.0.0.1:4840"),
+        }
+    }
+
+    #[test]
+    fn enabled_opcua_connections_filters_role_and_enabled() {
+        let app = AppConfig {
+            application: ApplicationConfig {
+                name: "test".into(),
+                config_version: 1,
+            },
+            connections: vec![
+                connection("client-a", OpcuaRole::Client, true),
+                connection("client-disabled", OpcuaRole::Client, false),
+                connection("server", OpcuaRole::Server, true),
+                connection("client-b", OpcuaRole::Client, true),
+            ],
+        };
+
+        let ids: Vec<_> = app
+            .enabled_opcua_connections(OpcuaRole::Client)
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(ids, ["client-a", "client-b"]);
+        assert_eq!(
+            app.enabled_opcua(OpcuaRole::Client)
+                .map(|c| c.endpoint.as_str()),
+            Some("opc.tcp://127.0.0.1:4840")
+        );
+        assert!(app.enabled_opcua_connections(OpcuaRole::Server).count() == 1);
+    }
 }

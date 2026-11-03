@@ -6,19 +6,22 @@
 use anyhow::{Context, Result, bail};
 use comm_opcua::{
     client_api::{
-        connect_checked, read_typed_value, read_values, resolve_namespace, write_typed_value,
-        write_values,
+        SubscriptionOptions, connect_checked, read_typed_value, read_values, resolve_namespace,
+        write_typed_value, write_values,
     },
+    managed::{ConnectionEvent, ManagedConnection, run_managed_connection},
+    reliability::ReliabilitySettings,
     security::{SecurityMode, SecurityPolicy, SecuritySettings},
 };
 use open62541::{AsyncClient, ua};
 use std::{
+    collections::HashSet,
     net::TcpListener,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
-use tokio::time::timeout;
+use tokio::{sync::mpsc, task::LocalSet, time::timeout};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const WAIT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -63,6 +66,30 @@ display_name = "Pressure"
 data_type = "double"
 initial_value = 1.2
 access = "read_only"
+"#;
+
+/// 多连接测试点位：持续模拟更新，便于观察订阅是否仍在推送。
+const MANAGED_POINTS: &str = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "DTSP Process"
+
+[[points]]
+id = "Temperature"
+parent = "Process"
+browse_name = "Temperature"
+display_name = "Temperature"
+data_type = "double"
+initial_value = 25.0
+access = "read_write"
+
+[points.simulation]
+enabled = true
+interval_ms = 300
+mode = "increment"
+step = 0.5
+min = 25.0
+max = 40.0
 "#;
 
 /// 带角色规则的点位：Temperature 读写分离，Pressure 仅 operator 可读。
@@ -529,5 +556,122 @@ async fn batch_read_and_write_isolate_node_errors() -> Result<()> {
     disconnect(client).await;
     let _ = server.kill();
     let _ = server.wait();
+    Ok(())
+}
+
+fn managed_connection(id: &str, port: u16) -> ManagedConnection {
+    ManagedConnection {
+        id: id.into(),
+        endpoint: format!("opc.tcp://127.0.0.1:{port}"),
+        namespace_uri: "urn:dtsp:opcua:lab".into(),
+        subscription: SubscriptionOptions::default(),
+        reliability: ReliabilitySettings::default(),
+        security: SecuritySettings::default(),
+    }
+}
+
+async fn wait_for_event(
+    rx: &mut mpsc::UnboundedReceiver<ConnectionEvent>,
+    mut matches: impl FnMut(&ConnectionEvent) -> bool,
+) -> Result<ConnectionEvent> {
+    timeout(WAIT_TIMEOUT, async {
+        while let Some(event) = rx.recv().await {
+            if matches(&event) {
+                return Some(event);
+            }
+        }
+        None
+    })
+    .await
+    .context("等待连接事件超时")?
+    .context("连接事件通道已关闭")
+}
+
+#[tokio::test]
+async fn managed_connections_are_independent() -> Result<()> {
+    let port_a = free_port()?;
+    let port_b = free_port()?;
+    let config_a = TempConfig::write(
+        port_a,
+        &server_config(port_a, "None", "None", ""),
+        MANAGED_POINTS,
+    )?;
+    let config_b = TempConfig::write(
+        port_b,
+        &server_config(port_b, "None", "None", ""),
+        MANAGED_POINTS,
+    )?;
+
+    let mut server_a = spawn_server(&config_a.0)?;
+    let mut server_b = spawn_server(&config_b.0)?;
+    let server_a_id = "conn-a";
+    let server_b_id = "conn-b";
+
+    let local = LocalSet::new();
+    local
+        .run_until(async {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            for (id, port) in [(server_a_id, port_a), (server_b_id, port_b)] {
+                tokio::task::spawn_local(run_managed_connection(
+                    managed_connection(id, port),
+                    tx.clone(),
+                ));
+            }
+            drop(tx);
+
+            // 两个连接都建立。
+            let mut connected = HashSet::new();
+            timeout(WAIT_TIMEOUT, async {
+                while connected.len() < 2 {
+                    if let Some(ConnectionEvent::Connected { connection_id }) = rx.recv().await {
+                        connected.insert(connection_id);
+                    }
+                }
+            })
+            .await
+            .context("等待两个连接建立超时")?;
+            assert_eq!(connected.len(), 2);
+
+            // 两个连接都在推送订阅数据。
+            for id in [server_a_id, server_b_id] {
+                wait_for_event(&mut rx, |event| {
+                    matches!(
+                        event,
+                        ConnectionEvent::PointUpdate { connection_id, .. }
+                            if connection_id == id
+                    )
+                })
+                .await?;
+            }
+
+            // 停掉 A：应收到 A 的断线事件。
+            server_a.kill().context("停止 server A 失败")?;
+            server_a.wait().context("等待 server A 退出失败")?;
+            wait_for_event(&mut rx, |event| {
+                matches!(
+                    event,
+                    ConnectionEvent::Disconnected { connection_id, .. }
+                        if connection_id == server_a_id
+                )
+            })
+            .await?;
+
+            // 清掉断线后积压的事件，确认 B 仍在持续推送。
+            while rx.try_recv().is_ok() {}
+            wait_for_event(&mut rx, |event| {
+                matches!(
+                    event,
+                    ConnectionEvent::PointUpdate { connection_id, .. }
+                        if connection_id == server_b_id
+                )
+            })
+            .await?;
+
+            Ok::<(), anyhow::Error>(())
+        })
+        .await?;
+
+    let _ = server_b.kill();
+    let _ = server_b.wait();
     Ok(())
 }
