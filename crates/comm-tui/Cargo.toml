@@ -8,6 +8,7 @@ open62541.workspace = true
 tokio = { workspace = true }
 
 comm-opcua = { path = "../comm-opcua" }
+comm-core = { path = "../comm-core" }
 
 ratatui = "0.29"
 crossterm = "0.28"

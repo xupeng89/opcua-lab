@@ -8,6 +8,23 @@ pub struct AppConfig {
     pub connections: Vec<ConnectionConfig>,
 }
 
+impl AppConfig {
+    /// 第一个启用的、指定角色的 OPC UA 连接配置。
+    pub fn enabled_opcua(&self, role: OpcuaRole) -> Option<&OpcuaConfig> {
+        self.connections
+            .iter()
+            .find_map(|connection| match connection {
+                ConnectionConfig::Opcua {
+                    role: configured_role,
+                    enabled: true,
+                    opcua,
+                    ..
+                } if *configured_role == role => Some(opcua),
+                _ => None,
+            })
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApplicationConfig {
@@ -54,7 +71,7 @@ impl ConnectionConfig {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OpcuaRole {
     Client,
@@ -84,6 +101,49 @@ pub struct OpcuaConfig {
     pub namespace_uri: String,
     pub security_policy: String,
     pub security_mode: String,
+    /// 订阅/采样参数；缺省时使用 UA 默认值（500ms 发布、队列 1、丢弃最旧）。
+    #[serde(default)]
+    pub subscription: Option<SubscriptionConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubscriptionConfig {
+    /// 请求的发布间隔；服务端可能返回修订后的值。
+    #[serde(default = "default_publishing_interval_ms")]
+    pub publishing_interval_ms: u64,
+    /// 采样间隔；缺省表示跟随发布间隔（UA 的 -1 语义）。
+    pub sampling_interval_ms: Option<u64>,
+    #[serde(default = "default_queue_size")]
+    pub queue_size: u32,
+    #[serde(default = "default_discard_oldest")]
+    pub discard_oldest: bool,
+    /// 订阅生命周期计数（× 发布间隔）。
+    #[serde(default = "default_lifetime_count")]
+    pub lifetime_count: u32,
+    /// 无数据时的 keep-alive 周期数（× 发布间隔）。
+    #[serde(default = "default_max_keep_alive_count")]
+    pub max_keep_alive_count: u32,
+}
+
+fn default_publishing_interval_ms() -> u64 {
+    500
+}
+
+fn default_queue_size() -> u32 {
+    1
+}
+
+fn default_discard_oldest() -> bool {
+    true
+}
+
+fn default_lifetime_count() -> u32 {
+    10_000
+}
+
+fn default_max_keep_alive_count() -> u32 {
+    10
 }
 
 #[derive(Debug, Deserialize)]

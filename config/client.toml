@@ -14,3 +14,12 @@ application_uri = "urn:dtsp:opcua:client"
 namespace_uri = "urn:dtsp:opcua:lab"
 security_policy = "None"
 security_mode = "None"
+
+# 订阅/采样参数（可选；缺省使用 UA 默认值：发布 500ms、队列 1、丢弃最旧）
+[connections.opcua.subscription]
+publishing_interval_ms = 500
+# sampling_interval_ms 缺省 = 跟随发布间隔
+queue_size = 1
+discard_oldest = true
+lifetime_count = 10000
+max_keep_alive_count = 10

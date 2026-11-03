@@ -156,6 +156,7 @@ name = "comm-tui"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "comm-core",
  "comm-opcua",
  "crossterm",
  "open62541",
@@ -546,6 +547,8 @@ name = "opcua-client-tui"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "comm-config",
+ "comm-opcua",
  "comm-tui",
  "tokio",
 ]
@@ -564,6 +567,8 @@ name = "opcua-server-tui"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "comm-config",
+ "comm-opcua",
  "comm-tui",
  "tokio",
 ]

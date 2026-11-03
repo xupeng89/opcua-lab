@@ -1,8 +1,26 @@
 use crate::state::App;
+use comm_core::PointQuality;
 use ratatui::{
     prelude::*,
-    widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Row, Table, Wrap},
+    widgets::{Block, Borders, Cell, List, ListItem, ListState, Paragraph, Row, Table, Wrap},
 };
+use std::time::Instant;
+
+fn quality_label(quality: PointQuality) -> &'static str {
+    match quality {
+        PointQuality::Good => "G",
+        PointQuality::Uncertain => "U",
+        PointQuality::Bad => "B",
+    }
+}
+
+fn quality_style(quality: PointQuality) -> Style {
+    Style::default().fg(match quality {
+        PointQuality::Good => Color::Green,
+        PointQuality::Uncertain => Color::Yellow,
+        PointQuality::Bad => Color::Red,
+    })
+}
 pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
     let area = frame.area();
     let vertical = Layout::vertical([
@@ -42,32 +60,53 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
         columns[0],
         &mut state,
     );
+    let now = Instant::now();
     let rows: Vec<Row> = app
         .entries
         .iter()
         .filter(|e| e.data_type != "Object")
         .map(|e| {
+            let live = app.values.get(&e.name);
+            let quality = live.map(|v| v.quality);
+            let stale = live.is_some_and(|v| v.is_stale(now));
+            let value = live
+                .and_then(|v| v.value.clone())
+                .unwrap_or_else(|| "--".into());
+            let value = if stale {
+                format!("{value} (stale)")
+            } else {
+                value
+            };
+            let mut value_cell = Cell::new(value);
+            if stale {
+                value_cell = value_cell.style(Style::default().fg(Color::DarkGray));
+            }
+            let quality_cell = match quality {
+                Some(quality) => Cell::new(quality_label(quality)).style(quality_style(quality)),
+                None => Cell::new("-").style(Style::default().fg(Color::DarkGray)),
+            };
             Row::new(vec![
-                e.name.clone(),
-                e.data_type.clone(),
-                app.values
-                    .get(&e.name)
-                    .cloned()
-                    .unwrap_or_else(|| "--".into()),
-                if e.writable { "RW".into() } else { "R".into() },
+                Cell::new(e.name.clone()),
+                Cell::new(e.data_type.clone()),
+                quality_cell,
+                value_cell,
+                Cell::new(if e.writable { "RW" } else { "R" }),
             ])
         })
         .collect();
     let table = Table::new(
         rows,
         [
-            Constraint::Percentage(30),
-            Constraint::Percentage(19),
-            Constraint::Percentage(35),
+            Constraint::Percentage(27),
+            Constraint::Percentage(16),
+            Constraint::Percentage(7),
+            Constraint::Percentage(34),
             Constraint::Percentage(16),
         ],
     )
-    .header(Row::new(["Point", "Type", "Value", "ACL"]).style(Style::default().fg(Color::Cyan)))
+    .header(
+        Row::new(["Point", "Type", "Q", "Value", "ACL"]).style(Style::default().fg(Color::Cyan)),
+    )
     .block(
         Block::default()
             .borders(Borders::ALL)
@@ -76,13 +115,25 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
     .column_spacing(1);
     frame.render_widget(table, columns[1]);
     let detail = if let Some(e) = app.selected_entry() {
+        let live = app.values.get(&e.name);
+        let value = live
+            .and_then(|v| v.value.clone())
+            .unwrap_or_else(|| "--".into());
+        let quality = live
+            .map(|v| format!("{:?}", v.quality))
+            .unwrap_or_else(|| "-".into());
+        let updated = live
+            .map(|v| format!("{:.1}s ago", now.duration_since(v.updated_at).as_secs_f32()))
+            .unwrap_or_else(|| "-".into());
         format!(
-            "Name: {}\nType: {}\nAccess: {}\nNode: {:?}\nValue: {}",
+            "Name: {}\nType: {}\nAccess: {}\nNode: {:?}\nValue: {}\nQuality: {}\nUpdated: {}",
             e.name,
             e.data_type,
             if e.writable { "RW" } else { "R" },
             e.node_id,
-            app.values.get(&e.name).map(String::as_str).unwrap_or("--")
+            value,
+            quality,
+            updated,
         )
     } else {
         "No node selected".into()

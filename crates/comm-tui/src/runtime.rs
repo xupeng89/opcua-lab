@@ -6,10 +6,11 @@ use crate::{
     view::draw,
 };
 use anyhow::Result;
+use comm_core::PointQuality;
 use comm_opcua::{
     client_api::{
-        PointUpdate, SubscriptionSession, browse_objects, browse_tree, connect_checked,
-        read_typed_value, resolve_namespace, write_typed_value,
+        PointUpdate, SubscriptionOptions, SubscriptionSession, browse_objects, browse_tree,
+        connect_checked, read_typed_value, resolve_namespace, write_typed_value,
     },
     reliability::{ConnectionStateMachine, RetryPolicy},
 };
@@ -59,6 +60,7 @@ async fn session(
     keys: &mut mpsc::UnboundedReceiver<event::KeyEvent>,
     terminal: &mut TerminalGuard,
     connection: &mut ConnectionStateMachine,
+    subscription_options: SubscriptionOptions,
 ) -> Result<()> {
     let points = connect(namespace, client, app).await?;
     app.connected = true;
@@ -67,7 +69,8 @@ async fn session(
     let (tx, mut updates) = mpsc::unbounded_channel::<PointUpdate>();
     // 创建订阅/监控项失败直接返回 Err，由外层按断线处理（退避重连）。
     // Drop 时自动取消全部监控项任务并删除订阅，重连不会遗留旧任务。
-    let mut subscription = SubscriptionSession::start(client, &points, tx).await?;
+    let mut subscription =
+        SubscriptionSession::start(client, &points, tx, subscription_options).await?;
 
     let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
     // interval ticks immediately on its first poll; skip that synthetic first tick.
@@ -90,7 +93,13 @@ async fn session(
                         Command::Read(name, id) => {
                             match tokio::time::timeout(HEARTBEAT_TIMEOUT, read_typed_value(client, &id)).await {
                                 Ok(Ok(value)) => {
-                                    app.values.insert(name.clone(), value.clone());
+                                    app.values.insert(
+                                        name.clone(),
+                                        crate::state::LiveValue::new(
+                                            Some(value.clone()),
+                                            PointQuality::Good,
+                                        ),
+                                    );
                                     app.log(format!("Read {name} = {value}"));
                                 }
                                 Ok(Err(error)) => app.log(format!("Read {name} failed: {error:#}")),
@@ -116,10 +125,12 @@ async fn session(
             update = updates.recv() => {
                 match update {
                     Some(update) => {
-                        if let Some(value) = update.value {
-                            app.values.insert(update.point_id, value);
-                        } else {
-                            app.log(format!("{} has no value; status={}", update.point_id, update.status));
+                        let no_value = update.value.is_none();
+                        let quality = update.quality;
+                        app.values
+                            .insert(update.point_id.clone(), crate::state::LiveValue::new(update.value, quality));
+                        if no_value {
+                            app.log(format!("{point} 无值; quality={quality:?}", point = update.point_id));
                         }
                     }
                     None => return Err(anyhow::anyhow!("Subscription event channel closed")),
@@ -170,6 +181,7 @@ pub async fn run(
     app: &mut App,
     keys: &mut mpsc::UnboundedReceiver<event::KeyEvent>,
     terminal: &mut TerminalGuard,
+    subscription_options: SubscriptionOptions,
 ) -> Result<()> {
     let policy = RetryPolicy::default();
     let mut connection = ConnectionStateMachine::new();
@@ -203,6 +215,7 @@ pub async fn run(
                     keys,
                     terminal,
                     &mut connection,
+                    subscription_options,
                 )
                 .await;
                 client.disconnect().await;

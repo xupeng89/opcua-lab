@@ -1,12 +1,12 @@
 use anyhow::{Context, Result};
+use comm_config::{OpcuaRole, load_config};
+use comm_opcua::client_api::SubscriptionOptions;
 use comm_tui::{input::spawn_keyboard, runtime::run, state::App, terminal::TerminalGuard};
 use std::{
     process::{Child, Command, Stdio},
     time::Duration,
 };
 use tokio::{sync::mpsc, task::LocalSet};
-const ENDPOINT: &str = "opc.tcp://127.0.0.1:8840";
-const NAMESPACE: &str = "urn:dtsp:opcua:lab";
 struct ServerProcess(Child);
 impl Drop for ServerProcess {
     fn drop(&mut self) {
@@ -34,6 +34,12 @@ fn launch_server() -> Result<ServerProcess> {
     Ok(ServerProcess(child))
 }
 fn main() -> Result<()> {
+    // 监控连接目标与 Server 配置同源，避免两处常量漂移。
+    let config = load_config("config/server.toml")?;
+    let opcua = config
+        .enabled_opcua(OpcuaRole::Server)
+        .context("未找到启用的 OPC UA Server 配置")?;
+
     let mut server = launch_server()?;
     let mut terminal = TerminalGuard::new()?;
     let (tx, mut keys) = mpsc::unbounded_channel();
@@ -48,7 +54,7 @@ fn main() -> Result<()> {
 
     local.block_on(&runtime, async {
         tokio::select! {
-            result = run(ENDPOINT,NAMESPACE,"OPC UA SERVER MONITOR",&mut app,&mut keys,&mut terminal) => result,
+            result = run(&opcua.endpoint,&opcua.namespace_uri,"OPC UA SERVER MONITOR",&mut app,&mut keys,&mut terminal, SubscriptionOptions::default()) => result,
             _ = async { loop { tokio::time::sleep(Duration::from_secs(1)).await; if let Ok(Some(status))=server.0.try_wait() { return status; } } } => Err(anyhow::anyhow!("Server process exited")),
         }
     })

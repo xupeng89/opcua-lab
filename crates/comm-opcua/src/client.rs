@@ -1,8 +1,9 @@
 use anyhow::{Context, Result};
-use comm_config::{AppConfig, ConnectionConfig, OpcuaRole, PointsConfig};
+use comm_config::{AppConfig, OpcuaRole, PointsConfig};
 
 use crate::client_api::{
-    PointUpdate, SubscriptionSession, browse_objects, connect_checked, resolve_namespace,
+    PointUpdate, SubscriptionOptions, SubscriptionSession, browse_objects, connect_checked,
+    resolve_namespace,
 };
 use crate::reliability::{ConnectionStateMachine, RetryPolicy};
 use open62541::{AsyncClient, ua};
@@ -24,20 +25,11 @@ const TARGET_NAMESPACE_URI: &str = "urn:dtsp:opcua:lab";
 /// 数据事件通过订阅通道交付，展示由调用方（CLI / TUI）负责。
 pub async fn run_client(app: &AppConfig, points: &PointsConfig) -> Result<()> {
     let opcua = app
-        .connections
-        .iter()
-        .find_map(|connection| match connection {
-            ConnectionConfig::Opcua {
-                role: OpcuaRole::Client,
-                enabled: true,
-                opcua,
-                ..
-            } => Some(opcua),
-            _ => None,
-        })
+        .enabled_opcua(OpcuaRole::Client)
         .context("未找到启用的 OPC UA Client 配置")?;
 
     let endpoint = opcua.endpoint.clone();
+    let subscription_options = SubscriptionOptions::from_config(opcua.subscription.as_ref())?;
     let policy = RetryPolicy::default();
     let mut connection = ConnectionStateMachine::new();
 
@@ -70,7 +62,7 @@ pub async fn run_client(app: &AppConfig, points: &PointsConfig) -> Result<()> {
             }
         };
 
-        let outcome = run_connected_session(&client, points).await;
+        let outcome = run_connected_session(&client, points, subscription_options).await;
 
         // 会话内的订阅/监控项在此之前已随 run_connected_session 返回而 drop。
         client.disconnect().await;
@@ -121,6 +113,7 @@ enum SessionOutcome {
 async fn run_connected_session(
     client: &AsyncClient,
     points: &PointsConfig,
+    options: SubscriptionOptions,
 ) -> Result<SessionOutcome> {
     let local = LocalSet::new();
 
@@ -141,7 +134,8 @@ async fn run_connected_session(
             anyhow::ensure!(!subscriptions.is_empty(), "订阅点位为空");
 
             let (tx, mut rx) = mpsc::unbounded_channel::<PointUpdate>();
-            let mut session = SubscriptionSession::start(client, &subscriptions, tx).await?;
+            let mut session =
+                SubscriptionSession::start(client, &subscriptions, tx, options).await?;
 
             // 静默消费订阅事件，保证通道关闭信号正常；展示由上层负责。
             let drain_updates = async move { while rx.recv().await.is_some() {} };

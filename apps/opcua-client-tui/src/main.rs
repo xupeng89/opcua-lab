@@ -1,9 +1,17 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
+use comm_config::{OpcuaRole, load_config, validate_config};
+use comm_opcua::client_api::SubscriptionOptions;
 use comm_tui::{input::spawn_keyboard, runtime::run, state::App, terminal::TerminalGuard};
 use tokio::{sync::mpsc, task::LocalSet};
-const ENDPOINT: &str = "opc.tcp://127.0.0.1:8840";
-const NAMESPACE: &str = "urn:dtsp:opcua:lab";
+
 fn main() -> Result<()> {
+    let config = load_config("config/client.toml")?;
+    validate_config(&config)?;
+    let opcua = config
+        .enabled_opcua(OpcuaRole::Client)
+        .context("未找到启用的 OPC UA Client 配置")?;
+    let subscription_options = SubscriptionOptions::from_config(opcua.subscription.as_ref())?;
+
     let mut terminal = TerminalGuard::new()?;
     let (tx, mut keys) = mpsc::unbounded_channel();
     spawn_keyboard(tx);
@@ -15,12 +23,13 @@ fn main() -> Result<()> {
     local.block_on(
         &runtime,
         run(
-            ENDPOINT,
-            NAMESPACE,
+            &opcua.endpoint,
+            &opcua.namespace_uri,
             "OPC UA CLIENT",
             &mut app,
             &mut keys,
             &mut terminal,
+            subscription_options,
         ),
     )
 }
