@@ -5,7 +5,10 @@
 
 use anyhow::{Context, Result, bail};
 use comm_opcua::{
-    client_api::{connect_checked, read_typed_value, resolve_namespace, write_typed_value},
+    client_api::{
+        connect_checked, read_typed_value, read_values, resolve_namespace, write_typed_value,
+        write_values,
+    },
     security::{SecurityMode, SecurityPolicy, SecuritySettings},
 };
 use open62541::{AsyncClient, ua};
@@ -35,6 +38,31 @@ display_name = "Temperature"
 data_type = "double"
 initial_value = 25.0
 access = "read_write"
+"#;
+
+/// 批量读写测试点位：Temperature 可写，Pressure 只读。
+const BATCH_POINTS: &str = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "DTSP Process"
+
+[[points]]
+id = "Temperature"
+parent = "Process"
+browse_name = "Temperature"
+display_name = "Temperature"
+data_type = "double"
+initial_value = 25.0
+access = "read_write"
+
+[[points]]
+id = "Pressure"
+parent = "Process"
+browse_name = "Pressure"
+display_name = "Pressure"
+data_type = "double"
+initial_value = 1.2
+access = "read_only"
 "#;
 
 /// 带角色规则的点位：Temperature 读写分离，Pressure 仅 operator 可读。
@@ -426,6 +454,79 @@ async fn role_authorization_restricts_read_and_write() -> Result<()> {
 
     disconnect(viewer_client).await;
     disconnect(operator_client).await;
+    let _ = server.kill();
+    let _ = server.wait();
+    Ok(())
+}
+
+#[tokio::test]
+async fn batch_read_and_write_isolate_node_errors() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let config = TempConfig::write(port, &server_config(port, "None", "None", ""), BATCH_POINTS)?;
+
+    let mut server = spawn_server(&config.0)?;
+    let client = wait_connectable(&endpoint, &SecuritySettings::default()).await?;
+    let ns = resolve_namespace(&client, "urn:dtsp:opcua:lab").await?;
+    let temperature = ua::NodeId::string(ns, "Temperature");
+    let pressure = ua::NodeId::string(ns, "Pressure");
+
+    // 批量读：两个节点在同一请求内返回。
+    let reads = read_values(&client, &[temperature.clone(), pressure.clone()]).await?;
+    assert_eq!(reads.len(), 2);
+    assert!(
+        reads[0]
+            .status
+            .as_ref()
+            .is_none_or(|status| status.is_good())
+    );
+    assert_eq!(reads[0].value.as_deref(), Some("25.000"));
+    assert!(
+        reads[1]
+            .status
+            .as_ref()
+            .is_none_or(|status| status.is_good())
+    );
+    assert_eq!(reads[1].value.as_deref(), Some("1.200"));
+
+    // 批量写：Temperature 成功、Pressure 被拒，两者互不影响。
+    let writes = write_values(
+        &client,
+        &[
+            (
+                temperature.clone(),
+                ua::DataValue::new(ua::Variant::scalar(ua::Double::new(30.0))),
+            ),
+            (
+                pressure.clone(),
+                ua::DataValue::new(ua::Variant::scalar(ua::Double::new(1.5))),
+            ),
+        ],
+    )
+    .await?;
+    assert_eq!(writes.len(), 2);
+    assert!(
+        writes[0].status.is_good(),
+        "Temperature 写入应成功: {:?}",
+        writes[0].status
+    );
+    assert!(
+        !writes[1].status.is_good(),
+        "Pressure 只读，写入应被拒: {:?}",
+        writes[1].status
+    );
+    assert_eq!(
+        read_typed_value(&client, &temperature).await?,
+        "30.000",
+        "成功的写入应生效"
+    );
+    assert_eq!(
+        read_typed_value(&client, &pressure).await?,
+        "1.200",
+        "被拒的写入不应改变值"
+    );
+
+    disconnect(client).await;
     let _ = server.kill();
     let _ = server.wait();
     Ok(())

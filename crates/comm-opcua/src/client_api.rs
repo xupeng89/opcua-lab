@@ -161,6 +161,85 @@ pub async fn write_typed_value(
     Ok(())
 }
 
+/// 批量读取的单项结果。单项失败只体现在 status/value，不影响其他节点。
+#[derive(Debug, Clone)]
+pub struct BatchReadItem {
+    pub node_id: ua::NodeId,
+    /// `None` 按 UA 规范视为 Good。
+    pub status: Option<ua::StatusCode>,
+    pub value: Option<String>,
+    pub quality: PointQuality,
+}
+
+/// 一次请求批量读取多个节点的 Value。
+///
+/// 只有整条请求失败（如连接中断）才返回 Err；节点级错误在 [`BatchReadItem`] 中返回。
+pub async fn read_values(
+    client: &AsyncClient,
+    node_ids: &[ua::NodeId],
+) -> Result<Vec<BatchReadItem>> {
+    let attributes = node_ids
+        .iter()
+        .map(|node_id| (node_id.clone(), ua::AttributeId::VALUE))
+        .collect::<Vec<_>>();
+    let data_values = client.read_many_attributes(&attributes).await?;
+
+    Ok(node_ids
+        .iter()
+        .cloned()
+        .zip(data_values)
+        .map(|(node_id, data_value)| BatchReadItem {
+            node_id,
+            status: data_value.status(),
+            value: data_value.value().map(variant_to_string),
+            quality: status_to_quality(data_value.status()),
+        })
+        .collect())
+}
+
+/// 批量写入的单项结果。
+#[derive(Debug, Clone)]
+pub struct BatchWriteItem {
+    pub node_id: ua::NodeId,
+    pub status: ua::StatusCode,
+}
+
+/// 一次请求批量写入多个节点（Value 属性）。
+///
+/// 只有整条请求失败才返回 Err；节点级错误（权限、范围、类型）在 [`BatchWriteItem`] 中返回。
+pub async fn write_values(
+    client: &AsyncClient,
+    writes: &[(ua::NodeId, ua::DataValue)],
+) -> Result<Vec<BatchWriteItem>> {
+    let nodes_to_write = writes
+        .iter()
+        .map(|(node_id, value)| {
+            ua::WriteValue::init()
+                .with_node_id(node_id)
+                .with_attribute_id(&ua::AttributeId::VALUE)
+                .with_value(value)
+        })
+        .collect::<Vec<_>>();
+    let request = ua::WriteRequest::init().with_nodes_to_write(&nodes_to_write);
+
+    let response = client.service_request(request).await?;
+    let Some(results) = response.results() else {
+        anyhow::bail!("WriteResponse 缺少 results");
+    };
+    anyhow::ensure!(
+        results.len() == writes.len(),
+        "WriteResponse 结果数量与请求不一致"
+    );
+
+    Ok(writes
+        .iter()
+        .map(|(node_id, _)| node_id)
+        .cloned()
+        .zip(results)
+        .map(|(node_id, status)| BatchWriteItem { node_id, status })
+        .collect())
+}
+
 pub async fn read_typed_value(client: &AsyncClient, node_id: &ua::NodeId) -> Result<String> {
     let value = client.read_value(node_id).await?;
     let variant = value.value().context("节点 Value 为空")?;
