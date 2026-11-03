@@ -9,10 +9,6 @@ fn main() -> Result<()> {
     validate_config(&app)?;
     validate_points(&points)?;
 
-    println!("应用: {}", app.application.name);
-    println!("Object 数量: {}", points.objects.len());
-    println!("Variable 数量: {}", points.points.len());
-
     run_server(&app, &points)?;
 
     Ok(())

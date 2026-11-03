@@ -10,9 +10,6 @@ async fn main() -> Result<()> {
     validate_config(&app)?;
     validate_points(&points)?;
 
-    println!("应用: {}", app.application.name);
-    println!("订阅点位数量: {}", points.points.len());
-
     run_client(&app, &points).await?;
 
     Ok(())

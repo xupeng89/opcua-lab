@@ -68,10 +68,10 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
             }
         }
         KeyCode::Char('r') => {
-            if let Some(e) = app.selected_entry() {
-                if e.data_type != "Object" {
-                    return Some(Command::Read(e.name.clone(), e.node_id.clone()));
-                }
+            if let Some(e) = app.selected_entry()
+                && e.data_type != "Object"
+            {
+                return Some(Command::Read(e.name.clone(), e.node_id.clone()));
             }
         }
         KeyCode::Char('w') => {

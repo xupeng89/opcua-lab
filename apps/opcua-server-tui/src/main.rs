@@ -45,11 +45,11 @@ fn main() -> Result<()> {
     let mut app = App::new();
     app.log("Server process started; OPC UA monitor uses a local client connection");
     app.log("Connected status reflects monitor connection, NOT external client count");
-    let result = local.block_on(&runtime, async {
+
+    local.block_on(&runtime, async {
         tokio::select! {
             result = run(ENDPOINT,NAMESPACE,"OPC UA SERVER MONITOR",&mut app,&mut keys,&mut terminal) => result,
             _ = async { loop { tokio::time::sleep(Duration::from_secs(1)).await; if let Ok(Some(status))=server.0.try_wait() { return status; } } } => Err(anyhow::anyhow!("Server process exited")),
         }
-    });
-    result
+    })
 }

@@ -96,16 +96,15 @@ impl PointStore {
             return Err(PointError::NotWritable(id.to_string()));
         }
 
-        if let PointValue::Double(v) = &value {
-            if !v.is_finite()
+        if let PointValue::Double(v) = &value
+            && (!v.is_finite()
                 || metadata.min.is_some_and(|min| *v < min)
-                || metadata.max.is_some_and(|max| *v > max)
-            {
-                return Err(PointError::OutOfRange {
-                    id: id.to_string(),
-                    value: *v,
-                });
-            }
+                || metadata.max.is_some_and(|max| *v > max))
+        {
+            return Err(PointError::OutOfRange {
+                id: id.to_string(),
+                value: *v,
+            });
         }
 
         self.update(id, value)
@@ -184,12 +183,12 @@ impl PointStore {
 }
 
 fn validate_value(id: &str, value: &PointValue) -> Result<(), PointError> {
-    if let PointValue::Double(number) = value {
-        if !number.is_finite() {
-            return Err(PointError::InvalidValue(format!(
-                "{id}: Double 不允许 NaN 或 Infinity"
-            )));
-        }
+    if let PointValue::Double(number) = value
+        && !number.is_finite()
+    {
+        return Err(PointError::InvalidValue(format!(
+            "{id}: Double 不允许 NaN 或 Infinity"
+        )));
     }
 
     Ok(())

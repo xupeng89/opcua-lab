@@ -2,22 +2,26 @@ use anyhow::{Context, Result};
 use comm_config::{AppConfig, ConnectionConfig, OpcuaRole, PointsConfig};
 
 use crate::client_api::{
-    BrowseNode, PointUpdate, browse_objects, browse_tree, data_type_name, read_access_level,
-    read_data_type, read_user_access_level, subscribe_forever, write_typed_value,
+    PointUpdate, SubscriptionSession, browse_objects, connect_checked, resolve_namespace,
 };
+use crate::reliability::{ConnectionStateMachine, RetryPolicy};
 use open62541::{AsyncClient, ua};
 use std::collections::HashMap;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc;
 use tokio::task::LocalSet;
 
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const CONNECT_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(3);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(2);
-const RECONNECT_INTERVAL: Duration = Duration::from_secs(3);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_HEARTBEAT_FAILURES: u32 = 2;
+const TARGET_NAMESPACE_URI: &str = "urn:dtsp:opcua:lab";
 
+/// CLI 客户端生命周期：连接 → 初始化会话 → 心跳/订阅保活 → 异常退避重连。
+///
+/// 本函数不向标准输出打印任何内容：连接状态由 [`ConnectionStateMachine`] 维护，
+/// 数据事件通过订阅通道交付，展示由调用方（CLI / TUI）负责。
 pub async fn run_client(app: &AppConfig, points: &PointsConfig) -> Result<()> {
     let opcua = app
         .connections
@@ -33,157 +37,70 @@ pub async fn run_client(app: &AppConfig, points: &PointsConfig) -> Result<()> {
         })
         .context("未找到启用的 OPC UA Client 配置")?;
 
-    let endpoint = &opcua.endpoint;
-    let mut attempt = 0u64;
-
-    println!("OPC UA Client 启动: {endpoint}");
+    let endpoint = opcua.endpoint.clone();
+    let policy = RetryPolicy::default();
+    let mut connection = ConnectionStateMachine::new();
 
     loop {
-        attempt += 1;
+        connection.begin_connect();
 
-        println!("\n[Connecting] 第 {attempt} 次连接: {endpoint}");
-
-        // AsyncClient::new() 创建客户端。
-        // 下面的首次 Read 用来确认服务端实际可用。
-        let client = match AsyncClient::new(endpoint) {
-            Ok(client) => client,
-            Err(error) => {
-                println!("[Disconnected] 创建客户端失败: {error:?}");
-
-                if wait_for_retry().await? {
-                    break;
-                }
-
-                continue;
-            }
-        };
-
-        let check_node = ua::NodeId::numeric(0, 2255);
-
-        let connect_result =
-            tokio::time::timeout(CONNECT_TIMEOUT, client.read_value(&check_node)).await;
-
-        let discovered_nodes = match connect_result {
-            Ok(Ok(_)) => {
-                println!("[Connected] OPC UA Server 已连接");
-
-                let namespace_array_node = ua::NodeId::numeric(0, 2255);
-
-                let namespace_array = client.read_value(&namespace_array_node).await?;
-
-                let namespace_uri = "urn:dtsp:opcua:lab";
-
-                let variant = namespace_array
-                    .value()
-                    .context("NamespaceArray 没有 Value")?;
-
-                let namespaces = variant
-                    .to_array::<ua::String>()
-                    .context("NamespaceArray 不是 String 数组")?;
-
-                let ns = namespaces
-                    .iter()
-                    .position(|uri| uri.as_str() == Some(namespace_uri))
-                    .context("找不到目标 Namespace URI")?;
-
-                let ns = u16::try_from(ns)?;
-
-                println!("[Namespace] URI = {namespace_uri}, Index = {ns}");
-
-                // 浏览 ObjectsFolder
-                let discovered_nodes = browse_objects(&client, ns).await?;
-
-                println!("[Discovery] 共发现 {} 个节点", discovered_nodes.len());
-
-                for (name, node_id) in &discovered_nodes {
-                    println!("[Discovery] {name} => {node_id:?}");
-                }
-
-                let browse_nodes = browse_tree(&client, ua::NodeId::numeric(0, 85), ns, 5).await?;
-
-                println!("[Browse Tree] 共发现 {} 个根节点", browse_nodes.len());
-
-                print_browse_tree(&browse_nodes, "");
-
-                discovered_nodes
+        let client = match tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            connect_checked(&endpoint, CONNECT_PROBE_TIMEOUT),
+        )
+        .await
+        {
+            Ok(Ok(client)) => {
+                connection.connected();
+                client
             }
             Ok(Err(error)) => {
-                println!("[Connecting] 连接验证失败: {error:?}");
-                client.disconnect().await;
-
-                if wait_for_retry().await? {
+                let delay = connection.connection_lost(format!("{error:#}"), policy);
+                if wait_for_retry(delay).await? {
                     break;
                 }
-
                 continue;
             }
             Err(_) => {
-                println!("[Connecting] 连接验证超时");
-                client.disconnect().await;
-
-                if wait_for_retry().await? {
+                let delay = connection.connection_lost("connect timeout", policy);
+                if wait_for_retry(delay).await? {
                     break;
                 }
-
                 continue;
             }
         };
 
-        println!("\n[DataType]");
+        let outcome = run_connected_session(&client, points).await;
 
-        for (name, node_id) in &discovered_nodes {
-            let data_type = read_data_type(&client, node_id).await?;
-
-            println!("{name} => {} ({data_type:?})", data_type_name(&data_type));
-
-            let access_level = read_access_level(&client, node_id).await?;
-
-            println!("{name} => AccessLevel: {access_level:?}");
-
-            let user_access_level = read_user_access_level(&client, node_id).await?;
-
-            println!("{name} => UserAccessLevel: {user_access_level}");
-        }
-
-        let disconnected = run_connected_session(&client, points, &discovered_nodes).await;
-
+        // 会话内的订阅/监控项在此之前已随 run_connected_session 返回而 drop。
         client.disconnect().await;
 
-        match disconnected {
-            Ok(true) => {
-                println!("[Disconnected] 连接已断开，准备重新连接");
-
-                if wait_for_retry().await? {
-                    break;
-                }
-            }
-            Ok(false) => {
-                println!("[Stopped] 用户主动退出");
+        match outcome {
+            Ok(SessionOutcome::Stopped) => {
+                connection.stop();
                 break;
             }
+            // 配置类永久性错误：重连无法修复，直接退出并把错误交给调用方。
+            Ok(SessionOutcome::Fatal(error)) => {
+                connection.stop();
+                return Err(error);
+            }
             Err(error) => {
-                println!("[Disconnected] 会话运行失败: {error:?}");
-
-                if wait_for_retry().await? {
+                let delay = connection.connection_lost(format!("{error:#}"), policy);
+                if wait_for_retry(delay).await? {
                     break;
                 }
             }
         }
     }
 
-    println!("OPC UA Client 已退出");
     Ok(())
 }
 
-// 返回 true 表示用户要求退出，false 表示继续重试。
-async fn wait_for_retry() -> Result<bool> {
-    println!(
-        "[Reconnecting] {} 秒后重试，按 Ctrl+C 退出",
-        RECONNECT_INTERVAL.as_secs()
-    );
-
+// 退避等待期间允许 Ctrl-C 退出；返回 true 表示用户要求停止。
+async fn wait_for_retry(delay: Duration) -> Result<bool> {
     tokio::select! {
-        _ = tokio::time::sleep(RECONNECT_INTERVAL) => Ok(false),
+        _ = tokio::time::sleep(delay) => Ok(false),
         result = tokio::signal::ctrl_c() => {
             result?;
             Ok(true)
@@ -191,239 +108,98 @@ async fn wait_for_retry() -> Result<bool> {
     }
 }
 
-// 返回 true 表示连接异常，需要重连。
-// 返回 false 表示用户主动退出。
+enum SessionOutcome {
+    Stopped,
+    Fatal(anyhow::Error),
+}
+
+/// 连接建立后的完整会话：发现点位、创建订阅并保活，直到用户退出或连接丢失。
+///
+/// - `Ok(Stopped)`：用户 Ctrl-C；
+/// - `Ok(Fatal)`：点位配置与服务端节点不匹配，重连无意义；
+/// - `Err(_)`：初始化、订阅或心跳失败，调用方应退避重连。
 async fn run_connected_session(
     client: &AsyncClient,
     points: &PointsConfig,
-    discovered_nodes: &HashMap<String, ua::NodeId>,
-) -> Result<bool> {
+) -> Result<SessionOutcome> {
     let local = LocalSet::new();
 
     local
         .run_until(async {
-            let subscriptions: Vec<(String, ua::NodeId)> = points
-                .points
-                .iter()
-                .map(|point| {
-                    let node_id = discovered_nodes
-                        .get(&point.id)
-                        .with_context(|| format!("未发现 OPC UA 节点: {}", point.id))?;
-                    Ok((point.id.clone(), node_id.clone()))
-                })
-                .collect::<Result<_>>()?;
+            let discovered_nodes = initialize_session(client).await?;
+
+            let mut subscriptions: Vec<(String, ua::NodeId)> = Vec::new();
+            for point in &points.points {
+                let Some(node_id) = discovered_nodes.get(&point.id) else {
+                    return Ok(SessionOutcome::Fatal(anyhow::anyhow!(
+                        "未发现 OPC UA 节点: {}",
+                        point.id
+                    )));
+                };
+                subscriptions.push((point.id.clone(), node_id.clone()));
+            }
+            anyhow::ensure!(!subscriptions.is_empty(), "订阅点位为空");
+
             let (tx, mut rx) = mpsc::unbounded_channel::<PointUpdate>();
-            let subscription_task = subscribe_forever(client, &subscriptions, tx);
-            let print_updates = async move {
-                while let Some(update) = rx.recv().await {
-                    match update.value {
-                        Some(value) => println!("[Subscription] {} = {}", update.point_id, value),
-                        None => println!(
-                            "[Subscription] {} 无值, Status={}",
-                            update.point_id, update.status
-                        ),
-                    }
-                }
-            };
+            let mut session = SubscriptionSession::start(client, &subscriptions, tx).await?;
 
-            println!("正在监听变量，按 Ctrl+C 退出");
+            // 静默消费订阅事件，保证通道关闭信号正常；展示由上层负责。
+            let drain_updates = async move { while rx.recv().await.is_some() {} };
+            tokio::pin!(drain_updates);
 
-            let heartbeat_node = discovered_nodes
-                .get("Temperature")
-                .context("未发现心跳节点 Temperature")?;
+            let heartbeat = heartbeat_loop(client);
+            tokio::pin!(heartbeat);
 
-            let heartbeat = async {
-                let mut interval = tokio::time::interval(HEARTBEAT_INTERVAL);
-
-                let mut failures = 0u32;
-
-                loop {
-                    interval.tick().await;
-
-                    let result =
-                        tokio::time::timeout(HEARTBEAT_TIMEOUT, client.read_value(heartbeat_node))
-                            .await;
-
-                    match result {
-                        Ok(Ok(_)) => {
-                            if failures > 0 {
-                                println!("[Heartbeat] 通信已恢复");
-                            }
-
-                            failures = 0;
-                        }
-
-                        Ok(Err(error)) => {
-                            failures += 1;
-
-                            println!(
-                                "[Heartbeat] Read failed ({failures}/{}): {error:?}",
-                                MAX_HEARTBEAT_FAILURES
-                            );
-                        }
-
-                        Err(_) => {
-                            failures += 1;
-
-                            println!(
-                                "[Heartbeat] Read timeout ({failures}/{})",
-                                MAX_HEARTBEAT_FAILURES
-                            );
-                        }
-                    }
-
-                    if failures >= MAX_HEARTBEAT_FAILURES {
-                        println!("[Disconnected] 心跳连续失败，结束当前会话");
-
-                        break;
-                    }
-                }
-            };
+            // select 的每个分支都是会话终态，无需循环：
+            // 监控项异常结束、通道关闭、心跳失败 → 返回 Err 触发重连；Ctrl-C → 停止。
             tokio::select! {
-                result = subscription_task => {
-                    result?;
-                    Ok(true)
+                ended = session.join_next() => {
+                    anyhow::bail!("监控项任务提前结束: {ended:?}");
                 }
-                _ = print_updates => Ok(true),
-                _ = heartbeat => {
-                    Ok(true)
+                _ = &mut drain_updates => {
+                    anyhow::bail!("订阅事件通道已关闭");
                 }
-
-                result = run_write_commands(client, discovered_nodes) => {
-                    result?;
-                    println!("[Command] 标准输入已结束");
-                    Ok(false)
+                _ = &mut heartbeat => {
+                    anyhow::bail!("心跳连续失败，会话结束");
                 }
-
                 result = tokio::signal::ctrl_c() => {
                     result?;
-                    Ok(false)
+                    Ok(SessionOutcome::Stopped)
                 }
             }
         })
         .await
 }
 
-#[allow(dead_code)]
-async fn run_write_tests(
-    client: &AsyncClient,
-    discovered_nodes: &HashMap<String, ua::NodeId>,
-) -> Result<()> {
-    let test_cases = [
-        ("Temperature", 35.0),
-        ("Temperature", 50.0),
-        ("Pressure", 1.5),
-        ("ValveOpening", 75.0),
-        ("ValveOpening", 150.0),
-    ];
-
-    println!("\n========== OPC UA Write 测试开始 ==========");
-
-    for (point_id, value) in test_cases {
-        let node_id = discovered_nodes
-            .get(point_id)
-            .with_context(|| format!("未发现 OPC UA 节点: {point_id}"))?;
-
-        println!("\n[Test] {point_id} = {value}");
-
-        let before = client.read_value(node_id).await?;
-        println!("[Read Before] {point_id} = {before:?}");
-
-        let data_value = ua::DataValue::new(ua::Variant::scalar(ua::Double::new(value)));
-
-        match client.write_value(&node_id, &data_value).await {
-            Ok(()) => {
-                println!("[Write OK] {point_id} = {value}");
-            }
-
-            Err(error) => {
-                println!("[Write Rejected] {point_id} = {value}, error = {error:?}");
-            }
-        }
-
-        let after = client.read_value(node_id).await?;
-        println!("[Read After] {point_id} = {after:?}");
-    }
-
-    println!("\n========== OPC UA Write 测试结束 ==========\n");
-
-    Ok(())
+/// 连接初始化的全部步骤；任一失败都由调用方统一断开重连，不允许错误逃逸到主循环外。
+async fn initialize_session(client: &AsyncClient) -> Result<HashMap<String, ua::NodeId>> {
+    let ns = resolve_namespace(client, TARGET_NAMESPACE_URI).await?;
+    browse_objects(client, ns).await
 }
 
-async fn run_write_commands(
-    client: &AsyncClient,
-    discovered_nodes: &HashMap<String, ua::NodeId>,
-) -> Result<()> {
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
-    println!("输入命令: write <点位名称> <值> | read <点位名称>");
-    while let Some(line) = lines.next_line().await? {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
+/// 周期读取 Server 标准节点 NamespaceArray（ns=0;i=2255）探测连接。
+/// 连续失败达到阈值后返回，由调用方判定会话丢失。
+async fn heartbeat_loop(client: &AsyncClient) {
+    let heartbeat_node = ua::NodeId::numeric(0, 2255);
+    let mut interval = tokio::time::interval(HEARTBEAT_INTERVAL);
+    // interval 首次 tick 立即就绪，跳过这个合成 tick。
+    interval.tick().await;
+
+    let mut failures = 0u32;
+
+    loop {
+        interval.tick().await;
+
+        let probe =
+            tokio::time::timeout(HEARTBEAT_TIMEOUT, client.read_value(&heartbeat_node)).await;
+
+        if probe.is_ok_and(|result| result.is_ok()) {
+            failures = 0;
+        } else {
+            failures = failures.saturating_add(1);
+            if failures >= MAX_HEARTBEAT_FAILURES {
+                return;
+            }
         }
-        let mut parts = line.splitn(3, char::is_whitespace);
-        let command = parts.next().unwrap_or("");
-        let point_id = parts.next().unwrap_or("");
-        let input = parts.next().unwrap_or("").trim();
-        let Some(node_id) = discovered_nodes.get(point_id) else {
-            println!("[Command] 未发现节点: {point_id}");
-            continue;
-        };
-        match command {
-            "read" => match crate::client_api::read_typed_value(client, node_id).await {
-                Ok(value) => println!("[Read OK] {point_id} = {value}"),
-                Err(error) => println!("[Read Failed] {point_id}: {error:#}"),
-            },
-            "write" if !input.is_empty() => match write_typed_value(client, node_id, input).await {
-                Ok(()) => println!("[Write OK] {point_id} = {input}"),
-                Err(error) => println!("[Write Rejected] {point_id}: {error:#}"),
-            },
-            _ => println!("[Command] 格式: read <点位名称> | write <点位名称> <值>"),
-        }
-    }
-    Ok(())
-}
-
-fn print_browse_tree(nodes: &[BrowseNode], prefix: &str) {
-    for (index, node) in nodes.iter().enumerate() {
-        let is_last = index == nodes.len() - 1;
-        let connector = if is_last { "└── " } else { "├── " };
-
-        let type_info = node
-            .data_type
-            .as_ref()
-            .map(|dt| format!(" [{}]", data_type_name(dt)))
-            .unwrap_or_default();
-        let access_info = node
-            .user_access_level
-            .map(|level| {
-                let read = level & 0x01 != 0;
-                let write = level & 0x02 != 0;
-
-                match (read, write) {
-                    (true, true) => " [RW]",
-                    (true, false) => " [R]",
-                    (false, true) => " [W]",
-                    (false, false) => " [-]",
-                }
-            })
-            .unwrap_or("");
-
-        let rank_info = match node.value_rank {
-            Some(-1) => " [Scalar]",
-            Some(1) => " [Array]",
-            Some(0) => " [Array1D+]",
-            Some(-2) => " [Any]",
-            Some(-3) => " [ScalarOrArray]",
-            Some(_) => " [MultiDim]",
-            None => "",
-        };
-        println!(
-            "{}{}{}{}{}{} ({:?})",
-            prefix, connector, node.browse_name, type_info, access_info, rank_info, node.node_id
-        );
-        let child_prefix = format!("{}{}", prefix, if is_last { "    " } else { "│   " });
-
-        print_browse_tree(&node.children, &child_prefix);
     }
 }

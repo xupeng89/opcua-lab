@@ -187,7 +187,7 @@ cargo run -p opcua-client
 
 操作：`↑/↓` 或 `j/k` 选择节点；`r` 读取；`w` 写入；`Enter` 提交；`Esc` 取消；`q` 退出。
 
-目前 endpoint 和 namespace URI 位于 `opcua-tui/src/main.rs` 的两个常量，默认与实验环境一致。断线后 3 秒重连，订阅通过 `client_api::subscribe_forever` 转发更新。
+目前 endpoint 和 namespace URI 位于 `apps/opcua-client-tui/src/main.rs` 的两个常量，默认与实验环境一致。断线后按指数退避重连（1s 起步、倍数 2、上限 30s，见 `reliability::RetryPolicy`），订阅由 `client_api::SubscriptionSession` 管理，每次连接重建并在会话结束时自动清理监控项任务。
 
 注意：尚未在用户的完整 Cargo workspace 中编译和运行验证。首次 `cargo check -p opcua-tui` 如有版本/API 差异，请提供编译错误。
 

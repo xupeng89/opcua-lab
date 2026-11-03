@@ -8,8 +8,8 @@ use crate::{
 use anyhow::Result;
 use comm_opcua::{
     client_api::{
-        PointUpdate, browse_objects, browse_tree, connect_checked, read_typed_value,
-        resolve_namespace, subscribe_forever, write_typed_value,
+        PointUpdate, SubscriptionSession, browse_objects, browse_tree, connect_checked,
+        read_typed_value, resolve_namespace, write_typed_value,
     },
     reliability::{ConnectionStateMachine, RetryPolicy},
 };
@@ -47,6 +47,9 @@ async fn connect(
     Ok(points)
 }
 
+// 参数虽多，但每个都直接参与单次会话循环（连接描述 / UI 状态 / 输入 / 状态机），
+// 只有一个调用点，再拆参数结构体会是无收益的间接层。
+#[allow(clippy::too_many_arguments)]
 async fn session(
     endpoint: &str,
     namespace: &str,
@@ -62,8 +65,9 @@ async fn session(
     app.status = "Connected".into();
 
     let (tx, mut updates) = mpsc::unbounded_channel::<PointUpdate>();
-    let subscribe = subscribe_forever(client, &points, tx);
-    tokio::pin!(subscribe);
+    // 创建订阅/监控项失败直接返回 Err，由外层按断线处理（退避重连）。
+    // Drop 时自动取消全部监控项任务并删除订阅，重连不会遗留旧任务。
+    let mut subscription = SubscriptionSession::start(client, &points, tx).await?;
 
     let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
     // interval ticks immediately on its first poll; skip that synthetic first tick.
@@ -106,8 +110,8 @@ async fn session(
                     return Ok(());
                 }
             }
-            sub_result = &mut subscribe => {
-                return Err(anyhow::anyhow!("Subscription task ended: {sub_result:?}"));
+            ended = subscription.join_next() => {
+                return Err(anyhow::anyhow!("监控项任务结束: {ended:?}"));
             }
             update = updates.recv() => {
                 match update {

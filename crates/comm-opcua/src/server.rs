@@ -93,13 +93,8 @@ pub fn run_server(app: &AppConfig, points: &PointsConfig) -> Result<()> {
 
     let (server, runner) = ServerBuilder::default().server_urls(&[endpoint]).build();
 
-    println!("OPC UA Server 配置地址: {endpoint}");
-
     // 3. 注册命名空间
     let ns = server.add_namespace(&opcua.namespace_uri);
-
-    println!("Namespace URI: {}", opcua.namespace_uri);
-    println!("Namespace Index: {ns}");
 
     // 4. 初始化统一点位存储
     let point_store = PointStore::new(1024);
@@ -119,11 +114,6 @@ pub fn run_server(app: &AppConfig, points: &PointsConfig) -> Result<()> {
         )?;
     }
 
-    println!(
-        "PointStore 初始化完成，点位数量: {}",
-        point_store.snapshot()?.len()
-    );
-
     // 5. 创建 OPC UA Object 节点
     let mut objects = HashMap::new();
 
@@ -138,8 +128,6 @@ pub fn run_server(app: &AppConfig, points: &PointsConfig) -> Result<()> {
             type_definition: ua::NodeId::ns0(UA_NS0ID_BASEOBJECTTYPE),
             attributes: ua::ObjectAttributes::default().with_display_name(&display_name),
         })?;
-
-        println!("创建 Object: {}", object.id);
 
         objects.insert(object.id.clone(), node_id);
     }
@@ -180,12 +168,6 @@ pub fn run_server(app: &AppConfig, points: &PointsConfig) -> Result<()> {
                 writable: matches!(point.access, PointAccess::ReadWrite),
             },
         )?;
-
-        println!(
-            "创建 Variable: ns={ns};s={} = {:?}",
-            point.id,
-            point_initial_value(point)?
-        );
     }
 
     // 7. 启动运行时
@@ -263,26 +245,15 @@ pub fn run_server(app: &AppConfig, points: &PointsConfig) -> Result<()> {
                     }
                 }
             }
-
-            println!("[Simulation] 线程已退出");
         });
-
-        println!("OPC UA Server 启动，按 Ctrl+C 退出");
-        println!("PointStore 与 OPC UA 节点已双向绑定");
-        println!("OPC UA Endpoint: {endpoint}");
 
         // 8. 主线程运行 OPC UA Server
         let result = runner.run_until_interrupt();
-
-        // 9. 优雅关闭
-        println!("[Server] 正在停止...");
 
         // 停止模拟器产生新事件
         running.store(false, Ordering::Relaxed);
 
         simulation_thread.join().expect("Simulation 线程异常");
-
-        println!("[Server] 所有工作线程已退出");
 
         result?;
 

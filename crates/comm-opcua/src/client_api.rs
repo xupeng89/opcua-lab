@@ -1,8 +1,9 @@
 use anyhow::{Context, Result};
-use open62541::{AsyncClient, ua};
+use open62541::{AsyncClient, AsyncSubscription, ua};
 use std::collections::{HashMap, HashSet};
 
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 
 // 连接及可用性检查：创建 Client 后读取标准 NamespaceArray 节点。
 pub async fn connect_checked(endpoint: &str, timeout: std::time::Duration) -> Result<AsyncClient> {
@@ -99,36 +100,63 @@ pub async fn read_typed_value(client: &AsyncClient, node_id: &ua::NodeId) -> Res
     Ok(variant_to_string(variant))
 }
 
-// 在 LocalSet 中调用；持续保持 Subscription 存活直到 future 被取消。
-// 通过 mpsc 向 CLI / Ratatui / 其他上层应用发送结构化事件。
-pub async fn subscribe_forever(
-    client: &AsyncClient,
-    points: &[(String, ua::NodeId)],
-    tx: mpsc::UnboundedSender<PointUpdate>,
-) -> Result<()> {
-    let subscription = client.create_subscription().await?;
-    for (name, node_id) in points {
-        let monitored_item = subscription.create_monitored_item(node_id).await?;
-        let name = name.clone();
-        let tx = tx.clone();
-        tokio::task::spawn_local(async move {
-            let mut stream = monitored_item;
-            while let Some(data_value) = stream.next().await {
-                let update = PointUpdate {
-                    point_id: name.clone(),
-                    value: data_value.value().map(variant_to_string),
-                    status: format!("{:?}", data_value.status()),
-                };
-                if tx.send(update).is_err() {
-                    break;
+/// 一次连接会话内的 Subscription 及其全部监控项后台任务。
+///
+/// 在 LocalSet 中创建使用：
+/// - 创建订阅或任一监控项失败时返回 `Err`，已建订阅随 drop 自动删除，调用方应重连；
+/// - 根 `tx` 不被长期持有：监控项全部结束后通道自动关闭，接收端 `recv() == None` 可信；
+/// - Drop 时 [`JoinSet`] 取消全部监控项任务，[`AsyncSubscription`] 的 Drop 会
+///   best-effort 向服务端发送 DeleteSubscriptions。会话结束（含重连）前 drop 即可。
+///
+/// 注意：open62541 0.12 在断线时监控项数据流通常静默挂起、既不结束也不报错，
+/// 因此上层仍必须靠心跳主动判定断线，不能只等 [`Self::join_next()`]。
+pub struct SubscriptionSession {
+    // 仅为 Drop 时自动发送 DeleteSubscriptions 而持有，不直接读取。
+    #[allow(dead_code)]
+    subscription: AsyncSubscription,
+    tasks: JoinSet<()>,
+}
+
+impl SubscriptionSession {
+    pub async fn start(
+        client: &AsyncClient,
+        points: &[(String, ua::NodeId)],
+        tx: mpsc::UnboundedSender<PointUpdate>,
+    ) -> Result<Self> {
+        let subscription = client.create_subscription().await?;
+        let mut tasks = JoinSet::new();
+
+        for (name, node_id) in points {
+            let mut monitored_item = subscription.create_monitored_item(node_id).await?;
+            let name = name.clone();
+            let tx = tx.clone();
+            tasks.spawn_local(async move {
+                while let Some(data_value) = monitored_item.next().await {
+                    let update = PointUpdate {
+                        point_id: name.clone(),
+                        value: data_value.value().map(variant_to_string),
+                        status: format!("{:?}", data_value.status()),
+                    };
+                    if tx.send(update).is_err() {
+                        break;
+                    }
                 }
-            }
-        });
+            });
+        }
+
+        // 显式丢弃根 sender：只有任务持有的 clone 存活，通道关闭成为真实的生命周期信号。
+        drop(tx);
+
+        Ok(Self {
+            subscription,
+            tasks,
+        })
     }
-    // subscription 必须一直存活，否则订阅可能被取消。
-    std::future::pending::<()>().await;
-    #[allow(unreachable_code)]
-    Ok(())
+
+    /// 任一监控项任务结束即返回结果；任务集合为空或已全部结束时返回 `None`。
+    pub async fn join_next(&mut self) -> Option<std::result::Result<(), tokio::task::JoinError>> {
+        self.tasks.join_next().await
+    }
 }
 
 pub async fn browse_objects(client: &AsyncClient, ns: u16) -> Result<HashMap<String, ua::NodeId>> {

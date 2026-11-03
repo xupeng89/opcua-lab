@@ -140,10 +140,9 @@ pub fn validate_points(config: &PointsConfig) -> Result<()> {
                     .initial_value
                     .as_float()
                     .or_else(|| point.initial_value.as_integer().map(|n| n as f64))
+                    && (initial < sim.min || initial > sim.max)
                 {
-                    if initial < sim.min || initial > sim.max {
-                        bail!("{}: 初始值超出模拟范围", point.id);
-                    }
+                    bail!("{}: 初始值超出模拟范围", point.id);
                 }
             }
         }

@@ -42,3 +42,9 @@ impl App {
         self.entries.get(self.selected)
     }
 }
+
+impl Default for App {
+    fn default() -> Self {
+        Self::new()
+    }
+}
