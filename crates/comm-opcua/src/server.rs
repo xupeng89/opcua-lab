@@ -1,11 +1,15 @@
 use crate::data_source::PointDataSource;
+use crate::security::SecuritySettings;
 use anyhow::{Context, Result};
 use comm_config::{
     AppConfig, ConnectionConfig, OpcuaRole, PointAccess, PointConfig, PointDataType, PointsConfig,
 };
 use comm_core::PointMetadata;
 use comm_core::{PointStore, PointValue};
-use open62541::{Attributes, ObjectNode, ServerBuilder, VariableNode, ua};
+use open62541::{
+    Attributes, DEFAULT_PORT_NUMBER, DefaultAccessControlWithLoginCallback, ObjectNode, Server,
+    ServerBuilder, ServerRunner, VariableNode, ua,
+};
 use open62541_sys::{
     UA_NS0ID_BASEDATAVARIABLETYPE, UA_NS0ID_BASEOBJECTTYPE, UA_NS0ID_BOOLEAN, UA_NS0ID_DOUBLE,
     UA_NS0ID_HASCOMPONENT, UA_NS0ID_INT32, UA_NS0ID_INT64, UA_NS0ID_OBJECTSFOLDER,
@@ -68,6 +72,53 @@ fn point_ua_data_type(data_type: PointDataType) -> ua::NodeId {
     ua::NodeId::ns0(id)
 }
 
+/// 按配置创建 Server：启用安全策略时加载本端证书并接受客户端证书（仅实验），
+/// 配置了用户名密码时启用登录回调，其余情况保持默认匿名访问。
+fn build_server(endpoint: &str, security: &SecuritySettings) -> Result<(Server, ServerRunner)> {
+    let builder = if security.is_secure() {
+        // open62541 Rust 封装未暴露服务端信任列表/自定义校验，只能接受任意客户端证书。
+        anyhow::ensure!(
+            security.accept_all,
+            "服务端尚不支持信任列表，启用安全策略时请设置 security.accept_all = true（仅限实验环境）"
+        );
+        let (certificate, private_key) = security.load_certificate()?;
+        ServerBuilder::default_with_security_policies(
+            DEFAULT_PORT_NUMBER,
+            &certificate,
+            &private_key,
+        )
+        .context("创建安全策略 Server 失败")?
+        .server_urls(&[endpoint])
+        .accept_all()
+    } else {
+        ServerBuilder::default().server_urls(&[endpoint])
+    };
+
+    let builder = if let (Some(username), Some(password)) = (&security.username, &security.password)
+    {
+        let username = username.clone();
+        let password = password.clone();
+        builder
+            .access_control(DefaultAccessControlWithLoginCallback::new(
+                false,
+                move |user: &ua::String, pass: &ua::ByteString| {
+                    let user_matches = user.as_str() == Some(username.as_str());
+                    let pass_matches = pass.as_bytes() == Some(password.as_bytes());
+                    if user_matches && pass_matches {
+                        ua::StatusCode::GOOD
+                    } else {
+                        ua::StatusCode::BADUSERACCESSDENIED
+                    }
+                },
+            ))
+            .context("配置用户名密码访问控制失败")?
+    } else {
+        builder
+    };
+
+    Ok(builder.build())
+}
+
 pub fn run_server(app: &AppConfig, points: &PointsConfig) -> Result<()> {
     // 1. 查找启用的 OPC UA Server 配置
     let opcua = app
@@ -91,7 +142,8 @@ pub fn run_server(app: &AppConfig, points: &PointsConfig) -> Result<()> {
         anyhow::bail!("无效的 OPC UA Endpoint: {endpoint}");
     }
 
-    let (server, runner) = ServerBuilder::default().server_urls(&[endpoint]).build();
+    let security = SecuritySettings::from_config(opcua)?;
+    let (server, runner) = build_server(endpoint, &security)?;
 
     // 3. 注册命名空间
     let ns = server.add_namespace(&opcua.namespace_uri);

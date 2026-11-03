@@ -34,6 +34,8 @@ pub struct ApplicationConfig {
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "protocol", rename_all = "snake_case")]
+// 配置只在启动时解析一次，枚举体积不影响运行时，不做装箱。
+#[allow(clippy::large_enum_variant)]
 pub enum ConnectionConfig {
     Opcua {
         id: String,
@@ -107,6 +109,25 @@ pub struct OpcuaConfig {
     /// 连接与心跳的可靠性参数；缺省时使用内置默认值。
     #[serde(default)]
     pub reliability: Option<ReliabilityConfig>,
+    /// 证书与用户认证；缺少该段表示匿名 + 无加密（保持旧配置可用）。
+    #[serde(default)]
+    pub security: Option<SecurityConfig>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SecurityConfig {
+    /// 本端证书路径（DER/PEM）。启用加密时必填。
+    pub certificate: Option<String>,
+    /// 本端私钥路径（DER/PEM）。启用加密时必填。
+    pub private_key: Option<String>,
+    /// 客户端信任的服务端证书目录，目录下文件按 DER 字节精确匹配。
+    pub trust_list: Option<String>,
+    /// 跳过证书校验（仅实验环境；服务端当前只支持该方式）。
+    pub accept_all: bool,
+    /// 用户名；与 password 同时配置才启用。
+    pub username: Option<String>,
+    pub password: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

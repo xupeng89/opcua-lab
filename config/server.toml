@@ -12,8 +12,17 @@ enabled = true
 endpoint = "opc.tcp://127.0.0.1:8840"
 application_uri = "urn:dtsp:opcua:server"
 namespace_uri = "urn:dtsp:opcua:lab"
-security_policy = "None"
-security_mode = "None"
+security_policy = "Basic256Sha256"
+security_mode = "SignAndEncrypt"
+
+# 安全与认证配置：首次运行前先执行 ./scripts/gen-dev-certs.sh（config/pki 不入库）。
+# 如需回到无加密模式，把上面改为 security_policy = "None" / security_mode = "None" 并删除本段。
+[connections.opcua.security]
+certificate = "config/pki/server.der"
+private_key = "config/pki/server.key"
+accept_all = true                     # 当前封装不支持服务端信任列表，仅实验
+username = "operator"
+password = "secret"
 
 [[connections]]
 id = "mqtt-publisher"

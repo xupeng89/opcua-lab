@@ -13,6 +13,7 @@ use comm_opcua::{
         connect_checked, read_typed_value, resolve_namespace, write_typed_value,
     },
     reliability::{ConnectionStateMachine, ReliabilitySettings, RetryPolicy},
+    security::SecuritySettings,
 };
 use crossterm::event;
 use open62541::{AsyncClient, ua};
@@ -204,6 +205,7 @@ pub async fn run(
     terminal: &mut TerminalGuard,
     subscription_options: SubscriptionOptions,
     settings: ReliabilitySettings,
+    security: SecuritySettings,
 ) -> Result<()> {
     let policy = RetryPolicy::default();
     let mut connection = ConnectionStateMachine::new();
@@ -221,7 +223,7 @@ pub async fn run(
 
         let connected = tokio::time::timeout(
             settings.connect_timeout,
-            connect_checked(endpoint, settings.probe_timeout),
+            connect_checked(endpoint, settings.probe_timeout, &security),
         )
         .await;
 

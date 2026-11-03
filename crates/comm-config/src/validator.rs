@@ -37,13 +37,27 @@ pub fn validate_config(config: &AppConfig) -> Result<()> {
                     bail!("{id}: Application URI 和 Namespace URI 不能为空");
                 }
 
+                let policy_supported = matches!(
+                    opcua.security_policy.as_str(),
+                    "None" | "Basic256Sha256" | "Aes128_Sha256_RsaOaep" | "Aes256_Sha256_RsaPss"
+                );
+                if !policy_supported {
+                    bail!(
+                        "{id}: 不支持 SecurityPolicy {}（可用: None / Basic256Sha256 / Aes128_Sha256_RsaOaep / Aes256_Sha256_RsaPss）",
+                        opcua.security_policy
+                    );
+                }
+
                 match (opcua.security_policy.as_str(), opcua.security_mode.as_str()) {
                     ("None", "None") => {}
                     ("None", _) => {
                         bail!("{id}: SecurityPolicy None 必须搭配 SecurityMode None");
                     }
-                    _ => {
-                        bail!("{id}: 当前 V1 仅支持本地实验安全配置 None/None");
+                    (_, "Sign" | "SignAndEncrypt") => {}
+                    (_, mode) => {
+                        bail!(
+                            "{id}: 不支持 SecurityMode {mode}（可用: None / Sign / SignAndEncrypt）"
+                        );
                     }
                 }
             }

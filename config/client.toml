@@ -12,8 +12,8 @@ enabled = true
 endpoint = "opc.tcp://127.0.0.1:8840"
 application_uri = "urn:dtsp:opcua:client"
 namespace_uri = "urn:dtsp:opcua:lab"
-security_policy = "None"
-security_mode = "None"
+security_policy = "Basic256Sha256"
+security_mode = "SignAndEncrypt"
 
 # 订阅/采样参数（可选；缺省使用 UA 默认值：发布 500ms、队列 1、丢弃最旧）
 [connections.opcua.subscription]
@@ -31,3 +31,13 @@ probe_timeout_ms = 4000
 heartbeat_interval_ms = 3000
 heartbeat_timeout_ms = 2000
 max_heartbeat_failures = 2
+
+# 安全与认证配置：首次运行前先执行 ./scripts/gen-dev-certs.sh（config/pki 不入库）。
+# 如需回到无加密模式，把上面改为 security_policy = "None" / security_mode = "None" 并删除本段。
+[connections.opcua.security]
+certificate = "config/pki/client.der"
+private_key = "config/pki/client.key"
+trust_list = "config/pki/trust-client"
+accept_all = false
+username = "operator"
+password = "secret"

@@ -1,9 +1,10 @@
+use crate::security::{SecuritySettings, TrustListVerifier};
 use anyhow::{Context, Result};
 use comm_config::SubscriptionConfig;
 use comm_core::PointQuality;
 use open62541::{
-    AsyncClient, AsyncMonitoredItem, AsyncSubscription, MonitoredItemCreateRequestBuilder,
-    SubscriptionBuilder, ua,
+    AsyncClient, AsyncMonitoredItem, AsyncSubscription, ClientBuilder, DataType as _,
+    MonitoredItemCreateRequestBuilder, SubscriptionBuilder, ua,
 };
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
@@ -13,11 +14,49 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
 // 连接及可用性检查：创建 Client 后读取标准 NamespaceArray 节点。
-pub async fn connect_checked(endpoint: &str, timeout: std::time::Duration) -> Result<AsyncClient> {
-    let client = AsyncClient::new(endpoint)?;
+pub async fn connect_checked(
+    endpoint: &str,
+    timeout: std::time::Duration,
+    security: &SecuritySettings,
+) -> Result<AsyncClient> {
+    let client = if security.is_secure() {
+        build_secure_client(endpoint, security)?
+    } else {
+        AsyncClient::new(endpoint)?
+    };
     let node = ua::NodeId::numeric(0, 2255);
     tokio::time::timeout(timeout, client.read_value(&node)).await??;
     Ok(client)
+}
+
+fn build_secure_client(endpoint: &str, security: &SecuritySettings) -> Result<AsyncClient> {
+    let (certificate, private_key) = security.load_certificate()?;
+
+    let mut builder = ClientBuilder::default_encryption(&certificate, &private_key)
+        .context("创建加密客户端失败")?
+        .security_policy_uri(ua::String::new(security.policy.uri())?)
+        .security_mode(security.mode.to_ua())
+        .client_description(
+            ua::ApplicationDescription::init()
+                .with_application_uri(&security.application_uri)
+                .with_application_name("en-US", "DTSP OPC UA Client"),
+        );
+
+    builder = if security.accept_all {
+        builder.accept_all()
+    } else {
+        builder.certificate_verification(ua::CertificateVerification::custom(
+            TrustListVerifier::new(security.trust_certificates()?),
+        ))
+    };
+
+    if let (Some(username), Some(password)) = (&security.username, &security.password) {
+        builder = builder.user_identity_token(&ua::UserIdentityToken::from(
+            ua::UserNameIdentityToken::new(username, password),
+        ));
+    }
+
+    Ok(builder.connect(endpoint)?.into_async())
 }
 
 pub async fn resolve_namespace(client: &AsyncClient, uri: &str) -> Result<u16> {

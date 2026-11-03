@@ -247,9 +247,22 @@ cargo run -p opcua-client-tui
 
 ## 重要边界
 
-服务端 TUI 通过**本地 OPC UA 监控客户端**访问 Server，读写均走正常 OPC UA 路径和权限校验；并不是直接调用服务端 PointStore。Server TUI 顶部 Connected 表示**监控连接正常**，不能等同于外部客户端连接数。现有 `run_server` 未暴露 Session/Channel 统计，所以本版**不提供真实外部连接数**；要实现真实连接数量、会话列表、服务端内部日志，需要后续给 `comm-opcua::server` 添加生命周期事件/统计接口。子进程标准输出暂未接入事件区。
+服务端 TUI 通过**本地 OPC UA 监控客户端**访问 Server，读写均走正常 OPC UA 路径和权限校验；并不是直接调用服务端 PointStore。Server TUI 顶部 Connected 表示**监控连接正常**。服务端会在 `urn:dtsp:opcua:lab` 命名空间下发布 `server_session_count` 节点（每秒刷新当前会话数），Server TUI 标题栏显示的 Sessions 即读取该值；它**包含监控客户端自身的会话**，因此至少为 1。会话列表、服务端内部日志和子进程标准输出尚未接入事件区。
 
-**验证状态：** 根据此前可运行的单 TUI 源码拆分和扩展，当前环境没有 cargo/Rust 工具链，未执行 `cargo check` 或实际 TUI 运行验证。
+## 安全配置（实验版）
+
+支持的安全策略：`Basic256Sha256`、`Aes128_Sha256_RsaOaep`、`Aes256_Sha256_RsaPss`；安全模式：`Sign`、`SignAndEncrypt`。仓库默认配置已启用 `Basic256Sha256 / SignAndEncrypt` + 用户名密码。
+
+1. **首次运行前**生成自签名证书与信任目录（仅本地实验，`config/pki` 已被 git 忽略）：
+
+   ```sh
+   ./scripts/gen-dev-certs.sh
+   ```
+
+2. 服务端与客户端的证书、私钥、信任目录路径在 `config/server.toml`、`config/client.toml` 的 `[connections.opcua.security]` 中配置。
+3. 用户名密码必须与安全策略同时启用（不支持明文通道上的令牌）。如需回到本地无加密模式，把 `security_policy` / `security_mode` 改为 `None` 并删除 `[connections.opcua.security]` 段。
+
+当前限制：客户端信任列表按 DER 精确匹配，不校验证书链、有效期和 CRL；服务端封装未暴露信任列表接口，只能 `accept_all = true`（启动时会强制检查），因此服务端会接受任意客户端证书。证书自动更新/吊销未实现。
 
 从目前 `opcua-lab` 的实现来看，你已经完成了 OPC UA 通信原型 + 双 TUI 调试工具的基础架构。
 
@@ -281,7 +294,7 @@ cargo run -p opcua-client-tui
 | PointStore                                | 已实现         | 并发、质量、时间戳     |
 | Client TUI                                | 基础版本       | 工业调试体验           |
 | Server TUI                                | 基础版本       | 真实服务端状态监控     |
-| 安全认证                                  | 目前 None/None | 证书、加密、用户授权   |
+| 安全认证                                  | 基础加密与登录 | 证书链、细粒度授权、更新 |
 | 自动化测试                                | 部分手工验证   | 集成、压力、故障测试   |
 | 工业部署                                  | 尚未验证       | 可观测、可恢复、可维护 |
 
@@ -291,7 +304,7 @@ cargo run -p opcua-client-tui
 
 P0 · 必须
 
-当前采用 `SecurityPolicy None / SecurityMode None`，只适合本地实验。工业部署需要证书信任链、加密通信、用户身份认证、读写授权和证书更新机制。还需要验证所选 open62541 Rust 封装与底层构建是否支持目标安全策略。
+已支持 `Basic256Sha256` + `SignAndEncrypt` + 用户名密码登录，客户端可配置 DER 信任列表；默认仍为 `None/None`。距离工业要求还缺：证书链/有效期校验、服务端信任列表（当前封装只支持 `accept_all`）、读写权限模型、证书轮换与 CRL。这些需在后续阶段补齐。
 
 2\. 连接与会话管理
 
@@ -351,7 +364,7 @@ P0 · 必须
 
 安全与权限
 
-证书、加密、认证、节点级授权
+证书、加密、认证、节点级授权（加密与用户名登录已完成，节点级授权待做）
 
 优先
 

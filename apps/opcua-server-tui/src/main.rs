@@ -1,6 +1,8 @@
 use anyhow::{Context, Result};
 use comm_config::{OpcuaRole, load_config};
-use comm_opcua::{client_api::SubscriptionOptions, reliability::ReliabilitySettings};
+use comm_opcua::{
+    client_api::SubscriptionOptions, reliability::ReliabilitySettings, security::SecuritySettings,
+};
 use comm_tui::{input::spawn_keyboard, runtime::run, state::App, terminal::TerminalGuard};
 use std::{
     process::{Child, Command, Stdio},
@@ -39,6 +41,7 @@ fn main() -> Result<()> {
     let opcua = config
         .enabled_opcua(OpcuaRole::Server)
         .context("未找到启用的 OPC UA Server 配置")?;
+    let security = SecuritySettings::from_config(opcua)?;
 
     let mut server = launch_server()?;
     let mut terminal = TerminalGuard::new()?;
@@ -54,7 +57,7 @@ fn main() -> Result<()> {
 
     local.block_on(&runtime, async {
         tokio::select! {
-            result = run(&opcua.endpoint,&opcua.namespace_uri,"OPC UA SERVER MONITOR",&mut app,&mut keys,&mut terminal, SubscriptionOptions::default(), ReliabilitySettings::default()) => result,
+            result = run(&opcua.endpoint,&opcua.namespace_uri,"OPC UA SERVER MONITOR",&mut app,&mut keys,&mut terminal, SubscriptionOptions::default(), ReliabilitySettings::default(), security) => result,
             _ = async { loop { tokio::time::sleep(Duration::from_secs(1)).await; if let Ok(Some(status))=server.0.try_wait() { return status; } } } => Err(anyhow::anyhow!("Server process exited")),
         }
     })

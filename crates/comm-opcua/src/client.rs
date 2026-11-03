@@ -6,6 +6,7 @@ use crate::client_api::{
     resolve_namespace,
 };
 use crate::reliability::{ConnectionStateMachine, ReliabilitySettings, RetryPolicy};
+use crate::security::SecuritySettings;
 use open62541::{AsyncClient, ua};
 use std::collections::HashMap;
 use std::time::Duration;
@@ -26,6 +27,7 @@ pub async fn run_client(app: &AppConfig, points: &PointsConfig) -> Result<()> {
     let endpoint = opcua.endpoint.clone();
     let subscription_options = SubscriptionOptions::from_config(opcua.subscription.as_ref())?;
     let settings = ReliabilitySettings::from_config(opcua.reliability.as_ref())?;
+    let security = SecuritySettings::from_config(opcua)?;
     let policy = RetryPolicy::default();
     let mut connection = ConnectionStateMachine::new();
 
@@ -34,7 +36,7 @@ pub async fn run_client(app: &AppConfig, points: &PointsConfig) -> Result<()> {
 
         let client = match tokio::time::timeout(
             settings.connect_timeout,
-            connect_checked(&endpoint, settings.probe_timeout),
+            connect_checked(&endpoint, settings.probe_timeout, &security),
         )
         .await
         {
