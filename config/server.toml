@@ -20,7 +20,9 @@ security_mode = "SignAndEncrypt"
 [connections.opcua.security]
 certificate = "config/pki/server.der"
 private_key = "config/pki/server.key"
-accept_all = true                     # 当前封装不支持服务端信任列表，仅实验
+trust_list = "config/pki/trust-server"  # 服务端信任的客户端证书（gen-dev-certs.sh 生成根 CA）
+# crl_list = "config/pki/crl-server"    # 可选：DER CRL 目录；加载后未覆盖的签发者会被拒绝
+# accept_all = true                     # 仅实验环境：跳过客户端证书校验（优先于 trust_list）
 # username = "operator"
 # password = "secret"
 
@@ -54,7 +56,7 @@ security_mode = "SignAndEncrypt"
 [connections.opcua.security]
 certificate = "config/pki/server.der"
 private_key = "config/pki/server.key"
-accept_all = true
+trust_list = "config/pki/trust-server"
 
 [[connections.opcua.security.users]]
 username = "operator"

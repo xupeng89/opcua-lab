@@ -95,6 +95,8 @@ pub struct SecuritySettings {
     pub certificate: Option<PathBuf>,
     pub private_key: Option<PathBuf>,
     pub trust_list: Option<PathBuf>,
+    /// 服务端信任的客户端证书吊销列表目录（DER CRL）；客户端不使用。
+    pub crl_list: Option<PathBuf>,
     pub accept_all: bool,
     pub username: Option<String>,
     pub password: Option<String>,
@@ -111,6 +113,7 @@ impl Default for SecuritySettings {
             certificate: None,
             private_key: None,
             trust_list: None,
+            crl_list: None,
             accept_all: false,
             username: None,
             password: None,
@@ -199,6 +202,7 @@ impl SecuritySettings {
             certificate: security.certificate.map(PathBuf::from),
             private_key: security.private_key.map(PathBuf::from),
             trust_list: security.trust_list.map(PathBuf::from),
+            crl_list: security.crl_list.map(PathBuf::from),
             accept_all: security.accept_all,
             username: security.username,
             password: security.password,
@@ -236,21 +240,53 @@ impl SecuritySettings {
         ))
     }
 
-    /// 读取信任目录中的证书（DER 字节，用于精确匹配校验）。
+    /// 读取信任目录中的证书（DER 字节，用于链校验）。
     pub fn trust_certificates(&self) -> Result<Vec<Vec<u8>>> {
         let dir = self
             .trust_list
             .as_deref()
             .context("未配置 security.trust_list")?;
-        read_der_files(dir)
+        read_der_files(dir, "信任证书")
+    }
+
+    /// 读取服务端 CRL 目录；未配置时返回空列表。
+    pub fn trust_crls(&self) -> Result<Vec<Vec<u8>>> {
+        let Some(dir) = self.crl_list.as_deref() else {
+            return Ok(Vec::new());
+        };
+        read_der_files(dir, "吊销列表")
+    }
+
+    /// 构建服务端信任列表：信任证书 + 可选 CRL，用于 secureChannelPKI / sessionPKI。
+    ///
+    /// open62541 在加载 CRL 后，若证书签发者不被任何 CRL 覆盖会按吊销状态未知拒绝，
+    /// 因此 `crl_list` 必须覆盖信任列表中的所有签发者。
+    pub fn server_trust_list(&self) -> Result<ua::TrustListDataType> {
+        let certificates = self.trust_certificates()?;
+        let trusted: Vec<ua::String> = certificates.iter().map(|der| der_string(der)).collect();
+        let mut trust_list = ua::TrustListDataType::init().with_trusted_certificates(&trusted);
+
+        let crls = self.trust_crls()?;
+        if !crls.is_empty() {
+            let revoked: Vec<ua::String> = crls.iter().map(|der| der_string(der)).collect();
+            trust_list = trust_list.with_trusted_crls(&revoked);
+        }
+
+        Ok(trust_list)
     }
 }
 
-fn read_der_files(dir: &Path) -> Result<Vec<Vec<u8>>> {
-    let entries =
-        fs::read_dir(dir).with_context(|| format!("读取信任目录失败: {}", dir.display()))?;
+/// DER 可能包含 NUL 字节，不能走 ua::String::new（它按 C 字符串语义构造）。
+fn der_string(der: &[u8]) -> ua::String {
+    // SAFETY: ByteString 与 String 底层都是 UA_String，转换只改变语义。
+    unsafe { ua::String::from_raw(ua::ByteString::new(der).into_raw()) }
+}
 
-    let mut certificates = Vec::new();
+fn read_der_files(dir: &Path, kind: &str) -> Result<Vec<Vec<u8>>> {
+    let entries =
+        fs::read_dir(dir).with_context(|| format!("读取{kind}目录失败: {}", dir.display()))?;
+
+    let mut files = Vec::new();
     for entry in entries {
         let path = entry?.path();
         if !path.is_file() {
@@ -258,17 +294,17 @@ fn read_der_files(dir: &Path) -> Result<Vec<Vec<u8>>> {
         }
 
         let bytes =
-            fs::read(&path).with_context(|| format!("读取信任证书失败: {}", path.display()))?;
+            fs::read(&path).with_context(|| format!("读取{kind}失败: {}", path.display()))?;
         anyhow::ensure!(
             !bytes.starts_with(b"-----BEGIN"),
-            "信任证书必须是 DER 格式: {}（可用 openssl x509 -in cert.pem -outform der 转换）",
+            "{kind}必须是 DER 格式: {}（PEM 可用 openssl x509/crl -outform der 转换）",
             path.display()
         );
-        certificates.push(bytes);
+        files.push(bytes);
     }
 
-    anyhow::ensure!(!certificates.is_empty(), "信任目录为空: {}", dir.display());
-    Ok(certificates)
+    anyhow::ensure!(!files.is_empty(), "{kind}目录为空: {}", dir.display());
+    Ok(files)
 }
 
 impl SecuritySettings {
@@ -278,14 +314,7 @@ impl SecuritySettings {
     /// 信任目录应放根 CA（或直接信任的叶子）证书，不再要求与被校验证书逐字节相同。
     pub fn certificate_verification(&self) -> Result<ua::CertificateVerification> {
         let certificates = self.trust_certificates()?;
-        let trusted: Vec<ua::String> = certificates
-            .iter()
-            .map(|der| {
-                // DER 可能包含 NUL 字节，不能走 ua::String::new（它按 C 字符串语义构造）。
-                // SAFETY: ByteString 与 String 底层都是 UA_String，转换只改变语义。
-                unsafe { ua::String::from_raw(ua::ByteString::new(der).into_raw()) }
-            })
-            .collect();
+        let trusted: Vec<ua::String> = certificates.iter().map(|der| der_string(der)).collect();
         let trust_list = ua::TrustListDataType::init().with_trusted_certificates(&trusted);
         Ok(ua::CertificateVerification::memory_store(
             &ua::NodeId::numeric(

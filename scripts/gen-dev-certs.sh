@@ -60,7 +60,7 @@ EOF
 sign server "DNS:localhost,IP:127.0.0.1,URI:urn:open62541.unconfigured.application,URI:urn:dtsp:opcua:server"
 sign client "DNS:localhost,IP:127.0.0.1,URI:urn:dtsp:opcua:client"
 
-# 客户端信任目录只放根 CA；服务端当前仍只能 accept_all，trust-server 暂不生效。
+# 客户端与服务端信任目录都放根 CA：前者校验服务端证书，后者校验客户端证书。
 cp "$ca_der" "$pki/trust-client/"
 cp "$ca_der" "$pki/trust-server/"
 

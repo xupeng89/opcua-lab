@@ -195,6 +195,192 @@ fn make_certificate(dir: &Path, name: &str, application_uri: &str) -> Result<(Pa
     Ok((certificate_path, private_key_path))
 }
 
+fn run(command: &mut Command) -> Result<()> {
+    let output = command
+        .output()
+        .with_context(|| format!("执行 {:?} 失败", command.get_program()))?;
+    if !output.status.success() {
+        bail!(
+            "{:?} 返回 {}：\n{}",
+            command.get_program(),
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    Ok(())
+}
+
+/// 用 openssl 搭建最小 CA 数据库：签发客户端证书，并可按需吊销后重建 CRL。
+struct CaPki {
+    /// openssl.cnf 路径，后续吊销/重建 CRL 复用。
+    config: PathBuf,
+    client_pem: PathBuf,
+    client_certificate: PathBuf,
+    client_key: PathBuf,
+    crl_dir: PathBuf,
+}
+
+impl CaPki {
+    fn create(root: &Path, trust_dir: &Path, crl_dir: &Path) -> Result<Self> {
+        let db = root.join("db");
+        std::fs::create_dir_all(db.join("newcerts"))?;
+        std::fs::create_dir_all(trust_dir)?;
+        std::fs::create_dir_all(crl_dir)?;
+        std::fs::write(db.join("index.txt"), "")?;
+        std::fs::write(db.join("serial"), "1000\n")?;
+        std::fs::write(db.join("crlnumber"), "1000\n")?;
+
+        run(Command::new("openssl").args([
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            &root.join("ca.key").to_string_lossy(),
+            "-out",
+            &root.join("ca.pem").to_string_lossy(),
+            "-days",
+            "365",
+            "-subj",
+            "/C=CN/O=DTSP/CN=Test CA",
+            "-addext",
+            "basicConstraints=critical,CA:TRUE",
+            "-addext",
+            "keyUsage=critical,keyCertSign,cRLSign",
+        ]))?;
+        run(Command::new("openssl").args([
+            "x509",
+            "-in",
+            &root.join("ca.pem").to_string_lossy(),
+            "-outform",
+            "der",
+            "-out",
+            &trust_dir.join("ca.der").to_string_lossy(),
+        ]))?;
+
+        let config = root.join("openssl.cnf");
+        std::fs::write(
+            &config,
+            format!(
+                r#"[ca]
+default_ca = CA_default
+[CA_default]
+dir = {db}
+database = {db}/index.txt
+new_certs_dir = {db}/newcerts
+serial = {db}/serial
+crlnumber = {db}/crlnumber
+certificate = {root}/ca.pem
+private_key = {root}/ca.key
+default_md = sha256
+default_days = 365
+default_crl_days = 30
+policy = policy_any
+unique_subject = no
+[policy_any]
+commonName = supplied
+[client_ext]
+subjectAltName = DNS:localhost,IP:127.0.0.1,URI:urn:dtsp:opcua:client
+basicConstraints = critical,CA:FALSE
+keyUsage = critical,digitalSignature,nonRepudiation,keyEncipherment,dataEncipherment
+extendedKeyUsage = serverAuth,clientAuth
+"#,
+                db = db.display(),
+                root = root.display(),
+            ),
+        )?;
+
+        let client_pem = root.join("client.pem");
+        run(Command::new("openssl").args([
+            "req",
+            "-new",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            &root.join("client.key").to_string_lossy(),
+            "-out",
+            &root.join("client.csr").to_string_lossy(),
+            "-subj",
+            "/C=CN/O=DTSP/CN=client",
+        ]))?;
+        run(Command::new("openssl").args([
+            "ca",
+            "-batch",
+            "-config",
+            &config.to_string_lossy(),
+            "-extensions",
+            "client_ext",
+            "-in",
+            &root.join("client.csr").to_string_lossy(),
+            "-out",
+            &client_pem.to_string_lossy(),
+        ]))?;
+
+        let client_certificate = root.join("client.der");
+        run(Command::new("openssl").args([
+            "x509",
+            "-in",
+            &client_pem.to_string_lossy(),
+            "-outform",
+            "der",
+            "-out",
+            &client_certificate.to_string_lossy(),
+        ]))?;
+
+        let pki = Self {
+            config,
+            client_pem,
+            client_certificate,
+            client_key: root.join("client.key"),
+            crl_dir: crl_dir.to_path_buf(),
+        };
+        pki.generate_crl()?;
+        Ok(pki)
+    }
+
+    fn generate_crl(&self) -> Result<()> {
+        // PEM 中间文件放在 CA 目录，CRL 目录只保留 DER，避免被当成信任列表文件加载。
+        let crl_pem = self
+            .config
+            .parent()
+            .context("CA 配置缺少父目录")?
+            .join("crl.pem");
+        run(Command::new("openssl").args([
+            "ca",
+            "-batch",
+            "-config",
+            &self.config.to_string_lossy(),
+            "-gencrl",
+            "-out",
+            &crl_pem.to_string_lossy(),
+        ]))?;
+        run(Command::new("openssl").args([
+            "crl",
+            "-in",
+            &crl_pem.to_string_lossy(),
+            "-outform",
+            "der",
+            "-out",
+            &self.crl_dir.join("crl.der").to_string_lossy(),
+        ]))?;
+        Ok(())
+    }
+
+    fn revoke_client(&self) -> Result<()> {
+        run(Command::new("openssl").args([
+            "ca",
+            "-batch",
+            "-config",
+            &self.config.to_string_lossy(),
+            "-revoke",
+            &self.client_pem.to_string_lossy(),
+        ]))?;
+        self.generate_crl()
+    }
+}
+
 /// 一个进程内运行多个 Server 的测试配置。
 fn multi_server_config(ports: &[u16]) -> String {
     let mut config =
@@ -276,21 +462,26 @@ fn prepare_secure_config(
     let dir = temp_dir(port);
     let pki = dir.join("pki");
     let trust = dir.join("trust");
+    let server_trust = dir.join("trust-server");
     std::fs::create_dir_all(&pki)?;
     std::fs::create_dir_all(&trust)?;
+    std::fs::create_dir_all(&server_trust)?;
 
     let (server_certificate, server_key) =
         make_certificate(&pki, "server", "urn:open62541.unconfigured.application")?;
     let (client_certificate, client_key) =
         make_certificate(&pki, "client", "urn:dtsp:opcua:client")?;
 
-    // 信任目录放服务端证书：自签名证书作为直接信任锚，链校验走 mbedtls memory store。
+    // 客户端信任目录放服务端证书，服务端信任目录放客户端证书：自签名证书作为
+    // 直接信任锚，链校验走 mbedtls memory store。
     std::fs::copy(&server_certificate, trust.join("server.der"))?;
+    std::fs::copy(&client_certificate, server_trust.join("client.der"))?;
 
     let mut security_section = format!(
-        "\n[connections.opcua.security]\ncertificate = \"{}\"\nprivate_key = \"{}\"\naccept_all = true\n",
+        "\n[connections.opcua.security]\ncertificate = \"{}\"\nprivate_key = \"{}\"\ntrust_list = \"{}\"\n",
         server_certificate.display(),
-        server_key.display()
+        server_key.display(),
+        server_trust.display()
     );
     for (username, password, role) in users {
         security_section.push_str(&format!(
@@ -308,6 +499,7 @@ fn prepare_secure_config(
             certificate: Some(client_certificate.clone()),
             private_key: Some(client_key.clone()),
             trust_list: Some(trust.clone()),
+            crl_list: None,
             accept_all: false,
             username: Some((*username).into()),
             password: Some((*password).into()),
@@ -535,6 +727,188 @@ async fn role_authorization_restricts_read_and_write() -> Result<()> {
     assert_eq!(
         read_typed_value(&operator_client, &temperature).await?,
         "30.000"
+    );
+
+    disconnect(viewer_client).await;
+    disconnect(operator_client).await;
+    let _ = server.kill();
+    let _ = server.wait();
+    Ok(())
+}
+
+/// 服务端信任列表：只信任目录中的客户端证书，未受信客户端在握手阶段被拒。
+#[tokio::test]
+async fn server_rejects_client_not_in_trust_list() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let (config, settings) =
+        prepare_secure_config(port, &[("operator", "secret", "admin")], DEFAULT_POINTS)?;
+    let trusted = settings.into_iter().next().context("缺少客户端安全设置")?;
+
+    let mut server = spawn_server(&config.0)?;
+    let client = wait_connectable(&endpoint, &trusted).await?;
+    assert!(probe_read(&client).await, "受信客户端应能连接");
+    disconnect(client).await;
+
+    // 新证书不在服务端信任目录中。
+    let (intruder_certificate, intruder_key) =
+        make_certificate(&config.0.join("pki"), "intruder", "urn:dtsp:opcua:client")?;
+    let untrusted = SecuritySettings {
+        certificate: Some(intruder_certificate),
+        private_key: Some(intruder_key),
+        ..trusted
+    };
+
+    let result = timeout(
+        Duration::from_secs(10),
+        connect_checked(&endpoint, PROBE_TIMEOUT, &untrusted),
+    )
+    .await;
+    assert!(
+        matches!(result, Ok(Err(_))),
+        "未受信客户端应被拒绝，实际: {result:?}"
+    );
+
+    let _ = server.kill();
+    let _ = server.wait();
+    Ok(())
+}
+
+/// CRL：服务端加载吊销列表后，已吊销的客户端证书在握手中被拒。
+#[tokio::test]
+async fn crl_revoked_client_is_rejected() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let dir = temp_dir(port);
+    let pki = dir.join("pki");
+    std::fs::create_dir_all(&pki)?;
+
+    let client_trust = dir.join("trust-client");
+    std::fs::create_dir_all(&client_trust)?;
+    let (server_certificate, server_key) =
+        make_certificate(&pki, "server", "urn:open62541.unconfigured.application")?;
+    std::fs::copy(&server_certificate, client_trust.join("server.der"))?;
+
+    let ca = CaPki::create(&dir.join("ca"), &dir.join("trust-server"), &dir.join("crl"))?;
+    let security_section = format!(
+        "\n[connections.opcua.security]\ncertificate = \"{}\"\nprivate_key = \"{}\"\ntrust_list = \"{}\"\ncrl_list = \"{}\"\n",
+        server_certificate.display(),
+        server_key.display(),
+        dir.join("trust-server").display(),
+        dir.join("crl").display()
+    );
+    let config = TempConfig::write(
+        port,
+        &server_config(port, "Basic256Sha256", "SignAndEncrypt", &security_section),
+        DEFAULT_POINTS,
+    )?;
+
+    let security = SecuritySettings {
+        policy: SecurityPolicy::Basic256Sha256,
+        mode: SecurityMode::SignAndEncrypt,
+        application_uri: "urn:dtsp:opcua:client".into(),
+        certificate: Some(ca.client_certificate.clone()),
+        private_key: Some(ca.client_key.clone()),
+        trust_list: Some(client_trust),
+        crl_list: None,
+        accept_all: false,
+        username: None,
+        password: None,
+        users: Vec::new(),
+    };
+
+    // 1. 未吊销：CRL 覆盖 CA 且不含该证书，允许连接。
+    let mut server = spawn_server(&config.0)?;
+    let client = wait_connectable(&endpoint, &security).await?;
+    assert!(probe_read(&client).await, "未吊销的证书应能连接");
+    disconnect(client).await;
+    let _ = server.kill();
+    let _ = server.wait();
+
+    // 2. 吊销并重建 CRL；CRL 在 Server 启动时加载，因此需要重启。
+    ca.revoke_client()?;
+    let mut server = spawn_server(&config.0)?;
+    let result = timeout(
+        Duration::from_secs(10),
+        connect_checked(&endpoint, PROBE_TIMEOUT, &security),
+    )
+    .await;
+    assert!(
+        matches!(result, Ok(Err(_))),
+        "已吊销的客户端证书应被拒绝，实际: {result:?}"
+    );
+
+    let _ = server.kill();
+    let _ = server.wait();
+    Ok(())
+}
+
+/// 浏览级授权：无读权限的点位不能被直接 Browse，也不能读取 BrowseName 属性。
+#[tokio::test]
+async fn browse_denies_nodes_without_read_permission() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let (config, settings) = prepare_secure_config(
+        port,
+        &[
+            ("operator", "secret", "operator"),
+            ("viewer", "viewer", "viewer"),
+        ],
+        ROLE_POINTS,
+    )?;
+    let operator = &settings[0];
+    let viewer = &settings[1];
+
+    let mut server = spawn_server(&config.0)?;
+    let operator_client = wait_connectable(&endpoint, operator).await?;
+    let viewer_client = wait_connectable(&endpoint, viewer).await?;
+
+    let ns = resolve_namespace(&operator_client, "urn:dtsp:opcua:lab").await?;
+    let temperature = ua::NodeId::string(ns, "Temperature");
+    let pressure = ua::NodeId::string(ns, "Pressure");
+    let browse = ua::BrowseDescription::default();
+
+    // operator 可读 Pressure，因此可以浏览；viewer 无读权限，直接 Browse 被拒。
+    assert!(
+        operator_client
+            .browse(&browse.clone().with_node_id(&pressure))
+            .await
+            .is_ok(),
+        "operator 应能浏览 Pressure"
+    );
+    assert!(
+        viewer_client
+            .browse(&browse.clone().with_node_id(&pressure))
+            .await
+            .is_err(),
+        "无读权限的 viewer 不应能浏览 Pressure"
+    );
+
+    // viewer 读取 BrowseName 属性同样被拒。
+    let denied = viewer_client
+        .read_attribute(&pressure, ua::AttributeId::BROWSENAME_T)
+        .await?;
+    assert!(
+        denied.status().is_some_and(|status| !status.is_good()),
+        "viewer 读取 Pressure 的 BrowseName 应被拒: {:?}",
+        denied.status()
+    );
+
+    // Temperature 对 viewer 可读，浏览与属性读取都正常。
+    assert!(
+        viewer_client
+            .browse(&browse.clone().with_node_id(&temperature))
+            .await
+            .is_ok(),
+        "viewer 应能浏览可读的 Temperature"
+    );
+    let allowed = viewer_client
+        .read_attribute(&temperature, ua::AttributeId::BROWSENAME_T)
+        .await?;
+    assert!(
+        allowed.status().is_none_or(|status| status.is_good()),
+        "viewer 读取 Temperature 的 BrowseName 应成功: {:?}",
+        allowed.status()
     );
 
     disconnect(viewer_client).await;

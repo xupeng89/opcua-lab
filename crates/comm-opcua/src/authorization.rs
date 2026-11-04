@@ -17,7 +17,10 @@ use anyhow::{Result, ensure};
 use comm_config::{PointConfig, PointsConfig};
 use open62541::{AccessControl, DataType as _, Error, ua};
 use open62541_sys::{
-    UA_AccessControl, UA_AccessControl_defaultWithLoginCallback, UA_Byte, UA_ByteString, UA_NodeId,
+    UA_AccessControl, UA_AccessControl_defaultWithLoginCallback, UA_Boolean, UA_Byte,
+    UA_ByteString, UA_CertificateGroup_Memorystore,
+    UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP,
+    UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTUSERTOKENGROUP, UA_NodeId,
     UA_STATUSCODE_BADINTERNALERROR, UA_STATUSCODE_BADUSERACCESSDENIED, UA_STATUSCODE_GOOD,
     UA_Server, UA_ServerConfig, UA_String, UA_UsernamePasswordLogin,
 };
@@ -118,7 +121,7 @@ impl Authorization {
         }
     }
 
-    pub fn access_control(&self) -> impl AccessControl {
+    pub(crate) fn access_control(&self) -> RoleBasedAccessControl {
         RoleBasedAccessControl {
             users: self.users.clone(),
             policies: Arc::clone(&self.policies),
@@ -127,12 +130,12 @@ impl Authorization {
 }
 
 /// 覆盖默认插件：登录回调记录角色，读取访问级别时按角色裁剪读写位。
-struct RoleBasedAccessControl {
+pub(crate) struct RoleBasedAccessControl {
     users: Vec<UserAccount>,
     policies: Policies,
 }
 
-struct LoginState {
+pub(crate) struct LoginState {
     users: Vec<UserAccount>,
     policies: Policies,
 }
@@ -179,9 +182,99 @@ unsafe impl AccessControl for RoleBasedAccessControl {
         // 默认插件的读写权限全开放（0xFF），这里替换为按角色裁剪的实现。
         config.accessControl.getUserAccessLevel = Some(get_user_access_level);
         config.accessControl.closeSession = Some(close_session);
+        // 无读权限的点位也不允许直接 Browse / 读取 BrowseName 等属性。
+        config.accessControl.allowBrowseNode = Some(allow_browse_node);
 
         Ok(state)
     }
+}
+
+/// 服务端构建前的组合配置：可选的角色授权 + 可选的客户端证书信任列表。
+///
+/// open62541-rs 的 `ServerBuilder` 没有暴露 PKI 设置入口，但公开的
+/// `AccessControl::apply()` 能拿到 `&mut UA_ServerConfig`，因此在同一扩展点里完成
+/// secureChannelPKI / sessionPKI 的信任列表安装。
+pub(crate) struct ServerAccessControl {
+    authorization: Option<RoleBasedAccessControl>,
+    trust_list: Option<ua::TrustListDataType>,
+}
+
+impl ServerAccessControl {
+    pub(crate) fn new(
+        authorization: Option<RoleBasedAccessControl>,
+        trust_list: Option<ua::TrustListDataType>,
+    ) -> Self {
+        Self {
+            authorization,
+            trust_list,
+        }
+    }
+}
+
+// SAFETY: 有用户时由 RoleBasedAccessControl 完整替换访问控制并返回其 Sentinel；
+// 无用户时沿用默认插件（此前没有 apply 过的 Sentinel 需要清理）。信任列表在 build 前安装。
+unsafe impl AccessControl for ServerAccessControl {
+    type Sentinel = Option<Box<LoginState>>;
+
+    unsafe fn apply(self, config: &mut UA_ServerConfig) -> open62541::Result<Self::Sentinel> {
+        let sentinel = match self.authorization {
+            Some(access_control) => Some(unsafe { access_control.apply(config)? }),
+            None => None,
+        };
+
+        if let Some(trust_list) = &self.trust_list {
+            unsafe { install_trust_list(config, trust_list)? };
+        }
+
+        Ok(sentinel)
+    }
+}
+
+/// 用 mbedtls memory store 安装服务端信任列表（信任证书 + CRL）。
+unsafe fn install_trust_list(
+    config: &mut UA_ServerConfig,
+    trust_list: &ua::TrustListDataType,
+) -> open62541::Result<()> {
+    let mut application_group = ua::NodeId::numeric(
+        0,
+        UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP,
+    );
+    let mut user_token_group = ua::NodeId::numeric(
+        0,
+        UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTUSERTOKENGROUP,
+    );
+    let trust_list = unsafe { trust_list.as_ptr() };
+    let logging = config.logging.cast_const();
+
+    let status = unsafe {
+        UA_CertificateGroup_Memorystore(
+            &raw mut config.secureChannelPKI,
+            application_group.as_mut_ptr(),
+            trust_list,
+            logging,
+            ptr::null(),
+        )
+    };
+    if status != UA_STATUSCODE_GOOD {
+        return Err(Error::Internal(
+            "安装服务端信任列表失败（secureChannelPKI）",
+        ));
+    }
+
+    let status = unsafe {
+        UA_CertificateGroup_Memorystore(
+            &raw mut config.sessionPKI,
+            user_token_group.as_mut_ptr(),
+            trust_list,
+            logging,
+            ptr::null(),
+        )
+    };
+    if status != UA_STATUSCODE_GOOD {
+        return Err(Error::Internal("安装服务端信任列表失败（sessionPKI）"));
+    }
+
+    Ok(())
 }
 
 unsafe extern "C" fn login_callback(
@@ -276,6 +369,38 @@ unsafe extern "C" fn get_user_access_level(
         level |= WRITE_BIT;
     }
     level
+}
+
+/// 无读权限的点位不允许直接 Browse 或读取属性（Value 仍走 getUserAccessLevel）。
+///
+/// 注意：open62541 不提供过滤 Browse 结果的回调，父对象 Browse 仍会列出受限节点的
+/// NodeId/BrowseName；这里能阻止的是直接浏览、属性读取与 TranslateBrowsePaths 泄露。
+unsafe extern "C" fn allow_browse_node(
+    _server: *mut UA_Server,
+    _access_control: *mut UA_AccessControl,
+    _session_id: *const UA_NodeId,
+    session_context: *mut c_void,
+    node_id: *const UA_NodeId,
+    _node_context: *mut c_void,
+) -> UA_Boolean {
+    if session_context.is_null() || node_id.is_null() {
+        return true;
+    }
+
+    let identity = unsafe { &*(session_context.cast::<SessionIdentity>()) };
+    if identity.role == ADMIN_ROLE {
+        return true;
+    }
+
+    let node_id = unsafe { ua::NodeId::raw_ref(&*node_id) };
+    let Ok(policies) = identity.policies.read() else {
+        return false;
+    };
+    match policies.get(node_id) {
+        Some(policy) => policy.read_allowed(&identity.role),
+        // 非点位节点保持默认权限。
+        None => true,
+    }
 }
 
 /// 长度相同前提下逐字节比较，避免提前返回泄露密码差异位置。

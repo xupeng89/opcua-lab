@@ -137,9 +137,11 @@ pub struct SecurityConfig {
     pub certificate: Option<String>,
     /// 本端私钥路径（DER/PEM）。启用加密时必填。
     pub private_key: Option<String>,
-    /// 客户端信任的服务端证书目录，目录下文件按 DER 字节精确匹配。
+    /// 信任证书目录（DER）：客户端用于校验服务端证书链，服务端用于校验客户端证书链。
     pub trust_list: Option<String>,
-    /// 跳过证书校验（仅实验环境；服务端当前只支持该方式）。
+    /// 服务端使用的证书吊销列表目录（DER CRL）；配置后未覆盖的签发者会被拒绝。
+    pub crl_list: Option<String>,
+    /// 跳过证书校验（仅实验环境）。
     pub accept_all: bool,
     /// 用户名；与 password 同时配置才启用，角色固定为 admin（全部权限）。
     pub username: Option<String>,

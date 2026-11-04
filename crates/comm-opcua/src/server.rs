@@ -1,4 +1,4 @@
-use crate::authorization::Authorization;
+use crate::authorization::{Authorization, ServerAccessControl};
 use crate::data_source::PointDataSource;
 use crate::security::SecuritySettings;
 use anyhow::{Context, Result};
@@ -74,36 +74,59 @@ fn point_ua_data_type(data_type: PointDataType) -> ua::NodeId {
     ua::NodeId::ns0(id)
 }
 
-/// 按配置创建 Server：启用安全策略时加载本端证书并接受客户端证书（仅实验），
-/// 配置了用户时启用角色授权，其余情况保持默认匿名访问。
+/// 按配置创建 Server：启用安全策略时加载本端证书；未显式 accept_all 时用信任列表
+/// （可选 CRL）校验客户端证书。配置了用户时同时启用角色授权，否则保持默认匿名访问。
 fn build_server(
     endpoint: &str,
     security: &SecuritySettings,
     authorization: Option<&Authorization>,
 ) -> Result<(Server, ServerRunner)> {
-    let builder = if security.is_secure() {
-        // open62541 Rust 封装未暴露服务端信任列表/自定义校验，只能接受任意客户端证书。
+    let trust_list = if security.is_secure() && !security.accept_all {
         anyhow::ensure!(
-            security.accept_all,
-            "服务端尚不支持信任列表，启用安全策略时请设置 security.accept_all = true（仅限实验环境）"
+            security.trust_list.is_some(),
+            "启用安全策略但未配置 security.trust_list；如需跳过客户端证书校验，请显式设置 security.accept_all = true（仅限实验环境）"
         );
+        Some(
+            security
+                .server_trust_list()
+                .context("加载服务端信任列表失败")?,
+        )
+    } else {
+        None
+    };
+
+    let builder = if security.is_secure() {
         let (certificate, private_key) = security.load_certificate()?;
-        ServerBuilder::default_with_security_policies(
+        let builder = ServerBuilder::default_with_security_policies(
             DEFAULT_PORT_NUMBER,
             &certificate,
             &private_key,
         )
         .context("创建安全策略 Server 失败")?
-        .server_urls(&[endpoint])
-        .accept_all()
+        .server_urls(&[endpoint]);
+
+        if security.accept_all {
+            builder.accept_all()
+        } else {
+            builder
+        }
     } else {
         ServerBuilder::default().server_urls(&[endpoint])
     };
 
-    let builder = if let Some(authorization) = authorization {
+    let access_control = if authorization.is_some() || trust_list.is_some() {
+        Some(ServerAccessControl::new(
+            authorization.map(Authorization::access_control),
+            trust_list,
+        ))
+    } else {
+        None
+    };
+
+    let builder = if let Some(access_control) = access_control {
         builder
-            .access_control(authorization.access_control())
-            .context("配置节点级访问控制失败")?
+            .access_control(access_control)
+            .context("配置证书信任列表/节点级访问控制失败")?
     } else {
         builder
     };

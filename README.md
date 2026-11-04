@@ -286,6 +286,34 @@ STRESS_SOAK_SECS=3600 cargo test -p opcua-server --test stress soak -- --ignored
 
 参考基线（本机 debug 构建，仅供数量级对比）：1,000 点启动约 1.3s、发现约 0.15s、批量读写各 < 10ms、订阅初始值约 0.5s；10,000 点发现约 1.2s、批量读约 19ms、写约 32ms、订阅约 0.4s。
 
+## 故障注入测试
+
+`opcua-server/tests/fault.rs` 默认随 `cargo test` 执行：
+
+```sh
+cargo test -p opcua-server --test fault -- --nocapture
+```
+
+覆盖：服务端晚于客户端启动（持续重试而非放弃）、运行中崩溃后自动重连并重建订阅、两个客户端并发写共享 PointStore 的一致性。
+
+## 互操作性测试
+
+`scripts/interop_asyncua.py` 使用独立实现的纯 Python OPC UA 栈（asyncua）双向验证：
+
+- asyncua 客户端 → 我们的 Server：浏览、读取、写入、订阅。
+- 我们的 Client → asyncua Server：分层点位发现、读写、订阅。
+
+asyncua 装在临时虚拟环境，不作为仓库依赖：
+
+```sh
+python3 -m venv /tmp/opcua-lab-asyncua
+/tmp/opcua-lab-asyncua/bin/pip install asyncua
+ASYNCUA_PYTHON=/tmp/opcua-lab-asyncua/bin/python \
+  cargo test -p opcua-server --test interop -- --ignored --nocapture --test-threads=1
+```
+
+两个互操作测试标记为 `#[ignore]`，未安装 asyncua 时默认 `cargo test` 不会失败。
+
 ## 快捷键
 
 `↑↓` / `j k` 选中节点；`Home/End`、`PgUp/PgDn` 跳转；`r` 读取；`w` 输入写入值；`Enter` 提交；`Esc` 取消；`q` 或 `Ctrl-C` 退出。
@@ -308,8 +336,15 @@ STRESS_SOAK_SECS=3600 cargo test -p opcua-server --test stress soak -- --ignored
    ./scripts/gen-dev-certs.sh
    ```
 
-2. 服务端与客户端的证书、私钥、信任目录路径在 `config/server.toml`、`config/client.toml` 的 `[connections.opcua.security]` 中配置。
+2. 服务端与客户端的证书、私钥、信任目录路径在 `config/server.toml`、`config/client.toml` 的 `[connections.opcua.security]` 中配置。服务端用 `trust_list` 校验客户端证书；客户端用 `trust_list` 校验服务端证书。
 3. 用户名密码必须与安全策略同时启用（不支持明文通道上的令牌）。如需回到本地无加密模式，把 `security_policy` / `security_mode` 改为 `None` 并删除 `[connections.opcua.security]` 段。
+4. `accept_all = true` 会跳过客户端证书校验，仅限实验环境；未配置 `trust_list` 又未显式 `accept_all` 时，服务端启动报错。
+5. 吊销：服务端可选配置 `crl_list` 指向 DER CRL 目录。加载 CRL 后，签发者不被任何 CRL 覆盖的证书会按“吊销状态未知”拒绝；CRL 只在 Server 启动时加载，更新后需要重启。用 `openssl ca -gencrl` 生成 PEM 后，转成 DER 放入该目录：
+
+   ```sh
+   openssl ca -config <ca.cnf> -gencrl -out crl.pem
+   openssl crl -in crl.pem -outform der -out config/pki/crl-server/crl.der
+   ```
 
 ### 角色与节点级授权
 
@@ -326,9 +361,9 @@ role = "operator"
 - 点位可在 `points.toml` 中配置 `read_roles` / `write_roles`；缺省表示所有已登录用户可读写，`Some([])` 表示除 admin 外都不可操作。
 - 角色规则只对已配置 `security.users` 的服务端生效；点位引用了未配置的角色会在启动时报错。
 - 客户端发现点位时会过滤掉当前用户不可读的节点，避免订阅因权限失败整体重连。
-- 浏览（Browse）仍对所有已登录用户开放，权限只裁剪节点值的读/写位；`access = "read_only"` 对所有人仍然禁写。
+- 无读权限的点位也不能被直接 Browse，读取 BrowseName/DisplayName 等属性会返回 `BadUserAccessDenied`；`access = "read_only"` 对所有人仍然禁写。
 
-当前限制：客户端信任列表使用 mbedtls memory store 做证书链与有效期校验，信任目录应放根 CA（`config/pki/trust-client/ca.der`）；CRL 与证书自动更新/吊销仍未实现。服务端封装未暴露信任列表接口，只能 `accept_all = true`（启动时会强制检查），因此服务端会接受任意客户端证书，`trust-server` 目录暂不生效。节点级授权通过覆盖 open62541 默认访问控制回调实现，属于实验性封装。
+当前限制：证书校验使用 mbedtls memory store，信任目录应放根 CA（客户端 `config/pki/trust-client`，服务端 `config/pki/trust-server`）。证书轮换与自动更新尚未实现。open62541 不提供过滤 Browse 结果的回调，因此父对象 Browse 仍会列出受限节点的 NodeId/BrowseName；可阻止的是直接 Browse、属性读取和 TranslateBrowsePaths 泄露。节点级授权与证书信任列表通过覆盖 open62541 默认访问控制回调/扩展点实现，属于实验性封装。
 
 ### 多 Server 实例与配置生效范围
 
@@ -384,7 +419,7 @@ security_mode = "None"
 
 整体成熟度（工程估计）
 
-## 35%–45%
+## 55%–65%
 
 这是基于目前已展示功能的粗略评估，不是 OPC Foundation 认证结果，也不是经过测试的成熟度评分。
 
@@ -399,7 +434,7 @@ security_mode = "None"
 | PointStore                                | 已实现         | 并发、质量、时间戳     |
 | Client TUI                                | 基础版本       | 工业调试体验           |
 | Server TUI                                | 基础版本       | 真实服务端状态监控     |
-| 安全认证                                  | 加密+角色授权+链校验 | 服务端信任列表、浏览级授权、更新 |
+| 安全认证                                  | 加密+双向链校验+角色/浏览授权+CRL | 证书轮换、自动更新 |
 | 自动化测试                                | 部分手工验证   | 集成、压力、故障测试   |
 | 工业部署                                  | 尚未验证       | 可观测、可恢复、可维护 |
 
@@ -409,7 +444,7 @@ security_mode = "None"
 
 P0 · 必须
 
-已支持 `Basic256Sha256` + `SignAndEncrypt` + 用户名密码登录，客户端可用根 CA 做证书链/有效期校验，服务端按用户角色控制点位读写。距离工业要求还缺：服务端信任列表（当前封装只支持 `accept_all`）、浏览级过滤、证书轮换与 CRL。这些需在后续阶段补齐。
+已支持 `Basic256Sha256` + `SignAndEncrypt` + 用户名密码登录，客户端与服务端均可用根 CA 做证书链/有效期校验，服务端支持 CRL 吊销检查，并按用户角色控制点位读写与浏览。距离工业要求还缺：证书轮换/自动更新、完整的 Browse 结果过滤（open62541 上游限制）。
 
 2\. 连接与会话管理
 
@@ -469,7 +504,7 @@ P0 · 必须
 
 安全与权限
 
-证书、加密、认证、节点级授权（加密、登录、角色授权、客户端证书链校验已完成；服务端信任列表/CRL 待做）
+证书、加密、认证、节点级授权（加密、登录、角色/浏览授权、双向证书链校验、CRL 吊销检查已完成；证书轮换待做）
 
 优先
 

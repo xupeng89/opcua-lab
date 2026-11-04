@@ -11,81 +11,22 @@
 //!
 //! 测试使用临时端口与临时配置目录，不占用 8840/8841，也不影响本地运行中的 server。
 
+mod common;
+
 use anyhow::{Context, Result, ensure};
 use comm_opcua::client_api::{
-    SubscriptionOptions, SubscriptionSession, browse_objects, connect_checked, read_values,
-    resolve_namespace, write_values,
+    SubscriptionOptions, SubscriptionSession, browse_objects, read_values, resolve_namespace,
+    write_values,
 };
-use comm_opcua::security::SecuritySettings;
+use common::{TempConfig, free_port, server_toml, spawn_server, wait_connectable};
 use open62541::{AsyncClient, ua};
 use std::{
     collections::HashSet,
-    net::TcpListener,
-    path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
 use tokio::{sync::mpsc, task::LocalSet, time::timeout};
 
-const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
-const WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 const READ_CHUNK: usize = 500;
-
-fn free_port() -> Result<u16> {
-    let listener = TcpListener::bind("127.0.0.1:0").context("分配临时端口失败")?;
-    let port = listener.local_addr()?.port();
-    drop(listener);
-    Ok(port)
-}
-
-fn temp_dir(port: u16) -> PathBuf {
-    std::env::temp_dir().join(format!(
-        "opcua-lab-stress-test-{}-{port}",
-        std::process::id()
-    ))
-}
-
-/// 临时配置目录，drop 时清理。
-struct TempConfig(PathBuf);
-
-impl TempConfig {
-    fn write(port: u16, server_toml: &str, points_toml: &str) -> Result<Self> {
-        let dir = temp_dir(port);
-        let config_dir = dir.join("config");
-        std::fs::create_dir_all(&config_dir).context("创建临时配置目录失败")?;
-        std::fs::write(config_dir.join("server.toml"), server_toml)?;
-        std::fs::write(config_dir.join("points.toml"), points_toml)?;
-        Ok(Self(dir))
-    }
-}
-
-impl Drop for TempConfig {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn server_toml(port: u16) -> String {
-    format!(
-        r#"[application]
-name = "OPC UA stress server"
-config_version = 1
-
-[[connections]]
-id = "opcua-main"
-protocol = "opcua"
-role = "server"
-enabled = true
-
-[connections.opcua]
-endpoint = "opc.tcp://127.0.0.1:{port}"
-application_uri = "urn:dtsp:opcua:server"
-namespace_uri = "urn:dtsp:opcua:lab"
-security_policy = "None"
-security_mode = "None"
-"#
-    )
-}
 
 /// 生成 `count` 个扁平点位，挂在同一个 Process 对象下。
 fn points_toml(count: usize) -> String {
@@ -114,32 +55,6 @@ access = "read_write"
     }
 
     toml
-}
-
-fn spawn_server(cwd: &Path) -> Result<Child> {
-    Command::new(env!("CARGO_BIN_EXE_opcua-server"))
-        .current_dir(cwd)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .context("启动 opcua-server 失败")
-}
-
-async fn wait_connectable(endpoint: &str) -> Result<AsyncClient> {
-    let deadline = Instant::now() + WAIT_TIMEOUT;
-    loop {
-        match connect_checked(endpoint, PROBE_TIMEOUT, &SecuritySettings::default()).await {
-            Ok(client) => return Ok(client),
-            Err(_) if Instant::now() < deadline => {
-                tokio::time::sleep(Duration::from_millis(300)).await;
-            }
-            Err(error) => {
-                return Err(error).with_context(|| {
-                    format!("server 在 {}s 内未变为可连接", WAIT_TIMEOUT.as_secs())
-                });
-            }
-        }
-    }
 }
 
 /// 分块批量读取全部节点，返回成功读取的数量。
@@ -200,7 +115,7 @@ async fn run_stress(
     let config = TempConfig::write(port, &server_toml(port), &points_toml(count))?;
 
     let started = Instant::now();
-    let mut server = spawn_server(&config.0)?;
+    let mut server = spawn_server(config.dir())?;
     let client = wait_connectable(&endpoint).await?;
     let startup = started.elapsed();
     println!("[{count}] 启动 + 可连接: {startup:?}");
@@ -333,7 +248,7 @@ async fn soak_read_write() -> Result<()> {
     let endpoint = format!("opc.tcp://127.0.0.1:{port}");
     let config = TempConfig::write(port, &server_toml(port), &points_toml(count))?;
 
-    let mut server = spawn_server(&config.0)?;
+    let mut server = spawn_server(config.dir())?;
     let client = wait_connectable(&endpoint).await?;
     let ns = resolve_namespace(&client, "urn:dtsp:opcua:lab").await?;
     let mut discovered = browse_objects(&client, ns).await?;
