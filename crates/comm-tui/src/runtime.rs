@@ -31,8 +31,8 @@ async fn connect(
     let mut entries = Vec::new();
     flatten(&tree, 0, ns, "", &mut entries);
     app.entries = entries;
-    app.selected = 0;
     app.values.clear();
+    app.refresh_visible();
     app.log(format!(
         "Discovered {} points, namespace {}",
         discovered.len(),
@@ -195,7 +195,7 @@ async fn session(
                     app.client_sessions = Some(count);
                 }
             }
-            _ = tokio::time::sleep(Duration::from_millis(120)) => {}
+            _ = tokio::time::sleep(Duration::from_millis(500)) => {}
         }
     }
 }

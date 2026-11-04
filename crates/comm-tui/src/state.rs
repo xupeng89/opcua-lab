@@ -25,6 +25,19 @@ pub struct Entry {
     pub writable: bool,
 }
 
+/// 底部输入行当前模式：过滤输入或写入值输入。
+pub enum InputMode {
+    Filter(String),
+    Write(String),
+}
+
+/// 写入确认：按 `w` 输入后先暂存，用户按 `y` 才真正提交。
+pub struct PendingWrite {
+    pub name: String,
+    pub node_id: ua::NodeId,
+    pub value: String,
+}
+
 /// 一次订阅/读取得到的实时值及其新鲜度元数据。
 #[derive(Clone)]
 pub struct LiveValue {
@@ -59,9 +72,14 @@ pub struct App {
     /// 同进程其他 Server 实例的状态汇总，由后台监控任务更新。
     pub peer_servers: Arc<Mutex<Vec<ServerSummary>>>,
     pub entries: Vec<Entry>,
+    /// 当前过滤条件下可见 entry 的下标；`selected` 指向这个数组。
+    pub visible: Vec<usize>,
     pub values: HashMap<String, LiveValue>,
     pub selected: usize,
-    pub input: Option<String>,
+    pub input: Option<InputMode>,
+    /// 已确认的过滤条件；输入过程中以 `InputMode::Filter` 的文本为准。
+    pub filter: Option<String>,
+    pub pending_write: Option<PendingWrite>,
     pub logs: Vec<String>,
     pub quit: bool,
 }
@@ -73,9 +91,12 @@ impl App {
             client_sessions: None,
             peer_servers: Arc::new(Mutex::new(Vec::new())),
             entries: vec![],
+            visible: vec![],
             values: HashMap::new(),
             selected: 0,
             input: None,
+            filter: None,
+            pending_write: None,
             logs: vec![],
             quit: false,
         }
@@ -87,12 +108,77 @@ impl App {
         }
     }
     pub fn selected_entry(&self) -> Option<&Entry> {
-        self.entries.get(self.selected)
+        self.visible.get(self.selected).map(|&i| &self.entries[i])
+    }
+
+    /// 当前生效的过滤文本：输入中的过滤优先于已确认条件。
+    pub fn filter_text(&self) -> Option<&str> {
+        match &self.input {
+            Some(InputMode::Filter(text)) => (!text.is_empty()).then_some(text.as_str()),
+            _ => self.filter.as_deref(),
+        }
+    }
+
+    /// 重新计算可见列表并把选中项重置到第一条匹配（无匹配时回到顶部）。
+    pub fn refresh_visible(&mut self) {
+        let query = self.filter_text().map(str::to_lowercase);
+        self.visible = match query {
+            Some(query) if !query.is_empty() => self
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| entry.name.to_lowercase().contains(&query))
+                .map(|(i, _)| i)
+                .collect(),
+            _ => (0..self.entries.len()).collect(),
+        };
+        self.selected = 0;
     }
 }
 
 impl Default for App {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app_with(names: &[&str]) -> App {
+        let mut app = App::new();
+        app.entries = names
+            .iter()
+            .map(|name| Entry {
+                name: (*name).into(),
+                depth: 0,
+                node_id: ua::NodeId::string(1, name),
+                data_type: "Double".into(),
+                writable: true,
+            })
+            .collect();
+        app.connected = true;
+        app.refresh_visible();
+        app
+    }
+
+    #[test]
+    fn filter_is_case_insensitive_and_resets_selection() {
+        let mut app = app_with(&["Process.Temperature", "Process.Pressure", "Server.Status"]);
+        app.input = Some(InputMode::Filter("process.temp".into()));
+        app.refresh_visible();
+
+        assert_eq!(app.visible, vec![0]);
+        assert_eq!(app.selected, 0);
+        assert_eq!(
+            app.selected_entry().map(|entry| entry.name.as_str()),
+            Some("Process.Temperature")
+        );
+
+        app.input = None;
+        app.filter = None;
+        app.refresh_visible();
+        assert_eq!(app.visible.len(), 3);
     }
 }

@@ -205,7 +205,7 @@ cargo run -p opcua-client
 3. 启动现有 Server：`cargo run -p opcua-server`。
 4. 新终端执行 `cargo run -p opcua-tui`。
 
-操作：`↑/↓` 或 `j/k` 选择节点；`r` 读取；`w` 写入；`Enter` 提交；`Esc` 取消；`q` 退出。
+操作：`↑/↓` 或 `j/k` 选择节点；`/` 输入过滤条件（大小写不敏感）；`r` 读取；`w` 输入写入值，`Enter` 后按 `y` 确认；`Esc` 取消；`q` 退出。
 
 目前 endpoint 和 namespace URI 位于 `apps/opcua-client-tui/src/main.rs` 的两个常量，默认与实验环境一致。断线后按指数退避重连（1s 起步、倍数 2、上限 30s，见 `reliability::RetryPolicy`），订阅由 `client_api::SubscriptionSession` 管理，每次连接重建并在会话结束时自动清理监控项任务。
 
@@ -316,7 +316,9 @@ ASYNCUA_PYTHON=/tmp/opcua-lab-asyncua/bin/python \
 
 ## 快捷键
 
-`↑↓` / `j k` 选中节点；`Home/End`、`PgUp/PgDn` 跳转；`r` 读取；`w` 输入写入值；`Enter` 提交；`Esc` 取消；`q` 或 `Ctrl-C` 退出。
+`↑↓` / `j k` 选中节点；`Home/End`、`PgUp/PgDn` 跳转；`/` 输入过滤条件（`Enter` 应用、`Esc` 清除）；`r` 读取；`w` 输入写入值，`Enter` 后按 `y` 确认提交，其他键取消；`Esc` 取消输入；`q` 或 `Ctrl-C` 退出。
+
+节点列表与实时值表只渲染选中项附近的一屏（右表跟随选中行滚动），10k 点位下每帧成本与屏幕高度相关，而不是与点位总数相关；过滤生效时标题显示 `匹配数/总数`。空闲重绘周期为 500ms，键盘和数据更新仍即时刷新。
 
 ## 重要边界
 
