@@ -1,11 +1,15 @@
+use crate::authorization::take_access_context;
 use comm_core::{PointError, PointStore, PointValue};
 use open62541::{
     DataSource, DataSourceError, DataSourceReadContext, DataSourceResult, DataSourceWriteContext,
     ua,
 };
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 /// 外部写入计数，由同一进程内所有 Server 实例共享（它们也共享 PointStore）。
@@ -17,9 +21,35 @@ pub struct WriteStats {
 
 pub struct PointDataSource {
     pub point_id: String,
+    pub node_id: ua::NodeId,
     pub store: PointStore,
     pub writable: bool,
     pub write_stats: Arc<WriteStats>,
+}
+
+fn audit_line(
+    user: &str,
+    role: &str,
+    session: &str,
+    point: &str,
+    value: &str,
+    accepted: bool,
+    error: Option<&str>,
+) -> String {
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or_default();
+    let result = if accepted { "accepted" } else { "rejected" };
+    let mut line = format!(
+        "[WriteAudit] ts={timestamp} user={user} role={role} session={session} point={point} value={value} result={result}"
+    );
+
+    if let Some(error) = error {
+        line.push_str(&format!(" error={error}"));
+    }
+
+    line
 }
 
 impl PointDataSource {
@@ -116,7 +146,28 @@ impl DataSource for PointDataSource {
     }
 
     fn write(&mut self, ctx: &mut DataSourceWriteContext) -> DataSourceResult {
-        let result = self.write_inner(ctx);
+        let access = take_access_context(&self.node_id);
+        let mut parsed_value = None;
+        let result = self.write_inner(ctx, &mut parsed_value);
+        let error = result.as_ref().err().map(ToString::to_string);
+
+        println!(
+            "{}",
+            audit_line(
+                access
+                    .as_ref()
+                    .map_or("anonymous", |access| access.username.as_str()),
+                access.as_ref().map_or("-", |access| access.role.as_str()),
+                access
+                    .as_ref()
+                    .map_or("-", |access| access.session_id.as_str()),
+                &self.point_id,
+                parsed_value.as_deref().unwrap_or("<invalid>"),
+                result.is_ok(),
+                error.as_deref(),
+            )
+        );
+
         let counter = if result.is_ok() {
             &self.write_stats.accepted
         } else {
@@ -128,7 +179,11 @@ impl DataSource for PointDataSource {
 }
 
 impl PointDataSource {
-    fn write_inner(&mut self, ctx: &mut DataSourceWriteContext) -> DataSourceResult {
+    fn write_inner(
+        &mut self,
+        ctx: &mut DataSourceWriteContext,
+        parsed_value: &mut Option<String>,
+    ) -> DataSourceResult {
         if !self.writable {
             return Err(Self::error(ua::StatusCode::BADNOTWRITABLE));
         }
@@ -144,17 +199,48 @@ impl PointDataSource {
             .ok_or_else(|| Self::error(ua::StatusCode::BADTYPEMISMATCH))?;
 
         let value = Self::from_variant(variant, &current.value)?;
+        *parsed_value = Some(format!("{value:?}"));
 
-        let state = self
-            .store
-            .write_external(&self.point_id, value.clone())
+        self.store
+            .write_external(&self.point_id, value)
             .map_err(Self::map_point_error)?;
 
-        println!(
-            "[OPC UA Write → PointStore] {} = {:?}, revision={}",
-            self.point_id, value, state.revision
-        );
-
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::audit_line;
+
+    #[test]
+    fn audit_line_includes_user_point_value_and_result() {
+        let accepted = audit_line(
+            "operator",
+            "operator",
+            "session-1",
+            "Temperature",
+            "Double(42.0)",
+            true,
+            None,
+        );
+        assert!(accepted.starts_with("[WriteAudit] ts="));
+        assert!(accepted.contains("user=operator"));
+        assert!(accepted.contains("role=operator"));
+        assert!(accepted.contains("point=Temperature"));
+        assert!(accepted.contains("value=Double(42.0)"));
+        assert!(accepted.contains("result=accepted"));
+
+        let rejected = audit_line(
+            "operator",
+            "operator",
+            "session-1",
+            "Temperature",
+            "Double(200.0)",
+            false,
+            Some("OutOfRange"),
+        );
+        assert!(rejected.contains("result=rejected"));
+        assert!(rejected.contains("error=OutOfRange"));
     }
 }

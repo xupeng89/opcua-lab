@@ -7,6 +7,7 @@
 //! 限制：浏览仍对所有已登录用户开放，未登记角色规则的点位保持默认权限。
 
 use std::{
+    cell::RefCell,
     collections::{HashMap, HashSet},
     ffi::c_void,
     ptr,
@@ -141,8 +142,43 @@ pub(crate) struct LoginState {
 }
 
 struct SessionIdentity {
+    username: String,
     role: String,
     policies: Policies,
+}
+
+/// open62541 的写服务先同步调用 `getUserAccessLevel`，随后调用 `DataSource::write`，
+/// 两次回调在同一线程。把会话信息放在线程局部变量里，供写入审计读取。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct AccessContext {
+    pub username: String,
+    pub role: String,
+    pub session_id: String,
+    pub node_id: ua::NodeId,
+}
+
+thread_local! {
+    static ACCESS_CONTEXT: RefCell<Option<AccessContext>> = const { RefCell::new(None) };
+}
+
+fn save_access_context(context: AccessContext) {
+    ACCESS_CONTEXT.with(|cell| *cell.borrow_mut() = Some(context));
+}
+
+/// 取出与当前点位匹配的访问上下文；不匹配时保留，避免误消费其他节点的上下文。
+pub(crate) fn take_access_context(node_id: &ua::NodeId) -> Option<AccessContext> {
+    ACCESS_CONTEXT.with(|cell| {
+        let mut context = cell.borrow_mut();
+
+        if context
+            .as_ref()
+            .is_some_and(|context| context.node_id == *node_id)
+        {
+            context.take()
+        } else {
+            None
+        }
+    })
 }
 
 // SAFETY: `apply` 先调用默认插件替换旧配置，再覆盖两个回调；
@@ -313,6 +349,7 @@ unsafe extern "C" fn login_callback(
     }
 
     let identity = Box::new(SessionIdentity {
+        username: user.username.clone(),
         role: user.role.clone(),
         policies: Arc::clone(&state.policies),
     });
@@ -337,7 +374,7 @@ unsafe extern "C" fn close_session(
 unsafe extern "C" fn get_user_access_level(
     _server: *mut UA_Server,
     _access_control: *mut UA_AccessControl,
-    _session_id: *const UA_NodeId,
+    session_id: *const UA_NodeId,
     session_context: *mut c_void,
     node_id: *const UA_NodeId,
     _node_context: *mut c_void,
@@ -347,12 +384,24 @@ unsafe extern "C" fn get_user_access_level(
     }
 
     let identity = unsafe { &*(session_context.cast::<SessionIdentity>()) };
+    let node_id = unsafe { ua::NodeId::raw_ref(&*node_id) };
+    let session_id = if session_id.is_null() {
+        "-".into()
+    } else {
+        format!("{:?}", unsafe { ua::NodeId::raw_ref(&*session_id) })
+    };
+    save_access_context(AccessContext {
+        username: identity.username.clone(),
+        role: identity.role.clone(),
+        session_id,
+        node_id: node_id.clone(),
+    });
+
     // admin 不受点位角色规则限制。
     if identity.role == ADMIN_ROLE {
         return FULL_ACCESS;
     }
 
-    let node_id = unsafe { ua::NodeId::raw_ref(&*node_id) };
     let Ok(policies) = identity.policies.read() else {
         return 0;
     };
@@ -499,5 +548,24 @@ mod tests {
         assert!(constant_time_eq(b"secret", b"secret"));
         assert!(!constant_time_eq(b"secret", b"wrong"));
         assert!(!constant_time_eq(b"secret", b"secret-longer"));
+    }
+
+    #[test]
+    fn access_context_only_matches_and_consumes_its_own_node() {
+        let node = ua::NodeId::string(1, "Temperature");
+        let other = ua::NodeId::string(1, "Pressure");
+        save_access_context(AccessContext {
+            username: "operator".into(),
+            role: "operator".into(),
+            session_id: "session-1".into(),
+            node_id: node.clone(),
+        });
+
+        assert!(take_access_context(&other).is_none());
+        assert_eq!(
+            take_access_context(&node).map(|context| context.username),
+            Some("operator".into())
+        );
+        assert!(take_access_context(&node).is_none());
     }
 }

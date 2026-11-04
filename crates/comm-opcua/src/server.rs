@@ -376,6 +376,7 @@ fn configure_server(
             },
             PointDataSource {
                 point_id: point.id.clone(),
+                node_id: point_node_id.clone(),
                 store: point_store.clone(),
                 writable: matches!(point.access, PointAccess::ReadWrite),
                 write_stats: write_stats.clone(),

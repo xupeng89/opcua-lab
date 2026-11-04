@@ -16,6 +16,7 @@ use comm_opcua::{
 use open62541::{AsyncClient, ua};
 use std::{
     collections::HashSet,
+    io::{BufRead, BufReader},
     net::TcpListener,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -121,6 +122,26 @@ display_name = "Pressure"
 data_type = "double"
 initial_value = 1.2
 access = "read_only"
+"#;
+
+/// 带写入范围的点位，用于验证接受/拒绝两类审计日志。
+const AUDIT_POINTS: &str = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Audit Process"
+
+[[points]]
+id = "Temperature"
+parent = "Process"
+browse_name = "Temperature"
+display_name = "Temperature"
+data_type = "double"
+initial_value = 25.0
+access = "read_write"
+
+[points.limits]
+min = 0.0
+max = 100.0
 "#;
 
 /// 带角色规则的点位：Temperature 读写分离，Pressure 仅 operator 可读。
@@ -528,6 +549,45 @@ fn spawn_server(cwd: &Path) -> Result<Child> {
         .context("启动 opcua-server 失败")
 }
 
+/// 启动 Server 并把 stdout 转发到 channel，用于断言审计日志。
+fn spawn_server_capture(cwd: &Path) -> Result<(Child, mpsc::UnboundedReceiver<String>)> {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_opcua-server"))
+        .current_dir(cwd)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("启动 opcua-server 失败")?;
+    let stdout = child.stdout.take().context("读取 Server stdout 失败")?;
+    let (tx, rx) = mpsc::unbounded_channel();
+
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    Ok((child, rx))
+}
+
+async fn wait_for_audit_line(
+    logs: &mut mpsc::UnboundedReceiver<String>,
+    expected: &str,
+) -> Result<String> {
+    timeout(Duration::from_secs(5), async {
+        while let Some(line) = logs.recv().await {
+            if line.contains("[WriteAudit]") && line.contains(expected) {
+                return Ok(line);
+            }
+        }
+        bail!("服务端日志通道关闭")
+    })
+    .await
+    .context("等待审计日志超时")?
+}
+
 async fn wait_connectable(endpoint: &str, security: &SecuritySettings) -> Result<AsyncClient> {
     let deadline = Instant::now() + WAIT_TIMEOUT;
     loop {
@@ -731,6 +791,41 @@ async fn role_authorization_restricts_read_and_write() -> Result<()> {
 
     disconnect(viewer_client).await;
     disconnect(operator_client).await;
+    let _ = server.kill();
+    let _ = server.wait();
+    Ok(())
+}
+
+#[tokio::test]
+async fn write_audit_records_user_point_value_and_result() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let (config, settings) =
+        prepare_secure_config(port, &[("operator", "secret", "operator")], AUDIT_POINTS)?;
+    let operator = &settings[0];
+
+    let (mut server, mut logs) = spawn_server_capture(&config.0)?;
+    let client = wait_connectable(&endpoint, operator).await?;
+    let ns = resolve_namespace(&client, "urn:dtsp:opcua:lab").await?;
+    let temperature = ua::NodeId::string(ns, "Temperature");
+
+    write_typed_value(&client, &temperature, "42").await?;
+    let accepted = wait_for_audit_line(&mut logs, "result=accepted").await?;
+    assert!(accepted.contains("user=operator"), "{accepted}");
+    assert!(accepted.contains("role=operator"), "{accepted}");
+    assert!(accepted.contains("point=Temperature"), "{accepted}");
+    assert!(accepted.contains("value=Double(42.0)"), "{accepted}");
+
+    assert!(
+        write_typed_value(&client, &temperature, "120")
+            .await
+            .is_err()
+    );
+    let rejected = wait_for_audit_line(&mut logs, "result=rejected").await?;
+    assert!(rejected.contains("value=Double(120.0)"), "{rejected}");
+    assert!(rejected.contains("error="), "{rejected}");
+
+    disconnect(client).await;
     let _ = server.kill();
     let _ = server.wait();
     Ok(())

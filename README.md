@@ -207,7 +207,7 @@ cargo run -p opcua-client
 
 ## 7. 后续扩展建议
 
-当前实验已支持 `Boolean`、`Int32`、`Int64`、`Double`、`String` 的配置与 UA Variant 转换；`limits` 与 `simulation` 已分离。未来可增加单位、工程量程、写入来源、权限审计，以及 Namespace URI 的动态解析。
+当前实验已支持 `Boolean`、`Int32`、`Int64`、`Double`、`String` 的配置与 UA Variant 转换；`limits` 与 `simulation` 已分离。写入审计已记录用户名/角色/会话/点位/值/结果；未来可增加单位、工程量程、客户端 IP 级来源和更细的权限审计，以及 Namespace URI 的动态解析。
 
 # OPC UA Ratatui TUI（第一版）
 
@@ -387,6 +387,19 @@ role = "operator"
 - 客户端发现点位时会过滤掉当前用户不可读的节点，避免订阅因权限失败整体重连。
 - 无读权限的点位也不能被直接 Browse，读取 BrowseName/DisplayName 等属性会返回 `BadUserAccessDenied`；`access = "read_only"` 对所有人仍然禁写。
 
+### 写入审计
+
+每次到达点位写入回调的外部写入都会向服务端 stdout 输出一行（Server TUI 的 Events 区会以 `[server]` 前缀显示）：
+
+```text
+[WriteAudit] ts=<unix_ms> user=<username|anonymous> role=<role|-> session=<session NodeId|-> point=<point id> value=<value> result=accepted|rejected [error=<status>]
+```
+
+- 用户名和角色来自登录会话；未配置用户或匿名访问时为 `anonymous` / `-`。
+- `session` 是 OPC UA Session 的 NodeId，可用于关联同一次连接；**open62541 公开 API 不提供客户端 IP，因此审计不记录来源 IP**。
+- 被访问控制提前拒绝的写入不会进入 `DataSource::write`，因此不产生审计行；审计覆盖到达写入回调的尝试，包括范围、类型和只读拒绝。
+- 审计行与写入计数使用同一口径：`result=accepted|rejected` 与 `server_external_writes` / `server_write_rejects` 对应。
+
 当前限制：证书校验使用 mbedtls memory store，信任目录应放根 CA（客户端 `config/pki/trust-client`，服务端 `config/pki/trust-server`）。证书轮换提供手动脚本（`scripts/rotate-server-cert.sh`），需重启 Server 生效；自动更新尚未实现。open62541 不提供过滤 Browse 结果的回调，因此父对象 Browse 仍会列出受限节点的 NodeId/BrowseName；可阻止的是直接 Browse、属性读取和 TranslateBrowsePaths 泄露。节点级授权与证书信任列表通过覆盖 open62541 默认访问控制回调/扩展点实现，属于实验性封装。
 
 ### 多 Server 实例与配置生效范围
@@ -456,6 +469,8 @@ security_mode = "None"
 | Boolean / Int32 / Int64 / Double / String | 已实现基础支持 | 完整类型体系           |
 | Namespace / NodeId                        | 动态发现       | 动态模型与持久化       |
 | 服务器发现                                | 未实现（仅静态 endpoint 直连） | LDS / LDS-ME 注册查询、mDNS 自动发现 |
+| 点位注册（配置→节点+PointStore 元数据）  | 启动时一次性注册              | 运行时热注册/热更新、动态 NodeId 管理 |
+| 客户端获取（Browse→定位→读写）           | 基础（递归发现+路径订阅）     | 浏览过滤、错误隔离、增量发现/缓存 |
 | PointStore                                | 已实现         | 并发、质量、时间戳     |
 | Client TUI                                | 基础版本       | 工业调试体验           |
 | Server TUI                                | 基础版本       | 真实服务端状态监控     |
@@ -482,6 +497,16 @@ P0 · 必须
 P0 · 必须
 
 现有 `PointStore` 已有 Value、Quality、Timestamp、Revision，但还需要把 OPC UA 的 `StatusCode`、SourceTimestamp、ServerTimestamp 与内部状态正确映射，处理通信中断后的 Bad/Stale 数据，避免将旧值当成实时值。
+
+**点位注册链路（配置 → 节点 → 值）未完善**：目前点位是启动时按 `points.toml` 一次性注册进地址空间的（建 Object 层级 → 建 Variable 节点、分配 `NodeId` → `HasComponent` 挂载 → `register_metadata` 到 PointStore），属于静态注册。要接近完善，需要考虑：
+- **运行时热注册/热更新**：点位在运行中动态加入/移除/改配置而不重启 Server；NodeId 的动态分配与回收管理。
+- **配置驱动的模型生成**：由配置更完整地自动生成对象层级、类型（ObjectType/VariableType）、NodeId 策略与命名空间映射，减少手写绑定。
+- **注册一致性**：地址空间节点与 PointStore 点位 id 的映射校验，避免节点存在但值缺失（或反之）的错位。
+
+**客户端获取链路（Browse → 定位 → 读写）未完善**：客户端现在从 `ObjectsFolder` 递归发现点位、用层级路径订阅，但工业场景还需要：
+- **浏览过滤与错误隔离**：单节点 Browse/读取失败不拖垮整棵树的发现与订阅（open62541 上游限制：父对象 Browse 仍会列出受限节点的 NodeId/BrowseName）。
+- **增量发现与缓存**：大量点位下只拉取增量变化、缓存节点树，而不是每次全量递归；订阅前先校验节点可达与权限。
+- **定位方式补全**：`TranslateBrowsePathsToNodeIds`（路径解析）目前未作为主路径，需与 Browse + NodeId 直用形成统一入口。
 
 4\. 订阅可靠性
 
