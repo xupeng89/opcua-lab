@@ -8,33 +8,51 @@ use comm_opcua::{
 };
 use comm_tui::{
     input::spawn_keyboard,
-    runtime::run,
+    runtime::{is_noisy_server_log, run},
     state::{App, ServerSummary},
     terminal::TerminalGuard,
 };
 use std::{
+    io::{BufRead, BufReader, Read},
     process::{Child, Command, Stdio},
     sync::Mutex,
+    thread,
     time::Duration,
 };
 use tokio::{sync::mpsc, task::LocalSet};
-struct ServerProcess(Child);
+struct ServerProcess {
+    child: Child,
+    /// 保持日志 channel 存活：读取线程结束后 recv 会挂起而不是立即返回 None。
+    _log_tx: mpsc::UnboundedSender<String>,
+}
 impl Drop for ServerProcess {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
-fn launch_server() -> Result<ServerProcess> {
+
+fn forward_server_logs<R: Read + Send + 'static>(reader: R, tx: mpsc::UnboundedSender<String>) {
+    thread::spawn(move || {
+        for line in BufReader::new(reader).lines() {
+            let Ok(line) = line else { break };
+            if !is_noisy_server_log(&line) && tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+}
+
+fn launch_server() -> Result<(ServerProcess, mpsc::UnboundedReceiver<String>)> {
     // Prefer the compiled binary; avoids launching Cargo from inside a Cargo-run binary.
     let exe = std::env::current_exe()?;
     let path = exe
         .parent()
         .context("No executable directory")?
         .join("opcua-server");
-    let child = Command::new(&path)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+    let mut child = Command::new(&path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .with_context(|| {
             format!(
@@ -42,7 +60,20 @@ fn launch_server() -> Result<ServerProcess> {
                 path.display()
             )
         })?;
-    Ok(ServerProcess(child))
+
+    let stdout = child.stdout.take().context("读取 Server stdout 失败")?;
+    let stderr = child.stderr.take().context("读取 Server stderr 失败")?;
+    let (log_tx, log_rx) = mpsc::unbounded_channel();
+    forward_server_logs(stdout, log_tx.clone());
+    forward_server_logs(stderr, log_tx.clone());
+
+    Ok((
+        ServerProcess {
+            child,
+            _log_tx: log_tx,
+        },
+        log_rx,
+    ))
 }
 /// 解析 `--server <id>` / `--server=<id>`；缺省监控第一个启用的 Server 连接。
 /// 子进程仍会启动全部启用的 Server，本参数只决定监控目标。
@@ -174,7 +205,7 @@ fn main() -> Result<()> {
         });
     }
 
-    let mut server = launch_server()?;
+    let (mut server, mut server_logs) = launch_server()?;
     let mut terminal = TerminalGuard::new()?;
     let (tx, mut keys) = mpsc::unbounded_channel();
     spawn_keyboard(tx);
@@ -216,8 +247,8 @@ fn main() -> Result<()> {
         });
 
         tokio::select! {
-            result = run(&opcua.endpoint,&opcua.namespace_uri,&role,&mut app,&mut keys,&mut terminal, SubscriptionOptions::default(), ReliabilitySettings::default(), security) => result,
-            _ = async { loop { tokio::time::sleep(Duration::from_secs(1)).await; if let Ok(Some(status))=server.0.try_wait() { return status; } } } => Err(anyhow::anyhow!("Server process exited")),
+            result = run(&opcua.endpoint,&opcua.namespace_uri,&role,&mut app,&mut keys,&mut terminal, SubscriptionOptions::default(), ReliabilitySettings::default(), Some(&mut server_logs), security) => result,
+            _ = async { loop { tokio::time::sleep(Duration::from_secs(1)).await; if let Ok(Some(status))=server.child.try_wait() { return status; } } } => Err(anyhow::anyhow!("Server process exited")),
         }
     })
 }

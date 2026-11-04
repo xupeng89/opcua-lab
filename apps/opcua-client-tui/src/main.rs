@@ -66,6 +66,7 @@ fn main() -> Result<()> {
             &mut terminal,
             subscription_options,
             reliability,
+            None,
             security,
         ),
     )

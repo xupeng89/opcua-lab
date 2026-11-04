@@ -20,6 +20,21 @@ use open62541::{AsyncClient, ua};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
+/// 每秒一次的模拟更新会刷屏 Events，只保留错误行和写入等有效日志。
+pub fn is_noisy_server_log(line: &str) -> bool {
+    line.starts_with("[Simulation]") && line.contains(", revision=")
+}
+
+/// 轮询服务端子进程日志；Client TUI 没有日志源时永远挂起。
+async fn next_server_log(
+    logs: &mut Option<&mut mpsc::UnboundedReceiver<String>>,
+) -> Option<String> {
+    match logs.as_mut() {
+        Some(receiver) => receiver.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
 async fn connect(
     namespace: &str,
     client: &AsyncClient,
@@ -70,6 +85,7 @@ async fn session(
     connection: &mut ConnectionStateMachine,
     subscription_options: SubscriptionOptions,
     settings: ReliabilitySettings,
+    server_logs: &mut Option<&mut mpsc::UnboundedReceiver<String>>,
     quit: &mut mpsc::UnboundedReceiver<()>,
 ) -> Result<()> {
     let (points, ns) = connect(namespace, client, app).await?;
@@ -136,6 +152,11 @@ async fn session(
                 }
                 if app.quit {
                     return Ok(());
+                }
+            }
+            line = next_server_log(&mut *server_logs) => {
+                if let Some(line) = line {
+                    app.log(format!("[server] {line}"));
                 }
             }
             ended = subscription.join_next() => {
@@ -211,6 +232,7 @@ pub async fn run(
     terminal: &mut TerminalGuard,
     subscription_options: SubscriptionOptions,
     settings: ReliabilitySettings,
+    mut server_logs: Option<&mut mpsc::UnboundedReceiver<String>>,
     security: SecuritySettings,
 ) -> Result<()> {
     let policy = RetryPolicy::default();
@@ -280,6 +302,7 @@ pub async fn run(
                     &mut connection,
                     subscription_options,
                     settings,
+                    &mut server_logs,
                     &mut quit,
                 )
                 .await;
@@ -342,6 +365,11 @@ pub async fn run(
             tokio::select! {
                 _ = &mut retry => break,
                 _ = quit.recv() => { app.quit = true; break; }
+                line = next_server_log(&mut server_logs) => {
+                    if let Some(line) = line {
+                        app.log(format!("[server] {line}"));
+                    }
+                }
                 key = keys.recv() => {
                     match key {
                         Some(key) => {
@@ -359,4 +387,22 @@ pub async fn run(
     app.connected = false;
     app.status = "Stopped".into();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_noisy_server_log;
+
+    #[test]
+    fn simulation_updates_are_filtered_but_errors_are_kept() {
+        assert!(is_noisy_server_log(
+            "[Simulation] Pressure = 1.234, revision=42"
+        ));
+        assert!(!is_noisy_server_log(
+            "[Simulation] Pressure 更新失败: not writable"
+        ));
+        assert!(!is_noisy_server_log(
+            "[OPC UA Write → PointStore] Temperature = Double(50.0), revision=7"
+        ));
+    }
 }

@@ -337,7 +337,7 @@ ASYNCUA_PYTHON=/tmp/opcua-lab-asyncua/bin/python \
 
 服务端 TUI 通过**本地 OPC UA 监控客户端**访问 Server，读写均走正常 OPC UA 路径和权限校验；并不是直接调用服务端 PointStore。Server TUI 顶部 Connected 表示**监控连接正常**。服务端会在 `urn:dtsp:opcua:lab` 命名空间下发布 `server_session_count` 节点（每秒刷新当前会话数）；标题栏显示的 `Sessions: N (other clients)` 已扣除本 TUI 自身的连接，表示**其他客户端数量**。Server TUI 的连接行绿色表示**存在外部客户端**；仅有自身监控连接时为黄色，客户端连上后变绿、断开后变黄（会话数另有约 3s 轮询周期）。Client TUI 的绿色只表示自身连接成功；`Connected (discovering)` 阶段传输层已连通，但点位发现/订阅尚未完成。
 
-`Connections` 区第一行是 `--server` 选中的实例；下面每行汇总其他启用的 Server，由独立的后台监控连接更新状态。每个汇总行的会话数同样扣除了该监控连接自身。会话列表、服务端内部日志和子进程标准输出尚未接入事件区。
+`Connections` 区第一行是 `--server` 选中的实例；下面每行汇总其他启用的 Server，由独立的后台监控连接更新状态。每个汇总行的会话数同样扣除了该监控连接自身。Server TUI 会把子进程 stdout/stderr 接入 Events 区（前缀 `[server]`），并过滤每秒一次的 `[Simulation]` 更新行；写入、错误和安全相关日志保留。会话列表仍未接入事件区。
 
 关闭窗口、`Ctrl-C`、`kill`（SIGTERM）都会走正常退出流程，向服务端发送 `CloseSession`；`kill -9` 无法拦截，服务端会保留该会话直到超时（客户端默认请求 20 分钟）。
 
