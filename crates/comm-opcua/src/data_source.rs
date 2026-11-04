@@ -1,15 +1,12 @@
-use crate::authorization::take_access_context;
+use crate::authorization::{take_access_context, unix_millis};
 use comm_core::{PointError, PointStore, PointValue};
 use open62541::{
     DataSource, DataSourceError, DataSourceReadContext, DataSourceResult, DataSourceWriteContext,
     ua,
 };
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::{SystemTime, UNIX_EPOCH},
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
 };
 
 /// 外部写入计数，由同一进程内所有 Server 实例共享（它们也共享 PointStore）。
@@ -36,10 +33,7 @@ fn audit_line(
     accepted: bool,
     error: Option<&str>,
 ) -> String {
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis())
-        .unwrap_or_default();
+    let timestamp = unix_millis();
     let result = if accepted { "accepted" } else { "rejected" };
     let mut line = format!(
         "[WriteAudit] ts={timestamp} user={user} role={role} session={session} point={point} value={value} result={result}"

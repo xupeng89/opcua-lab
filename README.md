@@ -400,6 +400,21 @@ role = "operator"
 - 被访问控制提前拒绝的写入不会进入 `DataSource::write`，因此不产生审计行；审计覆盖到达写入回调的尝试，包括范围、类型和只读拒绝。
 - 审计行与写入计数使用同一口径：`result=accepted|rejected` 与 `server_external_writes` / `server_write_rejects` 对应。
 
+### 会话审计
+
+登录成功、登录被拒和会话关闭都会向服务端 stdout 输出一行（Server TUI 的 Events 区以 `[server]` 前缀显示）：
+
+```text
+[SessionAudit] event=login user=<username> role=<role> ts=<unix_ms>
+[SessionAudit] event=login-rejected user=<username|-> role=<role|-> ts=<unix_ms> reason=<unknown-user|bad-password|invalid-token>
+[SessionAudit] event=logout user=<username> role=<role> ts=<unix_ms> session=<session NodeId>
+```
+
+- 成功登录与登出可按 `user` 和 `role` 关联；`logout` 的 `session` 与 `[WriteAudit]` 中的 `session` 是同一个 Session NodeId。
+- 登录失败不会建立会话，因此没有 `session` 字段；可据此统计异常登录尝试。
+- `close_session` 只在会话正常释放时触发；服务端进程被强制结束或客户端未走正常断开流程时，可能没有对应的 `logout` 行。
+- 审计只写 stdout，不写入 OPC UA 地址空间，也不做持久化；需要长期留档时应由外部日志采集接管 stdout。
+
 当前限制：证书校验使用 mbedtls memory store，信任目录应放根 CA（客户端 `config/pki/trust-client`，服务端 `config/pki/trust-server`）。证书轮换提供手动脚本（`scripts/rotate-server-cert.sh`），需重启 Server 生效；自动更新尚未实现。open62541 不提供过滤 Browse 结果的回调，因此父对象 Browse 仍会列出受限节点的 NodeId/BrowseName；可阻止的是直接 Browse、属性读取和 TranslateBrowsePaths 泄露。节点级授权与证书信任列表通过覆盖 open62541 默认访问控制回调/扩展点实现，属于实验性封装。
 
 ### 多 Server 实例与配置生效范围

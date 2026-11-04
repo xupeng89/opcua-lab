@@ -574,11 +574,12 @@ fn spawn_server_capture(cwd: &Path) -> Result<(Child, mpsc::UnboundedReceiver<St
 
 async fn wait_for_audit_line(
     logs: &mut mpsc::UnboundedReceiver<String>,
+    tag: &str,
     expected: &str,
 ) -> Result<String> {
     timeout(Duration::from_secs(5), async {
         while let Some(line) = logs.recv().await {
-            if line.contains("[WriteAudit]") && line.contains(expected) {
+            if line.contains(tag) && line.contains(expected) {
                 return Ok(line);
             }
         }
@@ -810,7 +811,7 @@ async fn write_audit_records_user_point_value_and_result() -> Result<()> {
     let temperature = ua::NodeId::string(ns, "Temperature");
 
     write_typed_value(&client, &temperature, "42").await?;
-    let accepted = wait_for_audit_line(&mut logs, "result=accepted").await?;
+    let accepted = wait_for_audit_line(&mut logs, "[WriteAudit]", "result=accepted").await?;
     assert!(accepted.contains("user=operator"), "{accepted}");
     assert!(accepted.contains("role=operator"), "{accepted}");
     assert!(accepted.contains("point=Temperature"), "{accepted}");
@@ -821,11 +822,56 @@ async fn write_audit_records_user_point_value_and_result() -> Result<()> {
             .await
             .is_err()
     );
-    let rejected = wait_for_audit_line(&mut logs, "result=rejected").await?;
+    let rejected = wait_for_audit_line(&mut logs, "[WriteAudit]", "result=rejected").await?;
     assert!(rejected.contains("value=Double(120.0)"), "{rejected}");
     assert!(rejected.contains("error="), "{rejected}");
 
     disconnect(client).await;
+    let _ = server.kill();
+    let _ = server.wait();
+    Ok(())
+}
+
+/// 登录/登出审计：成功登录、错误密码拒绝和正常断开都输出可关联的会话日志。
+#[tokio::test]
+async fn session_audit_records_login_rejection_and_logout() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let (config, settings) =
+        prepare_secure_config(port, &[("operator", "secret", "operator")], DEFAULT_POINTS)?;
+    let security = settings.into_iter().next().context("缺少客户端安全设置")?;
+
+    let (mut server, mut logs) = spawn_server_capture(&config.0)?;
+    let client = wait_connectable(&endpoint, &security).await?;
+
+    let login =
+        wait_for_audit_line(&mut logs, "[SessionAudit]", "event=login user=operator").await?;
+    assert!(login.contains("role=operator"), "{login}");
+
+    let mut wrong_password = security.clone();
+    wrong_password.password = Some("wrong".into());
+    let result = timeout(
+        Duration::from_secs(10),
+        connect_checked(&endpoint, PROBE_TIMEOUT, &wrong_password),
+    )
+    .await;
+    assert!(
+        matches!(result, Ok(Err(_))),
+        "错误密码应被拒绝，实际: {result:?}"
+    );
+    let rejected = wait_for_audit_line(
+        &mut logs,
+        "[SessionAudit]",
+        "event=login-rejected user=operator",
+    )
+    .await?;
+    assert!(rejected.contains("reason=bad-password"), "{rejected}");
+
+    disconnect(client).await;
+    let logout =
+        wait_for_audit_line(&mut logs, "[SessionAudit]", "event=logout user=operator").await?;
+    assert!(logout.contains("session="), "{logout}");
+
     let _ = server.kill();
     let _ = server.wait();
     Ok(())

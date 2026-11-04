@@ -12,6 +12,7 @@ use std::{
     ffi::c_void,
     ptr,
     sync::{Arc, RwLock},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Result, ensure};
@@ -159,6 +160,34 @@ pub(crate) struct AccessContext {
 
 thread_local! {
     static ACCESS_CONTEXT: RefCell<Option<AccessContext>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn unix_millis() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or_default()
+}
+
+fn session_audit_line(
+    event: &str,
+    user: &str,
+    role: &str,
+    session: Option<&str>,
+    reason: Option<&str>,
+) -> String {
+    let mut line = format!(
+        "[SessionAudit] event={event} user={user} role={role} ts={}",
+        unix_millis()
+    );
+    if let Some(session) = session {
+        line.push_str(&format!(" session={session}"));
+    }
+    if let Some(reason) = reason {
+        line.push_str(&format!(" reason={reason}"));
+    }
+
+    line
 }
 
 fn save_access_context(context: AccessContext) {
@@ -334,20 +363,58 @@ unsafe extern "C" fn login_callback(
     let password = ua::ByteString::raw_ref(password);
 
     let Some(user_name) = user_name.as_str() else {
+        println!(
+            "{}",
+            session_audit_line(
+                "login-rejected",
+                "<invalid>",
+                "-",
+                None,
+                Some("invalid-token")
+            )
+        );
         return UA_STATUSCODE_BADUSERACCESSDENIED;
     };
     let Some(password) = password.as_bytes() else {
+        println!(
+            "{}",
+            session_audit_line(
+                "login-rejected",
+                user_name,
+                "-",
+                None,
+                Some("invalid-token")
+            )
+        );
         return UA_STATUSCODE_BADUSERACCESSDENIED;
     };
 
     let state = unsafe { &*(login_context.cast::<LoginState>()) };
     let Some(user) = state.users.iter().find(|user| user.username == user_name) else {
+        println!(
+            "{}",
+            session_audit_line("login-rejected", user_name, "-", None, Some("unknown-user"))
+        );
         return UA_STATUSCODE_BADUSERACCESSDENIED;
     };
     if !constant_time_eq(password, user.password.as_bytes()) {
+        println!(
+            "{}",
+            session_audit_line(
+                "login-rejected",
+                user_name,
+                user.role.as_str(),
+                None,
+                Some("bad-password")
+            )
+        );
         return UA_STATUSCODE_BADUSERACCESSDENIED;
     }
 
+    println!(
+        "{}",
+        session_audit_line("login", user_name, user.role.as_str(), None, None)
+    );
     let identity = Box::new(SessionIdentity {
         username: user.username.clone(),
         role: user.role.clone(),
@@ -363,10 +430,28 @@ unsafe extern "C" fn login_callback(
 unsafe extern "C" fn close_session(
     _server: *mut UA_Server,
     _access_control: *mut UA_AccessControl,
-    _session_id: *const UA_NodeId,
+    session_id: *const UA_NodeId,
     session_context: *mut c_void,
 ) {
     if !session_context.is_null() {
+        let identity = unsafe { &*(session_context.cast::<SessionIdentity>()) };
+        let session_id = if session_id.is_null() {
+            None
+        } else {
+            Some(format!("{:?}", unsafe {
+                ua::NodeId::raw_ref(&*session_id)
+            }))
+        };
+        println!(
+            "{}",
+            session_audit_line(
+                "logout",
+                &identity.username,
+                &identity.role,
+                session_id.as_deref(),
+                None
+            )
+        );
         drop(unsafe { Box::from_raw(session_context.cast::<SessionIdentity>()) });
     }
 }
@@ -548,6 +633,30 @@ mod tests {
         assert!(constant_time_eq(b"secret", b"secret"));
         assert!(!constant_time_eq(b"secret", b"wrong"));
         assert!(!constant_time_eq(b"secret", b"secret-longer"));
+    }
+
+    #[test]
+    fn session_audit_line_includes_event_user_and_optional_fields() {
+        let login = session_audit_line("login", "operator", "operator", None, None);
+        assert!(login.starts_with("[SessionAudit] event=login "));
+        assert!(login.contains("user=operator"));
+        assert!(login.contains("role=operator"));
+        assert!(login.contains("ts="));
+        assert!(!login.contains("session="));
+
+        let logout = session_audit_line("logout", "operator", "operator", Some("ns=1;i=42"), None);
+        assert!(logout.contains("event=logout"));
+        assert!(logout.contains("session=ns=1;i=42"));
+
+        let rejected = session_audit_line(
+            "login-rejected",
+            "operator",
+            "-",
+            None,
+            Some("bad-password"),
+        );
+        assert!(rejected.contains("event=login-rejected"));
+        assert!(rejected.contains("reason=bad-password"));
     }
 
     #[test]
