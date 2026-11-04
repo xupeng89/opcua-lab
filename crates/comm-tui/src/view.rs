@@ -24,16 +24,12 @@ fn quality_style(quality: PointQuality) -> Style {
     })
 }
 
-/// 连接行颜色：有外部客户端才是绿色；只有本 TUI 自己的会话（或未连接）为黄色。
-/// 服务端未暴露会话数节点时退化为按连接状态显示。
-fn summary_style(connected: bool, sessions: Option<usize>) -> Style {
-    let color = match sessions {
-        Some(count) if connected && count > 1 => Color::Green,
-        Some(_) => Color::Yellow,
-        None if connected => Color::Green,
-        None => Color::Yellow,
-    };
-    Style::default().fg(color)
+/// Server TUI 的绿色表示存在外部客户端；Client TUI 只按自身连接状态着色。
+/// 会话数未知（外部 Server 未暴露计数）时退化为按连接状态显示。
+fn summary_style(connected: bool, sessions: Option<usize>, server_monitor: bool) -> Style {
+    let has_external = sessions.is_none_or(|count| count > 1);
+    let healthy = connected && (!server_monitor || has_external);
+    Style::default().fg(if healthy { Color::Green } else { Color::Yellow })
 }
 
 /// 会话数不含本 TUI 自身的连接；`None` 表示服务端未暴露计数。
@@ -53,6 +49,72 @@ fn visible_window(total: usize, selected: usize, height: usize) -> (usize, usize
         .saturating_sub(height / 2)
         .min(total.saturating_sub(height));
     (start, (start + height).min(total))
+}
+
+/// 客户端可观测的汇总指标；不包含服务端内部状态（CPU、队列等）。
+struct Metrics {
+    points: usize,
+    live: usize,
+    good: usize,
+    uncertain: usize,
+    bad: usize,
+    stale: usize,
+    last_update: Option<Instant>,
+}
+
+fn metrics(app: &App, now: Instant) -> Metrics {
+    let mut metrics = Metrics {
+        points: app
+            .entries
+            .iter()
+            .filter(|entry| entry.data_type != "Object")
+            .count(),
+        live: 0,
+        good: 0,
+        uncertain: 0,
+        bad: 0,
+        stale: 0,
+        last_update: None,
+    };
+
+    for value in app.values.values() {
+        metrics.live += 1;
+        match value.quality {
+            PointQuality::Good => metrics.good += 1,
+            PointQuality::Uncertain => metrics.uncertain += 1,
+            PointQuality::Bad => metrics.bad += 1,
+        }
+        if value.is_stale(now) {
+            metrics.stale += 1;
+        }
+        if metrics
+            .last_update
+            .is_none_or(|last| value.updated_at > last)
+        {
+            metrics.last_update = Some(value.updated_at);
+        }
+    }
+
+    metrics
+}
+
+fn metrics_line(app: &App, now: Instant) -> String {
+    let metrics = metrics(app, now);
+    let last_update = metrics
+        .last_update
+        .map(|updated| format!("{:.1}s ago", now.duration_since(updated).as_secs_f32()))
+        .unwrap_or_else(|| "-".into());
+    format!(
+        "Metrics  |  Points {}  Live {}  |  G {} U {} B {}  |  Stale {}  |  Last update {}  |  Reconnects {}",
+        metrics.points,
+        metrics.live,
+        metrics.good,
+        metrics.uncertain,
+        metrics.bad,
+        metrics.stale,
+        last_update,
+        app.attempt.saturating_sub(1)
+    )
 }
 
 fn point_row(app: &App, entry: &Entry, now: Instant) -> Row<'static> {
@@ -89,9 +151,10 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
         .lock()
         .map(|peers| peers.clone())
         .unwrap_or_default();
+    let now = Instant::now();
     let area = frame.area();
     let vertical = Layout::vertical([
-        Constraint::Length(3 + peers.len() as u16),
+        Constraint::Length(4 + peers.len() as u16),
         Constraint::Min(8),
         Constraint::Length(8),
         Constraint::Length(3),
@@ -105,7 +168,7 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
             app.status,
             other_sessions(app.client_sessions)
         ),
-        summary_style(app.connected, app.client_sessions),
+        summary_style(app.connected, app.client_sessions, app.server_monitor),
     )];
 
     // 同进程其他 Server 的汇总；选中实例的实时状态仍显示在首行。
@@ -118,9 +181,14 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
                 peer.status,
                 other_sessions(peer.sessions)
             ),
-            summary_style(peer.connected, peer.sessions),
+            summary_style(peer.connected, peer.sessions, true),
         ));
     }
+
+    lines.push(Line::styled(
+        metrics_line(app, now),
+        Style::default().fg(Color::DarkGray),
+    ));
 
     let header = Paragraph::new(lines).block(
         Block::default()
@@ -158,7 +226,6 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
         columns[0],
         &mut state,
     );
-    let now = Instant::now();
     let points: Vec<usize> = app
         .visible
         .iter()
@@ -270,10 +337,68 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{draw, visible_window};
-    use crate::state::{App, Entry, InputMode};
+    use super::{draw, metrics, summary_style, visible_window};
+    use crate::state::{App, Entry, InputMode, LiveValue, STALE_AFTER};
+    use comm_core::PointQuality;
     use open62541::ua;
-    use ratatui::{Terminal, backend::TestBackend};
+    use ratatui::{Terminal, backend::TestBackend, style::Color};
+    use std::time::Instant;
+
+    #[test]
+    fn connection_color_separates_client_and_server_monitor_semantics() {
+        // Client TUI：连接成功即绿色，自身会话数不影响颜色。
+        assert_eq!(summary_style(true, Some(1), false).fg, Some(Color::Green));
+        assert_eq!(summary_style(false, Some(1), false).fg, Some(Color::Yellow));
+
+        // Server TUI：只有外部客户端（会话数 > 1）才是绿色。
+        assert_eq!(summary_style(true, Some(1), true).fg, Some(Color::Yellow));
+        assert_eq!(summary_style(true, Some(2), true).fg, Some(Color::Green));
+        assert_eq!(summary_style(false, Some(2), true).fg, Some(Color::Yellow));
+        // 外部 Server 不暴露会话数时按连接状态显示。
+        assert_eq!(summary_style(true, None, true).fg, Some(Color::Green));
+    }
+
+    #[test]
+    fn metrics_counts_quality_staleness_and_last_update() {
+        let mut app = App::new();
+        app.entries = ["A", "B", "C", "Objects"]
+            .into_iter()
+            .map(|name| Entry {
+                name: name.into(),
+                depth: 0,
+                node_id: ua::NodeId::string(1, name),
+                data_type: if name == "Objects" {
+                    "Object"
+                } else {
+                    "Double"
+                }
+                .into(),
+                writable: true,
+            })
+            .collect();
+
+        let now = Instant::now();
+        app.values.insert(
+            "A".into(),
+            LiveValue::new(Some("1".into()), PointQuality::Good),
+        );
+        app.values.insert(
+            "B".into(),
+            LiveValue::new(Some("2".into()), PointQuality::Uncertain),
+        );
+        let mut stale = LiveValue::new(None, PointQuality::Bad);
+        stale.updated_at = now - STALE_AFTER - std::time::Duration::from_secs(1);
+        app.values.insert("C".into(), stale);
+
+        let metrics = metrics(&app, now);
+        assert_eq!(metrics.points, 3);
+        assert_eq!(metrics.live, 3);
+        assert_eq!(metrics.good, 1);
+        assert_eq!(metrics.uncertain, 1);
+        assert_eq!(metrics.bad, 1);
+        assert_eq!(metrics.stale, 1);
+        assert!(metrics.last_update.is_some_and(|last| last > now));
+    }
 
     #[test]
     fn window_keeps_selection_visible_and_clamps_to_bounds() {

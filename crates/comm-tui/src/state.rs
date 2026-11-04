@@ -69,6 +69,10 @@ pub struct App {
     /// 服务端当前会话数原始值（含本 TUI 自身连接，显示时扣除自身）；
     /// 非本仓库 Server 或未读到时为 None。
     pub client_sessions: Option<usize>,
+    /// 当前连接尝试序号（从 1 开始），用于指标面板显示重连次数。
+    pub attempt: u64,
+    /// Server TUI：绿色表示存在外部客户端，而不是只有监控连接自身。
+    pub server_monitor: bool,
     /// 同进程其他 Server 实例的状态汇总，由后台监控任务更新。
     pub peer_servers: Arc<Mutex<Vec<ServerSummary>>>,
     pub entries: Vec<Entry>,
@@ -89,6 +93,8 @@ impl App {
             connected: false,
             status: "Connecting".into(),
             client_sessions: None,
+            attempt: 0,
+            server_monitor: false,
             peer_servers: Arc::new(Mutex::new(Vec::new())),
             entries: vec![],
             visible: vec![],

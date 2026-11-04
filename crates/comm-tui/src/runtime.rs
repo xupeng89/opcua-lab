@@ -244,6 +244,7 @@ pub async fn run(
     while !app.quit {
         connection.begin_connect();
         let attempt = connection.snapshot().attempt;
+        app.attempt = attempt;
         app.connected = false;
         app.client_sessions = None;
         app.status = format!("Connecting (attempt {attempt})");
@@ -262,6 +263,12 @@ pub async fn run(
             Ok(Ok(client)) => {
                 connection.connected();
                 app.log("Endpoint probe succeeded");
+                // 发现与订阅可能耗时数秒；传输层已连通，先更新连接状态与颜色。
+                app.connected = true;
+                app.status = "Connected (discovering)".into();
+                terminal
+                    .terminal
+                    .draw(|frame| draw(frame, app, endpoint, role))?;
                 let result = session(
                     endpoint,
                     namespace,

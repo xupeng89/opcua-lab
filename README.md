@@ -318,11 +318,11 @@ ASYNCUA_PYTHON=/tmp/opcua-lab-asyncua/bin/python \
 
 `↑↓` / `j k` 选中节点；`Home/End`、`PgUp/PgDn` 跳转；`/` 输入过滤条件（`Enter` 应用、`Esc` 清除）；`r` 读取；`w` 输入写入值，`Enter` 后按 `y` 确认提交，其他键取消；`Esc` 取消输入；`q` 或 `Ctrl-C` 退出。
 
-节点列表与实时值表只渲染选中项附近的一屏（右表跟随选中行滚动），10k 点位下每帧成本与屏幕高度相关，而不是与点位总数相关；过滤生效时标题显示 `匹配数/总数`。空闲重绘周期为 500ms，键盘和数据更新仍即时刷新。
+节点列表与实时值表只渲染选中项附近的一屏（右表跟随选中行滚动），10k 点位下每帧成本与屏幕高度相关，而不是与点位总数相关；过滤生效时标题显示 `匹配数/总数`。空闲重绘周期为 500ms，键盘和数据更新仍即时刷新。连接区最后一行汇总点位数、有值数、Good/Uncertain/Bad 分布、陈旧值、最近更新时间和重连次数；这些是监控客户端可观测的指标，不包含服务端内部 CPU/队列数据。
 
 ## 重要边界
 
-服务端 TUI 通过**本地 OPC UA 监控客户端**访问 Server，读写均走正常 OPC UA 路径和权限校验；并不是直接调用服务端 PointStore。Server TUI 顶部 Connected 表示**监控连接正常**。服务端会在 `urn:dtsp:opcua:lab` 命名空间下发布 `server_session_count` 节点（每秒刷新当前会话数）；标题栏显示的 `Sessions: N (other clients)` 已扣除本 TUI 自身的连接，表示**其他客户端数量**。只有存在外部客户端时该行才显示绿色，仅有自身会话时为黄色。
+服务端 TUI 通过**本地 OPC UA 监控客户端**访问 Server，读写均走正常 OPC UA 路径和权限校验；并不是直接调用服务端 PointStore。Server TUI 顶部 Connected 表示**监控连接正常**。服务端会在 `urn:dtsp:opcua:lab` 命名空间下发布 `server_session_count` 节点（每秒刷新当前会话数）；标题栏显示的 `Sessions: N (other clients)` 已扣除本 TUI 自身的连接，表示**其他客户端数量**。Server TUI 的连接行绿色表示**存在外部客户端**；仅有自身监控连接时为黄色，客户端连上后变绿、断开后变黄（会话数另有约 3s 轮询周期）。Client TUI 的绿色只表示自身连接成功；`Connected (discovering)` 阶段传输层已连通，但点位发现/订阅尚未完成。
 
 `Connections` 区第一行是 `--server` 选中的实例；下面每行汇总其他启用的 Server，由独立的后台监控连接更新状态。每个汇总行的会话数同样扣除了该监控连接自身。会话列表、服务端内部日志和子进程标准输出尚未接入事件区。
 

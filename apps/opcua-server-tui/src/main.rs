@@ -183,6 +183,8 @@ fn main() -> Result<()> {
         .build()?;
     let local = LocalSet::new();
     let mut app = App::new();
+    // 绿色只在出现外部客户端时显示；仅自身监控连接时为黄色。
+    app.server_monitor = true;
     if let Ok(mut peers) = app.peer_servers.lock() {
         *peers = summaries;
     }
