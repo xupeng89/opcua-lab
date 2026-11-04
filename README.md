@@ -368,7 +368,7 @@ ASYNCUA_PYTHON=/tmp/opcua-lab-asyncua/bin/python \
    ./scripts/rotate-server-cert.sh <PKI_DIR>  # 临时目录或测试环境
    ```
 
-   脚本会备份旧 `server.key`/`server.der`（`*.bak.<timestamp>`），用现有 CA 重新签发并校验新证书与私钥匹配。客户端 `trust_list` 不变；服务端每 200ms 检查证书/私钥文件，写入后约 1 秒内自动重建 UA_Server，客户端短暂断线后自动重连。回滚时把备份文件改回原名即可，无需手动重启。该脚本不轮换根 CA；更换根 CA 需重新执行 `gen-dev-certs.sh` 并同步双方信任目录，之后重启 Server。
+   脚本会备份旧 `server.key`/`server.der`（`*.bak.<timestamp>`），用现有 CA 重新签发并校验新证书与私钥匹配。客户端 `trust_list` 不变；服务端每 200ms 检查证书/私钥以及信任/CRL 目录，写入后约 1 秒内自动重建 UA_Server，客户端短暂断线后自动重连。回滚时把备份文件改回原名即可，无需手动重启。该脚本不轮换根 CA；更换根 CA 需重新执行 `gen-dev-certs.sh` 并同步双方信任目录，服务端会自动重载，客户端需重启以重新读取信任目录。
 
 ### 角色与节点级授权
 
@@ -415,7 +415,7 @@ role = "operator"
 - `close_session` 只在会话正常释放时触发；服务端进程被强制结束或客户端未走正常断开流程时，可能没有对应的 `logout` 行。
 - 审计只写 stdout，不写入 OPC UA 地址空间，也不做持久化；需要长期留档时应由外部日志采集接管 stdout。
 
-当前限制：证书校验使用 mbedtls memory store，信任目录应放根 CA（客户端 `config/pki/trust-client`，服务端 `config/pki/trust-server`）。证书轮换提供手动脚本（`scripts/rotate-server-cert.sh`），脚本写入新证书/私钥后服务端自动重建 UA_Server 生效；自动监听只覆盖 `security.certificate` / `security.private_key`，信任目录或根 CA 变更仍需重启。重建时会话与订阅短暂中断，由客户端重连机制恢复。open62541 不提供过滤 Browse 结果的回调，因此父对象 Browse 仍会列出受限节点的 NodeId/BrowseName；可阻止的是直接 Browse、属性读取和 TranslateBrowsePaths 泄露。节点级授权与证书信任列表通过覆盖 open62541 默认访问控制回调/扩展点实现，属于实验性封装。
+当前限制：证书校验使用 mbedtls memory store，信任目录应放根 CA（客户端 `config/pki/trust-client`，服务端 `config/pki/trust-server`）。证书轮换提供手动脚本（`scripts/rotate-server-cert.sh`），服务端自动监听 `security.certificate` / `security.private_key` 以及 `trust_list` / `crl_list` 目录，变更后重建 UA_Server 生效。客户端信任目录变更仍需重启客户端。重建时会话与订阅短暂中断，由客户端重连机制恢复。open62541 不提供过滤 Browse 结果的回调，因此父对象 Browse 仍会列出受限节点的 NodeId/BrowseName；可阻止的是直接 Browse、属性读取和 TranslateBrowsePaths 泄露。节点级授权与证书信任列表通过覆盖 open62541 默认访问控制回调/扩展点实现，属于实验性封装。
 
 ### 多 Server 实例与配置生效范围
 
@@ -489,7 +489,7 @@ security_mode = "None"
 | PointStore                                | 已实现         | 并发、质量、时间戳     |
 | Client TUI                                | 基础版本       | 工业调试体验           |
 | Server TUI                                | 基础版本       | 真实服务端状态监控     |
-| 安全认证                                  | 加密+双向链校验+角色/浏览授权+CRL+证书热重载 | 根 CA/信任目录自动更新 |
+| 安全认证                                  | 加密+双向链校验+角色/浏览授权+CRL+证书/信任目录热重载 | 客户端证书信任自动更新 |
 | 自动化测试                                | 部分手工验证   | 集成、压力、故障测试   |
 | 工业部署                                  | 尚未验证       | 可观测、可恢复、可维护 |
 
@@ -499,7 +499,7 @@ security_mode = "None"
 
 P0 · 必须
 
-已支持 `Basic256Sha256` + `SignAndEncrypt` + 用户名密码登录，客户端与服务端均可用根 CA 做证书链/有效期校验，服务端支持 CRL 吊销检查，并按用户角色控制点位读写与浏览。证书轮换已提供手动脚本，服务端检测到证书/私钥变化后自动重建 UA_Server；还缺根 CA/信任目录热更新与完整的 Browse 结果过滤（open62541 上游限制）。
+已支持 `Basic256Sha256` + `SignAndEncrypt` + 用户名密码登录，客户端与服务端均可用根 CA 做证书链/有效期校验，服务端支持 CRL 吊销检查，并按用户角色控制点位读写与浏览。证书轮换已提供手动脚本，服务端检测到证书/私钥/信任目录/CRL 变化后自动重建 UA_Server；还缺客户端信任目录热更新与完整的 Browse 结果过滤（open62541 上游限制）。
 
 2\. 连接与会话管理
 
@@ -569,7 +569,7 @@ P0 · 必须
 
 安全与权限
 
-证书、加密、认证、节点级授权（加密、登录、角色/浏览授权、双向证书链校验、CRL 吊销检查、服务端证书/私钥热重载已完成；根 CA/信任目录热更新待做）
+证书、加密、认证、节点级授权（加密、登录、角色/浏览授权、双向证书链校验、CRL 吊销检查、服务端证书/私钥/信任目录/CRL 热重载已完成；客户端信任目录热更新待做）
 
 优先
 

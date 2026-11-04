@@ -416,19 +416,49 @@ fn file_stamp(path: &Path) -> Option<(u128, u64)> {
     Some((modified, metadata.len()))
 }
 
-/// 收集需要监听变更的服务端证书与私钥。
-/// open62541 没有运行中换证书的 API，变更后只能重建 UA_Server。
-fn certificate_stamp(app: &AppConfig) -> Vec<(PathBuf, Option<(u128, u64)>)> {
-    app.enabled_opcua_connections(OpcuaRole::Server)
-        .filter_map(|(_, opcua)| SecuritySettings::from_config(opcua).ok())
-        .filter(|security| security.is_secure())
-        .flat_map(|security| [security.certificate, security.private_key])
-        .flatten()
-        .map(|path| {
-            let stamp = file_stamp(&path);
-            (path, stamp)
-        })
-        .collect()
+/// 收集需要监听变更的安全文件：服务端证书、私钥，以及信任/CRL 目录中的文件。
+/// open62541 没有运行中换证书或信任列表的 API，变更后只能重建 UA_Server。
+fn security_stamp(app: &AppConfig) -> Vec<(PathBuf, Option<(u128, u64)>)> {
+    let mut stamps = Vec::new();
+
+    for (_, opcua) in app.enabled_opcua_connections(OpcuaRole::Server) {
+        let Ok(security) = SecuritySettings::from_config(opcua) else {
+            continue;
+        };
+        if !security.is_secure() {
+            continue;
+        }
+
+        for path in [security.certificate, security.private_key]
+            .into_iter()
+            .flatten()
+        {
+            stamps.push((path.clone(), file_stamp(&path)));
+        }
+
+        for dir in [security.trust_list, security.crl_list]
+            .into_iter()
+            .flatten()
+        {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut entries = entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.is_file())
+                .map(|path| {
+                    let stamp = file_stamp(&path);
+                    (path, stamp)
+                })
+                .collect::<Vec<_>>();
+            // read_dir 顺序不稳定，排序后比较才能避免误判。
+            entries.sort_by(|left, right| left.0.cmp(&right.0));
+            stamps.extend(entries);
+        }
+    }
+
+    stamps
 }
 
 fn wait_for_cert_change_or_shutdown(
@@ -437,7 +467,7 @@ fn wait_for_cert_change_or_shutdown(
     shutdown: &AtomicBool,
 ) {
     while !shutdown.load(Ordering::Relaxed) {
-        if certificate_stamp(app).as_slice() != baseline {
+        if security_stamp(app).as_slice() != baseline {
             break;
         }
         thread::sleep(Duration::from_millis(200));
@@ -555,7 +585,7 @@ fn run_generation(
         // 主线程轮询停止标志与证书指纹，任一变化都结束本代 Server。
         let mut end = GenerationEnd::Shutdown;
         while !shutdown.load(Ordering::Relaxed) && !failed.load(Ordering::Relaxed) {
-            if certificate_stamp(app).as_slice() != baseline {
+            if security_stamp(app).as_slice() != baseline {
                 end = GenerationEnd::Reload;
                 break;
             }
@@ -717,21 +747,21 @@ pub fn run_server(app: &AppConfig, points: &PointsConfig) -> Result<()> {
                 }
 
                 // 记录本次加载前的指纹，供运行期对比；文件在加载后又被修改时会再触发一次重启。
-                let loaded_stamp = certificate_stamp(app);
+                let loaded_stamp = security_stamp(app);
 
                 let runtimes = match build_runtimes(app, points, &point_store, &write_stats) {
                     Ok(runtimes) => runtimes,
                     Err(err) if !started => return Err(err),
                     Err(err) => {
                         eprintln!("[CertReload] 重新创建 Server 失败: {err:#}");
-                        let failed_stamp = certificate_stamp(app);
+                        let failed_stamp = security_stamp(app);
                         wait_for_cert_change_or_shutdown(app, &failed_stamp, &shutdown);
                         continue;
                     }
                 };
 
                 if reloading {
-                    println!("[CertReload] Server 已使用新证书重启");
+                    println!("[CertReload] Server 已重新加载安全配置并重启");
                     reloading = false;
                 }
 
@@ -750,14 +780,14 @@ pub fn run_server(app: &AppConfig, points: &PointsConfig) -> Result<()> {
                     Ok(GenerationEnd::Reload) => {
                         started = true;
                         reloading = true;
-                        println!("[CertReload] 检测到服务端证书变更，正在重启 Server");
+                        println!("[CertReload] 检测到服务端安全文件变更，正在重启 Server");
                         // 给旧端口的关闭留出时间，避免重建时端口仍被占用。
                         thread::sleep(Duration::from_millis(200));
                     }
                     Err(err) if !was_started => return Err(err),
                     Err(err) => {
                         eprintln!("[CertReload] Server 运行失败: {err:#}");
-                        let failed_stamp = certificate_stamp(app);
+                        let failed_stamp = security_stamp(app);
                         wait_for_cert_change_or_shutdown(app, &failed_stamp, &shutdown);
                     }
                 }

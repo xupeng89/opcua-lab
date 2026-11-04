@@ -877,7 +877,7 @@ async fn session_audit_records_login_rejection_and_logout() -> Result<()> {
     Ok(())
 }
 
-/// 证书热更新：覆盖服务端证书/私钥后，进程内重启 UA_Server 并保持进程存活。
+/// 安全文件热更新：覆盖证书/私钥或变更信任目录后，进程内重启 UA_Server。
 #[tokio::test]
 async fn cert_change_restarts_server_in_process() -> Result<()> {
     let port = free_port()?;
@@ -902,10 +902,14 @@ async fn cert_change_restarts_server_in_process() -> Result<()> {
     std::fs::copy(&rotated_key, pki.join("server.key"))?;
 
     let detecting = wait_for_audit_line(&mut logs, "[CertReload]", "正在重启 Server").await?;
-    assert!(detecting.contains("证书变更"), "{detecting}");
+    assert!(detecting.contains("安全文件变更"), "{detecting}");
 
-    let restarted = wait_for_audit_line(&mut logs, "[CertReload]", "已使用新证书重启").await?;
-    assert!(restarted.contains("已使用新证书重启"), "{restarted}");
+    let restarted =
+        wait_for_audit_line(&mut logs, "[CertReload]", "已重新加载安全配置并重启").await?;
+    assert!(
+        restarted.contains("已重新加载安全配置并重启"),
+        "{restarted}"
+    );
     assert!(
         server.try_wait()?.is_none(),
         "证书变更只应重启 UA_Server，不应退出进程"
@@ -913,6 +917,24 @@ async fn cert_change_restarts_server_in_process() -> Result<()> {
 
     let client = wait_connectable(&endpoint, &security).await?;
     assert!(probe_read(&client).await, "重启后端点应可再次连接");
+    disconnect(client).await;
+
+    // 信任目录新增证书同样触发重建；复制已有客户端证书，保证新信任列表仍可加载。
+    let trust = config.0.join("trust-server");
+    std::fs::copy(trust.join("client.der"), trust.join("client-2.der"))?;
+
+    let detecting = wait_for_audit_line(&mut logs, "[CertReload]", "正在重启 Server").await?;
+    assert!(detecting.contains("安全文件变更"), "{detecting}");
+    let restarted =
+        wait_for_audit_line(&mut logs, "[CertReload]", "已重新加载安全配置并重启").await?;
+    assert!(
+        restarted.contains("已重新加载安全配置并重启"),
+        "{restarted}"
+    );
+    assert!(server.try_wait()?.is_none(), "信任目录变更不应退出进程");
+
+    let client = wait_connectable(&endpoint, &security).await?;
+    assert!(probe_read(&client).await, "信任目录变更后端点应可再次连接");
     disconnect(client).await;
 
     let _ = server.kill();
