@@ -1,7 +1,7 @@
 //! OPC UA 安全策略、证书与用户认证配置。
 //!
 //! 支持 Basic256Sha256（以及 Aes128/Aes256 变体）与用户名密码登录；
-//! 不含已废弃的 Basic128Rsa15/Basic256，也不做证书自动更新。
+//! 不含已废弃的 Basic128Rsa15/Basic256；服务端证书/私钥变更由 `server` 模块自动重载。
 
 use anyhow::{Context, Result};
 use comm_config::OpcuaConfig;

@@ -877,6 +877,49 @@ async fn session_audit_records_login_rejection_and_logout() -> Result<()> {
     Ok(())
 }
 
+/// 证书热更新：覆盖服务端证书/私钥后，进程内重启 UA_Server 并保持进程存活。
+#[tokio::test]
+async fn cert_change_restarts_server_in_process() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let (config, settings) =
+        prepare_secure_config(port, &[("operator", "secret", "operator")], DEFAULT_POINTS)?;
+    let mut security = settings.into_iter().next().context("缺少客户端安全设置")?;
+    // 轮换后是新的自签名证书，客户端接受任意服务端证书以便验证重启后仍可连接。
+    security.accept_all = true;
+
+    let pki = config.0.join("pki");
+    let (mut server, mut logs) = spawn_server_capture(&config.0)?;
+    let client = wait_connectable(&endpoint, &security).await?;
+    assert!(probe_read(&client).await, "初始连接应可读");
+
+    let (rotated_cert, rotated_key) = make_certificate(
+        &pki,
+        "server-rotated",
+        "urn:open62541.unconfigured.application",
+    )?;
+    std::fs::copy(&rotated_cert, pki.join("server.der"))?;
+    std::fs::copy(&rotated_key, pki.join("server.key"))?;
+
+    let detecting = wait_for_audit_line(&mut logs, "[CertReload]", "正在重启 Server").await?;
+    assert!(detecting.contains("证书变更"), "{detecting}");
+
+    let restarted = wait_for_audit_line(&mut logs, "[CertReload]", "已使用新证书重启").await?;
+    assert!(restarted.contains("已使用新证书重启"), "{restarted}");
+    assert!(
+        server.try_wait()?.is_none(),
+        "证书变更只应重启 UA_Server，不应退出进程"
+    );
+
+    let client = wait_connectable(&endpoint, &security).await?;
+    assert!(probe_read(&client).await, "重启后端点应可再次连接");
+    disconnect(client).await;
+
+    let _ = server.kill();
+    let _ = server.wait();
+    Ok(())
+}
+
 /// 服务端信任列表：只信任目录中的客户端证书，未受信客户端在握手阶段被拒。
 #[tokio::test]
 async fn server_rejects_client_not_in_trust_list() -> Result<()> {

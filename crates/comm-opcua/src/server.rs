@@ -18,12 +18,14 @@ use open62541_sys::{
 };
 use std::{
     collections::HashMap,
+    fs,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 /// 外部写入范围优先取 limits；未配置时回退到 simulation 的 min/max（兼容旧配置）。
@@ -402,6 +404,186 @@ fn configure_server(
     })
 }
 
+/// 证书/私钥文件的轻量指纹：修改时间（纳秒）与文件大小。
+fn file_stamp(path: &Path) -> Option<(u128, u64)> {
+    let metadata = fs::metadata(path).ok()?;
+    let modified = metadata
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some((modified, metadata.len()))
+}
+
+/// 收集需要监听变更的服务端证书与私钥。
+/// open62541 没有运行中换证书的 API，变更后只能重建 UA_Server。
+fn certificate_stamp(app: &AppConfig) -> Vec<(PathBuf, Option<(u128, u64)>)> {
+    app.enabled_opcua_connections(OpcuaRole::Server)
+        .filter_map(|(_, opcua)| SecuritySettings::from_config(opcua).ok())
+        .filter(|security| security.is_secure())
+        .flat_map(|security| [security.certificate, security.private_key])
+        .flatten()
+        .map(|path| {
+            let stamp = file_stamp(&path);
+            (path, stamp)
+        })
+        .collect()
+}
+
+fn wait_for_cert_change_or_shutdown(
+    app: &AppConfig,
+    baseline: &[(PathBuf, Option<(u128, u64)>)],
+    shutdown: &AtomicBool,
+) {
+    while !shutdown.load(Ordering::Relaxed) {
+        if certificate_stamp(app).as_slice() != baseline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+}
+
+fn build_runtimes(
+    app: &AppConfig,
+    points: &PointsConfig,
+    point_store: &PointStore,
+    write_stats: &Arc<WriteStats>,
+) -> Result<Vec<ServerRuntime>> {
+    let mut runtimes = Vec::new();
+
+    for (id, opcua) in app.enabled_opcua_connections(OpcuaRole::Server) {
+        runtimes.push(
+            configure_server(opcua, points, point_store, write_stats)
+                .with_context(|| format!("Server 连接 {id} 初始化失败"))?,
+        );
+    }
+
+    anyhow::ensure!(!runtimes.is_empty(), "未找到启用的 OPC UA Server 配置");
+    Ok(runtimes)
+}
+
+enum GenerationEnd {
+    Shutdown,
+    Reload,
+}
+
+/// 运行一代 Server 实例，直到收到停止信号或证书文件发生变化。
+fn run_generation(
+    runtimes: Vec<ServerRuntime>,
+    app: &AppConfig,
+    shutdown: &AtomicBool,
+    baseline: &[(PathBuf, Option<(u128, u64)>)],
+    uptime_start: Instant,
+    write_stats: &Arc<WriteStats>,
+    simulation_updates: &Arc<AtomicU64>,
+) -> Result<GenerationEnd> {
+    let running = AtomicBool::new(true);
+    let failed = AtomicBool::new(false);
+
+    thread::scope(|scope| -> Result<GenerationEnd> {
+        let mut stats_handles = Vec::new();
+        let mut runner_handles = Vec::new();
+
+        for runtime in runtimes {
+            let ServerRuntime {
+                runner,
+                server,
+                diagnostics,
+                _authorization: authorization,
+            } = runtime;
+
+            // 每个 Server 一个诊断线程：UA_Server_getStatistics 线程安全。
+            let stats_server = server.clone();
+            let stats_write_stats = Arc::clone(write_stats);
+            let stats_simulation_updates = Arc::clone(simulation_updates);
+            let stats_running = &running;
+
+            stats_handles.push(scope.spawn(move || {
+                let mut last_sessions = None;
+                while stats_running.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_secs(1));
+
+                    let count = stats_server.statistics().ss().current_session_count();
+                    if last_sessions != Some(count) {
+                        let value = u32::try_from(count).unwrap_or(u32::MAX);
+                        if let Err(err) = stats_server.write_value(
+                            &diagnostics.session_count,
+                            &ua::Variant::scalar(ua::UInt32::new(value)),
+                        ) {
+                            eprintln!("[Diagnostics] 写入会话数失败: {err:#}");
+                        }
+                        last_sessions = Some(count);
+                    }
+
+                    write_u64(
+                        &stats_server,
+                        &diagnostics.uptime,
+                        uptime_start.elapsed().as_secs(),
+                    );
+                    write_u64(
+                        &stats_server,
+                        &diagnostics.simulation_updates,
+                        stats_simulation_updates.load(Ordering::Relaxed),
+                    );
+                    write_u64(
+                        &stats_server,
+                        &diagnostics.external_writes,
+                        stats_write_stats.accepted.load(Ordering::Relaxed),
+                    );
+                    write_u64(
+                        &stats_server,
+                        &diagnostics.write_rejects,
+                        stats_write_stats.rejected.load(Ordering::Relaxed),
+                    );
+                }
+            }));
+
+            let runner_running = &running;
+            let runner_failed = &failed;
+            runner_handles.push(scope.spawn(move || {
+                // 访问控制回调在 Server 运行期间必须保持有效。
+                let _authorization = authorization;
+                let result = runner.run_until_cancelled(|| !runner_running.load(Ordering::Relaxed));
+                if result.is_err() {
+                    runner_failed.store(true, Ordering::Relaxed);
+                }
+                result
+            }));
+        }
+
+        // 主线程轮询停止标志与证书指纹，任一变化都结束本代 Server。
+        let mut end = GenerationEnd::Shutdown;
+        while !shutdown.load(Ordering::Relaxed) && !failed.load(Ordering::Relaxed) {
+            if certificate_stamp(app).as_slice() != baseline {
+                end = GenerationEnd::Reload;
+                break;
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+        running.store(false, Ordering::Relaxed);
+
+        for handle in stats_handles {
+            handle.join().expect("Diagnostics 线程异常");
+        }
+
+        let mut first_error = None;
+        for handle in runner_handles {
+            let result = handle
+                .join()
+                .map_err(|_| anyhow::anyhow!("Server 线程异常"))?;
+            if let Err(error) = result {
+                first_error.get_or_insert(error);
+            }
+        }
+
+        if let Some(error) = first_error {
+            return Err(error.into());
+        }
+        Ok(end)
+    })
+}
+
 pub fn run_server(app: &AppConfig, points: &PointsConfig) -> Result<()> {
     // 1. 初始化统一点位存储：所有 Server 实例共享，任一实例写入对其他实例可见。
     let point_store = PointStore::new(1024);
@@ -424,25 +606,35 @@ pub fn run_server(app: &AppConfig, points: &PointsConfig) -> Result<()> {
         )?;
     }
 
-    // 2. 为每个启用的 Server 连接创建独立实例。
-    let mut runtimes = Vec::new();
+    // 2. Ctrl-C 由 tokio 监听：所有 Server 都改由取消标志驱动，便于进程内重启。
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let signal_shutdown = Arc::clone(&shutdown);
 
-    for (id, opcua) in app.enabled_opcua_connections(OpcuaRole::Server) {
-        runtimes.push(
-            configure_server(opcua, points, &point_store, &write_stats)
-                .with_context(|| format!("Server 连接 {id} 初始化失败"))?,
-        );
-    }
+    thread::spawn(move || {
+        let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        else {
+            eprintln!("[CertReload] 无法创建 Ctrl-C 监听运行时");
+            return;
+        };
 
-    anyhow::ensure!(!runtimes.is_empty(), "未找到启用的 OPC UA Server 配置");
+        runtime.block_on(async {
+            if tokio::signal::ctrl_c().await.is_err() {
+                eprintln!("[CertReload] 监听 Ctrl-C 失败");
+                return;
+            }
+            eprintln!("[Shutdown] 收到 Ctrl-C，正在停止 Server");
+            signal_shutdown.store(true, Ordering::Relaxed);
+        });
+    });
 
-    // 3. 启动运行时
-    let running = AtomicBool::new(true);
+    let uptime_start = Instant::now();
 
     thread::scope(|scope| -> Result<()> {
         // 3.1 Simulation 线程：只更新 PointStore，不直接操作 OPC UA Server
         let simulation_store = point_store.clone();
-        let simulation_running = &running;
+        let simulation_shutdown = &shutdown;
         let simulation_points = points;
         let simulation_counter = Arc::clone(&simulation_updates);
 
@@ -453,11 +645,11 @@ pub fn run_server(app: &AppConfig, points: &PointsConfig) -> Result<()> {
                 .map(|_| Instant::now())
                 .collect();
 
-            while simulation_running.load(Ordering::Relaxed) {
+            while !simulation_shutdown.load(Ordering::Relaxed) {
                 thread::sleep(Duration::from_millis(20));
 
                 for (i, point) in simulation_points.points.iter().enumerate() {
-                    if !simulation_running.load(Ordering::Relaxed) {
+                    if simulation_shutdown.load(Ordering::Relaxed) {
                         break;
                     }
 
@@ -514,103 +706,70 @@ pub fn run_server(app: &AppConfig, points: &PointsConfig) -> Result<()> {
             }
         });
 
-        // 3.2 每个 Server 一个诊断线程：UA_Server_getStatistics 线程安全。
-        let diagnostics_started = Instant::now();
-        let stats_threads: Vec<_> = runtimes
-            .iter()
-            .map(|runtime| {
-                let stats_server = runtime.server.clone();
-                let nodes = runtime.diagnostics.clone();
-                let stats_write_stats = Arc::clone(&write_stats);
-                let stats_simulation_updates = Arc::clone(&simulation_updates);
-                let stats_running = &running;
+        // 3.2 逐代运行：证书变化时重建全部 Server；PointStore 与模拟线程跨代保留。
+        let result = (|| -> Result<()> {
+            let mut started = false;
+            let mut reloading = false;
 
-                scope.spawn(move || {
-                    let mut last_sessions = None;
-                    while stats_running.load(Ordering::Relaxed) {
-                        thread::sleep(Duration::from_secs(1));
+            loop {
+                if shutdown.load(Ordering::Relaxed) {
+                    break;
+                }
 
-                        let count = stats_server.statistics().ss().current_session_count();
-                        if last_sessions != Some(count) {
-                            let value = u32::try_from(count).unwrap_or(u32::MAX);
-                            if let Err(err) = stats_server.write_value(
-                                &nodes.session_count,
-                                &ua::Variant::scalar(ua::UInt32::new(value)),
-                            ) {
-                                eprintln!("[Diagnostics] 写入会话数失败: {err:#}");
-                            }
-                            last_sessions = Some(count);
-                        }
+                // 记录本次加载前的指纹，供运行期对比；文件在加载后又被修改时会再触发一次重启。
+                let loaded_stamp = certificate_stamp(app);
 
-                        write_u64(
-                            &stats_server,
-                            &nodes.uptime,
-                            diagnostics_started.elapsed().as_secs(),
-                        );
-                        write_u64(
-                            &stats_server,
-                            &nodes.simulation_updates,
-                            stats_simulation_updates.load(Ordering::Relaxed),
-                        );
-                        write_u64(
-                            &stats_server,
-                            &nodes.external_writes,
-                            stats_write_stats.accepted.load(Ordering::Relaxed),
-                        );
-                        write_u64(
-                            &stats_server,
-                            &nodes.write_rejects,
-                            stats_write_stats.rejected.load(Ordering::Relaxed),
-                        );
+                let runtimes = match build_runtimes(app, points, &point_store, &write_stats) {
+                    Ok(runtimes) => runtimes,
+                    Err(err) if !started => return Err(err),
+                    Err(err) => {
+                        eprintln!("[CertReload] 重新创建 Server 失败: {err:#}");
+                        let failed_stamp = certificate_stamp(app);
+                        wait_for_cert_change_or_shutdown(app, &failed_stamp, &shutdown);
+                        continue;
                     }
-                })
-            })
-            .collect();
+                };
 
-        // 3.3 第一个 Server 在主线程运行并负责响应 Ctrl-C，其余实例在线程中运行。
-        let primary = runtimes.remove(0);
-        let ServerRuntime {
-            runner,
-            server: _primary_server,
-            diagnostics: _,
-            _authorization: _primary_authorization,
-        } = primary;
+                if reloading {
+                    println!("[CertReload] Server 已使用新证书重启");
+                    reloading = false;
+                }
 
-        let mut extra_threads = Vec::new();
+                let was_started = started;
 
-        for runtime in runtimes {
-            let extra_running = &running;
+                match run_generation(
+                    runtimes,
+                    app,
+                    &shutdown,
+                    &loaded_stamp,
+                    uptime_start,
+                    &write_stats,
+                    &simulation_updates,
+                ) {
+                    Ok(GenerationEnd::Shutdown) => break,
+                    Ok(GenerationEnd::Reload) => {
+                        started = true;
+                        reloading = true;
+                        println!("[CertReload] 检测到服务端证书变更，正在重启 Server");
+                        // 给旧端口的关闭留出时间，避免重建时端口仍被占用。
+                        thread::sleep(Duration::from_millis(200));
+                    }
+                    Err(err) if !was_started => return Err(err),
+                    Err(err) => {
+                        eprintln!("[CertReload] Server 运行失败: {err:#}");
+                        let failed_stamp = certificate_stamp(app);
+                        wait_for_cert_change_or_shutdown(app, &failed_stamp, &shutdown);
+                    }
+                }
+            }
 
-            extra_threads.push(scope.spawn(move || {
-                let ServerRuntime {
-                    runner,
-                    server: _server,
-                    diagnostics: _,
-                    _authorization,
-                } = runtime;
+            Ok(())
+        })();
 
-                runner.run_until_cancelled(|| !extra_running.load(Ordering::Relaxed))
-            }));
-        }
-
-        let primary_result = runner.run_until_interrupt();
-
-        // 停止模拟器和所有额外 Server。
-        running.store(false, Ordering::Relaxed);
-
+        // 无论正常结束还是失败，都先停下模拟线程。
+        shutdown.store(true, Ordering::Relaxed);
         simulation_thread.join().expect("Simulation 线程异常");
-
-        for thread in stats_threads {
-            thread.join().expect("Diagnostics 线程异常");
-        }
-
-        primary_result?;
-
-        for thread in extra_threads {
-            thread.join().expect("Server 线程异常")?;
-        }
-
-        Ok(())
+        result
     })
 }
 
