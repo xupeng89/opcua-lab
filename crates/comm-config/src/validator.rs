@@ -14,6 +14,7 @@ pub fn validate_config(config: &AppConfig) -> Result<()> {
     }
 
     let mut ids = HashSet::new();
+    let mut server_endpoints = HashSet::new();
 
     for connection in &config.connections {
         let id = connection.id();
@@ -27,9 +28,22 @@ pub fn validate_config(config: &AppConfig) -> Result<()> {
         }
 
         match connection {
-            ConnectionConfig::Opcua { opcua, .. } => {
+            ConnectionConfig::Opcua {
+                role,
+                enabled,
+                opcua,
+                ..
+            } => {
                 if !opcua.endpoint.starts_with("opc.tcp://") {
                     bail!("{id}: OPC UA Endpoint 必须使用 opc.tcp://");
+                }
+
+                // 同一个进程内的 Server 不能共用端点；Client 连接不受此限制。
+                if *role == OpcuaRole::Server
+                    && *enabled
+                    && !server_endpoints.insert(opcua.endpoint.trim())
+                {
+                    bail!("{id}: Server Endpoint 重复: {}", opcua.endpoint.trim());
                 }
 
                 if opcua.application_uri.trim().is_empty() || opcua.namespace_uri.trim().is_empty()
@@ -315,5 +329,45 @@ display_name = "A"
         );
         let error = validate_points(&config).expect_err("parent 指向自己应报错");
         assert!(error.to_string().contains("不能指向自己"));
+    }
+
+    #[test]
+    fn duplicate_server_endpoints_are_rejected() {
+        let config: AppConfig = toml::from_str(
+            r#"[application]
+name = "test"
+config_version = 1
+
+[[connections]]
+id = "server-a"
+protocol = "opcua"
+role = "server"
+enabled = true
+
+[connections.opcua]
+endpoint = "opc.tcp://127.0.0.1:4840"
+application_uri = "urn:test:a"
+namespace_uri = "urn:test:ns"
+security_policy = "None"
+security_mode = "None"
+
+[[connections]]
+id = "server-b"
+protocol = "opcua"
+role = "server"
+enabled = true
+
+[connections.opcua]
+endpoint = "opc.tcp://127.0.0.1:4840"
+application_uri = "urn:test:b"
+namespace_uri = "urn:test:ns"
+security_policy = "None"
+security_mode = "None"
+"#,
+        )
+        .expect("测试 TOML 解析失败");
+
+        let error = validate_config(&config).expect_err("重复端点应报错");
+        assert!(error.to_string().contains("Server Endpoint 重复"));
     }
 }

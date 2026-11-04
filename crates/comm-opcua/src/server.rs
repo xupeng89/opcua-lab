@@ -3,7 +3,7 @@ use crate::data_source::PointDataSource;
 use crate::security::SecuritySettings;
 use anyhow::{Context, Result};
 use comm_config::{
-    AppConfig, ConnectionConfig, OpcuaRole, PointAccess, PointConfig, PointDataType, PointsConfig,
+    AppConfig, OpcuaConfig, OpcuaRole, PointAccess, PointConfig, PointDataType, PointsConfig,
 };
 use comm_core::PointMetadata;
 use comm_core::{PointStore, PointValue};
@@ -37,7 +37,8 @@ fn point_initial_value(point: &PointConfig) -> Result<PointValue> {
         }
 
         PointDataType::Int64 => {
-            PointValue::Int64(value.as_integer().context("Int64 初始值必须为整数")?)
+            let n = value.as_integer().context("Int64 初始值必须为整数")?;
+            PointValue::Int64(n)
         }
 
         PointDataType::Double => {
@@ -110,23 +111,22 @@ fn build_server(
     Ok(builder.build())
 }
 
-pub fn run_server(app: &AppConfig, points: &PointsConfig) -> Result<()> {
-    // 1. 查找启用的 OPC UA Server 配置
-    let opcua = app
-        .connections
-        .iter()
-        .find_map(|connection| match connection {
-            ConnectionConfig::Opcua {
-                role: OpcuaRole::Server,
-                enabled: true,
-                opcua,
-                ..
-            } => Some(opcua),
-            _ => None,
-        })
-        .context("未找到启用的 OPC UA Server 配置")?;
+/// 单个已配置完成、等待启动的 Server 实例。
+struct ServerRuntime {
+    server: Server,
+    runner: ServerRunner,
+    session_count_node: ua::NodeId,
+    /// 访问控制回调在 Server 运行期间必须保持有效，不能提前释放。
+    _authorization: Option<Authorization>,
+}
 
-    // 2. 从 TOML 配置创建 Server
+/// 创建一个 Server 实例：注册命名空间、诊断节点、对象层级与点位节点。
+/// 多个实例共享同一个 `PointStore`。
+fn configure_server(
+    opcua: &OpcuaConfig,
+    points: &PointsConfig,
+    point_store: &PointStore,
+) -> Result<ServerRuntime> {
     let endpoint = opcua.endpoint.trim();
 
     if !endpoint.starts_with("opc.tcp://") {
@@ -137,10 +137,10 @@ pub fn run_server(app: &AppConfig, points: &PointsConfig) -> Result<()> {
     let authorization = Authorization::from_config(&security, points)?;
     let (server, runner) = build_server(endpoint, &security, authorization.as_ref())?;
 
-    // 3. 注册命名空间
+    // 注册命名空间
     let ns = server.add_namespace(&opcua.namespace_uri);
 
-    // 3.1 会话数诊断变量：由后台线程每秒写入，供 TUI 显示真实客户端连接数。
+    // 会话数诊断变量：由后台线程每秒写入，供 TUI 显示真实客户端连接数。
     let session_count_name = ua::LocalizedText::new("zh-CN", "ClientSessionCount")?;
     let session_count_node = server.add_variable_node(VariableNode {
         requested_new_node_id: Some(ua::NodeId::string(ns, crate::SESSION_COUNT_NODE_ID)),
@@ -155,25 +155,7 @@ pub fn run_server(app: &AppConfig, points: &PointsConfig) -> Result<()> {
             .with_value_rank(-1),
     })?;
 
-    // 4. 初始化统一点位存储
-    let point_store = PointStore::new(1024);
-
-    for point in &points.points {
-        let initial_value =
-            point_initial_value(point).with_context(|| format!("点位 {} 初始值错误", point.id))?;
-
-        point_store.register(point.id.clone(), initial_value)?;
-        point_store.register_metadata(
-            point.id.clone(),
-            PointMetadata {
-                writable: matches!(point.access, PointAccess::ReadWrite),
-                min: point.simulation.as_ref().map(|s| s.min),
-                max: point.simulation.as_ref().map(|s| s.max),
-            },
-        )?;
-    }
-
-    // 5. 创建 OPC UA Object 节点：按父子依赖分层，父对象必须先创建。
+    // 创建 OPC UA Object 节点：按父子依赖分层，父对象必须先创建。
     let mut objects: HashMap<String, ua::NodeId> = HashMap::new();
     let mut pending: Vec<_> = points.objects.iter().collect();
 
@@ -215,7 +197,7 @@ pub fn run_server(app: &AppConfig, points: &PointsConfig) -> Result<()> {
         pending = unresolved;
     }
 
-    // 6. 创建 OPC UA Variable 节点（读写都由 PointDataSource 回调处理）
+    // 创建 OPC UA Variable 节点（读写都由 PointDataSource 回调处理）
     // 注意：不要再对这类节点调用 server.write_value()，它会回调 DataSource::write，
     // 造成 PointStore.update → 回写 → update 的死循环。
     for point in &points.points {
@@ -258,12 +240,50 @@ pub fn run_server(app: &AppConfig, points: &PointsConfig) -> Result<()> {
         }
     }
 
-    // 7. 启动运行时
+    Ok(ServerRuntime {
+        server,
+        runner,
+        session_count_node,
+        _authorization: authorization,
+    })
+}
+
+pub fn run_server(app: &AppConfig, points: &PointsConfig) -> Result<()> {
+    // 1. 初始化统一点位存储：所有 Server 实例共享，任一实例写入对其他实例可见。
+    let point_store = PointStore::new(1024);
+
+    for point in &points.points {
+        let initial_value =
+            point_initial_value(point).with_context(|| format!("点位 {} 初始值错误", point.id))?;
+
+        point_store.register(point.id.clone(), initial_value)?;
+        point_store.register_metadata(
+            point.id.clone(),
+            PointMetadata {
+                writable: matches!(point.access, PointAccess::ReadWrite),
+                min: point.simulation.as_ref().map(|s| s.min),
+                max: point.simulation.as_ref().map(|s| s.max),
+            },
+        )?;
+    }
+
+    // 2. 为每个启用的 Server 连接创建独立实例。
+    let mut runtimes = Vec::new();
+
+    for (id, opcua) in app.enabled_opcua_connections(OpcuaRole::Server) {
+        runtimes.push(
+            configure_server(opcua, points, &point_store)
+                .with_context(|| format!("Server 连接 {id} 初始化失败"))?,
+        );
+    }
+
+    anyhow::ensure!(!runtimes.is_empty(), "未找到启用的 OPC UA Server 配置");
+
+    // 3. 启动运行时
     let running = AtomicBool::new(true);
 
     thread::scope(|scope| -> Result<()> {
-        // 7.1 Simulation 线程
-        // 只更新 PointStore，不直接操作 OPC UA Server
+        // 3.1 Simulation 线程：只更新 PointStore，不直接操作 OPC UA Server
         let simulation_store = point_store.clone();
         let simulation_running = &running;
         let simulation_points = points;
@@ -335,41 +355,78 @@ pub fn run_server(app: &AppConfig, points: &PointsConfig) -> Result<()> {
             }
         });
 
-        // 7.2 会话数诊断线程：UA_Server_getStatistics 线程安全，按秒刷新变量节点。
-        let stats_server = &server;
-        let stats_running = &running;
-        let stats_node = session_count_node.clone();
+        // 3.2 每个 Server 一个会话数诊断线程：UA_Server_getStatistics 线程安全。
+        let stats_threads: Vec<_> = runtimes
+            .iter()
+            .map(|runtime| {
+                let stats_server = runtime.server.clone();
+                let stats_node = runtime.session_count_node.clone();
+                let stats_running = &running;
 
-        let stats_thread = scope.spawn(move || {
-            let mut last = None;
-            while stats_running.load(Ordering::Relaxed) {
-                thread::sleep(Duration::from_secs(1));
+                scope.spawn(move || {
+                    let mut last = None;
+                    while stats_running.load(Ordering::Relaxed) {
+                        thread::sleep(Duration::from_secs(1));
 
-                let count = stats_server.statistics().ss().current_session_count();
-                if last == Some(count) {
-                    continue;
-                }
+                        let count = stats_server.statistics().ss().current_session_count();
+                        if last == Some(count) {
+                            continue;
+                        }
 
-                let value = u32::try_from(count).unwrap_or(u32::MAX);
-                if let Err(err) = stats_server
-                    .write_value(&stats_node, &ua::Variant::scalar(ua::UInt32::new(value)))
-                {
-                    eprintln!("[Diagnostics] 写入会话数失败: {err:#}");
-                }
-                last = Some(count);
-            }
-        });
+                        let value = u32::try_from(count).unwrap_or(u32::MAX);
+                        if let Err(err) = stats_server
+                            .write_value(&stats_node, &ua::Variant::scalar(ua::UInt32::new(value)))
+                        {
+                            eprintln!("[Diagnostics] 写入会话数失败: {err:#}");
+                        }
+                        last = Some(count);
+                    }
+                })
+            })
+            .collect();
 
-        // 8. 主线程运行 OPC UA Server
-        let result = runner.run_until_interrupt();
+        // 3.3 第一个 Server 在主线程运行并负责响应 Ctrl-C，其余实例在线程中运行。
+        let primary = runtimes.remove(0);
+        let ServerRuntime {
+            runner,
+            server: _primary_server,
+            session_count_node: _,
+            _authorization: _primary_authorization,
+        } = primary;
 
-        // 停止模拟器产生新事件
+        let mut extra_threads = Vec::new();
+
+        for runtime in runtimes {
+            let extra_running = &running;
+
+            extra_threads.push(scope.spawn(move || {
+                let ServerRuntime {
+                    runner,
+                    server: _server,
+                    session_count_node: _,
+                    _authorization,
+                } = runtime;
+
+                runner.run_until_cancelled(|| !extra_running.load(Ordering::Relaxed))
+            }));
+        }
+
+        let primary_result = runner.run_until_interrupt();
+
+        // 停止模拟器和所有额外 Server。
         running.store(false, Ordering::Relaxed);
 
         simulation_thread.join().expect("Simulation 线程异常");
-        stats_thread.join().expect("Diagnostics 线程异常");
 
-        result?;
+        for thread in stats_threads {
+            thread.join().expect("Diagnostics 线程异常");
+        }
+
+        primary_result?;
+
+        for thread in extra_threads {
+            thread.join().expect("Server 线程异常")?;
+        }
 
         Ok(())
     })

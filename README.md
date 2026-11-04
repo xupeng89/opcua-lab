@@ -301,6 +301,45 @@ role = "operator"
 
 当前限制：客户端信任列表使用 mbedtls memory store 做证书链与有效期校验，信任目录应放根 CA（`config/pki/trust-client/ca.der`）；CRL 与证书自动更新/吊销仍未实现。服务端封装未暴露信任列表接口，只能 `accept_all = true`（启动时会强制检查），因此服务端会接受任意客户端证书，`trust-server` 目录暂不生效。节点级授权通过覆盖 open62541 默认访问控制回调实现，属于实验性封装。
 
+### 多 Server 实例与配置生效范围
+
+同一个 `opcua-server` 进程会启动所有 `role = "server"` 且 `enabled = true` 的 OPC UA 连接；端点必须不同，启动校验会拒绝重复端点。
+
+```toml
+[[connections]]
+id = "server-a"
+protocol = "opcua"
+role = "server"
+enabled = true
+
+[connections.opcua]
+endpoint = "opc.tcp://127.0.0.1:4840"
+application_uri = "urn:dtsp:opcua:server-a"
+namespace_uri = "urn:dtsp:opcua:lab"
+security_policy = "None"
+security_mode = "None"
+
+[[connections]]
+id = "server-b"
+protocol = "opcua"
+role = "server"
+enabled = true
+
+[connections.opcua]
+endpoint = "opc.tcp://127.0.0.1:4841"
+application_uri = "urn:dtsp:opcua:server-b"
+namespace_uri = "urn:dtsp:opcua:lab"
+security_policy = "None"
+security_mode = "None"
+```
+
+每个实例有独立的端点、会话数统计和访问控制；所有实例共享同一个 `PointStore`，任一实例的写入对其他实例的读取/订阅立即可见。不同实例可以配置不同的安全策略与用户。
+
+配置生效范围：
+
+- **必须重启**：连接与端点、安全策略/证书、`points.toml` 的对象层级与点位定义、模拟参数。
+- **未来可热更新（未实现）**：点位当前值、模拟启停、部分订阅参数。
+
 从目前 `opcua-lab` 的实现来看，你已经完成了 OPC UA 通信原型 + 双 TUI 调试工具的基础架构。
 
 但距离真正能够用于 DTSP 工业现场的 OPC UA 通信组件，还有一段距离。
@@ -409,7 +448,7 @@ P0 · 必须
 
 工业数据模型
 
-多连接、分层节点、批量读写、配置驱动（多连接、分层节点、批量读写已完成）
+多连接、分层节点、批量读写、配置驱动（多连接、分层节点、批量读写、多 Server 实例已完成）
 
 随后
 

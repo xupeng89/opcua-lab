@@ -195,6 +195,33 @@ fn make_certificate(dir: &Path, name: &str, application_uri: &str) -> Result<(Pa
     Ok((certificate_path, private_key_path))
 }
 
+/// 一个进程内运行多个 Server 的测试配置。
+fn multi_server_config(ports: &[u16]) -> String {
+    let mut config =
+        String::from("[application]\nname = \"OPC UA multi server\"\nconfig_version = 1\n");
+
+    for (index, port) in ports.iter().enumerate() {
+        config.push_str(&format!(
+            r#"
+[[connections]]
+id = "server-{index}"
+protocol = "opcua"
+role = "server"
+enabled = true
+
+[connections.opcua]
+endpoint = "opc.tcp://127.0.0.1:{port}"
+application_uri = "urn:dtsp:opcua:server-{index}"
+namespace_uri = "urn:dtsp:opcua:lab"
+security_policy = "None"
+security_mode = "None"
+"#
+        ));
+    }
+
+    config
+}
+
 /// 测试专用 server.toml。不要读取仓库里的 config/server.toml：
 /// 该文件可能被本地实验改成安全配置，测试不应因此失败。
 fn server_config(port: u16, policy: &str, mode: &str, security: &str) -> String {
@@ -647,6 +674,43 @@ async fn hierarchical_objects_are_discovered_recursively() -> Result<()> {
     assert_eq!(read_typed_value(&client, pressure).await?, "1.200");
 
     disconnect(client).await;
+    let _ = server.kill();
+    let _ = server.wait();
+    Ok(())
+}
+
+#[tokio::test]
+async fn multiple_servers_share_point_store() -> Result<()> {
+    let port_a = free_port()?;
+    let port_b = free_port()?;
+    let endpoint_a = format!("opc.tcp://127.0.0.1:{port_a}");
+    let endpoint_b = format!("opc.tcp://127.0.0.1:{port_b}");
+    let config = TempConfig::write(
+        port_a,
+        &multi_server_config(&[port_a, port_b]),
+        DEFAULT_POINTS,
+    )?;
+
+    // 同一个 opcua-server 进程同时提供两个端点。
+    let mut server = spawn_server(&config.0)?;
+    let client_a = wait_connectable(&endpoint_a, &SecuritySettings::default()).await?;
+    let client_b = wait_connectable(&endpoint_b, &SecuritySettings::default()).await?;
+
+    let ns_a = resolve_namespace(&client_a, "urn:dtsp:opcua:lab").await?;
+    let ns_b = resolve_namespace(&client_b, "urn:dtsp:opcua:lab").await?;
+
+    // A 写入后，B 应能读到共享 PointStore 中的新值。
+    let temperature_a = ua::NodeId::string(ns_a, "Temperature");
+    let temperature_b = ua::NodeId::string(ns_b, "Temperature");
+    write_typed_value(&client_a, &temperature_a, "30").await?;
+    assert_eq!(read_typed_value(&client_b, &temperature_b).await?, "30.000");
+
+    // 反向写入同样共享。
+    write_typed_value(&client_b, &temperature_b, "35").await?;
+    assert_eq!(read_typed_value(&client_a, &temperature_a).await?, "35.000");
+
+    disconnect(client_b).await;
+    disconnect(client_a).await;
     let _ = server.kill();
     let _ = server.wait();
     Ok(())
