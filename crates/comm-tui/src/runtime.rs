@@ -70,6 +70,7 @@ async fn session(
     connection: &mut ConnectionStateMachine,
     subscription_options: SubscriptionOptions,
     settings: ReliabilitySettings,
+    quit: &mut mpsc::UnboundedReceiver<()>,
 ) -> Result<()> {
     let (points, ns) = connect(namespace, client, app).await?;
     app.connected = true;
@@ -95,6 +96,11 @@ async fn session(
             .terminal
             .draw(|frame| draw(frame, app, endpoint, role))?;
         tokio::select! {
+            _ = quit.recv() => {
+                // 窗口关闭/进程被终止：先返回，外层会执行 CloseSession。
+                app.quit = true;
+                return Ok(());
+            }
             key = keys.recv() => {
                 let Some(key) = key else {
                     app.quit = true;
@@ -210,6 +216,31 @@ pub async fn run(
     let policy = RetryPolicy::default();
     let mut connection = ConnectionStateMachine::new();
 
+    // 关闭终端窗口会给进程发 SIGHUP，默认动作是直接终止，来不及 CloseSession。
+    // 这里接管信号，走正常退出流程，避免服务端留下长达 20 分钟的幽灵会话。
+    let (quit_tx, mut quit) = mpsc::unbounded_channel();
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+
+        let mut hangup = signal(SignalKind::hangup())?;
+        let mut terminate = signal(SignalKind::terminate())?;
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        tokio::task::spawn_local(async move {
+            tokio::select! {
+                _ = hangup.recv() => {}
+                _ = terminate.recv() => {}
+                _ = interrupt.recv() => {}
+            }
+            let _ = quit_tx.send(());
+        });
+    }
+    #[cfg(not(unix))]
+    tokio::task::spawn_local(async move {
+        let _ = tokio::signal::ctrl_c().await;
+        let _ = quit_tx.send(());
+    });
+
     while !app.quit {
         connection.begin_connect();
         let attempt = connection.snapshot().attempt;
@@ -242,6 +273,7 @@ pub async fn run(
                     &mut connection,
                     subscription_options,
                     settings,
+                    &mut quit,
                 )
                 .await;
                 client.disconnect().await;
@@ -302,6 +334,7 @@ pub async fn run(
                 .draw(|frame| draw(frame, app, endpoint, role))?;
             tokio::select! {
                 _ = &mut retry => break,
+                _ = quit.recv() => { app.quit = true; break; }
                 key = keys.recv() => {
                     match key {
                         Some(key) => {

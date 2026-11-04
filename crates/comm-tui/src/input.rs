@@ -1,5 +1,5 @@
 use crate::state::App;
-use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use open62541::ua;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -28,6 +28,12 @@ pub enum Command {
     Write(String, ua::NodeId, String),
 }
 pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
+    // raw mode 下 Ctrl-C 是按键事件而非信号，统一按退出处理（输入中先放弃输入）。
+    if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        app.input = None;
+        app.quit = true;
+        return None;
+    }
     if let Some(input) = &mut app.input {
         match key.code {
             KeyCode::Esc => {

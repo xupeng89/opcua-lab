@@ -21,29 +21,69 @@ fn quality_style(quality: PointQuality) -> Style {
         PointQuality::Bad => Color::Red,
     })
 }
+
+/// 连接行颜色：有外部客户端才是绿色；只有本 TUI 自己的会话（或未连接）为黄色。
+/// 服务端未暴露会话数节点时退化为按连接状态显示。
+fn summary_style(connected: bool, sessions: Option<usize>) -> Style {
+    let color = match sessions {
+        Some(count) if connected && count > 1 => Color::Green,
+        Some(_) => Color::Yellow,
+        None if connected => Color::Green,
+        None => Color::Yellow,
+    };
+    Style::default().fg(color)
+}
+
+/// 会话数不含本 TUI 自身的连接；`None` 表示服务端未暴露计数。
+fn other_sessions(sessions: Option<usize>) -> String {
+    sessions
+        .map(|count| format!("  |  Sessions: {} (other clients)", count.saturating_sub(1)))
+        .unwrap_or_default()
+}
 pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
+    let peers = app
+        .peer_servers
+        .lock()
+        .map(|peers| peers.clone())
+        .unwrap_or_default();
     let area = frame.area();
     let vertical = Layout::vertical([
-        Constraint::Length(3),
+        Constraint::Length(3 + peers.len() as u16),
         Constraint::Min(8),
         Constraint::Length(8),
         Constraint::Length(3),
     ])
     .split(area);
-    let sessions = app
-        .client_sessions
-        .map(|count| format!("  |  Sessions: {count} (incl. monitor)"))
-        .unwrap_or_default();
-    let header = Paragraph::new(format!(
-        "{}  |  {}  |  {}{sessions}",
-        role, endpoint, app.status
-    ))
-    .block(Block::default().borders(Borders::ALL).title(" Connection "))
-    .style(Style::default().fg(if app.connected {
-        Color::Green
-    } else {
-        Color::Yellow
-    }));
+    let mut lines = vec![Line::styled(
+        format!(
+            "{}  |  {}  |  {}{}",
+            role,
+            endpoint,
+            app.status,
+            other_sessions(app.client_sessions)
+        ),
+        summary_style(app.connected, app.client_sessions),
+    )];
+
+    // 同进程其他 Server 的汇总；选中实例的实时状态仍显示在首行。
+    for peer in &peers {
+        lines.push(Line::styled(
+            format!(
+                "{}  |  {}  |  {}{}",
+                peer.id,
+                peer.endpoint,
+                peer.status,
+                other_sessions(peer.sessions)
+            ),
+            summary_style(peer.connected, peer.sessions),
+        ));
+    }
+
+    let header = Paragraph::new(lines).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title(" Connections "),
+    );
     frame.render_widget(header, vertical[0]);
     let columns = Layout::horizontal([
         Constraint::Percentage(32),

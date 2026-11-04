@@ -1,13 +1,20 @@
 use anyhow::{Context, Result};
-use comm_config::{OpcuaRole, load_config};
+use comm_config::{OpcuaConfig, OpcuaRole, load_config};
 use comm_opcua::{
     client_api::SubscriptionOptions,
+    managed::{ConnectionEvent, ManagedConnection, run_managed_connection},
     reliability::ReliabilitySettings,
     security::{ADMIN_ROLE, SecuritySettings},
 };
-use comm_tui::{input::spawn_keyboard, runtime::run, state::App, terminal::TerminalGuard};
+use comm_tui::{
+    input::spawn_keyboard,
+    runtime::run,
+    state::{App, ServerSummary},
+    terminal::TerminalGuard,
+};
 use std::{
     process::{Child, Command, Stdio},
+    sync::Mutex,
     time::Duration,
 };
 use tokio::{sync::mpsc, task::LocalSet};
@@ -37,26 +44,134 @@ fn launch_server() -> Result<ServerProcess> {
         })?;
     Ok(ServerProcess(child))
 }
-fn main() -> Result<()> {
-    // 监控连接目标与 Server 配置同源，避免两处常量漂移。
-    let config = load_config("config/server.toml")?;
-    let opcua = config
-        .enabled_opcua(OpcuaRole::Server)
-        .context("未找到启用的 OPC UA Server 配置")?;
+/// 解析 `--server <id>` / `--server=<id>`；缺省监控第一个启用的 Server 连接。
+/// 子进程仍会启动全部启用的 Server，本参数只决定监控目标。
+fn parse_server_id() -> Result<Option<String>> {
+    let Some(arg) = std::env::args().nth(1) else {
+        return Ok(None);
+    };
+
+    if let Some(id) = arg.strip_prefix("--server=") {
+        return Ok(Some(id.to_owned()));
+    }
+
+    if arg == "--server" {
+        let id = std::env::args().nth(2).context("--server 缺少连接 ID")?;
+        return Ok(Some(id));
+    }
+
+    anyhow::bail!("未知参数: {arg}（可用: --server <id>）");
+}
+
+/// 监控客户端复用服务端配置：多用户模式下取 admin（优先）或第一个用户登录，
+/// 否则没有用户名密码会导致监控连接一直重连。
+fn monitor_security(opcua: &OpcuaConfig) -> Result<SecuritySettings> {
     let mut security = SecuritySettings::from_config(opcua)?;
-    // 监控客户端复用服务端配置：多用户模式下取 admin（优先）或第一个用户登录，
-    // 否则没有用户名密码会导致监控连接一直重连。
-    let monitor_credentials = security
+    let credentials = security
         .users
         .iter()
         .find(|user| user.role == ADMIN_ROLE)
         .or_else(|| security.users.first())
         .map(|user| (user.username.clone(), user.password.clone()));
+
     if security.username.is_none()
-        && let Some((username, password)) = monitor_credentials
+        && let Some((username, password)) = credentials
     {
         security.username = Some(username);
         security.password = Some(password);
+    }
+
+    Ok(security)
+}
+
+/// 把其他 Server 的连接事件写回共享汇总状态。
+fn apply_peer_event(summaries: &Mutex<Vec<ServerSummary>>, event: ConnectionEvent) {
+    let Ok(mut summaries) = summaries.lock() else {
+        return;
+    };
+
+    match event {
+        ConnectionEvent::Connected { connection_id } => {
+            if let Some(summary) = summaries
+                .iter_mut()
+                .find(|summary| summary.id == connection_id)
+            {
+                summary.connected = true;
+                summary.status = "Connected".into();
+            }
+        }
+        ConnectionEvent::Sessions {
+            connection_id,
+            count,
+        } => {
+            if let Some(summary) = summaries
+                .iter_mut()
+                .find(|summary| summary.id == connection_id)
+            {
+                summary.connected = true;
+                summary.sessions = Some(count);
+                summary.status = "Connected".into();
+            }
+        }
+        ConnectionEvent::Disconnected {
+            connection_id,
+            reason,
+            retry_in,
+        } => {
+            if let Some(summary) = summaries
+                .iter_mut()
+                .find(|summary| summary.id == connection_id)
+            {
+                summary.connected = false;
+                summary.sessions = None;
+                summary.status = format!("Disconnected: {reason} (retry in {retry_in:?})");
+            }
+        }
+        ConnectionEvent::PointUpdate { .. } => {}
+    }
+}
+
+fn main() -> Result<()> {
+    // 监控连接目标与 Server 配置同源，避免两处常量漂移。
+    let config = load_config("config/server.toml")?;
+    let requested = parse_server_id()?;
+    let (connection_id, opcua) = match requested.as_deref() {
+        Some(id) => (
+            id,
+            config
+                .enabled_opcua_by_id(OpcuaRole::Server, id)
+                .with_context(|| format!("未找到启用的 OPC UA Server 连接: {id}"))?,
+        ),
+        None => config
+            .enabled_opcua_connections(OpcuaRole::Server)
+            .next()
+            .context("未找到启用的 OPC UA Server 配置")?,
+    };
+    let security = monitor_security(opcua)?;
+
+    // 其他启用的 Server 由监控客户端连接，仅用于汇总状态；
+    // 选中实例的实时状态仍由主监控连接展示。
+    let mut peer_connections = Vec::new();
+    let mut summaries = Vec::new();
+    for (peer_id, peer_opcua) in config.enabled_opcua_connections(OpcuaRole::Server) {
+        if peer_id == connection_id {
+            continue;
+        }
+        peer_connections.push(ManagedConnection {
+            id: peer_id.to_owned(),
+            endpoint: peer_opcua.endpoint.clone(),
+            namespace_uri: peer_opcua.namespace_uri.clone(),
+            subscription: SubscriptionOptions::default(),
+            reliability: ReliabilitySettings::default(),
+            security: monitor_security(peer_opcua)?,
+        });
+        summaries.push(ServerSummary {
+            id: peer_id.to_owned(),
+            endpoint: peer_opcua.endpoint.clone(),
+            connected: false,
+            sessions: None,
+            status: "Connecting".into(),
+        });
     }
 
     let mut server = launch_server()?;
@@ -68,12 +183,38 @@ fn main() -> Result<()> {
         .build()?;
     let local = LocalSet::new();
     let mut app = App::new();
+    if let Ok(mut peers) = app.peer_servers.lock() {
+        *peers = summaries;
+    }
     app.log("Server process started; OPC UA monitor uses a local client connection");
-    app.log("Sessions count includes this monitor's own client connection");
+    app.log("Session counts exclude this TUI's own monitor connection");
+    app.log(format!(
+        "Monitoring Server connection {connection_id} ({}); --server <id> selects another",
+        opcua.endpoint
+    ));
+    if !peer_connections.is_empty() {
+        app.log(format!(
+            "Also monitoring {} peer Server connection(s)",
+            peer_connections.len()
+        ));
+    }
 
-    local.block_on(&runtime, async {
+    let peer_servers = app.peer_servers.clone();
+    let role = format!("OPC UA SERVER MONITOR [{connection_id}]");
+    local.block_on(&runtime, async move {
+        let (peer_tx, mut peer_events) = mpsc::unbounded_channel();
+        for connection in peer_connections {
+            tokio::task::spawn_local(run_managed_connection(connection, peer_tx.clone()));
+        }
+        drop(peer_tx);
+        tokio::task::spawn_local(async move {
+            while let Some(event) = peer_events.recv().await {
+                apply_peer_event(&peer_servers, event);
+            }
+        });
+
         tokio::select! {
-            result = run(&opcua.endpoint,&opcua.namespace_uri,"OPC UA SERVER MONITOR",&mut app,&mut keys,&mut terminal, SubscriptionOptions::default(), ReliabilitySettings::default(), security) => result,
+            result = run(&opcua.endpoint,&opcua.namespace_uri,&role,&mut app,&mut keys,&mut terminal, SubscriptionOptions::default(), ReliabilitySettings::default(), security) => result,
             _ = async { loop { tokio::time::sleep(Duration::from_secs(1)).await; if let Ok(Some(status))=server.0.try_wait() { return status; } } } => Err(anyhow::anyhow!("Server process exited")),
         }
     })

@@ -247,27 +247,39 @@ cargo build -p opcua-server -p opcua-client-tui -p opcua-server-tui
 
 ## 运行
 
-服务端 TUI（会启动 `target/debug/opcua-server` 子进程，退出时停止该子进程）：
+服务端 TUI（会启动 `target/debug/opcua-server` 子进程，退出时停止该子进程）。子进程会启动**全部启用的 Server**（默认 `opcua-main` 8840 与 `opcua-secondary` 8841），`--server` 只决定标题栏主面板监控哪一个：
 
 ```sh
+# 默认监控第一个启用的 Server（opcua-main / 8840）
 cargo run -p opcua-server-tui
+
+# 主面板切到 8841；8840 仍由同一子进程提供，并在汇总行显示状态
+cargo run -p opcua-server-tui -- --server opcua-secondary
 ```
 
-另开终端启动客户端 TUI：
+另开终端启动客户端 TUI；`--connection` 选择 `config/client.toml` 中启用的 Client 连接：
 
 ```sh
+# 默认第一个启用的 Client（opcua-client / 8840）
 cargo run -p opcua-client-tui
+
+# 连接 8841
+cargo run -p opcua-client-tui -- --connection opcua-client-secondary
 ```
 
-不要在启动服务端 TUI 前再运行一个占用 8840 端口的 `opcua-server`。Server TUI 依赖与它位于同一目录的已构建 server 可执行文件。
+不要在启动服务端 TUI 前再运行占用 8840/8841 端口的 `opcua-server`。Server TUI 依赖与它位于同一目录的已构建 server 可执行文件。
 
 ## 快捷键
 
-`↑↓` / `j k` 选中节点；`Home/End`、`PgUp/PgDn` 跳转；`r` 读取；`w` 输入写入值；`Enter` 提交；`Esc` 取消；`q` 退出。
+`↑↓` / `j k` 选中节点；`Home/End`、`PgUp/PgDn` 跳转；`r` 读取；`w` 输入写入值；`Enter` 提交；`Esc` 取消；`q` 或 `Ctrl-C` 退出。
 
 ## 重要边界
 
-服务端 TUI 通过**本地 OPC UA 监控客户端**访问 Server，读写均走正常 OPC UA 路径和权限校验；并不是直接调用服务端 PointStore。Server TUI 顶部 Connected 表示**监控连接正常**。服务端会在 `urn:dtsp:opcua:lab` 命名空间下发布 `server_session_count` 节点（每秒刷新当前会话数），Server TUI 标题栏显示的 Sessions 即读取该值；它**包含监控客户端自身的会话**，因此至少为 1。会话列表、服务端内部日志和子进程标准输出尚未接入事件区。
+服务端 TUI 通过**本地 OPC UA 监控客户端**访问 Server，读写均走正常 OPC UA 路径和权限校验；并不是直接调用服务端 PointStore。Server TUI 顶部 Connected 表示**监控连接正常**。服务端会在 `urn:dtsp:opcua:lab` 命名空间下发布 `server_session_count` 节点（每秒刷新当前会话数）；标题栏显示的 `Sessions: N (other clients)` 已扣除本 TUI 自身的连接，表示**其他客户端数量**。只有存在外部客户端时该行才显示绿色，仅有自身会话时为黄色。
+
+`Connections` 区第一行是 `--server` 选中的实例；下面每行汇总其他启用的 Server，由独立的后台监控连接更新状态。每个汇总行的会话数同样扣除了该监控连接自身。会话列表、服务端内部日志和子进程标准输出尚未接入事件区。
+
+关闭窗口、`Ctrl-C`、`kill`（SIGTERM）都会走正常退出流程，向服务端发送 `CloseSession`；`kill -9` 无法拦截，服务端会保留该会话直到超时（客户端默认请求 20 分钟）。
 
 ## 安全配置（实验版）
 

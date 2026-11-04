@@ -1,7 +1,20 @@
 use comm_core::PointQuality;
 use open62541::ua;
-use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+/// Server TUI 中其他 Server 实例的汇总状态；Client TUI 保持为空。
+#[derive(Clone, Debug)]
+pub struct ServerSummary {
+    pub id: String,
+    pub endpoint: String,
+    pub connected: bool,
+    pub sessions: Option<usize>,
+    pub status: String,
+}
 
 #[derive(Clone)]
 pub struct Entry {
@@ -40,8 +53,11 @@ impl LiveValue {
 pub struct App {
     pub connected: bool,
     pub status: String,
-    /// 服务端当前会话数（含本监控客户端）；非本仓库 Server 或未读到时为 None。
+    /// 服务端当前会话数原始值（含本 TUI 自身连接，显示时扣除自身）；
+    /// 非本仓库 Server 或未读到时为 None。
     pub client_sessions: Option<usize>,
+    /// 同进程其他 Server 实例的状态汇总，由后台监控任务更新。
+    pub peer_servers: Arc<Mutex<Vec<ServerSummary>>>,
     pub entries: Vec<Entry>,
     pub values: HashMap<String, LiveValue>,
     pub selected: usize,
@@ -55,6 +71,7 @@ impl App {
             connected: false,
             status: "Connecting".into(),
             client_sessions: None,
+            peer_servers: Arc::new(Mutex::new(Vec::new())),
             entries: vec![],
             values: HashMap::new(),
             selected: 0,

@@ -6,12 +6,42 @@ use comm_opcua::{
 use comm_tui::{input::spawn_keyboard, runtime::run, state::App, terminal::TerminalGuard};
 use tokio::{sync::mpsc, task::LocalSet};
 
+/// 解析 `--connection <id>` / `--connection=<id>`；缺省使用第一个启用的连接。
+fn parse_connection_id() -> Result<Option<String>> {
+    let Some(arg) = std::env::args().nth(1) else {
+        return Ok(None);
+    };
+
+    if let Some(id) = arg.strip_prefix("--connection=") {
+        return Ok(Some(id.to_owned()));
+    }
+
+    if arg == "--connection" {
+        let id = std::env::args()
+            .nth(2)
+            .context("--connection 缺少连接 ID")?;
+        return Ok(Some(id));
+    }
+
+    anyhow::bail!("未知参数: {arg}（可用: --connection <id>）");
+}
+
 fn main() -> Result<()> {
     let config = load_config("config/client.toml")?;
     validate_config(&config)?;
-    let opcua = config
-        .enabled_opcua(OpcuaRole::Client)
-        .context("未找到启用的 OPC UA Client 配置")?;
+    let requested = parse_connection_id()?;
+    let (connection_id, opcua) = match requested.as_deref() {
+        Some(id) => (
+            id,
+            config
+                .enabled_opcua_by_id(OpcuaRole::Client, id)
+                .with_context(|| format!("未找到启用的 OPC UA Client 连接: {id}"))?,
+        ),
+        None => config
+            .enabled_opcua_connections(OpcuaRole::Client)
+            .next()
+            .context("未找到启用的 OPC UA Client 配置")?,
+    };
     let subscription_options = SubscriptionOptions::from_config(opcua.subscription.as_ref())?;
     let reliability = ReliabilitySettings::from_config(opcua.reliability.as_ref())?;
     let security = SecuritySettings::from_config(opcua)?;
@@ -24,12 +54,13 @@ fn main() -> Result<()> {
         .build()?;
     let local = LocalSet::new();
     let mut app = App::new();
+    let role = format!("OPC UA CLIENT [{connection_id}]");
     local.block_on(
         &runtime,
         run(
             &opcua.endpoint,
             &opcua.namespace_uri,
-            "OPC UA CLIENT",
+            &role,
             &mut app,
             &mut keys,
             &mut terminal,

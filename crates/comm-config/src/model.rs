@@ -33,6 +33,12 @@ impl AppConfig {
             .next()
             .map(|(_, opcua)| opcua)
     }
+
+    /// 按连接 ID 查找启用的、指定角色的 OPC UA 连接配置。
+    pub fn enabled_opcua_by_id(&self, role: OpcuaRole, id: &str) -> Option<&OpcuaConfig> {
+        self.enabled_opcua_connections(role)
+            .find_map(|(connection_id, opcua)| (connection_id == id).then_some(opcua))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -302,5 +308,17 @@ mod tests {
             Some("opc.tcp://127.0.0.1:4840")
         );
         assert!(app.enabled_opcua_connections(OpcuaRole::Server).count() == 1);
+        assert!(
+            app.enabled_opcua_by_id(OpcuaRole::Client, "client-a")
+                .is_some()
+        );
+        assert!(
+            app.enabled_opcua_by_id(OpcuaRole::Client, "client-disabled")
+                .is_none()
+        );
+        assert!(
+            app.enabled_opcua_by_id(OpcuaRole::Client, "missing")
+                .is_none()
+        );
     }
 }
