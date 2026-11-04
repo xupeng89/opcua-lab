@@ -115,6 +115,36 @@ pub fn validate_points(config: &PointsConfig) -> Result<()> {
         object_ids.insert(object.id.as_str());
     }
 
+    // 父对象必须已定义，且不能形成环（对象只能挂在对象上，不能挂到点位）。
+    for object in &config.objects {
+        let Some(parent) = object.parent.as_deref() else {
+            continue;
+        };
+
+        if parent == object.id {
+            bail!("对象 {} 的 parent 不能指向自己", object.id);
+        }
+
+        if !object_ids.contains(parent) {
+            bail!("对象 {} 引用了不存在的父对象 {}", object.id, parent);
+        }
+
+        let mut seen = HashSet::new();
+        let mut current = Some(parent);
+
+        while let Some(id) = current {
+            if !seen.insert(id) {
+                bail!("对象 {} 的 parent 存在循环依赖", object.id);
+            }
+
+            current = config
+                .objects
+                .iter()
+                .find(|candidate| candidate.id == id)
+                .and_then(|candidate| candidate.parent.as_deref());
+        }
+    }
+
     for point in &config.points {
         if point.id.trim().is_empty() || point.browse_name.trim().is_empty() {
             bail!("Point ID 和 BrowseName 不能为空");
@@ -206,4 +236,84 @@ fn validate_initial_value(point: &PointConfig) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(toml: &str) -> PointsConfig {
+        toml::from_str(toml).expect("测试 TOML 解析失败")
+    }
+
+    fn nested_points(parent_of_line: &str) -> String {
+        format!(
+            r#"[[objects]]
+id = "Plant"
+browse_name = "Plant"
+display_name = "Plant"
+
+[[objects]]
+id = "Line1"
+parent = "{parent_of_line}"
+browse_name = "Line1"
+display_name = "Line 1"
+
+[[points]]
+id = "Temperature"
+parent = "Line1"
+browse_name = "Temperature"
+display_name = "温度"
+data_type = "double"
+initial_value = 25.0
+access = "read_only"
+"#
+        )
+    }
+
+    #[test]
+    fn nested_objects_are_valid() {
+        validate_points(&parse(&nested_points("Plant"))).expect("分层对象应通过校验");
+    }
+
+    #[test]
+    fn missing_parent_is_rejected() {
+        let error =
+            validate_points(&parse(&nested_points("Missing"))).expect_err("父对象不存在时应报错");
+        assert!(error.to_string().contains("不存在的父对象"));
+    }
+
+    #[test]
+    fn parent_cycle_is_rejected() {
+        let config = parse(
+            r#"[[objects]]
+id = "A"
+parent = "B"
+browse_name = "A"
+display_name = "A"
+
+[[objects]]
+id = "B"
+parent = "A"
+browse_name = "B"
+display_name = "B"
+"#,
+        );
+        let error = validate_points(&config).expect_err("父子环应报错");
+        assert!(error.to_string().contains("循环依赖"));
+    }
+
+    #[test]
+    fn self_parent_is_rejected() {
+        let config = parse(
+            r#"[[objects]]
+id = "A"
+parent = "A"
+browse_name = "A"
+display_name = "A"
+"#,
+        );
+        let error = validate_points(&config).expect_err("parent 指向自己应报错");
+        assert!(error.to_string().contains("不能指向自己"));
+    }
 }

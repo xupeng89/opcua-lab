@@ -173,22 +173,46 @@ pub fn run_server(app: &AppConfig, points: &PointsConfig) -> Result<()> {
         )?;
     }
 
-    // 5. 创建 OPC UA Object 节点
-    let mut objects = HashMap::new();
+    // 5. 创建 OPC UA Object 节点：按父子依赖分层，父对象必须先创建。
+    let mut objects: HashMap<String, ua::NodeId> = HashMap::new();
+    let mut pending: Vec<_> = points.objects.iter().collect();
 
-    for object in &points.objects {
-        let display_name = ua::LocalizedText::new("zh-CN", &object.display_name)?;
+    while !pending.is_empty() {
+        let before = pending.len();
+        let mut unresolved = Vec::new();
 
-        let node_id = server.add_object_node(ObjectNode {
-            requested_new_node_id: Some(ua::NodeId::string(ns, &object.id)),
-            parent_node_id: ua::NodeId::ns0(UA_NS0ID_OBJECTSFOLDER),
-            reference_type_id: ua::NodeId::ns0(UA_NS0ID_ORGANIZES),
-            browse_name: ua::QualifiedName::new(ns, &object.browse_name),
-            type_definition: ua::NodeId::ns0(UA_NS0ID_BASEOBJECTTYPE),
-            attributes: ua::ObjectAttributes::default().with_display_name(&display_name),
-        })?;
+        for object in pending {
+            let parent_node_id = match object.parent.as_deref() {
+                None => ua::NodeId::ns0(UA_NS0ID_OBJECTSFOLDER),
+                Some(parent) => match objects.get(parent) {
+                    Some(node_id) => node_id.clone(),
+                    None => {
+                        unresolved.push(object);
+                        continue;
+                    }
+                },
+            };
 
-        objects.insert(object.id.clone(), node_id);
+            let display_name = ua::LocalizedText::new("zh-CN", &object.display_name)?;
+
+            let node_id = server.add_object_node(ObjectNode {
+                requested_new_node_id: Some(ua::NodeId::string(ns, &object.id)),
+                parent_node_id,
+                reference_type_id: ua::NodeId::ns0(UA_NS0ID_ORGANIZES),
+                browse_name: ua::QualifiedName::new(ns, &object.browse_name),
+                type_definition: ua::NodeId::ns0(UA_NS0ID_BASEOBJECTTYPE),
+                attributes: ua::ObjectAttributes::default().with_display_name(&display_name),
+            })?;
+
+            objects.insert(object.id.clone(), node_id);
+        }
+
+        // 校验会拦截缺失父对象和环；这里防御配置绕过校验的情况，避免死循环。
+        anyhow::ensure!(
+            unresolved.len() < before,
+            "对象层级无法解析：父对象不存在或存在循环依赖"
+        );
+        pending = unresolved;
     }
 
     // 6. 创建 OPC UA Variable 节点（读写都由 PointDataSource 回调处理）

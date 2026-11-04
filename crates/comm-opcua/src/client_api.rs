@@ -375,55 +375,49 @@ impl SubscriptionSession {
     }
 }
 
+/// 递归发现 ObjectsFolder 下本命名空间内所有可读变量。
+///
+/// 返回「层级路径 → NodeId」，例如 `Plant.Line1.Temperature`；
+/// 路径保证不同分支的同名点位不会互相覆盖。
 pub async fn browse_objects(client: &AsyncClient, ns: u16) -> Result<HashMap<String, ua::NodeId>> {
-    // OPC UA 标准 ObjectsFolder：ns=0;i=85
-    let objects_node = ua::NodeId::numeric(0, 85);
+    // 服务端业务对象层级上限按配置校验保证无环，这里用深度上限防御异常 Server。
+    let tree = browse_tree(client, ua::NodeId::numeric(0, 85), ns, 10).await?;
+    let mut discovered = HashMap::new();
+    collect_variables(&tree, ns, "", &mut discovered);
+    Ok(discovered)
+}
 
-    let references = browse_all(client, &objects_node).await?;
+fn collect_variables(
+    nodes: &[BrowseNode],
+    ns: u16,
+    prefix: &str,
+    discovered: &mut HashMap<String, ua::NodeId>,
+) {
+    let namespace_prefix = format!("{ns}:");
 
-    // 从 ObjectsFolder 的 Browse 结果中查找 Process
-    let process_reference = references
-        .iter()
-        .find(|reference| reference.browse_name().to_string() == format!("{ns}:Process"))
-        .context("ObjectsFolder 下未找到 Process 对象")?;
+    for node in nodes {
+        let name = node
+            .browse_name
+            .strip_prefix(&namespace_prefix)
+            .unwrap_or(&node.browse_name);
+        let path = if prefix.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{prefix}.{name}")
+        };
 
-    // 确保节点属于当前 Server
-    if process_reference.node_id().server_index() != 0
-        || !process_reference.node_id().namespace_uri().is_null()
-    {
-        anyhow::bail!("Process 指向远程节点或使用 Namespace URI，暂不支持");
-    }
-
-    // 从 ExpandedNodeId 获取 NodeId
-    let process_node = process_reference.node_id().node_id().clone();
-
-    let children = browse_all(client, &process_node).await?;
-
-    let mut discovered_nodes = HashMap::new();
-    for child in &children {
-        // 只处理本地 Server 的节点
-        if child.node_id().server_index() != 0 || !child.node_id().namespace_uri().is_null() {
-            continue;
-        }
-
-        // 当前实验的变量 BrowseName 使用 ns:名称
-        let browse_name = child.browse_name().to_string();
-        let prefix = format!("{ns}:");
-
-        if let Some(name) = browse_name.strip_prefix(&prefix) {
-            let node_id = child.node_id().node_id().clone();
-
-            // 过滤当前用户不可读的点位：否则订阅会因 BadUserAccessDenied 整体失败。
-            let readable = read_user_access_level(client, &node_id)
-                .await
-                .is_ok_and(|level| level & 0x01 != 0);
-            if readable {
-                discovered_nodes.insert(name.to_string(), node_id);
+        if node.node_class == ua::NodeClass::VARIABLE {
+            // 过滤当前用户不可读的节点：否则订阅会因 BadUserAccessDenied 整体失败。
+            if node
+                .user_access_level
+                .is_some_and(|level| level & 0x01 != 0)
+            {
+                discovered.insert(path, node.node_id.clone());
             }
+        } else {
+            collect_variables(&node.children, ns, &path, discovered);
         }
     }
-
-    Ok(discovered_nodes)
 }
 
 async fn browse_all(

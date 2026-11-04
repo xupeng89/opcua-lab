@@ -29,7 +29,7 @@ async fn connect(
     let discovered = browse_objects(client, ns).await?;
     let tree = browse_tree(client, ua::NodeId::numeric(0, 85), ns, 5).await?;
     let mut entries = Vec::new();
-    flatten(&tree, 0, &mut entries);
+    flatten(&tree, 0, ns, "", &mut entries);
     app.entries = entries;
     app.selected = 0;
     app.values.clear();

@@ -80,6 +80,26 @@ min = 0.0
 max = 100.0
 ```
 
+对象支持任意层级（缺失 `parent` 时挂在标准 ObjectsFolder 下）：
+
+```toml
+[[objects]]
+id = "Line1"
+parent = "Process"          # 成为 Process 的子对象
+browse_name = "Line1"
+display_name = "产线 1"
+
+[[points]]
+id = "Line1_Temperature"
+parent = "Line1"            # 点位可挂在任意层级对象上
+browse_name = "Temperature"
+display_name = "产线 1 温度"
+initial_value = 24.0
+access = "read_only"
+```
+
+启动时会校验对象父级：父对象必须已定义，且不允许出现父子环。客户端从 ObjectsFolder 递归发现点位，订阅标签使用层级路径（如 `Process.Line1.Temperature`），避免不同分支的同名点位互相覆盖。
+
 ## 3. 字段说明
 
 | 字段                     | 含义                                        | 示例 / 注意事项                      |
@@ -389,7 +409,7 @@ P0 · 必须
 
 工业数据模型
 
-多连接、分层节点、批量读写、配置驱动
+多连接、分层节点、批量读写、配置驱动（多连接、分层节点、批量读写已完成）
 
 随后
 

@@ -14,6 +14,9 @@ pub struct PointsConfig {
 #[serde(deny_unknown_fields)]
 pub struct ObjectConfig {
     pub id: String,
+    /// 父对象 ID；缺省时挂在标准 ObjectsFolder 下。
+    #[serde(default)]
+    pub parent: Option<String>,
     pub browse_name: String,
     pub display_name: String,
 }

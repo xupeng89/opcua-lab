@@ -6,8 +6,8 @@
 use anyhow::{Context, Result, bail};
 use comm_opcua::{
     client_api::{
-        SubscriptionOptions, connect_checked, read_typed_value, read_values, resolve_namespace,
-        write_typed_value, write_values,
+        SubscriptionOptions, browse_objects, connect_checked, read_typed_value, read_values,
+        resolve_namespace, write_typed_value, write_values,
     },
     managed::{ConnectionEvent, ManagedConnection, run_managed_connection},
     reliability::ReliabilitySettings,
@@ -90,6 +90,37 @@ mode = "increment"
 step = 0.5
 min = 25.0
 max = 40.0
+"#;
+
+/// 分层对象测试点位：Plant 下挂 Line1，点位分布在两级。
+const HIERARCHICAL_POINTS: &str = r#"[[objects]]
+id = "Plant"
+browse_name = "Plant"
+display_name = "Plant"
+
+[[objects]]
+id = "Line1"
+parent = "Plant"
+browse_name = "Line1"
+display_name = "Line 1"
+
+[[points]]
+id = "Line1_Temperature"
+parent = "Line1"
+browse_name = "Temperature"
+display_name = "Temperature"
+data_type = "double"
+initial_value = 25.0
+access = "read_write"
+
+[[points]]
+id = "Plant_Pressure"
+parent = "Plant"
+browse_name = "Pressure"
+display_name = "Pressure"
+data_type = "double"
+initial_value = 1.2
+access = "read_only"
 "#;
 
 /// 带角色规则的点位：Temperature 读写分离，Pressure 仅 operator 可读。
@@ -585,6 +616,40 @@ async fn wait_for_event(
     .await
     .context("等待连接事件超时")?
     .context("连接事件通道已关闭")
+}
+
+#[tokio::test]
+async fn hierarchical_objects_are_discovered_recursively() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let config = TempConfig::write(
+        port,
+        &server_config(port, "None", "None", ""),
+        HIERARCHICAL_POINTS,
+    )?;
+
+    let mut server = spawn_server(&config.0)?;
+    let client = wait_connectable(&endpoint, &SecuritySettings::default()).await?;
+    let ns = resolve_namespace(&client, "urn:dtsp:opcua:lab").await?;
+
+    let discovered = browse_objects(&client, ns).await?;
+    let temperature = discovered
+        .get("Plant.Line1.Temperature")
+        .context("嵌套层级点位未按路径发现")?;
+    assert_eq!(temperature, &ua::NodeId::string(ns, "Line1_Temperature"));
+    assert_eq!(read_typed_value(&client, temperature).await?, "25.000");
+
+    // 顶层对象下的点位仍按原方式工作。
+    let pressure = discovered
+        .get("Plant.Pressure")
+        .context("顶层点位未按路径发现")?;
+    assert_eq!(pressure, &ua::NodeId::string(ns, "Plant_Pressure"));
+    assert_eq!(read_typed_value(&client, pressure).await?, "1.200");
+
+    disconnect(client).await;
+    let _ = server.kill();
+    let _ = server.wait();
+    Ok(())
 }
 
 #[tokio::test]

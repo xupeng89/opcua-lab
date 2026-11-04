@@ -316,6 +316,7 @@ mod tests {
         PointsConfig {
             objects: vec![ObjectConfig {
                 id: "Process".into(),
+                parent: None,
                 browse_name: "Process".into(),
                 display_name: "Process".into(),
             }],

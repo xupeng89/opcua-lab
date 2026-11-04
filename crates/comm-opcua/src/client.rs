@@ -122,13 +122,23 @@ async fn run_connected_session(
 
             let mut subscriptions: Vec<(String, ua::NodeId)> = Vec::new();
             for point in &points.points {
-                let Some(node_id) = discovered_nodes.get(&point.id) else {
+                // 发现结果按层级路径命名；配置点位 ID 即服务端 NodeId 的字符串标识，
+                // 找不到路径名时按 NodeId 兜底匹配（兼容分层对象）。
+                let node_id = discovered_nodes
+                    .get(&point.id)
+                    .or_else(|| {
+                        discovered_nodes.values().find(|node_id| {
+                            node_id.to_string().ends_with(&format!(";s={}", point.id))
+                        })
+                    })
+                    .cloned();
+                let Some(node_id) = node_id else {
                     return Ok(SessionOutcome::Fatal(anyhow::anyhow!(
                         "未发现 OPC UA 节点: {}",
                         point.id
                     )));
                 };
-                subscriptions.push((point.id.clone(), node_id.clone()));
+                subscriptions.push((point.id.clone(), node_id));
             }
             anyhow::ensure!(!subscriptions.is_empty(), "订阅点位为空");
 
