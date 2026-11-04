@@ -3,11 +3,23 @@ use open62541::{
     DataSource, DataSourceError, DataSourceReadContext, DataSourceResult, DataSourceWriteContext,
     ua,
 };
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
+
+/// 外部写入计数，由同一进程内所有 Server 实例共享（它们也共享 PointStore）。
+#[derive(Default)]
+pub struct WriteStats {
+    pub accepted: AtomicU64,
+    pub rejected: AtomicU64,
+}
 
 pub struct PointDataSource {
     pub point_id: String,
     pub store: PointStore,
     pub writable: bool,
+    pub write_stats: Arc<WriteStats>,
 }
 
 impl PointDataSource {
@@ -104,6 +116,19 @@ impl DataSource for PointDataSource {
     }
 
     fn write(&mut self, ctx: &mut DataSourceWriteContext) -> DataSourceResult {
+        let result = self.write_inner(ctx);
+        let counter = if result.is_ok() {
+            &self.write_stats.accepted
+        } else {
+            &self.write_stats.rejected
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+        result
+    }
+}
+
+impl PointDataSource {
+    fn write_inner(&mut self, ctx: &mut DataSourceWriteContext) -> DataSourceResult {
         if !self.writable {
             return Err(Self::error(ua::StatusCode::BADNOTWRITABLE));
         }

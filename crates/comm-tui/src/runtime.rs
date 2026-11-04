@@ -1,6 +1,6 @@
 use crate::{
     input::{Command, handle_key},
-    state::App,
+    state::{App, ServerMetrics},
     terminal::TerminalGuard,
     tree::flatten,
     view::draw,
@@ -8,9 +8,11 @@ use crate::{
 use anyhow::Result;
 use comm_core::PointQuality;
 use comm_opcua::{
+    EXTERNAL_WRITES_NODE_ID, POINT_COUNT_NODE_ID, SIMULATION_UPDATES_NODE_ID, UPTIME_NODE_ID,
+    WRITE_REJECTS_NODE_ID,
     client_api::{
         PointUpdate, SubscriptionOptions, SubscriptionSession, browse_objects, browse_tree,
-        connect_checked, read_typed_value, resolve_namespace, write_typed_value,
+        connect_checked, read_typed_value, read_values, resolve_namespace, write_typed_value,
     },
     reliability::{ConnectionStateMachine, ReliabilitySettings, RetryPolicy},
     security::SecuritySettings,
@@ -60,6 +62,44 @@ async fn connect(
     Ok((points, ns))
 }
 
+/// 读取本仓库 Server 暴露的诊断指标；外部 Server 缺少任一节点时返回 None。
+async fn read_server_metrics(
+    client: &AsyncClient,
+    ns: u16,
+    timeout_duration: Duration,
+) -> Option<ServerMetrics> {
+    let nodes = [
+        UPTIME_NODE_ID,
+        POINT_COUNT_NODE_ID,
+        SIMULATION_UPDATES_NODE_ID,
+        EXTERNAL_WRITES_NODE_ID,
+        WRITE_REJECTS_NODE_ID,
+    ]
+    .map(|id| ua::NodeId::string(ns, id));
+    let values = tokio::time::timeout(timeout_duration, read_values(client, &nodes))
+        .await
+        .ok()?
+        .ok()?
+        .iter()
+        .map(|item| item.value.as_deref()?.parse().ok())
+        .collect::<Option<Vec<u64>>>()?;
+    let [
+        uptime_seconds,
+        points,
+        simulation_updates,
+        external_writes,
+        write_rejects,
+    ] = <[u64; 5]>::try_from(values).ok()?;
+
+    Some(ServerMetrics {
+        uptime_seconds,
+        points,
+        simulation_updates,
+        external_writes,
+        write_rejects,
+    })
+}
+
 /// 读取本仓库 Server 暴露的会话数节点；外部 Server 没有该节点时返回 None。
 async fn read_session_count(
     client: &AsyncClient,
@@ -97,6 +137,9 @@ async fn session(
     let session_count_node = ua::NodeId::string(ns, comm_opcua::SESSION_COUNT_NODE_ID);
     app.client_sessions =
         read_session_count(client, &session_count_node, settings.heartbeat_timeout).await;
+    if app.server_monitor {
+        app.server_metrics = read_server_metrics(client, ns, settings.heartbeat_timeout).await;
+    }
 
     let (tx, mut updates) = mpsc::unbounded_channel::<PointUpdate>();
     // 创建订阅/监控项失败直接返回 Err，由外层按断线处理（退避重连）。
@@ -217,6 +260,12 @@ async fn session(
                 {
                     app.client_sessions = Some(count);
                 }
+                if app.server_monitor
+                    && let Some(metrics) =
+                        read_server_metrics(client, ns, settings.heartbeat_timeout).await
+                {
+                    app.server_metrics = Some(metrics);
+                }
             }
             _ = tokio::time::sleep(Duration::from_millis(500)) => {}
         }
@@ -271,6 +320,7 @@ pub async fn run(
         app.attempt = attempt;
         app.connected = false;
         app.client_sessions = None;
+        app.server_metrics = None;
         app.status = format!("Connecting (attempt {attempt})");
         terminal
             .terminal
@@ -311,6 +361,7 @@ pub async fn run(
                 client.disconnect().await;
                 app.connected = false;
                 app.client_sessions = None;
+                app.server_metrics = None;
 
                 if app.quit {
                     connection.stop();

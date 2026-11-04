@@ -331,11 +331,11 @@ ASYNCUA_PYTHON=/tmp/opcua-lab-asyncua/bin/python \
 
 `↑↓` / `j k` 选中节点；`Enter` 或空格折叠/展开选中的对象节点（`▾` 展开、`▸` 折叠）；`Home/End`、`PgUp/PgDn` 跳转；`/` 输入过滤条件（`Enter` 应用、`Esc` 清除）；`r` 读取；`w` 输入写入值，`Enter` 后按 `y` 确认提交，其他键取消；`Esc` 取消输入；`q` 或 `Ctrl-C` 退出。
 
-节点列表与实时值表只渲染选中项附近的一屏（右表跟随选中行滚动），10k 点位下每帧成本与屏幕高度相关，而不是与点位总数相关；过滤生效时标题显示 `匹配数/总数`，并临时忽略折叠以显示全部匹配节点。折叠状态在重连后清空，避免节点下标变化后错位。空闲重绘周期为 500ms，键盘和数据更新仍即时刷新。连接区最后一行汇总点位数、有值数、Good/Uncertain/Bad 分布、陈旧值、最近更新时间和重连次数；这些是监控客户端可观测的指标，不包含服务端内部 CPU/队列数据。
+节点列表与实时值表只渲染选中项附近的一屏（右表跟随选中行滚动），10k 点位下每帧成本与屏幕高度相关，而不是与点位总数相关；过滤生效时标题显示 `匹配数/总数`，并临时忽略折叠以显示全部匹配节点。折叠状态在重连后清空，避免节点下标变化后错位。空闲重绘周期为 500ms，键盘和数据更新仍即时刷新。连接区倒数第二行汇总监控客户端可观测指标：点位数、有值数、Good/Uncertain/Bad 分布、陈旧值、最近更新时间和重连次数。最后一行（Server TUI 且服务端暴露诊断节点时）显示服务端内部指标：运行秒数、业务点位数、仿真更新次数、外部写入成功/拒绝次数。
 
 ## 重要边界
 
-服务端 TUI 通过**本地 OPC UA 监控客户端**访问 Server，读写均走正常 OPC UA 路径和权限校验；并不是直接调用服务端 PointStore。Server TUI 顶部 Connected 表示**监控连接正常**。服务端会在 `urn:dtsp:opcua:lab` 命名空间下发布 `server_session_count` 节点（每秒刷新当前会话数）；标题栏显示的 `Sessions: N (other clients)` 已扣除本 TUI 自身的连接，表示**其他客户端数量**。Server TUI 的连接行绿色表示**存在外部客户端**；仅有自身监控连接时为黄色，客户端连上后变绿、断开后变黄（会话数另有约 3s 轮询周期）。Client TUI 的绿色只表示自身连接成功；`Connected (discovering)` 阶段传输层已连通，但点位发现/订阅尚未完成。
+服务端 TUI 通过**本地 OPC UA 监控客户端**访问 Server，读写均走正常 OPC UA 路径和权限校验；并不是直接调用服务端 PointStore。Server TUI 顶部 Connected 表示**监控连接正常**。服务端在 `urn:dtsp:opcua:lab` 命名空间下创建 `ServerDiagnostics` 对象（NodeId `server_diagnostics`），其下发布诊断变量：`server_session_count`（当前会话数）、`server_uptime_seconds`、`server_point_count`（业务点位数）、`server_simulation_updates`、`server_external_writes`、`server_write_rejects`，每秒刷新（点位数仅启动时写入）。该对象子树不参与业务点位发现和订阅，需按固定 NodeId 读取。标题栏显示的 `Sessions: N (other clients)` 已扣除本 TUI 自身的连接，表示**其他客户端数量**。Server TUI 的连接行绿色表示**存在外部客户端**；仅有自身监控连接时为黄色，客户端连上后变绿、断开后变黄（会话数另有约 3s 轮询周期）。Client TUI 的绿色只表示自身连接成功；`Connected (discovering)` 阶段传输层已连通，但点位发现/订阅尚未完成。
 
 `Connections` 区第一行是 `--server` 选中的实例；下面每行汇总其他启用的 Server，由独立的后台监控连接更新状态。每个汇总行的会话数同样扣除了该监控连接自身。Server TUI 会把子进程 stdout/stderr 接入 Events 区（前缀 `[server]`），并过滤每秒一次的 `[Simulation]` 更新行；写入、错误和安全相关日志保留。会话列表仍未接入事件区。
 
@@ -455,6 +455,7 @@ security_mode = "None"
 | Subscription                              | 已验证         | 丢失恢复、队列管理     |
 | Boolean / Int32 / Int64 / Double / String | 已实现基础支持 | 完整类型体系           |
 | Namespace / NodeId                        | 动态发现       | 动态模型与持久化       |
+| 服务器发现                                | 未实现（仅静态 endpoint 直连） | LDS / LDS-ME 注册查询、mDNS 自动发现 |
 | PointStore                                | 已实现         | 并发、质量、时间戳     |
 | Client TUI                                | 基础版本       | 工业调试体验           |
 | Server TUI                                | 基础版本       | 真实服务端状态监控     |
@@ -474,7 +475,7 @@ P0 · 必须
 
 P0 · 必须
 
-当前已有心跳和基础重连，但还需要处理 Session 失效、SecureChannel 更新、Subscription 恢复、网络抖动、多客户端并发，以及 Server 真实会话数量和连接状态统计。
+当前已有心跳和基础重连，但还需要处理 Session 失效、SecureChannel 更新、Subscription 恢复、网络抖动、多客户端并发，以及 Server 真实会话数量和连接状态统计。**服务器发现机制尚未实现**：客户端目前靠配置文件里的静态 endpoint 直连（如 `opc.tcp://127.0.0.1:8840`），未支持通过 LDS / LDS-ME（默认端口 4840）做 `RegisterServer` / `FindServers` 注册查询，也未支持基于 mDNS 的 `_opcua-tcp._tcp` 本地网络自动发现。下一步如要支持"先发现再连接"，需要补发现服务器注册/查询与端点过滤，再接 `GetEndpoints` 选 Endpoint 后建会话。
 
 3\. 点位模型与数据质量
 

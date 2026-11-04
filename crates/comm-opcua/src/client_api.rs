@@ -122,6 +122,9 @@ pub fn variant_to_string(variant: &ua::Variant) -> String {
     if let Some(v) = variant.to_scalar::<ua::UInt32>() {
         return v.value().to_string();
     }
+    if let Some(v) = variant.to_scalar::<ua::UInt64>() {
+        return v.value().to_string();
+    }
     if let Some(v) = variant.to_scalar::<ua::Double>() {
         return format!("{:.3}", v.value());
     }
@@ -483,6 +486,11 @@ pub async fn browse_tree(
             let child_id = expanded.node_id().clone();
 
             if child_id.namespace_index() != namespace_index {
+                continue;
+            }
+
+            // 诊断子树通过固定 NodeId 读取，不进入业务点位发现/订阅。
+            if child_id == ua::NodeId::string(namespace_index, crate::DIAGNOSTICS_OBJECT_ID) {
                 continue;
             }
 

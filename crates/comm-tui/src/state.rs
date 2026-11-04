@@ -46,6 +46,16 @@ pub struct LiveValue {
     pub updated_at: Instant,
 }
 
+/// 服务端通过诊断对象暴露的内部指标；外部 Server 未暴露时为 None。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ServerMetrics {
+    pub uptime_seconds: u64,
+    pub points: u64,
+    pub simulation_updates: u64,
+    pub external_writes: u64,
+    pub write_rejects: u64,
+}
+
 /// 超过该时长没有新数据即视为 Stale（订阅周期 1s、心跳 6–8s 判断线，10s 覆盖两者）。
 pub const STALE_AFTER: Duration = Duration::from_secs(10);
 
@@ -75,6 +85,8 @@ pub struct App {
     pub server_monitor: bool,
     /// 同进程其他 Server 实例的状态汇总，由后台监控任务更新。
     pub peer_servers: Arc<Mutex<Vec<ServerSummary>>>,
+    /// Server TUI：服务端内部指标，外部 Server 或未暴露诊断节点时为 None。
+    pub server_metrics: Option<ServerMetrics>,
     pub entries: Vec<Entry>,
     /// 当前过滤条件下可见 entry 的下标；`selected` 指向这个数组。
     pub visible: Vec<usize>,
@@ -98,6 +110,7 @@ impl App {
             attempt: 0,
             server_monitor: false,
             peer_servers: Arc::new(Mutex::new(Vec::new())),
+            server_metrics: None,
             entries: vec![],
             visible: vec![],
             collapsed: HashSet::new(),

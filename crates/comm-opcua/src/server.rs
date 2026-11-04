@@ -1,5 +1,5 @@
 use crate::authorization::{Authorization, ServerAccessControl};
-use crate::data_source::PointDataSource;
+use crate::data_source::{PointDataSource, WriteStats};
 use crate::security::SecuritySettings;
 use anyhow::{Context, Result};
 use comm_config::{
@@ -14,11 +14,14 @@ use open62541::{
 use open62541_sys::{
     UA_NS0ID_BASEDATAVARIABLETYPE, UA_NS0ID_BASEOBJECTTYPE, UA_NS0ID_BOOLEAN, UA_NS0ID_DOUBLE,
     UA_NS0ID_HASCOMPONENT, UA_NS0ID_INT32, UA_NS0ID_INT64, UA_NS0ID_OBJECTSFOLDER,
-    UA_NS0ID_ORGANIZES, UA_NS0ID_STRING, UA_NS0ID_UINT32,
+    UA_NS0ID_ORGANIZES, UA_NS0ID_STRING, UA_NS0ID_UINT32, UA_NS0ID_UINT64,
 };
 use std::{
     collections::HashMap,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -149,13 +152,54 @@ fn build_server(
     Ok(builder.build())
 }
 
+/// 服务端内部诊断变量；固定 NodeId 读取，不参与业务点位发现。
+#[derive(Clone)]
+struct DiagnosticsNodes {
+    session_count: ua::NodeId,
+    uptime: ua::NodeId,
+    simulation_updates: ua::NodeId,
+    external_writes: ua::NodeId,
+    write_rejects: ua::NodeId,
+}
+
 /// 单个已配置完成、等待启动的 Server 实例。
 struct ServerRuntime {
     server: Server,
     runner: ServerRunner,
-    session_count_node: ua::NodeId,
+    diagnostics: DiagnosticsNodes,
     /// 访问控制回调在 Server 运行期间必须保持有效，不能提前释放。
     _authorization: Option<Authorization>,
+}
+
+fn write_u64(server: &Server, node: &ua::NodeId, value: u64) {
+    if let Err(err) = server.write_value(node, &ua::Variant::scalar(ua::UInt64::new(value))) {
+        eprintln!("[Diagnostics] 写入 {node:?} 失败: {err:#}");
+    }
+}
+
+/// 在诊断对象下创建只读变量节点。
+fn add_diagnostic_node(
+    server: &Server,
+    ns: u16,
+    parent: &ua::NodeId,
+    node_id: &str,
+    browse_name: &str,
+    data_type: u32,
+) -> Result<ua::NodeId> {
+    let display_name = ua::LocalizedText::new("zh-CN", browse_name)?;
+
+    Ok(server.add_variable_node(VariableNode {
+        requested_new_node_id: Some(ua::NodeId::string(ns, node_id)),
+        parent_node_id: parent.clone(),
+        reference_type_id: ua::NodeId::ns0(UA_NS0ID_HASCOMPONENT),
+        browse_name: ua::QualifiedName::new(ns, browse_name),
+        type_definition: ua::NodeId::ns0(UA_NS0ID_BASEDATAVARIABLETYPE),
+        attributes: ua::VariableAttributes::default()
+            .with_data_type(&ua::NodeId::ns0(data_type))
+            .with_access_level(&ua::AccessLevelType::NONE.with_current_read(true))
+            .with_display_name(&display_name)
+            .with_value_rank(-1),
+    })?)
 }
 
 /// 创建一个 Server 实例：注册命名空间、诊断节点、对象层级与点位节点。
@@ -164,6 +208,7 @@ fn configure_server(
     opcua: &OpcuaConfig,
     points: &PointsConfig,
     point_store: &PointStore,
+    write_stats: &Arc<WriteStats>,
 ) -> Result<ServerRuntime> {
     let endpoint = opcua.endpoint.trim();
 
@@ -178,20 +223,83 @@ fn configure_server(
     // 注册命名空间
     let ns = server.add_namespace(&opcua.namespace_uri);
 
-    // 会话数诊断变量：由后台线程每秒写入，供 TUI 显示真实客户端连接数。
-    let session_count_name = ua::LocalizedText::new("zh-CN", "ClientSessionCount")?;
-    let session_count_node = server.add_variable_node(VariableNode {
-        requested_new_node_id: Some(ua::NodeId::string(ns, crate::SESSION_COUNT_NODE_ID)),
+    // 诊断对象：所有内部指标集中在这里，并由 browse_tree 整体排除，
+    // 避免混入业务点位发现与订阅。值由后台线程每秒刷新。
+    let diagnostics_name = ua::LocalizedText::new("zh-CN", "ServerDiagnostics")?;
+    let diagnostics_parent = server.add_object_node(ObjectNode {
+        requested_new_node_id: Some(ua::NodeId::string(ns, crate::DIAGNOSTICS_OBJECT_ID)),
         parent_node_id: ua::NodeId::ns0(UA_NS0ID_OBJECTSFOLDER),
         reference_type_id: ua::NodeId::ns0(UA_NS0ID_ORGANIZES),
-        browse_name: ua::QualifiedName::new(ns, "ClientSessionCount"),
-        type_definition: ua::NodeId::ns0(UA_NS0ID_BASEDATAVARIABLETYPE),
-        attributes: ua::VariableAttributes::default()
-            .with_data_type(&ua::NodeId::ns0(UA_NS0ID_UINT32))
-            .with_access_level(&ua::AccessLevelType::NONE.with_current_read(true))
-            .with_display_name(&session_count_name)
-            .with_value_rank(-1),
+        browse_name: ua::QualifiedName::new(ns, "ServerDiagnostics"),
+        type_definition: ua::NodeId::ns0(UA_NS0ID_BASEOBJECTTYPE),
+        attributes: ua::ObjectAttributes::default().with_display_name(&diagnostics_name),
     })?;
+
+    let session_count = add_diagnostic_node(
+        &server,
+        ns,
+        &diagnostics_parent,
+        crate::SESSION_COUNT_NODE_ID,
+        "ClientSessionCount",
+        UA_NS0ID_UINT32,
+    )?;
+    let uptime = add_diagnostic_node(
+        &server,
+        ns,
+        &diagnostics_parent,
+        crate::UPTIME_NODE_ID,
+        "ServerUptimeSeconds",
+        UA_NS0ID_UINT64,
+    )?;
+    let point_count = add_diagnostic_node(
+        &server,
+        ns,
+        &diagnostics_parent,
+        crate::POINT_COUNT_NODE_ID,
+        "ServerPointCount",
+        UA_NS0ID_UINT32,
+    )?;
+    let simulation_updates = add_diagnostic_node(
+        &server,
+        ns,
+        &diagnostics_parent,
+        crate::SIMULATION_UPDATES_NODE_ID,
+        "SimulationUpdates",
+        UA_NS0ID_UINT64,
+    )?;
+    let external_writes = add_diagnostic_node(
+        &server,
+        ns,
+        &diagnostics_parent,
+        crate::EXTERNAL_WRITES_NODE_ID,
+        "ExternalWrites",
+        UA_NS0ID_UINT64,
+    )?;
+    let write_rejects = add_diagnostic_node(
+        &server,
+        ns,
+        &diagnostics_parent,
+        crate::WRITE_REJECTS_NODE_ID,
+        "WriteRejects",
+        UA_NS0ID_UINT64,
+    )?;
+
+    // 点位数在启动后不变，只写一次；其余指标由诊断线程刷新。
+    server.write_value(
+        &point_count,
+        &ua::Variant::scalar(ua::UInt32::new(
+            u32::try_from(points.points.len()).unwrap_or(u32::MAX),
+        )),
+    )?;
+    // 先写 0 保证诊断线程第一次刷新前也能读到完整指标，TUI 不必等下一轮心跳。
+    for node in [
+        &uptime,
+        &simulation_updates,
+        &external_writes,
+        &write_rejects,
+    ] {
+        write_u64(&server, node, 0);
+    }
 
     // 创建 OPC UA Object 节点：按父子依赖分层，父对象必须先创建。
     let mut objects: HashMap<String, ua::NodeId> = HashMap::new();
@@ -270,6 +378,7 @@ fn configure_server(
                 point_id: point.id.clone(),
                 store: point_store.clone(),
                 writable: matches!(point.access, PointAccess::ReadWrite),
+                write_stats: write_stats.clone(),
             },
         )?;
 
@@ -281,7 +390,13 @@ fn configure_server(
     Ok(ServerRuntime {
         server,
         runner,
-        session_count_node,
+        diagnostics: DiagnosticsNodes {
+            session_count,
+            uptime,
+            simulation_updates,
+            external_writes,
+            write_rejects,
+        },
         _authorization: authorization,
     })
 }
@@ -289,6 +404,8 @@ fn configure_server(
 pub fn run_server(app: &AppConfig, points: &PointsConfig) -> Result<()> {
     // 1. 初始化统一点位存储：所有 Server 实例共享，任一实例写入对其他实例可见。
     let point_store = PointStore::new(1024);
+    let write_stats = Arc::new(WriteStats::default());
+    let simulation_updates = Arc::new(AtomicU64::new(0));
 
     for point in &points.points {
         let initial_value =
@@ -311,7 +428,7 @@ pub fn run_server(app: &AppConfig, points: &PointsConfig) -> Result<()> {
 
     for (id, opcua) in app.enabled_opcua_connections(OpcuaRole::Server) {
         runtimes.push(
-            configure_server(opcua, points, &point_store)
+            configure_server(opcua, points, &point_store, &write_stats)
                 .with_context(|| format!("Server 连接 {id} 初始化失败"))?,
         );
     }
@@ -326,6 +443,7 @@ pub fn run_server(app: &AppConfig, points: &PointsConfig) -> Result<()> {
         let simulation_store = point_store.clone();
         let simulation_running = &running;
         let simulation_points = points;
+        let simulation_counter = Arc::clone(&simulation_updates);
 
         let simulation_thread = scope.spawn(move || {
             let mut last_updates: Vec<Instant> = simulation_points
@@ -381,6 +499,7 @@ pub fn run_server(app: &AppConfig, points: &PointsConfig) -> Result<()> {
 
                     match simulation_store.update(&point.id, PointValue::Double(next_value)) {
                         Ok(state) => {
+                            simulation_counter.fetch_add(1, Ordering::Relaxed);
                             println!(
                                 "[Simulation] {} = {:.3}, revision={}",
                                 point.id, next_value, state.revision
@@ -394,31 +513,54 @@ pub fn run_server(app: &AppConfig, points: &PointsConfig) -> Result<()> {
             }
         });
 
-        // 3.2 每个 Server 一个会话数诊断线程：UA_Server_getStatistics 线程安全。
+        // 3.2 每个 Server 一个诊断线程：UA_Server_getStatistics 线程安全。
+        let diagnostics_started = Instant::now();
         let stats_threads: Vec<_> = runtimes
             .iter()
             .map(|runtime| {
                 let stats_server = runtime.server.clone();
-                let stats_node = runtime.session_count_node.clone();
+                let nodes = runtime.diagnostics.clone();
+                let stats_write_stats = Arc::clone(&write_stats);
+                let stats_simulation_updates = Arc::clone(&simulation_updates);
                 let stats_running = &running;
 
                 scope.spawn(move || {
-                    let mut last = None;
+                    let mut last_sessions = None;
                     while stats_running.load(Ordering::Relaxed) {
                         thread::sleep(Duration::from_secs(1));
 
                         let count = stats_server.statistics().ss().current_session_count();
-                        if last == Some(count) {
-                            continue;
+                        if last_sessions != Some(count) {
+                            let value = u32::try_from(count).unwrap_or(u32::MAX);
+                            if let Err(err) = stats_server.write_value(
+                                &nodes.session_count,
+                                &ua::Variant::scalar(ua::UInt32::new(value)),
+                            ) {
+                                eprintln!("[Diagnostics] 写入会话数失败: {err:#}");
+                            }
+                            last_sessions = Some(count);
                         }
 
-                        let value = u32::try_from(count).unwrap_or(u32::MAX);
-                        if let Err(err) = stats_server
-                            .write_value(&stats_node, &ua::Variant::scalar(ua::UInt32::new(value)))
-                        {
-                            eprintln!("[Diagnostics] 写入会话数失败: {err:#}");
-                        }
-                        last = Some(count);
+                        write_u64(
+                            &stats_server,
+                            &nodes.uptime,
+                            diagnostics_started.elapsed().as_secs(),
+                        );
+                        write_u64(
+                            &stats_server,
+                            &nodes.simulation_updates,
+                            stats_simulation_updates.load(Ordering::Relaxed),
+                        );
+                        write_u64(
+                            &stats_server,
+                            &nodes.external_writes,
+                            stats_write_stats.accepted.load(Ordering::Relaxed),
+                        );
+                        write_u64(
+                            &stats_server,
+                            &nodes.write_rejects,
+                            stats_write_stats.rejected.load(Ordering::Relaxed),
+                        );
                     }
                 })
             })
@@ -429,7 +571,7 @@ pub fn run_server(app: &AppConfig, points: &PointsConfig) -> Result<()> {
         let ServerRuntime {
             runner,
             server: _primary_server,
-            session_count_node: _,
+            diagnostics: _,
             _authorization: _primary_authorization,
         } = primary;
 
@@ -442,7 +584,7 @@ pub fn run_server(app: &AppConfig, points: &PointsConfig) -> Result<()> {
                 let ServerRuntime {
                     runner,
                     server: _server,
-                    session_count_node: _,
+                    diagnostics: _,
                     _authorization,
                 } = runtime;
 

@@ -9,6 +9,24 @@ pub use server::run_server;
 pub mod reliability;
 pub mod security;
 
+/// 服务端诊断节点所在的对象；该子树不进入业务点位发现/订阅。
+pub const DIAGNOSTICS_OBJECT_ID: &str = "server_diagnostics";
+
 /// 服务端维护的「当前会话数」变量节点（命名空间内的字符串 NodeId）。
 /// Server 每秒更新一次，TUI/诊断客户端可读取；数值包含监控客户端自身的会话。
 pub const SESSION_COUNT_NODE_ID: &str = "server_session_count";
+
+/// 服务端运行秒数（UInt64）。
+pub const UPTIME_NODE_ID: &str = "server_uptime_seconds";
+
+/// 服务端业务点位数量（UInt32，不含诊断节点）。
+pub const POINT_COUNT_NODE_ID: &str = "server_point_count";
+
+/// 仿真线程成功更新 PointStore 的累计次数（UInt64）。
+pub const SIMULATION_UPDATES_NODE_ID: &str = "server_simulation_updates";
+
+/// 外部写入成功次数（UInt64）。
+pub const EXTERNAL_WRITES_NODE_ID: &str = "server_external_writes";
+
+/// 外部写入被拒绝次数（UInt64，权限/范围/类型等错误）。
+pub const WRITE_REJECTS_NODE_ID: &str = "server_write_rejects";

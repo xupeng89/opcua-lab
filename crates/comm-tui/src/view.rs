@@ -1,4 +1,4 @@
-use crate::state::{App, Entry, InputMode};
+use crate::state::{App, Entry, InputMode, ServerMetrics};
 use comm_core::PointQuality;
 use ratatui::{
     prelude::*,
@@ -117,6 +117,17 @@ fn metrics_line(app: &App, now: Instant) -> String {
     )
 }
 
+fn server_metrics_line(metrics: &ServerMetrics) -> String {
+    format!(
+        "Server  |  Uptime {}s  |  Points {}  |  Sim updates {}  |  Writes {}  |  Rejects {}",
+        metrics.uptime_seconds,
+        metrics.points,
+        metrics.simulation_updates,
+        metrics.external_writes,
+        metrics.write_rejects
+    )
+}
+
 fn point_row(app: &App, entry: &Entry, now: Instant) -> Row<'static> {
     let live = app.values.get(&entry.name);
     let quality = live.map(|v| v.quality);
@@ -153,8 +164,9 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
         .unwrap_or_default();
     let now = Instant::now();
     let area = frame.area();
+    let header_height = 4 + peers.len() as u16 + u16::from(app.server_metrics.is_some());
     let vertical = Layout::vertical([
-        Constraint::Length(4 + peers.len() as u16),
+        Constraint::Length(header_height),
         Constraint::Min(8),
         Constraint::Length(8),
         Constraint::Length(3),
@@ -189,6 +201,12 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
         metrics_line(app, now),
         Style::default().fg(Color::DarkGray),
     ));
+    if let Some(metrics) = &app.server_metrics {
+        lines.push(Line::styled(
+            server_metrics_line(metrics),
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
 
     let header = Paragraph::new(lines).block(
         Block::default()
@@ -354,8 +372,8 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{draw, metrics, summary_style, visible_window};
-    use crate::state::{App, Entry, InputMode, LiveValue, STALE_AFTER};
+    use super::{draw, metrics, server_metrics_line, summary_style, visible_window};
+    use crate::state::{App, Entry, InputMode, LiveValue, STALE_AFTER, ServerMetrics};
     use comm_core::PointQuality;
     use open62541::ua;
     use ratatui::{Terminal, backend::TestBackend, style::Color};
@@ -415,6 +433,24 @@ mod tests {
         assert_eq!(metrics.bad, 1);
         assert_eq!(metrics.stale, 1);
         assert!(metrics.last_update.is_some_and(|last| last > now));
+    }
+
+    #[test]
+    fn server_metrics_line_exposes_internal_counters() {
+        let metrics = ServerMetrics {
+            uptime_seconds: 42,
+            points: 12,
+            simulation_updates: 345,
+            external_writes: 7,
+            write_rejects: 2,
+        };
+        let line = server_metrics_line(&metrics);
+
+        assert!(line.contains("Uptime 42s"));
+        assert!(line.contains("Points 12"));
+        assert!(line.contains("Sim updates 345"));
+        assert!(line.contains("Writes 7"));
+        assert!(line.contains("Rejects 2"));
     }
 
     #[test]
