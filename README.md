@@ -361,6 +361,15 @@ ASYNCUA_PYTHON=/tmp/opcua-lab-asyncua/bin/python \
    openssl crl -in crl.pem -outform der -out config/pki/crl-server/crl.der
    ```
 
+6. **证书轮换**（保留根 CA，只换服务端叶子证书）：
+
+   ```sh
+   ./scripts/rotate-server-cert.sh            # 默认 config/pki
+   ./scripts/rotate-server-cert.sh <PKI_DIR>  # 临时目录或测试环境
+   ```
+
+   脚本会备份旧 `server.key`/`server.der`（`*.bak.<timestamp>`），用现有 CA 重新签发并校验新证书与私钥匹配。客户端 `trust_list` 不变，重启 Server 后生效，客户端自动重连。回滚时停止 Server，把备份文件改回原名再重启。该脚本不轮换根 CA；更换根 CA 需重新执行 `gen-dev-certs.sh` 并同步双方信任目录。
+
 ### 角色与节点级授权
 
 服务端可在 `[connections.opcua.security]` 下用 `[[connections.opcua.security.users]]` 配置多用户：
@@ -378,7 +387,7 @@ role = "operator"
 - 客户端发现点位时会过滤掉当前用户不可读的节点，避免订阅因权限失败整体重连。
 - 无读权限的点位也不能被直接 Browse，读取 BrowseName/DisplayName 等属性会返回 `BadUserAccessDenied`；`access = "read_only"` 对所有人仍然禁写。
 
-当前限制：证书校验使用 mbedtls memory store，信任目录应放根 CA（客户端 `config/pki/trust-client`，服务端 `config/pki/trust-server`）。证书轮换与自动更新尚未实现。open62541 不提供过滤 Browse 结果的回调，因此父对象 Browse 仍会列出受限节点的 NodeId/BrowseName；可阻止的是直接 Browse、属性读取和 TranslateBrowsePaths 泄露。节点级授权与证书信任列表通过覆盖 open62541 默认访问控制回调/扩展点实现，属于实验性封装。
+当前限制：证书校验使用 mbedtls memory store，信任目录应放根 CA（客户端 `config/pki/trust-client`，服务端 `config/pki/trust-server`）。证书轮换提供手动脚本（`scripts/rotate-server-cert.sh`），需重启 Server 生效；自动更新尚未实现。open62541 不提供过滤 Browse 结果的回调，因此父对象 Browse 仍会列出受限节点的 NodeId/BrowseName；可阻止的是直接 Browse、属性读取和 TranslateBrowsePaths 泄露。节点级授权与证书信任列表通过覆盖 open62541 默认访问控制回调/扩展点实现，属于实验性封装。
 
 ### 多 Server 实例与配置生效范围
 
@@ -449,7 +458,7 @@ security_mode = "None"
 | PointStore                                | 已实现         | 并发、质量、时间戳     |
 | Client TUI                                | 基础版本       | 工业调试体验           |
 | Server TUI                                | 基础版本       | 真实服务端状态监控     |
-| 安全认证                                  | 加密+双向链校验+角色/浏览授权+CRL | 证书轮换、自动更新 |
+| 安全认证                                  | 加密+双向链校验+角色/浏览授权+CRL | 自动更新（轮换已支持，需重启） |
 | 自动化测试                                | 部分手工验证   | 集成、压力、故障测试   |
 | 工业部署                                  | 尚未验证       | 可观测、可恢复、可维护 |
 
@@ -459,7 +468,7 @@ security_mode = "None"
 
 P0 · 必须
 
-已支持 `Basic256Sha256` + `SignAndEncrypt` + 用户名密码登录，客户端与服务端均可用根 CA 做证书链/有效期校验，服务端支持 CRL 吊销检查，并按用户角色控制点位读写与浏览。距离工业要求还缺：证书轮换/自动更新、完整的 Browse 结果过滤（open62541 上游限制）。
+已支持 `Basic256Sha256` + `SignAndEncrypt` + 用户名密码登录，客户端与服务端均可用根 CA 做证书链/有效期校验，服务端支持 CRL 吊销检查，并按用户角色控制点位读写与浏览。证书轮换已提供手动脚本（需重启 Server），还缺自动更新与完整的 Browse 结果过滤（open62541 上游限制）。
 
 2\. 连接与会话管理
 
@@ -519,7 +528,7 @@ P0 · 必须
 
 安全与权限
 
-证书、加密、认证、节点级授权（加密、登录、角色/浏览授权、双向证书链校验、CRL 吊销检查已完成；证书轮换待做）
+证书、加密、认证、节点级授权（加密、登录、角色/浏览授权、双向证书链校验、CRL 吊销检查已完成；证书轮换需重启、自动更新待做）
 
 优先
 
