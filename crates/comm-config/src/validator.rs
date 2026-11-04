@@ -204,6 +204,15 @@ pub fn validate_points(config: &PointsConfig) -> Result<()> {
                 }
             }
         }
+
+        if let Some(limits) = &point.limits {
+            if point.data_type != PointDataType::Double {
+                bail!("{}: limits 当前只支持 Double 类型", point.id);
+            }
+            if !limits.min.is_finite() || !limits.max.is_finite() || limits.min > limits.max {
+                bail!("{}: limits 参数无效", point.id);
+            }
+        }
     }
 
     Ok(())
@@ -288,6 +297,56 @@ access = "read_only"
     #[test]
     fn nested_objects_are_valid() {
         validate_points(&parse(&nested_points("Plant"))).expect("分层对象应通过校验");
+    }
+
+    #[test]
+    fn limits_range_is_validated() {
+        let valid = format!(
+            "{}
+[points.limits]
+min = 0.0
+max = 100.0
+",
+            nested_points("Plant")
+        );
+        validate_points(&parse(&valid)).expect("合法 limits 应通过校验");
+
+        let invalid = format!(
+            "{}
+[points.limits]
+min = 100.0
+max = 0.0
+",
+            nested_points("Plant")
+        );
+        let error = validate_points(&parse(&invalid)).expect_err("min > max 应报错");
+        assert!(error.to_string().contains("limits 参数无效"));
+    }
+
+    #[test]
+    fn non_double_limits_are_rejected() {
+        let config = parse(
+            r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+[[points]]
+id = "PumpRunning"
+parent = "Process"
+browse_name = "PumpRunning"
+display_name = "PumpRunning"
+data_type = "boolean"
+initial_value = false
+access = "read_write"
+
+[points.limits]
+min = 0.0
+max = 1.0
+"#,
+        );
+        let error = validate_points(&config).expect_err("Boolean 不支持 limits");
+        assert!(error.to_string().contains("只支持 Double"));
     }
 
     #[test]

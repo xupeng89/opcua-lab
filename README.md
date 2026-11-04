@@ -34,6 +34,11 @@ step = 0.5
 min = 25.0
 max = 40.0
 
+# 工艺写入限值，与仿真区间独立。
+[points.limits]
+min = 25.0
+max = 100.0
+
 [[points]]
 id = "Pressure"
 parent = "Process"
@@ -78,6 +83,10 @@ interval_ms = 1000
 step = 1.0
 min = 0.0
 max = 100.0
+
+[points.limits]
+min = 0.0
+max = 100.0
 ```
 
 对象支持任意层级（缺失 `parent` 时挂在标准 ObjectsFolder 下）：
@@ -113,25 +122,28 @@ access = "read_only"
 | `simulation.enabled`     | 是否启用周期模拟更新                        | `true` / `false`                     |
 | `simulation.interval_ms` | 模拟更新间隔，单位毫秒                      | `1000`                               |
 | `simulation.step`        | 每次模拟更新的增量                          | `0.5`                                |
-| `simulation.min`         | 模拟回绕下界；当前也暂用于外部写入校验      | `25.0`                               |
-| `simulation.max`         | 模拟回绕上界；当前也暂用于外部写入校验      | `40.0`                               |
+| `simulation.min`         | 模拟回绕下界                                | `25.0`                               |
+| `simulation.max`         | 模拟回绕上界                                | `40.0`                               |
+| `limits.min`             | 外部写入下界（仅 `Double`）                 | `25.0`                               |
+| `limits.max`             | 外部写入上界（仅 `Double`）                 | `100.0`                              |
 
 ### 权限与范围
 
 - `read_only`：Client 可读取和订阅，但不允许写入。拒绝时可能返回 `BadUserAccessDenied`（节点访问级别检查）或 `BadNotWritable`（DataSource / PointStore 校验）。
 - `read_write`：Client 可读、订阅和写入；仍需通过类型和数值范围校验。
 - 当前 `PointStore::write_external()` 使用注册的 `PointMetadata` 检查 `writable`、`min`、`max`。Server 启动时必须为每个点位调用 `register_metadata()`。
-- 当前示例将模拟的 `min/max` 复用为外部写入范围；**长期应单独定义 `limits`，避免把仿真运行区间误当作工艺安全限制。**
+- `limits` 与 `simulation` 独立：`limits` 决定外部写入范围，`simulation.min/max` 只控制模拟回绕。未配置 `limits` 时回退到 `simulation` 的 `min/max`，兼容旧配置。
+- `limits` 当前只支持 `Double`；`min > max` 会在启动校验时报错，`min == max` 可作为固定设定值。
 - `simulation.enabled = false` 只关闭自动模拟，不会自动禁止外部 Client Write；能否写入仍由 `access` 和元数据决定。
 
 ## 4. 当前实验点位
 
-| Point ID       | 初始值 | 访问权限     | 模拟增量 | 模拟范围 |
-| -------------- | -----: | ------------ | -------: | -------- |
-| `Temperature`  |   25.0 | `read_write` |     +0.5 | 25–40    |
-| `Pressure`     |    1.2 | `read_only`  |    +0.01 | 1.2–2.0  |
-| `FlowRate`     |  100.0 | `read_only`  |     +2.0 | 100–150  |
-| `ValveOpening` |   50.0 | `read_write` |     +1.0 | 0–100    |
+| Point ID       | 初始值 | 访问权限     | 模拟增量 | 模拟范围 | 写入范围 |
+| -------------- | -----: | ------------ | -------: | -------- | -------- |
+| `Temperature`  |   25.0 | `read_write` |     +0.5 | 25–40    | 25–100   |
+| `Pressure`     |    1.2 | `read_only`  |    +0.01 | 1.2–2.0  | -        |
+| `FlowRate`     |  100.0 | `read_only`  |     +2.0 | 100–150  | -        |
+| `ValveOpening` |   50.0 | `read_write` |     +1.0 | 0–100    | 0–100    |
 
 模拟器达到 `max` 以上时，当前实验逻辑会把数值重置到 `min`；这属于演示用的循环模拟，不是通用物理模型。
 
@@ -185,7 +197,8 @@ cargo run -p opcua-client
 | 写入                   | 预期                                    |
 | ---------------------- | --------------------------------------- |
 | `Temperature = 35.0`   | 成功，读取返回 35.0（模拟未抢先更新时） |
-| `Temperature = 50.0`   | 拒绝，`BadOutOfRange`                   |
+| `Temperature = 50.0`   | 成功（limits 25–100）                   |
+| `Temperature = 110.0`  | 拒绝，`BadOutOfRange`                   |
 | `Pressure = 1.5`       | 拒绝，只读                              |
 | `ValveOpening = 75.0`  | 成功                                    |
 | `ValveOpening = 150.0` | 拒绝，`BadOutOfRange`                   |
@@ -194,7 +207,7 @@ cargo run -p opcua-client
 
 ## 7. 后续扩展建议
 
-当前实验仅覆盖 `Double` 变量。未来可扩展 `Boolean`、`Int32`、`Int64`、`String` 的配置、UA Variant 转换及类型校验；将 `limits` 与 `simulation` 分离；增加单位、工程量程、写入来源、权限审计，以及 Namespace URI 的动态解析。
+当前实验已支持 `Boolean`、`Int32`、`Int64`、`Double`、`String` 的配置与 UA Variant 转换；`limits` 与 `simulation` 已分离。未来可增加单位、工程量程、写入来源、权限审计，以及 Namespace URI 的动态解析。
 
 # OPC UA Ratatui TUI（第一版）
 

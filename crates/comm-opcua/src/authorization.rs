@@ -434,6 +434,7 @@ mod tests {
             write_roles: write_roles
                 .map(|roles| roles.iter().map(|role| role.to_string()).collect()),
             simulation: None,
+            limits: None,
         }
     }
 

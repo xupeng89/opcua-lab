@@ -38,6 +38,8 @@ pub struct PointConfig {
     #[serde(default)]
     pub write_roles: Option<Vec<String>>,
     pub simulation: Option<SimulationConfig>,
+    /// 外部写入范围；缺省时回退到 simulation 的 min/max（兼容旧配置）。
+    pub limits: Option<LimitsConfig>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -72,4 +74,12 @@ pub struct SimulationConfig {
 #[serde(rename_all = "snake_case")]
 pub enum SimulationMode {
     Increment,
+}
+
+/// 工艺限值：与 simulation 的仿真区间独立，当前用于 Double 外部写入校验。
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LimitsConfig {
+    pub min: f64,
+    pub max: f64,
 }

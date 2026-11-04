@@ -23,6 +23,21 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// 外部写入范围优先取 limits；未配置时回退到 simulation 的 min/max（兼容旧配置）。
+fn write_limits(point: &PointConfig) -> (Option<f64>, Option<f64>) {
+    point
+        .limits
+        .as_ref()
+        .map(|limits| (Some(limits.min), Some(limits.max)))
+        .or_else(|| {
+            point
+                .simulation
+                .as_ref()
+                .map(|simulation| (Some(simulation.min), Some(simulation.max)))
+        })
+        .unwrap_or((None, None))
+}
+
 fn point_initial_value(point: &PointConfig) -> Result<PointValue> {
     let value = &point.initial_value;
 
@@ -280,12 +295,13 @@ pub fn run_server(app: &AppConfig, points: &PointsConfig) -> Result<()> {
             point_initial_value(point).with_context(|| format!("点位 {} 初始值错误", point.id))?;
 
         point_store.register(point.id.clone(), initial_value)?;
+        let (min, max) = write_limits(point);
         point_store.register_metadata(
             point.id.clone(),
             PointMetadata {
                 writable: matches!(point.access, PointAccess::ReadWrite),
-                min: point.simulation.as_ref().map(|s| s.min),
-                max: point.simulation.as_ref().map(|s| s.max),
+                min,
+                max,
             },
         )?;
     }
@@ -453,4 +469,72 @@ pub fn run_server(app: &AppConfig, points: &PointsConfig) -> Result<()> {
 
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::write_limits;
+    use comm_config::PointsConfig;
+
+    fn point_with(extra: &str) -> comm_config::PointConfig {
+        let config: PointsConfig = toml::from_str(&format!(
+            r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+[[points]]
+id = "Temperature"
+parent = "Process"
+browse_name = "Temperature"
+display_name = "Temperature"
+data_type = "double"
+initial_value = 25.0
+access = "read_write"
+{extra}
+"#
+        ))
+        .expect("测试 TOML 解析失败");
+
+        config.points.into_iter().next().unwrap()
+    }
+
+    #[test]
+    fn limits_override_simulation_bounds() {
+        let point = point_with(
+            r#"[points.simulation]
+enabled = false
+interval_ms = 1000
+mode = "increment"
+step = 0.5
+min = 25.0
+max = 40.0
+
+[points.limits]
+min = 0.0
+max = 100.0"#,
+        );
+
+        assert_eq!(write_limits(&point), (Some(0.0), Some(100.0)));
+    }
+
+    #[test]
+    fn simulation_bounds_are_the_fallback() {
+        let point = point_with(
+            r#"[points.simulation]
+enabled = false
+interval_ms = 1000
+mode = "increment"
+step = 0.5
+min = 25.0
+max = 40.0"#,
+        );
+
+        assert_eq!(write_limits(&point), (Some(25.0), Some(40.0)));
+    }
+
+    #[test]
+    fn point_without_limits_has_no_write_range() {
+        assert_eq!(write_limits(&point_with("")), (None, None));
+    }
 }
