@@ -117,7 +117,8 @@ pub async fn run_managed_connection(
         };
 
         let outcome = session(&connection, &client, &mut state, &tx).await;
-        client.disconnect().await;
+        // 半开连接下 CloseSession 可能等不到响应，不能让清理阻塞重连。
+        let _ = timeout(settings.connect_timeout, client.disconnect()).await;
 
         match outcome {
             // 只有事件接收端关闭才会正常返回，此时整个连接线程结束。

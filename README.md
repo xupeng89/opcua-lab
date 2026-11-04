@@ -294,7 +294,7 @@ STRESS_SOAK_SECS=3600 cargo test -p opcua-server --test stress soak -- --ignored
 cargo test -p opcua-server --test fault -- --nocapture
 ```
 
-覆盖：服务端晚于客户端启动（持续重试而非放弃）、运行中崩溃后自动重连并重建订阅、两个客户端并发写共享 PointStore 的一致性。
+覆盖：服务端晚于客户端启动（持续重试而非放弃）、运行中崩溃后自动重连并重建订阅、端口可连但不完成 OPC UA 握手时的超时与退避、半开连接（TCP 仍连着但不再转发）靠心跳发现并在解冻后恢复、两个客户端并发写共享点位与共享 PointStore 的一致性、约 6s 长时断线期间退避递增且重启后恢复订阅。整套用例约 70s。
 
 ## 互操作性测试
 

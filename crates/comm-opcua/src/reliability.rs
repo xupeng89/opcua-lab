@@ -273,6 +273,19 @@ mod tests {
         assert_eq!(policy.delay_for(10), Duration::from_secs(8));
     }
 
+    /// 默认策略的退避上限固定为 30s：长时间断线后不会无限增长。
+    #[test]
+    fn default_retry_delay_is_capped_at_thirty_seconds() {
+        let policy = RetryPolicy::default();
+        assert_eq!(policy.delay_for(1), Duration::from_secs(1));
+        assert_eq!(policy.delay_for(2), Duration::from_secs(2));
+        assert_eq!(policy.delay_for(3), Duration::from_secs(4));
+        assert_eq!(policy.delay_for(4), Duration::from_secs(8));
+        assert_eq!(policy.delay_for(5), Duration::from_secs(16));
+        assert_eq!(policy.delay_for(6), Duration::from_secs(30));
+        assert_eq!(policy.delay_for(u64::MAX), Duration::from_secs(30));
+    }
+
     #[test]
     fn lost_connection_exposes_retry_and_error() {
         let mut state = ConnectionStateMachine::new();
