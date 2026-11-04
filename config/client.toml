@@ -41,3 +41,26 @@ trust_list = "config/pki/trust-client"
 accept_all = false
 username = "operator"
 password = "operator-secret"
+
+# 第二个客户端连接：指向 server.toml 里的第二个 Server 实例。
+# opcua-client CLI 会同时运行两个连接；Client TUI 目前只显示第一个启用的连接。
+[[connections]]
+id = "opcua-client-secondary"
+protocol = "opcua"
+role = "client"
+enabled = true
+
+[connections.opcua]
+endpoint = "opc.tcp://127.0.0.1:8841"
+application_uri = "urn:dtsp:opcua:client"
+namespace_uri = "urn:dtsp:opcua:lab"
+security_policy = "Basic256Sha256"
+security_mode = "SignAndEncrypt"
+
+[connections.opcua.security]
+certificate = "config/pki/client.der"
+private_key = "config/pki/client.key"
+trust_list = "config/pki/trust-client"
+accept_all = false
+username = "operator"
+password = "operator-secret"

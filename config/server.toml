@@ -36,6 +36,36 @@ username = "viewer"
 password = "viewer-secret"
 role = "viewer"
 
+# 第二个 Server 实例：与 opcua-main 同进程运行，共享 PointStore，端口必须不同。
+# 两个实例可各用不同安全策略；这里复用同一套证书与用户配置。
+[[connections]]
+id = "opcua-secondary"
+protocol = "opcua"
+role = "server"
+enabled = true
+
+[connections.opcua]
+endpoint = "opc.tcp://127.0.0.1:8841"
+application_uri = "urn:dtsp:opcua:server"
+namespace_uri = "urn:dtsp:opcua:lab"
+security_policy = "Basic256Sha256"
+security_mode = "SignAndEncrypt"
+
+[connections.opcua.security]
+certificate = "config/pki/server.der"
+private_key = "config/pki/server.key"
+accept_all = true
+
+[[connections.opcua.security.users]]
+username = "operator"
+password = "operator-secret"
+role = "operator"
+
+[[connections.opcua.security.users]]
+username = "viewer"
+password = "viewer-secret"
+role = "viewer"
+
 [[connections]]
 id = "mqtt-publisher"
 protocol = "mqtt"
