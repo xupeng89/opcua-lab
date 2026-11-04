@@ -46,6 +46,8 @@ async fn connect(
     let mut entries = Vec::new();
     flatten(&tree, 0, ns, "", &mut entries);
     app.entries = entries;
+    // 重连后节点下标可能整体变化，折叠状态不能跨连接保留。
+    app.collapsed.clear();
     app.values.clear();
     app.refresh_visible();
     app.log(format!(

@@ -123,6 +123,9 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
                 app.selected = (app.selected + 1).min(app.visible.len() - 1);
             }
         }
+        KeyCode::Enter | KeyCode::Char(' ') if app.filter_text().is_none() => {
+            app.toggle_selected_collapse();
+        }
         KeyCode::Char('/') => {
             app.input = Some(InputMode::Filter(app.filter.clone().unwrap_or_default()));
             app.refresh_visible();
@@ -203,6 +206,38 @@ mod tests {
             Some(Command::Write(name, _, value))
                 if name == "Temperature" && value == "42"
         ));
+    }
+
+    #[test]
+    fn enter_folds_object_and_space_expands_it_again() {
+        let mut app = App::new();
+        app.connected = true;
+        app.entries = vec![
+            Entry {
+                name: "Process".into(),
+                depth: 0,
+                node_id: ua::NodeId::string(1, "Process"),
+                data_type: "Object".into(),
+                writable: false,
+            },
+            Entry {
+                name: "Temperature".into(),
+                depth: 1,
+                node_id: ua::NodeId::string(1, "Temperature"),
+                data_type: "Double".into(),
+                writable: true,
+            },
+        ];
+        app.refresh_visible();
+        assert_eq!(app.visible.len(), 2);
+
+        handle_key(&mut app, key(KeyCode::Enter));
+        assert_eq!(app.visible.len(), 1);
+        assert_eq!(app.collapsed.len(), 1);
+
+        handle_key(&mut app, key(KeyCode::Char(' ')));
+        assert_eq!(app.visible.len(), 2);
+        assert!(app.collapsed.is_empty());
     }
 
     #[test]

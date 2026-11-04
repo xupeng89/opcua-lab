@@ -208,7 +208,22 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
         .iter()
         .map(|&i| {
             let entry = &app.entries[i];
-            ListItem::new(format!("{}{}", "  ".repeat(entry.depth), entry.name))
+            // 过滤时折叠不生效，对象节点也不显示折叠标记。
+            let marker = if app.filter_text().is_none() && entry.data_type == "Object" {
+                if app.collapsed.contains(&i) {
+                    "▸ "
+                } else {
+                    "▾ "
+                }
+            } else {
+                ""
+            };
+            ListItem::new(format!(
+                "{}{}{}",
+                "  ".repeat(entry.depth),
+                marker,
+                entry.name
+            ))
         })
         .collect();
     let mut state = ListState::default();
@@ -327,7 +342,9 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
         (None, Some(InputMode::Write(text))) => {
             format!("Write value: {text}█   [Enter] next [Esc] cancel")
         }
-        (None, None) => "↑↓/jk select | PgUp/PgDn | / filter | r read | w write | q quit".into(),
+        (None, None) => {
+            "↑↓/jk select | Enter fold | PgUp/PgDn | / filter | r read | w write | q quit".into()
+        }
     };
     frame.render_widget(
         Paragraph::new(help).block(Block::default().borders(Borders::ALL).title(" Controls ")),

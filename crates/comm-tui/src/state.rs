@@ -1,7 +1,7 @@
 use comm_core::PointQuality;
 use open62541::ua;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -78,6 +78,8 @@ pub struct App {
     pub entries: Vec<Entry>,
     /// 当前过滤条件下可见 entry 的下标；`selected` 指向这个数组。
     pub visible: Vec<usize>,
+    /// 被折叠的对象节点下标；只在不使用过滤时生效。
+    pub collapsed: HashSet<usize>,
     pub values: HashMap<String, LiveValue>,
     pub selected: usize,
     pub input: Option<InputMode>,
@@ -98,6 +100,7 @@ impl App {
             peer_servers: Arc::new(Mutex::new(Vec::new())),
             entries: vec![],
             visible: vec![],
+            collapsed: HashSet::new(),
             values: HashMap::new(),
             selected: 0,
             input: None,
@@ -127,18 +130,58 @@ impl App {
 
     /// 重新计算可见列表并把选中项重置到第一条匹配（无匹配时回到顶部）。
     pub fn refresh_visible(&mut self) {
-        let query = self.filter_text().map(str::to_lowercase);
-        self.visible = match query {
-            Some(query) if !query.is_empty() => self
+        self.visible = self.compute_visible();
+        self.selected = 0;
+    }
+
+    /// 过滤生效时忽略折叠，保证搜索结果完整；否则按层级隐藏折叠对象的后代。
+    fn compute_visible(&self) -> Vec<usize> {
+        if let Some(query) = self.filter_text().map(str::to_lowercase) {
+            return self
                 .entries
                 .iter()
                 .enumerate()
                 .filter(|(_, entry)| entry.name.to_lowercase().contains(&query))
                 .map(|(i, _)| i)
-                .collect(),
-            _ => (0..self.entries.len()).collect(),
+                .collect();
+        }
+
+        let mut visible = Vec::with_capacity(self.entries.len());
+        let mut ancestors: Vec<(usize, bool)> = Vec::new();
+        for (i, entry) in self.entries.iter().enumerate() {
+            while ancestors
+                .last()
+                .is_some_and(|(depth, _)| *depth >= entry.depth)
+            {
+                ancestors.pop();
+            }
+            let hidden = ancestors.iter().any(|(_, collapsed)| *collapsed);
+            if !hidden {
+                visible.push(i);
+            }
+            if entry.data_type == "Object" {
+                ancestors.push((entry.depth, self.collapsed.contains(&i)));
+            }
+        }
+        visible
+    }
+
+    /// 折叠/展开当前选中的对象节点；选中项保持在该对象上。
+    pub fn toggle_selected_collapse(&mut self) -> bool {
+        let Some(focus) = self.visible.get(self.selected).copied() else {
+            return false;
         };
-        self.selected = 0;
+        match self.entries.get(focus) {
+            Some(entry) if entry.data_type == "Object" => {}
+            _ => return false,
+        }
+
+        if !self.collapsed.remove(&focus) {
+            self.collapsed.insert(focus);
+        }
+        self.visible = self.compute_visible();
+        self.selected = self.visible.iter().position(|&i| i == focus).unwrap_or(0);
+        true
     }
 }
 
@@ -167,6 +210,54 @@ mod tests {
         app.connected = true;
         app.refresh_visible();
         app
+    }
+
+    fn entry(name: &str, depth: usize, data_type: &str) -> Entry {
+        Entry {
+            name: name.into(),
+            depth,
+            node_id: ua::NodeId::string(1, name),
+            data_type: data_type.into(),
+            writable: true,
+        }
+    }
+
+    #[test]
+    fn collapse_hides_descendants_and_filter_ignores_collapse() {
+        let mut app = App::new();
+        app.entries = vec![
+            entry("Process", 0, "Object"),
+            entry("Temperature", 1, "Double"),
+            entry("Line1", 1, "Object"),
+            entry("Line1.Temperature", 2, "Double"),
+            entry("Top", 0, "Double"),
+        ];
+        app.connected = true;
+        app.refresh_visible();
+        assert_eq!(app.visible, vec![0, 1, 2, 3, 4]);
+
+        app.selected = 0;
+        assert!(app.toggle_selected_collapse());
+        assert_eq!(app.visible, vec![0, 4]);
+        assert_eq!(
+            app.selected_entry().map(|entry| entry.name.as_str()),
+            Some("Process")
+        );
+
+        app.input = Some(InputMode::Filter("temperature".into()));
+        app.refresh_visible();
+        assert_eq!(app.visible, vec![1, 3]);
+
+        app.input = None;
+        app.filter = None;
+        app.refresh_visible();
+        assert_eq!(app.visible, vec![0, 4]);
+
+        assert!(app.toggle_selected_collapse());
+        assert_eq!(app.visible, vec![0, 1, 2, 3, 4]);
+
+        app.selected = 1;
+        assert!(!app.toggle_selected_collapse());
     }
 
     #[test]
