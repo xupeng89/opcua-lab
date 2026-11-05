@@ -7,12 +7,14 @@ use open62541::{
     AsyncClient, AsyncMonitoredItem, AsyncSubscription, MonitoredItemCreateRequestBuilder,
     SubscriptionBuilder,
 };
+use std::collections::HashSet;
 use std::num::NonZeroU32;
 use std::time::{Duration, SystemTime};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
 use crate::common::conversion::{status_to_quality, ua_datetime_to_systemtime, variant_to_string};
+use crate::node_mapping::{NodeMapper, NodeMapping};
 
 /// 一条点位更新：由监控项任务产出，经通道交给上层。
 #[derive(Debug, Clone)]
@@ -95,7 +97,50 @@ pub struct SubscriptionSession {
 }
 
 impl SubscriptionSession {
+    /// 按「本地点位 ID + NodeId」显式配对订阅。
     pub async fn start(
+        client: &AsyncClient,
+        points: &[(String, open62541::ua::NodeId)],
+        tx: mpsc::UnboundedSender<PointUpdate>,
+        options: SubscriptionOptions,
+    ) -> Result<Self> {
+        Self::create(client, points, tx, options).await
+    }
+
+    /// 按远程节点身份订阅：只给 NodeId，`point_id` 由 [`NodeMapping`] 反查。
+    ///
+    /// 这是 DTSP 目标架构的主路径——订阅不再依赖调用方提前配对名字，
+    /// 而由 [`ExternalIdentity`](comm_core::ExternalIdentity) 作为唯一真相源：
+    /// `NodeId → ExternalIdentity → local_id`。任一节点未映射或映射重复都直接报错，
+    /// 不静默退回 NodeId 字符串（否则远端改号会变成"值写到了错误的点位"）。
+    pub async fn start_mapped(
+        client: &AsyncClient,
+        node_ids: &[open62541::ua::NodeId],
+        mapper: &NodeMapper,
+        mapping: &NodeMapping,
+        tx: mpsc::UnboundedSender<PointUpdate>,
+        options: SubscriptionOptions,
+    ) -> Result<Self> {
+        let mut targets = Vec::with_capacity(node_ids.len());
+        let mut seen = HashSet::new();
+
+        for node_id in node_ids {
+            let identity = mapper.identity(node_id)?;
+            let local_id = mapping
+                .local_for(&identity)
+                .with_context(|| format!("外部节点 {identity} 未映射到任何本地点位"))?;
+
+            anyhow::ensure!(
+                seen.insert(local_id.to_owned()),
+                "本地点位 {local_id} 被重复订阅"
+            );
+            targets.push((local_id.to_owned(), node_id.clone()));
+        }
+
+        Self::create(client, &targets, tx, options).await
+    }
+
+    async fn create(
         client: &AsyncClient,
         points: &[(String, open62541::ua::NodeId)],
         tx: mpsc::UnboundedSender<PointUpdate>,

@@ -424,6 +424,48 @@ crates/comm-opcua/src/
 
 **未做**：`server.rs`（1068 行）拆分、`NodeMapping` 接线、`common::model` 抽 `BrowseNode`/`PointUpdate`。
 
+---
+
+## 十三、已完成：`NodeMapping` 接入订阅（`client/subscription.rs`）
+
+**新增入口**
+
+```rust
+SubscriptionSession::start(client, &[(local_id, NodeId)], tx, options)          // 原路径，行为不变
+SubscriptionSession::start_mapped(client, &[NodeId], &NodeMapper, &NodeMapping, tx, options)  // 新主路径
+```
+
+`start_mapped` 在**建立监控项之前**把每个 NodeId 走一次 `NodeId → ExternalIdentity → local_id`，解析出的 `point_id` 直接移入调用任务。因此：
+
+- 回调闭包不需要 `Arc<NodeMapping>`，也没有任何跨任务借用，`'static` 约束自然满足；
+- 未映射、映射重复、节点不属于目标命名空间，全部在建订阅前报错，不会静默退回 NodeId 字符串（否则远端改号会变成"值写到错误点位"）；
+- 每个事件不再查表，只有订阅建立时查一次，事件路径零额外开销。
+
+**`client/run.rs` 随之切换**
+
+`initialize_session` 现在返回 `SessionInit { mapper, mapping, node_ids }`：解析命名空间 → 发现节点 → 按配置 `point.id` 建映射；订阅改走 `start_mapped`。
+
+- 命名空间 URI 改为读配置 `opcua.namespace_uri`，原先硬编码的 `TARGET_NAMESPACE_URI` 常量删除（避免"解析用常量、映射用配置"两处不一致）。
+- 保留原有语义：配置点位在服务端找不到时仍走 `SessionOutcome::Fatal`（不重连），用 `InitOutcome::MissingPoint` 显式区分。
+
+**新增集成测试** `opcua-server/tests/mapping.rs`（真起 Server）
+
+| 用例 | 断言 |
+| --- | --- |
+| `subscription_resolves_local_id_from_mapping` | 订阅只给 NodeId，`PointUpdate.point_id == "temperature_alias"`（别名与浏览路径 `Process.Temperature` 不同，只可能来自映射表） |
+| `unmapped_node_is_rejected_before_subscribing` | 未映射的诊断对象 NodeId 建立订阅即返回 Err |
+
+**验证结果**
+
+| 命令 | 结果 |
+| --- | --- |
+| `cargo test -p comm-opcua` | 32 passed |
+| `cargo test --workspace` | **88 passed / 0 failed**，19 个 test target 全 ok |
+| `cargo clippy -D warnings` / `cargo fmt --check` | 通过 |
+
+**未做**：`server.rs` 拆分、browse 结果自动灌映射（当前仍按配置点位匹配）、远端改号后的映射漂移检测。
+
+
 
 
 
