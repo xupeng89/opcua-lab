@@ -208,3 +208,172 @@ pub struct ExternalPointIdentity {
 - A. 先做步骤 1（comm-core 拆目录 + 保持 re-export），我给具体 diff 与验证命令，不改语义。
 - B. 先出步骤 2 的前置"`OpcuaConfig` 字段归属清单"，你看过再拆。
 - C. 先做步骤 4.1（`run_server`/`run_client` 改为吃 `OpcuaConfig`），这是收益最大的一处小改。
+
+---
+
+## 八、已完成：步骤 C（协议层入口脱离 `AppConfig`）
+
+**已执行（2026-11-05）**
+
+| 文件 | 改动 |
+| --- | --- |
+| `crates/comm-config/src/opcua.rs`（新增） | `OpcuaConnection`（id + `OpcuaConfig`）、`OpcuaConnections`（角色视图：`from_config` / `load` / `iter` / `first` / `by_id` / `len` / `is_empty`），含 1 个单测 |
+| `crates/comm-config/src/lib.rs` | 导出 `opcua` 模块与两个类型 |
+| `crates/comm-opcua/src/server.rs` | `run_server(connections: &OpcuaConnections, ...)`；`security_stamp`/`build_runtimes`/`Baseline`/`ServerContext`/`wait_for_file_change_or_shutdown` 全部改吃 `&OpcuaConnections`；热重载改为 `OpcuaConnections::load(path, OpcuaRole::Server)?`；删除 `AppConfig`、`load_config`、`validate_config` 导入 |
+| `crates/comm-opcua/src/client.rs` | `run_client(connections: &OpcuaConnections, ...)`，取 `first()` |
+| `opcua-server/src/main.rs` | `OpcuaConnections::from_config(&app, OpcuaRole::Server)` 后传参 |
+
+**为什么不是单个 `&OpcuaConfig`**：Server 是**多实例**（`build_runtimes` 为每个启用的 server 连接各建一个 `ServerRuntime`，共享同一 `PointStore`，`multiple_servers_share_point_store` 有用例守护）。压成单实例会丢功能。`OpcuaConnections` 保留"连接 ID + 配置"的列表形态，同时把 MQTT/Modbus 全部挡在协议层之外。
+
+**仍存在的一处全局符号**：热重载需要读同一个 `server.toml`，因此 `comm-opcua` 仍间接经过 `comm_config::load_config`——但它已被封装进 `OpcuaConnections::load`，协议层拿到的是纯 OPC UA 视图，读不到 `application`/`connections` 其他分支。
+
+**验证结果**
+
+| 检查 | 结果 |
+| --- | --- |
+| `cargo check --workspace` | 通过（无 error/warning） |
+| `cargo test -p comm-config -p comm-core -p comm-opcua` | 26 + 9 + comm-core 全通过 |
+| `cargo test -p opcua-server` | `reconnect` 16 项全过（含 browse/read/write/subscription/多 Server 共享 store/配置热重载/证书变更重启/crl）、`metrics` 1、`stress_1000` 1 |
+| `cargo fmt --all -- --check` / `clippy --all-targets` | 无差异、无警告 |
+| `grep AppConfig crates/comm-opcua/src` | 无残留 |
+
+**一处如实说明**：`run_client` 目前仍无调用点（`opcua-client` CLI 走 `ManagedConnection` + `run_managed_connection`），所以它的签名改动只有编译期覆盖，运行时路径由 `managed_connections_are_independent`、`server_restart_reconnects` 等用例间接保障。
+
+**本次未做**：拆 `server.rs`、改 `PointStore` 为 Trait、拆 `client_api.rs`。
+
+---
+
+## 九、已完成：步骤 A（comm-core 纯目录拆分）
+
+**目录（2026-11-05）**
+
+```
+crates/comm-core/src/
+├── lib.rs                    # 顶层 re-export 不变
+├── error.rs                  # 原样未动
+├── point/
+│   ├── mod.rs                # re-export；并 re-export event 以兼容旧路径
+│   └── model.rs              # PointValue / PointQuality / PointState / PointMetadata
+├── event/
+│   ├── mod.rs
+│   └── point_changed.rs      # PointEvent / RuntimeEvent
+└── store/
+    ├── mod.rs
+    └── memory.rs             # 原 store.rs 全文（仅 use 路径调整）
+```
+
+**API 兼容性**
+
+| 旧路径 | 现状 |
+| --- | --- |
+| `comm_core::{PointStore, PointState, PointValue, PointQuality, PointMetadata, PointError, PointEvent, RuntimeEvent}` | 全部保留（顶层 re-export） |
+| `comm_core::point::{PointValue, PointQuality, PointState, PointMetadata}` | 保留 |
+| `comm_core::point::{PointEvent, RuntimeEvent}` | 通过 `point/mod.rs` 的 re-export 保留 |
+| `comm_core::store::PointStore` | 保留（`store/mod.rs` re-export） |
+| `comm_core::error::PointError` | 不变 |
+
+**命名调整（唯一与示意结构不同的地方）**：`point/point.rs` 改名为 `point/model.rs`。原因：clippy `module_inception` 在 `-D warnings` 下会直接失败（`point/mod.rs` 内 `mod point;`），而 `model` 也正是你目标结构里的模块名。
+
+**验证结果**
+
+| 命令 | 结果 |
+| --- | --- |
+| `cargo fmt --all -- --check` | 通过（顺带修正了 C 阶段遗留的三处格式差异） |
+| `cargo check --workspace` | 通过 |
+| `cargo test -p comm-core` | 4 passed（register/read、type mismatch、duplicate、event） |
+| `cargo test --workspace` | **75 passed / 0 failed**（4 项 ignored 为需 asyncua 或手动压测） |
+| `cargo clippy --workspace --all-targets -- -D warnings` | 通过 |
+| `rg "comm_core::(Point|PointStore|PointState|PointValue)"` | 全部为顶层路径，无深度路径依赖 |
+
+**未做**：`identity::external`（留到下一阶段）、`PointStore` 改 Trait、`store/revision.rs` 切分、改动 `comm-opcua`。
+
+---
+
+## 十、已完成：`comm-core::identity::external`
+
+**新增两个类型（`crates/comm-core/src/identity/`）**
+
+```rust
+pub struct ExternalIdentity {          // 字段私有，只能经 new() 构造
+    endpoint: String,                  // opc.tcp://192.168.1.10:4840
+    namespace_uri: Option<String>,     // urn:example:plant；None = 不区分命名空间
+    identifier: String,                // 协议层规范形式，如 i=1001 / s=Temperature
+}
+
+pub struct RemotePointMapping {         // 本地点位 ↔ 外部节点，一对一
+    local_id: String,                  // DTSP 内部点位 ID
+    external: ExternalIdentity,
+}
+```
+
+**四条设计约定**
+
+1. **存 URI，不存 ns 索引**：索引是运行时下标，远端重启/重建地址空间后会漂移，连接后需重读 NamespaceArray。
+2. **`identifier` 的规范化交给协议层**：core 不知道 OPC UA 的 `i=/s=/g=/b=` 语义，只做 trim + 非空校验。这样 numeric 节点不会被 core 误解析。
+3. **`namespace_uri` 可为 `None`**：MQTT 等无命名空间概念的协议可复用同一类型（`identifier` 存 topic）。
+4. **`Eq + Hash`**：可直接作为 `HashMap<ExternalIdentity, String>` 键做"远端节点 → 本地点位"反查；`Display` 供日志输出（格式 `endpoint[uri]identifier`）。
+
+**不变量**：三段（endpoint / identifier 必填，namespace 选填）均 trim 后非空，否则 `PointError::InvalidValue`。
+
+**验证结果**
+
+| 命令 | 结果 |
+| --- | --- |
+| `cargo fmt --all -- --check` | 通过 |
+| `cargo check --workspace` | 通过 |
+| `cargo test -p comm-core` | 9 passed（新增 5 项：空值拒绝、trim 与不存索引、namespace 可选、Hash 反查、映射两侧） |
+| `cargo test --workspace` | **80 passed / 0 failed** |
+| `cargo clippy --workspace --all-targets -- -D warnings` | 通过 |
+
+**未做**：`comm-opcua` 侧的 `client::node_mapping`（把 `ua::NodeId` 转成 `ExternalIdentity.identifier`）、订阅回调接入、`PointStore` 集成。
+
+---
+
+## 十一、已完成：`comm-opcua::node_mapping`
+
+**位置**：`crates/comm-opcua/src/node_mapping.rs`（平铺文件，待 `client_api.rs` 拆分时并入 `client/`）。
+
+**三层职责**
+
+```
+ua::NodeId ──identifier_of()──▶ String("i=1001" / "s=Temperature" / "g=uuid" / "b=hex")
+                             │
+                    NodeMapper（绑定 endpoint + namespace_uri + 运行时 index）
+                             ▼
+                    ExternalIdentity（comm-core）
+                             │
+                    NodeMapping（双向索引）
+                             ▼
+              local_for(external) → 本地点位 ID（订阅回调用）
+```
+
+**identifier 规范形式**（与 UA 文本格式一致，bytes 改 hex 便于排障）
+
+| NodeId 类型 | identifier | 取法 |
+| --- | --- | --- |
+| Numeric | `i=1001` | `as_numeric()` |
+| String | `s=Temperature` | `as_string()` → `ua::String::as_str()` |
+| Guid | `g=12345678-9abc-def0-0102-030405060708` | `as_guid()` → `data1..data4()` 手动拼 UUID 文本（不依赖 `uuid` feature） |
+| ByteString | `b=0aff` | `as_byte_string()` → `as_bytes()` 逐字节 hex |
+
+**为什么不用 `NodeId::to_string()`**：它走 `UA_NodeId_print`，ns≠0 时会带 `ns=N;` 前缀，且字符串标识符内含 `;` 时无法可靠切分。按类型分支取原始值再拼，格式可控、无歧义。
+
+**`NodeMapper`**：绑定会话级 `namespace_index`，`identity()` 先校验 `node_id.namespace_index() == self.namespace_index`，防止把 ns=0 的标准节点误映射成业务点位；索引来自连接后 NamespaceArray 解析，**不应跨会话复用**。
+
+**`NodeMapping`**：双向 HashMap，`insert()` 拒绝两类冲突——同一本地点位映射到两个远端节点、同一远端节点映射到两个本地点位（否则订阅回调不知该写哪个点位）；冲突被拒时不改动已有内容。
+
+**边界**：本模块不发起网络请求、不写 `PointStore`，只做换算与查表。
+
+**验证结果**
+
+| 命令 | 结果 |
+| --- | --- |
+| `cargo test -p comm-opcua` | 32 passed（新增 6 项） |
+| `cargo test --workspace` | **86 passed / 0 failed** |
+| `cargo check --workspace` / `cargo clippy -D warnings` / `cargo fmt --check` | 全部通过 |
+
+**未做**：把 `NodeMapping` 接入 `client_api` 的订阅回调、browse 结果自动建表、连接后读 NamespaceArray 拿 index。
+
+
+
+
