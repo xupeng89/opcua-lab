@@ -374,6 +374,57 @@ ua::NodeId ──identifier_of()──▶ String("i=1001" / "s=Temperature" / "g
 
 **未做**：把 `NodeMapping` 接入 `client_api` 的订阅回调、browse 结果自动建表、连接后读 NamespaceArray 拿 index。
 
+---
+
+## 十二、已完成：`client_api.rs` 拆分（679 → 7 个文件）
+
+**目录（2026-11-05）**
+
+```
+crates/comm-opcua/src/
+├── client/
+│   ├── mod.rs          # 26 行  模块声明 + re-export
+│   ├── connection.rs   #  66 行  connect_checked / build_secure_client / resolve_namespace
+│   ├── attributes.rs   #  60 行  read_data_type / access_level / user_access_level / value_rank
+│   ├── browse.rs       # 190 行  BrowseNode / browse_objects / browse_tree / browse_all / collect_variables
+│   ├── read.rs         #  50 行  BatchReadItem / read_values / read_typed_value
+│   ├── write.rs        #  66 行  BatchWriteItem / write_values / write_typed_value
+│   ├── subscription.rs # 194 行  PointUpdate / SubscriptionOptions / SubscriptionSession
+│   └── run.rs          # 213 行  原 client.rs 全文（run_client + 会话与心跳）
+├── common/
+│   ├── mod.rs          #   3 行
+│   └── conversion.rs   # 112 行  status_to_quality / variant_to_string / parse_write_variant / data_type_name / ua_datetime_to_systemtime
+└── client_api.rs       #  14 行  兼容薄壳，仅 re-export
+```
+
+**零破坏做法**：`client_api.rs` 保留成薄壳 `pub use crate::client::{...}` + `pub use crate::common::conversion::{...}`。
+它被 8 处外部调用（`managed.rs`、`comm-tui/runtime.rs`、`comm-tui/tree.rs`、`opcua-client`、两个 TUI、`opcua-server/tests/{reconnect,metrics,fault,interop,stress,common}`）引用，薄壳让这些路径全部照旧，未改任何外部文件。
+
+**`conversion` 为什么落 `common`**：它原本只服务 Client，Server 侧（`data_source`）复用不了。现在放到两侧共用的位置，后续 Server 侧可直接换用同一套转换，避免"数据方向不对称"和语义漂移造成的两套实现。
+
+**两处 import 细节（编译期才发现）**：`ua::WriteValue::init()` / `ua::WriteRequest::init()` 由 `open62541::DataType` trait 提供，因此 `write.rs` 需要 `use open62541::DataType as _;`；而 `attributes.rs` 与 `conversion.rs` 反而不需要该 trait 导入，多写会触发 unused import。
+
+**行数变化**
+
+| 文件 | 拆分前 | 拆分后 |
+| --- | --- | --- |
+| `client_api.rs` | 679 | 14（薄壳） |
+| `client.rs` | 211 | 0（→ `client/run.rs` 213） |
+| 最大单文件 | 679 | `server.rs` 1068（**本次未动**） |
+
+**验证结果**
+
+| 命令 | 结果 |
+| --- | --- |
+| `cargo check --workspace` | 通过 |
+| `cargo test -p comm-opcua` | 32 passed（两项原 client_api 单测随代码迁入 `subscription.rs` / `conversion.rs`） |
+| `cargo test --workspace` | **86 passed / 0 failed**，18 个 test target 全 ok（含 reconnect / metrics / fault / stress / interop 集成测试真正起 Server 走 `client_api::*`） |
+| `cargo clippy --workspace --all-targets -- -D warnings` | 通过 |
+| `cargo fmt --all -- --check` | 通过 |
+
+**未做**：`server.rs`（1068 行）拆分、`NodeMapping` 接线、`common::model` 抽 `BrowseNode`/`PointUpdate`。
+
+
 
 
 

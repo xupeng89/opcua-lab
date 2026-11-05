@@ -1,0 +1,190 @@
+//! 地址空间浏览与点位发现。
+
+use anyhow::{Context, Result};
+use open62541::{AsyncClient, ua};
+use std::collections::{HashMap, HashSet};
+
+use crate::client::attributes::{
+    read_access_level, read_data_type, read_user_access_level, read_value_rank,
+};
+
+/// 浏览树中的一个节点；与 `data_source`/TUI 共享的数据结构。
+#[derive(Debug, Clone)]
+pub struct BrowseNode {
+    pub node_id: ua::NodeId,
+    pub browse_name: String,
+    pub node_class: ua::NodeClass,
+    pub data_type: Option<ua::NodeId>,
+    pub children: Vec<BrowseNode>,
+    pub access_level: Option<u8>,
+    pub user_access_level: Option<u8>,
+    pub value_rank: Option<i32>,
+}
+
+/// 递归发现 ObjectsFolder 下本命名空间内所有可读变量。
+///
+/// 返回「层级路径 → NodeId」，例如 `Plant.Line1.Temperature`；
+/// 路径保证不同分支的同名点位不会互相覆盖。
+pub async fn browse_objects(client: &AsyncClient, ns: u16) -> Result<HashMap<String, ua::NodeId>> {
+    // 服务端业务对象层级上限按配置校验保证无环，这里用深度上限防御异常 Server。
+    let tree = browse_tree(client, ua::NodeId::numeric(0, 85), ns, 10).await?;
+    let mut discovered = HashMap::new();
+    collect_variables(&tree, ns, "", &mut discovered);
+    Ok(discovered)
+}
+
+fn collect_variables(
+    nodes: &[BrowseNode],
+    ns: u16,
+    prefix: &str,
+    discovered: &mut HashMap<String, ua::NodeId>,
+) {
+    let namespace_prefix = format!("{ns}:");
+
+    for node in nodes {
+        let name = node
+            .browse_name
+            .strip_prefix(&namespace_prefix)
+            .unwrap_or(&node.browse_name);
+        let path = if prefix.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{prefix}.{name}")
+        };
+
+        if node.node_class == ua::NodeClass::VARIABLE {
+            // 过滤当前用户不可读的节点：否则订阅会因 BadUserAccessDenied 整体失败。
+            if node
+                .user_access_level
+                .is_some_and(|level| level & 0x01 != 0)
+            {
+                discovered.insert(path, node.node_id.clone());
+            }
+        } else {
+            collect_variables(&node.children, ns, &path, discovered);
+        }
+    }
+}
+
+async fn browse_all(
+    client: &AsyncClient,
+    node_id: &ua::NodeId,
+) -> Result<Vec<ua::ReferenceDescription>> {
+    let description = ua::BrowseDescription::default().with_node_id(node_id);
+
+    let (mut references, mut continuation_point) = client.browse(&description).await?;
+
+    while let Some(point) = continuation_point {
+        let mut results = client.browse_next(&[point]).await?;
+
+        let result = results.pop().context("BrowseNext 没有返回结果")?;
+
+        let (next_references, next_point) = result?;
+
+        references.extend(next_references);
+        continuation_point = next_point;
+    }
+
+    Ok(references)
+}
+
+pub async fn browse_tree(
+    client: &AsyncClient,
+    root: ua::NodeId,
+    namespace_index: u16,
+    max_depth: usize,
+) -> Result<Vec<BrowseNode>> {
+    // 保存待处理节点及其在树中的路径
+    let mut stack = vec![(root, Vec::<usize>::new(), 0usize)];
+    let mut roots = Vec::<BrowseNode>::new();
+    let mut visited = HashSet::new();
+
+    while let Some((node_id, parent_path, depth)) = stack.pop() {
+        if !visited.insert(node_id.clone()) {
+            continue;
+        }
+
+        if depth >= max_depth {
+            continue;
+        }
+
+        let references = browse_all(client, &node_id).await?;
+
+        // 找到当前父节点对应的 children
+        let mut children = &mut roots;
+
+        for &index in &parent_path {
+            children = &mut children[index].children;
+        }
+
+        let mut pending = Vec::new();
+
+        for reference in references {
+            let expanded = reference.node_id();
+
+            if expanded.server_index() != 0 || !expanded.namespace_uri().is_null() {
+                continue;
+            }
+
+            let child_id = expanded.node_id().clone();
+
+            if child_id.namespace_index() != namespace_index {
+                continue;
+            }
+
+            // 诊断子树通过固定 NodeId 读取，不进入业务点位发现/订阅。
+            if child_id == ua::NodeId::string(namespace_index, crate::DIAGNOSTICS_OBJECT_ID) {
+                continue;
+            }
+
+            let node_class = reference.node_class().clone();
+
+            let index = children.len();
+
+            let data_type = if node_class == ua::NodeClass::VARIABLE {
+                Some(read_data_type(client, &child_id).await?)
+            } else {
+                None
+            };
+
+            let access_level = if node_class == ua::NodeClass::VARIABLE {
+                Some(read_access_level(client, &child_id).await?)
+            } else {
+                None
+            };
+            let user_access_level = if node_class == ua::NodeClass::VARIABLE {
+                Some(read_user_access_level(client, &child_id).await?)
+            } else {
+                None
+            };
+
+            let value_rank = if node_class == ua::NodeClass::VARIABLE {
+                Some(read_value_rank(client, &child_id).await?)
+            } else {
+                None
+            };
+            children.push(BrowseNode {
+                node_id: child_id.clone(),
+                browse_name: reference.browse_name().to_string(),
+                node_class: node_class.clone(),
+                data_type,
+                children: Vec::new(),
+                access_level,
+                user_access_level,
+                value_rank,
+            });
+
+            if node_class == ua::NodeClass::OBJECT {
+                let mut path = parent_path.clone();
+                path.push(index);
+
+                pending.push((child_id, path, depth + 1));
+            }
+        }
+
+        // 反向压栈，保持遍历顺序
+        stack.extend(pending.into_iter().rev());
+    }
+
+    Ok(roots)
+}

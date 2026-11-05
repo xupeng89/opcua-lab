@@ -1,17 +1,18 @@
+//! 客户端生命周期：连接 → 初始化会话 → 心跳/订阅保活 → 异常退避重连。
+
 use anyhow::{Context, Result};
 use comm_config::{OpcuaConnections, PointsConfig};
-
-use crate::client_api::{
-    PointUpdate, SubscriptionOptions, SubscriptionSession, browse_objects, connect_checked,
-    resolve_namespace,
-};
-use crate::reliability::{ConnectionStateMachine, ReliabilitySettings, RetryPolicy};
-use crate::security::SecuritySettings;
 use open62541::{AsyncClient, ua};
 use std::collections::HashMap;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::task::LocalSet;
+
+use crate::client::browse::browse_objects;
+use crate::client::connection::{connect_checked, resolve_namespace};
+use crate::client::subscription::{PointUpdate, SubscriptionOptions, SubscriptionSession};
+use crate::reliability::{ConnectionStateMachine, ReliabilitySettings, RetryPolicy};
+use crate::security::SecuritySettings;
 
 const TARGET_NAMESPACE_URI: &str = "urn:dtsp:opcua:lab";
 
