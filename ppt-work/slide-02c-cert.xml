@@ -1,0 +1,210 @@
+<slide>
+  <style>
+    <fill>
+      <fillColor color="rgba(255, 255, 255, 1)"/>
+    </fill>
+  </style>
+  <data>
+    <shape type="text" topLeftX="60" topLeftY="26" width="500" height="20">
+      <content textType="caption" fontSize="12" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)">
+        <p>OPC UA 工程使用 · 02 · 步骤 03</p>
+      </content>
+    </shape>
+    <shape type="text" topLeftX="60" topLeftY="50" width="840" height="42">
+      <content fontSize="28" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="true">
+        <p>证书信任：首次连接必须人工过一道</p>
+      </content>
+    </shape>
+    <shape type="text" topLeftX="60" topLeftY="94" width="840" height="22">
+      <content fontSize="13" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)">
+        <p>rejected 不是报错，是协议栈在等你把证书挪进 certs；信任是双向的，各走过一次</p>
+      </content>
+    </shape>
+
+    <shape type="rect" topLeftX="60" topLeftY="136" width="160" height="112" presetHandlers="8">
+      <fill>
+        <fillColor color="rgba(240, 245, 252, 1)"/>
+      </fill>
+      <content fontSize="16" fontFamily="思源黑体" color="rgba(31, 35, 41, 1)"/>
+    </shape>
+    <shape type="text" topLeftX="72" topLeftY="148" width="40" height="18">
+      <content fontSize="10" fontFamily="思源黑体" color="rgba(0, 48, 135, 1)" bold="true">
+        <p>01</p>
+      </content>
+    </shape>
+    <shape type="text" topLeftX="72" topLeftY="168" width="136" height="18">
+      <content fontSize="11" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="true" wrap="false">
+        <p>出示证书</p>
+      </content>
+    </shape>
+    <shape type="text" topLeftX="72" topLeftY="192" width="136" height="48">
+      <content fontSize="9" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" lineSpacing="multiple:1.25">
+        <p>客户端建安全通道，同时把 Client.der 交给服务端</p>
+      </content>
+    </shape>
+
+    <shape type="rect" topLeftX="230" topLeftY="136" width="160" height="112" presetHandlers="8">
+      <fill>
+        <fillColor color="rgba(240, 245, 252, 1)"/>
+      </fill>
+      <content fontSize="16" fontFamily="思源黑体" color="rgba(31, 35, 41, 1)"/>
+    </shape>
+    <shape type="text" topLeftX="242" topLeftY="148" width="40" height="18">
+      <content fontSize="10" fontFamily="思源黑体" color="rgba(0, 48, 135, 1)" bold="true">
+        <p>02</p>
+      </content>
+    </shape>
+    <shape type="text" topLeftX="242" topLeftY="168" width="136" height="18">
+      <content fontSize="11" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="true" wrap="false">
+        <p>服务端拒绝</p>
+      </content>
+    </shape>
+    <shape type="text" topLeftX="242" topLeftY="192" width="136" height="48">
+      <content fontSize="9" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" lineSpacing="multiple:1.25">
+        <p>不在信任表：返回 BadCertificateUntrusted，证书落进 rejected</p>
+      </content>
+    </shape>
+
+    <shape type="rect" topLeftX="400" topLeftY="136" width="160" height="112" presetHandlers="8">
+      <fill>
+        <fillColor color="rgba(255, 237, 213, 1)"/>
+      </fill>
+      <content fontSize="16" fontFamily="思源黑体" color="rgba(31, 35, 41, 1)"/>
+    </shape>
+    <shape type="text" topLeftX="412" topLeftY="148" width="40" height="18">
+      <content fontSize="10" fontFamily="思源黑体" color="rgba(180, 83, 9, 1)" bold="true">
+        <p>03</p>
+      </content>
+    </shape>
+    <shape type="text" topLeftX="412" topLeftY="168" width="136" height="18">
+      <content fontSize="11" fontFamily="思源黑体" color="rgba(120, 63, 4, 1)" bold="true" wrap="false">
+        <p>人工挪证书</p>
+      </content>
+    </shape>
+    <shape type="text" topLeftX="412" topLeftY="192" width="136" height="48">
+      <content fontSize="9" fontFamily="思源黑体" color="rgba(120, 63, 4, 1)" lineSpacing="multiple:1.25">
+        <p>把 rejected 里的文件挪到 certs；这一步协议替你做不了</p>
+      </content>
+    </shape>
+
+    <shape type="rect" topLeftX="570" topLeftY="136" width="160" height="112" presetHandlers="8">
+      <fill>
+        <fillColor color="rgba(240, 245, 252, 1)"/>
+      </fill>
+      <content fontSize="16" fontFamily="思源黑体" color="rgba(31, 35, 41, 1)"/>
+    </shape>
+    <shape type="text" topLeftX="582" topLeftY="148" width="40" height="18">
+      <content fontSize="10" fontFamily="思源黑体" color="rgba(0, 48, 135, 1)" bold="true">
+        <p>04</p>
+      </content>
+    </shape>
+    <shape type="text" topLeftX="582" topLeftY="168" width="136" height="18">
+      <content fontSize="11" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="true" wrap="false">
+        <p>反向再走一遍</p>
+      </content>
+    </shape>
+    <shape type="text" topLeftX="582" topLeftY="192" width="136" height="48">
+      <content fontSize="9" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" lineSpacing="multiple:1.25">
+        <p>服务端回送 Server.der，客户端同样校验、同样要信任</p>
+      </content>
+    </shape>
+
+    <shape type="rect" topLeftX="740" topLeftY="136" width="160" height="112" presetHandlers="8">
+      <fill>
+        <fillColor color="rgba(212, 229, 247, 1)"/>
+      </fill>
+      <content fontSize="16" fontFamily="思源黑体" color="rgba(31, 35, 41, 1)"/>
+    </shape>
+    <shape type="text" topLeftX="752" topLeftY="148" width="40" height="18">
+      <content fontSize="10" fontFamily="思源黑体" color="rgba(0, 48, 135, 1)" bold="true">
+        <p>05</p>
+      </content>
+    </shape>
+    <shape type="text" topLeftX="752" topLeftY="168" width="136" height="18">
+      <content fontSize="11" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="true" wrap="false">
+        <p>通道可用</p>
+      </content>
+    </shape>
+    <shape type="text" topLeftX="752" topLeftY="192" width="136" height="48">
+      <content fontSize="9" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" lineSpacing="multiple:1.25">
+        <p>双向都信任，安全通道建成，才谈得上下一步的会话</p>
+      </content>
+    </shape>
+
+    <shape type="rect" topLeftX="60" topLeftY="266" width="266" height="112" presetHandlers="8">
+      <fill>
+        <fillColor color="rgba(240, 245, 252, 1)"/>
+      </fill>
+      <content fontSize="16" fontFamily="思源黑体" color="rgba(31, 35, 41, 1)"/>
+    </shape>
+    <shape type="text" topLeftX="76" topLeftY="280" width="200" height="20">
+      <content fontSize="12" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="true" wrap="false">
+        <p>certs</p>
+      </content>
+    </shape>
+    <shape type="text" topLeftX="76" topLeftY="304" width="236" height="60">
+      <content fontSize="10" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" lineSpacing="multiple:1.25">
+        <p>已信任的对端证书目录。只放你核对过身份的那几张，不要整目录倒进去</p>
+      </content>
+    </shape>
+
+    <shape type="rect" topLeftX="337" topLeftY="266" width="266" height="112" presetHandlers="8">
+      <fill>
+        <fillColor color="rgba(240, 245, 252, 1)"/>
+      </fill>
+      <content fontSize="16" fontFamily="思源黑体" color="rgba(31, 35, 41, 1)"/>
+    </shape>
+    <shape type="text" topLeftX="353" topLeftY="280" width="200" height="20">
+      <content fontSize="12" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="true" wrap="false">
+        <p>private</p>
+      </content>
+    </shape>
+    <shape type="text" topLeftX="353" topLeftY="304" width="236" height="60">
+      <content fontSize="10" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" lineSpacing="multiple:1.25">
+        <p>自己的私钥。权限收紧、不进仓库、不随配置分发，泄露等于身份被盗用</p>
+      </content>
+    </shape>
+
+    <shape type="rect" topLeftX="614" topLeftY="266" width="266" height="112" presetHandlers="8">
+      <fill>
+        <fillColor color="rgba(240, 245, 252, 1)"/>
+      </fill>
+      <content fontSize="16" fontFamily="思源黑体" color="rgba(31, 35, 41, 1)"/>
+    </shape>
+    <shape type="text" topLeftX="630" topLeftY="280" width="200" height="20">
+      <content fontSize="12" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="true" wrap="false">
+        <p>rejected</p>
+      </content>
+    </shape>
+    <shape type="text" topLeftX="630" topLeftY="304" width="236" height="60">
+      <content fontSize="10" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" lineSpacing="multiple:1.25">
+        <p>拒收等待区。协议栈自动落盘，它只是中转站，不是终点，也不该长期堆积</p>
+      </content>
+    </shape>
+
+    <shape type="rect" topLeftX="60" topLeftY="392" width="840" height="36" presetHandlers="8">
+      <fill>
+        <fillColor color="rgba(255, 237, 213, 1)"/>
+      </fill>
+      <content fontSize="12" fontFamily="思源黑体" color="rgba(120, 63, 4, 1)"/>
+    </shape>
+    <shape type="text" topLeftX="78" topLeftY="401" width="800" height="20">
+      <content fontSize="11" fontFamily="思源黑体" color="rgba(120, 63, 4, 1)">
+        <p>accept_all 是"跳过校验"的开关，不是"解决问题"的方案：开着它等于放弃了 UA 的安全模型，只留给一次性联调</p>
+      </content>
+    </shape>
+
+    <shape type="text" topLeftX="60" topLeftY="442" width="840" height="24">
+      <content fontSize="12" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)">
+        <p>结论：证书信任是双向的 —— 你信任它，它也要信任你；只做单向，连接照样建不起来。</p>
+      </content>
+    </shape>
+  </data>
+  <note>
+    <content>
+      <p>第一次连接大概率会失败，这是正常的，不是配置写错了。</p>
+      <p>服务端收到你的证书，不认识，就丢进 rejected 目录并拒绝你；你把这文件挪到 certs，等于告诉服务端"这个客户端我认"。</p>
+      <p>反过来客户端也要信任服务端，两边各走一次，通道才建得起来。这一步是全流程里唯一必须人工介入的地方。</p>
+    </content>
+  </note>
+</slide>

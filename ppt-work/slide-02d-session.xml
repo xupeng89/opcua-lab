@@ -1,0 +1,138 @@
+<slide>
+  <style>
+    <fill>
+      <fillColor color="rgba(255, 255, 255, 1)"/>
+    </fill>
+  </style>
+  <data>
+    <shape type="text" topLeftX="60" topLeftY="26" width="500" height="20">
+      <content textType="caption" fontSize="12" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)">
+        <p>OPC UA 工程使用 · 02 · 步骤 04</p>
+      </content>
+    </shape>
+    <shape type="text" topLeftX="60" topLeftY="50" width="840" height="42">
+      <content fontSize="28" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="true">
+        <p>会话：连得上不等于能用，签完到才算</p>
+      </content>
+    </shape>
+    <shape type="text" topLeftX="60" topLeftY="94" width="840" height="22">
+      <content fontSize="13" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)">
+        <p>安全通道建好后，还要 CreateSession 拿令牌、ActivateSession 换身份</p>
+      </content>
+    </shape>
+
+    <shape type="rect" topLeftX="60" topLeftY="136" width="480" height="110" presetHandlers="8">
+      <fill>
+        <fillColor color="rgba(240, 245, 252, 1)"/>
+      </fill>
+      <content fontSize="16" fontFamily="思源黑体" color="rgba(31, 35, 41, 1)"/>
+    </shape>
+    <shape type="text" topLeftX="78" topLeftY="150" width="60" height="20">
+      <content fontSize="11" fontFamily="思源黑体" color="rgba(0, 48, 135, 1)" bold="true">
+        <p>第一步</p>
+      </content>
+    </shape>
+    <shape type="text" topLeftX="78" topLeftY="172" width="440" height="20">
+      <content fontSize="13" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="true" wrap="false">
+        <p>CreateSession：开一个逻辑会话</p>
+      </content>
+    </shape>
+    <shape type="text" topLeftX="78" topLeftY="198" width="444" height="36">
+      <content fontSize="10" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" lineSpacing="multiple:1.25">
+        <p>提交 application URI、期望超时、客户端证书；服务端返回 SessionId 与 AuthenticationToken，并回一个 ActualSessionTimeout</p>
+      </content>
+    </shape>
+
+    <shape type="rect" topLeftX="60" topLeftY="258" width="480" height="110" presetHandlers="8">
+      <fill>
+        <fillColor color="rgba(212, 229, 247, 1)"/>
+      </fill>
+      <content fontSize="16" fontFamily="思源黑体" color="rgba(31, 35, 41, 1)"/>
+    </shape>
+    <shape type="text" topLeftX="78" topLeftY="272" width="60" height="20">
+      <content fontSize="11" fontFamily="思源黑体" color="rgba(0, 48, 135, 1)" bold="true">
+        <p>第二步</p>
+      </content>
+    </shape>
+    <shape type="text" topLeftX="78" topLeftY="294" width="440" height="20">
+      <content fontSize="13" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="true" wrap="false">
+        <p>ActivateSession：这一步才决定你能读什么</p>
+      </content>
+    </shape>
+    <shape type="text" topLeftX="78" topLeftY="320" width="444" height="36">
+      <content fontSize="10" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" lineSpacing="multiple:1.25">
+        <p>提交用户令牌：匿名、用户名密码、或证书。身份在这里绑定，角色与读写权限也从这里开始生效</p>
+      </content>
+    </shape>
+
+    <shape type="rect" topLeftX="570" topLeftY="136" width="330" height="232" presetHandlers="8">
+      <fill>
+        <fillColor color="rgba(212, 229, 247, 1)"/>
+      </fill>
+      <content fontSize="16" fontFamily="思源黑体" color="rgba(31, 35, 41, 1)"/>
+    </shape>
+    <shape type="text" topLeftX="590" topLeftY="152" width="290" height="22">
+      <content fontSize="12" fontFamily="思源黑体" color="rgba(0, 48, 135, 1)" bold="true" wrap="false">
+        <p>会话的三个死法</p>
+      </content>
+    </shape>
+    <line startX="590" startY="180" endX="880" endY="180">
+      <border color="rgba(255, 255, 255, 1)" width="1"/>
+    </line>
+    <shape type="text" topLeftX="590" topLeftY="192" width="290" height="18">
+      <content fontSize="10" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="true" wrap="false">
+        <p>1　会话超时</p>
+      </content>
+    </shape>
+    <shape type="text" topLeftX="590" topLeftY="210" width="290" height="34">
+      <content fontSize="9" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" lineSpacing="multiple:1.25">
+        <p>服务端到点直接回收，客户端手里的令牌当场作废</p>
+      </content>
+    </shape>
+    <shape type="text" topLeftX="590" topLeftY="252" width="290" height="18">
+      <content fontSize="10" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="true" wrap="false">
+        <p>2　TCP 半开</p>
+      </content>
+    </shape>
+    <shape type="text" topLeftX="590" topLeftY="270" width="290" height="34">
+      <content fontSize="9" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" lineSpacing="multiple:1.25">
+        <p>对端进程没了但网络还在，socket 不报错，请求石沉大海</p>
+      </content>
+    </shape>
+    <shape type="text" topLeftX="590" topLeftY="312" width="290" height="18">
+      <content fontSize="10" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="true" wrap="false">
+        <p>3　订阅静默</p>
+      </content>
+    </shape>
+    <shape type="text" topLeftX="590" topLeftY="330" width="290" height="34">
+      <content fontSize="9" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" lineSpacing="multiple:1.25">
+        <p>链路断了订阅不抛错，只是不再推数据，看起来像"没变化"</p>
+      </content>
+    </shape>
+
+    <shape type="rect" topLeftX="60" topLeftY="390" width="840" height="42" presetHandlers="8">
+      <fill>
+        <fillColor color="rgba(0, 48, 135, 1)"/>
+      </fill>
+      <content fontSize="12" fontFamily="思源黑体" color="rgba(255, 255, 255, 1)"/>
+    </shape>
+    <shape type="text" topLeftX="78" topLeftY="400" width="800" height="22">
+      <content fontSize="11" fontFamily="思源黑体" color="rgba(255, 255, 255, 1)">
+        <p>本工程：connect_timeout 5 s ｜ heartbeat_interval 3 s ｜ heartbeat_timeout 2 s ｜ 连续失败 2 次判定会话丢失</p>
+      </content>
+    </shape>
+
+    <shape type="text" topLeftX="60" topLeftY="446" width="840" height="26">
+      <content fontSize="12" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)">
+        <p>判活要独立于业务数据：心跳读标准节点 i=2255，跟"有没有新值"无关。</p>
+      </content>
+    </shape>
+  </data>
+  <note>
+    <content>
+      <p>建会话是两步：先 CreateSession 拿一张临时通行证，再 ActivateSession 用它换取真实身份。</p>
+      <p>很多故障不是连不上，而是"以为还连着"：会话被服务端按超时回收了，客户端却还在等数据。</p>
+      <p>所以判活必须自己做，不能靠业务数据有没有到——没数据可能只是工况稳定，也可能是链路已经断了。</p>
+    </content>
+  </note>
+</slide>

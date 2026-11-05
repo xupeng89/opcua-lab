@@ -1,0 +1,167 @@
+<slide>
+  <style>
+    <fill>
+      <fillColor color="rgba(255, 255, 255, 1)"/>
+    </fill>
+  </style>
+  <data>
+    <shape type="text" topLeftX="60" topLeftY="26" width="500" height="20">
+      <content textType="caption" fontSize="12" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)">
+        <p>OPC UA 工程使用 · 02 · 步骤 06</p>
+      </content>
+    </shape>
+    <shape type="text" topLeftX="60" topLeftY="50" width="840" height="42">
+      <content fontSize="28" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="true">
+        <p>四种通讯方式：判据是采样间隔，不是数据量</p>
+      </content>
+    </shape>
+    <shape type="text" topLeftX="60" topLeftY="94" width="840" height="22">
+      <content fontSize="13" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)">
+        <p>同一个点，选错通信方式会白烧服务端与带宽；先定频率，再定接口</p>
+      </content>
+    </shape>
+
+    <shape type="text" topLeftX="76" topLeftY="120" width="150" height="16">
+      <content fontSize="10" fontFamily="思源黑体" color="rgba(120, 130, 145, 1)" bold="true" wrap="false">
+        <p>方式</p>
+      </content>
+    </shape>
+    <shape type="text" topLeftX="236" topLeftY="120" width="240" height="16">
+      <content fontSize="10" fontFamily="思源黑体" color="rgba(120, 130, 145, 1)" bold="true" wrap="false">
+        <p>适用场景</p>
+      </content>
+    </shape>
+    <shape type="text" topLeftX="486" topLeftY="120" width="390" height="16">
+      <content fontSize="10" fontFamily="思源黑体" color="rgba(120, 130, 145, 1)" bold="true" wrap="false">
+        <p>代价与判据</p>
+      </content>
+    </shape>
+
+    <shape type="rect" topLeftX="60" topLeftY="142" width="840" height="66" presetHandlers="8">
+      <fill>
+        <fillColor color="rgba(240, 245, 252, 1)"/>
+      </fill>
+      <content fontSize="16" fontFamily="思源黑体" color="rgba(31, 35, 41, 1)"/>
+    </shape>
+    <shape type="text" topLeftX="76" topLeftY="154" width="150" height="20">
+      <content fontSize="12" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="true" wrap="false">
+        <p>单点读</p>
+      </content>
+    </shape>
+    <shape type="text" topLeftX="76" topLeftY="176" width="150" height="18">
+      <content fontSize="9" fontFamily="思源黑体" color="rgba(0, 48, 135, 1)" wrap="false">
+        <p>Read</p>
+      </content>
+    </shape>
+    <shape type="text" topLeftX="236" topLeftY="152" width="240" height="46">
+      <content fontSize="9" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" lineSpacing="multiple:1.2">
+        <p>调试、低频查询、一次性取值</p>
+      </content>
+    </shape>
+    <shape type="text" topLeftX="486" topLeftY="152" width="390" height="46">
+      <content fontSize="9" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" lineSpacing="multiple:1.2">
+        <p>一次一个往返。点位数少、取数不频繁时最省事</p>
+      </content>
+    </shape>
+
+    <shape type="rect" topLeftX="60" topLeftY="216" width="840" height="66" presetHandlers="8">
+      <fill>
+        <fillColor color="rgba(255, 255, 255, 1)"/>
+      </fill>
+      <content fontSize="16" fontFamily="思源黑体" color="rgba(31, 35, 41, 1)"/>
+    </shape>
+    <shape type="text" topLeftX="76" topLeftY="228" width="150" height="20">
+      <content fontSize="12" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="true" wrap="false">
+        <p>批量读写</p>
+      </content>
+    </shape>
+    <shape type="text" topLeftX="76" topLeftY="250" width="150" height="18">
+      <content fontSize="9" fontFamily="思源黑体" color="rgba(0, 48, 135, 1)" wrap="false">
+        <p>Read + Write</p>
+      </content>
+    </shape>
+    <shape type="text" topLeftX="236" topLeftY="226" width="240" height="46">
+      <content fontSize="9" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" lineSpacing="multiple:1.2">
+        <p>低频轮询一批点、下发设定值</p>
+      </content>
+    </shape>
+    <shape type="text" topLeftX="486" topLeftY="226" width="390" height="46">
+      <content fontSize="9" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" lineSpacing="multiple:1.2">
+        <p>一个往返取 N 个值，比循环单点快一个量级；注意服务端有单次请求数量上限</p>
+      </content>
+    </shape>
+
+    <shape type="rect" topLeftX="60" topLeftY="290" width="840" height="66" presetHandlers="8">
+      <fill>
+        <fillColor color="rgba(212, 229, 247, 1)"/>
+      </fill>
+      <content fontSize="16" fontFamily="思源黑体" color="rgba(31, 35, 41, 1)"/>
+    </shape>
+    <shape type="text" topLeftX="76" topLeftY="302" width="150" height="20">
+      <content fontSize="12" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="true" wrap="false">
+        <p>订阅</p>
+      </content>
+    </shape>
+    <shape type="text" topLeftX="76" topLeftY="324" width="150" height="18">
+      <content fontSize="9" fontFamily="思源黑体" color="rgba(0, 48, 135, 1)" wrap="false">
+        <p>Subscription</p>
+      </content>
+    </shape>
+    <shape type="text" topLeftX="236" topLeftY="300" width="240" height="46">
+      <content fontSize="9" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" lineSpacing="multiple:1.2">
+        <p>高频取数、需要"变化即通知"</p>
+      </content>
+    </shape>
+    <shape type="text" topLeftX="486" topLeftY="300" width="390" height="46">
+      <content fontSize="9" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" lineSpacing="multiple:1.2">
+        <p>服务端持续采样，代价最高；采样间隔低于 1 s 才值得，且要调好发布间隔与队列深度</p>
+      </content>
+    </shape>
+
+    <shape type="rect" topLeftX="60" topLeftY="364" width="840" height="66" presetHandlers="8">
+      <fill>
+        <fillColor color="rgba(255, 255, 255, 1)"/>
+      </fill>
+      <content fontSize="16" fontFamily="思源黑体" color="rgba(31, 35, 41, 1)"/>
+    </shape>
+    <shape type="text" topLeftX="76" topLeftY="376" width="150" height="20">
+      <content fontSize="12" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="true" wrap="false">
+        <p>方法调用</p>
+      </content>
+    </shape>
+    <shape type="text" topLeftX="76" topLeftY="398" width="150" height="18">
+      <content fontSize="9" fontFamily="思源黑体" color="rgba(0, 48, 135, 1)" wrap="false">
+        <p>Call</p>
+      </content>
+    </shape>
+    <shape type="text" topLeftX="236" topLeftY="374" width="240" height="46">
+      <content fontSize="9" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" lineSpacing="multiple:1.2">
+        <p>离散业务动作：配方切换、批次下装</p>
+      </content>
+    </shape>
+    <shape type="text" topLeftX="486" topLeftY="374" width="390" height="46">
+      <content fontSize="9" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" lineSpacing="multiple:1.2">
+        <p>由服务端定义方法体，跨厂商支持差异大；不适合当连续数据流用</p>
+      </content>
+    </shape>
+
+    <shape type="rect" topLeftX="60" topLeftY="442" width="840" height="34" presetHandlers="8">
+      <fill>
+        <fillColor color="rgba(0, 48, 135, 1)"/>
+      </fill>
+      <content fontSize="12" fontFamily="思源黑体" color="rgba(255, 255, 255, 1)"/>
+    </shape>
+    <shape type="text" topLeftX="78" topLeftY="449" width="800" height="20">
+      <content fontSize="11" fontFamily="思源黑体" color="rgba(255, 255, 255, 1)">
+        <p>口诀：秒级以上轮询，秒级以内订阅。本工程已接入前三种；Method 尚未接入。</p>
+      </content>
+    </shape>
+  </data>
+  <note>
+    <content>
+      <p>这四种方式不是越多越好，而是按采样频率挑一种。</p>
+      <p>一次性读、低频轮询用标准读写就够了；一旦要求变化即通知，就必须上订阅，轮询在这个频率下会把链路拖垮。</p>
+      <p>Method 是服务端定义的业务动作，适合配方切换这类离散操作，不适合承载连续数据流。</p>
+    </content>
+  </note>
+</slide>
