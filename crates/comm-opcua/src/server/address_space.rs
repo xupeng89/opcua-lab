@@ -1,0 +1,230 @@
+//! 地址空间注册：命名空间、诊断节点、对象层级与点位变量（含回调搬入）。
+//!
+//! 这是整个 server 目录里唯一与 `'static` 约束直接相关的区域：`PointDataSource`
+//! 与 `Authorization` 被 `ServerBuilder` 收走并长期持有，因此它们必须以 `Arc`
+//! 或“随 Server 存活的对象”形式创建，不能借用外部的临时值。
+
+use crate::authorization::Authorization;
+use crate::data_source::{PointDataSource, WriteStats};
+use crate::security::SecuritySettings;
+use anyhow::{Context, Result};
+use comm_config::{OpcuaConfig, PointAccess, PointsConfig};
+use comm_core::PointStore;
+use open62541::{Attributes, ObjectNode, Server, ServerRunner, VariableNode, ua};
+use open62541_sys::{
+    UA_NS0ID_BASEDATAVARIABLETYPE, UA_NS0ID_BASEOBJECTTYPE, UA_NS0ID_HASCOMPONENT,
+    UA_NS0ID_OBJECTSFOLDER, UA_NS0ID_ORGANIZES, UA_NS0ID_UINT32, UA_NS0ID_UINT64,
+};
+use std::{collections::HashMap, sync::Arc};
+
+use super::builder::build_server;
+use super::diagnostics::{DiagnosticsNodes, add_diagnostic_node, write_u64};
+use super::values::point_ua_data_type;
+
+/// 单个已配置完成、等待启动的 Server 实例。
+pub(crate) struct ServerRuntime {
+    pub(crate) server: Server,
+    pub(crate) runner: ServerRunner,
+    pub(crate) diagnostics: DiagnosticsNodes,
+    /// 访问控制回调在 Server 运行期间必须保持有效，不能提前释放。
+    pub(crate) _authorization: Option<Authorization>,
+}
+/// 创建一个 Server 实例：注册命名空间、诊断节点、对象层级与点位节点。
+/// 多个实例共享同一个 `PointStore`。
+pub(crate) fn configure_server(
+    opcua: &OpcuaConfig,
+    points: &PointsConfig,
+    point_store: &PointStore,
+    write_stats: &Arc<WriteStats>,
+) -> Result<ServerRuntime> {
+    let endpoint = opcua.endpoint.trim();
+
+    if !endpoint.starts_with("opc.tcp://") {
+        anyhow::bail!("无效的 OPC UA Endpoint: {endpoint}");
+    }
+
+    let security = SecuritySettings::from_config(opcua)?;
+    let authorization = Authorization::from_config(&security, points)?;
+    let (server, runner) = build_server(endpoint, &security, authorization.as_ref())?;
+
+    // 注册命名空间
+    let ns = server.add_namespace(&opcua.namespace_uri);
+
+    // 诊断对象：所有内部指标集中在这里，并由 browse_tree 整体排除，
+    // 避免混入业务点位发现与订阅。值由后台线程每秒刷新。
+    let diagnostics_name = ua::LocalizedText::new("zh-CN", "ServerDiagnostics")?;
+    let diagnostics_parent = server.add_object_node(ObjectNode {
+        requested_new_node_id: Some(ua::NodeId::string(ns, crate::DIAGNOSTICS_OBJECT_ID)),
+        parent_node_id: ua::NodeId::ns0(UA_NS0ID_OBJECTSFOLDER),
+        reference_type_id: ua::NodeId::ns0(UA_NS0ID_ORGANIZES),
+        browse_name: ua::QualifiedName::new(ns, "ServerDiagnostics"),
+        type_definition: ua::NodeId::ns0(UA_NS0ID_BASEOBJECTTYPE),
+        attributes: ua::ObjectAttributes::default().with_display_name(&diagnostics_name),
+    })?;
+
+    let session_count = add_diagnostic_node(
+        &server,
+        ns,
+        &diagnostics_parent,
+        crate::SESSION_COUNT_NODE_ID,
+        "ClientSessionCount",
+        UA_NS0ID_UINT32,
+    )?;
+    let uptime = add_diagnostic_node(
+        &server,
+        ns,
+        &diagnostics_parent,
+        crate::UPTIME_NODE_ID,
+        "ServerUptimeSeconds",
+        UA_NS0ID_UINT64,
+    )?;
+    let point_count = add_diagnostic_node(
+        &server,
+        ns,
+        &diagnostics_parent,
+        crate::POINT_COUNT_NODE_ID,
+        "ServerPointCount",
+        UA_NS0ID_UINT32,
+    )?;
+    let simulation_updates = add_diagnostic_node(
+        &server,
+        ns,
+        &diagnostics_parent,
+        crate::SIMULATION_UPDATES_NODE_ID,
+        "SimulationUpdates",
+        UA_NS0ID_UINT64,
+    )?;
+    let external_writes = add_diagnostic_node(
+        &server,
+        ns,
+        &diagnostics_parent,
+        crate::EXTERNAL_WRITES_NODE_ID,
+        "ExternalWrites",
+        UA_NS0ID_UINT64,
+    )?;
+    let write_rejects = add_diagnostic_node(
+        &server,
+        ns,
+        &diagnostics_parent,
+        crate::WRITE_REJECTS_NODE_ID,
+        "WriteRejects",
+        UA_NS0ID_UINT64,
+    )?;
+
+    // 点位数在启动后不变，只写一次；其余指标由诊断线程刷新。
+    server.write_value(
+        &point_count,
+        &ua::Variant::scalar(ua::UInt32::new(
+            u32::try_from(points.points.len()).unwrap_or(u32::MAX),
+        )),
+    )?;
+    // 先写 0 保证诊断线程第一次刷新前也能读到完整指标，TUI 不必等下一轮心跳。
+    for node in [
+        &uptime,
+        &simulation_updates,
+        &external_writes,
+        &write_rejects,
+    ] {
+        write_u64(&server, node, 0);
+    }
+
+    // 创建 OPC UA Object 节点：按父子依赖分层，父对象必须先创建。
+    let mut objects: HashMap<String, ua::NodeId> = HashMap::new();
+    let mut pending: Vec<_> = points.objects.iter().collect();
+
+    while !pending.is_empty() {
+        let before = pending.len();
+        let mut unresolved = Vec::new();
+
+        for object in pending {
+            let parent_node_id = match object.parent.as_deref() {
+                None => ua::NodeId::ns0(UA_NS0ID_OBJECTSFOLDER),
+                Some(parent) => match objects.get(parent) {
+                    Some(node_id) => node_id.clone(),
+                    None => {
+                        unresolved.push(object);
+                        continue;
+                    }
+                },
+            };
+
+            let display_name = ua::LocalizedText::new("zh-CN", &object.display_name)?;
+
+            let node_id = server.add_object_node(ObjectNode {
+                requested_new_node_id: Some(ua::NodeId::string(ns, &object.id)),
+                parent_node_id,
+                reference_type_id: ua::NodeId::ns0(UA_NS0ID_ORGANIZES),
+                browse_name: ua::QualifiedName::new(ns, &object.browse_name),
+                type_definition: ua::NodeId::ns0(UA_NS0ID_BASEOBJECTTYPE),
+                attributes: ua::ObjectAttributes::default().with_display_name(&display_name),
+            })?;
+
+            objects.insert(object.id.clone(), node_id);
+        }
+
+        // 校验会拦截缺失父对象和环；这里防御配置绕过校验的情况，避免死循环。
+        anyhow::ensure!(
+            unresolved.len() < before,
+            "对象层级无法解析：父对象不存在或存在循环依赖"
+        );
+        pending = unresolved;
+    }
+
+    // 创建 OPC UA Variable 节点（读写都由 PointDataSource 回调处理）
+    // 注意：不要再对这类节点调用 server.write_value()，它会回调 DataSource::write，
+    // 造成 PointStore.update → 回写 → update 的死循环。
+    for point in &points.points {
+        let parent = objects
+            .get(&point.parent)
+            .with_context(|| format!("找不到父对象: {}", point.parent))?;
+
+        let access = match point.access {
+            PointAccess::ReadOnly => ua::AccessLevelType::NONE.with_current_read(true),
+            PointAccess::ReadWrite => ua::AccessLevelType::NONE
+                .with_current_read(true)
+                .with_current_write(true),
+        };
+
+        let display_name = ua::LocalizedText::new("zh-CN", &point.display_name)?;
+        let point_node_id = ua::NodeId::string(ns, &point.id);
+
+        server.add_data_source_variable_node(
+            VariableNode {
+                requested_new_node_id: Some(point_node_id.clone()),
+                parent_node_id: parent.clone(),
+                reference_type_id: ua::NodeId::ns0(UA_NS0ID_HASCOMPONENT),
+                browse_name: ua::QualifiedName::new(ns, &point.browse_name),
+                type_definition: ua::NodeId::ns0(UA_NS0ID_BASEDATAVARIABLETYPE),
+                attributes: ua::VariableAttributes::default()
+                    .with_data_type(&point_ua_data_type(point.data_type))
+                    .with_access_level(&access)
+                    .with_display_name(&display_name)
+                    .with_value_rank(-1),
+            },
+            PointDataSource {
+                point_id: point.id.clone(),
+                node_id: point_node_id.clone(),
+                store: point_store.clone(),
+                writable: matches!(point.access, PointAccess::ReadWrite),
+                write_stats: write_stats.clone(),
+            },
+        )?;
+
+        if let Some(authorization) = &authorization {
+            authorization.register_point(point_node_id, point);
+        }
+    }
+
+    Ok(ServerRuntime {
+        server,
+        runner,
+        diagnostics: DiagnosticsNodes {
+            session_count,
+            uptime,
+            simulation_updates,
+            external_writes,
+            write_rejects,
+        },
+        _authorization: authorization,
+    })
+}
