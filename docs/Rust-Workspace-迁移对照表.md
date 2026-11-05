@@ -465,6 +465,151 @@ SubscriptionSession::start_mapped(client, &[NodeId], &NodeMapper, &NodeMapping, 
 
 **未做**：`server.rs` 拆分、browse 结果自动灌映射（当前仍按配置点位匹配）、远端改号后的映射漂移检测。
 
+---
+
+## 十四、已完成（第一刀）：`server.rs` → `server/` 目录
+
+### 勘察结论（修正文档 §2.3 的预判）
+
+`Baseline` **不是** `Arc` 持有型状态，而是纯值类型：
+
+```rust
+struct Baseline {                 // Clone + PartialEq + Eq，无 Arc、无闭包
+    security: Vec<(PathBuf, Option<(u128, u64)>)>,
+    points: Option<(u128, u64)>,
+    server: Option<(u128, u64)>,
+}
+```
+
+它只保存文件指纹（mtime 纳秒 + 文件大小），`current()` / `changed()` 都是纯读文件系统。
+因此原文档里"`Baseline` 大概率撞 `'static` 约束"的判断不成立——真正把 `Arc` 搬进 open62541 回调的是 `configure_server` 里的 `PointDataSource` / `Authorization`。第一刀据此调整为先切「零 `'static` 依赖」的三块。
+
+### 拆分结果
+
+```
+crates/comm-opcua/src/server/
+├── mod.rs          850  地址空间注册（含回调）、多实例运行与重建循环、run_server、tests
+├── values.rs        77  write_limits / point_initial_value / point_ua_data_type
+├── diagnostics.rs   47  DiagnosticsNodes / write_u64 / add_diagnostic_node
+└── reload.rs       133  file_stamp / security_stamp / ReloadKind / Baseline / wait_for_file_change_or_shutdown
+```
+
+`server.rs`（1068 行）删除，`git` 识别为 `server.rs → server/mod.rs` 重命名。移出 264 行，全是无 Server 实例依赖的部分：
+
+| 模块 | 依赖 | 性质 |
+| --- | --- | --- |
+| `values` | `comm_config`、`open62541_sys` 常量 | 纯转换，可独立单测 |
+| `diagnostics` | `Server` 句柄（创建节点即可） | 无回调、无 `'static` |
+| `reload` | `security::SecuritySettings` + 文件系统 | 只读指纹，不参与重建 |
+
+可见性统一用 `pub(crate)`，`mod.rs` 用 `use` 拉回；`tests` 里的 `write_limits` 路径改为 `super::values::write_limits`。**零逻辑改动**：所有函数体逐行原样搬运，只加了模块文档注释与 `pub(crate)`。
+
+### 验证
+
+| 命令 | 结果 |
+| --- | --- |
+| `cargo check --workspace --all-targets` | 通过 |
+| `cargo test --workspace` | **88 passed / 0 failed**，19 target（与拆分前完全一致） |
+| `cargo clippy --workspace --all-targets -- -D warnings` | 通过 |
+| `cargo fmt --all -- --check` | 通过 |
+
+### 剩余拆分（第二刀已完成，见下节）
+
+| 目标文件 | 状态 | 说明 |
+| --- | --- | --- |
+| `values` / `diagnostics` / `reload` | 已完成（第一刀） | 零 `'static` 依赖 |
+| `builder.rs` | 已完成（第二刀） | `build_server`、`build_runtimes` |
+| `node_registry.rs` | 已完成（第二刀） | `ensure_compatible_points`、`apply_points_store` |
+| `address_space.rs` | 待做 | `configure_server`（199 行，唯一 `'static` 区） |
+| `mod.rs`（lifecycle） | 待做 | `ServerRuntime`、`ServerContext`、`run_generation`、`run_server` |
+
+---
+
+## 十五、已完成（第二刀）：`builder` 与 `node_registry`
+
+```
+crates/comm-opcua/src/server/
+├── mod.rs            734  生命周期：ServerRuntime / configure_server / run_generation / run_server / tests
+├── builder.rs         93  build_server（安全策略、证书、访问控制）、build_runtimes（多实例装配）
+├── node_registry.rs   48  ensure_compatible_points、apply_points_store
+├── values.rs          77
+├── diagnostics.rs     47
+└── reload.rs         133
+```
+
+拆分要点：`builder` 只组装 `ServerBuilder`，不注册地址空间；`configure_server` 留在 `mod.rs`（下刀整体迁到 `address_space.rs`），因此 `builder.rs` 反向引用 `super::{ServerRuntime, configure_server}`，`node_registry.rs` 引用 `super::values::{point_initial_value, write_limits}`。仍然**只搬函数体、不改逻辑**。
+
+`mod.rs` 从 850 → 734 行；累计从 1068 行降到 734 行（-31%），且拆出的 5 个模块都有独立职责声明。
+
+### 验证
+
+| 命令 | 结果 |
+| --- | --- |
+| `cargo check --workspace --all-targets` | 通过 |
+| `cargo test --workspace` | **88 passed / 0 failed**，19 target |
+| `cargo clippy --workspace --all-targets -- -D warnings` | 通过 |
+| `cargo fmt --all -- --check` | 通过 |
+
+### 最后一刀（已完成，见下节）
+
+`address_space.rs` ← `configure_server`（连同 `PointDataSource` / `Authorization` 回调创建，整函数搬运即可，回调的 `'static` 约束不变）；`lifecycle.rs` ← `ServerRuntime`、`ServerContext`、`GenerationEnd`、`run_generation`、`run_server`，`mod.rs` 退化为 `pub use` 薄壳 + `tests`。
+
+---
+
+## 十六、已完成（第三刀）：`server.rs` 拆分收口
+
+### 最终结构
+
+```
+crates/comm-opcua/src/server/
+├── mod.rs            88  薄壳：mod 声明 + pub use lifecycle::run_server + tests
+├── lifecycle.rs     441  ServerRuntime 使用方：GenerationEnd / ServerContext / run_generation / run_server
+├── address_space.rs 230  ServerRuntime + configure_server（唯一 'static 回调区）
+├── reload.rs        133  file_stamp / security_stamp / Baseline / wait_for_file_change_or_shutdown
+├── builder.rs        93  build_server / build_runtimes
+├── values.rs         77  write_limits / point_initial_value / point_ua_data_type
+├── node_registry.rs  48  ensure_compatible_points / apply_points_store
+└── diagnostics.rs    47  DiagnosticsNodes / write_u64 / add_diagnostic_node
+```
+
+原 `server.rs`（1068 行）已删除；`lib.rs` 的 `pub use server::run_server` 路径不变，因为 `server/mod.rs` 里 `pub use lifecycle::run_server`。
+
+### 依赖方向（单向，无环）
+
+```
+mod ──► lifecycle ──► address_space ──► builder ──► (无 server 内部依赖)
+              │              │
+              ├──► node_registry ──► values
+              ├──► reload
+              └──► diagnostics
+```
+
+### 唯一 `'static` 区的处理
+
+`configure_server` 连同 `ServerRuntime` 整体搬到 `address_space.rs`，**回调结构一字未改**：`PointDataSource` 仍以 `Arc<WriteStats>` + `Arc<RwLock<PointsConfig>>` 构造，`Authorization` 仍随 `ServerRuntime` 存活（`_authorization` 字段语义不变）。搬迁后 `'static` 约束由编译器原样保留，没有引入新的生命周期参数。
+
+字段可见性只放开到 `pub(crate)`（`run_generation` 要 destructure `runner` / `server` / `diagnostics` / `_authorization`），对外仍是私有。
+
+### 验证
+
+| 命令 | 结果 |
+| --- | --- |
+| `cargo check --workspace --all-targets` | 通过 |
+| `cargo test --workspace` | **88 passed / 0 failed**，19 target |
+| `cargo clippy --workspace --all-targets -- -D warnings` | 通过（含 `private_interfaces` 检查） |
+| `cargo fmt --all -- --check` | 通过 |
+
+### 收口结论
+
+`server.rs` 从 1068 行单体拆为 8 个文件，最大文件 441 行（`lifecycle.rs`，含 280 行 `run_server`）。
+三步顺序的价值：前两刀先把无回调依赖的转换/诊断/指纹/构建/注册逻辑搬走，把 `mod.rs` 压到只剩 `configure_server` + lifecycle；最后一刀才动 `'static` 区，因此唯二的编译问题是 `private_interfaces`（`run_generation` 不该 `pub(crate)`），没有出现指向 open62541 内部的错误。
+
+**整个 7 步推进序列到此全部完成**：C → A → `identity::external` → `node_mapping` → `client_api.rs` 拆分 → NodeMapping 入订阅 → `server.rs` 拆分。
+
+
+`server.rs` 拆分的顺序结论：先切无回调依赖的部分（已完成两刀），再切 `address_space`（唯一 `'static` 区，整函数搬运即可），最后 lifecycle 收口；不要一次性动四块，否则编译错误会大量指向 open62541 内部而非本次改动。
+
+
 
 
 

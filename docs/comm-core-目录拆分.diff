@@ -1,0 +1,596 @@
+diff --git a/crates/comm-core/src/lib.rs b/crates/comm-core/src/lib.rs
+index 17a5c3a..4998bbd 100644
+--- a/crates/comm-core/src/lib.rs
++++ b/crates/comm-core/src/lib.rs
+@@ -1,7 +1,20 @@
++//! `comm-core`：统一通信数据模型。
++//!
++//! 与协议无关：不依赖 open62541，也不依赖任何配置格式。
++//!
++//! - [`point`]：点位身份、值、质量、元数据
++//! - [`event`]：点位变化事件
++//! - [`store`]：内存点位存储
++//! - [`error`]：点位错误
++//!
++//! 顶层 re-export 与目录拆分前完全一致，`comm_core::{PointStore, PointState, ...}` 可直接使用。
++
+ pub mod error;
++pub mod event;
+ pub mod point;
+ pub mod store;
+ 
+ pub use error::PointError;
+-pub use point::{PointEvent, PointMetadata, PointQuality, PointState, PointValue, RuntimeEvent};
++pub use event::{PointEvent, RuntimeEvent};
++pub use point::{PointMetadata, PointQuality, PointState, PointValue};
+ pub use store::PointStore;
+diff --git a/crates/comm-core/src/point.rs b/crates/comm-core/src/point.rs
+deleted file mode 100644
+index bc97169..0000000
+--- a/crates/comm-core/src/point.rs
++++ /dev/null
+@@ -1,47 +0,0 @@
+-use serde::{Deserialize, Serialize};
+-use std::time::SystemTime;
+-
+-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+-#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+-pub enum PointValue {
+-    Boolean(bool),
+-    Int32(i32),
+-    Int64(i64),
+-    Double(f64),
+-    String(String),
+-}
+-
+-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+-pub enum PointQuality {
+-    Good,
+-    Uncertain,
+-    Bad,
+-}
+-
+-#[derive(Debug, Clone)]
+-pub struct PointState {
+-    pub id: String,
+-    pub value: PointValue,
+-    pub quality: PointQuality,
+-    pub timestamp: SystemTime,
+-    pub revision: u64,
+-}
+-
+-#[derive(Debug, Clone)]
+-pub struct PointEvent {
+-    pub id: String,
+-    pub state: PointState,
+-}
+-
+-#[derive(Debug, Clone)]
+-pub enum RuntimeEvent {
+-    PointChanged(PointEvent),
+-    Shutdown,
+-}
+-
+-#[derive(Debug, Clone)]
+-pub struct PointMetadata {
+-    pub writable: bool,
+-    pub min: Option<f64>,
+-    pub max: Option<f64>,
+-}
+diff --git a/crates/comm-core/src/store.rs b/crates/comm-core/src/store.rs
+deleted file mode 100644
+index 76bccb1..0000000
+--- a/crates/comm-core/src/store.rs
++++ /dev/null
+@@ -1,195 +0,0 @@
+-use crate::{
+-    error::PointError,
+-    point::{PointEvent, PointMetadata, PointQuality, PointState, PointValue, RuntimeEvent},
+-};
+-use std::{
+-    collections::HashMap,
+-    sync::{Arc, RwLock},
+-    time::SystemTime,
+-};
+-use tokio::sync::broadcast;
+-
+-#[derive(Clone)]
+-pub struct PointStore {
+-    inner: Arc<PointStoreInner>,
+-}
+-
+-struct PointStoreInner {
+-    points: RwLock<HashMap<String, PointState>>,
+-    sender: broadcast::Sender<RuntimeEvent>,
+-    metadata: RwLock<HashMap<String, PointMetadata>>,
+-}
+-
+-impl PointStore {
+-    pub fn new(event_capacity: usize) -> Self {
+-        let (sender, _) = broadcast::channel(event_capacity.max(1));
+-
+-        Self {
+-            inner: Arc::new(PointStoreInner {
+-                points: RwLock::new(HashMap::new()),
+-                metadata: RwLock::new(HashMap::new()),
+-                sender,
+-            }),
+-        }
+-    }
+-
+-    pub fn register(&self, id: impl Into<String>, value: PointValue) -> Result<(), PointError> {
+-        let id = id.into();
+-
+-        if id.trim().is_empty() {
+-            return Err(PointError::InvalidValue("点位 ID 不能为空".into()));
+-        }
+-
+-        validate_value(&id, &value)?;
+-
+-        let mut points = self
+-            .inner
+-            .points
+-            .write()
+-            .map_err(|_| PointError::LockPoisoned)?;
+-
+-        if points.contains_key(&id) {
+-            return Err(PointError::AlreadyExists(id));
+-        }
+-
+-        points.insert(
+-            id.clone(),
+-            PointState {
+-                id,
+-                value,
+-                quality: PointQuality::Good,
+-                timestamp: SystemTime::now(),
+-                revision: 0,
+-            },
+-        );
+-
+-        Ok(())
+-    }
+-
+-    pub fn register_metadata(&self, id: String, metadata: PointMetadata) -> Result<(), PointError> {
+-        // 先确认点位存在
+-        self.get(&id)?;
+-
+-        let mut map = self
+-            .inner
+-            .metadata
+-            .write()
+-            .map_err(|_| PointError::LockPoisoned)?;
+-
+-        map.insert(id, metadata);
+-        Ok(())
+-    }
+-    pub fn write_external(&self, id: &str, value: PointValue) -> Result<PointState, PointError> {
+-        let metadata = {
+-            let map = self
+-                .inner
+-                .metadata
+-                .read()
+-                .map_err(|_| PointError::LockPoisoned)?;
+-
+-            map.get(id)
+-                .cloned()
+-                .ok_or_else(|| PointError::NotFound(id.to_string()))?
+-        };
+-
+-        if !metadata.writable {
+-            return Err(PointError::NotWritable(id.to_string()));
+-        }
+-
+-        if let PointValue::Double(v) = &value
+-            && (!v.is_finite()
+-                || metadata.min.is_some_and(|min| *v < min)
+-                || metadata.max.is_some_and(|max| *v > max))
+-        {
+-            return Err(PointError::OutOfRange {
+-                id: id.to_string(),
+-                value: *v,
+-            });
+-        }
+-
+-        self.update(id, value)
+-    }
+-
+-    pub fn get(&self, id: &str) -> Result<PointState, PointError> {
+-        let points = self
+-            .inner
+-            .points
+-            .read()
+-            .map_err(|_| PointError::LockPoisoned)?;
+-
+-        points
+-            .get(id)
+-            .cloned()
+-            .ok_or_else(|| PointError::NotFound(id.into()))
+-    }
+-
+-    pub fn snapshot(&self) -> Result<Vec<PointState>, PointError> {
+-        let points = self
+-            .inner
+-            .points
+-            .read()
+-            .map_err(|_| PointError::LockPoisoned)?;
+-
+-        let mut result: Vec<_> = points.values().cloned().collect();
+-        result.sort_by(|a, b| a.id.cmp(&b.id));
+-
+-        Ok(result)
+-    }
+-
+-    pub fn update(&self, id: &str, value: PointValue) -> Result<PointState, PointError> {
+-        validate_value(id, &value)?;
+-
+-        let mut points = self
+-            .inner
+-            .points
+-            .write()
+-            .map_err(|_| PointError::LockPoisoned)?;
+-
+-        let point = points
+-            .get_mut(id)
+-            .ok_or_else(|| PointError::NotFound(id.into()))?;
+-
+-        if std::mem::discriminant(&point.value) != std::mem::discriminant(&value) {
+-            return Err(PointError::TypeMismatch(id.into()));
+-        }
+-
+-        point.value = value;
+-        point.quality = PointQuality::Good;
+-        point.timestamp = SystemTime::now();
+-        point.revision += 1;
+-
+-        let state = point.clone();
+-
+-        // 在写锁内发送，保持多个写入者的事件发送顺序。
+-        // broadcast::send 不会等待订阅者处理事件。
+-        let _ = self
+-            .inner
+-            .sender
+-            .send(RuntimeEvent::PointChanged(PointEvent {
+-                id: id.into(),
+-                state: state.clone(),
+-            }));
+-
+-        Ok(state)
+-    }
+-
+-    pub fn subscribe(&self) -> broadcast::Receiver<RuntimeEvent> {
+-        self.inner.sender.subscribe()
+-    }
+-
+-    pub fn shutdown(&self) {
+-        let _ = self.inner.sender.send(RuntimeEvent::Shutdown);
+-    }
+-}
+-
+-fn validate_value(id: &str, value: &PointValue) -> Result<(), PointError> {
+-    if let PointValue::Double(number) = value
+-        && !number.is_finite()
+-    {
+-        return Err(PointError::InvalidValue(format!(
+-            "{id}: Double 不允许 NaN 或 Infinity"
+-        )));
+-    }
+-
+-    Ok(())
+-}
+diff --git a/crates/comm-core/src/point/mod.rs b/crates/comm-core/src/point/mod.rs
+new file mode 100644
+index 0000000..1254dc9
+--- /dev/null
++++ b/crates/comm-core/src/point/mod.rs
+@@ -0,0 +1,11 @@
++//! 点位模块入口。
++//!
++//! 公开 API 与拆分前一致：`comm_core::point::{PointValue, PointQuality, PointState, PointMetadata}`。
++//! 事件类型已移入 [`crate::event`]，此处保留 re-export 以兼容旧路径
++//! `comm_core::point::{PointEvent, RuntimeEvent}`。
++
++mod model;
++
++pub use model::{PointMetadata, PointQuality, PointState, PointValue};
++
++pub use crate::event::{PointEvent, RuntimeEvent};
+diff --git a/crates/comm-core/src/point/model.rs b/crates/comm-core/src/point/model.rs
+new file mode 100644
+index 0000000..9349cf4
+--- /dev/null
++++ b/crates/comm-core/src/point/model.rs
+@@ -0,0 +1,39 @@
++//! 点位模型：身份、值、质量、元数据。
++//!
++//! 与协议无关——`comm-core` 不感知 open62541 或任何通信协议的存在。
++
++use serde::{Deserialize, Serialize};
++use std::time::SystemTime;
++
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++#[serde(tag = "type", content = "value", rename_all = "snake_case")]
++pub enum PointValue {
++    Boolean(bool),
++    Int32(i32),
++    Int64(i64),
++    Double(f64),
++    String(String),
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum PointQuality {
++    Good,
++    Uncertain,
++    Bad,
++}
++
++#[derive(Debug, Clone)]
++pub struct PointState {
++    pub id: String,
++    pub value: PointValue,
++    pub quality: PointQuality,
++    pub timestamp: SystemTime,
++    pub revision: u64,
++}
++
++#[derive(Debug, Clone)]
++pub struct PointMetadata {
++    pub writable: bool,
++    pub min: Option<f64>,
++    pub max: Option<f64>,
++}
+diff --git a/crates/comm-core/src/event/mod.rs b/crates/comm-core/src/event/mod.rs
+new file mode 100644
+index 0000000..508c56d
+--- /dev/null
++++ b/crates/comm-core/src/event/mod.rs
+@@ -0,0 +1,5 @@
++//! 事件模块入口：点位变化与运行时事件。
++
++mod point_changed;
++
++pub use point_changed::{PointEvent, RuntimeEvent};
+diff --git a/crates/comm-core/src/event/point_changed.rs b/crates/comm-core/src/event/point_changed.rs
+new file mode 100644
+index 0000000..1438ab0
+--- /dev/null
++++ b/crates/comm-core/src/event/point_changed.rs
+@@ -0,0 +1,17 @@
++//! 点位变化事件：写入侧产生，订阅侧消费。
++//!
++//! 事件只描述"哪个点位变成了什么样"，不含任何协议或传输语义。
++
++use crate::point::PointState;
++
++#[derive(Debug, Clone)]
++pub struct PointEvent {
++    pub id: String,
++    pub state: PointState,
++}
++
++#[derive(Debug, Clone)]
++pub enum RuntimeEvent {
++    PointChanged(PointEvent),
++    Shutdown,
++}
+diff --git a/crates/comm-core/src/store/mod.rs b/crates/comm-core/src/store/mod.rs
+new file mode 100644
+index 0000000..1efdcc8
+--- /dev/null
++++ b/crates/comm-core/src/store/mod.rs
+@@ -0,0 +1,7 @@
++//! 点位存储模块入口。
++//!
++//! 当前只有内存实现 [`memory::PointStore`]；公开路径 `comm_core::store::PointStore` 保持不变。
++
++mod memory;
++
++pub use memory::PointStore;
+diff --git a/crates/comm-core/src/store/memory.rs b/crates/comm-core/src/store/memory.rs
+new file mode 100644
+index 0000000..cf1156b
+--- /dev/null
++++ b/crates/comm-core/src/store/memory.rs
+@@ -0,0 +1,201 @@
++//! 内存版 `PointStore`：进程内点位存储 + 修订号 + 变化事件广播。
++//!
++//! Server 与 Client 共享同一实例；写入方与订阅方通过 [`PointStore::subscribe`] 解耦。
++//! 本模块不含任何协议逻辑，迁移自原 `store.rs`，只调整了 `use` 路径。
++
++use crate::{
++    error::PointError,
++    event::{PointEvent, RuntimeEvent},
++    point::{PointMetadata, PointQuality, PointState, PointValue},
++};
++use std::{
++    collections::HashMap,
++    sync::{Arc, RwLock},
++    time::SystemTime,
++};
++use tokio::sync::broadcast;
++
++#[derive(Clone)]
++pub struct PointStore {
++    inner: Arc<PointStoreInner>,
++}
++
++struct PointStoreInner {
++    points: RwLock<HashMap<String, PointState>>,
++    sender: broadcast::Sender<RuntimeEvent>,
++    metadata: RwLock<HashMap<String, PointMetadata>>,
++}
++
++impl PointStore {
++    pub fn new(event_capacity: usize) -> Self {
++        let (sender, _) = broadcast::channel(event_capacity.max(1));
++
++        Self {
++            inner: Arc::new(PointStoreInner {
++                points: RwLock::new(HashMap::new()),
++                metadata: RwLock::new(HashMap::new()),
++                sender,
++            }),
++        }
++    }
++
++    pub fn register(&self, id: impl Into<String>, value: PointValue) -> Result<(), PointError> {
++        let id = id.into();
++
++        if id.trim().is_empty() {
++            return Err(PointError::InvalidValue("点位 ID 不能为空".into()));
++        }
++
++        validate_value(&id, &value)?;
++
++        let mut points = self
++            .inner
++            .points
++            .write()
++            .map_err(|_| PointError::LockPoisoned)?;
++
++        if points.contains_key(&id) {
++            return Err(PointError::AlreadyExists(id));
++        }
++
++        points.insert(
++            id.clone(),
++            PointState {
++                id,
++                value,
++                quality: PointQuality::Good,
++                timestamp: SystemTime::now(),
++                revision: 0,
++            },
++        );
++
++        Ok(())
++    }
++
++    pub fn register_metadata(&self, id: String, metadata: PointMetadata) -> Result<(), PointError> {
++        // 先确认点位存在
++        self.get(&id)?;
++
++        let mut map = self
++            .inner
++            .metadata
++            .write()
++            .map_err(|_| PointError::LockPoisoned)?;
++
++        map.insert(id, metadata);
++        Ok(())
++    }
++    pub fn write_external(&self, id: &str, value: PointValue) -> Result<PointState, PointError> {
++        let metadata = {
++            let map = self
++                .inner
++                .metadata
++                .read()
++                .map_err(|_| PointError::LockPoisoned)?;
++
++            map.get(id)
++                .cloned()
++                .ok_or_else(|| PointError::NotFound(id.to_string()))?
++        };
++
++        if !metadata.writable {
++            return Err(PointError::NotWritable(id.to_string()));
++        }
++
++        if let PointValue::Double(v) = &value
++            && (!v.is_finite()
++                || metadata.min.is_some_and(|min| *v < min)
++                || metadata.max.is_some_and(|max| *v > max))
++        {
++            return Err(PointError::OutOfRange {
++                id: id.to_string(),
++                value: *v,
++            });
++        }
++
++        self.update(id, value)
++    }
++
++    pub fn get(&self, id: &str) -> Result<PointState, PointError> {
++        let points = self
++            .inner
++            .points
++            .read()
++            .map_err(|_| PointError::LockPoisoned)?;
++
++        points
++            .get(id)
++            .cloned()
++            .ok_or_else(|| PointError::NotFound(id.into()))
++    }
++
++    pub fn snapshot(&self) -> Result<Vec<PointState>, PointError> {
++        let points = self
++            .inner
++            .points
++            .read()
++            .map_err(|_| PointError::LockPoisoned)?;
++
++        let mut result: Vec<_> = points.values().cloned().collect();
++        result.sort_by(|a, b| a.id.cmp(&b.id));
++
++        Ok(result)
++    }
++
++    pub fn update(&self, id: &str, value: PointValue) -> Result<PointState, PointError> {
++        validate_value(id, &value)?;
++
++        let mut points = self
++            .inner
++            .points
++            .write()
++            .map_err(|_| PointError::LockPoisoned)?;
++
++        let point = points
++            .get_mut(id)
++            .ok_or_else(|| PointError::NotFound(id.into()))?;
++
++        if std::mem::discriminant(&point.value) != std::mem::discriminant(&value) {
++            return Err(PointError::TypeMismatch(id.into()));
++        }
++
++        point.value = value;
++        point.quality = PointQuality::Good;
++        point.timestamp = SystemTime::now();
++        point.revision += 1;
++
++        let state = point.clone();
++
++        // 在写锁内发送，保持多个写入者的事件发送顺序。
++        // broadcast::send 不会等待订阅者处理事件。
++        let _ = self
++            .inner
++            .sender
++            .send(RuntimeEvent::PointChanged(PointEvent {
++                id: id.into(),
++                state: state.clone(),
++            }));
++
++        Ok(state)
++    }
++
++    pub fn subscribe(&self) -> broadcast::Receiver<RuntimeEvent> {
++        self.inner.sender.subscribe()
++    }
++
++    pub fn shutdown(&self) {
++        let _ = self.inner.sender.send(RuntimeEvent::Shutdown);
++    }
++}
++
++fn validate_value(id: &str, value: &PointValue) -> Result<(), PointError> {
++    if let PointValue::Double(number) = value
++        && !number.is_finite()
++    {
++        return Err(PointError::InvalidValue(format!(
++            "{id}: Double 不允许 NaN 或 Infinity"
++        )));
++    }
++
++    Ok(())
++}

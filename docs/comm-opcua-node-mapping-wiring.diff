@@ -1,0 +1,423 @@
+diff --git a/crates/comm-opcua/src/client/run.rs b/crates/comm-opcua/src/client/run.rs
+index c4c126e..1785a92 100644
+--- a/crates/comm-opcua/src/client/run.rs
++++ b/crates/comm-opcua/src/client/run.rs
+@@ -1,9 +1,8 @@
+ //! 客户端生命周期：连接 → 初始化会话 → 心跳/订阅保活 → 异常退避重连。
+ 
+ use anyhow::{Context, Result};
+-use comm_config::{OpcuaConnections, PointsConfig};
++use comm_config::{OpcuaConfig, OpcuaConnections, PointsConfig};
+ use open62541::{AsyncClient, ua};
+-use std::collections::HashMap;
+ use std::time::Duration;
+ use tokio::sync::mpsc;
+ use tokio::task::LocalSet;
+@@ -11,11 +10,10 @@ use tokio::task::LocalSet;
+ use crate::client::browse::browse_objects;
+ use crate::client::connection::{connect_checked, resolve_namespace};
+ use crate::client::subscription::{PointUpdate, SubscriptionOptions, SubscriptionSession};
++use crate::node_mapping::{NodeMapper, NodeMapping};
+ use crate::reliability::{ConnectionStateMachine, ReliabilitySettings, RetryPolicy};
+ use crate::security::SecuritySettings;
+ 
+-const TARGET_NAMESPACE_URI: &str = "urn:dtsp:opcua:lab";
+-
+ /// CLI 客户端生命周期：连接 → 初始化会话 → 心跳/订阅保活 → 异常退避重连。
+ ///
+ /// 本函数不向标准输出打印任何内容：连接状态由 [`ConnectionStateMachine`] 维护，
+@@ -62,7 +60,8 @@ pub async fn run_client(connections: &OpcuaConnections, points: &PointsConfig) -
+             }
+         };
+ 
+-        let outcome = run_connected_session(&client, points, subscription_options, settings).await;
++        let outcome =
++            run_connected_session(&client, opcua, points, subscription_options, settings).await;
+ 
+         // 会话内的订阅/监控项在此之前已随 run_connected_session 返回而 drop。
+         client.disconnect().await;
+@@ -112,6 +111,7 @@ enum SessionOutcome {
+ /// - `Err(_)`：初始化、订阅或心跳失败，调用方应退避重连。
+ async fn run_connected_session(
+     client: &AsyncClient,
++    opcua: &OpcuaConfig,
+     points: &PointsConfig,
+     options: SubscriptionOptions,
+     settings: ReliabilitySettings,
+@@ -120,33 +120,25 @@ async fn run_connected_session(
+ 
+     local
+         .run_until(async {
+-            let discovered_nodes = initialize_session(client).await?;
+-
+-            let mut subscriptions: Vec<(String, ua::NodeId)> = Vec::new();
+-            for point in &points.points {
+-                // 发现结果按层级路径命名；配置点位 ID 即服务端 NodeId 的字符串标识，
+-                // 找不到路径名时按 NodeId 兜底匹配（兼容分层对象）。
+-                let node_id = discovered_nodes
+-                    .get(&point.id)
+-                    .or_else(|| {
+-                        discovered_nodes.values().find(|node_id| {
+-                            node_id.to_string().ends_with(&format!(";s={}", point.id))
+-                        })
+-                    })
+-                    .cloned();
+-                let Some(node_id) = node_id else {
++            let init = initialize_session(client, opcua, points).await?;
++            let SessionInit {
++                mapper,
++                mapping,
++                node_ids,
++            } = match init {
++                InitOutcome::Ready(init) => init,
++                InitOutcome::MissingPoint(id) => {
+                     return Ok(SessionOutcome::Fatal(anyhow::anyhow!(
+-                        "未发现 OPC UA 节点: {}",
+-                        point.id
++                        "未发现 OPC UA 节点: {id}"
+                     )));
+-                };
+-                subscriptions.push((point.id.clone(), node_id));
+-            }
+-            anyhow::ensure!(!subscriptions.is_empty(), "订阅点位为空");
++                }
++            };
+ 
+             let (tx, mut rx) = mpsc::unbounded_channel::<PointUpdate>();
+-            let mut session =
+-                SubscriptionSession::start(client, &subscriptions, tx, options).await?;
++            let mut session = SubscriptionSession::start_mapped(
++                client, &node_ids, &mapper, &mapping, tx, options,
++            )
++            .await?;
+ 
+             // 静默消费订阅事件，保证通道关闭信号正常；展示由上层负责。
+             let drain_updates = async move { while rx.recv().await.is_some() {} };
+@@ -176,10 +168,62 @@ async fn run_connected_session(
+         .await
+ }
+ 
+-/// 连接初始化的全部步骤；任一失败都由调用方统一断开重连，不允许错误逃逸到主循环外。
+-async fn initialize_session(client: &AsyncClient) -> Result<HashMap<String, ua::NodeId>> {
+-    let ns = resolve_namespace(client, TARGET_NAMESPACE_URI).await?;
+-    browse_objects(client, ns).await
++/// 一次会话初始化产出的映射状态。
++struct SessionInit {
++    mapper: NodeMapper,
++    mapping: NodeMapping,
++    node_ids: Vec<ua::NodeId>,
++}
++
++enum InitOutcome {
++    Ready(SessionInit),
++    /// 配置里的点位在服务端找不到：重连无法修复，按 Fatal 结束会话。
++    MissingPoint(String),
++}
++
++/// 连接初始化：解析命名空间 → 发现节点 → 建立「本地点位 ↔ 远程节点」映射。
++///
++/// 映射建立的顺序决定可观测性：配置里的 `point.id` 是 local_id，发现结果的 NodeId 是外部节点，
++/// 两者经 [`NodeMapper`] 换成 [`ExternalIdentity`](comm_core::ExternalIdentity) 后入表；
++/// 订阅阶段只传 NodeId，由映射表反查回 local_id。
++async fn initialize_session(
++    client: &AsyncClient,
++    opcua: &OpcuaConfig,
++    points: &PointsConfig,
++) -> Result<InitOutcome> {
++    let ns = resolve_namespace(client, &opcua.namespace_uri).await?;
++    let discovered_nodes = browse_objects(client, ns).await?;
++
++    let mapper = NodeMapper::new(&opcua.endpoint, &opcua.namespace_uri, ns);
++    let mut mapping = NodeMapping::new();
++    let mut node_ids = Vec::with_capacity(points.points.len());
++
++    for point in &points.points {
++        // 发现结果按层级路径命名；配置点位 ID 即服务端 NodeId 的字符串标识，
++        // 找不到路径名时按 NodeId 兜底匹配（兼容分层对象）。
++        let node_id = discovered_nodes
++            .get(&point.id)
++            .or_else(|| {
++                discovered_nodes
++                    .values()
++                    .find(|node_id| node_id.to_string().ends_with(&format!(";s={}", point.id)))
++            })
++            .cloned();
++        let Some(node_id) = node_id else {
++            return Ok(InitOutcome::MissingPoint(point.id.clone()));
++        };
++
++        mapping.insert(mapper.mapping(&point.id, &node_id)?)?;
++        node_ids.push(node_id);
++    }
++
++    anyhow::ensure!(!node_ids.is_empty(), "订阅点位为空");
++
++    Ok(InitOutcome::Ready(SessionInit {
++        mapper,
++        mapping,
++        node_ids,
++    }))
+ }
+ 
+ /// 周期读取 Server 标准节点 NamespaceArray（ns=0;i=2255）探测连接。
+diff --git a/crates/comm-opcua/src/client/subscription.rs b/crates/comm-opcua/src/client/subscription.rs
+index 07fa380..5e61c23 100644
+--- a/crates/comm-opcua/src/client/subscription.rs
++++ b/crates/comm-opcua/src/client/subscription.rs
+@@ -7,12 +7,14 @@ use open62541::{
+     AsyncClient, AsyncMonitoredItem, AsyncSubscription, MonitoredItemCreateRequestBuilder,
+     SubscriptionBuilder,
+ };
++use std::collections::HashSet;
+ use std::num::NonZeroU32;
+ use std::time::{Duration, SystemTime};
+ use tokio::sync::mpsc;
+ use tokio::task::JoinSet;
+ 
+ use crate::common::conversion::{status_to_quality, ua_datetime_to_systemtime, variant_to_string};
++use crate::node_mapping::{NodeMapper, NodeMapping};
+ 
+ /// 一条点位更新：由监控项任务产出，经通道交给上层。
+ #[derive(Debug, Clone)]
+@@ -95,11 +97,54 @@ pub struct SubscriptionSession {
+ }
+ 
+ impl SubscriptionSession {
++    /// 按「本地点位 ID + NodeId」显式配对订阅。
+     pub async fn start(
+         client: &AsyncClient,
+         points: &[(String, open62541::ua::NodeId)],
+         tx: mpsc::UnboundedSender<PointUpdate>,
+         options: SubscriptionOptions,
++    ) -> Result<Self> {
++        Self::create(client, points, tx, options).await
++    }
++
++    /// 按远程节点身份订阅：只给 NodeId，`point_id` 由 [`NodeMapping`] 反查。
++    ///
++    /// 这是 DTSP 目标架构的主路径——订阅不再依赖调用方提前配对名字，
++    /// 而由 [`ExternalIdentity`](comm_core::ExternalIdentity) 作为唯一真相源：
++    /// `NodeId → ExternalIdentity → local_id`。任一节点未映射或映射重复都直接报错，
++    /// 不静默退回 NodeId 字符串（否则远端改号会变成"值写到了错误的点位"）。
++    pub async fn start_mapped(
++        client: &AsyncClient,
++        node_ids: &[open62541::ua::NodeId],
++        mapper: &NodeMapper,
++        mapping: &NodeMapping,
++        tx: mpsc::UnboundedSender<PointUpdate>,
++        options: SubscriptionOptions,
++    ) -> Result<Self> {
++        let mut targets = Vec::with_capacity(node_ids.len());
++        let mut seen = HashSet::new();
++
++        for node_id in node_ids {
++            let identity = mapper.identity(node_id)?;
++            let local_id = mapping
++                .local_for(&identity)
++                .with_context(|| format!("外部节点 {identity} 未映射到任何本地点位"))?;
++
++            anyhow::ensure!(
++                seen.insert(local_id.to_owned()),
++                "本地点位 {local_id} 被重复订阅"
++            );
++            targets.push((local_id.to_owned(), node_id.clone()));
++        }
++
++        Self::create(client, &targets, tx, options).await
++    }
++
++    async fn create(
++        client: &AsyncClient,
++        points: &[(String, open62541::ua::NodeId)],
++        tx: mpsc::UnboundedSender<PointUpdate>,
++        options: SubscriptionOptions,
+     ) -> Result<Self> {
+         let (_, subscription) = SubscriptionBuilder::default()
+             .requested_publishing_interval(Some(options.publishing_interval))
+diff --git "a/docs/Rust-Workspace-\350\277\201\347\247\273\345\257\271\347\205\247\350\241\250.md" "b/docs/Rust-Workspace-\350\277\201\347\247\273\345\257\271\347\205\247\350\241\250.md"
+index 4429474..b97b683 100644
+--- "a/docs/Rust-Workspace-\350\277\201\347\247\273\345\257\271\347\205\247\350\241\250.md"
++++ "b/docs/Rust-Workspace-\350\277\201\347\247\273\345\257\271\347\205\247\350\241\250.md"
+@@ -424,6 +424,48 @@ crates/comm-opcua/src/
+ 
+ **未做**：`server.rs`（1068 行）拆分、`NodeMapping` 接线、`common::model` 抽 `BrowseNode`/`PointUpdate`。
+ 
++---
++
++## 十三、已完成：`NodeMapping` 接入订阅（`client/subscription.rs`）
++
++**新增入口**
++
++```rust
++SubscriptionSession::start(client, &[(local_id, NodeId)], tx, options)          // 原路径，行为不变
++SubscriptionSession::start_mapped(client, &[NodeId], &NodeMapper, &NodeMapping, tx, options)  // 新主路径
++```
++
++`start_mapped` 在**建立监控项之前**把每个 NodeId 走一次 `NodeId → ExternalIdentity → local_id`，解析出的 `point_id` 直接移入调用任务。因此：
++
++- 回调闭包不需要 `Arc<NodeMapping>`，也没有任何跨任务借用，`'static` 约束自然满足；
++- 未映射、映射重复、节点不属于目标命名空间，全部在建订阅前报错，不会静默退回 NodeId 字符串（否则远端改号会变成"值写到错误点位"）；
++- 每个事件不再查表，只有订阅建立时查一次，事件路径零额外开销。
++
++**`client/run.rs` 随之切换**
++
++`initialize_session` 现在返回 `SessionInit { mapper, mapping, node_ids }`：解析命名空间 → 发现节点 → 按配置 `point.id` 建映射；订阅改走 `start_mapped`。
++
++- 命名空间 URI 改为读配置 `opcua.namespace_uri`，原先硬编码的 `TARGET_NAMESPACE_URI` 常量删除（避免"解析用常量、映射用配置"两处不一致）。
++- 保留原有语义：配置点位在服务端找不到时仍走 `SessionOutcome::Fatal`（不重连），用 `InitOutcome::MissingPoint` 显式区分。
++
++**新增集成测试** `opcua-server/tests/mapping.rs`（真起 Server）
++
++| 用例 | 断言 |
++| --- | --- |
++| `subscription_resolves_local_id_from_mapping` | 订阅只给 NodeId，`PointUpdate.point_id == "temperature_alias"`（别名与浏览路径 `Process.Temperature` 不同，只可能来自映射表） |
++| `unmapped_node_is_rejected_before_subscribing` | 未映射的诊断对象 NodeId 建立订阅即返回 Err |
++
++**验证结果**
++
++| 命令 | 结果 |
++| --- | --- |
++| `cargo test -p comm-opcua` | 32 passed |
++| `cargo test --workspace` | **88 passed / 0 failed**，19 个 test target 全 ok |
++| `cargo clippy -D warnings` / `cargo fmt --check` | 通过 |
++
++**未做**：`server.rs` 拆分、browse 结果自动灌映射（当前仍按配置点位匹配）、远端改号后的映射漂移检测。
++
++
+ 
+ 
+ 
+diff --git a/opcua-server/tests/mapping.rs b/opcua-server/tests/mapping.rs
+new file mode 100644
+index 0000000..9e877b4
+--- /dev/null
++++ b/opcua-server/tests/mapping.rs
+@@ -0,0 +1,128 @@
++//! 映射驱动订阅的集成测试：真实起 opcua-server，验证 `start_mapped` 的反查行为。
++//!
++//! 关注两件事：
++//! 1. 只给 NodeId 时，`PointUpdate.point_id` 来自映射表里的本地点位 ID，而不是浏览路径；
++//! 2. 未映射的外部节点在建立订阅前就报错，不会静默退回 NodeId 字符串。
++
++mod common;
++
++use anyhow::{Context, Result, ensure};
++use comm_opcua::{
++    client::{SubscriptionOptions, SubscriptionSession, browse_objects, resolve_namespace},
++    node_mapping::{NodeMapper, NodeMapping},
++};
++use common::{TempConfig, free_port, server_toml, spawn_server, wait_connectable};
++use std::time::Duration;
++use tokio::{sync::mpsc, task::LocalSet, time::timeout};
++
++const NAMESPACE_URI: &str = "urn:dtsp:opcua:lab";
++
++const POINTS: &str = r#"[[objects]]
++id = "Process"
++browse_name = "Process"
++display_name = "Mapping Process"
++
++[[points]]
++id = "Temperature"
++parent = "Process"
++browse_name = "Temperature"
++display_name = "Temperature"
++data_type = "double"
++initial_value = 25.0
++access = "read_write"
++"#;
++
++#[tokio::test]
++async fn subscription_resolves_local_id_from_mapping() -> Result<()> {
++    let port = free_port()?;
++    let config = TempConfig::write(port, &server_toml(port), POINTS)?;
++    let mut server = spawn_server(config.dir())?;
++    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
++    let client = wait_connectable(&endpoint).await?;
++
++    let ns = resolve_namespace(&client, NAMESPACE_URI).await?;
++    let discovered = browse_objects(&client, ns).await?;
++    let node_id = discovered
++        .get("Process.Temperature")
++        .context("未发现 Process.Temperature")?
++        .clone();
++
++    // local_id 故意与浏览路径不同，确保断言只可能来自映射表。
++    let mapper = NodeMapper::new(&endpoint, NAMESPACE_URI, ns);
++    let mut mapping = NodeMapping::new();
++    mapping.insert(mapper.mapping("temperature_alias", &node_id)?)?;
++
++    let local = LocalSet::new();
++    let updates = local
++        .run_until(async {
++            let (tx, mut rx) = mpsc::unbounded_channel();
++            let session = SubscriptionSession::start_mapped(
++                &client,
++                &[node_id],
++                &mapper,
++                &mapping,
++                tx,
++                SubscriptionOptions::default(),
++            )
++            .await?;
++
++            let update = timeout(Duration::from_secs(10), rx.recv())
++                .await
++                .context("等待订阅通知超时")?
++                .context("订阅通道已关闭")?;
++
++            drop(session);
++            Ok::<_, anyhow::Error>(update)
++        })
++        .await?;
++
++    ensure!(
++        updates.point_id == "temperature_alias",
++        "point_id 应来自映射表，实际 {}",
++        updates.point_id
++    );
++    ensure!(updates.value.is_some(), "订阅通知缺少值");
++
++    let _ = timeout(Duration::from_secs(5), client.disconnect()).await;
++    let _ = server.kill();
++    Ok(())
++}
++
++#[tokio::test]
++async fn unmapped_node_is_rejected_before_subscribing() -> Result<()> {
++    let port = free_port()?;
++    let config = TempConfig::write(port, &server_toml(port), POINTS)?;
++    let mut server = spawn_server(config.dir())?;
++    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
++    let client = wait_connectable(&endpoint).await?;
++
++    let ns = resolve_namespace(&client, NAMESPACE_URI).await?;
++    let mapper = NodeMapper::new(&endpoint, NAMESPACE_URI, ns);
++    let mapping = NodeMapping::new();
++
++    // 诊断对象在命名空间内，但没有任何本地点位映射到它。
++    let unmapped = open62541::ua::NodeId::string(ns, comm_opcua::DIAGNOSTICS_OBJECT_ID);
++
++    let local = LocalSet::new();
++    let outcome = local
++        .run_until(async {
++            let (tx, _rx) = mpsc::unbounded_channel();
++            let result = SubscriptionSession::start_mapped(
++                &client,
++                &[unmapped],
++                &mapper,
++                &mapping,
++                tx,
++                SubscriptionOptions::default(),
++            )
++            .await;
++            ensure!(result.is_err(), "未映射节点不应建立订阅");
++            Ok::<_, anyhow::Error>(())
++        })
++        .await;
++    outcome?;
++
++    let _ = timeout(Duration::from_secs(5), client.disconnect()).await;
++    let _ = server.kill();
++    Ok(())
++}
