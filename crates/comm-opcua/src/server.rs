@@ -3,8 +3,8 @@ use crate::data_source::{PointDataSource, WriteStats};
 use crate::security::SecuritySettings;
 use anyhow::{Context, Result};
 use comm_config::{
-    AppConfig, OpcuaConfig, OpcuaRole, PointAccess, PointConfig, PointDataType, PointsConfig,
-    load_config, load_points, validate_config, validate_points,
+    OpcuaConfig, OpcuaConnections, OpcuaRole, PointAccess, PointConfig, PointDataType,
+    PointsConfig, load_points, validate_points,
 };
 use comm_core::PointMetadata;
 use comm_core::{PointError, PointStore, PointValue};
@@ -419,11 +419,11 @@ fn file_stamp(path: &Path) -> Option<(u128, u64)> {
 
 /// 收集需要监听变更的安全文件：服务端证书、私钥，以及信任/CRL 目录中的文件。
 /// open62541 没有运行中换证书或信任列表的 API，变更后只能重建 UA_Server。
-fn security_stamp(app: &AppConfig) -> Vec<(PathBuf, Option<(u128, u64)>)> {
+fn security_stamp(connections: &OpcuaConnections) -> Vec<(PathBuf, Option<(u128, u64)>)> {
     let mut stamps = Vec::new();
 
-    for (_, opcua) in app.enabled_opcua_connections(OpcuaRole::Server) {
-        let Ok(security) = SecuritySettings::from_config(opcua) else {
+    for connection in connections.iter() {
+        let Ok(security) = SecuritySettings::from_config(&connection.opcua) else {
             continue;
         };
         if !security.is_secure() {
@@ -463,14 +463,17 @@ fn security_stamp(app: &AppConfig) -> Vec<(PathBuf, Option<(u128, u64)>)> {
 }
 
 fn wait_for_file_change_or_shutdown(
-    app: &AppConfig,
+    connections: &OpcuaConnections,
     points_path: Option<&Path>,
     server_path: Option<&Path>,
     baseline: &Baseline,
     shutdown: &AtomicBool,
 ) {
     while !shutdown.load(Ordering::Relaxed) {
-        if baseline.changed(app, points_path, server_path).is_some() {
+        if baseline
+            .changed(connections, points_path, server_path)
+            .is_some()
+        {
             break;
         }
         thread::sleep(Duration::from_millis(200));
@@ -478,17 +481,17 @@ fn wait_for_file_change_or_shutdown(
 }
 
 fn build_runtimes(
-    app: &AppConfig,
+    connections: &OpcuaConnections,
     points: &PointsConfig,
     point_store: &PointStore,
     write_stats: &Arc<WriteStats>,
 ) -> Result<Vec<ServerRuntime>> {
     let mut runtimes = Vec::new();
 
-    for (id, opcua) in app.enabled_opcua_connections(OpcuaRole::Server) {
+    for connection in connections.iter() {
         runtimes.push(
-            configure_server(opcua, points, point_store, write_stats)
-                .with_context(|| format!("Server 连接 {id} 初始化失败"))?,
+            configure_server(&connection.opcua, points, point_store, write_stats)
+                .with_context(|| format!("Server 连接 {} 初始化失败", connection.id))?,
         );
     }
 
@@ -511,9 +514,13 @@ struct Baseline {
 }
 
 impl Baseline {
-    fn current(app: &AppConfig, points_path: Option<&Path>, server_path: Option<&Path>) -> Self {
+    fn current(
+        connections: &OpcuaConnections,
+        points_path: Option<&Path>,
+        server_path: Option<&Path>,
+    ) -> Self {
         Self {
-            security: security_stamp(app),
+            security: security_stamp(connections),
             points: points_path.and_then(file_stamp),
             server: server_path.and_then(file_stamp),
         }
@@ -521,7 +528,7 @@ impl Baseline {
 
     fn changed(
         &self,
-        app: &AppConfig,
+        connections: &OpcuaConnections,
         points_path: Option<&Path>,
         server_path: Option<&Path>,
     ) -> Option<ReloadKind> {
@@ -529,7 +536,7 @@ impl Baseline {
         if server_path.and_then(file_stamp) != self.server {
             return Some(ReloadKind::Server);
         }
-        if security_stamp(app).as_slice() != self.security.as_slice() {
+        if security_stamp(connections).as_slice() != self.security.as_slice() {
             return Some(ReloadKind::Security);
         }
         if points_path.and_then(file_stamp) != self.points {
@@ -546,7 +553,7 @@ enum GenerationEnd {
 
 /// 跨代共享的 Server 运行参数。
 struct ServerContext<'a> {
-    app: &'a AppConfig,
+    connections: &'a OpcuaConnections,
     shutdown: &'a AtomicBool,
     points_path: Option<&'a Path>,
     server_path: Option<&'a Path>,
@@ -639,9 +646,11 @@ fn run_generation(
         // 主线程轮询停止标志与文件指纹，任一变化都结束本代 Server。
         let mut end = GenerationEnd::Shutdown;
         while !context.shutdown.load(Ordering::Relaxed) && !failed.load(Ordering::Relaxed) {
-            if let Some(kind) =
-                baseline.changed(context.app, context.points_path, context.server_path)
-            {
+            if let Some(kind) = baseline.changed(
+                context.connections,
+                context.points_path,
+                context.server_path,
+            ) {
                 end = GenerationEnd::Reload(kind);
                 break;
             }
@@ -710,7 +719,7 @@ fn apply_points_store(store: &PointStore, points: &PointsConfig) -> Result<()> {
 }
 
 pub fn run_server(
-    app: &AppConfig,
+    connections: &OpcuaConnections,
     points: &PointsConfig,
     points_path: Option<&Path>,
     server_path: Option<&Path>,
@@ -839,7 +848,7 @@ pub fn run_server(
             let mut started = false;
             let mut pending_reload = None;
             // server.toml 热重载后以新配置为准；旧配置在变更被拒绝时继续生效。
-            let mut current_app = app.clone();
+            let mut current_connections = connections.clone();
 
             loop {
                 if shutdown.load(Ordering::Relaxed) {
@@ -847,30 +856,34 @@ pub fn run_server(
                 }
 
                 // 记录本次加载前的指纹，供运行期对比；文件在加载后又被修改时会再触发一次重启。
-                let baseline = Baseline::current(&current_app, points_path, server_path);
+                let baseline = Baseline::current(&current_connections, points_path, server_path);
                 let current_points = {
                     let guard = points_config.read().unwrap_or_else(|err| err.into_inner());
                     (*guard).clone()
                 };
 
-                let runtimes =
-                    match build_runtimes(&current_app, &current_points, &point_store, &write_stats)
-                    {
-                        Ok(runtimes) => runtimes,
-                        Err(err) if !started => return Err(err),
-                        Err(err) => {
-                            eprintln!("[ConfigReload] 重新创建 Server 失败: {err:#}");
-                            let failed = Baseline::current(&current_app, points_path, server_path);
-                            wait_for_file_change_or_shutdown(
-                                &current_app,
-                                points_path,
-                                server_path,
-                                &failed,
-                                &shutdown,
-                            );
-                            continue;
-                        }
-                    };
+                let runtimes = match build_runtimes(
+                    &current_connections,
+                    &current_points,
+                    &point_store,
+                    &write_stats,
+                ) {
+                    Ok(runtimes) => runtimes,
+                    Err(err) if !started => return Err(err),
+                    Err(err) => {
+                        eprintln!("[ConfigReload] 重新创建 Server 失败: {err:#}");
+                        let failed =
+                            Baseline::current(&current_connections, points_path, server_path);
+                        wait_for_file_change_or_shutdown(
+                            &current_connections,
+                            points_path,
+                            server_path,
+                            &failed,
+                            &shutdown,
+                        );
+                        continue;
+                    }
+                };
 
                 match pending_reload.take() {
                     Some(ReloadKind::Security) => {
@@ -887,7 +900,7 @@ pub fn run_server(
 
                 let was_started = started;
                 let context = ServerContext {
-                    app: &current_app,
+                    connections: &current_connections,
                     shutdown: &shutdown,
                     points_path,
                     server_path,
@@ -943,9 +956,8 @@ pub fn run_server(
                                 let result = (|| -> Result<()> {
                                     let path = server_path
                                         .context("未配置 server.toml 路径，无法热重载")?;
-                                    let next = load_config(path)?;
-                                    validate_config(&next)?;
-                                    current_app = next;
+                                    current_connections =
+                                        OpcuaConnections::load(path, OpcuaRole::Server)?;
                                     Ok(())
                                 })();
 
@@ -964,9 +976,10 @@ pub fn run_server(
                     Err(err) if !was_started => return Err(err),
                     Err(err) => {
                         eprintln!("[CertReload] Server 运行失败: {err:#}");
-                        let failed = Baseline::current(&current_app, points_path, server_path);
+                        let failed =
+                            Baseline::current(&current_connections, points_path, server_path);
                         wait_for_file_change_or_shutdown(
-                            &current_app,
+                            &current_connections,
                             points_path,
                             server_path,
                             &failed,

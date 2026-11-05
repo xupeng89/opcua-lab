@@ -1,5 +1,7 @@
 use anyhow::Result;
-use comm_config::{load_config, load_points, validate_config, validate_points};
+use comm_config::{
+    OpcuaConnections, OpcuaRole, load_config, load_points, validate_config, validate_points,
+};
 use comm_opcua::run_server;
 use std::path::Path;
 
@@ -12,7 +14,9 @@ fn main() -> Result<()> {
     validate_config(&app)?;
     validate_points(&points)?;
 
-    run_server(&app, &points, Some(points_path), Some(server_path))?;
+    // 应用层负责从整份配置里提取 OPC UA 角色配置，协议层只看到 UA 连接。
+    let opcua = OpcuaConnections::from_config(&app, OpcuaRole::Server);
+    run_server(&opcua, &points, Some(points_path), Some(server_path))?;
 
     Ok(())
 }

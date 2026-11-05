@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use comm_config::{AppConfig, OpcuaRole, PointsConfig};
+use comm_config::{OpcuaConnections, PointsConfig};
 
 use crate::client_api::{
     PointUpdate, SubscriptionOptions, SubscriptionSession, browse_objects, connect_checked,
@@ -19,10 +19,11 @@ const TARGET_NAMESPACE_URI: &str = "urn:dtsp:opcua:lab";
 ///
 /// 本函数不向标准输出打印任何内容：连接状态由 [`ConnectionStateMachine`] 维护，
 /// 数据事件通过订阅通道交付，展示由调用方（CLI / TUI）负责。
-pub async fn run_client(app: &AppConfig, points: &PointsConfig) -> Result<()> {
-    let opcua = app
-        .enabled_opcua(OpcuaRole::Client)
-        .context("未找到启用的 OPC UA Client 配置")?;
+pub async fn run_client(connections: &OpcuaConnections, points: &PointsConfig) -> Result<()> {
+    let opcua = &connections
+        .first()
+        .context("未找到启用的 OPC UA Client 配置")?
+        .opcua;
 
     let endpoint = opcua.endpoint.clone();
     let subscription_options = SubscriptionOptions::from_config(opcua.subscription.as_ref())?;
