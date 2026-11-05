@@ -1,6 +1,12 @@
+//! 内存版 `PointStore`：进程内点位存储 + 修订号 + 变化事件广播。
+//!
+//! Server 与 Client 共享同一实例；写入方与订阅方通过 [`PointStore::subscribe`] 解耦。
+//! 本模块不含任何协议逻辑，迁移自原 `store.rs`，只调整了 `use` 路径。
+
 use crate::{
     error::PointError,
-    point::{PointEvent, PointMetadata, PointQuality, PointState, PointValue, RuntimeEvent},
+    event::{PointEvent, RuntimeEvent},
+    point::{PointMetadata, PointQuality, PointState, PointValue},
 };
 use std::{
     collections::HashMap,

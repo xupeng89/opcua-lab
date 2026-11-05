@@ -1,3 +1,7 @@
+//! 点位模型：身份、值、质量、元数据。
+//!
+//! 与协议无关——`comm-core` 不感知 open62541 或任何通信协议的存在。
+
 use serde::{Deserialize, Serialize};
 use std::time::SystemTime;
 
@@ -25,18 +29,6 @@ pub struct PointState {
     pub quality: PointQuality,
     pub timestamp: SystemTime,
     pub revision: u64,
-}
-
-#[derive(Debug, Clone)]
-pub struct PointEvent {
-    pub id: String,
-    pub state: PointState,
-}
-
-#[derive(Debug, Clone)]
-pub enum RuntimeEvent {
-    PointChanged(PointEvent),
-    Shutdown,
 }
 
 #[derive(Debug, Clone)]
