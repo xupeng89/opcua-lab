@@ -282,6 +282,7 @@ mapping.insert(mapper.mapping("Temperature", &node_id)?)?   // local_id ↔ 外�
 | `queue_size` | 1 | 单个监控项的缓存深度；丢数就靠它 |
 | `discard_oldest` | true | 队列满时丢最旧（保留最新值，适合过程量） |
 | `lifetime_count` | 10000 | 多少次发布无订阅者应答后销毁订阅 |
+| `max_keep_alive_count` | 10 | 无数据时多少个发布周期发一次 KeepAlive；太小浪费带宽，太大不利于判活 |
 
 写操作还有一个工程约束：**服务端拒绝 ≠ 客户端出错**。`access = "read_only"` 的点位、超出 `limits` 区间、角色无 `write_roles` 权限，都会返回 `BadNotWritable` / `BadOutOfRange` / `BadUserAccessDenied`，客户端要能区分"链路问题"和"业务拒绝"。
 
@@ -317,6 +318,18 @@ stateDiagram-v2
 - 退避：`RetryPolicy` 指数退避，`initial_delay` 1 s、`multiplier` 2、`max_delay` 30 s，封顶避免雪崩式重连。
 - 事件：`run_managed_connection` 对外发 `ConnectionEvent`，TUI 与上层据此更新状态显示。
 - **配置错误不重连**：配置里的点位在服务端找不到时返回 `SessionOutcome::Fatal`，直接结束而不是无限重试——重连解决不了"点表配错"。
+
+**可靠性参数**（`[connections.opcua.reliability]`，缺省值即仓库默认）：
+
+| 参数 | 缺省 | 作用 |
+| --- | --- | --- |
+| `connect_timeout_ms` | 5000 | 单次建连的超时 |
+| `probe_timeout_ms` | 4000 | 连接后探测（读 2255）的超时 |
+| `heartbeat_interval_ms` | 3000 | 心跳周期 |
+| `heartbeat_timeout_ms` | 2000 | 单次心跳的超时 |
+| `max_heartbeat_failures` | 2 | 连续失败多少次判定会话丢失 |
+
+按默认值算，从链路坏掉到判定断线最多约 3 s × 2 次 + 2 s 超时 ≈ 8 s，之后才进入退避重连。
 
 一个容易忽略的细节：**重连成功后必须重新建订阅、重新建映射**，因为 `SessionId` 和 `SubscriptionId` 都已作废。`run_connected_session` 每轮重连都完整执行一次 `initialize_session`（解析命名空间 → 浏览 → 建映射 → 建订阅），就是为了避免旧 ID 泄漏到新会话。
 
@@ -387,10 +400,10 @@ sequenceDiagram
 
 | 步骤 | 协议动作 | 本工程实现位置 |
 | --- | --- | --- |
-| 一 发现 | `FindServers`（未实现）/ endpoint 配置 | `config/client.toml`、`configure_server` 的 `opc.tcp://` 校验 |
+| 一 发现 | `FindServers`（未实现）/ endpoint 配置 | `config/client.toml`、`comm-config/src/validator.rs` 的 `opc.tcp://` 校验 |
 | 二 选 Endpoint | `GetEndpoints`（由配置表达） | `SecuritySettings::from_config` |
 | 三 证书 | SecureChannel 双向信任 | `security.rs`、`scripts/gen-dev-certs.sh`、`server/reload.rs::security_stamp` |
-| 四 建连 | `CreateSession` / `ActivateSession` | `client/connection.rs::connect_checked`、`heartbeat_loop`（`i=2255`） |
+| 四 建连 | `CreateSession` / `ActivateSession` | `client/connection.rs::connect_checked`（建连后读 `i=2255` 探测一次）、`client/run.rs::heartbeat_loop`（持续判活） |
 | 五 找 Node | `GetNamespaceArray` / `Browse` | `resolve_namespace`、`browse_objects`、`browse_tree`、`node_mapping.rs` |
 | 六 通讯 | `Read` / `Write` / `Subscribe` / `Call` | `client/read.rs`、`client/write.rs`、`client/subscription.rs::start_mapped`；`Call` 未接入 |
 | 七 重连 | 自建状态机 | `reliability.rs`、`managed.rs`、`client/run.rs` |

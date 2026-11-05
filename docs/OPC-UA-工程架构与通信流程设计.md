@@ -76,6 +76,30 @@ flowchart TB
     L6 -.->|"运行支撑"| L3
 ```
 
+### 1.1b 六层图与当前 workspace 的落点
+
+上图是 **DTSP 目标架构**。当前 `opcua-lab` 已经落地的部分与还没落地的层，对照如下：
+
+| 层 | 当前对应 | 状态 |
+| --- | --- | --- |
+| L1 外部工业系统 | 真实 PLC / DCS / 第三方 Server | 由现场提供，本仓库只用 asyncua 做互操作验证 |
+| L2 OPC UA 通信层 | `opcua-server` / `opcua-client`（薄入口）+ `comm-opcua::server` / `comm-opcua::client` | 已实现 |
+| L3 通信管理层 | 仅部分：`Client` 侧的连接/映射（`client/run.rs`、`node_mapping.rs`）与 `server/reload.rs` 的重载循环 | **没有独立的 Connection Manager / Router**，`Point Registry` 只有 OPC UA 侧映射，跨协议层缺失 |
+| L4 统一数据模型 | `comm-core`（PointStore / Point Metadata / RuntimeEvent）+ `comm-config`（配置 DTO） | 已实现（`PointState` 即 PointStore 内的值+质量+时间戳+revision） |
+| L5 DTSP 仿真业务层 | 外部 DTSP 工程 | 不在本仓库 |
+| L6 基础设施 | `open62541` 0.12 + `mbedtls`、Tokio、`config/pki` 证书、TOML 配置 | 已实现 |
+
+依赖方向（单向、无环，`cargo tree` 可复核）：
+
+```text
+comm-config  ─┐
+comm-core    ─┴→ comm-opcua → comm-tui → apps/opcua-*-tui
+                   ↑
+        opcua-server / opcua-client（薄入口，只依赖 comm-config + comm-opcua）
+```
+
+`comm-config` 与 `comm-core` 不依赖任何内部 crate；协议层只依赖这两个，`comm-tui` 才引入 `ratatui` 与 open62541。
+
 ### 1.2 两条数据通路
 
 **通路 A：DTSP 向外发布数据**
@@ -498,16 +522,16 @@ flowchart TB
 
 | 模块 | 当前基础 | 后续建设方向 |
 | --- | --- | --- |
-| comm-config | 已有配置加载 | 完善 Server / Client 统一配置 |
-| comm-core | 已有 PointStore | 增加远程点位身份与映射 |
-| comm-opcua / server | 已有 Server 基础 | 完善地址空间、权限、安全 |
-| comm-opcua / data_source | 已有读写桥接 | 完善数据质量与事件联动 |
-| comm-opcua / client | 已有连接与 API | 完善动态节点发现和映射 |
-| Subscription | 已有订阅基础 | 完善恢复、重建、数据补偿 |
-| reliability | 已有状态机与重连基础 | 完善 Session 与订阅恢复 |
-| Communication Router | **尚需设计** | 建立多协议统一数据路由 |
-| Point Registry | **尚需设计** | 管理本地点位与远程节点映射 |
-| Diagnostics | 部分基础能力 | 完善诊断、日志、统计 |
+| comm-config | 配置模型 + 加载 + 校验（`validator.rs`） | — |
+| comm-core | PointStore、Point Metadata、`ExternalIdentity` / `RemotePointMapping` | 远程点位身份的持久化；跨协议注册表 |
+| comm-opcua / server | 地址空间、权限、安全、诊断、热重载（`server/` 8 个文件） | 更细粒度的热更新（不重建 UA_Server） |
+| comm-opcua / data_source | 读写桥接、质量与时间戳映射 | 陈旧值判定、断线期间 Bad/Stale 语义 |
+| comm-opcua / client | 连接、浏览、批量读写、映射订阅（`client/` 7 个文件） | `FindServers` / `GetEndpoints` 发现能力 |
+| Subscription | `SubscriptionOptions` 全参数暴露、`start_mapped` | `TransferSubscriptions` 续传、运行中订阅统计 |
+| reliability | 状态机、心跳、退避重连（`managed.rs` + `client/run.rs`） | 重连期间的写入队列策略 |
+| Communication Router | **未实现** | 多协议统一数据路由 |
+| Point Registry | 已有 OPC UA 侧映射（`NodeMapping`） | 跨协议统一注册表 |
+| Diagnostics | `server/diagnostics.rs`（6 个指标节点） | 口径聚合、与审计日志统一 |
 
 **四个概念不能混为一谈**
 
@@ -543,21 +567,20 @@ DTSP 本地点位
   local_id  ↔  remote_endpoint + remote_namespace_uri + remote_node_id
 ```
 
-建议把远程点位映射设计成独立数据结构（Point Registry），包含：
+当前 OPC UA 侧已经按上面的思路落地（见 `comm-core/src/identity/` 与 `comm-opcua/src/node_mapping.rs`）：
 
-```text
-外部点位 ID
-OPC UA NodeId（含 namespace URI，而非仅 ns 索引）
-数据类型
-当前值
-质量码
-时间戳
-更新时间
-```
+- `ExternalIdentity`：`endpoint` + 可选 `namespace_uri` + 规范化 `identifier`；
+- `RemotePointMapping`：`local_id` ↔ `ExternalIdentity`；
+- `NodeMapping`：双向索引，插入时拒绝“一个外部节点映射到两个点位”和“一个点位映射到两个外部节点”；
+- `SubscriptionSession::start_mapped`：只传 NodeId，由映射表反查本地点位，未映射直接报错。
+
+**仍未做的是跨协议的 Point Registry**：把数据类型、当前值、质量码、时间戳、更新时间这些元数据一并纳入统一注册表，并支持跨 MQTT / Modbus 复用，以及映射表的持久化。当前映射表只活在进程内存里，随会话重建。
 
 ---
 
-## 7. PPT 中如何使用这些图
+## 7. 这些图在 PPT 中的落地情况
+
+本文档最初是讲师用幻灯片《OPC UA 通信协议与 opcua-lab 实现》第二部分的底稿。该幻灯片已定稿（32 页），本节的图对应关系保留作追溯：
 
 | PPT 位置 | 使用图 | 目的 |
 | --- | --- | --- |
@@ -569,7 +592,9 @@ OPC UA NodeId（含 namespace URI，而非仅 ns 索引）
 | 可靠性设计 | 重连恢复时序图 | 理解工业通信异常处理 |
 | 工程总结 | 生命周期流程图 | 串联整个工程 |
 
-核心建议：先把这套架构确立为 DTSP 的 OPC UA 目标架构，再逐步对照 opcua-lab 实现；学习时不停留在 `AsyncClient`、`ServerBuilder`、`Browse`、`Read` 等 API 表面，而要理解每个 API 在工业通信系统中的职责。
+落地的页以七步连接路线为骨架（发现 → 端点 → 证书 → 会话 → 定位 → 通讯 → 重连），对应关系见 [OPC-UA-客户端连接路线-工程使用说明.md](./OPC-UA-客户端连接路线-工程使用说明.md)。
+
+核心建议不变：先把这套架构确立为 DTSP 的 OPC UA 目标架构，再逐步对照 opcua-lab 实现；学习时不停留在 `AsyncClient`、`ServerBuilder`、`Browse`、`Read` 等 API 表面，而要理解每个 API 在工业通信系统中的职责。
 
 ---
 
@@ -583,8 +608,12 @@ OPC UA NodeId（含 namespace URI，而非仅 ns 索引）
 
 ---
 
-## 9. 下一步
+## 9. 当前的剩余事项
 
-1. 把本设计固化为一页「工程使用总纲」与一张「端到端生命周期图」，作为 PPT 第二部分的骨架；
-2. 按本设计做 PPT 页级映射表（保留 / 重写 / 新增）；
-3. 再把这套架构落实成 opcua-lab 的 Rust Workspace 模块设计（每个 crate、模块、接口的职责）。
+原先列的三步（固化“工程使用总纲”与“生命周期图”、做 PPT 页级映射、把架构落成 Rust 模块设计）前两步已随幻灯片定稿完成，第三步在 `opcua-lab` 中已落地（`comm-core` / `comm-opcua` 分离 + 模块拆分，见 [Rust-Workspace-迁移对照表.md](./Rust-Workspace-迁移对照表.md)）。
+
+现在这套设计真正缺的是：
+
+1. **L3 通信管理层**：`Connection Manager` / `Communication Router` 还没有独立模块，目前由 `client/run.rs`、`managed.rs` 各自承担一部分编排；
+2. **跨协议 Point Registry**：映射表只覆盖 OPC UA，且不持久化；
+3. **服务器发现**：`FindServers` / `GetEndpoints` / mDNS 均未实现，架构图中的“先发现再连接”目前只能靠配置静态直连。
