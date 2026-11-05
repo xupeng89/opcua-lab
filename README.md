@@ -453,18 +453,23 @@ security_mode = "None"
 
 配置生效范围：
 
-- **自动热重载**：服务端证书/私钥、`trust_list` / `crl_list` 目录、`points.toml` 的点位定义与模拟参数。文件变化后约 1 秒内重建 UA_Server，期间会话与订阅短暂中断，客户端自动重连。
-- **必须重启**：`server.toml` 的连接、端点、安全策略/用户/信任目录路径等结构性配置。
+- **自动热重载**：`server.toml` 的端点、命名空间、安全策略、证书/信任目录路径、用户/角色与连接增删；服务端证书/私钥文件、`trust_list` / `crl_list` 目录；`points.toml` 的点位定义与模拟参数。文件变化后约 1 秒内重建 UA_Server，期间会话与订阅短暂中断，客户端自动重连。
 - **点位热重载限制**：新增/删除点位、修改模拟启停/步长/间隔/边界均生效；已有点位保留当前值。已有点位的 `data_type` 变化会被拒绝并继续使用旧配置，需重启进程。
+- **配置拒绝**：`server.toml` 或 `points.toml` 解析/校验失败时保留上一份可用配置，进程继续运行，等待下次文件变化。
+- **Server TUI 限制**：监控端连接使用的用户名/密码在启动时读取；在 `server.toml` 中修改用户后，Server TUI 需重启才能用新凭据登录。
 
 ```sh
 # 运行中直接编辑，无需重启 Server
+vim config/server.toml
 vim config/points.toml
 ```
 
 日志：
 
 ```text
+[ConfigReload] 检测到 server.toml 变更，正在重载服务端配置
+[ConfigReload] server.toml 已重载，Server 已重启
+[ConfigReload] 拒绝 server.toml 变更: ...；继续使用旧配置
 [ConfigReload] 检测到 points.toml 变更，正在重载点位配置
 [ConfigReload] 点位配置已重载，Server 已重启
 [ConfigReload] 拒绝 points.toml 变更: ...；继续使用旧配置

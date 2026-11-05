@@ -1101,6 +1101,68 @@ async fn points_change_restarts_server_and_keeps_values() -> Result<()> {
     Ok(())
 }
 
+/// server.toml 热重载：端点切换生效，非法配置被拒绝且进程继续运行。
+#[tokio::test]
+async fn server_config_change_restarts_server_and_moves_endpoint() -> Result<()> {
+    let port = free_port()?;
+    let new_port = loop {
+        let candidate = free_port()?;
+        if candidate != port {
+            break candidate;
+        }
+    };
+    let old_endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let new_endpoint = format!("opc.tcp://127.0.0.1:{new_port}");
+    let config = TempConfig::write(
+        port,
+        &server_config(port, "None", "None", ""),
+        DEFAULT_POINTS,
+    )?;
+    let server_file = config.0.join("config").join("server.toml");
+
+    let (mut server, mut logs) = spawn_server_capture(&config.0)?;
+    let client = wait_connectable(&old_endpoint, &SecuritySettings::default()).await?;
+    let ns = resolve_namespace(&client, "urn:dtsp:opcua:lab").await?;
+
+    std::fs::write(&server_file, server_config(new_port, "None", "None", ""))?;
+
+    let detecting =
+        wait_for_audit_line(&mut logs, "[ConfigReload]", "检测到 server.toml 变更").await?;
+    assert!(detecting.contains("重载服务端配置"), "{detecting}");
+    let reloaded = wait_for_audit_line(&mut logs, "[ConfigReload]", "server.toml 已重载").await?;
+    assert!(reloaded.contains("Server 已重启"), "{reloaded}");
+
+    let new_client = wait_connectable(&new_endpoint, &SecuritySettings::default()).await?;
+    let temperature = ua::NodeId::string(ns, "Temperature");
+    assert_eq!(
+        read_typed_value(&new_client, &temperature).await?,
+        "25.000",
+        "新端点应提供原点位"
+    );
+    assert!(
+        connect_checked(&old_endpoint, PROBE_TIMEOUT, &SecuritySettings::default())
+            .await
+            .is_err(),
+        "旧端点应已关闭"
+    );
+    assert!(!probe_read(&client).await, "旧端点客户端应失效");
+
+    // 非法 TOML 应被拒绝，进程继续使用上一份配置。
+    std::fs::write(&server_file, "[[connections]\n")?;
+
+    let rejected =
+        wait_for_audit_line(&mut logs, "[ConfigReload]", "拒绝 server.toml 变更").await?;
+    assert!(!rejected.is_empty());
+    assert!(server.try_wait()?.is_none(), "配置被拒绝后进程不应退出");
+
+    let new_client = wait_connectable(&new_endpoint, &SecuritySettings::default()).await?;
+    assert_eq!(read_typed_value(&new_client, &temperature).await?, "25.000");
+
+    let _ = server.kill();
+    let _ = server.wait();
+    Ok(())
+}
+
 /// 服务端信任列表：只信任目录中的客户端证书，未受信客户端在握手阶段被拒。
 #[tokio::test]
 async fn server_rejects_client_not_in_trust_list() -> Result<()> {

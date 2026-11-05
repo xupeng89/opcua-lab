@@ -4,7 +4,7 @@ use crate::security::SecuritySettings;
 use anyhow::{Context, Result};
 use comm_config::{
     AppConfig, OpcuaConfig, OpcuaRole, PointAccess, PointConfig, PointDataType, PointsConfig,
-    load_points, validate_points,
+    load_config, load_points, validate_config, validate_points,
 };
 use comm_core::PointMetadata;
 use comm_core::{PointError, PointStore, PointValue};
@@ -465,11 +465,12 @@ fn security_stamp(app: &AppConfig) -> Vec<(PathBuf, Option<(u128, u64)>)> {
 fn wait_for_file_change_or_shutdown(
     app: &AppConfig,
     points_path: Option<&Path>,
+    server_path: Option<&Path>,
     baseline: &Baseline,
     shutdown: &AtomicBool,
 ) {
     while !shutdown.load(Ordering::Relaxed) {
-        if baseline.changed(app, points_path).is_some() {
+        if baseline.changed(app, points_path, server_path).is_some() {
             break;
         }
         thread::sleep(Duration::from_millis(200));
@@ -499,23 +500,35 @@ fn build_runtimes(
 enum ReloadKind {
     Security,
     Points,
+    Server,
 }
 
 #[derive(Clone, PartialEq, Eq)]
 struct Baseline {
     security: Vec<(PathBuf, Option<(u128, u64)>)>,
     points: Option<(u128, u64)>,
+    server: Option<(u128, u64)>,
 }
 
 impl Baseline {
-    fn current(app: &AppConfig, points_path: Option<&Path>) -> Self {
+    fn current(app: &AppConfig, points_path: Option<&Path>, server_path: Option<&Path>) -> Self {
         Self {
             security: security_stamp(app),
             points: points_path.and_then(file_stamp),
+            server: server_path.and_then(file_stamp),
         }
     }
 
-    fn changed(&self, app: &AppConfig, points_path: Option<&Path>) -> Option<ReloadKind> {
+    fn changed(
+        &self,
+        app: &AppConfig,
+        points_path: Option<&Path>,
+        server_path: Option<&Path>,
+    ) -> Option<ReloadKind> {
+        // server.toml 可能改变证书路径，先处理它，后续指纹按新配置计算。
+        if server_path.and_then(file_stamp) != self.server {
+            return Some(ReloadKind::Server);
+        }
         if security_stamp(app).as_slice() != self.security.as_slice() {
             return Some(ReloadKind::Security);
         }
@@ -536,12 +549,13 @@ struct ServerContext<'a> {
     app: &'a AppConfig,
     shutdown: &'a AtomicBool,
     points_path: Option<&'a Path>,
+    server_path: Option<&'a Path>,
     uptime_start: Instant,
     write_stats: &'a Arc<WriteStats>,
     simulation_updates: &'a Arc<AtomicU64>,
 }
 
-/// 运行一代 Server 实例，直到收到停止信号或安全/点位文件发生变化。
+/// 运行一代 Server 实例，直到收到停止信号或配置文件发生变化。
 fn run_generation(
     runtimes: Vec<ServerRuntime>,
     context: &ServerContext<'_>,
@@ -625,7 +639,9 @@ fn run_generation(
         // 主线程轮询停止标志与文件指纹，任一变化都结束本代 Server。
         let mut end = GenerationEnd::Shutdown;
         while !context.shutdown.load(Ordering::Relaxed) && !failed.load(Ordering::Relaxed) {
-            if let Some(kind) = baseline.changed(context.app, context.points_path) {
+            if let Some(kind) =
+                baseline.changed(context.app, context.points_path, context.server_path)
+            {
                 end = GenerationEnd::Reload(kind);
                 break;
             }
@@ -697,6 +713,7 @@ pub fn run_server(
     app: &AppConfig,
     points: &PointsConfig,
     points_path: Option<&Path>,
+    server_path: Option<&Path>,
 ) -> Result<()> {
     // 1. 初始化统一点位存储：所有 Server 实例共享，任一实例写入对其他实例可见。
     let point_store = PointStore::new(1024);
@@ -816,19 +833,13 @@ pub fn run_server(
             }
         });
 
-        // 3.2 逐代运行：安全文件或点位配置变化时重建全部 Server；
+        // 3.2 逐代运行：配置文件变化时重建全部 Server；
         // PointStore、模拟线程与诊断计数跨代保留。
         let result = (|| -> Result<()> {
             let mut started = false;
             let mut pending_reload = None;
-            let context = ServerContext {
-                app,
-                shutdown: &shutdown,
-                points_path,
-                uptime_start,
-                write_stats: &write_stats,
-                simulation_updates: &simulation_updates,
-            };
+            // server.toml 热重载后以新配置为准；旧配置在变更被拒绝时继续生效。
+            let mut current_app = app.clone();
 
             loop {
                 if shutdown.load(Ordering::Relaxed) {
@@ -836,20 +847,27 @@ pub fn run_server(
                 }
 
                 // 记录本次加载前的指纹，供运行期对比；文件在加载后又被修改时会再触发一次重启。
-                let baseline = Baseline::current(app, points_path);
+                let baseline = Baseline::current(&current_app, points_path, server_path);
                 let current_points = {
                     let guard = points_config.read().unwrap_or_else(|err| err.into_inner());
                     (*guard).clone()
                 };
 
                 let runtimes =
-                    match build_runtimes(app, &current_points, &point_store, &write_stats) {
+                    match build_runtimes(&current_app, &current_points, &point_store, &write_stats)
+                    {
                         Ok(runtimes) => runtimes,
                         Err(err) if !started => return Err(err),
                         Err(err) => {
-                            eprintln!("[CertReload] 重新创建 Server 失败: {err:#}");
-                            let failed = Baseline::current(app, points_path);
-                            wait_for_file_change_or_shutdown(app, points_path, &failed, &shutdown);
+                            eprintln!("[ConfigReload] 重新创建 Server 失败: {err:#}");
+                            let failed = Baseline::current(&current_app, points_path, server_path);
+                            wait_for_file_change_or_shutdown(
+                                &current_app,
+                                points_path,
+                                server_path,
+                                &failed,
+                                &shutdown,
+                            );
                             continue;
                         }
                     };
@@ -861,10 +879,22 @@ pub fn run_server(
                     Some(ReloadKind::Points) => {
                         println!("[ConfigReload] 点位配置已重载，Server 已重启");
                     }
+                    Some(ReloadKind::Server) => {
+                        println!("[ConfigReload] server.toml 已重载，Server 已重启");
+                    }
                     None => {}
                 }
 
                 let was_started = started;
+                let context = ServerContext {
+                    app: &current_app,
+                    shutdown: &shutdown,
+                    points_path,
+                    server_path,
+                    uptime_start,
+                    write_stats: &write_stats,
+                    simulation_updates: &simulation_updates,
+                };
 
                 match run_generation(runtimes, &context, &baseline) {
                     Ok(GenerationEnd::Shutdown) => break,
@@ -905,6 +935,27 @@ pub fn run_server(
                                     pending_reload = None;
                                 }
                             }
+                            ReloadKind::Server => {
+                                println!(
+                                    "[ConfigReload] 检测到 server.toml 变更，正在重载服务端配置"
+                                );
+
+                                let result = (|| -> Result<()> {
+                                    let path = server_path
+                                        .context("未配置 server.toml 路径，无法热重载")?;
+                                    let next = load_config(path)?;
+                                    validate_config(&next)?;
+                                    current_app = next;
+                                    Ok(())
+                                })();
+
+                                if let Err(err) = result {
+                                    eprintln!(
+                                        "[ConfigReload] 拒绝 server.toml 变更: {err:#}；继续使用旧配置"
+                                    );
+                                    pending_reload = None;
+                                }
+                            }
                         }
 
                         // 给旧端口的关闭留出时间，避免重建时端口仍被占用。
@@ -913,8 +964,14 @@ pub fn run_server(
                     Err(err) if !was_started => return Err(err),
                     Err(err) => {
                         eprintln!("[CertReload] Server 运行失败: {err:#}");
-                        let failed = Baseline::current(app, points_path);
-                        wait_for_file_change_or_shutdown(app, points_path, &failed, &shutdown);
+                        let failed = Baseline::current(&current_app, points_path, server_path);
+                        wait_for_file_change_or_shutdown(
+                            &current_app,
+                            points_path,
+                            server_path,
+                            &failed,
+                            &shutdown,
+                        );
                     }
                 }
             }

@@ -4,14 +4,15 @@ use comm_opcua::run_server;
 use std::path::Path;
 
 fn main() -> Result<()> {
-    let app = load_config("config/server.toml")?;
+    let server_path = Path::new("config/server.toml");
+    let app = load_config(server_path)?;
     let points_path = Path::new("config/points.toml");
     let points = load_points(points_path)?;
 
     validate_config(&app)?;
     validate_points(&points)?;
 
-    run_server(&app, &points, Some(points_path))?;
+    run_server(&app, &points, Some(points_path), Some(server_path))?;
 
     Ok(())
 }

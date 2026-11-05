@@ -1,6 +1,6 @@
 use serde::Deserialize;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AppConfig {
     pub application: ApplicationConfig,
@@ -41,14 +41,14 @@ impl AppConfig {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApplicationConfig {
     pub name: String,
     pub config_version: u32,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "protocol", rename_all = "snake_case")]
 // 配置只在启动时解析一次，枚举体积不影响运行时，不做装箱。
 #[allow(clippy::large_enum_variant)]
@@ -96,7 +96,7 @@ pub enum OpcuaRole {
     Server,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MqttRole {
     Publisher,
@@ -104,14 +104,14 @@ pub enum MqttRole {
     Both,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModbusRole {
     Client,
     Server,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OpcuaConfig {
     pub endpoint: String,
@@ -239,7 +239,7 @@ fn default_max_keep_alive_count() -> u32 {
     10
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MqttConfig {
     pub broker: String,
@@ -251,7 +251,7 @@ pub struct MqttConfig {
     pub retain: bool,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModbusConfig {
     pub bind: String,
