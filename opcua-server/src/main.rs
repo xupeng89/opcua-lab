@@ -1,15 +1,17 @@
 use anyhow::Result;
 use comm_config::{load_config, load_points, validate_config, validate_points};
 use comm_opcua::run_server;
+use std::path::Path;
 
 fn main() -> Result<()> {
     let app = load_config("config/server.toml")?;
-    let points = load_points("config/points.toml")?;
+    let points_path = Path::new("config/points.toml");
+    let points = load_points(points_path)?;
 
     validate_config(&app)?;
     validate_points(&points)?;
 
-    run_server(&app, &points)?;
+    run_server(&app, &points, Some(points_path))?;
 
     Ok(())
 }

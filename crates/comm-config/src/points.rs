@@ -1,6 +1,6 @@
 use serde::Deserialize;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PointsConfig {
     #[serde(default)]
@@ -10,7 +10,7 @@ pub struct PointsConfig {
     pub points: Vec<PointConfig>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ObjectConfig {
     pub id: String,
@@ -21,7 +21,7 @@ pub struct ObjectConfig {
     pub display_name: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PointConfig {
     pub id: String,
@@ -52,14 +52,14 @@ pub enum PointDataType {
     String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PointAccess {
     ReadOnly,
     ReadWrite,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SimulationConfig {
     pub enabled: bool,
@@ -70,7 +70,7 @@ pub struct SimulationConfig {
     pub max: f64,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SimulationMode {
     Increment,

@@ -453,8 +453,22 @@ security_mode = "None"
 
 配置生效范围：
 
-- **必须重启**：连接与端点、安全策略/证书、`points.toml` 的对象层级与点位定义、模拟参数。
-- **未来可热更新（未实现）**：点位当前值、模拟启停、部分订阅参数。
+- **自动热重载**：服务端证书/私钥、`trust_list` / `crl_list` 目录、`points.toml` 的点位定义与模拟参数。文件变化后约 1 秒内重建 UA_Server，期间会话与订阅短暂中断，客户端自动重连。
+- **必须重启**：`server.toml` 的连接、端点、安全策略/用户/信任目录路径等结构性配置。
+- **点位热重载限制**：新增/删除点位、修改模拟启停/步长/间隔/边界均生效；已有点位保留当前值。已有点位的 `data_type` 变化会被拒绝并继续使用旧配置，需重启进程。
+
+```sh
+# 运行中直接编辑，无需重启 Server
+vim config/points.toml
+```
+
+日志：
+
+```text
+[ConfigReload] 检测到 points.toml 变更，正在重载点位配置
+[ConfigReload] 点位配置已重载，Server 已重启
+[ConfigReload] 拒绝 points.toml 变更: ...；继续使用旧配置
+```
 
 从目前 `opcua-lab` 的实现来看，你已经完成了 OPC UA 通信原型 + 双 TUI 调试工具的基础架构。
 
@@ -513,8 +527,8 @@ P0 · 必须
 
 现有 `PointStore` 已有 Value、Quality、Timestamp、Revision，但还需要把 OPC UA 的 `StatusCode`、SourceTimestamp、ServerTimestamp 与内部状态正确映射，处理通信中断后的 Bad/Stale 数据，避免将旧值当成实时值。
 
-**点位注册链路（配置 → 节点 → 值）未完善**：目前点位是启动时按 `points.toml` 一次性注册进地址空间的（建 Object 层级 → 建 Variable 节点、分配 `NodeId` → `HasComponent` 挂载 → `register_metadata` 到 PointStore），属于静态注册。要接近完善，需要考虑：
-- **运行时热注册/热更新**：点位在运行中动态加入/移除/改配置而不重启 Server；NodeId 的动态分配与回收管理。
+**点位注册链路（配置 → 节点 → 值）**：启动时按 `points.toml` 注册，运行中修改文件会重建地址空间并热重载点位定义。仍需完善：
+- **更细粒度的热更新**：当前通过重建 UA_Server 生效，订阅会短暂中断；后续可考虑仅增删节点而不重建整个 Server，以及 NodeId 的动态分配与回收管理。
 - **配置驱动的模型生成**：由配置更完整地自动生成对象层级、类型（ObjectType/VariableType）、NodeId 策略与命名空间映射，减少手写绑定。
 - **注册一致性**：地址空间节点与 PointStore 点位 id 的映射校验，避免节点存在但值缺失（或反之）的错位。
 

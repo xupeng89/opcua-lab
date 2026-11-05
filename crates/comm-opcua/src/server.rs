@@ -4,9 +4,10 @@ use crate::security::SecuritySettings;
 use anyhow::{Context, Result};
 use comm_config::{
     AppConfig, OpcuaConfig, OpcuaRole, PointAccess, PointConfig, PointDataType, PointsConfig,
+    load_points, validate_points,
 };
 use comm_core::PointMetadata;
-use comm_core::{PointStore, PointValue};
+use comm_core::{PointError, PointStore, PointValue};
 use open62541::{
     Attributes, DEFAULT_PORT_NUMBER, ObjectNode, Server, ServerBuilder, ServerRunner, VariableNode,
     ua,
@@ -21,7 +22,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
@@ -461,13 +462,14 @@ fn security_stamp(app: &AppConfig) -> Vec<(PathBuf, Option<(u128, u64)>)> {
     stamps
 }
 
-fn wait_for_cert_change_or_shutdown(
+fn wait_for_file_change_or_shutdown(
     app: &AppConfig,
-    baseline: &[(PathBuf, Option<(u128, u64)>)],
+    points_path: Option<&Path>,
+    baseline: &Baseline,
     shutdown: &AtomicBool,
 ) {
     while !shutdown.load(Ordering::Relaxed) {
-        if security_stamp(app).as_slice() != baseline {
+        if baseline.changed(app, points_path).is_some() {
             break;
         }
         thread::sleep(Duration::from_millis(200));
@@ -493,20 +495,57 @@ fn build_runtimes(
     Ok(runtimes)
 }
 
-enum GenerationEnd {
-    Shutdown,
-    Reload,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReloadKind {
+    Security,
+    Points,
 }
 
-/// 运行一代 Server 实例，直到收到停止信号或证书文件发生变化。
+#[derive(Clone, PartialEq, Eq)]
+struct Baseline {
+    security: Vec<(PathBuf, Option<(u128, u64)>)>,
+    points: Option<(u128, u64)>,
+}
+
+impl Baseline {
+    fn current(app: &AppConfig, points_path: Option<&Path>) -> Self {
+        Self {
+            security: security_stamp(app),
+            points: points_path.and_then(file_stamp),
+        }
+    }
+
+    fn changed(&self, app: &AppConfig, points_path: Option<&Path>) -> Option<ReloadKind> {
+        if security_stamp(app).as_slice() != self.security.as_slice() {
+            return Some(ReloadKind::Security);
+        }
+        if points_path.and_then(file_stamp) != self.points {
+            return Some(ReloadKind::Points);
+        }
+        None
+    }
+}
+
+enum GenerationEnd {
+    Shutdown,
+    Reload(ReloadKind),
+}
+
+/// 跨代共享的 Server 运行参数。
+struct ServerContext<'a> {
+    app: &'a AppConfig,
+    shutdown: &'a AtomicBool,
+    points_path: Option<&'a Path>,
+    uptime_start: Instant,
+    write_stats: &'a Arc<WriteStats>,
+    simulation_updates: &'a Arc<AtomicU64>,
+}
+
+/// 运行一代 Server 实例，直到收到停止信号或安全/点位文件发生变化。
 fn run_generation(
     runtimes: Vec<ServerRuntime>,
-    app: &AppConfig,
-    shutdown: &AtomicBool,
-    baseline: &[(PathBuf, Option<(u128, u64)>)],
-    uptime_start: Instant,
-    write_stats: &Arc<WriteStats>,
-    simulation_updates: &Arc<AtomicU64>,
+    context: &ServerContext<'_>,
+    baseline: &Baseline,
 ) -> Result<GenerationEnd> {
     let running = AtomicBool::new(true);
     let failed = AtomicBool::new(false);
@@ -525,8 +564,9 @@ fn run_generation(
 
             // 每个 Server 一个诊断线程：UA_Server_getStatistics 线程安全。
             let stats_server = server.clone();
-            let stats_write_stats = Arc::clone(write_stats);
-            let stats_simulation_updates = Arc::clone(simulation_updates);
+            let stats_write_stats = Arc::clone(context.write_stats);
+            let stats_simulation_updates = Arc::clone(context.simulation_updates);
+            let stats_uptime_start = context.uptime_start;
             let stats_running = &running;
 
             stats_handles.push(scope.spawn(move || {
@@ -549,7 +589,7 @@ fn run_generation(
                     write_u64(
                         &stats_server,
                         &diagnostics.uptime,
-                        uptime_start.elapsed().as_secs(),
+                        stats_uptime_start.elapsed().as_secs(),
                     );
                     write_u64(
                         &stats_server,
@@ -582,11 +622,11 @@ fn run_generation(
             }));
         }
 
-        // 主线程轮询停止标志与证书指纹，任一变化都结束本代 Server。
+        // 主线程轮询停止标志与文件指纹，任一变化都结束本代 Server。
         let mut end = GenerationEnd::Shutdown;
-        while !shutdown.load(Ordering::Relaxed) && !failed.load(Ordering::Relaxed) {
-            if security_stamp(app).as_slice() != baseline {
-                end = GenerationEnd::Reload;
+        while !context.shutdown.load(Ordering::Relaxed) && !failed.load(Ordering::Relaxed) {
+            if let Some(kind) = baseline.changed(context.app, context.points_path) {
+                end = GenerationEnd::Reload(kind);
                 break;
             }
             thread::sleep(Duration::from_millis(200));
@@ -614,19 +654,33 @@ fn run_generation(
     })
 }
 
-pub fn run_server(app: &AppConfig, points: &PointsConfig) -> Result<()> {
-    // 1. 初始化统一点位存储：所有 Server 实例共享，任一实例写入对其他实例可见。
-    let point_store = PointStore::new(1024);
-    let write_stats = Arc::new(WriteStats::default());
-    let simulation_updates = Arc::new(AtomicU64::new(0));
+/// 已有点位的数据类型变化无法在运行中平滑迁移，拒绝本次更新并保留旧配置。
+fn ensure_compatible_points(current: &PointsConfig, next: &PointsConfig) -> Result<()> {
+    for point in &next.points {
+        if let Some(old) = current.points.iter().find(|old| old.id == point.id)
+            && old.data_type != point.data_type
+        {
+            anyhow::bail!("点位 {} 数据类型变化需要重启进程", point.id);
+        }
+    }
+    Ok(())
+}
 
+/// 把点位配置同步到 PointStore：新点位注册初始值，已有点位保留当前值，只刷新 metadata。
+fn apply_points_store(store: &PointStore, points: &PointsConfig) -> Result<()> {
     for point in &points.points {
-        let initial_value =
-            point_initial_value(point).with_context(|| format!("点位 {} 初始值错误", point.id))?;
+        if let Err(err) = store.get(&point.id) {
+            if !matches!(err, PointError::NotFound(_)) {
+                return Err(err.into());
+            }
 
-        point_store.register(point.id.clone(), initial_value)?;
+            let initial_value = point_initial_value(point)
+                .with_context(|| format!("点位 {} 初始值错误", point.id))?;
+            store.register(point.id.clone(), initial_value)?;
+        }
+
         let (min, max) = write_limits(point);
-        point_store.register_metadata(
+        store.register_metadata(
             point.id.clone(),
             PointMetadata {
                 writable: matches!(point.access, PointAccess::ReadWrite),
@@ -635,6 +689,24 @@ pub fn run_server(app: &AppConfig, points: &PointsConfig) -> Result<()> {
             },
         )?;
     }
+
+    Ok(())
+}
+
+pub fn run_server(
+    app: &AppConfig,
+    points: &PointsConfig,
+    points_path: Option<&Path>,
+) -> Result<()> {
+    // 1. 初始化统一点位存储：所有 Server 实例共享，任一实例写入对其他实例可见。
+    let point_store = PointStore::new(1024);
+    let write_stats = Arc::new(WriteStats::default());
+    let simulation_updates = Arc::new(AtomicU64::new(0));
+    apply_points_store(&point_store, points)?;
+
+    // 点位配置由模拟线程与重载流程共享；generation 用于重载后重置模拟调度。
+    let points_config: Arc<RwLock<PointsConfig>> = Arc::new(RwLock::new((*points).clone()));
+    let points_generation = Arc::new(AtomicU64::new(0));
 
     // 2. Ctrl-C 由 tokio 监听：所有 Server 都改由取消标志驱动，便于进程内重启。
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -665,20 +737,28 @@ pub fn run_server(app: &AppConfig, points: &PointsConfig) -> Result<()> {
         // 3.1 Simulation 线程：只更新 PointStore，不直接操作 OPC UA Server
         let simulation_store = point_store.clone();
         let simulation_shutdown = &shutdown;
-        let simulation_points = points;
+        let simulation_points = Arc::clone(&points_config);
+        let simulation_generation = Arc::clone(&points_generation);
         let simulation_counter = Arc::clone(&simulation_updates);
 
         let simulation_thread = scope.spawn(move || {
-            let mut last_updates: Vec<Instant> = simulation_points
-                .points
-                .iter()
-                .map(|_| Instant::now())
-                .collect();
+            let mut last_updates: Vec<Instant> = Vec::new();
+            let mut generation = u64::MAX;
 
             while !simulation_shutdown.load(Ordering::Relaxed) {
                 thread::sleep(Duration::from_millis(20));
 
-                for (i, point) in simulation_points.points.iter().enumerate() {
+                // 点位配置重载后重置所有模拟定时，避免沿用旧点位的索引与计时。
+                let points = simulation_points
+                    .read()
+                    .unwrap_or_else(|err| err.into_inner());
+                let current_generation = simulation_generation.load(Ordering::Relaxed);
+                if generation != current_generation {
+                    last_updates = vec![Instant::now(); points.points.len()];
+                    generation = current_generation;
+                }
+
+                for (i, point) in points.points.iter().enumerate() {
                     if simulation_shutdown.load(Ordering::Relaxed) {
                         break;
                     }
@@ -736,10 +816,19 @@ pub fn run_server(app: &AppConfig, points: &PointsConfig) -> Result<()> {
             }
         });
 
-        // 3.2 逐代运行：证书变化时重建全部 Server；PointStore 与模拟线程跨代保留。
+        // 3.2 逐代运行：安全文件或点位配置变化时重建全部 Server；
+        // PointStore、模拟线程与诊断计数跨代保留。
         let result = (|| -> Result<()> {
             let mut started = false;
-            let mut reloading = false;
+            let mut pending_reload = None;
+            let context = ServerContext {
+                app,
+                shutdown: &shutdown,
+                points_path,
+                uptime_start,
+                write_stats: &write_stats,
+                simulation_updates: &simulation_updates,
+            };
 
             loop {
                 if shutdown.load(Ordering::Relaxed) {
@@ -747,48 +836,85 @@ pub fn run_server(app: &AppConfig, points: &PointsConfig) -> Result<()> {
                 }
 
                 // 记录本次加载前的指纹，供运行期对比；文件在加载后又被修改时会再触发一次重启。
-                let loaded_stamp = security_stamp(app);
-
-                let runtimes = match build_runtimes(app, points, &point_store, &write_stats) {
-                    Ok(runtimes) => runtimes,
-                    Err(err) if !started => return Err(err),
-                    Err(err) => {
-                        eprintln!("[CertReload] 重新创建 Server 失败: {err:#}");
-                        let failed_stamp = security_stamp(app);
-                        wait_for_cert_change_or_shutdown(app, &failed_stamp, &shutdown);
-                        continue;
-                    }
+                let baseline = Baseline::current(app, points_path);
+                let current_points = {
+                    let guard = points_config.read().unwrap_or_else(|err| err.into_inner());
+                    (*guard).clone()
                 };
 
-                if reloading {
-                    println!("[CertReload] Server 已重新加载安全配置并重启");
-                    reloading = false;
+                let runtimes =
+                    match build_runtimes(app, &current_points, &point_store, &write_stats) {
+                        Ok(runtimes) => runtimes,
+                        Err(err) if !started => return Err(err),
+                        Err(err) => {
+                            eprintln!("[CertReload] 重新创建 Server 失败: {err:#}");
+                            let failed = Baseline::current(app, points_path);
+                            wait_for_file_change_or_shutdown(app, points_path, &failed, &shutdown);
+                            continue;
+                        }
+                    };
+
+                match pending_reload.take() {
+                    Some(ReloadKind::Security) => {
+                        println!("[CertReload] Server 已重新加载安全配置并重启");
+                    }
+                    Some(ReloadKind::Points) => {
+                        println!("[ConfigReload] 点位配置已重载，Server 已重启");
+                    }
+                    None => {}
                 }
 
                 let was_started = started;
 
-                match run_generation(
-                    runtimes,
-                    app,
-                    &shutdown,
-                    &loaded_stamp,
-                    uptime_start,
-                    &write_stats,
-                    &simulation_updates,
-                ) {
+                match run_generation(runtimes, &context, &baseline) {
                     Ok(GenerationEnd::Shutdown) => break,
-                    Ok(GenerationEnd::Reload) => {
+                    Ok(GenerationEnd::Reload(kind)) => {
                         started = true;
-                        reloading = true;
-                        println!("[CertReload] 检测到服务端安全文件变更，正在重启 Server");
+                        pending_reload = Some(kind);
+
+                        match kind {
+                            ReloadKind::Security => {
+                                println!("[CertReload] 检测到服务端安全文件变更，正在重启 Server");
+                            }
+                            ReloadKind::Points => {
+                                println!(
+                                    "[ConfigReload] 检测到 points.toml 变更，正在重载点位配置"
+                                );
+
+                                let result = (|| -> Result<()> {
+                                    let path = points_path
+                                        .context("未配置 points.toml 路径，无法热重载")?;
+                                    let next = load_points(path)?;
+                                    validate_points(&next)?;
+                                    ensure_compatible_points(&current_points, &next)?;
+                                    apply_points_store(&point_store, &next)?;
+
+                                    let mut config = points_config
+                                        .write()
+                                        .unwrap_or_else(|err| err.into_inner());
+                                    *config = next;
+                                    points_generation.fetch_add(1, Ordering::Relaxed);
+
+                                    Ok(())
+                                })();
+
+                                if let Err(err) = result {
+                                    eprintln!(
+                                        "[ConfigReload] 拒绝 points.toml 变更: {err:#}；继续使用旧配置"
+                                    );
+                                    pending_reload = None;
+                                }
+                            }
+                        }
+
                         // 给旧端口的关闭留出时间，避免重建时端口仍被占用。
                         thread::sleep(Duration::from_millis(200));
                     }
                     Err(err) if !was_started => return Err(err),
                     Err(err) => {
                         eprintln!("[CertReload] Server 运行失败: {err:#}");
-                        let failed_stamp = security_stamp(app);
-                        wait_for_cert_change_or_shutdown(app, &failed_stamp, &shutdown);
+                        let failed = Baseline::current(app, points_path);
+                        wait_for_file_change_or_shutdown(app, points_path, &failed, &shutdown);
                     }
                 }
             }

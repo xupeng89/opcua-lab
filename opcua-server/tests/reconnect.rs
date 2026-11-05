@@ -44,6 +44,73 @@ initial_value = 25.0
 access = "read_write"
 "#;
 
+/// 点位热重载测试：初始配置两个无模拟点位。
+const HOT_POINTS_INITIAL: &str = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "DTSP Process"
+
+[[points]]
+id = "Temperature"
+parent = "Process"
+browse_name = "Temperature"
+display_name = "Temperature"
+data_type = "double"
+initial_value = 25.0
+access = "read_write"
+
+[[points]]
+id = "Valve"
+parent = "Process"
+browse_name = "Valve"
+display_name = "Valve"
+data_type = "double"
+initial_value = 50.0
+access = "read_write"
+"#;
+
+/// 热重载后：新增 Pressure，并给 Temperature 开启模拟。
+const HOT_POINTS_UPDATED: &str = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "DTSP Process"
+
+[[points]]
+id = "Temperature"
+parent = "Process"
+browse_name = "Temperature"
+display_name = "Temperature"
+data_type = "double"
+initial_value = 25.0
+access = "read_write"
+
+[points.simulation]
+enabled = true
+interval_ms = 100
+mode = "increment"
+step = 1.0
+min = 0.0
+max = 100.0
+
+[[points]]
+id = "Valve"
+parent = "Process"
+browse_name = "Valve"
+display_name = "Valve"
+data_type = "double"
+initial_value = 50.0
+access = "read_write"
+
+[[points]]
+id = "Pressure"
+parent = "Process"
+browse_name = "Pressure"
+display_name = "Pressure"
+data_type = "double"
+initial_value = 10.5
+access = "read_only"
+"#;
+
 /// 批量读写测试点位：Temperature 可写，Pressure 只读。
 const BATCH_POINTS: &str = r#"[[objects]]
 id = "Process"
@@ -549,25 +616,32 @@ fn spawn_server(cwd: &Path) -> Result<Child> {
         .context("启动 opcua-server 失败")
 }
 
-/// 启动 Server 并把 stdout 转发到 channel，用于断言审计日志。
+/// 启动 Server 并把 stdout/stderr 转发到 channel，用于断言日志。
 fn spawn_server_capture(cwd: &Path) -> Result<(Child, mpsc::UnboundedReceiver<String>)> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_opcua-server"))
         .current_dir(cwd)
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .context("启动 opcua-server 失败")?;
     let stdout = child.stdout.take().context("读取 Server stdout 失败")?;
+    let stderr = child.stderr.take().context("读取 Server stderr 失败")?;
     let (tx, rx) = mpsc::unbounded_channel();
 
-    std::thread::spawn(move || {
-        for line in BufReader::new(stdout).lines() {
-            let Ok(line) = line else { break };
-            if tx.send(line).is_err() {
-                break;
+    for reader in [
+        Box::new(stdout) as Box<dyn std::io::Read + Send>,
+        Box::new(stderr),
+    ] {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(reader).lines() {
+                let Ok(line) = line else { break };
+                if tx.send(line).is_err() {
+                    break;
+                }
             }
-        }
-    });
+        });
+    }
 
     Ok((child, rx))
 }
@@ -577,16 +651,22 @@ async fn wait_for_audit_line(
     tag: &str,
     expected: &str,
 ) -> Result<String> {
-    timeout(Duration::from_secs(5), async {
+    let mut seen = Vec::new();
+    let result = timeout(Duration::from_secs(5), async {
         while let Some(line) = logs.recv().await {
+            seen.push(line.clone());
             if line.contains(tag) && line.contains(expected) {
                 return Ok(line);
             }
         }
         bail!("服务端日志通道关闭")
     })
-    .await
-    .context("等待审计日志超时")?
+    .await;
+
+    match result {
+        Ok(result) => result,
+        Err(_) => bail!("等待 {tag} 日志超时，已看到: {}", seen.join(" | ")),
+    }
 }
 
 async fn wait_connectable(endpoint: &str, security: &SecuritySettings) -> Result<AsyncClient> {
@@ -936,6 +1016,85 @@ async fn cert_change_restarts_server_in_process() -> Result<()> {
     let client = wait_connectable(&endpoint, &security).await?;
     assert!(probe_read(&client).await, "信任目录变更后端点应可再次连接");
     disconnect(client).await;
+
+    let _ = server.kill();
+    let _ = server.wait();
+    Ok(())
+}
+
+/// 点位热重载：新增点位、开启模拟生效；类型变化被拒绝且服务继续运行。
+#[tokio::test]
+async fn points_change_restarts_server_and_keeps_values() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let config = TempConfig::write(
+        port,
+        &server_config(port, "None", "None", ""),
+        HOT_POINTS_INITIAL,
+    )?;
+    let points_file = config.0.join("config").join("points.toml");
+
+    let (mut server, mut logs) = spawn_server_capture(&config.0)?;
+    let client = wait_connectable(&endpoint, &SecuritySettings::default()).await?;
+    let ns = resolve_namespace(&client, "urn:dtsp:opcua:lab").await?;
+    let temperature = ua::NodeId::string(ns, "Temperature");
+    let valve = ua::NodeId::string(ns, "Valve");
+    assert_eq!(read_typed_value(&client, &temperature).await?, "25.000");
+    assert_eq!(read_typed_value(&client, &valve).await?, "50.000");
+
+    std::fs::write(&points_file, HOT_POINTS_UPDATED)?;
+
+    let detecting =
+        wait_for_audit_line(&mut logs, "[ConfigReload]", "检测到 points.toml 变更").await?;
+    assert!(detecting.contains("重载点位配置"), "{detecting}");
+    let reloaded = wait_for_audit_line(&mut logs, "[ConfigReload]", "点位配置已重载").await?;
+    assert!(reloaded.contains("Server 已重启"), "{reloaded}");
+
+    let client = wait_connectable(&endpoint, &SecuritySettings::default()).await?;
+    let pressure = ua::NodeId::string(ns, "Pressure");
+    assert_eq!(
+        read_typed_value(&client, &pressure).await?,
+        "10.500",
+        "新增点位应可读"
+    );
+    assert_eq!(
+        read_typed_value(&client, &valve).await?,
+        "50.000",
+        "已有点位应保留当前值"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let value = read_typed_value(&client, &temperature).await?;
+        if value != "25.000" {
+            break;
+        }
+        if Instant::now() >= deadline {
+            bail!("模拟参数重载后 Temperature 未变化");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // 数据类型变化无法平滑迁移，应拒绝并继续使用旧配置。
+    let incompatible = HOT_POINTS_INITIAL.replacen(
+        "data_type = \"double\"\ninitial_value = 25.0",
+        "data_type = \"int32\"\ninitial_value = 26",
+        1,
+    );
+    assert!(incompatible.contains("int32"), "测试配置未替换成功");
+    std::fs::write(&points_file, &incompatible)?;
+
+    let rejected =
+        wait_for_audit_line(&mut logs, "[ConfigReload]", "拒绝 points.toml 变更").await?;
+    assert!(rejected.contains("数据类型变化"), "{rejected}");
+    assert!(server.try_wait()?.is_none(), "配置被拒绝后进程不应退出");
+
+    let client = wait_connectable(&endpoint, &SecuritySettings::default()).await?;
+    let value = read_typed_value(&client, &temperature).await?;
+    assert!(
+        value.parse::<f64>().is_ok(),
+        "旧配置应继续提供 Temperature，实际: {value}"
+    );
 
     let _ = server.kill();
     let _ = server.wait();
