@@ -102,7 +102,7 @@ endpoint = "opc.tcp://127.0.0.1:8840"
 
 这是刻意的：DTSP 的拓扑是确定的（上位系统连已知的现场 Server），自动发现会引入"连到了不该连的服务器"的风险，且发现结果不可审计。
 
-**判据**：`opc.tcp://` 前缀必填，端口缺省 4840（本工程开发环境用 8840/8841 避开标准端口冲突）。`configure_server` 里对前缀做了显式校验，不合法直接 `bail`。
+**判据**：`opc.tcp://` 前缀必填，端口缺省 4840（本工程开发环境用 8840/8841 避开标准端口冲突）。这项校验在 `comm-config/src/validator.rs` 的 `validate_config()` 里，不合法直接 `bail`，启动阶段就会失败。
 
 ---
 
@@ -138,7 +138,7 @@ security_mode = "SignAndEncrypt"
 
 ### 步骤三：处理安全策略与证书
 
-这是七步里**最容易卡住的一步**，也是文章讲得最细的一步。核心事实：OPC UA 的信任是**双向且首次需要人工介入**的。
+这是七步里**最容易卡住的一步**，也是文章讲得最细的一步。核心事实：OPC UA 的信任是**双向**的，两端都必须能沿着证书链走到一个自己认可的根 CA；至于“首次连接要不要人工介入”，取决于信任是怎么引导的——本工程用脚本把同一份根 CA 预置到两端，所以不需要人工介入。
 
 **协议上发生什么（首次连接）**
 
@@ -147,42 +147,57 @@ sequenceDiagram
     participant C as Client
     participant S as Server
     C->>S: 建立 SecureChannel（携带 Client 证书）
-    S->>S: 校验 Client 证书是否在信任列表
-    alt 不在信任列表
-        S-->>C: BadCertificateUntrusted
-        S->>S: Client.der 落到 rejected 目录
+    S->>S: 用 trust_list 里的根 CA 校验证书链与有效期
+    alt 校验不通过
+        S-->>C: BadCertificateUntrusted / BadSecurityChecksFailed
+        Note over S: 会话不建立，证书不会被自动写盘
     end
-    S-->>C: 返回 Server 证书
-    C->>C: 校验 Server 证书是否可信任
-    alt 不在信任列表
-        C->>C: Server.der 落到 rejected 目录
+    S-->>C: 返回 Server 证书（同一 SecureChannel）
+    C->>C: 用本地 trust_list 里的根 CA 校验 Server 证书
+    alt 校验不通过
+        C->>C: 报证书不可信，连接中止
     end
     C->>S: 双向信任后 SecureChannel 建立成功
 ```
 
-对应的四个目录（UA 标准的 PKI 布局）：
+**一个常见误解要澄清**：UA 标准里的 PKI 目录布局（`certs/`、`private/`、`rejected/`、`crl/`）是**部分商用栈的实现方式**，不是协议强制。`rejected/` 靠协议栈自动把对端证书落盘、再由运维手工挪进 `certs/` 的那套流程，**本工程没有实现**。
 
-| 目录 | 放什么 | 谁维护 |
-| --- | --- | --- |
-| `certs/` | **已信任**的对端证书 | 运维手工放入 |
-| `private/` | 自己的私钥 | 本端，绝不外传 |
-| `rejected/` | 收到但**未被信任**的对端证书 | 协议栈自动落盘 |
-| `crl/` | 证书吊销列表 | CA 签发后由运维同步 |
+**本工程的实际证书布局**
 
-**典型操作流**：A 首次连 B → B 把 A 的证书丢进自己的 `rejected/` → 运维把 `rejected/` 里的文件**手工挪到** `certs/` → 反向再由 A 信任 B 的证书 → 第二次连接才通。这就是"首次连接要人工介入"的全部含义，不是配置错误。
+`./scripts/gen-dev-certs.sh` 只建三个目录，并把同一份根 CA 同时放进服务端与客户端的信任目录：
 
-**本工程对应**
-
-```bash
-./scripts/gen-dev-certs.sh    # 生成根 CA + server/client 证书，并预先放进双方 trust_list
+```text
+config/pki/
+├── ca/            ca.key + ca.der（本地根 CA，只用于签发开发证书）
+├── server.der     server.key   服务端证书与私钥
+├── client.der     client.key   客户端证书与私钥
+├── trust-server/  服务端信任的根 CA（放对端根 CA 的 DER）
+└── trust-client/  客户端信任的根 CA（放服务端根 CA 的 DER）
 ```
+
+| 目录 / 文件 | 作用 | 由谁维护 |
+| --- | --- | --- |
+| `config/pki/ca/` | 本地根 CA（开发用），签发两端证书 | `gen-dev-certs.sh` |
+| `config/pki/*.der` / `*.key` | 本端证书与私钥 | `gen-dev-certs.sh`，也可用 `rotate-server-cert.sh` 换 |
+| `config/pki/trust-server/` | 服务端信任列表，内容是对端（客户端）的根 CA | 首次由脚本预置 |
+| `config/pki/trust-client/` | 客户端信任列表，内容是服务端的根 CA | 首次由脚本预置 |
+
+**所以首次连接不需要任何人工迁移证书**：两端信任的是同一个根 CA，脚本跑完就能直接连上。只有在接入**第三方 Server / 真实 PLC**时，才需要把对方的根 CA 用 `openssl x509 -outform der` 转成 DER，放进对应的信任目录：
+
+- 让本工程 Client 信任外部 Server → 放进 `config/pki/trust-client/`，**客户端需重启**（客户端没有信任目录热重载）；
+- 让本工程 Server 信任外部 Client → 放进 `config/pki/trust-server/`，服务端约 1 秒内热重载生效（`reload.rs` 监听该目录）。
+
+客户端用 mbedtls 的内存信任存储：启动时读 `trust_list` 目录里的 DER 到内存，运行期间不读写磁盘，也不产生 `rejected/` 之类的落盘行为。
+
+**配置项对照**（`[connections.opcua.security]`）
 
 | 配置项 | 作用 | 生产建议 |
 | --- | --- | --- |
-| `certificate` / `private_key` | 本端证书与私钥（DER / PEM） | 私钥权限收紧，禁止入库 |
-| `trust_list` | 服务端信任的客户端证书目录 | 指向 CA 签发目录，不要手工散放 |
-| `crl_list` | 服务端专用：DER CRL 目录 | 有吊销需求时必配 |
-| `accept_all` | 跳过客户端证书校验 | **仅实验环境**，配置加载时会告警 |
+| `certificate` / `private_key` | 本端证书与私钥，**必须是 DER**（PEM 会被拒绝，用 `openssl x509 -outform der` 转换） | 私钥权限收紧，禁止入库；`config/pki` 不入 git |
+| `trust_list` | 信任的根 CA **目录**（服务端放对端根 CA，客户端放服务端根 CA） | 只放根 CA，不要散放对端叶子证书 |
+| `crl_list` | 服务端专用：DER CRL 目录（同时也在热重载监听范围内） | 有吊销需求时必配 |
+| `accept_all` | 跳过客户端证书链校验 | **仅实验环境**。启用安全策略但没配 `trust_list` 时，启动会直接报错并要求显式设 `accept_all = true`；它不会“告警后放行” |
+| `username` / `password` | 单用户凭据，**兼容旧配置，角色固定为 `admin`** | 生产环境改用 `users` 显式分配 `role` |
 
 服务端的热重载对证书是**文件指纹驱动**的：`reload.rs` 的 `security_stamp` 记录证书/私钥/信任目录的 mtime + size，任一变化就整代重建 `UA_Server`（open62541 没有运行中换证书的 API）。所以**换证书不需要重启进程**，但会有一段重建窗口，客户端的重连逻辑必须能扛住这几百毫秒。
 
@@ -203,7 +218,9 @@ SecureChannel 通了不等于能用，还要建会话：
 **本工程对应**
 
 ```rust
-connect_checked(endpoint, timeout, &SecuritySettings::default())
+// security 由配置构建，不是 Default：缺证书 / 策略与模式不匹配都会在 from_config 报错
+let security = SecuritySettings::from_config(&connection.opcua)?;
+let client = connect_checked(endpoint, settings.connect_timeout, &security).await?;
 ```
 
 - 建连超时：`[connections.opcua.reliability] connect_timeout_ms`（缺省 5000）。
@@ -344,8 +361,8 @@ sequenceDiagram
     Note over C: 步骤一/二：endpoint + security_policy 来自配置
     C->>S: 建立 TCP（opc.tcp://127.0.0.1:8840）
     C->>S: SecureChannel + Client 证书
-    S-->>C: BadCertificateUntrusted（首次）→ rejected 目录
-    Note over C,S: 人工把证书放进 certs/，重连
+    S-->>C: BadCertificateUntrusted（根 CA 不在 trust-server）
+    Note over C,S: 把对方根 CA 的 DER 放进信任目录后重连
     C->>S: CreateSession
     S-->>C: SessionId + AuthenticationToken
     C->>S: ActivateSession（operator / 密码）
@@ -369,7 +386,7 @@ sequenceDiagram
 | 连另一台 Server | `client.toml` 的 `endpoint` | 端口要与 `server.toml` 一致 |
 | 换命名空间 | `namespace_uri` | 不要写 `ns=` 索引 |
 | 关掉加密做调试 | `security_policy = "None"` + `security_mode = "None"` | 仅内网实验 |
-| 首次证书不通过 | 见步骤三，手工信任 | 不要用 `accept_all` 长期顶替 |
+| 证书校验不通过 | 见步骤三：开发环境重跑 `gen-dev-certs.sh`；接第三方时把对方根 CA 的 DER 放进对应信任目录 | 不要用 `accept_all` 长期顶替 |
 | 数据更新太慢 | 先调 `sampling_interval_ms`，再调 `publishing_interval_ms` | 采样小于发布没有意义 |
 | 频繁误判断线 | 放宽 `max_heartbeat_failures` / 拉长 `heartbeat_timeout_ms` | 先确认网络抖动，不要靠重连掩盖 |
 | 写入被拒 | 查 `points.toml` 的 `access`、`limits`、`write_roles` | 业务拒绝是设计而非故障 |
@@ -381,7 +398,7 @@ sequenceDiagram
 
 | 现象 / 状态码 | 最可能的原因 | 处理 |
 | --- | --- | --- |
-| `BadCertificateUntrusted` | 对端证书不在本端 `certs/` | 从 `rejected/` 挪到 `certs/`，双向都要做 |
+| `BadCertificateUntrusted` | 对端证书链不被本端信任目录里的根 CA 认可 | 把对方根 CA 的 DER 放进 `config/pki/trust-client/`（客户端信任服务端，需重启）或 `config/pki/trust-server/`（服务端信任客户端，热重载），双向都要配 |
 | `BadSecurityPolicyRejected` | 客户端策略与服务端 Endpoint 不匹配 | 对齐 `security_policy` 与 `mode` |
 | `BadCertificateTimeInvalid` / `BadCertificateExpired` | 证书过期或设备时间不准 | 校时 + 重签 |
 | `BadIdentityTokenRejected` | 用户名密码错 / 服务端未启用该用户 | 核对 `security.users` 与 `role` |

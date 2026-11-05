@@ -173,14 +173,17 @@ DTSP 仿真计算
 
 > **第 3、4 步是重点**：地址空间（结构）与数据源（值）是两个层面。节点只描述数据结构，不意味着每个节点都存一份业务数据；真正的值在 PointStore，Variable 通过 DataSource 回调访问。
 
-**示例点位表**
+**示例点位表**（与当前 `config/points.toml` 一致，全部挂在 `Process` 下）
 
-| 变量 | 初始值 | 数据类型 | 访问权限 |
-| --- | --- | --- | --- |
-| Temperature | 25.0 | Double | 读写 |
-| Pressure | 1.2 | Double | 只读 |
-| FlowRate | 100.0 | Double | 读写 |
-| ValveOpening | 50.0 | Double | 读写 |
+| 变量 | 初始值 | 数据类型 | 访问权限 | 备注 |
+| --- | --- | --- | --- | --- |
+| `Temperature` | 25.0 | Double | 读写 | 配 `read_roles` / `write_roles`，`limits` 25–100 |
+| `Pressure` | 1.2 | Double | 只读 | 启用增量模拟（1.2–2.0，步长 0.01） |
+| `FlowRate` | 100.0 | Double | 只读 | — |
+| `ValveOpening` | 50.0 | Double | 读写 | `limits` 0–100 |
+| `PumpRunning` | false | Boolean | 读写 | — |
+| `BatchCount` | 0 | Int32 | 读写 | — |
+| `ProductName` | "DTSP" | String | 读写 | — |
 
 **地址空间 vs 数据源**
 
@@ -188,15 +191,18 @@ DTSP 仿真计算
 OPC UA 地址空间（结构）
 └── Objects
     └── Process
-        ├── Temperature   NodeId: ns=2;s=Temperature   DataType: Double
-        ├── Pressure      NodeId: ns=2;s=Pressure      DataType: Double
-        └── FlowRate      NodeId: ns=2;s=FlowRate      DataType: Double
+        ├── Temperature   NodeId: ns=<运行时索引>;s=Temperature   DataType: Double
+        ├── Pressure      NodeId: ns=<运行时索引>;s=Pressure      DataType: Double
+        ├── FlowRate      NodeId: ns=<运行时索引>;s=FlowRate      DataType: Double
+        └── …（其余点位同层）
 
-PointStore（值）
+PointStore（值，仅示意三个）
 ├── Temperature  value: 25.0  quality: Good  timestamp: …  revision: 1
 ├── Pressure     value: 1.2
 └── FlowRate     value: 100.0
 ```
+
+`ns` 是运行时索引，由 `NamespaceArray`（`i=2255`）里 `namespace_uri` 的位置决定，不能写死在文档或数据库里——具体规则见 [点位配置说明.md](./点位配置说明.md) 第 7 节。
 
 ### 2.2 启动与初始化时序
 

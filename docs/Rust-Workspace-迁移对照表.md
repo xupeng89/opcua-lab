@@ -93,7 +93,7 @@
 
 依赖方向单向无环：`mod → lifecycle → {address_space, builder, values, node_registry, diagnostics, reload}`。`'static` 回调所需的共享状态集中在 `builder` / `lifecycle` 一处，其余模块只接收引用。
 
-验证：`cargo test --workspace` 88 passed / 4 ignored；clippy `-D warnings` 无告警。
+验证：`cargo test --workspace` 实测 88 passed / 0 failed / 4 ignored（19 个测试目标，2026-11-05 本机 debug 构建）；`cargo clippy --workspace --all-targets` 无告警。
 
 ### 8. `common::conversion` 统一
 
