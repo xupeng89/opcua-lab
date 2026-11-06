@@ -1,4 +1,4 @@
-//! 压力/故障/互操作测试共用的临时配置与服务端启停工具。
+//! 压力/故障/互操作/基础通信测试共用的临时配置与服务端启停工具。
 //!
 //! 每个测试二进制会各自编译一份，实际只用到其中一部分，因此允许未使用项。
 
@@ -99,4 +99,97 @@ pub async fn wait_connectable(endpoint: &str) -> Result<AsyncClient> {
             }
         }
     }
+}
+
+/// 基础通信测试的四个标准点位：三个可写，ValveOpening 只读以验证权限拒绝。
+pub const BASIC_POINTS: &str = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Basic Process"
+
+[[points]]
+id = "Temperature"
+parent = "Process"
+browse_name = "Temperature"
+display_name = "Temperature"
+data_type = "double"
+initial_value = 25.0
+access = "read_write"
+
+[[points]]
+id = "Pressure"
+parent = "Process"
+browse_name = "Pressure"
+display_name = "Pressure"
+data_type = "double"
+initial_value = 1.2
+access = "read_write"
+
+[[points]]
+id = "FlowRate"
+parent = "Process"
+browse_name = "FlowRate"
+display_name = "FlowRate"
+data_type = "double"
+initial_value = 100.0
+access = "read_write"
+
+[[points]]
+id = "ValveOpening"
+parent = "Process"
+browse_name = "ValveOpening"
+display_name = "ValveOpening"
+data_type = "double"
+initial_value = 50.0
+access = "read_only"
+"#;
+
+/// RAII 测试服务端：无论测试成功还是 panic，drop 时都 kill 并 wait 子进程，
+/// 临时目录由 [`TempConfig`] 自行清理，避免遗留进程与端口占用。
+pub struct TestServer {
+    child: Child,
+    config: TempConfig,
+}
+
+impl TestServer {
+    /// 用独立临时端口与临时配置启动真实 opcua-server 二进制，返回 endpoint 与守卫。
+    pub fn start(port: u16, points_toml: &str) -> Result<(String, Self)> {
+        let config = TempConfig::write(port, &server_toml(port), points_toml)?;
+        let child = spawn_server(config.dir())?;
+        Ok((
+            format!("opc.tcp://127.0.0.1:{port}"),
+            Self { child, config },
+        ))
+    }
+
+    /// 服务端进程状态：None 表示仍在正常运行。
+    pub fn try_wait(&mut self) -> Result<Option<std::process::ExitStatus>> {
+        Ok(self.child.try_wait()?)
+    }
+
+    /// 主动停机并等待端口释放；Drop 时再次 kill 对已退出进程无副作用。
+    pub fn stop(&mut self) -> Result<()> {
+        self.child.kill().context("停止 opcua-server 失败")?;
+        self.child.wait().context("等待 opcua-server 退出失败")?;
+        Ok(())
+    }
+
+    /// 用同一份临时配置在原端口重新拉起进程，模拟 Server 崩溃后恢复。
+    pub fn restart(&mut self) -> Result<()> {
+        self.stop()?;
+        self.child = spawn_server(self.config.dir())?;
+        Ok(())
+    }
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// 断开客户端连接，超时保护避免异常会话让测试挂起。
+pub async fn disconnect(client: AsyncClient) {
+    let _ = tokio::time::timeout(Duration::from_secs(5), client.disconnect()).await;
 }

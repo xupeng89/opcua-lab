@@ -11,3 +11,4 @@ comm-opcua = { path = "../crates/comm-opcua" }
 [dev-dependencies]
 tokio = { workspace = true }
 open62541.workspace = true
+comm-core = { path = "../crates/comm-core" }

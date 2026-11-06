@@ -17,6 +17,9 @@ mod node_registry;
 mod reload;
 mod values;
 
+#[cfg(test)]
+mod integration_test;
+
 pub use lifecycle::run_server;
 
 #[cfg(test)]
