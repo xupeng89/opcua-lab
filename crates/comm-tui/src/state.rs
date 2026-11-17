@@ -24,6 +24,8 @@ pub struct Entry {
     pub node_id: ua::NodeId,
     pub data_type: String,
     pub writable: bool,
+    /// 由 Browse 读到的点位元数据；缺省表示服务端没有暴露。
+    pub metadata: comm_opcua::client_api::PointMetadata,
 }
 
 /// 底部输入行当前模式：过滤输入、写入值输入或手动加设备。
@@ -39,11 +41,23 @@ pub enum InputMode {
 /// 会话内数据：退出 TUI 即丢，不写回 `config/client.toml`。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Device {
-    /// 分组名：扫描结果按安全策略归类，手动添加固定为「手动」。
+    /// 分组名：扫描/mDNS 结果按安全策略归类，手动添加固定为「手动」。
     pub group: String,
     pub endpoint: String,
     /// 一行摘要：端点清单/握手耗时，或「手动添加」。
     pub detail: String,
+    /// 来源：刷新某一来源时只替换同源条目，避免互相清掉。
+    pub source: DeviceSource,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceSource {
+    /// 局域网探测（`d`）。
+    Scan,
+    /// mDNS 浏览（`m`）。
+    Mdns,
+    /// 会话内手动添加（`a`）。
+    Manual,
 }
 
 /// 写入确认：按 `w` 输入后先暂存，用户按 `y` 才真正提交。
@@ -129,10 +143,14 @@ pub struct App {
     /// 已确认的过滤条件；输入过程中以 `InputMode::Filter` 的文本为准。
     pub filter: Option<String>,
     pub pending_write: Option<PendingWrite>,
-    /// 最近一次局域网扫描结果；按 `d` 触发，后台任务完成后回填。
-    pub scan_report: Option<comm_opcua::client_api::ScanReport>,
-    /// 扫描进行中：头部显示进度，避免重复触发。
-    pub scan_in_progress: bool,
+    /// 最近一次发现摘要（局域网扫描或 mDNS 浏览）；按 `d`/`m` 触发，结果回填后展示。
+    pub discovery_summary: Option<String>,
+    /// 面板被用户收起（选定并连接后置位），但设备列表保留，`Tab` 可重新打开。
+    pub discovery_dismissed: bool,
+    /// 局域网扫描进行中（可与 mDNS 浏览并行）。
+    pub scan_running: bool,
+    /// mDNS 浏览进行中（可与局域网扫描并行）。
+    pub mdns_running: bool,
     /// 上次扫描的失败原因；成功或重新触发时清空。
     pub scan_error: Option<String>,
     /// 发现列表焦点：扫描出结果后自动进入，方向键选、Enter 切换、Esc 回节点树。
@@ -166,8 +184,10 @@ impl App {
             input: None,
             filter: None,
             pending_write: None,
-            scan_report: None,
-            scan_in_progress: false,
+            discovery_summary: None,
+            discovery_dismissed: false,
+            scan_running: false,
+            mdns_running: false,
             scan_error: None,
             discovery_focus: false,
             discovery_selected: 0,
@@ -183,6 +203,11 @@ impl App {
             self.logs.remove(0);
         }
     }
+    /// 是否有任一发现任务在跑（面板高度/状态行共用）。
+    pub fn discovery_running(&self) -> bool {
+        self.scan_running || self.mdns_running
+    }
+
     pub fn selected_entry(&self) -> Option<&Entry> {
         self.visible.get(self.selected).map(|&i| &self.entries[i])
     }
@@ -290,6 +315,7 @@ mod tests {
                 node_id: ua::NodeId::string(1, name),
                 data_type: "Double".into(),
                 writable: true,
+                metadata: Default::default(),
             })
             .collect();
         app.connected = true;
@@ -304,6 +330,7 @@ mod tests {
             node_id: ua::NodeId::string(1, name),
             data_type: data_type.into(),
             writable: true,
+            metadata: Default::default(),
         }
     }
 

@@ -171,12 +171,70 @@ pub struct DiscoveryConfig {
     pub timeout_ms: Option<u64>,
     /// 局域网探测发现（非标准 LDS/mDNS，按网段探端口后走 GetEndpoints）。
     pub scan: Option<DiscoveryScanConfig>,
+    /// 标准 mDNS 发现：Client 浏览服务列表，Server 注册自己（LDS-ME 语义）。
+    pub mdns: Option<MdnsConfig>,
 }
 
 impl DiscoveryConfig {
     /// 发现超时，默认 3s 且不允许为 0。
     pub fn timeout(&self) -> std::time::Duration {
         std::time::Duration::from_millis(self.timeout_ms.unwrap_or(3_000).max(1))
+    }
+}
+
+/// mDNS 发现配置（`_opcua-tcp._tcp.local.`，OPC UA 的 LDS-ME 服务类型）。
+///
+/// 同一段配置在 Server 上是「注册自己」，在 Client 上是「浏览别人」：
+/// 这样不依赖 open62541 0.12 未导出的 mDNS 开关，其他工具（UaExpert 等）也能看见本工程 Server。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MdnsConfig {
+    pub enabled: bool,
+    /// 服务类型；缺省 `_opcua-tcp._tcp.local.`（必须带结尾点）。
+    pub service_type: Option<String>,
+    /// Server 注册时使用的实例名；缺省 `<application>-<端口>@<网卡>`（同端口多进程靠后缀区分）。
+    pub instance: Option<String>,
+    /// Server 注册时的 hostname；缺省 `<本机主机名>.local.`。
+    pub host_name: Option<String>,
+    /// Client 浏览服务的等待时长（毫秒）；缺省 3s。
+    pub timeout_ms: Option<u64>,
+}
+
+impl MdnsConfig {
+    pub const DEFAULT_SERVICE_TYPE: &'static str = "_opcua-tcp._tcp.local.";
+
+    /// 规范化服务类型（补结尾点），用于注册与浏览必须一致的场景。
+    pub fn service_type(&self) -> String {
+        let raw = self
+            .service_type
+            .as_deref()
+            .unwrap_or(Self::DEFAULT_SERVICE_TYPE)
+            .trim();
+        if raw.ends_with('.') {
+            raw.to_owned()
+        } else {
+            format!("{raw}.")
+        }
+    }
+
+    /// 浏览等待时长，缺省 3s（100ms..=30s，避免一闪而过或长时间占住扫描）。
+    pub fn timeout(&self) -> std::time::Duration {
+        let ms = self.timeout_ms.unwrap_or(3_000).clamp(100, 30_000);
+        std::time::Duration::from_millis(ms)
+    }
+
+    pub fn instance(&self) -> Option<&str> {
+        self.instance
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn host_name(&self) -> Option<&str> {
+        self.host_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
     }
 }
 
@@ -541,5 +599,42 @@ mod tests {
         assert_eq!(app.connection_group("cli-a"), Some("车间A"));
         assert_eq!(app.connection_group("cli-b"), None);
         assert_eq!(app.connection_group("missing"), None);
+    }
+    #[test]
+    fn mdns_service_type_is_normalized() {
+        let default = MdnsConfig {
+            enabled: true,
+            ..MdnsConfig::default()
+        };
+        assert_eq!(default.service_type(), "_opcua-tcp._tcp.local.");
+
+        let without_dot = MdnsConfig {
+            enabled: true,
+            service_type: Some("_opcua-tcp._tcp.local".into()),
+            ..MdnsConfig::default()
+        };
+        assert_eq!(without_dot.service_type(), "_opcua-tcp._tcp.local.");
+
+        let custom = MdnsConfig {
+            enabled: true,
+            service_type: Some(" _myua._tcp.example. ".into()),
+            ..MdnsConfig::default()
+        };
+        assert_eq!(custom.service_type(), "_myua._tcp.example.");
+    }
+
+    #[test]
+    fn mdns_timeout_is_clamped() {
+        let config = MdnsConfig {
+            timeout_ms: Some(10),
+            ..MdnsConfig::default()
+        };
+        assert_eq!(config.timeout().as_millis(), 100);
+
+        let config = MdnsConfig {
+            timeout_ms: Some(60_000),
+            ..MdnsConfig::default()
+        };
+        assert_eq!(config.timeout().as_millis(), 30_000);
     }
 }

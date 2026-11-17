@@ -56,6 +56,14 @@ ports = [4840, 4841, 8840, 8841]   # 标准 4840/4841 + 本工程 Server 的 884
 concurrency = 64                   # 并发建连数，1..=256
 timeout_ms = 200                   # 单主机建连超时（毫秒）
 
+# 标准 mDNS 浏览（可选）：TUI 里按 m，抓 _opcua-tcp._tcp.local. 服务列表，
+# 拿到 host:port 后逐台走 GetEndpoints，结果按安全策略并入同一份设备列表。
+# 与上面的探测式扫描互补：能发现主动广播的标准 Server（含其他厂商产品）。
+[connections.opcua.discovery.mdns]
+enabled = true
+# service_type = "_opcua-tcp._tcp.local."   # 缺省即标准 OPC UA 服务类型
+timeout_ms = 3000                          # 浏览等待时长，100..=30000
+
 # 安全与认证配置：首次运行前先执行 ./scripts/gen-dev-certs.sh（config/pki 不入库）。
 # 如需回到无加密模式，把上面改为 security_policy = "None" / security_mode = "None" 并删除本段。
 [connections.opcua.security]

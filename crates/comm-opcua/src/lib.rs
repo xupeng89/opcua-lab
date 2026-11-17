@@ -4,11 +4,20 @@ pub mod client_api;
 pub mod common;
 pub mod data_source;
 pub mod managed;
+pub mod mdns;
+
+/// 点位元数据属性：`Description` / `EngineeringUnits` / `PointKind`。
+///
+/// open62541 0.12 的 Rust 封装没有暴露 Description 属性的写入入口，
+/// 因此三者统一用标准 `HasProperty` 子节点承载（属性值可读、可被 UaExpert 展示）。
+pub const PROPERTY_DESCRIPTION: &str = "Description";
+pub const PROPERTY_ENGINEERING_UNITS: &str = "EngineeringUnits";
+pub const PROPERTY_POINT_KIND: &str = "PointKind";
 pub mod node_mapping;
 pub mod server;
 pub use client::run_client;
 /// 端点发现配置随协议层导出，上层不必直接依赖 `comm-config`。
-pub use comm_config::{DiscoveryConfig, DiscoveryScanConfig};
+pub use comm_config::{DiscoveryConfig, DiscoveryScanConfig, MdnsConfig};
 pub use server::run_server;
 pub mod reliability;
 pub mod security;

@@ -1,6 +1,6 @@
 use crate::{
     input::{Command, handle_key},
-    state::{App, Device, LiveValue, ServerMetrics},
+    state::{App, Device, DeviceSource, LiveValue, ServerMetrics},
     terminal::TerminalGuard,
     tree::flatten,
     view::draw,
@@ -50,7 +50,7 @@ fn handle_disconnect(app: &mut App, points: &[(String, ua::NodeId)], reason: imp
         );
     }
     app.subscription = None;
-    app.log(format!("{reason}；已订阅点位统一置 Bad"));
+    app.log(format!("{reason}; subscribed points set to Bad"));
 }
 
 async fn connect(
@@ -146,8 +146,9 @@ async fn session(
     server_logs: &mut Option<&mut mpsc::UnboundedReceiver<String>>,
     quit: &mut mpsc::UnboundedReceiver<()>,
     scan: Option<&DiscoveryScanConfig>,
-    scan_tx: &mpsc::UnboundedSender<ScanOutcome>,
-    scan_rx: &mut mpsc::UnboundedReceiver<ScanOutcome>,
+    mdns: Option<&comm_opcua::mdns::MdnsConfig>,
+    discovery_tx: &mpsc::UnboundedSender<DiscoveryOutcome>,
+    discovery_rx: &mut mpsc::UnboundedReceiver<DiscoveryOutcome>,
 ) -> Result<()> {
     let (points, ns) = connect(namespace, client, app).await?;
     app.connected = true;
@@ -177,7 +178,7 @@ async fn session(
             .terminal
             .draw(|frame| draw(frame, app, endpoint, role))?;
         tokio::select! {
-            scan_result = scan_rx.recv() => apply_scan(app, scan_result),
+            discovery = discovery_rx.recv() => apply_discovery(app, discovery),
             _ = quit.recv() => {
                 // 窗口关闭/进程被终止：先返回，外层会执行 CloseSession。
                 app.quit = true;
@@ -208,20 +209,29 @@ async fn session(
                             }
                         }
                         Command::Scan => {
-                            if app.scan_in_progress {
-                                app.log("Discovery scan already running");
+                            if app.scan_running {
+                                app.log("LAN scan already running");
                             } else if let Some(config) = scan {
-                                start_scan(app, config, scan_tx);
+                                start_scan(app, config, discovery_tx);
                             } else {
-                                app.log("Discovery scan disabled: 配置 discovery.scan.enabled = true 后重试");
+                                app.log("Discovery scan disabled: set discovery.scan.enabled = true");
+                            }
+                        }
+                        Command::Mdns => {
+                            if app.mdns_running {
+                                app.log("mDNS browse already running");
+                            } else if let Some(config) = mdns {
+                                start_mdns(app, config, settings.heartbeat_timeout, discovery_tx);
+                            } else {
+                                app.log("mDNS disabled: set discovery.mdns.enabled = true");
                             }
                         }
                         Command::Switch(endpoint) => {
                             app.log(format!("Switch to discovered server: {endpoint}"));
-                            // 再次清空发现面板，避免非按键路径（如测试/复用）留下残影。
-                            app.scan_report = None;
+                            // 再次收起面板（设备列表保留），避免非按键路径留下残影。
+                            app.discovery_summary = None;
                             app.scan_error = None;
-                            app.devices.clear();
+                            app.discovery_dismissed = true;
                             app.discovery_focus = false;
                             app.switch_endpoint = Some(endpoint);
                             // 返回外层：断开当前会话，下一轮按新端点重连。
@@ -246,8 +256,8 @@ async fn session(
                 }
             }
             ended = subscription.join_next() => {
-                handle_disconnect(app, &points, format!("监控项任务结束: {ended:?}"));
-                return Err(anyhow::anyhow!("监控项任务结束: {ended:?}"));
+                handle_disconnect(app, &points, format!("monitor task ended: {ended:?}"));
+                return Err(anyhow::anyhow!("monitor task ended: {ended:?}"));
             }
             update = updates.recv() => {
                 match update {
@@ -257,11 +267,11 @@ async fn session(
                         app.values
                             .insert(update.point_id.clone(), crate::state::LiveValue::new(update.value, quality));
                         if no_value {
-                            app.log(format!("{point} 无值; quality={quality:?}", point = update.point_id));
+                            app.log(format!("{point} has no value; quality={quality:?}", point = update.point_id));
                         }
                     }
                     None => {
-                        handle_disconnect(app, &points, "订阅事件通道关闭");
+                        handle_disconnect(app, &points, "subscription event channel closed");
                         return Err(anyhow::anyhow!("Subscription event channel closed"));
                     }
                 }
@@ -299,7 +309,7 @@ async fn session(
                     handle_disconnect(
                         app,
                         &points,
-                        format!("心跳连续失败 {failures} 次"),
+                        format!("heartbeat failed {failures} times in a row"),
                     );
                     return Err(anyhow::anyhow!("Heartbeat lost after {failures} consecutive failures"));
                 }
@@ -326,9 +336,6 @@ async fn session(
 
 // 与 session 相同：参数由调用方直接提供，无中间结构体收益。
 #[allow(clippy::too_many_arguments)]
-/// 手动添加的设备固定落在这个分组，重扫时不会被覆盖掉。
-const MANUAL_GROUP: &str = "手动";
-
 /// 扫描结果转成设备条目：分组用首选端点的安全策略名，作为「设备类型」。
 fn devices_from_report(report: &ScanReport) -> Vec<Device> {
     report
@@ -339,49 +346,103 @@ fn devices_from_report(report: &ScanReport) -> Vec<Device> {
                 .endpoints
                 .first()
                 .map(|endpoint| endpoint.policy_label())
-                .unwrap_or_else(|| "未知策略".to_owned());
+                .unwrap_or_else(|| "Unknown".to_owned());
             Device {
                 group,
                 endpoint: server.endpoint.clone(),
                 detail: server.summary(),
+                source: DeviceSource::Scan,
             }
         })
         .collect()
 }
 
+/// mDNS 结果转设备条目：按安全策略分组，已存在的端点跳过（避免与 LAN 扫描重复）。
+fn devices_from_mdns(report: &comm_opcua::mdns::MdnsReport) -> Vec<Device> {
+    report
+        .devices
+        .iter()
+        .map(|device| Device {
+            group: device.policy_label(),
+            endpoint: device.endpoint.clone(),
+            detail: format!("mDNS · {}", device.instance),
+            source: DeviceSource::Mdns,
+        })
+        .collect()
+}
+
 /// 扫描后台任务回传的结果：失败也带可读原因，直接进日志。
-type ScanOutcome = std::result::Result<ScanReport, String>;
+/// 发现结果：局域网探测或 mDNS 浏览，共用一条通道回主循环。
+enum DiscoveryOutcome {
+    Lan(std::result::Result<ScanReport, String>),
+    Mdns(std::result::Result<comm_opcua::mdns::MdnsReport, String>),
+}
 
 /// 把一次扫描结果落到状态与日志；session 与重连等待期共用。
-fn apply_scan(app: &mut App, outcome: Option<ScanOutcome>) {
-    app.scan_in_progress = false;
+fn apply_discovery(app: &mut App, outcome: Option<DiscoveryOutcome>) {
+    // 两种发现任务并行时各清各的进行中标志，不能互相踩掉。
+    match &outcome {
+        Some(DiscoveryOutcome::Lan(_)) => app.scan_running = false,
+        Some(DiscoveryOutcome::Mdns(_)) => app.mdns_running = false,
+        None => {}
+    }
     match outcome {
-        Some(Ok(report)) => {
+        Some(DiscoveryOutcome::Lan(Ok(report))) => {
             app.scan_error = None;
             app.log(report.summary());
             for server in &report.servers {
                 app.log(format!("  {}", server.summary()));
             }
-            // 扫描结果按安全策略分组进设备列表；手动添加的设备保留。
-            app.devices.retain(|device| device.group == MANUAL_GROUP);
+            // 只替换上一次扫描条目：手动添加与 mDNS 发现的结果保留。
+            app.devices
+                .retain(|device| device.source != DeviceSource::Scan);
             app.devices.extend(devices_from_report(&report));
-
-            if app.devices.is_empty() {
-                app.log("  no OPC UA server found on scanned ports（按 a 可手动添加）");
-                app.discovery_focus = false;
-            } else {
-                // 出结果就把焦点交给设备列表：↑/↓ 选，Enter 连。
-                app.discovery_focus = true;
-                app.discovery_selected = 0;
-                app.log("  ↑/↓ 选择 · Enter 连接 · Esc 返回节点树 · a 手动添加");
-            }
-            app.scan_report = Some(report);
+            app.discovery_summary = Some(report.summary());
+            finish_discovery(app);
         }
-        Some(Err(error)) => {
-            app.scan_error = Some(error.clone());
+        Some(DiscoveryOutcome::Mdns(Ok(report))) => {
+            app.scan_error = None;
+            app.log(report.summary());
+            for device in &report.devices {
+                app.log(format!("  [mDNS] {}", device.summary()));
+            }
+            // mDNS 重扫只替换上一轮 mDNS 条目；同端点已有 LAN/手动条目时跳过。
+            app.devices
+                .retain(|device| device.source != DeviceSource::Mdns);
+            for device in devices_from_mdns(&report) {
+                if !app
+                    .devices
+                    .iter()
+                    .any(|existing| existing.endpoint == device.endpoint)
+                {
+                    app.devices.push(device);
+                }
+            }
+            app.discovery_summary = Some(report.summary());
+            finish_discovery(app);
+        }
+        Some(DiscoveryOutcome::Lan(Err(error))) => {
+            app.scan_error = Some(format!("LAN scan failed: {error}"));
             app.log(format!("Discovery scan failed: {error}"));
         }
+        Some(DiscoveryOutcome::Mdns(Err(error))) => {
+            app.scan_error = Some(format!("mDNS browse failed: {error}"));
+            app.log(format!("mDNS browse failed: {error}"));
+        }
         None => {}
+    }
+}
+
+/// 发现结果合并后统一处理：空则提示，非空则把焦点交给设备列表。
+fn finish_discovery(app: &mut App) {
+    app.discovery_dismissed = false;
+    if app.devices.is_empty() {
+        app.log("  no OPC UA server found (press a to add one, or check discovery config)");
+        app.discovery_focus = false;
+    } else {
+        app.discovery_focus = true;
+        app.discovery_selected = 0;
+        app.log("  ↑/↓ select · Enter connect · Esc back to tree · a add device");
     }
 }
 
@@ -390,7 +451,7 @@ fn apply_scan(app: &mut App, outcome: Option<ScanOutcome>) {
 fn start_scan(
     app: &mut App,
     config: &DiscoveryScanConfig,
-    tx: &mpsc::UnboundedSender<ScanOutcome>,
+    tx: &mpsc::UnboundedSender<DiscoveryOutcome>,
 ) {
     // 先同步解析网段：推导失败要在界面上讲清原因，而不是只留一行异步错误。
     let target = match scan_target_cidr(config) {
@@ -404,15 +465,17 @@ fn start_scan(
             format!("{cidr}:{ports} ({} hosts)", hosts.len())
         }
         Err(error) => {
-            app.scan_in_progress = false;
+            app.scan_running = false;
             app.scan_error = Some(format!("{error:#}"));
             app.log(format!("Discovery scan failed: {error:#}"));
             return;
         }
     };
 
-    app.scan_in_progress = true;
+    app.scan_running = true;
     app.scan_error = None;
+    app.discovery_summary = None;
+    app.discovery_dismissed = false;
     app.log(format!("Discovery scanning {target} ..."));
     let config = config.clone();
     let tx = tx.clone();
@@ -420,7 +483,34 @@ fn start_scan(
         let result = scan_lan(&config)
             .await
             .map_err(|error| format!("{error:#}"));
-        let _ = tx.send(result);
+        let _ = tx.send(DiscoveryOutcome::Lan(result));
+    });
+}
+
+/// 触发一次 mDNS 浏览：结果同样并入设备列表（按安全策略分组）。
+fn start_mdns(
+    app: &mut App,
+    config: &comm_opcua::mdns::MdnsConfig,
+    endpoint_timeout: std::time::Duration,
+    tx: &mpsc::UnboundedSender<DiscoveryOutcome>,
+) {
+    let service_type = config.service_type();
+    app.mdns_running = true;
+    app.scan_error = None;
+    app.discovery_summary = None;
+    app.discovery_dismissed = false;
+    app.log(format!(
+        "mDNS browsing {service_type} ({}ms) ...",
+        config.timeout().as_millis()
+    ));
+
+    let config = config.clone();
+    let tx = tx.clone();
+    tokio::task::spawn_local(async move {
+        let result = comm_opcua::mdns::browse_mdns(&config, endpoint_timeout)
+            .await
+            .map_err(|error| format!("{error:#}"));
+        let _ = tx.send(DiscoveryOutcome::Mdns(result));
     });
 }
 
@@ -438,9 +528,10 @@ pub async fn run(
     security: SecuritySettings,
     discovery: Option<DiscoveryConfig>,
     scan: Option<DiscoveryScanConfig>,
+    mdns: Option<comm_opcua::mdns::MdnsConfig>,
 ) -> Result<()> {
     // 扫描任务独立于连接生命周期：断线等待期也能收到结果。
-    let (scan_tx, mut scan_rx) = mpsc::unbounded_channel::<ScanOutcome>();
+    let (discovery_tx, mut discovery_rx) = mpsc::unbounded_channel::<DiscoveryOutcome>();
     // 端点可变：发现列表里按 Enter 会切换目标，改动只影响后续重连。
     let mut active_endpoint = endpoint.to_owned();
     let policy = RetryPolicy::default();
@@ -534,8 +625,9 @@ pub async fn run(
                     &mut server_logs,
                     &mut quit,
                     scan.as_ref(),
-                    &scan_tx,
-                    &mut scan_rx,
+                    mdns.as_ref(),
+                    &discovery_tx,
+                    &mut discovery_rx,
                 )
                 .await;
                 client.disconnect().await;
@@ -597,7 +689,7 @@ pub async fn run(
                 .draw(|frame| draw(frame, app, &active_endpoint, role))?;
             tokio::select! {
                 _ = &mut retry => break,
-                scan_result = scan_rx.recv() => apply_scan(app, scan_result),
+                discovery = discovery_rx.recv() => apply_discovery(app, discovery),
             _ = quit.recv() => { app.quit = true; break; }
                 line = next_server_log(&mut server_logs) => {
                     if let Some(line) = line {
@@ -625,8 +717,8 @@ pub async fn run(
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_scan, devices_from_report, is_noisy_server_log};
-    use crate::state::{App, Device};
+    use super::{DiscoveryOutcome, apply_discovery, devices_from_report, is_noisy_server_log};
+    use crate::state::{App, Device, DeviceSource};
     use comm_opcua::client_api::{DiscoveredServer, EndpointInfo, ScanReport};
     use std::net::SocketAddr;
     use std::time::Duration;
@@ -666,9 +758,10 @@ mod tests {
     fn scan_results_are_grouped_and_manual_devices_survive_rescan() {
         let mut app = App::new();
         app.devices.push(Device {
-            group: "手动".into(),
+            group: "Manual".into(),
             endpoint: "opc.tcp://10.0.0.7:8840".into(),
-            detail: "手动添加".into(),
+            detail: "manual add".into(),
+            source: DeviceSource::Manual,
         });
 
         let report = report_with(&[
@@ -676,22 +769,108 @@ mod tests {
             ("Basic256Sha256", "opc.tcp://192.168.1.11:4840"),
             ("", "opc.tcp://192.168.1.12:4840"),
         ]);
-        apply_scan(&mut app, Some(Ok(report)));
+        apply_discovery(&mut app, Some(DiscoveryOutcome::Lan(Ok(report))));
 
         // 手动组保留在最前，其余按策略名分组；未返回端点的落「未知策略」。
         assert_eq!(app.devices.len(), 4);
         let groups: Vec<&str> = app.devices.iter().map(|d| d.group.as_str()).collect();
-        assert_eq!(groups, vec!["手动", "None", "Basic256Sha256", "未知策略"]);
+        assert_eq!(groups, vec!["Manual", "None", "Basic256Sha256", "Unknown"]);
         assert!(app.discovery_focus);
         assert_eq!(app.discovery_selected, 0);
 
-        // 二次扫描只替换扫描结果，手动设备不被覆盖。
-        apply_scan(
+        // mDNS 设备与扫描同端点会去重；不同端点的 mDNS 结果必须在 d 重扫后保留。
+        app.devices.push(Device {
+            group: "None".into(),
+            endpoint: "opc.tcp://192.168.1.99:4840".into(),
+            detail: "mDNS · other".into(),
+            source: DeviceSource::Mdns,
+        });
+
+        // 二次扫描只替换扫描结果，手动/mDNS 设备都不被覆盖。
+        apply_discovery(
             &mut app,
-            Some(Ok(report_with(&[("none", "opc.tcp://192.168.1.20:4840")]))),
+            Some(DiscoveryOutcome::Lan(Ok(report_with(&[(
+                "none",
+                "opc.tcp://192.168.1.20:4840",
+            )])))),
         );
-        assert_eq!(app.devices.len(), 2);
-        assert!(app.devices.iter().any(|d| d.group == "手动"));
+        assert_eq!(app.devices.len(), 3);
+        assert!(app.devices.iter().any(|d| d.group == "Manual"));
+        assert!(
+            app.devices
+                .iter()
+                .any(|d| d.source == DeviceSource::Mdns && d.endpoint.contains("192.168.1.99")),
+            "LAN 重扫不能清掉 mDNS 发现的结果"
+        );
+    }
+
+    #[test]
+    fn mdns_results_merge_by_policy_and_skip_duplicate_endpoints() {
+        use comm_opcua::mdns::{MdnsDevice, MdnsReport};
+
+        let mut app = App::new();
+        app.devices.push(Device {
+            group: "Manual".into(),
+            endpoint: "opc.tcp://10.0.0.7:8840".into(),
+            detail: "manual add".into(),
+            source: DeviceSource::Manual,
+        });
+
+        let report = MdnsReport {
+            service_type: "_opcua-tcp._tcp.local.".into(),
+            first_match: Some(Duration::from_millis(12)),
+            window: Duration::from_millis(1_200),
+            devices: vec![
+                MdnsDevice {
+                    instance: "dtsp-a".into(),
+                    endpoint: "opc.tcp://192.168.1.10:8840".into(),
+                    host: "dtsp-a.local.".into(),
+                    port: 8840,
+                    endpoints: vec![EndpointInfo {
+                        endpoint_url: "opc.tcp://192.168.1.10:8840".into(),
+                        security_policy_uri:
+                            "http://opcfoundation.org/UA/SecurityPolicy#Basic256Sha256".into(),
+                        security_mode: "SignAndEncrypt".into(),
+                    }],
+                },
+                // 与手动设备同端点：应被去重，不重复展示。
+                MdnsDevice {
+                    instance: "manual-copy".into(),
+                    endpoint: "opc.tcp://10.0.0.7:8840".into(),
+                    host: "manual-copy.local.".into(),
+                    port: 8840,
+                    endpoints: Vec::new(),
+                },
+            ],
+        };
+
+        apply_discovery(&mut app, Some(DiscoveryOutcome::Mdns(Ok(report))));
+
+        assert_eq!(app.devices.len(), 2, "重复端点应被跳过");
+        assert!(app.devices.iter().any(|d| d.group == "Basic256Sha256"));
+        assert!(
+            app.devices
+                .iter()
+                .any(|d| d.detail.contains("mDNS") && d.endpoint.contains("192.168.1.10"))
+        );
+        assert_eq!(
+            app.discovery_summary.as_deref(),
+            Some("mDNS _opcua-tcp._tcp.local. → 2 device(s), first 12ms / window 1.2s")
+        );
+        assert!(app.discovery_focus);
+        assert!(!app.scan_running && !app.mdns_running);
+    }
+
+    #[test]
+    fn concurrent_discovery_tasks_do_not_clear_each_other() {
+        // d 与 m 可并行：mDNS 结束只清自己的标志，LAN 扫描仍在跑。
+        let mut app = App::new();
+        app.scan_running = true;
+        app.mdns_running = true;
+        apply_discovery(&mut app, Some(DiscoveryOutcome::Mdns(Err("test".into()))));
+        assert!(!app.mdns_running);
+        assert!(app.scan_running, "mDNS 结束不能把 LAN 扫描标志清掉");
+        assert!(app.scan_error.is_some());
     }
 
     #[test]

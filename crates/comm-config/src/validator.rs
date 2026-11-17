@@ -4,6 +4,49 @@ use crate::points::{PointConfig, PointDataType};
 use anyhow::{Result, bail};
 use std::collections::HashSet;
 
+/// 取出该连接上的 mDNS 配置；非 OPC UA 连接没有发现配置。
+fn connection_mdns(connection: &ConnectionConfig) -> Option<&MdnsConfig> {
+    match connection {
+        ConnectionConfig::Opcua { opcua, .. } => opcua
+            .discovery
+            .as_ref()
+            .and_then(|discovery| discovery.mdns.as_ref()),
+        _ => None,
+    }
+}
+
+/// 按角色视角收集「配置了但不会生效」的提示，供启动日志打印。
+///
+/// 典型场景：server.toml 里给 Client 角色连接开了 `discovery.mdns`——服务端只注册
+/// Server 角色连接，这段配置不会产生任何行为，必须显式提示而不是静默忽略。
+pub fn config_warnings(config: &AppConfig, role: OpcuaRole) -> Vec<String> {
+    if role != OpcuaRole::Server {
+        return Vec::new();
+    }
+
+    config
+        .connections
+        .iter()
+        .filter_map(|connection| {
+            let ConnectionConfig::Opcua { id, role, opcua, .. } = connection else {
+                return None;
+            };
+            if *role != OpcuaRole::Client {
+                return None;
+            }
+            let mdns = opcua
+                .discovery
+                .as_ref()
+                .and_then(|discovery| discovery.mdns.as_ref())?;
+            mdns.enabled.then(|| {
+                format!(
+                    "{id}: 该连接是 Client 角色，mDNS 只在客户端浏览时生效；服务端不会注册它（如需广播请改成 server 角色）"
+                )
+            })
+        })
+        .collect()
+}
+
 pub fn validate_config(config: &AppConfig) -> Result<()> {
     if config.application.config_version != 1 {
         bail!("不支持的配置版本");
@@ -25,6 +68,33 @@ pub fn validate_config(config: &AppConfig) -> Result<()> {
 
         if !ids.insert(id) {
             bail!("连接 ID 重复: {id}");
+        }
+
+        // mDNS：Server 注册、Client 浏览，同一段配置按角色分别生效。
+        if let Some(mdns) = connection_mdns(connection)
+            && mdns.enabled
+        {
+            let service_type = mdns.service_type();
+            if service_type.contains(char::is_whitespace) {
+                bail!("{id}: mdns.service_type 不能包含空白: {service_type}");
+            }
+            if !service_type.starts_with('_')
+                || !(service_type.contains("._tcp.") || service_type.contains("._udp."))
+            {
+                bail!(
+                    "{id}: mdns.service_type 需要形如 _opcua-tcp._tcp.local.（实际 {service_type}）"
+                );
+            }
+            if let Some(raw) = mdns.timeout_ms
+                && !(100..=30_000).contains(&raw)
+            {
+                bail!("{id}: mdns.timeout_ms 需在 100..=30000 之间（现为 {raw}）");
+            }
+            if let Some(instance) = mdns.instance.as_deref()
+                && instance.trim().chars().count() > 63
+            {
+                bail!("{id}: mdns.instance 最长 63 个字符（DNS 单标签上限）");
+            }
         }
 
         // 设备分组标签：显式配置，仅用于展示/批量操作，不能是空白串。
@@ -209,6 +279,16 @@ pub fn validate_points(config: &PointsConfig) -> Result<()> {
             bail!("Object ID 和 BrowseName 不能为空");
         }
 
+        if let Some(description) = object.description.as_deref() {
+            let trimmed = description.trim();
+            if trimmed.is_empty() {
+                bail!("{}: description 不能为空白", object.id);
+            }
+            if trimmed.chars().count() > 200 {
+                bail!("{}: description 超过 200 字符", object.id);
+            }
+        }
+
         if !ids.insert(object.id.as_str()) {
             bail!("节点 ID 重复: {}", object.id);
         }
@@ -249,6 +329,26 @@ pub fn validate_points(config: &PointsConfig) -> Result<()> {
     for point in &config.points {
         if point.id.trim().is_empty() || point.browse_name.trim().is_empty() {
             bail!("Point ID 和 BrowseName 不能为空");
+        }
+
+        // 描述/工程单位会写进地址空间，限制长度避免配置失控。
+        if let Some(description) = point.description.as_deref() {
+            let trimmed = description.trim();
+            if trimmed.is_empty() {
+                bail!("{}: description 不能为空白", point.id);
+            }
+            if trimmed.chars().count() > 200 {
+                bail!("{}: description 超过 200 字符", point.id);
+            }
+        }
+        if let Some(unit) = point.engineering_unit.as_deref() {
+            let trimmed = unit.trim();
+            if trimmed.is_empty() {
+                bail!("{}: engineering_unit 不能为空白", point.id);
+            }
+            if trimmed.chars().count() > 32 {
+                bail!("{}: engineering_unit 超过 32 字符", point.id);
+            }
         }
 
         if !ids.insert(point.id.as_str()) {
@@ -936,5 +1036,103 @@ security_mode = "None"
         let too_long = config_with_group(&"组".repeat(33));
         let error = validate_config(&too_long).expect_err("超长分组应报错");
         assert!(error.to_string().contains("最长 32 个字符"));
+    }
+    fn config_with_mdns(mdns: &str) -> AppConfig {
+        config_with_discovery(
+            "server",
+            &format!("[connections.opcua.discovery.mdns]\n{mdns}"),
+        )
+    }
+
+    #[test]
+    fn mdns_config_is_validated_for_server_and_client() {
+        // Server 注册也走同一段配置：默认服务类型合法。
+        validate_config(&config_with_mdns("enabled = true")).expect("标准 mDNS 配置应通过");
+        validate_config(&config_with_mdns(
+            "enabled = true\nservice_type = \"_opcua-tcp._tcp.local.\"\ntimeout_ms = 3000",
+        ))
+        .expect("显式服务类型应通过");
+
+        let error = validate_config(&config_with_mdns(
+            "enabled = true\nservice_type = \"opcua-tcp.\"",
+        ))
+        .expect_err("非 DNS-SD 服务类型应报错");
+        assert!(error.to_string().contains("mdns.service_type"));
+
+        let error = validate_config(&config_with_mdns("enabled = true\ntimeout_ms = 50"))
+            .expect_err("过短的浏览时长应报错");
+        assert!(error.to_string().contains("mdns.timeout_ms"));
+    }
+
+    #[test]
+    fn client_role_mdns_is_reported_as_server_side_warning() {
+        let config = config_with_discovery(
+            "client",
+            "[connections.opcua.discovery.mdns]\nenabled = true",
+        );
+        let warnings = config_warnings(&config, OpcuaRole::Server);
+        assert_eq!(warnings.len(), 1, "服务端应提示 Client 角色的 mDNS 不生效");
+        assert!(warnings[0].contains("Client 角色"));
+        assert!(config_warnings(&config, OpcuaRole::Client).is_empty());
+    }
+
+    #[test]
+    fn point_metadata_fields_are_validated() {
+        let blank = nested_points("Plant").replace(
+            "display_name = \"温度\"",
+            "display_name = \"温度\"\ndescription = \"   \"",
+        );
+        let error = validate_points(&parse(&blank)).expect_err("空白 description 应报错");
+        assert!(error.to_string().contains("description"));
+
+        let long_unit = "x".repeat(33);
+        let overlong = nested_points("Plant").replace(
+            "display_name = \"温度\"",
+            &format!("display_name = \"温度\"\nengineering_unit = \"{long_unit}\""),
+        );
+        let error = validate_points(&parse(&overlong)).expect_err("超长 engineering_unit 应报错");
+        assert!(error.to_string().contains("engineering_unit"));
+
+        let valid = nested_points("Plant").replace(
+            "display_name = \"温度\"",
+            "display_name = \"温度\"\ndescription = \"入口温度\"\npoint_kind = \"telemetry\"\nengineering_unit = \"°C\"",
+        );
+        validate_points(&parse(&valid)).expect("完整元数据应通过校验");
+
+        // 结构体字段同样承载元数据。
+        let structured = format!(
+            "{}{}",
+            nested_points("Plant"),
+            r#"
+[[points]]
+id = "Motor"
+parent = "Line1"
+browse_name = "Motor"
+display_name = "电机"
+data_type = "struct"
+access = "read_only"
+
+[[points.struct.fields]]
+id = "Speed"
+display_name = "转速"
+description = "电机转速"
+point_kind = "telemetry"
+engineering_unit = "rpm"
+data_type = "double"
+initial_value = 1500.0
+access = "read_write"
+"#
+        );
+        let expanded = parse(&structured)
+            .expand_structs()
+            .expect("结构体点位应可展开");
+        validate_points(&expanded).expect("结构体字段元数据应通过校验");
+        let field = expanded
+            .points
+            .iter()
+            .find(|point| point.id == "Motor.Speed")
+            .expect("结构体字段应展开");
+        assert_eq!(field.engineering_unit.as_deref(), Some("rpm"));
+        assert_eq!(field.point_kind, crate::PointKind::Telemetry);
     }
 }

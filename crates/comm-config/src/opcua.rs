@@ -31,6 +31,10 @@ pub struct OpcuaConnections {
 impl OpcuaConnections {
     /// 从整份应用配置中裁剪出指定角色的 OPC UA 连接。
     pub fn from_config(app: &AppConfig, role: OpcuaRole) -> Self {
+        // 角色视角下无效的配置项不能静默吞掉：Server 启动时就该看到明确提示。
+        for warning in crate::validator::config_warnings(app, role) {
+            eprintln!("[config] 警告: {warning}");
+        }
         Self {
             role,
             connections: app

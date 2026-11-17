@@ -339,6 +339,9 @@ pub fn run_server(
                     None => {}
                 }
 
+                // mDNS 注册：活到本代 Server 结束；失败只打日志（多播可能被拦）。
+                let _mdns_registrations = crate::mdns::register_servers(&current_connections);
+
                 let was_started = started;
                 let context = ServerContext {
                     connections: &current_connections,

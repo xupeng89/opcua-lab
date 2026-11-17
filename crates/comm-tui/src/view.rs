@@ -243,7 +243,7 @@ fn build_device_rows(app: &App) -> DeviceWindow {
             rows.push(DeviceRow {
                 header: true,
                 text: format!(
-                    "{}（{} 台）",
+                    "{} ({})",
                     device.group,
                     counts.get(device.group.as_str()).copied().unwrap_or(1)
                 ),
@@ -285,13 +285,34 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
     // 设备行按分组排好，最多展示 DISCOVERY_ROWS 行，多出来的用 ↑/↓ 滚动。
     let device_view = build_device_rows(app);
     let window_rows = device_view.rows.len();
-    let discovery_visible = app.scan_in_progress
-        || app.scan_error.is_some()
-        || app.scan_report.is_some()
-        || !app.devices.is_empty();
-    let discovery_height: u16 = if app.scan_in_progress || app.scan_error.is_some() {
-        // 边框 2 + 单行状态/错误。
-        3
+    let discovery_visible = !app.discovery_dismissed
+        && (app.discovery_running()
+            || app.scan_error.is_some()
+            || app.discovery_summary.is_some()
+            || !app.devices.is_empty());
+    // 两种发现任务可并行：状态行数按实际在跑的任务/错误数算。
+    let mut status_lines: Vec<Line> = Vec::new();
+    if app.scan_running {
+        status_lines.push(Line::styled(
+            "Scanning LAN ...",
+            Style::default().fg(Color::Yellow),
+        ));
+    }
+    if app.mdns_running {
+        status_lines.push(Line::styled(
+            "Browsing mDNS ...",
+            Style::default().fg(Color::Yellow),
+        ));
+    }
+    if let Some(error) = &app.scan_error {
+        status_lines.push(Line::styled(
+            format!("Discovery failed: {error}"),
+            Style::default().fg(Color::Red),
+        ));
+    }
+    let discovery_height: u16 = if !status_lines.is_empty() {
+        // 边框 2 + 状态/错误行。
+        2 + status_lines.len() as u16
     } else if discovery_visible {
         // 边框 2 + 摘要 1 + 设备窗口 + 页脚 1；没有设备时窗口 0 行、只有提示行。
         4 + window_rows as u16
@@ -359,29 +380,21 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
         });
         // 标题只留名字；键位统一放到底部 Controls，避免面板重复提示。
         let title = " Discovery ";
-        let mut lines = Vec::new();
-        if app.scan_in_progress {
-            lines.push(Line::styled(
-                "扫描中 ...",
-                Style::default().fg(Color::Yellow),
-            ));
-        } else if let Some(error) = &app.scan_error {
-            lines.push(Line::styled(
-                format!("扫描失败: {error}"),
-                Style::default().fg(Color::Red),
-            ));
+        let mut lines: Vec<Line> = Vec::new();
+        if !status_lines.is_empty() {
+            // 任务在跑或有错误：只显示状态，等结束再切回摘要/设备列表。
+            lines.append(&mut status_lines);
         } else {
             // 摘要行：有扫描结果就用它，纯手动添加时给出会话内说明。
             let summary = app
-                .scan_report
-                .as_ref()
-                .map(|report| report.summary())
-                .unwrap_or_else(|| "会话内设备（不写回配置）".into());
+                .discovery_summary
+                .clone()
+                .unwrap_or_else(|| "session devices (not persisted)".into());
             lines.push(Line::styled(summary, Style::default().fg(Color::DarkGray)));
 
             if device_view.total == 0 {
                 lines.push(Line::styled(
-                    "  未发现服务器：检查网段/端口，或按 a 手动添加 host:port",
+                    "  no server found: check CIDR/ports, or press a to add host:port",
                     Style::default().fg(Color::DarkGray),
                 ));
             } else {
@@ -406,11 +419,11 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
 
                 let footer = if device_view.capped {
                     format!(
-                        "  {}-{} / 共 {} 台 · ↑/↓ 滚动",
+                        "  {}-{} / {} total · ↑/↓ scroll",
                         device_view.start, device_view.end, device_view.total
                     )
                 } else {
-                    format!("  共 {} 台设备", device_view.total)
+                    format!("  {} devices", device_view.total)
                 };
                 lines.push(Line::styled(footer, Style::default().fg(Color::DarkGray)));
             }
@@ -525,11 +538,18 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
         let updated = live
             .map(|v| format!("{:.1}s ago", now.duration_since(v.updated_at).as_secs_f32()))
             .unwrap_or_else(|| "-".into());
+        let description = e.metadata.description.as_deref().unwrap_or("-");
+        let point_kind = e.metadata.point_kind.as_deref().unwrap_or("-");
+        let engineering_unit = e.metadata.engineering_unit.as_deref().unwrap_or("-");
         format!(
-            "Name: {}\nType: {}\nAccess: {}\nNode: {:?}\nValue: {}\nQuality: {}\nUpdated: {}",
+            "Name: {}\nType: {}\nKind: {}\nUnit: {}\nDescription: {}\nAccess: {}\nNamespace: {}\nNode: {:?}\nValue: {}\nQuality: {}\nUpdated: {}",
             e.name,
             e.data_type,
+            point_kind,
+            engineering_unit,
+            description,
             if e.writable { "RW" } else { "R" },
+            e.metadata.namespace_index,
             e.node_id,
             value,
             quality,
@@ -577,9 +597,10 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
         }
         (None, None) => {
             if app.discovery_focus {
-                "↑↓/jk 选服务器 | Enter 连接 | Esc/Tab 回节点树 | d 重新扫描 | q quit".into()
+                "↑↓/jk select | Enter connect | Esc/Tab back to tree | d scan | m mDNS | a add device | q quit"
+                    .into()
             } else {
-                "↑↓/jk select | Enter fold | Tab 发现列表 | d 扫描 | a 加设备 | / filter | r read | w write | q quit".into()
+                "↑↓/jk select | Enter fold | Tab discovery | d scan | m mDNS | a add device | / filter | q quit".into()
             }
         }
     };
@@ -628,6 +649,7 @@ mod tests {
                 }
                 .into(),
                 writable: true,
+                metadata: Default::default(),
             })
             .collect();
 
@@ -693,6 +715,7 @@ mod tests {
                 node_id: ua::NodeId::string(1, &format!("Point{i}")),
                 data_type: "Double".into(),
                 writable: true,
+                metadata: Default::default(),
             })
             .collect();
         app.refresh_visible();
@@ -747,7 +770,10 @@ mod tests {
             .draw(|frame| draw(frame, &app, "opc.tcp://127.0.0.1:0", "CLIENT"))
             .unwrap();
         let compact: String = buffer_text(&terminal).split_whitespace().collect();
-        assert!(compact.contains("扫描失败"), "失败原因应出现在发现面板");
+        assert!(
+            compact.contains("Discoveryfailed"),
+            "失败原因应出现在发现面板"
+        );
     }
 
     fn devices(endpoints: &[(&str, &str)]) -> Vec<crate::state::Device> {
@@ -757,8 +783,32 @@ mod tests {
                 group: (*group).into(),
                 endpoint: (*endpoint).into(),
                 detail: "3ms".into(),
+                source: crate::state::DeviceSource::Mdns,
             })
             .collect()
+    }
+
+    #[test]
+    fn dismissed_panel_is_hidden_even_with_devices() {
+        let mut app = App::new();
+        app.devices = devices(&[("None", "opc.tcp://192.168.1.10:4840")]);
+        app.discovery_dismissed = true;
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &app, "opc.tcp://127.0.0.1:0", "CLIENT"))
+            .unwrap();
+        let text = buffer_text(&terminal);
+        assert!(!text.contains("Discovery"), "收起后不应再占布局: {text}");
+
+        // Tab 重新打开：dismissed 回到 false，设备仍在。
+        app.discovery_dismissed = false;
+        terminal
+            .draw(|frame| draw(frame, &app, "opc.tcp://127.0.0.1:0", "CLIENT"))
+            .unwrap();
+        let reopened = buffer_text(&terminal);
+        assert!(reopened.contains("Discovery"), "重新打开后面板应可见");
+        assert!(reopened.contains("192.168.1.10"), "设备列表应仍在");
     }
 
     #[test]
@@ -780,15 +830,18 @@ mod tests {
         let compact: String = text.split_whitespace().collect();
         assert!(text.contains("Discovery"), "面板标题应可见: {text}");
         assert!(text.contains("▶"), "选中标记应可见: {text}");
-        assert!(compact.contains("共2台"), "面板应显示总数: {text}");
+        assert!(
+            compact.replace(' ', "").contains("2devices"),
+            "面板应显示总数: {text}"
+        );
         // 键位提示只在底部 Controls，不在面板标题里重复。
         assert!(!text.contains("Tab 进入列表"), "标题不应带键位提示: {text}");
         assert!(
-            compact.contains("Enter连接"),
+            compact.contains("Enterconnect"),
             "Controls 应给 Enter 提示: {text}"
         );
         assert!(
-            compact.contains("Esc/Tab回节点树"),
+            compact.contains("Esc/Tabbacktotree"),
             "Controls 应给 Esc 提示: {text}"
         );
     }
@@ -810,6 +863,7 @@ mod tests {
                 group: group.clone(),
                 endpoint: endpoint.clone(),
                 detail: "3ms".into(),
+                source: crate::state::DeviceSource::Scan,
             })
             .collect();
         app.discovery_focus = true;
@@ -822,7 +876,10 @@ mod tests {
         let compact: String = buffer_text(&terminal).split_whitespace().collect();
 
         // 最多 10 行窗口，页脚给出可视区间与总数。
-        assert!(compact.contains("3-12/共12台"), "应显示滚动区间: {compact}");
+        assert!(
+            compact.replace(' ', "").contains("3-12/12total"),
+            "应显示滚动区间: {compact}"
+        );
         assert!(
             compact.contains("▶opc.tcp://192.168.1.12:8840"),
             "末项应被选中"
@@ -842,6 +899,7 @@ mod tests {
                     group: "none".into(),
                     endpoint: format!("opc.tcp://10.0.0.{last}:4840"),
                     detail: "2ms".into(),
+                    source: crate::state::DeviceSource::Scan,
                 })
                 .collect();
             app.discovery_focus = true;
@@ -861,16 +919,25 @@ mod tests {
 
         // 选中中间项：窗口以选中项为中心（前后各 5 行）。
         let middle = render(&build(10));
-        assert!(middle.contains("6-15/共20台"), "中间选中应居中: {middle}");
+        assert!(
+            middle.replace(' ', "").contains("6-15/20total"),
+            "中间选中应居中: {middle}"
+        );
         assert!(middle.contains("▶opc.tcp://10.0.0.11:4840"));
 
         // 选中末项：窗口贴底，不出现越界。
         let last = render(&build(19));
-        assert!(last.contains("11-20/共20台"), "末项应贴底: {last}");
+        assert!(
+            last.replace(' ', "").contains("11-20/20total"),
+            "末项应贴底: {last}"
+        );
 
         // 选中首项：窗口贴顶。
         let first = render(&build(0));
-        assert!(first.contains("1-10/共20台"), "首项应贴顶: {first}");
+        assert!(
+            first.replace(' ', "").contains("1-10/20total"),
+            "首项应贴顶: {first}"
+        );
     }
 
     #[test]
@@ -879,19 +946,22 @@ mod tests {
         // 手动添加的设备穿插在扫描结果之后，渲染时应按分组归拢。
         app.devices = devices(&[("None", "opc.tcp://192.168.1.10:8840")]);
         app.devices.push(crate::state::Device {
-            group: "手动".into(),
+            group: "Manual".into(),
             endpoint: "opc.tcp://10.0.0.7:8840".into(),
-            detail: "手动添加".into(),
+            detail: "manual add".into(),
+            source: crate::state::DeviceSource::Manual,
         });
         app.devices.push(crate::state::Device {
             group: "None".into(),
             endpoint: "opc.tcp://192.168.1.11:8840".into(),
             detail: "3ms".into(),
+            source: crate::state::DeviceSource::Scan,
         });
         app.devices.push(crate::state::Device {
             group: "Basic256Sha256".into(),
             endpoint: "opc.tcp://192.168.1.12:8840".into(),
             detail: "3ms".into(),
+            source: crate::state::DeviceSource::Scan,
         });
 
         let mut terminal = Terminal::new(TestBackend::new(110, 40)).unwrap();
@@ -901,9 +971,15 @@ mod tests {
         let compact: String = buffer_text(&terminal).split_whitespace().collect();
 
         // 组标题带台数，组内设备按添加顺序排列；空 detail 的手动项也能看到。
-        assert!(compact.contains("▾Basic256Sha256（1台）"), "{compact}");
-        assert!(compact.contains("▾None（2台）"), "{compact}");
-        assert!(compact.contains("▾手动（1台）"), "{compact}");
-        assert!(compact.contains("共4台设备"), "页脚给总数: {compact}");
+        assert!(
+            compact.replace(' ', "").contains("▾Basic256Sha256(1)"),
+            "{compact}"
+        );
+        assert!(compact.replace(' ', "").contains("▾None(2)"), "{compact}");
+        assert!(compact.replace(' ', "").contains("▾Manual(1)"), "{compact}");
+        assert!(
+            compact.replace(' ', "").contains("4devices"),
+            "页脚给总数: {compact}"
+        );
     }
 }

@@ -39,6 +39,7 @@ pub fn flatten(
             node_id: node.node_id.clone(),
             data_type,
             writable: node.user_access_level.unwrap_or(0) & 0x02 != 0,
+            metadata: node.metadata.clone().unwrap_or_default(),
         });
         flatten(&node.children, depth + 1, ns, &path, entries);
     }
@@ -59,6 +60,7 @@ mod tests {
             access_level: Some(0x03),
             user_access_level: Some(0x03),
             value_rank,
+            metadata: None,
         }
     }
 

@@ -13,7 +13,8 @@ use comm_core::PointStore;
 use open62541::{Attributes, ObjectNode, Server, ServerRunner, VariableNode, ua};
 use open62541_sys::{
     UA_NS0ID_BASEDATAVARIABLETYPE, UA_NS0ID_BASEOBJECTTYPE, UA_NS0ID_HASCOMPONENT,
-    UA_NS0ID_OBJECTSFOLDER, UA_NS0ID_ORGANIZES, UA_NS0ID_UINT32, UA_NS0ID_UINT64,
+    UA_NS0ID_HASPROPERTY, UA_NS0ID_OBJECTSFOLDER, UA_NS0ID_ORGANIZES, UA_NS0ID_PROPERTYTYPE,
+    UA_NS0ID_STRING, UA_NS0ID_UINT32, UA_NS0ID_UINT64,
 };
 use std::{collections::HashMap, sync::Arc};
 
@@ -29,6 +30,45 @@ pub(crate) struct ServerRuntime {
     /// 访问控制回调在 Server 运行期间必须保持有效，不能提前释放。
     pub(crate) _authorization: Option<Authorization>,
 }
+/// 给业务节点挂一个只读字符串 Property 子节点（`HasProperty`）。
+///
+/// NodeId 约定 `<owner-id>.__meta.<属性名>`，客户端可用固定全局 NodeId 读取，
+/// 也可以通过 Browse（引用类型 HasProperty）发现。
+fn add_text_property(
+    server: &Server,
+    ns: u16,
+    parent_node_id: &ua::NodeId,
+    owner_id: &str,
+    name: &str,
+    value: &str,
+) -> Result<()> {
+    let meta_id = format!("{owner_id}.__meta.{name}");
+    let node_id = ua::NodeId::string(ns, &meta_id);
+    let display_name = ua::LocalizedText::new("zh-CN", name)?;
+    let attributes = ua::VariableAttributes::default()
+        .with_data_type(&ua::NodeId::ns0(UA_NS0ID_STRING))
+        .with_value_rank(-1)
+        .with_access_level(&ua::AccessLevelType::NONE.with_current_read(true))
+        .with_display_name(&display_name);
+
+    server
+        .add_variable_node(VariableNode {
+            requested_new_node_id: Some(node_id.clone()),
+            parent_node_id: parent_node_id.clone(),
+            reference_type_id: ua::NodeId::ns0(UA_NS0ID_HASPROPERTY),
+            browse_name: ua::QualifiedName::new(ns, name),
+            type_definition: ua::NodeId::ns0(UA_NS0ID_PROPERTYTYPE),
+            attributes,
+        })
+        .with_context(|| format!("注册元数据属性失败: {owner_id}.{name}"))?;
+
+    server
+        .write_value(&node_id, &ua::Variant::scalar(ua::String::new(value)?))
+        .with_context(|| format!("写入元数据属性失败: {owner_id}.{name}"))?;
+
+    Ok(())
+}
+
 /// 创建一个 Server 实例：注册命名空间、诊断节点、对象层级与点位节点。
 /// 多个实例共享同一个 `PointStore`。
 pub(crate) fn configure_server(
@@ -159,6 +199,17 @@ pub(crate) fn configure_server(
                 attributes: ua::ObjectAttributes::default().with_display_name(&display_name),
             })?;
 
+            if let Some(description) = object.description.as_deref() {
+                add_text_property(
+                    &server,
+                    ns,
+                    &node_id,
+                    &object.id,
+                    crate::PROPERTY_DESCRIPTION,
+                    description,
+                )?;
+            }
+
             objects.insert(object.id.clone(), node_id);
         }
 
@@ -223,6 +274,35 @@ pub(crate) fn configure_server(
                 },
             )
             .with_context(|| format!("注册点位 {} 的变量节点失败", point.id))?;
+
+        // 元数据：Description / EngineeringUnits / PointKind。
+        // 直接按配置写标准 Property 子节点，客户端可读、UaExpert 可见。
+        add_text_property(
+            &server,
+            ns,
+            &point_node_id,
+            &point.id,
+            crate::PROPERTY_DESCRIPTION,
+            point.description.as_deref().unwrap_or(&point.display_name),
+        )?;
+        add_text_property(
+            &server,
+            ns,
+            &point_node_id,
+            &point.id,
+            crate::PROPERTY_POINT_KIND,
+            point.point_kind.label(),
+        )?;
+        if let Some(unit) = point.engineering_unit.as_deref() {
+            add_text_property(
+                &server,
+                ns,
+                &point_node_id,
+                &point.id,
+                crate::PROPERTY_ENGINEERING_UNITS,
+                unit,
+            )?;
+        }
 
         if let Some(authorization) = &authorization {
             authorization.register_point(point_node_id, point);

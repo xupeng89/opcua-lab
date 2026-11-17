@@ -15,6 +15,17 @@ namespace_uri = "urn:dtsp:opcua:lab"
 security_policy = "Basic256Sha256"
 security_mode = "SignAndEncrypt"
 
+# 标准 mDNS 注册（可选）：把本 Server 以 _opcua-tcp._tcp.local. 服务广播出去，
+# 其他 OPC UA 客户端（含 UaExpert）能在「发现服务器」里看到它，不依赖 open62541 的 mDNS 开关。
+# 0.0.0.0 监听时自动换成本机局域网 IPv4；多播在容器/防火墙里常被拦，失败只打日志不影响启动。
+# 注意：下面 endpoint 是 127.0.0.1 时广播出去的也是回环地址，只有本机客户端能连；
+# 要跨机演示，把 endpoint 改成 0.0.0.0:8840（或具体网卡 IP:8840）。
+[connections.opcua.discovery.mdns]
+enabled = true
+# service_type = "_opcua-tcp._tcp.local."   # 缺省即标准 OPC UA 服务类型
+# instance = "dtsp-opcua-8840"              # 缺省 <连接ID>-<端口>
+# host_name = "dtsp-dev.local."             # 缺省 <本机主机名>.local.
+
 # 安全与认证配置：首次运行前先执行 ./scripts/gen-dev-certs.sh（config/pki 不入库）。
 # 如需回到无加密模式，把上面改为 security_policy = "None" / security_mode = "None" 并删除本段。
 [connections.opcua.security]

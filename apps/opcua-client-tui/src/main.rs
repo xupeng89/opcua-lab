@@ -78,6 +78,11 @@ fn main() -> Result<()> {
                 .as_ref()
                 .and_then(|discovery| discovery.scan.clone())
                 .filter(|scan| scan.enabled),
+            opcua
+                .discovery
+                .as_ref()
+                .and_then(|discovery| discovery.mdns.clone())
+                .filter(|mdns| mdns.enabled),
         ),
     )
 }

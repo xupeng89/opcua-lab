@@ -5,7 +5,8 @@ use open62541::{AsyncClient, ua};
 use std::collections::{HashMap, HashSet};
 
 use crate::client::attributes::{
-    read_access_level, read_data_type, read_user_access_level, read_value_rank,
+    PointMetadata, read_access_level, read_data_type, read_point_metadata, read_user_access_level,
+    read_value_rank,
 };
 
 /// 浏览树中的一个节点；与 `data_source`/TUI 共享的数据结构。
@@ -19,6 +20,8 @@ pub struct BrowseNode {
     pub access_level: Option<u8>,
     pub user_access_level: Option<u8>,
     pub value_rank: Option<i32>,
+    /// 点位元数据（Description / EngineeringUnits / PointKind + ns 索引）；仅变量有。
+    pub metadata: Option<PointMetadata>,
 }
 
 /// 递归发现 ObjectsFolder 下本命名空间内所有可读变量。
@@ -163,6 +166,14 @@ pub async fn browse_tree(
             } else {
                 None
             };
+
+            // 元数据是可选增强：读不到不影响节点发现本身。
+            let metadata = if node_class == ua::NodeClass::VARIABLE {
+                read_point_metadata(client, &child_id).await.ok()
+            } else {
+                None
+            };
+
             children.push(BrowseNode {
                 node_id: child_id.clone(),
                 browse_name: reference.browse_name().to_string(),
@@ -172,6 +183,7 @@ pub async fn browse_tree(
                 access_level,
                 user_access_level,
                 value_rank,
+                metadata,
             });
 
             if node_class == ua::NodeClass::OBJECT {

@@ -6,7 +6,8 @@
 //! open62541 客户端，不使用 Mock，也不新增任何对外 API。
 
 use crate::client::{
-    connect_checked, read_typed_value, resolve_namespace, write_typed_value, write_values,
+    PointMetadata, browse_objects, connect_checked, read_point_metadata, read_typed_value,
+    resolve_namespace, write_typed_value, write_values,
 };
 use crate::data_source::WriteStats;
 use crate::security::SecuritySettings;
@@ -38,6 +39,9 @@ id = "Temperature"
 parent = "Process"
 browse_name = "Temperature"
 display_name = "Temperature"
+description = "转炉出口温度"
+point_kind = "telemetry"
+engineering_unit = "°C"
 data_type = "double"
 initial_value = 25.0
 access = "read_write"
@@ -449,6 +453,54 @@ async fn lan_scan_discovers_in_process_server() {
             .iter()
             .any(|endpoint| endpoint.policy_name() == "none"),
         "默认配置应公布 None 策略端点"
+    );
+
+    let _ = tokio::time::timeout(Duration::from_secs(5), client.disconnect()).await;
+    server.shutdown();
+}
+
+/// 元数据：Description / PointKind / EngineeringUnits 作为 HasProperty 子节点可读，
+/// 且不会污染点位发现；ns 索引来自运行期解析的命名空间。
+#[tokio::test]
+async fn point_metadata_properties_are_readable() {
+    let store = PointStore::new(64);
+    let points: PointsConfig = toml::from_str(POINTS_TOML).expect("测试点位配置解析失败");
+    apply_points_store(&store, &points).expect("初始化 PointStore 失败");
+
+    let server = start_server(&store);
+    let client = wait_connectable(&server.endpoint()).await;
+    let ns = resolve_namespace(&client, NAMESPACE_URI)
+        .await
+        .expect("解析命名空间失败");
+
+    let temperature = ua::NodeId::string(ns, "Temperature");
+    let metadata = read_point_metadata(&client, &temperature)
+        .await
+        .expect("读取元数据失败");
+    assert_eq!(metadata.description.as_deref(), Some("转炉出口温度"));
+    assert_eq!(metadata.point_kind.as_deref(), Some("Telemetry"));
+    assert_eq!(metadata.engineering_unit.as_deref(), Some("°C"));
+    assert_eq!(metadata.namespace_index, ns);
+
+    // 没有元数据属性的对象：全部为空，但 ns 索引依然可读。
+    let process = ua::NodeId::string(ns, "Process");
+    let object_metadata = read_point_metadata(&client, &process)
+        .await
+        .expect("读取对象元数据失败");
+    assert_eq!(
+        object_metadata,
+        PointMetadata {
+            namespace_index: ns,
+            ..PointMetadata::default()
+        }
+    );
+
+    // 属性子节点不进入点位发现（否则订阅会去订阅字符串属性）。
+    let discovered = browse_objects(&client, ns).await.expect("浏览点位失败");
+    assert!(
+        !discovered.keys().any(|name| name.contains("__meta")),
+        "__meta 属性不应出现在点位列表: {:?}",
+        discovered.keys().collect::<Vec<_>>()
     );
 
     let _ = tokio::time::timeout(Duration::from_secs(5), client.disconnect()).await;

@@ -1,6 +1,46 @@
 use serde::Deserialize;
 use std::collections::HashSet;
 
+/// 点位用途分类：工业现场常见的四类语义，用于分组展示与下游映射。
+///
+/// 对应 PPT 里的 `point_kind`：遥测/设定值/状态/指令。UA 侧以字符串属性
+/// `PointKind` 暴露（`Telemetry`/`Setpoint`/`Status`/`Command`）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PointKind {
+    /// 测量值（只读为主）。
+    #[default]
+    Telemetry,
+    /// 设定值（可写）。
+    Setpoint,
+    /// 状态/标志位。
+    Status,
+    /// 指令（一次性动作）。
+    Command,
+}
+
+impl PointKind {
+    /// UA 属性值（PascalCase，便于其他系统按字符串匹配）。
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Telemetry => "Telemetry",
+            Self::Setpoint => "Setpoint",
+            Self::Status => "Status",
+            Self::Command => "Command",
+        }
+    }
+
+    /// 中文名，用于文档与 TUI 的辅助展示。
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::Telemetry => "遥测",
+            Self::Setpoint => "设定值",
+            Self::Status => "状态",
+            Self::Command => "指令",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PointsConfig {
@@ -53,6 +93,7 @@ impl PointsConfig {
                 parent: Some(point.parent.clone()),
                 browse_name: point.browse_name.clone(),
                 display_name: point.display_name.clone(),
+                description: point.description.clone(),
             });
 
             let mut seen = HashSet::new();
@@ -79,6 +120,9 @@ impl PointsConfig {
                         .display_name
                         .clone()
                         .unwrap_or_else(|| format!("{} {}", point.display_name, field.id)),
+                    description: field.description.clone(),
+                    point_kind: field.point_kind,
+                    engineering_unit: field.engineering_unit.clone(),
                     data_type: field.data_type,
                     initial_value: Some(field.initial_value.clone()),
                     access: field.access.clone(),
@@ -105,6 +149,9 @@ pub struct ObjectConfig {
     pub parent: Option<String>,
     pub browse_name: String,
     pub display_name: String,
+    /// 中文/现场描述，作为 UA 属性 `Description` 暴露。
+    #[serde(default)]
+    pub description: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -114,6 +161,15 @@ pub struct PointConfig {
     pub parent: String,
     pub browse_name: String,
     pub display_name: String,
+    /// 点位描述（中文），作为 UA 属性 `Description` 暴露；缺省回退 `display_name`。
+    #[serde(default)]
+    pub description: Option<String>,
+    /// 点位用途分类；缺省 `telemetry`。
+    #[serde(default)]
+    pub point_kind: PointKind,
+    /// 工程单位（如 `°C`、`bar`、`m³/h`），作为 UA 属性 `EngineeringUnits` 暴露。
+    #[serde(default)]
+    pub engineering_unit: Option<String>,
     pub data_type: PointDataType,
     /// 标量/数组的初始值；`data_type = "struct"` 时不使用（值在字段里给出）。
     #[serde(default)]
@@ -153,6 +209,12 @@ pub struct StructFieldConfig {
     pub browse_name: Option<String>,
     #[serde(default)]
     pub display_name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub point_kind: PointKind,
+    #[serde(default)]
+    pub engineering_unit: Option<String>,
     pub data_type: PointDataType,
     pub initial_value: toml::Value,
     pub access: PointAccess,

@@ -1,4 +1,4 @@
-use crate::state::{App, Device, InputMode, PendingWrite};
+use crate::state::{App, Device, DeviceSource, InputMode, PendingWrite};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use open62541::ua;
 use std::time::Duration;
@@ -33,24 +33,49 @@ pub fn normalize_endpoint(input: &str) -> Option<String> {
     }
 
     let body = text.strip_prefix("opc.tcp://").unwrap_or(text);
-    // IPv6 字面量（含 `:`）不在此处支持，交给配置里的 endpoint 写。
-    let (host, port) = match body.rsplit_once(':') {
-        Some((host, port)) => (host, port.parse::<u16>().ok().filter(|port| *port > 0)?),
-        None => (body, 4840),
+    // 端点的 IPv6 字面量必须写成 `[::1]:4840`；裸 `::1` 也接受，输出统一补方括号。
+    let (host, port) = if let Some(rest) = body.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']')?;
+        let port = match tail {
+            "" => 4840,
+            _ => tail
+                .strip_prefix(':')?
+                .parse::<u16>()
+                .ok()
+                .filter(|port| *port > 0)?,
+        };
+        (host.to_owned(), port)
+    } else if body.matches(':').count() >= 2 {
+        (body.to_owned(), 4840)
+    } else {
+        match body.rsplit_once(':') {
+            Some((host, port)) => (
+                host.to_owned(),
+                port.parse::<u16>().ok().filter(|port| *port > 0)?,
+            ),
+            None => (body.to_owned(), 4840),
+        }
     };
 
     if host.is_empty() {
         return None;
     }
 
+    let host = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host
+    };
     Some(format!("opc.tcp://{host}:{port}"))
 }
 
 pub enum Command {
     Read(String, ua::NodeId),
     Write(String, ua::NodeId, String),
-    /// 局域网探测发现：把扫描放到后台执行，结果回填 `App::scan_report`。
+    /// 局域网探测发现：把扫描放到后台执行，结果并回 `App::devices`。
     Scan,
+    /// 标准 mDNS 浏览：抓 `_opcua-tcp._tcp.local.` 服务列表。
+    Mdns,
     /// 切换到发现列表里选中的服务器：断开会话并按新端点重连。
     Switch(String),
 }
@@ -114,16 +139,32 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
                 KeyCode::Esc => app.log("Add device cancelled"),
                 KeyCode::Enter => match normalize_endpoint(&text) {
                     Some(endpoint) => {
-                        app.devices.push(Device {
-                            group: "手动".into(),
-                            endpoint: endpoint.clone(),
-                            detail: "手动添加".into(),
-                        });
-                        app.discovery_focus = true;
-                        app.discovery_selected = app.devices.len() - 1;
-                        app.log(format!("Device added: {endpoint}（会话内，不写回配置）"));
+                        // 同一端点重复添加无意义：直接选中已有条目。
+                        if let Some(index) = app
+                            .devices
+                            .iter()
+                            .position(|device| device.endpoint == endpoint)
+                        {
+                            app.discovery_focus = true;
+                            app.discovery_dismissed = false;
+                            app.discovery_selected = index;
+                            app.log(format!("Device already listed: {endpoint}"));
+                        } else {
+                            app.devices.push(Device {
+                                group: "Manual".into(),
+                                endpoint: endpoint.clone(),
+                                detail: "manual add".into(),
+                                source: DeviceSource::Manual,
+                            });
+                            app.discovery_focus = true;
+                            app.discovery_dismissed = false;
+                            app.discovery_selected = app.devices.len() - 1;
+                            app.log(format!(
+                                "Device added: {endpoint} (session only, not persisted)"
+                            ));
+                        }
                     }
-                    None => app.log("Invalid endpoint: 需要 host 或 host:port"),
+                    None => app.log("Invalid endpoint: expected host or host:port"),
                 },
                 KeyCode::Backspace => {
                     text.pop();
@@ -167,6 +208,7 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
         match key.code {
             KeyCode::Char('q') => app.quit = true,
             KeyCode::Char('d') => return Some(Command::Scan),
+            KeyCode::Char('m') => return Some(Command::Mdns),
             KeyCode::Char('a') => {
                 app.input = Some(InputMode::Device(String::new()));
             }
@@ -192,10 +234,10 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
                     .get(app.discovery_selected)
                     .map(|device| device.endpoint.clone())
                 {
-                    // 选定即收起面板：回到干净的节点树视图，重连结果进日志。
+                    // 选定即收起面板，但设备列表保留（会话内可 Tab 重新打开）。
                     app.discovery_focus = false;
-                    app.devices.clear();
-                    app.scan_report = None;
+                    app.discovery_dismissed = true;
+                    app.discovery_summary = None;
                     app.scan_error = None;
                     return Some(Command::Switch(endpoint));
                 }
@@ -236,10 +278,12 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
         KeyCode::Char('d') => return Some(Command::Scan),
         KeyCode::Tab if !app.devices.is_empty() => {
             app.discovery_focus = true;
+            app.discovery_dismissed = false;
         }
         KeyCode::Char('a') => {
             app.input = Some(InputMode::Device(String::new()));
         }
+        KeyCode::Char('m') => return Some(Command::Mdns),
         KeyCode::Char('w') => {
             if let Some(e) = app.selected_entry() {
                 if e.writable && app.connected {
@@ -274,6 +318,7 @@ mod tests {
                 node_id: ua::NodeId::string(1, name),
                 data_type: "Double".into(),
                 writable: *writable,
+                metadata: Default::default(),
             })
             .collect();
         app.refresh_visible();
@@ -322,6 +367,7 @@ mod tests {
                 node_id: ua::NodeId::string(1, "Process"),
                 data_type: "Object".into(),
                 writable: false,
+                metadata: Default::default(),
             },
             Entry {
                 name: "Temperature".into(),
@@ -329,6 +375,7 @@ mod tests {
                 node_id: ua::NodeId::string(1, "Temperature"),
                 data_type: "Double".into(),
                 writable: true,
+                metadata: Default::default(),
             },
         ];
         app.refresh_visible();
@@ -366,9 +413,10 @@ mod tests {
         endpoints
             .iter()
             .map(|endpoint| Device {
-                group: "none".into(),
+                group: "None".into(),
                 endpoint: (*endpoint).into(),
                 detail: "3ms".into(),
+                source: DeviceSource::Scan,
             })
             .collect()
     }
@@ -389,9 +437,19 @@ mod tests {
             Some(Command::Switch(endpoint)) if endpoint == "opc.tcp://192.168.1.11:4840"
         ));
         assert!(!app.discovery_focus, "切换后焦点回到节点树");
-        assert!(app.devices.is_empty(), "选定后发现面板应收起");
-        assert!(app.scan_report.is_none());
+        assert_eq!(app.devices.len(), 2, "选定只收起面板，会话设备列表保留");
+        assert!(app.discovery_dismissed, "选定后面板应收起");
+        assert!(app.discovery_summary.is_none());
         assert!(app.scan_error.is_none());
+    }
+
+    #[test]
+    fn m_key_requests_mdns_browse() {
+        let mut app = App::new();
+        assert!(matches!(
+            handle_key(&mut app, key(KeyCode::Char('m'))),
+            Some(Command::Mdns)
+        ));
     }
 
     #[test]
@@ -407,6 +465,20 @@ mod tests {
         assert_eq!(normalize_endpoint(""), None);
         assert_eq!(normalize_endpoint("10.0.0.5:abc"), None);
         assert_eq!(normalize_endpoint(":4840"), None);
+        // IPv6：必须输出带方括号的端点，裸地址按默认端口补齐。
+        assert_eq!(
+            normalize_endpoint("[2001:db8::1]:8840").as_deref(),
+            Some("opc.tcp://[2001:db8::1]:8840")
+        );
+        assert_eq!(
+            normalize_endpoint("2001:db8::1").as_deref(),
+            Some("opc.tcp://[2001:db8::1]:4840")
+        );
+        assert_eq!(
+            normalize_endpoint("[::1]").as_deref(),
+            Some("opc.tcp://[::1]:4840")
+        );
+        assert_eq!(normalize_endpoint("[::1]:bad"), None);
     }
 
     #[test]
@@ -422,7 +494,7 @@ mod tests {
         assert!(app.input.is_none(), "添加完成后退出输入模式");
 
         assert_eq!(app.devices.len(), 1);
-        assert_eq!(app.devices[0].group, "手动");
+        assert_eq!(app.devices[0].group, "Manual");
         assert_eq!(app.devices[0].endpoint, "opc.tcp://10.0.0.7:8840");
         assert!(app.discovery_focus, "添加后焦点落在设备列表");
         assert_eq!(app.discovery_selected, 0);
@@ -439,6 +511,7 @@ mod tests {
                 node_id: ua::NodeId::string(1, "Process"),
                 data_type: "Object".into(),
                 writable: false,
+                metadata: Default::default(),
             },
             Entry {
                 name: "Temperature".into(),
@@ -446,6 +519,7 @@ mod tests {
                 node_id: ua::NodeId::string(1, "Temperature"),
                 data_type: "Double".into(),
                 writable: true,
+                metadata: Default::default(),
             },
         ];
         app.refresh_visible();

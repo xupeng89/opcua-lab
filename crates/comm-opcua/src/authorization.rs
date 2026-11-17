@@ -561,6 +561,9 @@ mod tests {
             parent: "Process".into(),
             browse_name: id.into(),
             display_name: id.into(),
+            description: None,
+            point_kind: comm_config::PointKind::Telemetry,
+            engineering_unit: None,
             data_type: PointDataType::Double,
             initial_value: Some(toml::Value::Float(0.0)),
             access: PointAccess::ReadWrite,
@@ -577,6 +580,7 @@ mod tests {
         PointsConfig {
             objects: vec![ObjectConfig {
                 id: "Process".into(),
+                description: None,
                 parent: None,
                 browse_name: "Process".into(),
                 display_name: "Process".into(),

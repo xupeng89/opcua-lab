@@ -11,6 +11,8 @@ comm-config = { path = "../comm-config" }
 comm-core = { path = "../comm-core" }
 tokio = { workspace = true }
 futures-util = "0.3"
+mdns-sd = "0.22.0"
+if-addrs = "0.15"
 
 [dev-dependencies]
 toml.workspace = true
