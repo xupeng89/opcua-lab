@@ -22,9 +22,18 @@ impl AppConfig {
                     role: configured_role,
                     enabled: true,
                     opcua,
+                    ..
                 } if *configured_role == role => Some((id.as_str(), opcua)),
                 _ => None,
             })
+    }
+
+    /// 指定连接 ID 的分组标签（显式 `group`）；未配置时为 None。
+    pub fn connection_group(&self, connection_id: &str) -> Option<&str> {
+        self.connections
+            .iter()
+            .find(|connection| connection.id() == connection_id)
+            .and_then(|connection| connection.group())
     }
 
     /// 第一个启用的、指定角色的 OPC UA 连接配置。
@@ -57,18 +66,25 @@ pub enum ConnectionConfig {
         id: String,
         role: OpcuaRole,
         enabled: bool,
+        /// 设备分组标签（可选，缺省不分组）；纯展示与批量操作维度，不影响连接。
+        #[serde(default)]
+        group: Option<String>,
         opcua: OpcuaConfig,
     },
     Mqtt {
         id: String,
         role: MqttRole,
         enabled: bool,
+        #[serde(default)]
+        group: Option<String>,
         mqtt: MqttConfig,
     },
     ModbusTcp {
         id: String,
         role: ModbusRole,
         enabled: bool,
+        #[serde(default)]
+        group: Option<String>,
         modbus_tcp: ModbusConfig,
     },
 }
@@ -85,6 +101,15 @@ impl ConnectionConfig {
             Self::Opcua { enabled, .. }
             | Self::Mqtt { enabled, .. }
             | Self::ModbusTcp { enabled, .. } => *enabled,
+        }
+    }
+
+    /// 设备分组标签；None 表示未分组。
+    pub fn group(&self) -> Option<&str> {
+        match self {
+            Self::Opcua { group, .. }
+            | Self::Mqtt { group, .. }
+            | Self::ModbusTcp { group, .. } => group.as_deref(),
         }
     }
 }
@@ -399,6 +424,7 @@ mod tests {
             id: id.into(),
             role,
             enabled,
+            group: None,
             opcua: opcua_config("opc.tcp://127.0.0.1:4840"),
         }
     }
@@ -486,5 +512,34 @@ mod tests {
         };
         assert_eq!(tuned.concurrency(), 256, "并发上限钳到 256");
         assert_eq!(tuned.timeout().as_millis(), 1, "0ms 至少 1ms");
+    }
+    #[test]
+    fn connection_group_is_looked_up_by_id() {
+        let app = AppConfig {
+            application: ApplicationConfig {
+                name: "test".into(),
+                config_version: 1,
+            },
+            connections: vec![
+                ConnectionConfig::Opcua {
+                    id: "cli-a".into(),
+                    role: OpcuaRole::Client,
+                    enabled: true,
+                    group: Some("车间A".into()),
+                    opcua: opcua_config("opc.tcp://127.0.0.1:4840"),
+                },
+                ConnectionConfig::Opcua {
+                    id: "cli-b".into(),
+                    role: OpcuaRole::Client,
+                    enabled: true,
+                    group: None,
+                    opcua: opcua_config("opc.tcp://127.0.0.1:4841"),
+                },
+            ],
+        };
+
+        assert_eq!(app.connection_group("cli-a"), Some("车间A"));
+        assert_eq!(app.connection_group("cli-b"), None);
+        assert_eq!(app.connection_group("missing"), None);
     }
 }

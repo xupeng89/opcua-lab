@@ -54,7 +54,11 @@ fn main() -> Result<()> {
         .build()?;
     let local = LocalSet::new();
     let mut app = App::new();
-    let role = format!("OPC UA CLIENT [{connection_id}]");
+    // 分组标签显式写在配置里；有分组时顶栏形如 `[车间A] OPC UA CLIENT [id]`。
+    let role = match config.connection_group(connection_id) {
+        Some(group) => format!("[{group}] OPC UA CLIENT [{connection_id}]"),
+        None => format!("OPC UA CLIENT [{connection_id}]"),
+    };
     local.block_on(
         &runtime,
         run(

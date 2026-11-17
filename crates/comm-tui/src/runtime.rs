@@ -1,6 +1,6 @@
 use crate::{
     input::{Command, handle_key},
-    state::{App, LiveValue, ServerMetrics},
+    state::{App, Device, LiveValue, ServerMetrics},
     terminal::TerminalGuard,
     tree::flatten,
     view::draw,
@@ -218,6 +218,11 @@ async fn session(
                         }
                         Command::Switch(endpoint) => {
                             app.log(format!("Switch to discovered server: {endpoint}"));
+                            // 再次清空发现面板，避免非按键路径（如测试/复用）留下残影。
+                            app.scan_report = None;
+                            app.scan_error = None;
+                            app.devices.clear();
+                            app.discovery_focus = false;
                             app.switch_endpoint = Some(endpoint);
                             // 返回外层：断开当前会话，下一轮按新端点重连。
                             return Ok(());
@@ -321,6 +326,29 @@ async fn session(
 
 // 与 session 相同：参数由调用方直接提供，无中间结构体收益。
 #[allow(clippy::too_many_arguments)]
+/// 手动添加的设备固定落在这个分组，重扫时不会被覆盖掉。
+const MANUAL_GROUP: &str = "手动";
+
+/// 扫描结果转成设备条目：分组用首选端点的安全策略名，作为「设备类型」。
+fn devices_from_report(report: &ScanReport) -> Vec<Device> {
+    report
+        .servers
+        .iter()
+        .map(|server| {
+            let group = server
+                .endpoints
+                .first()
+                .map(|endpoint| endpoint.policy_label())
+                .unwrap_or_else(|| "未知策略".to_owned());
+            Device {
+                group,
+                endpoint: server.endpoint.clone(),
+                detail: server.summary(),
+            }
+        })
+        .collect()
+}
+
 /// 扫描后台任务回传的结果：失败也带可读原因，直接进日志。
 type ScanOutcome = std::result::Result<ScanReport, String>;
 
@@ -334,14 +362,18 @@ fn apply_scan(app: &mut App, outcome: Option<ScanOutcome>) {
             for server in &report.servers {
                 app.log(format!("  {}", server.summary()));
             }
-            if report.servers.is_empty() {
-                app.log("  no OPC UA server found on scanned ports");
+            // 扫描结果按安全策略分组进设备列表；手动添加的设备保留。
+            app.devices.retain(|device| device.group == MANUAL_GROUP);
+            app.devices.extend(devices_from_report(&report));
+
+            if app.devices.is_empty() {
+                app.log("  no OPC UA server found on scanned ports（按 a 可手动添加）");
                 app.discovery_focus = false;
             } else {
-                // 出结果就直接把焦点交给发现列表：↑/↓ 选，Enter 连。
+                // 出结果就把焦点交给设备列表：↑/↓ 选，Enter 连。
                 app.discovery_focus = true;
                 app.discovery_selected = 0;
-                app.log("  ↑/↓ 选择 · Enter 连接 · Esc 返回节点树");
+                app.log("  ↑/↓ 选择 · Enter 连接 · Esc 返回节点树 · a 手动添加");
             }
             app.scan_report = Some(report);
         }
@@ -355,7 +387,11 @@ fn apply_scan(app: &mut App, outcome: Option<ScanOutcome>) {
 
 #[allow(clippy::too_many_arguments)]
 /// 触发一次后台扫描：置进行中、写日志，结果经通道回主循环。
-fn start_scan(app: &mut App, config: &DiscoveryScanConfig, tx: &mpsc::UnboundedSender<ScanOutcome>) {
+fn start_scan(
+    app: &mut App,
+    config: &DiscoveryScanConfig,
+    tx: &mpsc::UnboundedSender<ScanOutcome>,
+) {
     // 先同步解析网段：推导失败要在界面上讲清原因，而不是只留一行异步错误。
     let target = match scan_target_cidr(config) {
         Ok((cidr, hosts)) => {
@@ -381,7 +417,9 @@ fn start_scan(app: &mut App, config: &DiscoveryScanConfig, tx: &mpsc::UnboundedS
     let config = config.clone();
     let tx = tx.clone();
     tokio::task::spawn_local(async move {
-        let result = scan_lan(&config).await.map_err(|error| format!("{error:#}"));
+        let result = scan_lan(&config)
+            .await
+            .map_err(|error| format!("{error:#}"));
         let _ = tx.send(result);
     });
 }
@@ -409,7 +447,6 @@ pub async fn run(
     let mut connection = ConnectionStateMachine::new();
     // 陈旧阈值来自配置的 reliability.stale_after_ms，展示与降级用同一份策略。
     app.freshness = settings.stale_after;
-
 
     // 关闭终端窗口会给进程发 SIGHUP，默认动作是直接终止，来不及 CloseSession。
     // 这里接管信号，走正常退出流程，避免服务端留下长达 20 分钟的幽灵会话。
@@ -588,7 +625,84 @@ pub async fn run(
 
 #[cfg(test)]
 mod tests {
-    use super::is_noisy_server_log;
+    use super::{apply_scan, devices_from_report, is_noisy_server_log};
+    use crate::state::{App, Device};
+    use comm_opcua::client_api::{DiscoveredServer, EndpointInfo, ScanReport};
+    use std::net::SocketAddr;
+    use std::time::Duration;
+
+    /// 造一条扫描结果：按安全策略名分组，策略为空表示对端未返回端点清单。
+    fn report_with(endpoints: &[(&str, &str)]) -> ScanReport {
+        let display_name = |policy: &str| match policy {
+            "none" => "None".to_owned(),
+            other => other.to_owned(),
+        };
+        ScanReport {
+            cidr: "192.168.1.0/24".into(),
+            ports: vec![4840],
+            hosts_scanned: 254,
+            elapsed: Duration::from_millis(900),
+            servers: endpoints
+                .iter()
+                .map(|(policy, endpoint)| DiscoveredServer {
+                    endpoint: (*endpoint).into(),
+                    address: "192.168.1.10:4840".parse::<SocketAddr>().unwrap(),
+                    rtt: Duration::from_millis(3),
+                    endpoints: if policy.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![EndpointInfo {
+                            endpoint_url: (*endpoint).into(),
+                            security_policy_uri: display_name(policy),
+                            security_mode: "None".into(),
+                        }]
+                    },
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn scan_results_are_grouped_and_manual_devices_survive_rescan() {
+        let mut app = App::new();
+        app.devices.push(Device {
+            group: "手动".into(),
+            endpoint: "opc.tcp://10.0.0.7:8840".into(),
+            detail: "手动添加".into(),
+        });
+
+        let report = report_with(&[
+            ("none", "opc.tcp://192.168.1.10:4840"),
+            ("Basic256Sha256", "opc.tcp://192.168.1.11:4840"),
+            ("", "opc.tcp://192.168.1.12:4840"),
+        ]);
+        apply_scan(&mut app, Some(Ok(report)));
+
+        // 手动组保留在最前，其余按策略名分组；未返回端点的落「未知策略」。
+        assert_eq!(app.devices.len(), 4);
+        let groups: Vec<&str> = app.devices.iter().map(|d| d.group.as_str()).collect();
+        assert_eq!(groups, vec!["手动", "None", "Basic256Sha256", "未知策略"]);
+        assert!(app.discovery_focus);
+        assert_eq!(app.discovery_selected, 0);
+
+        // 二次扫描只替换扫描结果，手动设备不被覆盖。
+        apply_scan(
+            &mut app,
+            Some(Ok(report_with(&[("none", "opc.tcp://192.168.1.20:4840")]))),
+        );
+        assert_eq!(app.devices.len(), 2);
+        assert!(app.devices.iter().any(|d| d.group == "手动"));
+    }
+
+    #[test]
+    fn scan_report_maps_to_typed_groups() {
+        let devices = devices_from_report(&report_with(&[
+            ("none", "opc.tcp://192.168.1.10:4840"),
+            ("Aes256_Sha256_RsaPss", "opc.tcp://192.168.1.11:4840"),
+        ]));
+        assert_eq!(devices[0].group, "None");
+        assert_eq!(devices[1].group, "Aes256_Sha256_RsaPss");
+    }
 
     #[test]
     fn simulation_updates_are_filtered_but_errors_are_kept() {

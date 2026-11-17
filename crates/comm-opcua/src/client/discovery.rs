@@ -41,9 +41,20 @@ impl EndpointInfo {
         }
     }
 
-    /// 策略短名，例如 `Basic256Sha256`。
+    /// 策略短名（归一化小写，用于比较/白名单），例如 `basic256sha256`。
     pub fn policy_name(&self) -> String {
         policy_name(&self.security_policy_uri)
+    }
+
+    /// 策略展示名（保留标准写法，用于 TUI 分组标题）。
+    pub fn policy_label(&self) -> String {
+        match self.policy_name().as_str() {
+            "none" => "None".into(),
+            "basic256sha256" => "Basic256Sha256".into(),
+            "aes128sha256rsaoaep" => "Aes128_Sha256_RsaOaep".into(),
+            "aes256sha256rsapss" => "Aes256_Sha256_RsaPss".into(),
+            other => other.into(),
+        }
     }
 
     /// 是否加密端点（`None` 策略视为明文）。

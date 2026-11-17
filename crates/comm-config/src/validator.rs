@@ -27,6 +27,20 @@ pub fn validate_config(config: &AppConfig) -> Result<()> {
             bail!("连接 ID 重复: {id}");
         }
 
+        // 设备分组标签：显式配置，仅用于展示/批量操作，不能是空白串。
+        if let Some(group) = connection.group() {
+            let group = group.trim();
+            if group.is_empty() {
+                bail!("{id}: connection.group 不能为空白");
+            }
+            if group.chars().count() > 32 {
+                bail!(
+                    "{id}: connection.group 最长 32 个字符（现为 {}）",
+                    group.chars().count()
+                );
+            }
+        }
+
         match connection {
             ConnectionConfig::Opcua {
                 role,
@@ -883,5 +897,44 @@ timeout_ms = 500
 "#,
         );
         validate_config(&client).expect("合法扫描配置应通过校验");
+    }
+
+    fn config_with_group(group: &str) -> AppConfig {
+        toml::from_str(&format!(
+            r#"[application]
+name = "test"
+config_version = 1
+
+[[connections]]
+id = "conn"
+protocol = "opcua"
+role = "client"
+enabled = true
+group = "{group}"
+
+[connections.opcua]
+endpoint = "opc.tcp://127.0.0.1:4840"
+application_uri = "urn:test:a"
+namespace_uri = "urn:test:ns"
+security_policy = "None"
+security_mode = "None"
+"#
+        ))
+        .expect("测试 TOML 解析失败")
+    }
+
+    #[test]
+    fn group_label_is_optional_and_validated() {
+        let config = config_with_group("车间A");
+        assert_eq!(config.connections[0].group(), Some("车间A"));
+        validate_config(&config).expect("合法分组应通过");
+
+        let blank = config_with_group("   ");
+        let error = validate_config(&blank).expect_err("空白分组应报错");
+        assert!(error.to_string().contains("group 不能为空白"));
+
+        let too_long = config_with_group(&"组".repeat(33));
+        let error = validate_config(&too_long).expect_err("超长分组应报错");
+        assert!(error.to_string().contains("最长 32 个字符"));
     }
 }

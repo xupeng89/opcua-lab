@@ -26,10 +26,24 @@ pub struct Entry {
     pub writable: bool,
 }
 
-/// 底部输入行当前模式：过滤输入或写入值输入。
+/// 底部输入行当前模式：过滤输入、写入值输入或手动加设备。
 pub enum InputMode {
     Filter(String),
     Write(String),
+    /// 手动添加设备：输入 `host` 或 `host:port`。
+    Device(String),
+}
+
+/// 发现面板里的一台设备：按 `group` 分组展示，选中即连。
+///
+/// 会话内数据：退出 TUI 即丢，不写回 `config/client.toml`。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Device {
+    /// 分组名：扫描结果按安全策略归类，手动添加固定为「手动」。
+    pub group: String,
+    pub endpoint: String,
+    /// 一行摘要：端点清单/握手耗时，或「手动添加」。
+    pub detail: String,
 }
 
 /// 写入确认：按 `w` 输入后先暂存，用户按 `y` 才真正提交。
@@ -123,8 +137,10 @@ pub struct App {
     pub scan_error: Option<String>,
     /// 发现列表焦点：扫描出结果后自动进入，方向键选、Enter 切换、Esc 回节点树。
     pub discovery_focus: bool,
-    /// 发现列表里的当前选项下标。
+    /// 发现列表里的当前选项下标（指向 `devices`，不含分组标题行）。
     pub discovery_selected: usize,
+    /// 会话内设备清单：扫描结果 + 手动添加，按 `group` 分组展示。
+    pub devices: Vec<Device>,
     /// 待切换的端点：由按键置位，重连循环在下一轮连接时取用。
     pub switch_endpoint: Option<String>,
     pub logs: Vec<String>,
@@ -155,6 +171,7 @@ impl App {
             scan_error: None,
             discovery_focus: false,
             discovery_selected: 0,
+            devices: Vec::new(),
             switch_endpoint: None,
             logs: vec![],
             quit: false,

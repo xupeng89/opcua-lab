@@ -7,6 +7,9 @@ id = "opcua-client-main"
 protocol = "opcua"
 role = "client"
 enabled = true
+# 设备分组标签（可选，≤32 字符）：顶栏显示成 [本机] OPC UA CLIENT [opcua-client-main]。
+# 留空/删掉即不分组；这里只是显式标签，不影响连接行为。
+group = "本机"
 
 [connections.opcua]
 endpoint = "opc.tcp://127.0.0.1:8840"
