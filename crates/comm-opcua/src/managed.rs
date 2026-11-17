@@ -3,10 +3,10 @@
 //! 必须在 `LocalSet` 内运行：订阅与监控项依赖 `spawn_local`。
 
 use crate::{
-    SESSION_COUNT_NODE_ID,
+    DiscoveryConfig, SESSION_COUNT_NODE_ID,
     client_api::{
-        PointUpdate, SubscriptionOptions, SubscriptionSession, browse_objects, connect_checked,
-        read_typed_value, resolve_namespace,
+        PointUpdate, SubscriptionOptions, SubscriptionSession, browse_objects,
+        connect_with_discovery, read_typed_value, resolve_namespace, unavailable_updates,
     },
     reliability::{ConnectionStateMachine, ReliabilitySettings, RetryPolicy},
     security::SecuritySettings,
@@ -29,6 +29,8 @@ pub struct ManagedConnection {
     pub subscription: SubscriptionOptions,
     pub reliability: ReliabilitySettings,
     pub security: SecuritySettings,
+    /// 端点发现；`Some(enabled)` 时连接前先协商端点。
+    pub discovery: Option<DiscoveryConfig>,
 }
 
 /// 连接生命周期与数据事件。
@@ -72,16 +74,17 @@ pub async fn run_managed_connection(
         state.begin_connect();
         let attempt = timeout(
             settings.connect_timeout,
-            connect_checked(
+            connect_with_discovery(
                 &connection.endpoint,
                 settings.probe_timeout,
                 &connection.security,
+                connection.discovery.as_ref(),
             ),
         )
         .await;
 
         let client = match attempt {
-            Ok(Ok(client)) => {
+            Ok(Ok((client, _discovered))) => {
                 state.connected();
                 if !emit(
                     &tx,
@@ -159,6 +162,20 @@ async fn retry_after(
     }
 }
 
+/// 链路中断时把已订阅点位统一补发 Bad，避免上层继续使用断线前的 Good 值。
+fn emit_unavailable(
+    tx: &mpsc::UnboundedSender<ConnectionEvent>,
+    connection_id: &str,
+    points: &[(String, ua::NodeId)],
+) {
+    for update in unavailable_updates(points) {
+        let _ = tx.send(ConnectionEvent::PointUpdate {
+            connection_id: connection_id.to_owned(),
+            update,
+        });
+    }
+}
+
 /// 一次已连接会话：发现点位、订阅、心跳，直到断线或接收端关闭。
 async fn session(
     connection: &ManagedConnection,
@@ -202,6 +219,7 @@ async fn session(
                     None => std::future::pending().await,
                 }
             } => {
+                emit_unavailable(tx, &connection.id, &points);
                 return Err(anyhow::anyhow!("监控项任务结束: {ended:?}"));
             }
             update = async {
@@ -211,6 +229,7 @@ async fn session(
                 }
             } => {
                 let Some(update) = update else {
+                    emit_unavailable(tx, &connection.id, &points);
                     return Err(anyhow::anyhow!("订阅事件通道已关闭"));
                 };
                 if !emit(
@@ -246,6 +265,7 @@ async fn session(
                 }
 
                 if failures >= settings.max_heartbeat_failures {
+                    emit_unavailable(tx, &connection.id, &points);
                     return Err(anyhow::anyhow!("心跳连续失败 {failures} 次"));
                 }
 

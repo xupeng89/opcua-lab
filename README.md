@@ -32,12 +32,25 @@ docs/           设计、操作与演进文档
 
 分层原则：`comm-opcua` 不依赖仿真业务模块，只通过 `comm-core` 的点位接口交互；协议层只接收自己的配置段，不接收应用级配置。
 
+## 已实现能力（摘要）
+
+- **Server**：多实例共享 `PointStore`、安全通道与角色授权、诊断节点、写入/会话审计、点位配置热重载；
+- **Client**：连接状态机 + 心跳判活 + 指数退避、递归 Browse、类型化读写、批处理、订阅重建；
+- **数据质量**：`FreshnessPolicy`（`reliability.stale_after_ms`）把陈旧值降为 `Uncertain`，断线置 `Bad` 并清空值，三条断线路径统一处理；
+- **端点发现**：`GetEndpoints` 封装 + 按安全策略/模式筛选排序，`connect_with_discovery` 发现失败即报错（不回退直连）；
+- **局域网探测发现**：`discovery.scan` 配网段后，`client/scan.rs` 并发探端口（默认 4840/4841）+ 对命中主机 `GetEndpoints`，Client TUI 按 `d` 触发并显示 `Discovery: ... → N server(s)`；不依赖 LDS/mDNS，因此可发现任意厂商 Server（标准 LDS/mDNS 受 open62541 0.12 绑定限制，见 `docs/成熟度与演进路线.md`）；
+- **发现结果直接切换**：`discovery.scan.enabled = true` 时客户端 TUI 启动即扫一次（示例配置 `cidr = "127.0.0.1/32"` 本机演示、`ports = [4840, 4841, 8840, 8841]`、超时 200ms），结果回填后焦点自动交给发现列表：`↑/↓` 选服务器、`Enter` 断开当前会话并按该端点重连、`Esc`/`Tab` 回到节点树，再按 `Tab` 可重新进入列表。切换只改端点 URL，安全设置仍取 `security` 段——若目标服务器只公布 `None` 策略，需要先把 `security_policy/security_mode` 改成 `None`；
+- **订阅可观测性**：`SubscriptionSnapshot`（监控项数、通知数、Bad 通知数、最后通知时间），TUI 单行展示；
+- **类型体系**：标量 5 种 + `DoubleArray`/`Int32Array`（ValueRank=1）+ `Struct`（配置语法糖，加载期展开为 Object + 子点位，只能按字段读写）。
+
 ## 设计约定
 
 - 点表是唯一事实来源：加点只改 `points.toml`，代码里不写死 NodeId；
 - NodeId 的稳定身份是 **namespace URI + 标识符**，`ns` 索引只是运行时下标，必须运行时解析；
 - 链路断开、权限不足、值越界要分开上报，不能都退化成一句“读不到”；
-- 活性判定用独立心跳，不能拿“有没有新数据”当在线判据。
+- 活性判定用独立心跳，不能拿“有没有新数据”当在线判据；
+- 值的“旧”与“断”是两件事：陈旧是 `Uncertain`（最后有效值仍可用），断线是 `Bad`（值不可信）；
+- 数组与结构体是配置概念：数组落到 ValueRank=1 的变量节点；结构体在加载期展开为 Object + 子点位，下游各层不再区分结构体。
 
 ## 文档
 

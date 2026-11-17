@@ -1,4 +1,5 @@
-use comm_core::PointQuality;
+use comm_core::{DataFreshness, FreshnessPolicy, PointQuality};
+use comm_opcua::client_api::SubscriptionSnapshot;
 use open62541::ua;
 use std::{
     collections::{HashMap, HashSet},
@@ -57,6 +58,8 @@ pub struct ServerMetrics {
 }
 
 /// 超过该时长没有新数据即视为 Stale（订阅周期 1s、心跳 6–8s 判断线，10s 覆盖两者）。
+///
+/// 判据本身在 [`comm_core::FreshnessPolicy`]，这里只保留一个默认值供界面侧使用。
 pub const STALE_AFTER: Duration = Duration::from_secs(10);
 
 impl LiveValue {
@@ -68,8 +71,18 @@ impl LiveValue {
         }
     }
 
-    pub fn is_stale(&self, now: Instant) -> bool {
-        now.duration_since(self.updated_at) > STALE_AFTER
+    /// 按新鲜度策略判定；陈旧值对外应按 Uncertain 展示。
+    pub fn freshness(&self, now: Instant, policy: FreshnessPolicy) -> DataFreshness {
+        policy.classify_elapsed(now.duration_since(self.updated_at))
+    }
+
+    /// 对外展示的质量：断线值时由调用方直接写入 Bad，这里只做陈旧降级。
+    pub fn reported_quality(&self, now: Instant, policy: FreshnessPolicy) -> PointQuality {
+        self.freshness(now, policy).degrade(self.quality)
+    }
+
+    pub fn is_stale(&self, now: Instant, policy: FreshnessPolicy) -> bool {
+        self.freshness(now, policy).is_stale()
     }
 }
 
@@ -87,6 +100,10 @@ pub struct App {
     pub peer_servers: Arc<Mutex<Vec<ServerSummary>>>,
     /// Server TUI：服务端内部指标，外部 Server 或未暴露诊断节点时为 None。
     pub server_metrics: Option<ServerMetrics>,
+    /// 订阅运行期统计；未建立订阅时为 None。
+    pub subscription: Option<SubscriptionSnapshot>,
+    /// 陈旧判定策略；由调用方按配置注入，默认 10s。
+    pub freshness: FreshnessPolicy,
     pub entries: Vec<Entry>,
     /// 当前过滤条件下可见 entry 的下标；`selected` 指向这个数组。
     pub visible: Vec<usize>,
@@ -98,6 +115,18 @@ pub struct App {
     /// 已确认的过滤条件；输入过程中以 `InputMode::Filter` 的文本为准。
     pub filter: Option<String>,
     pub pending_write: Option<PendingWrite>,
+    /// 最近一次局域网扫描结果；按 `d` 触发，后台任务完成后回填。
+    pub scan_report: Option<comm_opcua::client_api::ScanReport>,
+    /// 扫描进行中：头部显示进度，避免重复触发。
+    pub scan_in_progress: bool,
+    /// 上次扫描的失败原因；成功或重新触发时清空。
+    pub scan_error: Option<String>,
+    /// 发现列表焦点：扫描出结果后自动进入，方向键选、Enter 切换、Esc 回节点树。
+    pub discovery_focus: bool,
+    /// 发现列表里的当前选项下标。
+    pub discovery_selected: usize,
+    /// 待切换的端点：由按键置位，重连循环在下一轮连接时取用。
+    pub switch_endpoint: Option<String>,
     pub logs: Vec<String>,
     pub quit: bool,
 }
@@ -111,6 +140,8 @@ impl App {
             server_monitor: false,
             peer_servers: Arc::new(Mutex::new(Vec::new())),
             server_metrics: None,
+            subscription: None,
+            freshness: FreshnessPolicy::DEFAULT,
             entries: vec![],
             visible: vec![],
             collapsed: HashSet::new(),
@@ -119,6 +150,12 @@ impl App {
             input: None,
             filter: None,
             pending_write: None,
+            scan_report: None,
+            scan_in_progress: false,
+            scan_error: None,
+            discovery_focus: false,
+            discovery_selected: 0,
+            switch_endpoint: None,
             logs: vec![],
             quit: false,
         }
@@ -179,6 +216,24 @@ impl App {
         visible
     }
 
+    /// 链路不可用（断线、订阅结束、心跳连续失败）时，把相关点位统一降级。
+    ///
+    /// 值置空但保留 `updated_at`：界面能同时看出"多久没有新值"和"为什么没有"。
+    pub fn mark_unavailable(&mut self, point_ids: &[String], quality: PointQuality) {
+        for id in point_ids {
+            match self.values.get_mut(id) {
+                Some(value) => {
+                    value.value = None;
+                    value.quality = quality;
+                }
+                None => {
+                    self.values
+                        .insert(id.clone(), LiveValue::new(None, quality));
+                }
+            }
+        }
+    }
+
     /// 折叠/展开当前选中的对象节点；选中项保持在该对象上。
     pub fn toggle_selected_collapse(&mut self) -> bool {
         let Some(focus) = self.visible.get(self.selected).copied() else {
@@ -233,6 +288,47 @@ mod tests {
             data_type: data_type.into(),
             writable: true,
         }
+    }
+
+    #[test]
+    fn stale_policy_degrades_quality_and_disconnect_marks_bad() {
+        let policy = FreshnessPolicy::DEFAULT;
+        let now = Instant::now();
+        let mut value = LiveValue::new(Some("25.000".into()), PointQuality::Good);
+        assert_eq!(value.reported_quality(now, policy), PointQuality::Good);
+
+        value.updated_at = now - STALE_AFTER - Duration::from_secs(1);
+        assert!(value.is_stale(now, policy));
+        assert_eq!(
+            value.reported_quality(now, policy),
+            PointQuality::Uncertain,
+            "陈旧 Good 值对外必须降为 Uncertain"
+        );
+
+        // 断线降级独立于新鲜度：质量直接置 Bad，值清空。
+        let mut app = App::new();
+        app.values.insert(
+            "Temperature".into(),
+            LiveValue::new(Some("25.000".into()), PointQuality::Good),
+        );
+        app.mark_unavailable(
+            &["Temperature".into(), "Pressure".into()],
+            PointQuality::Bad,
+        );
+
+        let temperature = app.values.get("Temperature").unwrap();
+        assert_eq!(temperature.quality, PointQuality::Bad);
+        assert!(temperature.value.is_none());
+        assert_eq!(
+            app.values.get("Pressure").unwrap().quality,
+            PointQuality::Bad,
+            "尚未收到过值的点位也要建立 Bad 记录"
+        );
+        assert_eq!(
+            temperature.reported_quality(now, policy),
+            PointQuality::Bad,
+            "陈旧判定不能把断线 Bad 改回 Uncertain"
+        );
     }
 
     #[test]

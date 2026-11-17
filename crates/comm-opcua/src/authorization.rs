@@ -562,13 +562,14 @@ mod tests {
             browse_name: id.into(),
             display_name: id.into(),
             data_type: PointDataType::Double,
-            initial_value: toml::Value::Float(0.0),
+            initial_value: Some(toml::Value::Float(0.0)),
             access: PointAccess::ReadWrite,
             read_roles: read_roles.map(|roles| roles.iter().map(|role| role.to_string()).collect()),
             write_roles: write_roles
                 .map(|roles| roles.iter().map(|role| role.to_string()).collect()),
             simulation: None,
             limits: None,
+            struct_fields: None,
         }
     }
 

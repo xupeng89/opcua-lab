@@ -9,7 +9,11 @@ use open62541::{
 };
 use std::collections::HashSet;
 use std::num::NonZeroU32;
-use std::time::{Duration, SystemTime};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
@@ -79,8 +83,61 @@ impl SubscriptionOptions {
     }
 }
 
-/// 一次连接会话内的 Subscription 及其全部监控项后台任务。
+/// 订阅运行期计数：由监控项任务逐条累加，供上层做可观测性展示。
 ///
+/// 跨任务共享，用原子量而不是锁：每条通知都会累加，不能成为热路径瓶颈。
+#[derive(Debug, Default)]
+struct SubscriptionCounters {
+    notifications: AtomicU64,
+    bad_notifications: AtomicU64,
+    last_notification_unix_millis: AtomicU64,
+}
+
+impl SubscriptionCounters {
+    fn record(&self, quality: PointQuality) {
+        self.notifications.fetch_add(1, Ordering::Relaxed);
+        if quality == PointQuality::Bad {
+            self.bad_notifications.fetch_add(1, Ordering::Relaxed);
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_millis() as u64);
+        self.last_notification_unix_millis
+            .store(now, Ordering::Relaxed);
+    }
+}
+
+/// 订阅统计快照，构造后不再变化。
+///
+/// 说明：`discard_oldest`、队列深度由服务端队列实现决定，客户端协议层看不到；
+/// 这里只统计本端真正收到的通知，避免把"以为丢了"当成"确实丢了"。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubscriptionSnapshot {
+    pub monitored_items: usize,
+    pub publishing_interval: Duration,
+    pub sampling_interval: Option<Duration>,
+    pub queue_size: u32,
+    pub notifications: u64,
+    pub bad_notifications: u64,
+    pub last_notification: Option<SystemTime>,
+}
+
+/// 链路中断时的补齐批次：为每个已订阅点位产出一条 Bad（值置空）。
+///
+/// 断线后服务端不再推送，若不补发，上层会继续展示断线前的 Good 值。
+pub fn unavailable_updates(points: &[(String, open62541::ua::NodeId)]) -> Vec<PointUpdate> {
+    points
+        .iter()
+        .map(|(point_id, _)| PointUpdate {
+            point_id: point_id.clone(),
+            value: None,
+            quality: PointQuality::Bad,
+            source_time: None,
+        })
+        .collect()
+}
+
+/// 一次连接会话内的 Subscription 及其全部监控项后台任务。
 /// 在 LocalSet 中创建使用：
 /// - 创建订阅或任一监控项失败时返回 `Err`，已建订阅随 drop 自动删除，调用方应重连；
 /// - 根 `tx` 不被长期持有：监控项全部结束后通道自动关闭，接收端 `recv() == None` 可信；
@@ -94,6 +151,31 @@ pub struct SubscriptionSession {
     #[allow(dead_code)]
     subscription: AsyncSubscription,
     tasks: JoinSet<()>,
+    counters: Arc<SubscriptionCounters>,
+    options: SubscriptionOptions,
+    /// 实际建成监控项的数量（配置点位数；任一失败整个会话即报错）。
+    monitored_items: usize,
+}
+
+impl SubscriptionSession {
+    /// 运行期统计快照；可在会话存活期间随时读取。
+    pub fn snapshot(&self) -> SubscriptionSnapshot {
+        let last_notification_unix_millis = self
+            .counters
+            .last_notification_unix_millis
+            .load(Ordering::Relaxed);
+
+        SubscriptionSnapshot {
+            monitored_items: self.monitored_items,
+            publishing_interval: self.options.publishing_interval,
+            sampling_interval: self.options.sampling_interval,
+            queue_size: self.options.queue_size,
+            notifications: self.counters.notifications.load(Ordering::Relaxed),
+            bad_notifications: self.counters.bad_notifications.load(Ordering::Relaxed),
+            last_notification: (last_notification_unix_millis > 0)
+                .then(|| UNIX_EPOCH + Duration::from_millis(last_notification_unix_millis)),
+        }
+    }
 }
 
 impl SubscriptionSession {
@@ -153,6 +235,7 @@ impl SubscriptionSession {
             .create(client)
             .await?;
         let mut tasks = JoinSet::new();
+        let counters = Arc::new(SubscriptionCounters::default());
 
         for (name, node_id) in points {
             let request = MonitoredItemCreateRequestBuilder::new([node_id.clone()])
@@ -166,12 +249,15 @@ impl SubscriptionSession {
             let (_, mut monitored_item) = result?;
             let name = name.clone();
             let tx = tx.clone();
+            let counters = counters.clone();
             tasks.spawn_local(async move {
                 while let Some(data_value) = monitored_item.next().await {
+                    let quality = status_to_quality(data_value.status());
+                    counters.record(quality);
                     let update = PointUpdate {
                         point_id: name.clone(),
                         value: data_value.value().map(variant_to_string),
-                        quality: status_to_quality(data_value.status()),
+                        quality,
                         source_time: data_value
                             .source_timestamp()
                             .and_then(ua_datetime_to_systemtime),
@@ -189,6 +275,9 @@ impl SubscriptionSession {
         Ok(Self {
             subscription,
             tasks,
+            counters,
+            options,
+            monitored_items: points.len(),
         })
     }
 

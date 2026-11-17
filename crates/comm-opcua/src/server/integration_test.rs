@@ -54,6 +54,24 @@ display_name = "Pressure"
 data_type = "double"
 initial_value = 1.2
 access = "read_only"
+
+[[points]]
+id = "Trend"
+parent = "Process"
+browse_name = "Trend"
+display_name = "Trend"
+data_type = "double_array"
+initial_value = [1.0, 2.5, 3.0]
+access = "read_only"
+
+[[points]]
+id = "Setpoints"
+parent = "Process"
+browse_name = "Setpoints"
+display_name = "Setpoints"
+data_type = "int32_array"
+initial_value = [1, 2]
+access = "read_write"
 "#;
 
 fn free_port() -> u16 {
@@ -82,6 +100,7 @@ fn start_server(store: &PointStore) -> InProcessServer {
         subscription: None,
         reliability: None,
         security: None,
+        discovery: None,
     };
     let write_stats = Arc::new(WriteStats::default());
     let runtime = configure_server(&opcua, &points, store, &write_stats).expect("创建 Server 失败");
@@ -281,24 +300,156 @@ async fn rejected_writes_leave_point_store_untouched() {
     assert_eq!(pressure_state.value, PointValue::Double(1.2));
     assert_eq!(pressure_state.revision, 0);
 
-    // PointStore 快照与 OPC UA 读回逐个一致。
+    // PointStore 快照（数组点位也在内）与 OPC UA 读回逐个一致。
     let snapshot = store.snapshot().expect("PointStore 快照失败");
-    assert_eq!(snapshot.len(), 2);
+    assert_eq!(snapshot.len(), 4);
     for state in &snapshot {
         let node = ua::NodeId::string(ns, &state.id);
         let opcua_value = read_typed_value(&client, &node)
             .await
             .expect("快照点位 OPC UA 读取失败");
-        let PointValue::Double(number) = &state.value else {
-            panic!("点位 {} 不是 Double", state.id);
+
+        let expected = match &state.value {
+            PointValue::Double(number) => format!("{number:.3}"),
+            PointValue::DoubleArray(numbers) => format!(
+                "[{}]",
+                numbers
+                    .iter()
+                    .map(|number| format!("{number:.3}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            PointValue::Int32Array(numbers) => format!(
+                "[{}]",
+                numbers
+                    .iter()
+                    .map(i32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            other => panic!("点位 {} 出现未覆盖类型: {other:?}", state.id),
         };
+
         assert_eq!(
-            opcua_value,
-            format!("{number:.3}"),
+            opcua_value, expected,
             "点位 {} 的 OPC UA 值与 PointStore 不一致",
             state.id
         );
     }
+
+    let _ = tokio::time::timeout(Duration::from_secs(5), client.disconnect()).await;
+    server.shutdown();
+}
+
+/// 数组点位：ValueRank = 1，DataType 仍是 Double/Int32，读回带方括号，
+/// 写入按逗号分隔文本解析（`[1, 2]` 与 `1, 2` 等价）。
+#[tokio::test]
+async fn array_points_round_trip_through_protocol() {
+    let store = PointStore::new(64);
+    let points: PointsConfig = toml::from_str(POINTS_TOML).expect("测试点位配置解析失败");
+    apply_points_store(&store, &points).expect("初始化 PointStore 失败");
+
+    assert_eq!(
+        store.get("Trend").expect("Trend 未注册").value,
+        PointValue::DoubleArray(vec![1.0, 2.5, 3.0])
+    );
+
+    let server = start_server(&store);
+    let client = wait_connectable(&server.endpoint()).await;
+    let ns = resolve_namespace(&client, NAMESPACE_URI)
+        .await
+        .expect("解析命名空间失败");
+
+    let trend = ua::NodeId::string(ns, "Trend");
+    assert_eq!(
+        read_typed_value(&client, &trend)
+            .await
+            .expect("数组读取失败"),
+        "[1.000, 2.500, 3.000]"
+    );
+
+    let setpoints = ua::NodeId::string(ns, "Setpoints");
+    write_typed_value(&client, &setpoints, "[7, 8, 9]")
+        .await
+        .expect("数组写入失败");
+    assert_eq!(
+        store.get("Setpoints").expect("Setpoints 未注册").value,
+        PointValue::Int32Array(vec![7, 8, 9])
+    );
+    assert_eq!(
+        read_typed_value(&client, &setpoints)
+            .await
+            .expect("数组写入后读取失败"),
+        "[7, 8, 9]"
+    );
+
+    // 只读数组同样受 access_level 保护。
+    assert!(
+        write_typed_value(&client, &trend, "[1, 2]").await.is_err(),
+        "只读数组写入应被拒绝"
+    );
+    assert_eq!(
+        store.get("Trend").expect("Trend 未注册").value,
+        PointValue::DoubleArray(vec![1.0, 2.5, 3.0])
+    );
+
+    let _ = tokio::time::timeout(Duration::from_secs(5), client.disconnect()).await;
+    server.shutdown();
+}
+
+/// 局域网探测发现：对 /32 单地址 + 指定端口扫描，应发现进程内 Server 并拿到端点清单。
+#[tokio::test]
+async fn lan_scan_discovers_in_process_server() {
+    use crate::client::scan::scan_lan;
+    use comm_config::DiscoveryScanConfig;
+
+    let store = PointStore::new(64);
+    let points: PointsConfig = toml::from_str(POINTS_TOML).expect("测试点位配置解析失败");
+    apply_points_store(&store, &points).expect("初始化 PointStore 失败");
+
+    let server = start_server(&store);
+    // 等 Server 真正可连，扫描阶段才能拿到 TCP 连接。
+    let client = wait_connectable(&server.endpoint()).await;
+
+    let port = server
+        .endpoint()
+        .rsplit(':')
+        .next()
+        .unwrap()
+        .parse::<u16>()
+        .unwrap();
+    let config = DiscoveryScanConfig {
+        enabled: true,
+        cidr: Some("127.0.0.1/32".into()),
+        ports: Some(vec![port]),
+        concurrency: Some(4),
+        timeout_ms: Some(500),
+    };
+
+    let report = scan_lan(&config).await.expect("扫描失败");
+    assert_eq!(report.cidr, "127.0.0.1/32");
+    assert_eq!(report.hosts_scanned, 1);
+    assert_eq!(
+        report.servers.len(),
+        1,
+        "应发现进程内 Server: {}",
+        report.summary()
+    );
+
+    let discovered = &report.servers[0];
+    assert_eq!(discovered.endpoint, format!("opc.tcp://127.0.0.1:{port}"));
+    assert!(
+        !discovered.endpoints.is_empty(),
+        "GetEndpoints 应返回至少一个端点: {}",
+        discovered.summary()
+    );
+    assert!(
+        discovered
+            .endpoints
+            .iter()
+            .any(|endpoint| endpoint.policy_name() == "none"),
+        "默认配置应公布 None 策略端点"
+    );
 
     let _ = tokio::time::timeout(Duration::from_secs(5), client.disconnect()).await;
     server.shutdown();

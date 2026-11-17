@@ -1,0 +1,312 @@
+//! 端点发现：先 `GetEndpoints`，再按安全偏好选端点。
+//!
+//! 目的不是替代配置里的 endpoint，而是**在握手前把配置与服务端能力对齐**：
+//! 配错策略时立刻拿到“服务端提供了哪些端点”，而不是在安全握手阶段收到一条
+//! 难以定位的 BadSecurityPolicyRejected。
+//!
+//! 已知限制：`open62541` 绑定没有暴露 `FindServers`（LDS/LDS-ME 发现），
+//! 因此这里只能对**已知地址**做端点枚举；网络级自动发现需要扩展 `open62541-sys`。
+
+use anyhow::{Context, Result};
+use comm_config::DiscoveryConfig;
+use open62541::{ClientBuilder, ua};
+use std::time::Duration;
+
+use crate::security::{SecurityMode, SecurityPolicy, SecuritySettings};
+
+/// 服务端公布的一个端点；只保留做选择需要的字段。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EndpointInfo {
+    pub endpoint_url: String,
+    /// 形如 `http://opcfoundation.org/UA/SecurityPolicy#Basic256Sha256`。
+    pub security_policy_uri: String,
+    /// `None` / `Sign` / `SignAndEncrypt`。
+    pub security_mode: String,
+}
+
+impl EndpointInfo {
+    fn from_description(description: &ua::EndpointDescription) -> Self {
+        Self {
+            endpoint_url: description
+                .endpoint_url()
+                .as_str()
+                .unwrap_or("<invalid>")
+                .to_owned(),
+            security_policy_uri: description
+                .security_policy_uri()
+                .as_str()
+                .unwrap_or("<invalid>")
+                .to_owned(),
+            security_mode: description.security_mode().to_string(),
+        }
+    }
+
+    /// 策略短名，例如 `Basic256Sha256`。
+    pub fn policy_name(&self) -> String {
+        policy_name(&self.security_policy_uri)
+    }
+
+    /// 是否加密端点（`None` 策略视为明文）。
+    pub fn is_secure(&self) -> bool {
+        self.policy_name() != "none"
+    }
+
+    /// 单行展示，用于日志与错误信息。
+    pub fn summary(&self) -> String {
+        format!(
+            "{} / {} / {}",
+            self.endpoint_url,
+            self.policy_name(),
+            self.security_mode
+        )
+    }
+}
+
+/// 端点选择偏好；缺省项表示"由配置安全设置决定"。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EndpointPreference<'a> {
+    pub security_policy: Option<&'a str>,
+    pub security_mode: Option<&'a str>,
+}
+
+impl<'a> EndpointPreference<'a> {
+    /// 从连接配置的安全设置推导：默认要求与配置完全一致的策略与模式。
+    pub fn from_security(security: &'a SecuritySettings) -> Self {
+        Self {
+            security_policy: Some(security.policy.uri()),
+            security_mode: Some(mode_name(security.mode)),
+        }
+    }
+
+    /// 应用 `[connections.opcua.discovery]` 的覆盖项。
+    #[must_use]
+    pub fn with_discovery(self, discovery: &'a DiscoveryConfig) -> Self {
+        Self {
+            security_policy: discovery
+                .security_policy
+                .as_deref()
+                .or(self.security_policy),
+            security_mode: discovery.security_mode.as_deref().or(self.security_mode),
+        }
+    }
+
+    fn matches(&self, endpoint: &EndpointInfo) -> bool {
+        if let Some(policy) = self.security_policy
+            && policy_name(policy) != endpoint.policy_name()
+        {
+            return false;
+        }
+        if let Some(mode) = self.security_mode
+            && !mode.eq_ignore_ascii_case(endpoint.security_mode.trim())
+        {
+            return false;
+        }
+        true
+    }
+}
+
+fn mode_name(mode: SecurityMode) -> &'static str {
+    match mode {
+        SecurityMode::None => "None",
+        SecurityMode::Sign => "Sign",
+        SecurityMode::SignAndEncrypt => "SignAndEncrypt",
+    }
+}
+
+/// 策略 URI 或短名 → 规范化短名（小写、去掉 `_`）。
+fn policy_name(value: &str) -> String {
+    let short = value.rsplit('#').next().unwrap_or(value);
+    short.trim().to_ascii_lowercase().replace(['_', '-'], "")
+}
+
+/// 明文 < Basic256Sha256 < Aes128 < Aes256；未知策略排在最后。
+fn policy_rank(policy: &str) -> u8 {
+    match policy {
+        "none" => 0,
+        "basic256sha256" => 1,
+        "aes128sha256rsaoaep" => 2,
+        "aes256sha256rsapss" => 3,
+        _ => 0,
+    }
+}
+
+/// 查询服务端端点清单。
+///
+/// `get_endpoints` 是阻塞调用，放到阻塞线程池执行；超时只放弃等待，不保证底层调用被中断。
+pub async fn discover_endpoints(
+    endpoint_url: &str,
+    timeout: Duration,
+) -> Result<Vec<EndpointInfo>> {
+    let url = endpoint_url.to_owned();
+    let task = tokio::task::spawn_blocking(move || -> Result<Vec<EndpointInfo>> {
+        let descriptions = ClientBuilder::default()
+            .get_endpoints(&url)
+            .with_context(|| format!("GetEndpoints 失败: {url}"))?;
+        Ok(descriptions
+            .iter()
+            .map(EndpointInfo::from_description)
+            .collect())
+    });
+
+    let endpoints = tokio::time::timeout(timeout, task)
+        .await
+        .with_context(|| format!("端点发现超时（{}ms）", timeout.as_millis()))?
+        .context("端点发现任务失败")??;
+
+    anyhow::ensure!(
+        !endpoints.is_empty(),
+        "服务端未公布任何端点: {endpoint_url}"
+    );
+    Ok(endpoints)
+}
+
+/// 按偏好选择端点；同策略下取安全等级最高的那个。
+pub fn select_endpoint<'a>(
+    endpoints: &'a [EndpointInfo],
+    preference: EndpointPreference<'_>,
+) -> Result<&'a EndpointInfo> {
+    let mut best: Option<&EndpointInfo> = None;
+
+    for endpoint in endpoints.iter().filter(|item| preference.matches(item)) {
+        let better = best.is_none_or(|current| {
+            policy_rank(&endpoint.policy_name()) > policy_rank(&current.policy_name())
+        });
+        if better {
+            best = Some(endpoint);
+        }
+    }
+
+    best.with_context(|| {
+        format!(
+            "服务端没有匹配 {} / {} 的端点；可用端点: {}",
+            preference.security_policy.unwrap_or("<任意>"),
+            preference.security_mode.unwrap_or("<任意>"),
+            endpoints
+                .iter()
+                .map(EndpointInfo::summary)
+                .collect::<Vec<_>>()
+                .join(" | ")
+        )
+    })
+}
+
+/// 连接前的端点协商结果。
+#[derive(Debug, Clone)]
+pub struct ResolvedEndpoint {
+    /// 实际要连的地址：始终用配置里的 endpoint（服务端公布的 URL 可能带不可达主机名）。
+    pub endpoint: String,
+    pub info: EndpointInfo,
+    /// 与所选端点一致的安全设置（覆盖了 `discovery` 指定的策略/模式）。
+    pub security: SecuritySettings,
+}
+
+/// 发现 + 选择 + 把安全设置对齐到所选端点。
+pub async fn resolve_endpoint(
+    endpoint: &str,
+    timeout: Duration,
+    security: &SecuritySettings,
+    discovery: &DiscoveryConfig,
+) -> Result<ResolvedEndpoint> {
+    let endpoints = discover_endpoints(endpoint, timeout).await?;
+    let preference = EndpointPreference::from_security(security).with_discovery(discovery);
+    let chosen = select_endpoint(&endpoints, preference)?;
+
+    let mut aligned = security.clone();
+    if let Some(policy) = discovery.security_policy.as_deref() {
+        aligned.policy = SecurityPolicy::parse(policy)?;
+    }
+    if let Some(mode) = discovery.security_mode.as_deref() {
+        aligned.mode = SecurityMode::parse(mode)?;
+    }
+    // 覆盖后仍必须自洽：None 策略只能配 None 模式，加密策略不能配 None 模式。
+    match aligned.policy {
+        SecurityPolicy::None => anyhow::ensure!(
+            aligned.mode == SecurityMode::None,
+            "安全策略为 None 时模式必须为 None"
+        ),
+        _ => anyhow::ensure!(
+            aligned.mode != SecurityMode::None,
+            "加密策略不能搭配 None 模式"
+        ),
+    }
+
+    Ok(ResolvedEndpoint {
+        endpoint: endpoint.to_owned(),
+        info: chosen.clone(),
+        security: aligned,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn endpoint(url: &str, policy: &str, mode: &str) -> EndpointInfo {
+        EndpointInfo {
+            endpoint_url: url.into(),
+            security_policy_uri: format!("http://opcfoundation.org/UA/SecurityPolicy#{policy}"),
+            security_mode: mode.into(),
+        }
+    }
+
+    #[test]
+    fn policy_uri_is_normalized_to_short_name() {
+        assert_eq!(
+            policy_name("http://opcfoundation.org/UA/SecurityPolicy#Basic256Sha256"),
+            "basic256sha256"
+        );
+        assert_eq!(policy_name("Aes128_Sha256_RsaOaep"), "aes128sha256rsaoaep");
+        assert_eq!(policy_name("none"), "none");
+    }
+
+    #[test]
+    fn selects_exact_policy_and_mode() {
+        let endpoints = vec![
+            endpoint("opc.tcp://h:4840", "None", "None"),
+            endpoint("opc.tcp://h:4840", "Basic256Sha256", "Sign"),
+            endpoint("opc.tcp://h:4840", "Basic256Sha256", "SignAndEncrypt"),
+        ];
+        let preference = EndpointPreference {
+            security_policy: Some("Basic256Sha256"),
+            security_mode: Some("SignAndEncrypt"),
+        };
+        let chosen = select_endpoint(&endpoints, preference).unwrap();
+        assert_eq!(chosen.security_mode, "SignAndEncrypt");
+    }
+
+    #[test]
+    fn missing_pair_reports_available_endpoints() {
+        let endpoints = vec![endpoint("opc.tcp://h:4840", "None", "None")];
+        let preference = EndpointPreference {
+            security_policy: Some("Aes256_Sha256_RsaPss"),
+            security_mode: Some("SignAndEncrypt"),
+        };
+        let error = select_endpoint(&endpoints, preference).unwrap_err();
+        assert!(error.to_string().contains("没有匹配"));
+        assert!(error.to_string().contains("none / None"));
+    }
+
+    #[test]
+    fn strongest_matching_policy_wins() {
+        let endpoints = vec![
+            endpoint("opc.tcp://h:4840", "Basic256Sha256", "SignAndEncrypt"),
+            endpoint("opc.tcp://h:4840", "Aes256_Sha256_RsaPss", "SignAndEncrypt"),
+        ];
+        let preference = EndpointPreference {
+            security_policy: None,
+            security_mode: Some("SignAndEncrypt"),
+        };
+        assert_eq!(
+            select_endpoint(&endpoints, preference)
+                .unwrap()
+                .policy_name(),
+            "aes256sha256rsapss"
+        );
+    }
+
+    #[test]
+    fn secure_flag_follows_policy() {
+        assert!(!endpoint("opc.tcp://h:4840", "None", "None").is_secure());
+        assert!(endpoint("opc.tcp://h:4840", "Basic256Sha256", "Sign").is_secure());
+    }
+}

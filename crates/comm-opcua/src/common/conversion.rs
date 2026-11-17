@@ -50,12 +50,117 @@ pub fn variant_to_string(variant: &ua::Variant) -> String {
     if let Some(v) = variant.to_scalar::<ua::String>() {
         return v.as_str().unwrap_or("<invalid UTF-8>").to_owned();
     }
+    // 数组没有标量分支，放在标量之后；ValueRank = 1 的变量才会走到这里。
+    if let Some(values) = variant.to_array::<ua::Double>() {
+        return format!(
+            "[{}]",
+            values
+                .iter()
+                .map(|v| format!("{:.3}", v.value()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    if let Some(values) = variant.to_array::<ua::Int32>() {
+        return format!(
+            "[{}]",
+            values
+                .iter()
+                .map(|v| v.value().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    if let Some(values) = variant.to_array::<ua::Boolean>() {
+        return format!(
+            "[{}]",
+            values
+                .iter()
+                .map(|v| v.value().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    if let Some(values) = variant.to_array::<ua::String>() {
+        return format!(
+            "[{}]",
+            values
+                .iter()
+                .map(|v| v.as_str().unwrap_or("<invalid UTF-8>").to_owned())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
     format!("{variant:?}")
 }
 
-/// 用户输入文本 → 按 DataType 解析出的写入 Variant。
+/// 去掉数组文本的 `[` `]` 与空白后按 `,` 切分；空文本得到空数组。
+fn array_items(input: &str) -> Vec<&str> {
+    input
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .collect()
+}
+
+/// 用户输入文本 → 按 DataType 解析出的写入 Variant（标量语义，ValueRank = -1）。
 pub fn parse_write_variant(data_type: &ua::NodeId, input: &str) -> Result<ua::Variant> {
-    Ok(match data_type_name(data_type) {
+    parse_write_variant_by_rank(data_type, -1, input)
+}
+
+/// 带 ValueRank 的写入解析：DataType 节点无法区分标量/数组，必须由调用方先读 ValueRank。
+pub fn parse_write_variant_by_rank(
+    data_type: &ua::NodeId,
+    value_rank: i32,
+    input: &str,
+) -> Result<ua::Variant> {
+    let type_name = data_type_name(data_type);
+
+    if value_rank == 1 {
+        let items = array_items(input);
+        return match type_name {
+            "Double" => {
+                let values = items
+                    .iter()
+                    .map(|item| {
+                        let value = item.parse::<f64>()?;
+                        anyhow::ensure!(value.is_finite(), "不能写入 NaN/Infinity");
+                        Ok(ua::Double::new(value))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(ua::Variant::array(ua::Array::from_slice(&values)))
+            }
+            "Int32" => {
+                let values = items
+                    .iter()
+                    .map(|item| Ok(ua::Int32::new(item.parse::<i32>()?)))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(ua::Variant::array(ua::Array::from_slice(&values)))
+            }
+            "Boolean" => {
+                let values = items
+                    .iter()
+                    .map(|item| Ok(ua::Boolean::new(item.parse::<bool>()?)))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(ua::Variant::array(ua::Array::from_slice(&values)))
+            }
+            "String" => {
+                let values = items
+                    .iter()
+                    .map(|item| ua::String::new(item).map_err(Into::into))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(ua::Variant::array(ua::Array::from_slice(&values)))
+            }
+            other => anyhow::bail!("数组写入暂不支持类型: {other}"),
+        };
+    }
+
+    anyhow::ensure!(value_rank == -1, "仅支持 ValueRank = -1 或 1");
+
+    Ok(match type_name {
         "Boolean" => ua::Variant::scalar(ua::Boolean::new(input.parse::<bool>()?)),
         "Int32" => ua::Variant::scalar(ua::Int32::new(input.parse::<i32>()?)),
         "Int64" => ua::Variant::scalar(ua::Int64::new(input.parse::<i64>()?)),
@@ -108,5 +213,47 @@ mod tests {
             status_to_quality(Some(ua::StatusCode::BAD)),
             PointQuality::Bad
         );
+    }
+
+    fn double_node() -> ua::NodeId {
+        ua::NodeId::ns0(open62541_sys::UA_NS0ID_DOUBLE)
+    }
+
+    fn int32_node() -> ua::NodeId {
+        ua::NodeId::ns0(open62541_sys::UA_NS0ID_INT32)
+    }
+
+    #[test]
+    fn array_variants_render_with_brackets() {
+        let variant = parse_write_variant_by_rank(&double_node(), 1, "[1, 2.5]").unwrap();
+        assert_eq!(variant_to_string(&variant), "[1.000, 2.500]");
+
+        let variant = parse_write_variant_by_rank(&int32_node(), 1, "3, -4").unwrap();
+        assert_eq!(variant_to_string(&variant), "[3, -4]");
+    }
+
+    #[test]
+    fn array_write_parsing_is_forgiving() {
+        let variant = parse_write_variant_by_rank(&double_node(), 1, " 1 , 2 ,3 ").unwrap();
+        assert_eq!(variant_to_string(&variant), "[1.000, 2.000, 3.000]");
+
+        assert!(parse_write_variant_by_rank(&double_node(), 1, "[1.0, x]").is_err());
+        assert!(parse_write_variant_by_rank(&int32_node(), 1, "[1.5]").is_err());
+        assert!(
+            parse_write_variant_by_rank(&double_node(), 1, "[NaN]").is_err(),
+            "数组写入必须拒绝 NaN"
+        );
+    }
+
+    #[test]
+    fn scalar_write_still_requires_rank_minus_one() {
+        assert_eq!(
+            variant_to_string(&parse_write_variant(&double_node(), "2.5").unwrap()),
+            "2.500"
+        );
+
+        let error =
+            parse_write_variant_by_rank(&double_node(), 2, "1.0").expect_err("多维数组不支持写入");
+        assert!(error.to_string().contains("ValueRank"), "{error}");
     }
 }

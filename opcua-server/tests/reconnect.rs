@@ -1426,6 +1426,7 @@ fn managed_connection(id: &str, port: u16) -> ManagedConnection {
         subscription: SubscriptionOptions::default(),
         reliability: ReliabilitySettings::default(),
         security: SecuritySettings::default(),
+        discovery: None,
     }
 }
 

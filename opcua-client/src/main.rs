@@ -23,6 +23,7 @@ async fn main() -> Result<()> {
                 subscription: SubscriptionOptions::from_config(opcua.subscription.as_ref())?,
                 reliability: ReliabilitySettings::from_config(opcua.reliability.as_ref())?,
                 security: SecuritySettings::from_config(opcua)?,
+                discovery: opcua.discovery.clone(),
             })
         })
         .collect::<Result<Vec<_>>>()?;

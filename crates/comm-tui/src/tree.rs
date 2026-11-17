@@ -23,7 +23,15 @@ pub fn flatten(
         let data_type = node
             .data_type
             .as_ref()
-            .map(|v| data_type_name(v).to_owned())
+            .map(|v| {
+                let name = data_type_name(v);
+                // ValueRank = 1 的变量 DataType 仍是 Double/Int32，用后缀区分数组。
+                if node.value_rank == Some(1) {
+                    format!("{name}[]")
+                } else {
+                    name.to_owned()
+                }
+            })
             .unwrap_or_else(|| "Object".into());
         entries.push(Entry {
             name: path.clone(),
@@ -33,5 +41,45 @@ pub fn flatten(
             writable: node.user_access_level.unwrap_or(0) & 0x02 != 0,
         });
         flatten(&node.children, depth + 1, ns, &path, entries);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use open62541::ua;
+
+    fn node(name: &str, data_type: Option<u32>, value_rank: Option<i32>) -> BrowseNode {
+        BrowseNode {
+            node_id: ua::NodeId::string(2, name),
+            browse_name: format!("2:{name}"),
+            node_class: ua::NodeClass::VARIABLE,
+            data_type: data_type.map(ua::NodeId::ns0),
+            children: Vec::new(),
+            access_level: Some(0x03),
+            user_access_level: Some(0x03),
+            value_rank,
+        }
+    }
+
+    /// 数组变量的 DataType 节点与标量相同，靠 ValueRank 区分，展示层需要显式标注。
+    #[test]
+    fn array_entries_are_labelled_with_brackets() {
+        let mut entries = Vec::new();
+        flatten(
+            &[
+                node("Scalar", Some(11), Some(-1)),
+                node("Array", Some(11), Some(1)),
+                node("Object", None, None),
+            ],
+            0,
+            2,
+            "",
+            &mut entries,
+        );
+
+        assert_eq!(entries[0].data_type, "Double");
+        assert_eq!(entries[1].data_type, "Double[]");
+        assert_eq!(entries[2].data_type, "Object");
     }
 }

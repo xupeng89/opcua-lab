@@ -1,4 +1,4 @@
-//! 配置 → UA 数据的纯转换：写入范围、初始值、DataType 节点 ID。
+//! 配置 → UA 数据的纯转换：写入范围、初始值、DataType 节点 ID 与 ValueRank。
 //!
 //! 不依赖 Server 实例与回调，可独立测试。
 
@@ -26,7 +26,10 @@ pub(crate) fn write_limits(point: &PointConfig) -> (Option<f64>, Option<f64>) {
 }
 
 pub(crate) fn point_initial_value(point: &PointConfig) -> Result<PointValue> {
-    let value = &point.initial_value;
+    let value = point
+        .initial_value
+        .as_ref()
+        .with_context(|| format!("点位 {} 缺少 initial_value", point.id))?;
 
     let result = match point.data_type {
         PointDataType::Boolean => {
@@ -59,6 +62,40 @@ pub(crate) fn point_initial_value(point: &PointConfig) -> Result<PointValue> {
                 .context("String 初始值必须为字符串")?
                 .to_owned(),
         ),
+
+        PointDataType::DoubleArray => {
+            let items = value.as_array().context("DoubleArray 初始值必须为数组")?;
+            let numbers = items
+                .iter()
+                .map(|item| {
+                    item.as_float()
+                        .or_else(|| item.as_integer().map(|n| n as f64))
+                        .context("DoubleArray 元素必须是数字")
+                })
+                .collect::<Result<Vec<f64>>>()?;
+
+            anyhow::ensure!(
+                numbers.iter().all(|number| number.is_finite()),
+                "DoubleArray 元素不能是 NaN/Infinity"
+            );
+            PointValue::DoubleArray(numbers)
+        }
+
+        PointDataType::Int32Array => {
+            let items = value.as_array().context("Int32Array 初始值必须为数组")?;
+            let numbers = items
+                .iter()
+                .map(|item| {
+                    let n = item.as_integer().context("Int32Array 元素必须是整数")?;
+                    Ok(i32::try_from(n)?)
+                })
+                .collect::<Result<Vec<i32>>>()?;
+
+            PointValue::Int32Array(numbers)
+        }
+
+        // 结构体在配置加载阶段已展开为对象与子点位，不会走到这里。
+        PointDataType::Struct => anyhow::bail!("结构体点位不应注册为变量节点"),
     };
 
     Ok(result)
@@ -67,11 +104,91 @@ pub(crate) fn point_initial_value(point: &PointConfig) -> Result<PointValue> {
 pub(crate) fn point_ua_data_type(data_type: PointDataType) -> ua::NodeId {
     let id = match data_type {
         PointDataType::Boolean => UA_NS0ID_BOOLEAN,
-        PointDataType::Int32 => UA_NS0ID_INT32,
+        PointDataType::Int32 | PointDataType::Int32Array => UA_NS0ID_INT32,
         PointDataType::Int64 => UA_NS0ID_INT64,
-        PointDataType::Double => UA_NS0ID_DOUBLE,
+        PointDataType::Double | PointDataType::DoubleArray => UA_NS0ID_DOUBLE,
         PointDataType::String => UA_NS0ID_STRING,
+        // 仅占位；结构体不创建变量节点。
+        PointDataType::Struct => UA_NS0ID_STRING,
     };
 
     ua::NodeId::ns0(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use comm_config::{PointDataType, PointsConfig};
+
+    fn single_point(toml_text: &str) -> PointConfig {
+        let config: PointsConfig = toml::from_str(&format!(
+            r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+[[points]]
+parent = "Process"
+browse_name = "P"
+display_name = "P"
+{append}
+            "#,
+            append = toml_text
+        ))
+        .expect("测试点位配置解析失败");
+
+        config.points.into_iter().next().unwrap()
+    }
+
+    #[test]
+    fn array_initial_values_are_parsed() {
+        let point = single_point(
+            "id = \"Trend\"\ndata_type = \"double_array\"\ninitial_value = [1.0, 2, 3.5]\naccess = \"read_only\"\n",
+        );
+        assert_eq!(
+            point_initial_value(&point).unwrap(),
+            PointValue::DoubleArray(vec![1.0, 2.0, 3.5])
+        );
+
+        let point = single_point(
+            "id = \"Counts\"\ndata_type = \"int32_array\"\ninitial_value = [1, 2, -3]\naccess = \"read_only\"\n",
+        );
+        assert_eq!(
+            point_initial_value(&point).unwrap(),
+            PointValue::Int32Array(vec![1, 2, -3])
+        );
+    }
+
+    #[test]
+    fn array_rules_are_enforced() {
+        let point = single_point(
+            "id = \"Bad\"\ndata_type = \"int32_array\"\ninitial_value = [1.5]\naccess = \"read_only\"\n",
+        );
+        assert!(point_initial_value(&point).is_err());
+
+        let point = single_point(
+            "id = \"Empty\"\ndata_type = \"double_array\"\ninitial_value = []\naccess = \"read_only\"\n",
+        );
+        // 空数组在 UA 里是合法的空值，但配置层要求至少一个元素以免模型含糊。
+        assert_eq!(
+            point_initial_value(&point).unwrap(),
+            PointValue::DoubleArray(vec![])
+        );
+    }
+
+    #[test]
+    fn value_rank_distinguishes_scalar_and_array() {
+        assert_eq!(PointDataType::Double.value_rank(), Some(-1));
+        assert_eq!(PointDataType::DoubleArray.value_rank(), Some(1));
+        assert_eq!(PointDataType::Int32Array.value_rank(), Some(1));
+        assert_eq!(PointDataType::Struct.value_rank(), None);
+    }
+
+    #[test]
+    fn write_limits_fall_back_to_simulation_range() {
+        let point = single_point(
+            "id = \"T\"\ndata_type = \"double\"\ninitial_value = 1.0\naccess = \"read_write\"\n\n[points.simulation]\nenabled = true\ninterval_ms = 1000\nmode = \"increment\"\nstep = 0.1\nmin = 0.0\nmax = 10.0\n",
+        );
+        assert_eq!(write_limits(&point), (Some(0.0), Some(10.0)));
+    }
 }

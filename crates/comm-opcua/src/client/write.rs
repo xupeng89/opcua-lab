@@ -4,7 +4,7 @@ use anyhow::Result;
 use open62541::{AsyncClient, DataType as _, ua};
 
 use crate::client::attributes::{read_data_type, read_user_access_level, read_value_rank};
-use crate::common::conversion::parse_write_variant;
+use crate::common::conversion::parse_write_variant_by_rank;
 
 /// 批量写入的单项结果。
 #[derive(Debug, Clone)]
@@ -13,7 +13,10 @@ pub struct BatchWriteItem {
     pub status: ua::StatusCode,
 }
 
-/// 带校验的写值：先确认用户有写权限、节点是标量，再把文本按 DataType 解析后写入。
+/// 带校验的写值：先确认用户有写权限，再按 DataType + ValueRank 解析文本后写入。
+///
+/// ValueRank = -1 表示标量，1 表示一维数组；UA 的 DataType 属性无法区分两者，
+/// 所以必须先读 ValueRank 属性再解析。
 pub async fn write_typed_value(
     client: &AsyncClient,
     node_id: &ua::NodeId,
@@ -22,9 +25,12 @@ pub async fn write_typed_value(
     let access = read_user_access_level(client, node_id).await?;
     anyhow::ensure!(access & 0x02 != 0, "当前用户没有写权限");
     let rank = read_value_rank(client, node_id).await?;
-    anyhow::ensure!(rank == -1, "仅支持标量写入，ValueRank={rank}");
+    anyhow::ensure!(
+        rank == -1 || rank == 1,
+        "仅支持标量与一维数组写入，ValueRank={rank}"
+    );
     let data_type = read_data_type(client, node_id).await?;
-    let data_value = ua::DataValue::new(parse_write_variant(&data_type, input)?);
+    let data_value = ua::DataValue::new(parse_write_variant_by_rank(&data_type, rank, input)?);
     client.write_value(node_id, &data_value).await?;
     Ok(())
 }

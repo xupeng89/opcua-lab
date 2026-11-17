@@ -40,6 +40,7 @@ const FAST_RELIABILITY: ReliabilitySettings = ReliabilitySettings {
     heartbeat_interval: Duration::from_millis(200),
     heartbeat_timeout: Duration::from_millis(100),
     max_heartbeat_failures: 2,
+    stale_after: comm_core::FreshnessPolicy::DEFAULT,
 };
 
 fn managed_connection(port: u16) -> ManagedConnection {
@@ -50,6 +51,7 @@ fn managed_connection(port: u16) -> ManagedConnection {
         subscription: SubscriptionOptions::default(),
         reliability: FAST_RELIABILITY,
         security: SecuritySettings::default(),
+        discovery: None,
     }
 }
 

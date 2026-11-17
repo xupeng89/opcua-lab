@@ -26,6 +26,10 @@ pub fn spawn_keyboard(tx: mpsc::UnboundedSender<event::KeyEvent>) {
 pub enum Command {
     Read(String, ua::NodeId),
     Write(String, ua::NodeId, String),
+    /// 局域网探测发现：把扫描放到后台执行，结果回填 `App::scan_report`。
+    Scan,
+    /// 切换到发现列表里选中的服务器：断开会话并按新端点重连。
+    Switch(String),
 }
 
 pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
@@ -109,6 +113,43 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
         return None;
     }
 
+    // 发现列表获得焦点时，方向键/Enter 归它用，节点树暂不响应。
+    if app.discovery_focus
+        && let Some(servers) = app.scan_report.as_ref().map(|report| report.servers.len())
+        && servers > 0
+    {
+        match key.code {
+            KeyCode::Char('q') => app.quit = true,
+            KeyCode::Char('d') => return Some(Command::Scan),
+        KeyCode::Tab if app.scan_report.as_ref().is_some_and(|report| !report.servers.is_empty()) => {
+            app.discovery_focus = true;
+        }
+            KeyCode::Esc | KeyCode::Tab => {
+                app.discovery_focus = false;
+                app.log("Discovery list unfocused");
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                app.discovery_selected = app.discovery_selected.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                app.discovery_selected = (app.discovery_selected + 1).min(servers - 1);
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                if let Some(endpoint) = app
+                    .scan_report
+                    .as_ref()
+                    .and_then(|report| report.servers.get(app.discovery_selected))
+                    .map(|server| server.endpoint.clone())
+                {
+                    app.discovery_focus = false;
+                    return Some(Command::Switch(endpoint));
+                }
+            }
+            _ => {}
+        }
+        return None;
+    }
+
     match key.code {
         KeyCode::Char('q') => app.quit = true,
         KeyCode::Up | KeyCode::Char('k') => app.selected = app.selected.saturating_sub(1),
@@ -136,6 +177,10 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
             {
                 return Some(Command::Read(e.name.clone(), e.node_id.clone()));
             }
+        }
+        KeyCode::Char('d') => return Some(Command::Scan),
+        KeyCode::Tab if app.scan_report.as_ref().is_some_and(|report| !report.servers.is_empty()) => {
+            app.discovery_focus = true;
         }
         KeyCode::Char('w') => {
             if let Some(e) = app.selected_entry() {
@@ -258,4 +303,80 @@ mod tests {
         assert!(app.filter.is_none());
         assert_eq!(app.visible.len(), 2);
     }
+
+    fn report_with(endpoints: &[&str]) -> comm_opcua::client_api::ScanReport {
+        use comm_opcua::client_api::{DiscoveredServer, ScanReport};
+        use std::net::SocketAddr;
+        use std::time::Duration;
+
+        ScanReport {
+            cidr: "192.168.1.0/24".into(),
+            ports: vec![4840],
+            hosts_scanned: 254,
+            elapsed: Duration::from_millis(900),
+            servers: endpoints
+                .iter()
+                .map(|endpoint| DiscoveredServer {
+                    endpoint: (*endpoint).into(),
+                    address: "192.168.1.10:4840".parse::<SocketAddr>().unwrap(),
+                    rtt: Duration::from_millis(3),
+                    endpoints: Vec::new(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn enter_on_discovery_list_switches_endpoint() {
+        let mut app = App::new();
+        app.scan_report = Some(report_with(&[
+            "opc.tcp://192.168.1.10:4840",
+            "opc.tcp://192.168.1.11:4840",
+        ]));
+        app.discovery_focus = true;
+
+        // 列表获得焦点时，j/k 只移动列表选项，不动节点树。
+        handle_key(&mut app, key(KeyCode::Down));
+        assert_eq!(app.discovery_selected, 1);
+
+        let command = handle_key(&mut app, key(KeyCode::Enter));
+        assert!(matches!(
+            command,
+            Some(Command::Switch(endpoint)) if endpoint == "opc.tcp://192.168.1.11:4840"
+        ));
+        assert!(!app.discovery_focus, "切换后焦点回到节点树");
+    }
+
+    #[test]
+    fn esc_returns_tree_keys_to_node_list() {
+        let mut app = App::new();
+        app.connected = true;
+        app.entries = vec![
+            Entry {
+                name: "Process".into(),
+                depth: 0,
+                node_id: ua::NodeId::string(1, "Process"),
+                data_type: "Object".into(),
+                writable: false,
+            },
+            Entry {
+                name: "Temperature".into(),
+                depth: 1,
+                node_id: ua::NodeId::string(1, "Temperature"),
+                data_type: "Double".into(),
+                writable: true,
+            },
+        ];
+        app.refresh_visible();
+        app.scan_report = Some(report_with(&["opc.tcp://192.168.1.10:4840"]));
+        app.discovery_focus = true;
+
+        assert!(handle_key(&mut app, key(KeyCode::Esc)).is_none());
+        assert!(!app.discovery_focus);
+
+        // 焦点回到节点树后，Enter 恢复折叠语义。
+        handle_key(&mut app, key(KeyCode::Enter));
+        assert_eq!(app.visible.len(), 1);
+    }
+
 }

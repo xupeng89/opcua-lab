@@ -3,8 +3,9 @@
 //! This module intentionally does not own an AsyncClient. It models observable
 //! connection state and retry policy so transport code can drive it explicitly.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use comm_config::ReliabilityConfig;
+use comm_core::FreshnessPolicy;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +72,8 @@ pub struct ReliabilitySettings {
     pub heartbeat_interval: Duration,
     pub heartbeat_timeout: Duration,
     pub max_heartbeat_failures: u32,
+    /// 陈旧判定时效；上层展示与降级共用同一份策略，避免两处阈值不同步。
+    pub stale_after: FreshnessPolicy,
 }
 
 impl Default for ReliabilitySettings {
@@ -81,6 +84,7 @@ impl Default for ReliabilitySettings {
             heartbeat_interval: Duration::from_secs(3),
             heartbeat_timeout: Duration::from_secs(2),
             max_heartbeat_failures: 2,
+            stale_after: FreshnessPolicy::DEFAULT,
         }
     }
 }
@@ -112,6 +116,8 @@ impl ReliabilitySettings {
             config.max_heartbeat_failures >= 1,
             "reliability.max_heartbeat_failures 必须至少为 1"
         );
+        let stale_after = FreshnessPolicy::from_millis(config.stale_after_ms)
+            .context("reliability.stale_after_ms 必须大于 0")?;
 
         Ok(Self {
             connect_timeout: Duration::from_millis(config.connect_timeout_ms),
@@ -119,6 +125,7 @@ impl ReliabilitySettings {
             heartbeat_interval: Duration::from_millis(config.heartbeat_interval_ms),
             heartbeat_timeout: Duration::from_millis(config.heartbeat_timeout_ms),
             max_heartbeat_failures: config.max_heartbeat_failures,
+            stale_after,
         })
     }
 }
@@ -312,6 +319,7 @@ mod tests {
             heartbeat_interval_ms: 2_000,
             heartbeat_timeout_ms: 800,
             max_heartbeat_failures: 3,
+            stale_after_ms: 15_000,
         };
         let settings = ReliabilitySettings::from_config(Some(&config)).unwrap();
         assert_eq!(settings.connect_timeout, Duration::from_millis(1_000));
@@ -319,6 +327,13 @@ mod tests {
         assert_eq!(settings.heartbeat_interval, Duration::from_millis(2_000));
         assert_eq!(settings.heartbeat_timeout, Duration::from_millis(800));
         assert_eq!(settings.max_heartbeat_failures, 3);
+        assert_eq!(settings.stale_after.stale_after(), Duration::from_secs(15));
+
+        let zero_stale = ReliabilityConfig {
+            stale_after_ms: 0,
+            ..config.clone()
+        };
+        assert!(ReliabilitySettings::from_config(Some(&zero_stale)).is_err());
 
         let invalid = ReliabilityConfig {
             heartbeat_interval_ms: 0,

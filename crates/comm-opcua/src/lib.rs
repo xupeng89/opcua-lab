@@ -7,6 +7,8 @@ pub mod managed;
 pub mod node_mapping;
 pub mod server;
 pub use client::run_client;
+/// 端点发现配置随协议层导出，上层不必直接依赖 `comm-config`。
+pub use comm_config::{DiscoveryConfig, DiscoveryScanConfig};
 pub use server::run_server;
 pub mod reliability;
 pub mod security;

@@ -195,6 +195,8 @@ fn main() -> Result<()> {
             subscription: SubscriptionOptions::default(),
             reliability: ReliabilitySettings::default(),
             security: monitor_security(peer_opcua)?,
+            // 监控连接的目标是本进程的 Server，无需端点发现。
+            discovery: None,
         });
         summaries.push(ServerSummary {
             id: peer_id.to_owned(),
@@ -247,7 +249,7 @@ fn main() -> Result<()> {
         });
 
         tokio::select! {
-            result = run(&opcua.endpoint,&opcua.namespace_uri,&role,&mut app,&mut keys,&mut terminal, SubscriptionOptions::default(), ReliabilitySettings::default(), Some(&mut server_logs), security) => result,
+            result = run(&opcua.endpoint,&opcua.namespace_uri,&role,&mut app,&mut keys,&mut terminal, SubscriptionOptions::default(), ReliabilitySettings::default(), Some(&mut server_logs), security, opcua.discovery.clone(), None) => result,
             _ = async { loop { tokio::time::sleep(Duration::from_secs(1)).await; if let Ok(Some(status))=server.child.try_wait() { return status; } } } => Err(anyhow::anyhow!("Server process exited")),
         }
     })

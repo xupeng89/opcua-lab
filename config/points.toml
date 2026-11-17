@@ -110,3 +110,60 @@ display_name = "产品名称"
 data_type = "string"
 initial_value = "DTSP"
 access = "read_write"
+
+# === 数组点位 ===
+# ValueRank = 1；DataType 仍是 Double/Int32，读回形如 "[1.000, 2.500]"，
+# 写入按逗号分隔解析，"[1, 2]" 与 "1, 2" 等价。
+[[points]]
+id = "TemperatureTrend"
+parent = "Process"
+browse_name = "TemperatureTrend"
+display_name = "温度趋势"
+data_type = "double_array"
+initial_value = [25.0, 26.5, 28.0, 27.2]
+access = "read_only"
+
+[[points]]
+id = "BatchSetpoints"
+parent = "Process"
+browse_name = "BatchSetpoints"
+display_name = "批次设定值"
+data_type = "int32_array"
+initial_value = [10, 20, 30]
+access = "read_write"
+
+# === 结构体点位（配置语法糖） ===
+# 加载时展开为 Object("Motor") + 子点位 "Motor.Speed"/"Motor.Current"/"Motor.Running"，
+# 因此结构体不能整体 Read/Write，只能按字段访问。
+[[points]]
+id = "Motor"
+parent = "Process"
+browse_name = "Motor"
+display_name = "电机"
+data_type = "struct"
+access = "read_only"
+
+[[points.struct.fields]]
+id = "Speed"
+display_name = "转速"
+data_type = "double"
+initial_value = 1500.0
+access = "read_write"
+
+[points.struct.fields.limits]
+min = 0.0
+max = 3000.0
+
+[[points.struct.fields]]
+id = "Current"
+display_name = "电流"
+data_type = "double"
+initial_value = 12.5
+access = "read_only"
+
+[[points.struct.fields]]
+id = "Running"
+display_name = "运行"
+data_type = "boolean"
+initial_value = true
+access = "read_write"

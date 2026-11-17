@@ -99,6 +99,7 @@ mod tests {
             subscription: None,
             reliability: None,
             security: Some(SecurityConfig::default()),
+            discovery: None,
         }
     }
 

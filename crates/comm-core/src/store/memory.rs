@@ -189,13 +189,18 @@ impl PointStore {
 }
 
 fn validate_value(id: &str, value: &PointValue) -> Result<(), PointError> {
-    if let PointValue::Double(number) = value
-        && !number.is_finite()
-    {
-        return Err(PointError::InvalidValue(format!(
-            "{id}: Double 不允许 NaN 或 Infinity"
-        )));
+    match value {
+        PointValue::Double(number) if !number.is_finite() => Err(PointError::InvalidValue(
+            format!("{id}: Double 不允许 NaN 或 Infinity"),
+        )),
+        PointValue::DoubleArray(numbers) => {
+            if numbers.iter().any(|number| !number.is_finite()) {
+                return Err(PointError::InvalidValue(format!(
+                    "{id}: Double 数组不允许 NaN 或 Infinity"
+                )));
+            }
+            Ok(())
+        }
+        _ => Ok(()),
     }
-
-    Ok(())
 }

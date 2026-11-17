@@ -1,4 +1,5 @@
 use serde::Deserialize;
+use std::collections::HashSet;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -8,6 +9,91 @@ pub struct PointsConfig {
 
     #[serde(default)]
     pub points: Vec<PointConfig>,
+}
+
+impl PointsConfig {
+    /// 把 `data_type = "struct"` 的点位展开成「对象 + 子点位」。
+    ///
+    /// 展开放在配置层完成：地址空间、PointStore、节点授权、仿真与 TUI 都只看到
+    /// 普通对象与普通点位，不需要每一层再区分结构体。展开后的配置与原配置不可混用。
+    pub fn expand_structs(mut self) -> Result<Self, String> {
+        let mut expanded = Vec::with_capacity(self.points.len());
+
+        for point in std::mem::take(&mut self.points) {
+            if point.data_type != PointDataType::Struct {
+                if point.initial_value.is_none() {
+                    return Err(format!("{}: 缺少 initial_value", point.id));
+                }
+                expanded.push(point);
+                continue;
+            }
+
+            let Some(config) = &point.struct_fields else {
+                return Err(format!(
+                    "{}: 结构体必须配置 [points.struct] 的 fields",
+                    point.id
+                ));
+            };
+            if config.fields.is_empty() {
+                return Err(format!("{}: struct.fields 不能为空", point.id));
+            }
+            if point.initial_value.is_some() {
+                return Err(format!(
+                    "{}: 结构体本身不承载值，initial_value 请写在字段上",
+                    point.id
+                ));
+            }
+            if point.simulation.is_some() {
+                return Err(format!("{}: 结构体不支持 simulation", point.id));
+            }
+
+            // 结构体节点本身是 Object，字段是其 HasComponent 子变量。
+            self.objects.push(ObjectConfig {
+                id: point.id.clone(),
+                parent: Some(point.parent.clone()),
+                browse_name: point.browse_name.clone(),
+                display_name: point.display_name.clone(),
+            });
+
+            let mut seen = HashSet::new();
+            for field in &config.fields {
+                if field.id.trim().is_empty() {
+                    return Err(format!("{}: 字段 ID 不能为空", point.id));
+                }
+                if !seen.insert(field.id.as_str()) {
+                    return Err(format!("{}: 字段 {} 重复", point.id, field.id));
+                }
+                if field.data_type == PointDataType::Struct {
+                    return Err(format!("{}: 字段 {} 不支持嵌套结构体", point.id, field.id));
+                }
+
+                // 字段间用 "." 连接；点位 ID 的唯一性由 validate_points 兜底检查。
+                expanded.push(PointConfig {
+                    id: format!("{}.{}", point.id, field.id),
+                    parent: point.id.clone(),
+                    browse_name: field
+                        .browse_name
+                        .clone()
+                        .unwrap_or_else(|| field.id.clone()),
+                    display_name: field
+                        .display_name
+                        .clone()
+                        .unwrap_or_else(|| format!("{} {}", point.display_name, field.id)),
+                    data_type: field.data_type,
+                    initial_value: Some(field.initial_value.clone()),
+                    access: field.access.clone(),
+                    read_roles: point.read_roles.clone(),
+                    write_roles: point.write_roles.clone(),
+                    simulation: None,
+                    limits: field.limits,
+                    struct_fields: None,
+                });
+            }
+        }
+
+        self.points = expanded;
+        Ok(self)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -29,7 +115,9 @@ pub struct PointConfig {
     pub browse_name: String,
     pub display_name: String,
     pub data_type: PointDataType,
-    pub initial_value: toml::Value,
+    /// 标量/数组的初始值；`data_type = "struct"` 时不使用（值在字段里给出）。
+    #[serde(default)]
+    pub initial_value: Option<toml::Value>,
     pub access: PointAccess,
     /// 允许读取该点位的角色；缺省表示所有已登录用户可读。
     #[serde(default)]
@@ -39,6 +127,36 @@ pub struct PointConfig {
     pub write_roles: Option<Vec<String>>,
     pub simulation: Option<SimulationConfig>,
     /// 外部写入范围；缺省时回退到 simulation 的 min/max（兼容旧配置）。
+    pub limits: Option<LimitsConfig>,
+    /// 结构体字段；仅 `data_type = "struct"` 时使用，加载时展开为「对象 + 子点位」。
+    #[serde(default, rename = "struct")]
+    pub struct_fields: Option<StructConfig>,
+}
+
+/// 结构体点位定义：本身不承载值，展开成 OPC UA 的「Object + HasComponent 子变量」。
+///
+/// 这是 OPC UA 里表达复合数据的常规做法之一；真正的 Structure DataType 需要自定义
+/// DataType 节点与 ExtensionObject 编码，当前 `open62541` 绑定没有暴露构造函数。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StructConfig {
+    #[serde(default)]
+    pub fields: Vec<StructFieldConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StructFieldConfig {
+    /// 字段标识；展开后的点位 ID 为 `<结构体 id>.<字段 id>`。
+    pub id: String,
+    #[serde(default)]
+    pub browse_name: Option<String>,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    pub data_type: PointDataType,
+    pub initial_value: toml::Value,
+    pub access: PointAccess,
+    #[serde(default)]
     pub limits: Option<LimitsConfig>,
 }
 
@@ -50,6 +168,23 @@ pub enum PointDataType {
     Int64,
     Double,
     String,
+    /// Double 数组，`initial_value = [1.0, 2.0]`。
+    DoubleArray,
+    /// Int32 数组，`initial_value = [1, 2]`。
+    Int32Array,
+    /// 结构体：加载时展开为对象与子点位，不产生单值节点。
+    Struct,
+}
+
+impl PointDataType {
+    /// UA 的 ValueRank：标量 -1，数组 1。结构体不注册变量节点，返回 None。
+    pub const fn value_rank(self) -> Option<i32> {
+        match self {
+            Self::Struct => None,
+            Self::DoubleArray | Self::Int32Array => Some(1),
+            _ => Some(-1),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

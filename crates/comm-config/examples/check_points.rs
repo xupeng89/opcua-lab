@@ -14,7 +14,13 @@ fn main() -> Result<()> {
     println!("Variable 数量: {}", config.points.len());
 
     for point in &config.points {
-        println!("{} / {} = {}", point.parent, point.id, point.initial_value);
+        // 结构体已在加载阶段展开，这里只剩标量/数组点位，initial_value 恒为 Some。
+        let initial = point
+            .initial_value
+            .as_ref()
+            .map_or_else(|| "<无>".to_owned(), ToString::to_string);
+
+        println!("{} / {} = {}", point.parent, point.id, initial);
     }
 
     Ok(())

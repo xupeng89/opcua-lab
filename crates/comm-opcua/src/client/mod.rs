@@ -1,6 +1,8 @@
 //! OPC UA 客户端：连接、发现、读写、订阅与生命周期。
 //!
 //! - [`connection`]：建连与命名空间解析
+//! - [`discovery`]：端点发现与选择
+//! - [`scan`]：局域网探测发现（按网段探端口 + GetEndpoints）
 //! - [`attributes`]：节点属性读取
 //! - [`browse`]：地址空间浏览与点位发现
 //! - [`read`] / [`write`]：单点与批量读写
@@ -12,15 +14,25 @@
 pub mod attributes;
 pub mod browse;
 pub mod connection;
+pub mod discovery;
 pub mod read;
 pub mod run;
+pub mod scan;
 pub mod subscription;
 pub mod write;
 
 pub use attributes::{read_access_level, read_data_type, read_user_access_level, read_value_rank};
 pub use browse::{BrowseNode, browse_objects, browse_tree};
-pub use connection::{connect_checked, resolve_namespace};
+pub use connection::{connect_checked, connect_with_discovery, resolve_namespace};
+pub use discovery::{
+    EndpointInfo, EndpointPreference, ResolvedEndpoint, discover_endpoints, resolve_endpoint,
+    select_endpoint,
+};
 pub use read::{BatchReadItem, read_typed_value, read_values};
 pub use run::run_client;
-pub use subscription::{PointUpdate, SubscriptionOptions, SubscriptionSession};
+pub use scan::{DiscoveredServer, ScanReport, scan_lan, scan_target_cidr};
+pub use subscription::{
+    PointUpdate, SubscriptionOptions, SubscriptionSession, SubscriptionSnapshot,
+    unavailable_updates,
+};
 pub use write::{BatchWriteItem, write_typed_value, write_values};

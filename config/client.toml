@@ -32,6 +32,27 @@ heartbeat_interval_ms = 3000
 heartbeat_timeout_ms = 2000
 max_heartbeat_failures = 2
 
+# 端点发现与选择（可选；缺省关闭）：连接前先 GetEndpoints，按安全策略/模式挑端点。
+# 这里的安全覆盖项与下面的 security 段一致时，选中的就是本机实际使用的端点。
+[connections.opcua.discovery]
+enabled = false
+security_policy = "Basic256Sha256"
+security_mode = "SignAndEncrypt"
+timeout_ms = 3000
+
+# 局域网探测发现（可选；缺省关闭）：对网段内主机并发探端口，连通的再走 GetEndpoints。
+# 不依赖 LDS/mDNS，因此能发现任意厂商的 Server；代价是有扫描流量。
+# 开启后 Client TUI 里按 d 触发一次后台扫描，结果进日志并显示在头部。
+[connections.opcua.discovery.scan]
+enabled = true
+# 本机演示写死 /32 只扫 127.0.0.1（启动即能发现本工程的 Server）；
+# 要扫局域网就把这行注释掉，改按本机 IPv4 推导 /24（注意推导可能落在 docker/utun 网桥上，
+# 跨网段/推导不准时显式写 cidr = "192.168.1.0/24"，前缀限 20..=32）
+cidr = "127.0.0.1/32"
+ports = [4840, 4841, 8840, 8841]   # 标准 4840/4841 + 本工程 Server 的 8840/8841
+concurrency = 64                   # 并发建连数，1..=256
+timeout_ms = 200                   # 单主机建连超时（毫秒）
+
 # 安全与认证配置：首次运行前先执行 ./scripts/gen-dev-certs.sh（config/pki 不入库）。
 # 如需回到无加密模式，把上面改为 security_policy = "None" / security_mode = "None" 并删除本段。
 [connections.opcua.security]

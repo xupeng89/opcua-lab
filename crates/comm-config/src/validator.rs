@@ -74,6 +74,79 @@ pub fn validate_config(config: &AppConfig) -> Result<()> {
                         );
                     }
                 }
+
+                if let Some(discovery) = &opcua.discovery {
+                    // 端点发现是客户端行为：服务端不会去连别人。
+                    if *role == OpcuaRole::Server && discovery.enabled {
+                        bail!("{id}: 端点发现只用于 Client 角色");
+                    }
+
+                    if discovery.timeout_ms == Some(0) {
+                        bail!("{id}: discovery.timeout_ms 必须大于 0");
+                    }
+
+                    // 覆盖项与配置合并后仍必须是一对合法组合。
+                    let policy = discovery
+                        .security_policy
+                        .as_deref()
+                        .unwrap_or(&opcua.security_policy);
+                    let mode = discovery
+                        .security_mode
+                        .as_deref()
+                        .unwrap_or(&opcua.security_mode);
+                    let policy_supported = matches!(
+                        policy,
+                        "None"
+                            | "Basic256Sha256"
+                            | "Aes128_Sha256_RsaOaep"
+                            | "Aes256_Sha256_RsaPss"
+                    );
+                    if !policy_supported {
+                        bail!("{id}: discovery 指定的安全策略不受支持: {policy}");
+                    }
+
+                    match (policy, mode) {
+                        ("None", "None") => {}
+                        ("None", other) => {
+                            bail!(
+                                "{id}: discovery 生效后策略为 None，模式必须为 None（现为 {other}）"
+                            );
+                        }
+                        (_, "Sign" | "SignAndEncrypt") => {}
+                        (_, other) => {
+                            bail!("{id}: discovery 生效后模式不受支持: {other}");
+                        }
+                    }
+
+                    if let Some(scan) = &discovery.scan
+                        && scan.enabled
+                    {
+                        // 扫描同样是客户端行为：服务端不去扫别人。
+                        if *role == OpcuaRole::Server {
+                            bail!("{id}: 局域网扫描只用于 Client 角色");
+                        }
+
+                        if scan.ports().contains(&0) {
+                            bail!("{id}: discovery.scan.ports 不能包含 0");
+                        }
+
+                        if let Some(0) = scan.timeout_ms {
+                            bail!("{id}: discovery.scan.timeout_ms 必须大于 0");
+                        }
+
+                        let concurrency = scan.concurrency.unwrap_or(64);
+                        if !(1..=256).contains(&concurrency) {
+                            bail!(
+                                "{id}: discovery.scan.concurrency 必须在 1..=256（现为 {concurrency}）"
+                            );
+                        }
+
+                        if let Some(cidr) = scan.cidr.as_deref() {
+                            crate::model::cidr_hosts(cidr)
+                                .map_err(|message| anyhow::anyhow!("{id}: {message}"))?;
+                        }
+                    }
+                }
             }
 
             ConnectionConfig::Mqtt { mqtt, .. } => {
@@ -194,11 +267,11 @@ pub fn validate_points(config: &PointsConfig) -> Result<()> {
                     bail!("{}: 模拟参数无效", point.id);
                 }
 
-                if let Some(initial) = point
-                    .initial_value
-                    .as_float()
-                    .or_else(|| point.initial_value.as_integer().map(|n| n as f64))
-                    && (initial < sim.min || initial > sim.max)
+                if let Some(initial) = point.initial_value.as_ref().and_then(|value| {
+                    value
+                        .as_float()
+                        .or_else(|| value.as_integer().map(|n| n as f64))
+                }) && (initial < sim.min || initial > sim.max)
                 {
                     bail!("{}: 初始值超出模拟范围", point.id);
                 }
@@ -219,7 +292,11 @@ pub fn validate_points(config: &PointsConfig) -> Result<()> {
 }
 
 fn validate_initial_value(point: &PointConfig) -> Result<(), String> {
-    let value = &point.initial_value;
+    if point.data_type == PointDataType::Struct {
+        return Err("结构体点位请通过 load_points 加载（需要展开为对象与子点位）".into());
+    }
+
+    let value = point.initial_value.as_ref().ok_or("缺少 initial_value")?;
 
     match point.data_type {
         PointDataType::Boolean => {
@@ -256,6 +333,35 @@ fn validate_initial_value(point: &PointConfig) -> Result<(), String> {
                 return Err("String 初始值必须为字符串".into());
             }
         }
+
+        PointDataType::DoubleArray => {
+            let items = value.as_array().ok_or("DoubleArray 初始值必须是数组")?;
+            if items.is_empty() {
+                return Err("DoubleArray 初始值不能为空数组".into());
+            }
+            for item in items {
+                let n = item
+                    .as_float()
+                    .or_else(|| item.as_integer().map(|n| n as f64))
+                    .ok_or("DoubleArray 元素必须是数字")?;
+                if !n.is_finite() {
+                    return Err("DoubleArray 元素不能是 NaN/Infinity".into());
+                }
+            }
+        }
+
+        PointDataType::Int32Array => {
+            let items = value.as_array().ok_or("Int32Array 初始值必须是数组")?;
+            if items.is_empty() {
+                return Err("Int32Array 初始值不能为空数组".into());
+            }
+            for item in items {
+                let n = item.as_integer().ok_or("Int32Array 元素必须是整数")?;
+                i32::try_from(n).map_err(|_| "Int32Array 元素超出 Int32 范围")?;
+            }
+        }
+
+        PointDataType::Struct => unreachable!("结构体在上方已拦截"),
     }
 
     Ok(())
@@ -297,6 +403,208 @@ access = "read_only"
     #[test]
     fn nested_objects_are_valid() {
         validate_points(&parse(&nested_points("Plant"))).expect("分层对象应通过校验");
+    }
+
+    #[test]
+    fn array_initial_values_are_validated() {
+        let valid = format!(
+            "{}{}",
+            nested_points("Plant"),
+            r#"
+[[points]]
+id = "Trend"
+parent = "Line1"
+browse_name = "Trend"
+display_name = "趋势"
+data_type = "double_array"
+initial_value = [1.0, 2, 3.5]
+access = "read_only"
+
+[[points]]
+id = "Counters"
+parent = "Line1"
+browse_name = "Counters"
+display_name = "计数"
+data_type = "int32_array"
+initial_value = [1, 2, 3]
+access = "read_only"
+"#
+        );
+        validate_points(&parse(&valid)).expect("数组初始值应通过校验");
+
+        let empty = format!(
+            "{}{}",
+            nested_points("Plant"),
+            r#"
+[[points]]
+id = "Trend"
+parent = "Line1"
+browse_name = "Trend"
+display_name = "趋势"
+data_type = "double_array"
+initial_value = []
+access = "read_only"
+"#
+        );
+        let error = validate_points(&parse(&empty)).expect_err("空数组应报错");
+        assert!(error.to_string().contains("不能为空数组"), "{error}");
+
+        let wrong_type = format!(
+            "{}{}",
+            nested_points("Plant"),
+            r#"
+[[points]]
+id = "Counters"
+parent = "Line1"
+browse_name = "Counters"
+display_name = "计数"
+data_type = "int32_array"
+initial_value = [1.5]
+access = "read_only"
+"#
+        );
+        let error = validate_points(&parse(&wrong_type)).expect_err("非整数元素应报错");
+        assert!(error.to_string().contains("必须是整数"), "{error}");
+    }
+
+    #[test]
+    fn scalar_point_requires_initial_value() {
+        let missing = format!(
+            "{}{}",
+            nested_points("Plant"),
+            r#"
+[[points]]
+id = "NoValue"
+parent = "Line1"
+browse_name = "NoValue"
+display_name = "无初值"
+data_type = "double"
+access = "read_only"
+"#
+        );
+        let error = validate_points(&parse(&missing)).expect_err("缺少初始值应报错");
+        assert!(error.to_string().contains("缺少 initial_value"), "{error}");
+    }
+
+    #[test]
+    fn struct_points_expand_into_object_and_fields() {
+        let config = parse(&format!(
+            "{}{}",
+            nested_points("Plant"),
+            r#"
+[[points]]
+id = "Motor"
+parent = "Line1"
+browse_name = "Motor"
+display_name = "电机"
+data_type = "struct"
+access = "read_only"
+
+[[points.struct.fields]]
+id = "Speed"
+display_name = "转速"
+data_type = "double"
+initial_value = 1500.0
+access = "read_write"
+
+[[points.struct.fields]]
+id = "Running"
+display_name = "运行"
+data_type = "boolean"
+initial_value = true
+access = "read_only"
+"#
+        ));
+        let expanded = config.expand_structs().expect("结构体应能展开");
+
+        validate_points(&expanded).expect("展开后的配置应通过校验");
+
+        assert!(
+            expanded.objects.iter().any(|object| object.id == "Motor"),
+            "结构体应生成同名对象"
+        );
+        assert!(
+            !expanded
+                .points
+                .iter()
+                .any(|point| point.data_type == PointDataType::Struct),
+            "展开后不应残留结构体点位"
+        );
+
+        let speed = expanded
+            .points
+            .iter()
+            .find(|point| point.id == "Motor.Speed")
+            .expect("字段应展开为子点位");
+        assert_eq!(speed.parent, "Motor");
+        assert_eq!(speed.data_type, PointDataType::Double);
+        assert_eq!(speed.display_name, "转速");
+    }
+
+    #[test]
+    fn struct_requires_fields_and_respects_field_rules() {
+        let no_fields = parse(&format!(
+            "{}{}",
+            nested_points("Plant"),
+            r#"
+[[points]]
+id = "Motor"
+parent = "Line1"
+browse_name = "Motor"
+display_name = "电机"
+data_type = "struct"
+access = "read_only"
+"#
+        ));
+        let error = no_fields.expand_structs().expect_err("缺少 fields 应报错");
+        assert!(error.contains("结构体"), "{error}");
+
+        let nested = parse(&format!(
+            "{}{}",
+            nested_points("Plant"),
+            r#"
+[[points]]
+id = "Motor"
+parent = "Line1"
+browse_name = "Motor"
+display_name = "电机"
+data_type = "struct"
+access = "read_only"
+
+[[points.struct.fields]]
+id = "Inner"
+data_type = "struct"
+initial_value = 0
+access = "read_only"
+"#
+        ));
+        let error = nested.expand_structs().expect_err("嵌套结构体应报错");
+        assert!(error.contains("不支持嵌套"), "{error}");
+
+        let with_value = parse(&format!(
+            "{}{}",
+            nested_points("Plant"),
+            r#"
+[[points]]
+id = "Motor"
+parent = "Line1"
+browse_name = "Motor"
+display_name = "电机"
+data_type = "struct"
+initial_value = 0
+access = "read_only"
+
+[[points.struct.fields]]
+id = "Speed"
+data_type = "double"
+initial_value = 0.0
+access = "read_only"
+"#
+        ));
+        let error = with_value
+            .expand_structs()
+            .expect_err("结构体自带 initial_value 应报错");
+        assert!(error.contains("initial_value"), "{error}");
     }
 
     #[test]
@@ -428,5 +736,152 @@ security_mode = "None"
 
         let error = validate_config(&config).expect_err("重复端点应报错");
         assert!(error.to_string().contains("Server Endpoint 重复"));
+    }
+
+    fn config_with_discovery(role: &str, discovery: &str) -> AppConfig {
+        toml::from_str(&format!(
+            r#"[application]
+name = "test"
+config_version = 1
+
+[[connections]]
+id = "conn"
+protocol = "opcua"
+role = "{role}"
+enabled = true
+
+[connections.opcua]
+endpoint = "opc.tcp://127.0.0.1:4840"
+application_uri = "urn:test:a"
+namespace_uri = "urn:test:ns"
+security_policy = "None"
+security_mode = "None"
+
+{discovery}
+"#
+        ))
+        .expect("测试 TOML 解析失败")
+    }
+
+    #[test]
+    fn discovery_rejects_zero_timeout() {
+        let error = validate_config(&config_with_discovery(
+            "client",
+            "[connections.opcua.discovery]\nenabled = true\ntimeout_ms = 0",
+        ))
+        .expect_err("timeout_ms = 0 应报错");
+        assert!(error.to_string().contains("timeout_ms"));
+    }
+
+    #[test]
+    fn discovery_policy_and_mode_must_stay_consistent() {
+        let error = validate_config(&config_with_discovery(
+            "client",
+            "[connections.opcua.discovery]\nenabled = true\nsecurity_mode = \"SignAndEncrypt\"",
+        ))
+        .expect_err("None 策略不能配加密模式");
+        assert!(error.to_string().contains("模式必须为 None"));
+
+        let error = validate_config(&config_with_discovery(
+            "client",
+            "[connections.opcua.discovery]\nenabled = true\nsecurity_policy = \"Basic256Sha256\"",
+        ))
+        .expect_err("加密策略不能沿用 None 模式");
+        assert!(error.to_string().contains("模式不受支持"));
+    }
+
+    #[test]
+    fn discovery_is_client_only() {
+        let error = validate_config(&config_with_discovery(
+            "server",
+            "[connections.opcua.discovery]\nenabled = true",
+        ))
+        .expect_err("Server 角色不应启用端点发现");
+        assert!(error.to_string().contains("只用于 Client"));
+    }
+
+    #[test]
+    fn valid_discovery_pair_passes() {
+        validate_config(&config_with_discovery(
+            "client",
+            "[connections.opcua.discovery]\nenabled = true\nsecurity_policy = \"Basic256Sha256\"\nsecurity_mode = \"SignAndEncrypt\"",
+        ))
+        .expect("合法发现配置应通过校验");
+    }
+
+    #[test]
+    fn scan_rejects_oversized_cidr_and_bad_numbers() {
+        let too_wide = config_with_discovery(
+            "client",
+            r#"[connections.opcua.discovery]
+enabled = true
+
+[connections.opcua.discovery.scan]
+enabled = true
+cidr = "10.0.0.0/8"
+"#,
+        );
+        let error = validate_config(&too_wide).expect_err("过大网段应报错");
+        assert!(error.to_string().contains("20..=32"), "{error}");
+
+        let zero_port = config_with_discovery(
+            "client",
+            r#"[connections.opcua.discovery.scan]
+enabled = true
+ports = [0]
+"#,
+        );
+        let error = validate_config(&zero_port).expect_err("端口 0 应报错");
+        assert!(error.to_string().contains("不能包含 0"), "{error}");
+
+        let bad_concurrency = config_with_discovery(
+            "client",
+            r#"[connections.opcua.discovery.scan]
+enabled = true
+concurrency = 1000
+"#,
+        );
+        let error = validate_config(&bad_concurrency).expect_err("并发超限应报错");
+        assert!(error.to_string().contains("1..=256"), "{error}");
+
+        let zero_timeout = config_with_discovery(
+            "client",
+            r#"[connections.opcua.discovery.scan]
+enabled = true
+timeout_ms = 0
+"#,
+        );
+        let error = validate_config(&zero_timeout).expect_err("超时 0 应报错");
+        assert!(error.to_string().contains("timeout_ms"), "{error}");
+    }
+
+    #[test]
+    fn scan_is_client_only() {
+        let server = config_with_discovery(
+            "server",
+            r#"[connections.opcua.discovery.scan]
+enabled = true
+"#,
+        );
+        let error = validate_config(&server).expect_err("Server 角色不允许扫描");
+        assert!(error.to_string().contains("只用于 Client"), "{error}");
+    }
+
+    #[test]
+    fn valid_scan_config_passes() {
+        let client = config_with_discovery(
+            "client",
+            r#"[connections.opcua.discovery]
+enabled = true
+
+[connections.opcua.discovery.scan]
+enabled = true
+cidr = "192.168.1.0/24"
+ports = [4840]
+concurrency = 32
+timeout_ms = 500
+"#,
+        );
+        validate_config(&client).expect("合法扫描配置应通过校验");
     }
 }

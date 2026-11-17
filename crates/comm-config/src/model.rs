@@ -128,6 +128,117 @@ pub struct OpcuaConfig {
     /// 证书与用户认证；缺少该段表示匿名 + 无加密（保持旧配置可用）。
     #[serde(default)]
     pub security: Option<SecurityConfig>,
+    /// 端点发现：连接前先 GetEndpoints，按安全偏好挑选端点；缺省关闭。
+    #[serde(default)]
+    pub discovery: Option<DiscoveryConfig>,
+}
+
+/// 连接前的端点发现与选择策略。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DiscoveryConfig {
+    pub enabled: bool,
+    /// 覆盖配置的安全策略，用于"跟随服务端能力"；缺省沿用 `security_policy`。
+    pub security_policy: Option<String>,
+    /// 覆盖配置的安全模式；缺省沿用 `security_mode`。
+    pub security_mode: Option<String>,
+    /// GetEndpoints 超时（毫秒）；缺省 3s。
+    pub timeout_ms: Option<u64>,
+    /// 局域网探测发现（非标准 LDS/mDNS，按网段探端口后走 GetEndpoints）。
+    pub scan: Option<DiscoveryScanConfig>,
+}
+
+impl DiscoveryConfig {
+    /// 发现超时，默认 3s 且不允许为 0。
+    pub fn timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.timeout_ms.unwrap_or(3_000).max(1))
+    }
+}
+
+/// 局域网探测发现配置。
+///
+/// 这是“非标准但能立刻用”的发现方式：对本网段主机的 OPC UA 端口建 TCP 连接，
+/// 连通的再走 `GetEndpoints` 拿端点清单。它不需要对方支持 LDS/mDNS，
+/// 因此能发现任意厂商的 Server；代价是有扫描流量、跨网段必须显式给 cidr。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DiscoveryScanConfig {
+    pub enabled: bool,
+    /// 目标网段，形如 `192.168.1.0/24`；缺省取本机 IPv4 所在 /24。
+    pub cidr: Option<String>,
+    /// 探测端口，缺省 `[4840, 4841]`。
+    pub ports: Option<Vec<u16>>,
+    /// 并发建连数，缺省 64，允许 1..=256。
+    pub concurrency: Option<usize>,
+    /// 单主机建连超时（毫秒），缺省 300。
+    pub timeout_ms: Option<u64>,
+}
+
+impl DiscoveryScanConfig {
+    /// 探测端口；空列表视为缺省。
+    pub fn ports(&self) -> Vec<u16> {
+        self.ports
+            .clone()
+            .filter(|ports| !ports.is_empty())
+            .unwrap_or_else(|| vec![4840, 4841])
+    }
+
+    /// 并发建连数，钳在 1..=256，避免误配打爆句柄。
+    pub fn concurrency(&self) -> usize {
+        self.concurrency.unwrap_or(64).clamp(1, 256)
+    }
+
+    /// 单主机建连超时，最小 1ms。
+    pub fn timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.timeout_ms.unwrap_or(300).max(1))
+    }
+}
+
+/// 解析 IPv4 网段 `a.b.c.d/n`，返回该网段内全部主机地址（不含网络/广播地址）。
+///
+/// 只支持 IPv4，前缀长度 20..=32：再大的网段会把扫描变成 6 万次建连，
+/// 不属于“局域网调试”的合理范围。
+pub fn cidr_hosts(cidr: &str) -> Result<Vec<std::net::Ipv4Addr>, String> {
+    use std::net::Ipv4Addr;
+
+    let (addr, prefix) = cidr
+        .split_once('/')
+        .ok_or_else(|| format!("网段必须形如 a.b.c.d/n: {cidr}"))?;
+    let addr: Ipv4Addr = addr
+        .parse()
+        .map_err(|_| format!("网段地址不是合法 IPv4: {addr}"))?;
+    let prefix: u32 = prefix
+        .parse()
+        .map_err(|_| format!("网段前缀长度不是数字: {cidr}"))?;
+
+    if !(20..=32).contains(&prefix) {
+        return Err(format!(
+            "网段前缀必须为 20..=32（最大 4096 台主机）: {cidr}"
+        ));
+    }
+
+    let mask = if prefix == 32 {
+        u32::MAX
+    } else {
+        u32::MAX << (32 - prefix)
+    };
+    let network = u32::from(addr) & mask;
+    let broadcast = network | !mask;
+
+    // /32 只有一个地址，此时 network == broadcast，不能按“排除网络/广播”处理。
+    if prefix == 32 {
+        return Ok(vec![addr]);
+    }
+
+    let mut hosts = Vec::new();
+    for raw in network..=broadcast {
+        if raw == network || raw == broadcast {
+            continue;
+        }
+        hosts.push(Ipv4Addr::from(raw));
+    }
+
+    Ok(hosts)
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -177,6 +288,13 @@ pub struct ReliabilityConfig {
     /// 连续心跳失败达到该次数即判定连接丢失。
     #[serde(default = "default_max_heartbeat_failures")]
     pub max_heartbeat_failures: u32,
+    /// 陈旧判定时效：超过该时长没有新值即降级为 Uncertain；缺省 10s。
+    #[serde(default = "default_stale_after_ms")]
+    pub stale_after_ms: u64,
+}
+
+fn default_stale_after_ms() -> u64 {
+    10_000
 }
 
 fn default_connect_timeout_ms() -> u64 {
@@ -272,6 +390,7 @@ mod tests {
             subscription: None,
             reliability: None,
             security: None,
+            discovery: None,
         }
     }
 
@@ -322,5 +441,50 @@ mod tests {
             app.enabled_opcua_by_id(OpcuaRole::Client, "missing")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn cidr_hosts_expands_slash24() {
+        let hosts = cidr_hosts("192.168.1.0/24").expect("合法网段");
+        assert_eq!(hosts.len(), 254);
+        assert_eq!(hosts.first().copied(), Some("192.168.1.1".parse().unwrap()));
+        assert_eq!(
+            hosts.last().copied(),
+            Some("192.168.1.254".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn cidr_hosts_supports_single_host() {
+        let hosts = cidr_hosts("127.0.0.1/32").expect("单地址网段");
+        assert_eq!(
+            hosts,
+            vec!["127.0.0.1".parse::<std::net::Ipv4Addr>().unwrap()]
+        );
+    }
+
+    #[test]
+    fn cidr_hosts_rejects_bad_input() {
+        assert!(cidr_hosts("192.168.1.0").is_err());
+        assert!(cidr_hosts("192.168.1.0/8").is_err());
+        assert!(cidr_hosts("not-an-ip/24").is_err());
+        assert!(cidr_hosts("192.168.1.0/abc").is_err());
+    }
+
+    #[test]
+    fn scan_config_defaults_are_applied() {
+        let scan = DiscoveryScanConfig::default();
+        assert_eq!(scan.ports(), vec![4840, 4841]);
+        assert_eq!(scan.concurrency(), 64);
+        assert_eq!(scan.timeout().as_millis(), 300);
+
+        let tuned = DiscoveryScanConfig {
+            ports: Some(vec![4840]),
+            concurrency: Some(1000),
+            timeout_ms: Some(0),
+            ..DiscoveryScanConfig::default()
+        };
+        assert_eq!(tuned.concurrency(), 256, "并发上限钳到 256");
+        assert_eq!(tuned.timeout().as_millis(), 1, "0ms 至少 1ms");
     }
 }

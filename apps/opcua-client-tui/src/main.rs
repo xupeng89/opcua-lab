@@ -68,6 +68,12 @@ fn main() -> Result<()> {
             reliability,
             None,
             security,
+            opcua.discovery.clone(),
+            opcua
+                .discovery
+                .as_ref()
+                .and_then(|discovery| discovery.scan.clone())
+                .filter(|scan| scan.enabled),
         ),
     )
 }

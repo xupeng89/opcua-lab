@@ -76,6 +76,16 @@ impl PointDataSource {
 
                 ua::Variant::scalar(s)
             }
+            PointValue::DoubleArray(values) => {
+                let items = values.into_iter().map(ua::Double::new).collect::<Vec<_>>();
+
+                ua::Variant::array(ua::Array::from_slice(&items))
+            }
+            PointValue::Int32Array(values) => {
+                let items = values.into_iter().map(ua::Int32::new).collect::<Vec<_>>();
+
+                ua::Variant::array(ua::Array::from_slice(&items))
+            }
         };
 
         Ok(variant)
@@ -122,6 +132,24 @@ impl PointDataSource {
                     .ok_or_else(|| Self::error(ua::StatusCode::BADINVALIDARGUMENT))?;
 
                 Ok(PointValue::String(value.to_owned()))
+            }
+
+            PointValue::DoubleArray(_) => {
+                let values = variant.to_array::<ua::Double>().ok_or_else(mismatch)?;
+                let numbers = values.iter().map(|v| v.value()).collect::<Vec<f64>>();
+
+                if numbers.iter().any(|value| !value.is_finite()) {
+                    return Err(Self::error(ua::StatusCode::BADOUTOFRANGE));
+                }
+
+                Ok(PointValue::DoubleArray(numbers))
+            }
+
+            PointValue::Int32Array(_) => {
+                let values = variant.to_array::<ua::Int32>().ok_or_else(mismatch)?;
+                Ok(PointValue::Int32Array(
+                    values.iter().map(|v| v.value()).collect::<Vec<i32>>(),
+                ))
             }
         }
     }

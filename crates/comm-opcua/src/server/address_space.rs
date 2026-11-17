@@ -187,28 +187,42 @@ pub(crate) fn configure_server(
 
         let display_name = ua::LocalizedText::new("zh-CN", &point.display_name)?;
         let point_node_id = ua::NodeId::string(ns, &point.id);
+        let value_rank = point
+            .data_type
+            .value_rank()
+            .expect("结构体已在配置层展开，不会注册为变量节点");
 
-        server.add_data_source_variable_node(
-            VariableNode {
-                requested_new_node_id: Some(point_node_id.clone()),
-                parent_node_id: parent.clone(),
-                reference_type_id: ua::NodeId::ns0(UA_NS0ID_HASCOMPONENT),
-                browse_name: ua::QualifiedName::new(ns, &point.browse_name),
-                type_definition: ua::NodeId::ns0(UA_NS0ID_BASEDATAVARIABLETYPE),
-                attributes: ua::VariableAttributes::default()
-                    .with_data_type(&point_ua_data_type(point.data_type))
-                    .with_access_level(&access)
-                    .with_display_name(&display_name)
-                    .with_value_rank(-1),
-            },
-            PointDataSource {
-                point_id: point.id.clone(),
-                node_id: point_node_id.clone(),
-                store: point_store.clone(),
-                writable: matches!(point.access, PointAccess::ReadWrite),
-                write_stats: write_stats.clone(),
-            },
-        )?;
+        // ValueRank = 1 时必须给出 1 个 ArrayDimensions（0 表示维度未知），
+        // 否则 open62541 在写 ArrayDimensions 属性时返回 BadTypeMismatch。
+        let mut attributes = ua::VariableAttributes::default()
+            .with_data_type(&point_ua_data_type(point.data_type))
+            .with_access_level(&access)
+            .with_display_name(&display_name)
+            .with_value_rank(value_rank);
+
+        if value_rank == 1 {
+            attributes = attributes.with_array_dimensions(&[0]);
+        }
+
+        server
+            .add_data_source_variable_node(
+                VariableNode {
+                    requested_new_node_id: Some(point_node_id.clone()),
+                    parent_node_id: parent.clone(),
+                    reference_type_id: ua::NodeId::ns0(UA_NS0ID_HASCOMPONENT),
+                    browse_name: ua::QualifiedName::new(ns, &point.browse_name),
+                    type_definition: ua::NodeId::ns0(UA_NS0ID_BASEDATAVARIABLETYPE),
+                    attributes,
+                },
+                PointDataSource {
+                    point_id: point.id.clone(),
+                    node_id: point_node_id.clone(),
+                    store: point_store.clone(),
+                    writable: matches!(point.access, PointAccess::ReadWrite),
+                    write_stats: write_stats.clone(),
+                },
+            )
+            .with_context(|| format!("注册点位 {} 的变量节点失败", point.id))?;
 
         if let Some(authorization) = &authorization {
             authorization.register_point(point_node_id, point);

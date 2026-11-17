@@ -1,6 +1,6 @@
 use crate::{
     input::{Command, handle_key},
-    state::{App, ServerMetrics},
+    state::{App, LiveValue, ServerMetrics},
     terminal::TerminalGuard,
     tree::flatten,
     view::draw,
@@ -8,11 +8,12 @@ use crate::{
 use anyhow::Result;
 use comm_core::PointQuality;
 use comm_opcua::{
-    EXTERNAL_WRITES_NODE_ID, POINT_COUNT_NODE_ID, SIMULATION_UPDATES_NODE_ID, UPTIME_NODE_ID,
-    WRITE_REJECTS_NODE_ID,
+    DiscoveryConfig, DiscoveryScanConfig, EXTERNAL_WRITES_NODE_ID, POINT_COUNT_NODE_ID,
+    SIMULATION_UPDATES_NODE_ID, UPTIME_NODE_ID, WRITE_REJECTS_NODE_ID,
     client_api::{
-        PointUpdate, SubscriptionOptions, SubscriptionSession, browse_objects, browse_tree,
-        connect_checked, read_typed_value, read_values, resolve_namespace, write_typed_value,
+        PointUpdate, ScanReport, SubscriptionOptions, SubscriptionSession, browse_objects,
+        browse_tree, connect_with_discovery, read_typed_value, read_values, resolve_namespace,
+        scan_lan, scan_target_cidr, unavailable_updates, write_typed_value,
     },
     reliability::{ConnectionStateMachine, ReliabilitySettings, RetryPolicy},
     security::SecuritySettings,
@@ -35,6 +36,21 @@ async fn next_server_log(
         Some(receiver) => receiver.recv().await,
         None => std::future::pending().await,
     }
+}
+
+/// 链路中断时的统一降级：已订阅点位全部置 Bad，并清空订阅统计。
+///
+/// 断线后服务端不再推送，不主动降级就会把断线前的 Good 值当实时值继续展示。
+fn handle_disconnect(app: &mut App, points: &[(String, ua::NodeId)], reason: impl Into<String>) {
+    let reason = reason.into();
+    for update in unavailable_updates(points) {
+        app.values.insert(
+            update.point_id.clone(),
+            LiveValue::new(update.value, update.quality),
+        );
+    }
+    app.subscription = None;
+    app.log(format!("{reason}；已订阅点位统一置 Bad"));
 }
 
 async fn connect(
@@ -129,6 +145,9 @@ async fn session(
     settings: ReliabilitySettings,
     server_logs: &mut Option<&mut mpsc::UnboundedReceiver<String>>,
     quit: &mut mpsc::UnboundedReceiver<()>,
+    scan: Option<&DiscoveryScanConfig>,
+    scan_tx: &mpsc::UnboundedSender<ScanOutcome>,
+    scan_rx: &mut mpsc::UnboundedReceiver<ScanOutcome>,
 ) -> Result<()> {
     let (points, ns) = connect(namespace, client, app).await?;
     app.connected = true;
@@ -146,6 +165,7 @@ async fn session(
     // Drop 时自动取消全部监控项任务并删除订阅，重连不会遗留旧任务。
     let mut subscription =
         SubscriptionSession::start(client, &points, tx, subscription_options).await?;
+    app.subscription = Some(subscription.snapshot());
 
     let mut heartbeat = tokio::time::interval(settings.heartbeat_interval);
     // interval ticks immediately on its first poll; skip that synthetic first tick.
@@ -157,6 +177,7 @@ async fn session(
             .terminal
             .draw(|frame| draw(frame, app, endpoint, role))?;
         tokio::select! {
+            scan_result = scan_rx.recv() => apply_scan(app, scan_result),
             _ = quit.recv() => {
                 // 窗口关闭/进程被终止：先返回，外层会执行 CloseSession。
                 app.quit = true;
@@ -186,6 +207,21 @@ async fn session(
                                 Err(_) => app.log(format!("Read {name} timed out")),
                             }
                         }
+                        Command::Scan => {
+                            if app.scan_in_progress {
+                                app.log("Discovery scan already running");
+                            } else if let Some(config) = scan {
+                                start_scan(app, config, scan_tx);
+                            } else {
+                                app.log("Discovery scan disabled: 配置 discovery.scan.enabled = true 后重试");
+                            }
+                        }
+                        Command::Switch(endpoint) => {
+                            app.log(format!("Switch to discovered server: {endpoint}"));
+                            app.switch_endpoint = Some(endpoint);
+                            // 返回外层：断开当前会话，下一轮按新端点重连。
+                            return Ok(());
+                        }
                         Command::Write(name, id, value) => {
                             match tokio::time::timeout(settings.heartbeat_timeout, write_typed_value(client, &id, &value)).await {
                                 Ok(Ok(())) => app.log(format!("Write requested: {name} = {value}")),
@@ -205,6 +241,7 @@ async fn session(
                 }
             }
             ended = subscription.join_next() => {
+                handle_disconnect(app, &points, format!("监控项任务结束: {ended:?}"));
                 return Err(anyhow::anyhow!("监控项任务结束: {ended:?}"));
             }
             update = updates.recv() => {
@@ -218,7 +255,10 @@ async fn session(
                             app.log(format!("{point} 无值; quality={quality:?}", point = update.point_id));
                         }
                     }
-                    None => return Err(anyhow::anyhow!("Subscription event channel closed")),
+                    None => {
+                        handle_disconnect(app, &points, "订阅事件通道关闭");
+                        return Err(anyhow::anyhow!("Subscription event channel closed"));
+                    }
                 }
             }
             _ = heartbeat.tick() => {
@@ -251,6 +291,11 @@ async fn session(
                 }
 
                 if failures >= settings.max_heartbeat_failures {
+                    handle_disconnect(
+                        app,
+                        &points,
+                        format!("心跳连续失败 {failures} 次"),
+                    );
                     return Err(anyhow::anyhow!("Heartbeat lost after {failures} consecutive failures"));
                 }
 
@@ -266,6 +311,8 @@ async fn session(
                 {
                     app.server_metrics = Some(metrics);
                 }
+                // 订阅统计随心跳刷新即可；再高的刷新率对排障没有增益。
+                app.subscription = Some(subscription.snapshot());
             }
             _ = tokio::time::sleep(Duration::from_millis(500)) => {}
         }
@@ -273,6 +320,72 @@ async fn session(
 }
 
 // 与 session 相同：参数由调用方直接提供，无中间结构体收益。
+#[allow(clippy::too_many_arguments)]
+/// 扫描后台任务回传的结果：失败也带可读原因，直接进日志。
+type ScanOutcome = std::result::Result<ScanReport, String>;
+
+/// 把一次扫描结果落到状态与日志；session 与重连等待期共用。
+fn apply_scan(app: &mut App, outcome: Option<ScanOutcome>) {
+    app.scan_in_progress = false;
+    match outcome {
+        Some(Ok(report)) => {
+            app.scan_error = None;
+            app.log(report.summary());
+            for server in &report.servers {
+                app.log(format!("  {}", server.summary()));
+            }
+            if report.servers.is_empty() {
+                app.log("  no OPC UA server found on scanned ports");
+                app.discovery_focus = false;
+            } else {
+                // 出结果就直接把焦点交给发现列表：↑/↓ 选，Enter 连。
+                app.discovery_focus = true;
+                app.discovery_selected = 0;
+                app.log("  ↑/↓ 选择 · Enter 连接 · Esc 返回节点树");
+            }
+            app.scan_report = Some(report);
+        }
+        Some(Err(error)) => {
+            app.scan_error = Some(error.clone());
+            app.log(format!("Discovery scan failed: {error}"));
+        }
+        None => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+/// 触发一次后台扫描：置进行中、写日志，结果经通道回主循环。
+fn start_scan(app: &mut App, config: &DiscoveryScanConfig, tx: &mpsc::UnboundedSender<ScanOutcome>) {
+    // 先同步解析网段：推导失败要在界面上讲清原因，而不是只留一行异步错误。
+    let target = match scan_target_cidr(config) {
+        Ok((cidr, hosts)) => {
+            let ports = config
+                .ports()
+                .iter()
+                .map(u16::to_string)
+                .collect::<Vec<_>>()
+                .join("/");
+            format!("{cidr}:{ports} ({} hosts)", hosts.len())
+        }
+        Err(error) => {
+            app.scan_in_progress = false;
+            app.scan_error = Some(format!("{error:#}"));
+            app.log(format!("Discovery scan failed: {error:#}"));
+            return;
+        }
+    };
+
+    app.scan_in_progress = true;
+    app.scan_error = None;
+    app.log(format!("Discovery scanning {target} ..."));
+    let config = config.clone();
+    let tx = tx.clone();
+    tokio::task::spawn_local(async move {
+        let result = scan_lan(&config).await.map_err(|error| format!("{error:#}"));
+        let _ = tx.send(result);
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
     endpoint: &str,
@@ -285,9 +398,18 @@ pub async fn run(
     settings: ReliabilitySettings,
     mut server_logs: Option<&mut mpsc::UnboundedReceiver<String>>,
     security: SecuritySettings,
+    discovery: Option<DiscoveryConfig>,
+    scan: Option<DiscoveryScanConfig>,
 ) -> Result<()> {
+    // 扫描任务独立于连接生命周期：断线等待期也能收到结果。
+    let (scan_tx, mut scan_rx) = mpsc::unbounded_channel::<ScanOutcome>();
+    // 端点可变：发现列表里按 Enter 会切换目标，改动只影响后续重连。
+    let mut active_endpoint = endpoint.to_owned();
     let policy = RetryPolicy::default();
     let mut connection = ConnectionStateMachine::new();
+    // 陈旧阈值来自配置的 reliability.stale_after_ms，展示与降级用同一份策略。
+    app.freshness = settings.stale_after;
+
 
     // 关闭终端窗口会给进程发 SIGHUP，默认动作是直接终止，来不及 CloseSession。
     // 这里接管信号，走正常退出流程，避免服务端留下长达 20 分钟的幽灵会话。
@@ -315,36 +437,54 @@ pub async fn run(
     });
 
     while !app.quit {
+        if let Some(target) = app.switch_endpoint.take() {
+            app.log(format!("Switch endpoint: {active_endpoint} → {target}"));
+            active_endpoint = target;
+        }
         connection.begin_connect();
         let attempt = connection.snapshot().attempt;
         app.attempt = attempt;
         app.connected = false;
         app.client_sessions = None;
         app.server_metrics = None;
+        app.subscription = None;
         app.status = format!("Connecting (attempt {attempt})");
         terminal
             .terminal
-            .draw(|frame| draw(frame, app, endpoint, role))?;
-        app.log(format!("Connection attempt {attempt}: {endpoint}"));
+            .draw(|frame| draw(frame, app, &active_endpoint, role))?;
+        app.log(format!("Connection attempt {attempt}: {active_endpoint}"));
 
         let connected = tokio::time::timeout(
             settings.connect_timeout,
-            connect_checked(endpoint, settings.probe_timeout, &security),
+            connect_with_discovery(
+                endpoint,
+                settings.probe_timeout,
+                &security,
+                discovery.as_ref(),
+            ),
         )
         .await;
 
         let retry_delay = match connected {
-            Ok(Ok(client)) => {
+            Ok(Ok((client, discovered))) => {
                 connection.connected();
+                if let Some(info) = &discovered {
+                    app.log(format!(
+                        "Endpoint selected: {} / {} / {}",
+                        info.endpoint_url,
+                        info.policy_name(),
+                        info.security_mode
+                    ));
+                }
                 app.log("Endpoint probe succeeded");
                 // 发现与订阅可能耗时数秒；传输层已连通，先更新连接状态与颜色。
                 app.connected = true;
                 app.status = "Connected (discovering)".into();
                 terminal
                     .terminal
-                    .draw(|frame| draw(frame, app, endpoint, role))?;
+                    .draw(|frame| draw(frame, app, &active_endpoint, role))?;
                 let result = session(
-                    endpoint,
+                    &active_endpoint,
                     namespace,
                     role,
                     &client,
@@ -356,6 +496,9 @@ pub async fn run(
                     settings,
                     &mut server_logs,
                     &mut quit,
+                    scan.as_ref(),
+                    &scan_tx,
+                    &mut scan_rx,
                 )
                 .await;
                 client.disconnect().await;
@@ -414,10 +557,11 @@ pub async fn run(
         loop {
             terminal
                 .terminal
-                .draw(|frame| draw(frame, app, endpoint, role))?;
+                .draw(|frame| draw(frame, app, &active_endpoint, role))?;
             tokio::select! {
                 _ = &mut retry => break,
-                _ = quit.recv() => { app.quit = true; break; }
+                scan_result = scan_rx.recv() => apply_scan(app, scan_result),
+            _ = quit.recv() => { app.quit = true; break; }
                 line = next_server_log(&mut server_logs) => {
                     if let Some(line) = line {
                         app.log(format!("[server] {line}"));

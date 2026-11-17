@@ -13,6 +13,10 @@ pub enum PointValue {
     Int64(i64),
     Double(f64),
     String(String),
+    /// Double 数组；对应 UA 的 ValueRank = 1 变量。
+    DoubleArray(Vec<f64>),
+    /// Int32 数组；对应 UA 的 ValueRank = 1 变量。
+    Int32Array(Vec<i32>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

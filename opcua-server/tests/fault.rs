@@ -86,6 +86,7 @@ fn managed_connection(endpoint: &str, id: &str) -> ManagedConnection {
         subscription: Default::default(),
         reliability: ReliabilitySettings::default(),
         security: SecuritySettings::default(),
+        discovery: None,
     }
 }
 
@@ -96,6 +97,7 @@ const FAST_RELIABILITY: ReliabilitySettings = ReliabilitySettings {
     heartbeat_interval: Duration::from_millis(200),
     heartbeat_timeout: Duration::from_millis(100),
     max_heartbeat_failures: 2,
+    stale_after: comm_core::FreshnessPolicy::DEFAULT,
 };
 
 /// 只监听不回应：TCP 能连上，但 OPC UA 请求永远等不到响应。

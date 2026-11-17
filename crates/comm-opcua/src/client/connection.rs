@@ -1,8 +1,10 @@
 //! 连接建立与命名空间解析。
 
 use anyhow::{Context, Result};
+use comm_config::DiscoveryConfig;
 use open62541::{AsyncClient, ClientBuilder, DataType as _, ua};
 
+use crate::client::discovery::{EndpointInfo, resolve_endpoint};
 use crate::security::SecuritySettings;
 
 /// 连接及可用性检查：创建 Client 后读取标准 NamespaceArray 节点。
@@ -19,6 +21,25 @@ pub async fn connect_checked(
     let node = ua::NodeId::numeric(0, 2255);
     tokio::time::timeout(timeout, client.read_value(&node)).await??;
     Ok(client)
+}
+
+/// 启用端点发现时先协商端点，再走同一套建连检查。
+///
+/// 发现失败不静默退回直连：配错策略时应该立刻看到服务端公布了哪些端点，
+/// 而不是在安全握手阶段收到一条难以定位的 SecurityPolicyRejected。
+pub async fn connect_with_discovery(
+    endpoint: &str,
+    timeout: std::time::Duration,
+    security: &SecuritySettings,
+    discovery: Option<&DiscoveryConfig>,
+) -> Result<(AsyncClient, Option<EndpointInfo>)> {
+    let Some(discovery) = discovery.filter(|config| config.enabled) else {
+        return Ok((connect_checked(endpoint, timeout, security).await?, None));
+    };
+
+    let resolved = resolve_endpoint(endpoint, discovery.timeout(), security, discovery).await?;
+    let client = connect_checked(&resolved.endpoint, timeout, &resolved.security).await?;
+    Ok((client, Some(resolved.info)))
 }
 
 fn build_secure_client(endpoint: &str, security: &SecuritySettings) -> Result<AsyncClient> {

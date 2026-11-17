@@ -21,7 +21,7 @@ pub enum SecurityPolicy {
 }
 
 impl SecurityPolicy {
-    fn parse(value: &str) -> Result<Self> {
+    pub fn parse(value: &str) -> Result<Self> {
         let parsed = match value.trim().to_ascii_lowercase().as_str() {
             "none" => Self::None,
             "basic256sha256" => Self::Basic256Sha256,
@@ -57,7 +57,7 @@ pub enum SecurityMode {
 }
 
 impl SecurityMode {
-    fn parse(value: &str) -> Result<Self> {
+    pub fn parse(value: &str) -> Result<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "none" => Ok(Self::None),
             "sign" => Ok(Self::Sign),
@@ -341,6 +341,7 @@ mod tests {
             subscription: None,
             reliability: None,
             security,
+            discovery: None,
         }
     }
 

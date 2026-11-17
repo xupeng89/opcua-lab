@@ -79,12 +79,12 @@ fn metrics(app: &App, now: Instant) -> Metrics {
 
     for value in app.values.values() {
         metrics.live += 1;
-        match value.quality {
+        match value.reported_quality(now, app.freshness) {
             PointQuality::Good => metrics.good += 1,
             PointQuality::Uncertain => metrics.uncertain += 1,
             PointQuality::Bad => metrics.bad += 1,
         }
-        if value.is_stale(now) {
+        if value.is_stale(now, app.freshness) {
             metrics.stale += 1;
         }
         if metrics
@@ -105,7 +105,7 @@ fn metrics_line(app: &App, now: Instant) -> String {
         .map(|updated| format!("{:.1}s ago", now.duration_since(updated).as_secs_f32()))
         .unwrap_or_else(|| "-".into());
     format!(
-        "Metrics  |  Points {}  Live {}  |  G {} U {} B {}  |  Stale {}  |  Last update {}  |  Reconnects {}",
+        "Metrics  |  Points {}  Live {}  |  G {} U {} B {}  |  Stale {}  |  Last update {}  |  Reconnects {}{}",
         metrics.points,
         metrics.live,
         metrics.good,
@@ -113,7 +113,29 @@ fn metrics_line(app: &App, now: Instant) -> String {
         metrics.bad,
         metrics.stale,
         last_update,
-        app.attempt.saturating_sub(1)
+        app.attempt.saturating_sub(1),
+        subscription_line(app),
+    )
+}
+
+/// 订阅侧统计。服务端队列的丢弃量客户端不可见，这里只报本端真实收到的通知。
+fn subscription_line(app: &App) -> String {
+    let Some(snapshot) = app.subscription else {
+        return String::new();
+    };
+    let last = snapshot
+        .last_notification
+        .and_then(|time| std::time::SystemTime::now().duration_since(time).ok())
+        .map(|elapsed| format!("{:.1}s ago", elapsed.as_secs_f32()))
+        .unwrap_or_else(|| "-".into());
+
+    format!(
+        "  |  Sub {}  Notif {}  Bad {}  Pub {}ms  Last notif {}",
+        snapshot.monitored_items,
+        snapshot.notifications,
+        snapshot.bad_notifications,
+        snapshot.publishing_interval.as_millis(),
+        last,
     )
 }
 
@@ -130,8 +152,8 @@ fn server_metrics_line(metrics: &ServerMetrics) -> String {
 
 fn point_row(app: &App, entry: &Entry, now: Instant) -> Row<'static> {
     let live = app.values.get(&entry.name);
-    let quality = live.map(|v| v.quality);
-    let stale = live.is_some_and(|v| v.is_stale(now));
+    let quality = live.map(|v| v.reported_quality(now, app.freshness));
+    let stale = live.is_some_and(|v| v.is_stale(now, app.freshness));
     let value = live
         .and_then(|v| v.value.clone())
         .unwrap_or_else(|| "--".into());
@@ -164,9 +186,25 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
         .unwrap_or_default();
     let now = Instant::now();
     let area = frame.area();
+    // 发现面板只在扫描中/有结果/有错误时出现：空闲时高度 0，不占常驻空间。
+    let discovery_servers = app
+        .scan_report
+        .as_ref()
+        .map(|report| report.servers.len().min(6))
+        .unwrap_or(0);
+    let discovery_height: u16 = if app.scan_in_progress || app.scan_error.is_some() {
+        // 边框 2 + 单行状态/错误。
+        3
+    } else if app.scan_report.is_some() {
+        // 边框 2 + 摘要 1 + 服务器行 + 未发现时的兜底提示行。
+        3 + discovery_servers as u16 + u16::from(discovery_servers == 0)
+    } else {
+        0
+    };
     let header_height = 4 + peers.len() as u16 + u16::from(app.server_metrics.is_some());
     let vertical = Layout::vertical([
         Constraint::Length(header_height),
+        Constraint::Length(discovery_height),
         Constraint::Min(8),
         Constraint::Length(8),
         Constraint::Length(3),
@@ -214,12 +252,69 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
             .title(" Connections "),
     );
     frame.render_widget(header, vertical[0]);
+
+    // 发现面板：独立边框，扫描中/有结果/有错误时才出现（d 触发）。
+    if discovery_height > 0 {
+        let border = Style::default().fg(if app.discovery_focus {
+            Color::Cyan
+        } else {
+            Color::DarkGray
+        });
+        let title = if app.discovery_focus {
+            " Discovery  ↑/↓ 选 · Enter 连 · Esc 返回 "
+        } else {
+            " Discovery  Tab 进入列表 "
+        };
+        let mut lines = Vec::new();
+        if app.scan_in_progress {
+            lines.push(Line::styled(
+                "扫描中 ...",
+                Style::default().fg(Color::Yellow),
+            ));
+        } else if let Some(error) = &app.scan_error {
+            lines.push(Line::styled(
+                format!("扫描失败: {error}"),
+                Style::default().fg(Color::Red),
+            ));
+        } else if let Some(report) = &app.scan_report {
+            lines.push(Line::styled(
+                report.summary(),
+                Style::default().fg(Color::DarkGray),
+            ));
+            for (index, server) in report.servers.iter().take(6).enumerate() {
+                let selected = app.discovery_focus && index == app.discovery_selected;
+                let marker = if selected { "▶ " } else { "  " };
+                let style = if selected {
+                    Style::default().fg(Color::Black).bg(Color::Cyan)
+                } else {
+                    Style::default().fg(Color::DarkGray)
+                };
+                lines.push(Line::styled(format!("{marker}{}", server.summary()), style));
+            }
+            if discovery_servers == 0 {
+                lines.push(Line::styled(
+                    "  未发现服务器：检查网段/端口，或目标的 4840/8840 未监听",
+                    Style::default().fg(Color::DarkGray),
+                ));
+            }
+        }
+        frame.render_widget(
+            Paragraph::new(lines).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(border)
+                    .title(title),
+            ),
+            vertical[1],
+        );
+    }
+
     let columns = Layout::horizontal([
         Constraint::Percentage(32),
         Constraint::Percentage(36),
         Constraint::Percentage(32),
     ])
-    .split(vertical[1]);
+    .split(vertical[2]);
     let list_height = usize::from(columns[0].height.saturating_sub(2));
     let (list_start, list_end) = visible_window(app.visible.len(), app.selected, list_height);
     let items: Vec<ListItem> = app.visible[list_start..list_end]
@@ -345,7 +440,7 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
         Paragraph::new(log)
             .block(Block::default().borders(Borders::ALL).title(" Events "))
             .wrap(Wrap { trim: false }),
-        vertical[2],
+        vertical[3],
     );
     let help = match (&app.pending_write, &app.input) {
         (Some(pending), _) => format!(
@@ -361,12 +456,16 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
             format!("Write value: {text}█   [Enter] next [Esc] cancel")
         }
         (None, None) => {
-            "↑↓/jk select | Enter fold | PgUp/PgDn | / filter | r read | w write | q quit".into()
+            if app.discovery_focus {
+                "↑↓/jk 选服务器 | Enter 连接 | Esc/Tab 回节点树 | d 重新扫描 | q quit".into()
+            } else {
+                "↑↓/jk select | Enter fold | Tab 发现列表 | d 扫描局域网 | / filter | r read | w write | q quit".into()
+            }
         }
     };
     frame.render_widget(
         Paragraph::new(help).block(Block::default().borders(Borders::ALL).title(" Controls ")),
-        vertical[3],
+        vertical[4],
     );
 }
 
@@ -490,4 +589,83 @@ mod tests {
             .draw(|frame| draw(frame, &app, "opc.tcp://127.0.0.1:0", "CLIENT"))
             .unwrap();
     }
+
+    fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
+        let buffer = terminal.backend().buffer();
+        let mut text = String::new();
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                if let Some(cell) = buffer.cell((x, y)) {
+                    text.push_str(cell.symbol());
+                }
+            }
+            text.push('\n');
+        }
+        text
+    }
+
+    #[test]
+    fn discovery_panel_stays_hidden_until_scan() {
+        // 空闲时发现面板高度为 0，不占常驻空间；按 d 之后才出现。
+        let app = App::new();
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &app, "opc.tcp://127.0.0.1:0", "CLIENT"))
+            .unwrap();
+        let text = buffer_text(&terminal);
+        assert!(!text.contains("Discovery"), "空闲时不应有发现面板: {text}");
+    }
+
+    #[test]
+    fn failed_scan_reason_is_shown_in_header() {
+        // 网段推导失败时必须显示原因，避免只有一行日志、头部仍写“未扫描”。
+        let mut app = App::new();
+        app.scan_error = Some("网段地址不是合法 IPv4: 172.17.2".into());
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &app, "opc.tcp://127.0.0.1:0", "CLIENT"))
+            .unwrap();
+        let compact: String = buffer_text(&terminal).split_whitespace().collect();
+        assert!(compact.contains("扫描失败"), "失败原因应出现在发现面板");
+    }
+
+    #[test]
+    fn discovery_list_renders_selection_and_key_hint() {
+        use comm_opcua::client_api::{DiscoveredServer, ScanReport};
+        use std::net::SocketAddr;
+        use std::time::Duration;
+
+        let mut app = App::new();
+        app.scan_report = Some(ScanReport {
+            cidr: "192.168.1.0/24".into(),
+            ports: vec![8840],
+            hosts_scanned: 254,
+            elapsed: Duration::from_millis(900),
+            servers: ["opc.tcp://192.168.1.10:8840", "opc.tcp://192.168.1.11:8840"]
+                .into_iter()
+                .map(|endpoint| DiscoveredServer {
+                    endpoint: endpoint.into(),
+                    address: "192.168.1.10:8840".parse::<SocketAddr>().unwrap(),
+                    rtt: Duration::from_millis(3),
+                    endpoints: Vec::new(),
+                })
+                .collect(),
+        });
+        app.discovery_focus = true;
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &app, "opc.tcp://127.0.0.1:0", "CLIENT"))
+            .unwrap();
+        let text = buffer_text(&terminal);
+
+        // 宽字符占两格，去掉空白后再断言，避免受终端列宽影响。
+        let compact: String = text.split_whitespace().collect();
+        assert!(text.contains("Discovery"), "面板标题应可见: {text}");
+        assert!(text.contains("▶"), "选中标记应可见: {text}");
+        assert!(compact.contains("Enter连"), "按键提示应可见: {text}");
+        assert!(compact.contains("Esc返回"), "Esc 提示应可见: {text}");
+    }
+
 }
