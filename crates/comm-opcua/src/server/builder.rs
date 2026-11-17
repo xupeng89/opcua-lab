@@ -10,7 +10,7 @@ use anyhow::{Context, Result};
 use comm_config::{OpcuaConnections, PointsConfig};
 use comm_core::PointStore;
 use open62541::{DEFAULT_PORT_NUMBER, Server, ServerBuilder, ServerRunner};
-use std::sync::Arc;
+use std::{net::IpAddr, sync::Arc};
 
 use super::address_space::{ServerRuntime, configure_server};
 
@@ -73,6 +73,36 @@ pub(crate) fn build_server(
 
     Ok(builder.build())
 }
+/// 绑定前的端口预检：能 bind 就说明没有别的进程在监听，随即释放交给 open62541。
+fn ensure_endpoint_free(endpoint: &str) -> Result<()> {
+    use std::net::{SocketAddr, TcpListener};
+
+    let body = endpoint
+        .trim()
+        .strip_prefix("opc.tcp://")
+        .with_context(|| format!("端点必须以 opc.tcp:// 开头: {endpoint}"))?;
+    let (host, port) = body
+        .rsplit_once(':')
+        .with_context(|| format!("端点缺少端口: {endpoint}"))?;
+    let address = host
+        .trim_matches(['[', ']'])
+        .parse::<IpAddr>()
+        .with_context(|| format!("端点主机必须是 IP 字面量: {endpoint}"))?;
+    let port = port
+        .parse::<u16>()
+        .with_context(|| format!("端点端口非法: {endpoint}"))?;
+
+    match TcpListener::bind(SocketAddr::new(address, port)) {
+        Ok(listener) => {
+            drop(listener);
+            Ok(())
+        }
+        Err(err) => anyhow::bail!(
+            "端点 {endpoint} 已有进程在监听（{err}）。请先用 lsof -nP -iTCP:{port} -sTCP:LISTEN 找到并停止旧实例再启动。"
+        ),
+    }
+}
+
 pub(crate) fn build_runtimes(
     connections: &OpcuaConnections,
     points: &PointsConfig,
@@ -82,6 +112,10 @@ pub(crate) fn build_runtimes(
     let mut runtimes = Vec::new();
 
     for connection in connections.iter() {
+        // 这个绑定允许同端口多进程共存（SO_REUSEPORT），不检查会出现「两个 server
+        // 同抢 8840，客户端随机连到另一个实例」的静默错乱，TUI 会话数因此对不上。
+        ensure_endpoint_free(&connection.opcua.endpoint)
+            .with_context(|| format!("Server 连接 {} 端口不可用", connection.id))?;
         runtimes.push(
             configure_server(&connection.opcua, points, point_store, write_stats)
                 .with_context(|| format!("Server 连接 {} 初始化失败", connection.id))?,
@@ -90,4 +124,32 @@ pub(crate) fn build_runtimes(
 
     anyhow::ensure!(!runtimes.is_empty(), "未找到启用的 OPC UA Server 配置");
     Ok(runtimes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn occupied_endpoint_is_rejected_before_bind() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("占用一个临时端口");
+        let port = listener.local_addr().expect("取临时端口").port();
+        let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+
+        let error = ensure_endpoint_free(&endpoint).expect_err("已占用端口必须报错");
+        assert!(
+            error.to_string().contains("已有进程在监听"),
+            "错误信息应直接说明端口被占用: {error}"
+        );
+
+        drop(listener);
+        ensure_endpoint_free(&endpoint).expect("释放后应可用");
+    }
+
+    #[test]
+    fn malformed_endpoint_is_rejected() {
+        assert!(ensure_endpoint_free("opc.tcp://127.0.0.1").is_err());
+        assert!(ensure_endpoint_free("opc.tcp://localhost:4840").is_err());
+        assert!(ensure_endpoint_free("opc.tcp://[::1]:4840").is_ok());
+    }
 }

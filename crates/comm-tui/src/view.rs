@@ -24,10 +24,10 @@ fn quality_style(quality: PointQuality) -> Style {
     })
 }
 
-/// Server TUI 的绿色表示存在外部客户端；Client TUI 只按自身连接状态着色。
-/// 会话数未知（外部 Server 未暴露计数）时退化为按连接状态显示。
+/// Server TUI 的绿色表示**确认**存在外部客户端；Client TUI 只按自身连接状态着色。
+/// 会话数未知（尚未读到 / 外部 Server 未暴露计数）时保持黄色，不能凭空判成“有客户端”。
 fn summary_style(connected: bool, sessions: Option<usize>, server_monitor: bool) -> Style {
-    let has_external = sessions.is_none_or(|count| count > 1);
+    let has_external = sessions.is_some_and(|count| count > 1);
     let healthy = connected && (!server_monitor || has_external);
     Style::default().fg(if healthy { Color::Green } else { Color::Yellow })
 }
@@ -629,8 +629,8 @@ mod tests {
         assert_eq!(summary_style(true, Some(1), true).fg, Some(Color::Yellow));
         assert_eq!(summary_style(true, Some(2), true).fg, Some(Color::Green));
         assert_eq!(summary_style(false, Some(2), true).fg, Some(Color::Yellow));
-        // 外部 Server 不暴露会话数时按连接状态显示。
-        assert_eq!(summary_style(true, None, true).fg, Some(Color::Green));
+        // 会话数还没读到时不能当成“有外部客户端”，保持黄色。
+        assert_eq!(summary_style(true, None, true).fg, Some(Color::Yellow));
     }
 
     #[test]

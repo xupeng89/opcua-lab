@@ -318,6 +318,14 @@ async fn session(
                     read_session_count(client, &session_count_node, settings.heartbeat_timeout)
                         .await
                 {
+                    // 计数含本端监控连接：变化时写一行日志，否则 server TUI 里除头部
+                    // 一个数字外看不出有外部客户端接入。
+                    if app.client_sessions != Some(count) {
+                        app.log(format!(
+                            "Sessions: {count} total, {} other client(s)",
+                            count.saturating_sub(1)
+                        ));
+                    }
                     app.client_sessions = Some(count);
                 }
                 if app.server_monitor
@@ -584,8 +592,10 @@ pub async fn run(
 
         let connected = tokio::time::timeout(
             settings.connect_timeout,
+            // 必须用 active_endpoint：切换发现服务器后若继续用初始 endpoint，
+            // 界面会显示新地址、实际却仍连着旧服务端（会话计数落在旧实例上）。
             connect_with_discovery(
-                endpoint,
+                &active_endpoint,
                 settings.probe_timeout,
                 &security,
                 discovery.as_ref(),
