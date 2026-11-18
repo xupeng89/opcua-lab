@@ -227,7 +227,11 @@ cargo run -p comm-opcua --example mdns_check
 ### 9. 常见问题
 
 - **启动报端口被占 / Server TUI 子进程退出**：TUI 启动前已做端口预检，会直接告诉你「哪个端口、被哪个 PID 占着、用什么命令清掉」，按提示 `kill <PID>`（无效再 `kill -9`）或 `pkill -f target/debug/opcua-server` 即可。手动排查用 `lsof -nP -iTCP:8840 -sTCP:LISTEN`（8841 同理）。open62541 允许 `SO_REUSEPORT` 共存，但客户端可能连到另一个实例，必须清掉旧进程。
-- **终端直接关掉后仍占端口**：TUI 只在正常退出时回收子进程，窗口被强关/进程被强杀会留下孤儿 `opcua-server`（`PPID=1` 继续监听 8840）。这是已知边界，清理同上一条。
+- **终端直接关掉后仍占端口**：已做三层防护，正常情况下不会留下孤儿——
+  1. TUI 退出时先发 `SIGTERM`，2 秒内不退才 `SIGKILL`（`request_graceful_shutdown`）；
+  2. Server 侧监听 `SIGINT` / `SIGTERM` / `SIGHUP`（Ctrl-C、`kill`、终端关闭都能触发），置取消标志后关监听、注销 mDNS/LDS 注册；
+  3. Server 侧还有孤儿看门狗：每秒核对父进程 PID，父进程没了（`PPID` 变成 1）就自己收尾，覆盖「TUI 被 `kill -9` / 崩溃」这种 `Drop` 来不及执行的场景。
+  仍残留旧实例时，清理命令同上一条。信号自检：`cargo run -p comm-opcua --example signal_check`，启动后 `kill -TERM <pid>`，10 秒内应打印收到的信号名（`blocked=1` 说明信号被当前 shell 屏蔽，换终端验证）。
 - **切换到发现服务器后连接失败**：TUI 只切换端点 URL，不切换安全配置。目标只公布 `None` 时，先把 `security_policy` / `security_mode` 改成 `None` 并删除 `[connections.opcua.security]` 段。
 - **mDNS 看不到服务**：多播常被容器/防火墙拦截，失败只记日志、不阻断 Server；跨机演示还要把 Server `endpoint` 从 `127.0.0.1` 改成 `0.0.0.0` 或具体网卡 IP。
 - **证书启动报错**：确认已跑过 `gen-dev-certs.sh`、配置路径指向 `config/pki` 下的 DER 文件；`accept_all = true` 只适合实验环境，未配 `trust_list` 又未显式 `accept_all` 时服务端会拒绝启动。

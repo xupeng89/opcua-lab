@@ -19,7 +19,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::Mutex,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{sync::mpsc, task::LocalSet};
 struct ServerProcess {
@@ -29,9 +29,36 @@ struct ServerProcess {
 }
 impl Drop for ServerProcess {
     fn drop(&mut self) {
+        // 先礼：发 SIGTERM 让 server 自己收尾（关监听、注销 mDNS/LDS 注册）。
+        // 后兵：窗口内没退就 SIGKILL。只 kill 了事正是孤儿进程占端口的成因。
+        if request_graceful_shutdown(&mut self.child) {
+            return;
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// 给子进程发 SIGTERM 并最多等 2 秒；返回 true 表示已正常退出。
+#[cfg(unix)]
+fn request_graceful_shutdown(child: &mut Child) -> bool {
+    // Safety: 只按 PID 投递信号，不触碰内存；PID 来自仍在生命周期内的 Child。
+    unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) => thread::sleep(Duration::from_millis(100)),
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+/// Windows 没有 SIGTERM 语义，直接交给 kill。
+#[cfg(not(unix))]
+fn request_graceful_shutdown(_child: &mut Child) -> bool {
+    false
 }
 
 fn forward_server_logs<R: Read + Send + 'static>(reader: R, tx: mpsc::UnboundedSender<String>) {

@@ -250,6 +250,7 @@ dependencies = [
  "comm-core",
  "futures-util",
  "if-addrs",
+ "libc",
  "mdns-sd",
  "open62541",
  "open62541-sys",
@@ -887,6 +888,7 @@ dependencies = [
  "comm-config",
  "comm-opcua",
  "comm-tui",
+ "libc",
  "tokio",
 ]
 

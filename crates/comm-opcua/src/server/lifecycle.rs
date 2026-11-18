@@ -187,6 +187,66 @@ pub fn run_server(
 ///
 /// 正式采集程序实现 [`PointValueSource`] 后从这里传入，即可复用 Server 生命周期、
 /// 地址空间、订阅与诊断；数据源只负责产生点位值，不直接操作 UA Server。
+/// 等待任一终止信号：Unix 上监听 Ctrl-C / SIGTERM / SIGHUP，其他平台只监听 Ctrl-C。
+///
+/// 返回信号名仅用于日志；注册失败时退化为只等 Ctrl-C。
+#[cfg(unix)]
+async fn wait_for_shutdown_signal() -> Option<&'static str> {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let (Ok(mut terminate), Ok(mut hangup)) = (
+        signal(SignalKind::terminate()),
+        signal(SignalKind::hangup()),
+    ) else {
+        eprintln!("[Shutdown] 注册 SIGTERM/SIGHUP 失败，仅监听 Ctrl-C");
+        return tokio::signal::ctrl_c().await.ok().map(|()| "Ctrl-C");
+    };
+
+    tokio::select! {
+        result = tokio::signal::ctrl_c() => result.ok().map(|()| "Ctrl-C"),
+        _ = terminate.recv() => Some("SIGTERM"),
+        _ = hangup.recv() => Some("SIGHUP"),
+    }
+}
+
+#[cfg(not(unix))]
+async fn wait_for_shutdown_signal() -> Option<&'static str> {
+    tokio::signal::ctrl_c().await.ok().map(|()| "Ctrl-C")
+}
+
+/// 父进程消失后主动收尾，避免变成占着端口的孤儿。
+///
+/// 只在 Unix 上做：以启动时的 `getppid()` 为基线，之后变成 1 或换成别的 PID
+/// 都说明原父进程已退出。启动时父进程本来就是 1（systemd / init 托管）则跳过。
+#[cfg(unix)]
+fn spawn_orphan_watchdog(shutdown: Arc<AtomicBool>) {
+    // Safety: getppid 是只读系统调用，无内存副作用。
+    let initial_parent = unsafe { libc::getppid() };
+    if initial_parent <= 1 {
+        return;
+    }
+
+    thread::spawn(move || {
+        loop {
+            if shutdown.load(Ordering::Relaxed) {
+                return;
+            }
+            // Safety: 同上，仅读取当前父进程 PID。
+            let current = unsafe { libc::getppid() };
+            if current != initial_parent || current <= 1 {
+                eprintln!("[Shutdown] 父进程 {initial_parent} 已退出，Server 主动收尾");
+                shutdown.store(true, Ordering::Relaxed);
+                return;
+            }
+            thread::sleep(Duration::from_secs(1));
+        }
+    });
+}
+
+/// 非 Unix 平台没有 getppid 语义，交给父进程的 SIGTERM/SIGKILL。
+#[cfg(not(unix))]
+fn spawn_orphan_watchdog(_shutdown: Arc<AtomicBool>) {}
+
 pub fn run_server_with_source(
     connections: &OpcuaConnections,
     points: &PointsConfig,
@@ -204,7 +264,9 @@ pub fn run_server_with_source(
     let points_config: Arc<RwLock<PointsConfig>> = Arc::new(RwLock::new((*points).clone()));
     let points_generation = Arc::new(AtomicU64::new(0));
 
-    // 2. Ctrl-C 由 tokio 监听：所有 Server 都改由取消标志驱动，便于进程内重启。
+    // 2. 终止信号由 tokio 监听：所有 Server 都改由取消标志驱动，便于进程内重启。
+    //    除了 Ctrl-C（SIGINT），还要接管 SIGTERM 与 SIGHUP——TUI 退出时先发 SIGTERM，
+    //    终端被直接关掉走 SIGHUP；不处理这两个信号的话进程会变成孤儿继续占端口。
     let shutdown = Arc::new(AtomicBool::new(false));
     let signal_shutdown = Arc::clone(&shutdown);
 
@@ -213,19 +275,24 @@ pub fn run_server_with_source(
             .enable_all()
             .build()
         else {
-            eprintln!("[CertReload] 无法创建 Ctrl-C 监听运行时");
+            eprintln!("[Shutdown] 无法创建信号监听运行时");
             return;
         };
 
-        runtime.block_on(async {
-            if tokio::signal::ctrl_c().await.is_err() {
-                eprintln!("[CertReload] 监听 Ctrl-C 失败");
-                return;
+        runtime.block_on(async move {
+            match wait_for_shutdown_signal().await {
+                Some(name) => {
+                    eprintln!("[Shutdown] 收到 {name}，正在停止 Server");
+                    signal_shutdown.store(true, Ordering::Relaxed);
+                }
+                None => eprintln!("[Shutdown] 未能注册任何终止信号，仅能用 kill 强杀"),
             }
-            eprintln!("[Shutdown] 收到 Ctrl-C，正在停止 Server");
-            signal_shutdown.store(true, Ordering::Relaxed);
         });
     });
+
+    // 2.1 孤儿兜底：TUI 被强杀 / 崩溃时不会走 Drop，server 会留在 PPID=1 继续占端口。
+    //     看门狗每秒核对父进程，一旦发现父没了就自己收尾，不依赖父进程的礼貌。
+    spawn_orphan_watchdog(Arc::clone(&shutdown));
 
     let uptime_start = Instant::now();
 
