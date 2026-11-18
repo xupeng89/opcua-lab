@@ -19,8 +19,9 @@ pub use client::run_client;
 /// 端点发现配置随协议层导出，上层不必直接依赖 `comm-config`。
 pub use comm_config::{DiscoveryConfig, DiscoveryScanConfig, MdnsConfig};
 pub use server::{
-    PointUpdateSink, PointValueSource, PointValueUpdate, SimulationSource, SourceRuntimeContext,
-    StaticSource, run_server, run_server_with_source,
+    CollectorHandle, CollectorSource, CollectorStats, PointUpdateSink, PointValueSource,
+    PointValueUpdate, SimulationSource, SourceRuntimeContext, StaticSource, run_server,
+    run_server_with_source,
 };
 pub mod reliability;
 pub mod security;
