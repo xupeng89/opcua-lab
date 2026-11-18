@@ -173,6 +173,9 @@ pub struct DiscoveryConfig {
     pub scan: Option<DiscoveryScanConfig>,
     /// 标准 mDNS 发现：Client 浏览服务列表，Server 注册自己（LDS-ME 语义）。
     pub mdns: Option<MdnsConfig>,
+    /// 标准 LDS 发现：Client 向 LDS 发 FindServers/FindServersOnNetwork，
+    /// Server 周期性向 LDS 发 RegisterServer 注册自己。
+    pub lds: Option<LdsConfig>,
 }
 
 impl DiscoveryConfig {
@@ -235,6 +238,59 @@ impl MdnsConfig {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
+    }
+}
+
+/// 标准 LDS（Local Discovery Server）发现配置。
+///
+/// 同一段配置按角色分别生效：Server 周期性向 `url` 指向的 LDS 注册自己
+/// （RegisterServer，停机时注销），Client 向同一 LDS 查询服务器清单
+/// （FindServers，LDS-ME 时再补 FindServersOnNetwork）。
+/// LDS 本身是一台普通 OPC UA Server（默认端口 4840）；本工程 Server
+/// 编译时开了 UA_ENABLE_DISCOVERY，自己就能充当小型 LDS。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LdsConfig {
+    pub enabled: bool,
+    /// LDS 端点 URL；缺省 `opc.tcp://127.0.0.1:4840`。
+    pub url: Option<String>,
+    /// 单次查询/注册超时（毫秒）；缺省 3s。
+    pub timeout_ms: Option<u64>,
+    /// Server 周期注册间隔（秒）；缺省 30s。LDS 侧记录有 TTL，
+    /// 间隔必须明显小于 TTL，掉一次注册不至于被清掉。
+    pub register_interval_secs: Option<u64>,
+    /// FindServersOnNetwork 单次最多返回的记录数；缺省 100。
+    pub max_records: Option<u32>,
+}
+
+impl LdsConfig {
+    pub const DEFAULT_URL: &'static str = "opc.tcp://127.0.0.1:4840";
+
+    /// LDS 端点 URL（去空白），缺省本机 4840。
+    pub fn url(&self) -> String {
+        self.url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(Self::DEFAULT_URL)
+            .to_owned()
+    }
+
+    /// 查询/注册超时，缺省 3s（100ms..=30s）。
+    pub fn timeout(&self) -> std::time::Duration {
+        let ms = self.timeout_ms.unwrap_or(3_000).clamp(100, 30_000);
+        std::time::Duration::from_millis(ms)
+    }
+
+    /// 周期注册间隔，缺省 30s（5s..=1h）。
+    pub fn register_interval(&self) -> std::time::Duration {
+        let secs = self.register_interval_secs.unwrap_or(30).clamp(5, 3_600);
+        std::time::Duration::from_secs(secs)
+    }
+
+    /// FindServersOnNetwork 记录上限，缺省 100，至少 1。
+    pub fn max_records(&self) -> u32 {
+        self.max_records.unwrap_or(100).max(1)
     }
 }
 

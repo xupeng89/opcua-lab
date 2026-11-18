@@ -532,7 +532,7 @@ flowchart TB
 | comm-core | PointStore、Point Metadata、`ExternalIdentity` / `RemotePointMapping` | 远程点位身份的持久化；跨协议注册表 |
 | comm-opcua / server | 地址空间、权限、安全、诊断、热重载、推送式数据源（`server/` 9 个模块文件 + 集成测试） | 更细粒度的热更新（不重建 UA_Server）；多数据源并行注入 |
 | comm-opcua / data_source | 读写桥接、质量与时间戳映射；`PointValueSource` 推送入口 | 陈旧值判定、断线期间 Bad/Stale 语义；高频源批量合并 |
-| comm-opcua / client | 连接、浏览、批量读写、映射订阅、`GetEndpoints`、局域网扫描、mDNS 浏览（`client/` 7 个文件） | `FindServers` / LDS 注册与查询 |
+| comm-opcua / client | 连接、浏览、批量读写、映射订阅、`GetEndpoints`、局域网扫描、mDNS 浏览（`client/` 7 个文件）、LDS 查询与注册（`lds.rs`） | — |
 | Subscription | `SubscriptionOptions` 全参数暴露、`start_mapped` | `TransferSubscriptions` 续传、运行中订阅统计 |
 | reliability | 状态机、心跳、退避重连（`managed.rs` + `client/run.rs`） | 重连期间的写入队列策略 |
 | Communication Router | **未实现** | 多协议统一数据路由 |
@@ -622,4 +622,4 @@ DTSP 本地点位
 
 1. **L3 通信管理层**：`Connection Manager` / `Communication Router` 还没有独立模块，目前由 `client/run.rs`、`managed.rs` 各自承担一部分编排；
 2. **跨协议 Point Registry**：映射表只覆盖 OPC UA，且不持久化；
-3. **服务器发现**：`GetEndpoints`、局域网探测与 mDNS 已实现；`FindServers` / `RegisterServer`（LDS）仍未实现，标准 LDS 发现暂不可用。
+3. **服务器发现**：`GetEndpoints`、局域网探测、mDNS 与 LDS（`FindServers` / `FindServersOnNetwork` 查询、`RegisterServer` 周期注册/注销，`lds.rs` 直调 open62541-sys）均已实现；LDS 路需要一台现成的 DiscoveryServer。

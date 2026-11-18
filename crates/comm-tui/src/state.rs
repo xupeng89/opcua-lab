@@ -75,6 +75,8 @@ pub enum DeviceSource {
     Scan,
     /// mDNS 浏览（`m`）。
     Mdns,
+    /// LDS 查询（`l`）。
+    Lds,
     /// 会话内手动添加（`a`）。
     Manual,
 }
@@ -174,6 +176,8 @@ pub struct App {
     pub scan_running: bool,
     /// mDNS 浏览进行中（可与局域网扫描并行）。
     pub mdns_running: bool,
+    /// LDS 查询进行中（可与扫描/mDNS 并行）。
+    pub lds_running: bool,
     /// 上次扫描的失败原因；成功或重新触发时清空。
     pub scan_error: Option<String>,
     /// 发现列表焦点：扫描出结果后自动进入，方向键选、Enter 切换、Esc 回节点树。
@@ -227,6 +231,7 @@ impl App {
             discovery_dismissed: false,
             scan_running: false,
             mdns_running: false,
+            lds_running: false,
             scan_error: None,
             discovery_focus: false,
             discovery_selected: 0,
@@ -254,7 +259,7 @@ impl App {
     }
     /// 是否有任一发现任务在跑（面板高度/状态行共用）。
     pub fn discovery_running(&self) -> bool {
-        self.scan_running || self.mdns_running
+        self.scan_running || self.mdns_running || self.lds_running
     }
 
     /// 按分组重建节点树：每个启用分组变成顶层 `[组名]`，下面只挂组内点位。

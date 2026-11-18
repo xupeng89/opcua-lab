@@ -34,13 +34,23 @@ pub fn config_warnings(config: &AppConfig, role: OpcuaRole) -> Vec<String> {
             if *role != OpcuaRole::Client {
                 return None;
             }
-            let mdns = opcua
+            if let Some(mdns) = opcua
                 .discovery
                 .as_ref()
-                .and_then(|discovery| discovery.mdns.as_ref())?;
-            mdns.enabled.then(|| {
-                format!(
+                .and_then(|discovery| discovery.mdns.as_ref())
+                && mdns.enabled
+            {
+                return Some(format!(
                     "{id}: 该连接是 Client 角色，mDNS 只在客户端浏览时生效；服务端不会注册它（如需广播请改成 server 角色）"
+                ));
+            }
+            let lds = opcua
+                .discovery
+                .as_ref()
+                .and_then(|discovery| discovery.lds.as_ref())?;
+            lds.enabled.then(|| {
+                format!(
+                    "{id}: 该连接是 Client 角色，LDS 注册只对 Server 角色生效；服务端不会注册它（如需注册请改成 server 角色）"
                 )
             })
         })
@@ -94,6 +104,30 @@ pub fn validate_config(config: &AppConfig) -> Result<()> {
                 && instance.trim().chars().count() > 63
             {
                 bail!("{id}: mdns.instance 最长 63 个字符（DNS 单标签上限）");
+            }
+        }
+
+        // LDS：Server 注册、Client 查询，同一段配置按角色分别生效。
+        if let ConnectionConfig::Opcua { opcua, .. } = connection
+            && let Some(lds) = opcua
+                .discovery
+                .as_ref()
+                .and_then(|discovery| discovery.lds.as_ref())
+            && lds.enabled
+        {
+            let url = lds.url();
+            if !url.starts_with("opc.tcp://") || url.contains(char::is_whitespace) {
+                bail!("{id}: lds.url 需要形如 opc.tcp://host:4840（实际 {url}）");
+            }
+            if let Some(raw) = lds.timeout_ms
+                && !(100..=30_000).contains(&raw)
+            {
+                bail!("{id}: lds.timeout_ms 需在 100..=30000 之间（现为 {raw}）");
+            }
+            if let Some(raw) = lds.register_interval_secs
+                && !(5..=3_600).contains(&raw)
+            {
+                bail!("{id}: lds.register_interval_secs 需在 5..=3600 之间（现为 {raw}）");
             }
         }
 

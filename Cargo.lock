@@ -614,6 +614,7 @@ dependencies = [
  "comm-opcua",
  "comm-tui",
  "open62541",
+ "open62541-sys",
  "tokio",
 ]
 

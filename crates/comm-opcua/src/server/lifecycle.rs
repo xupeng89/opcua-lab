@@ -329,6 +329,8 @@ pub fn run_server_with_source(
 
                 // mDNS 注册：活到本代 Server 结束；失败只打日志（多播可能被拦）。
                 let _mdns_registrations = crate::mdns::register_servers(&current_connections);
+                // LDS 周期注册：活到本代 Server 结束（Drop 时向 LDS 注销）。
+                let _lds_registrations = crate::lds::register_servers(&current_connections);
 
                 let was_started = started;
                 let context = ServerContext {

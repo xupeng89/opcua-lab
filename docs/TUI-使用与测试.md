@@ -93,6 +93,16 @@ cargo test -p opcua-server --test fault -- --nocapture
 
 连接层另有 `apps/opcua-server/tests/reconnect.rs`（重连状态机）与 `apps/opcua-server/tests/metrics.rs`（诊断节点指标）两个独立测试目标。
 
+## LDS 发现端到端测试
+
+`apps/opcua-server/tests/lds.rs` 默认随 `cargo test` 执行。注册目标用测试 harness 里的 `MiniLds`（`open62541-sys` 裸 API 起的真实 DiscoveryServer）——协议规定只有 DiscoveryServer 接受 RegisterServer：
+
+```sh
+cargo test -p opcua-server --test lds -- --nocapture
+```
+
+覆盖：FindServers 返回 LDS 自身、RegisterServer 注册→FindServers 查到→is_online=false 注销后消失、普通 Server 拒绝注册（BadServiceUnsupported 降级）、FindServersOnNetwork 在无多播 LDS 上按不支持降级、Server 侧周期注册句柄启动即注册/Drop 即注销。自检 example：`cargo run -p comm-opcua --example lds_check -- opc.tcp://127.0.0.1:4840`。
+
 ## 分组订阅端到端测试
 
 `apps/opcua-server/tests/grouping.rs` 默认随 `cargo test` 执行，与 TUI 走同一条链路（`App` 分组状态 → `points_for_subscription` → 真实 `SubscriptionSession` 重建）：

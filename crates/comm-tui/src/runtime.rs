@@ -151,6 +151,7 @@ async fn session(
     quit: &mut mpsc::UnboundedReceiver<()>,
     scan: Option<&DiscoveryScanConfig>,
     mdns: Option<&comm_opcua::mdns::MdnsConfig>,
+    lds: Option<&comm_opcua::lds::LdsConfig>,
     discovery_tx: &mpsc::UnboundedSender<DiscoveryOutcome>,
     discovery_rx: &mut mpsc::UnboundedReceiver<DiscoveryOutcome>,
 ) -> Result<()> {
@@ -233,6 +234,15 @@ async fn session(
                                 start_mdns(app, config, settings.heartbeat_timeout, discovery_tx);
                             } else {
                                 app.log("mDNS disabled: set discovery.mdns.enabled = true");
+                            }
+                        }
+                        Command::Lds => {
+                            if app.lds_running {
+                                app.log("LDS query already running");
+                            } else if let Some(config) = lds {
+                                start_lds(app, config, settings.heartbeat_timeout, discovery_tx);
+                            } else {
+                                app.log("LDS disabled: set discovery.lds.enabled = true");
                             }
                         }
                         Command::ApplyGroups => {
@@ -429,11 +439,26 @@ fn devices_from_mdns(report: &comm_opcua::mdns::MdnsReport) -> Vec<Device> {
         .collect()
 }
 
+/// LDS 结果转设备条目：按安全策略分组，端点重复由合并层跳过。
+fn devices_from_lds(report: &comm_opcua::lds::LdsReport) -> Vec<Device> {
+    report
+        .devices
+        .iter()
+        .map(|device| Device {
+            group: device.policy_label(),
+            endpoint: device.endpoint.clone(),
+            detail: device.summary(),
+            source: DeviceSource::Lds,
+        })
+        .collect()
+}
+
 /// 扫描后台任务回传的结果：失败也带可读原因，直接进日志。
 /// 发现结果：局域网探测或 mDNS 浏览，共用一条通道回主循环。
 enum DiscoveryOutcome {
     Lan(std::result::Result<ScanReport, String>),
     Mdns(std::result::Result<comm_opcua::mdns::MdnsReport, String>),
+    Lds(std::result::Result<comm_opcua::lds::LdsReport, String>),
 }
 
 /// 把一次扫描结果落到状态与日志；session 与重连等待期共用。
@@ -442,6 +467,7 @@ fn apply_discovery(app: &mut App, outcome: Option<DiscoveryOutcome>) {
     match &outcome {
         Some(DiscoveryOutcome::Lan(_)) => app.scan_running = false,
         Some(DiscoveryOutcome::Mdns(_)) => app.mdns_running = false,
+        Some(DiscoveryOutcome::Lds(_)) => app.lds_running = false,
         None => {}
     }
     match outcome {
@@ -478,6 +504,31 @@ fn apply_discovery(app: &mut App, outcome: Option<DiscoveryOutcome>) {
             }
             app.discovery_summary = Some(report.summary());
             finish_discovery(app);
+        }
+        Some(DiscoveryOutcome::Lds(Ok(report))) => {
+            app.scan_error = None;
+            app.log(report.summary());
+            for device in &report.devices {
+                app.log(format!("  [LDS] {}", device.summary()));
+            }
+            // LDS 重查只替换上一轮 LDS 条目；同端点已有其他来源条目时跳过。
+            app.devices
+                .retain(|device| device.source != DeviceSource::Lds);
+            for device in devices_from_lds(&report) {
+                if !app
+                    .devices
+                    .iter()
+                    .any(|existing| existing.endpoint == device.endpoint)
+                {
+                    app.devices.push(device);
+                }
+            }
+            app.discovery_summary = Some(report.summary());
+            finish_discovery(app);
+        }
+        Some(DiscoveryOutcome::Lds(Err(error))) => {
+            app.scan_error = Some(format!("LDS query failed: {error}"));
+            app.log(format!("LDS query failed: {error}"));
         }
         Some(DiscoveryOutcome::Lan(Err(error))) => {
             app.scan_error = Some(format!("LAN scan failed: {error}"));
@@ -572,6 +623,33 @@ fn start_mdns(
     });
 }
 
+/// 触发一次 LDS 查询：FindServers 走 spawn_blocking，结果经通道回主循环。
+fn start_lds(
+    app: &mut App,
+    config: &comm_opcua::lds::LdsConfig,
+    endpoint_timeout: std::time::Duration,
+    tx: &mpsc::UnboundedSender<DiscoveryOutcome>,
+) {
+    app.lds_running = true;
+    app.scan_error = None;
+    app.discovery_summary = None;
+    app.discovery_dismissed = false;
+    app.log(format!(
+        "LDS querying {} ({}ms) ...",
+        config.url(),
+        config.timeout().as_millis()
+    ));
+
+    let config = config.clone();
+    let tx = tx.clone();
+    tokio::task::spawn_local(async move {
+        let result = comm_opcua::lds::query_lds(&config, endpoint_timeout)
+            .await
+            .map_err(|error| format!("{error:#}"));
+        let _ = tx.send(DiscoveryOutcome::Lds(result));
+    });
+}
+
 /// 按当前分组范围筛选订阅点位：全量时原样返回，否则只保留启用分组里的点位。
 ///
 /// 第二个返回值是分组里勾选了、但当前服务器上不存在的点位（如切换 Server 后
@@ -636,6 +714,7 @@ pub async fn run(
     discovery: Option<DiscoveryConfig>,
     scan: Option<DiscoveryScanConfig>,
     mdns: Option<comm_opcua::mdns::MdnsConfig>,
+    lds: Option<comm_opcua::lds::LdsConfig>,
 ) -> Result<()> {
     // 扫描任务独立于连接生命周期：断线等待期也能收到结果。
     let (discovery_tx, mut discovery_rx) = mpsc::unbounded_channel::<DiscoveryOutcome>();
@@ -735,6 +814,7 @@ pub async fn run(
                     &mut quit,
                     scan.as_ref(),
                     mdns.as_ref(),
+                    lds.as_ref(),
                     &discovery_tx,
                     &mut discovery_rx,
                 )
@@ -974,15 +1054,80 @@ mod tests {
     }
 
     #[test]
+    fn lds_results_merge_by_policy_and_skip_duplicate_endpoints() {
+        use comm_opcua::lds::{LdsDevice, LdsReport};
+
+        let mut app = App::new();
+        app.devices.push(Device {
+            group: "Manual".into(),
+            endpoint: "opc.tcp://10.0.0.7:8840".into(),
+            detail: "manual add".into(),
+            source: DeviceSource::Manual,
+        });
+        app.lds_running = true;
+
+        let report = LdsReport {
+            lds_url: "opc.tcp://10.0.0.1:4840".into(),
+            elapsed: Duration::from_millis(8),
+            devices: vec![
+                LdsDevice {
+                    server_uri: "urn:lab:a".into(),
+                    name: "lab-a".into(),
+                    endpoint: "opc.tcp://192.168.1.10:8840".into(),
+                    endpoints: vec![EndpointInfo {
+                        endpoint_url: "opc.tcp://192.168.1.10:8840".into(),
+                        security_policy_uri:
+                            "http://opcfoundation.org/UA/SecurityPolicy#Basic256Sha256".into(),
+                        security_mode: "SignAndEncrypt".into(),
+                    }],
+                },
+                // 与手动设备同端点：应被去重。
+                LdsDevice {
+                    server_uri: "urn:lab:manual-copy".into(),
+                    name: "manual-copy".into(),
+                    endpoint: "opc.tcp://10.0.0.7:8840".into(),
+                    endpoints: Vec::new(),
+                },
+            ],
+        };
+        apply_discovery(&mut app, Some(DiscoveryOutcome::Lds(Ok(report))));
+
+        assert_eq!(app.devices.len(), 2, "重复端点应被跳过");
+        assert!(app.devices.iter().any(|d| d.group == "Basic256Sha256"));
+        assert!(
+            app.devices
+                .iter()
+                .any(|d| d.source == DeviceSource::Lds && d.detail.contains("LDS"))
+        );
+        assert!(!app.lds_running);
+        assert!(app.discovery_focus);
+
+        // LDS 重查只替换 LDS 条目，手动设备保留。
+        let empty = LdsReport {
+            lds_url: "opc.tcp://10.0.0.1:4840".into(),
+            elapsed: Duration::from_millis(5),
+            devices: vec![],
+        };
+        apply_discovery(&mut app, Some(DiscoveryOutcome::Lds(Ok(empty))));
+        assert_eq!(app.devices.len(), 1);
+        assert_eq!(app.devices[0].source, DeviceSource::Manual);
+    }
+
+    #[test]
     fn concurrent_discovery_tasks_do_not_clear_each_other() {
         // d 与 m 可并行：mDNS 结束只清自己的标志，LAN 扫描仍在跑。
         let mut app = App::new();
         app.scan_running = true;
         app.mdns_running = true;
+        app.lds_running = true;
         apply_discovery(&mut app, Some(DiscoveryOutcome::Mdns(Err("test".into()))));
         assert!(!app.mdns_running);
         assert!(app.scan_running, "mDNS 结束不能把 LAN 扫描标志清掉");
+        assert!(app.lds_running, "mDNS 结束不能把 LDS 查询标志清掉");
         assert!(app.scan_error.is_some());
+        apply_discovery(&mut app, Some(DiscoveryOutcome::Lds(Err("test".into()))));
+        assert!(!app.lds_running);
+        assert!(app.scan_running);
     }
 
     #[test]

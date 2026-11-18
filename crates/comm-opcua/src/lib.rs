@@ -3,6 +3,7 @@ pub mod client;
 pub mod client_api;
 pub mod common;
 pub mod data_source;
+pub mod lds;
 pub mod managed;
 pub mod mdns;
 

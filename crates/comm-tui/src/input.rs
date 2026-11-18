@@ -76,6 +76,8 @@ pub enum Command {
     Scan,
     /// 标准 mDNS 浏览：抓 `_opcua-tcp._tcp.local.` 服务列表。
     Mdns,
+    /// 标准 LDS 查询：向配置的 LDS 发 FindServers。
+    Lds,
     /// 切换到发现列表里选中的服务器：断开会话并按新端点重连。
     Switch(String),
     /// 按当前分组选择重建订阅（全量或启用分组并集）。
@@ -313,6 +315,7 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
             KeyCode::Char('q') => app.quit = true,
             KeyCode::Char('d') => return Some(Command::Scan),
             KeyCode::Char('m') => return Some(Command::Mdns),
+            KeyCode::Char('l') => return Some(Command::Lds),
             KeyCode::Char('g') => {
                 if app.active_group.is_some() {
                     app.active_group = None;
@@ -418,6 +421,7 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
             app.input = Some(InputMode::Device(String::new()));
         }
         KeyCode::Char('m') => return Some(Command::Mdns),
+        KeyCode::Char('l') => return Some(Command::Lds),
         KeyCode::Char('v') if !app.groups.is_empty() => {
             if app.subscribe_all {
                 app.log("Select a group scope (g) before grouped view");

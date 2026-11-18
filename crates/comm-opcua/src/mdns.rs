@@ -330,14 +330,15 @@ impl Drop for MdnsRegistration {
 }
 
 /// 注册要宣告的目标：地址（可多张网卡/双栈）、端口，以及地址所在网卡名。
-struct AdvertiseTarget {
-    addresses: Vec<IpAddr>,
-    port: u16,
-    iface: Option<String>,
+/// LDS 注册（`lds.rs`）复用同一套地址解析。
+pub(crate) struct AdvertiseTarget {
+    pub(crate) addresses: Vec<IpAddr>,
+    pub(crate) port: u16,
+    pub(crate) iface: Option<String>,
 }
 
 /// 从 endpoint 解析要宣告的地址与端口；通配地址（`0.0.0.0` / `::`）换成本机地址。
-fn advertise_target(endpoint: &str) -> Result<AdvertiseTarget> {
+pub(crate) fn advertise_target(endpoint: &str) -> Result<AdvertiseTarget> {
     let body = endpoint
         .trim()
         .strip_prefix("opc.tcp://")

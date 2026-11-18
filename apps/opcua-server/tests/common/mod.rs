@@ -199,3 +199,86 @@ impl Drop for TestServer {
 pub async fn disconnect(client: AsyncClient) {
     let _ = tokio::time::timeout(Duration::from_secs(5), client.disconnect()).await;
 }
+
+/// 迷你 LDS：用 `open62541-sys` 裸 API 起一台 `applicationType = DiscoveryServer`
+/// 的真实 OPC UA Server（None 安全策略、匿名）。只有 DiscoveryServer 才接受
+/// RegisterServer（open62541 对普通 Server 直接回 BadServiceUnsupported），
+/// 因此 LDS 端到端测试用它做注册目标，而不是普通 TestServer。
+pub struct MiniLds {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+    pub endpoint: String,
+}
+
+/// 裸指针跨线程搬运：UA_Server 只被 worker 线程 iterate，Drop 在 join 后清理。
+struct ServerPtr(*mut open62541_sys::UA_Server);
+unsafe impl Send for ServerPtr {}
+
+impl MiniLds {
+    pub const SERVER_URI: &'static str = "urn:dtsp:opcua:mini-lds";
+
+    pub fn start(port: u16) -> Result<Self> {
+        use open62541_sys as sys;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+
+        // 创建与 startup 在调用线程完成，确保端口就绪后才返回。
+        let server = unsafe {
+            let server = sys::UA_Server_new();
+            anyhow::ensure!(!server.is_null(), "UA_Server_new 返回空指针");
+            let config = sys::UA_Server_getConfig(server);
+            let status = sys::UA_ServerConfig_setMinimal(config, port, std::ptr::null());
+            if status != sys::UA_STATUSCODE_GOOD {
+                sys::UA_Server_delete(server);
+                anyhow::bail!("初始化迷你 LDS 配置失败: {status:#x}");
+            }
+            let description = &mut (*config).applicationDescription;
+            description.applicationType =
+                sys::UA_ApplicationType::UA_APPLICATIONTYPE_DISCOVERYSERVER;
+            sys::UA_String_clear(&mut description.applicationUri);
+            let uri = std::ffi::CString::new(Self::SERVER_URI)?;
+            description.applicationUri = sys::UA_String_fromChars(uri.as_ptr());
+
+            let status = sys::UA_Server_run_startup(server);
+            if status != sys::UA_STATUSCODE_GOOD {
+                sys::UA_Server_delete(server);
+                anyhow::bail!("迷你 LDS startup 失败: {status:#x}");
+            }
+            ServerPtr(server)
+        };
+
+        let worker = std::thread::spawn(move || {
+            // 先整体搬进闭包再解构：直接解构会让闭包按字段捕获裸指针，绕过 Send 包装。
+            let server = server;
+            let ServerPtr(server) = server;
+            while !worker_stop.load(Ordering::Relaxed) {
+                unsafe { sys::UA_Server_run_iterate(server, false) };
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            unsafe {
+                sys::UA_Server_run_shutdown(server);
+                sys::UA_Server_delete(server);
+            }
+        });
+
+        Ok(Self {
+            stop,
+            worker: Some(worker),
+            endpoint: format!("opc.tcp://127.0.0.1:{port}"),
+        })
+    }
+}
+
+impl Drop for MiniLds {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}

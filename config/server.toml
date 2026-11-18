@@ -26,6 +26,16 @@ enabled = true
 # instance = "dtsp-opcua-8840"              # 缺省 <连接ID>-<端口>
 # host_name = "dtsp-dev.local."             # 缺省 <本机主机名>.local.
 
+# 标准 LDS 注册（可选）：周期性向 LDS 发 RegisterServer 把自己登记进去，
+# 停机时自动注销（is_online = false）。LDS 必须是一台 DiscoveryServer
+# （普通 OPC UA Server 会拒绝注册，报 BadServiceUnsupported，只打日志不影响运行）。
+# 注册信息取本连接的 application_uri 与 endpoint（0.0.0.0 自动换本机真实地址）。
+[connections.opcua.discovery.lds]
+enabled = false
+url = "opc.tcp://127.0.0.1:4840"   # LDS 端点
+timeout_ms = 3000                  # 单次注册超时，100..=30000
+register_interval_secs = 30        # 周期注册间隔，5..=3600，须明显小于 LDS 记录 TTL
+
 # 安全与认证配置：首次运行前先执行 ./scripts/gen-dev-certs.sh（config/pki 不入库）。
 # 如需回到无加密模式，把上面改为 security_policy = "None" / security_mode = "None" 并删除本段。
 [connections.opcua.security]

@@ -327,6 +327,12 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
             Style::default().fg(Color::Yellow),
         ));
     }
+    if app.lds_running {
+        status_lines.push(Line::styled(
+            "Querying LDS ...",
+            Style::default().fg(Color::Yellow),
+        ));
+    }
     if let Some(error) = &app.scan_error {
         status_lines.push(Line::styled(
             format!("Discovery failed: {error}"),
@@ -654,13 +660,13 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
         }
         (None, None) => {
             if app.discovery_focus {
-                "↑↓/jk select | Enter connect | Esc/Tab back to tree | d scan | m mDNS | a add device | q quit"
+                "↑↓/jk select | Enter connect | Esc/Tab back to tree | d scan | m mDNS | l LDS | a add device | q quit"
                     .into()
             } else if app.group_view {
                 "Grouped view | v browse tree | g groups | ↑↓/jk select | Enter fold | Tab discovery | q quit"
                     .into()
             } else {
-                "↑↓/jk select | Enter fold | g groups | v view | Tab discovery | d scan | m mDNS | a add | / filter | q quit"
+                "↑↓/jk select | Enter fold | g groups | v view | Tab discovery | d scan | m mDNS | l LDS | a add | / filter | q quit"
                     .into()
             }
         }
