@@ -291,6 +291,12 @@ pub fn validate_config(config: &AppConfig) -> Result<()> {
                 if mqtt.topic_prefix.contains('+') || mqtt.topic_prefix.contains('#') {
                     bail!("{id}: 发布 Topic 前缀不能包含通配符");
                 }
+
+                if let Some(raw) = mqtt.flush_interval_ms
+                    && !(1..=60_000).contains(&raw)
+                {
+                    bail!("{id}: MQTT flush_interval_ms 需在 1..=60000 之间（现为 {raw}）");
+                }
             }
 
             ConnectionConfig::ModbusTcp { modbus_tcp, .. } => {

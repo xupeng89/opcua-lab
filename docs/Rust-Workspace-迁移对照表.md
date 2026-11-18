@@ -17,7 +17,7 @@
 | `common::conversion` 统一 | ✅ 已完成 | `common/conversion.rs`（112 行） |
 | `client::discovery`（FindServers / GetEndpoints） | ⚠️ 部分：GetEndpoints 已完成，FindServers 未做 | `crates/comm-opcua/src/client/discovery.rs` |
 | 订阅恢复（`TransferSubscriptions`） | ❌ 未做（仅重建） | `client/run.rs` 重连后重建订阅 |
-| `comm-mqtt` 接入 workspace | ❌ 未做 | `crates/comm-mqtt/src/lib.rs` 0 行，member 注释 |
+| `comm-mqtt` 接入 workspace | ✅ 已完成 | `crates/comm-mqtt/`：topic/payload/config/bridge + 4 个端到端测试，见 `docs/MQTT-桥接.md` |
 | 跨协议 Point Registry / Router | ❌ 未做 | — |
 | 删除 `client_api` 兼容层 | ⏸ 暂留 | 14 行纯 re-export |
 
@@ -94,7 +94,7 @@
 
 依赖方向单向无环：`mod → lifecycle → {address_space, builder, values, node_registry, diagnostics, reload, simulation}`。`'static` 回调所需的共享状态集中在 `builder` / `lifecycle` 一处，其余模块只接收引用。
 
-验证：`cargo test --workspace` 实测 213 passed / 0 failed / 6 ignored（24 个测试目标，2026-11-18 本机 debug 构建）；`cargo clippy --workspace --all-targets` 无告警；CI 同口径（`.github/workflows/ci.yml`），基准见 `docs/CI-与性能基准.md`。
+验证：`cargo test --workspace` 实测 230 passed / 0 failed / 6 ignored（27 个测试目标，2026-11-18 本机 debug 构建）；`cargo clippy --workspace --all-targets` 无告警；CI 同口径（`.github/workflows/ci.yml`），基准见 `docs/CI-与性能基准.md`。
 
 ### 8. `common::conversion` 统一
 
@@ -106,7 +106,7 @@
 | --- | --- | --- | --- |
 | `client::discovery` | `GetEndpoints`、局域网扫描、mDNS 浏览已完成；`FindServers` / LDS 注册未做 | 已知地址和探测发现可用，标准 LDS 发现不可用 | P1 |
 | 订阅恢复 | 重连后重建订阅，未用 `TransferSubscriptions` | 断线期间的通知丢失无法续传 | P1 |
-| `comm-mqtt` | `src/lib.rs` 0 行、未加入 workspace members | 多协议扩展没有落点 | P2 |
+| `comm-mqtt` 鉴权与 TLS | 只有 broker/port/client_id 等基础字段，无 username/password、无 TLS | 接真实产线 broker 前必须补 | P1 |
 | 跨协议 Point Registry | 只有 OPC UA 侧的 `NodeMapping` | 多协议统一映射无公共层 | P2 |
 | 删除 `client_api` 兼容层 | 仍保留 re-export | 两套入口并存，新人易用旧路径 | P3 |
 | 诊断聚合 | `diagnostics.rs` 已模块化，指标口径与审计日志仍在各处 | 诊断口径分散 | P3 |
@@ -120,7 +120,7 @@
 
 ## 五、明确不做
 
-1. 不为架构而新增 crate：`comm-mqtt` 保持占位，直到真接 MQTT；
+1. 不为架构而新增 crate：`comm-mqtt` 是在真正实现 MQTT 双向桥接之后才纳入 workspace，不是空壳入列；
 2. 不把 `PointStore` 改 Trait；
 3. 不删旧 CLI（`opcua-server` / `opcua-client` 薄入口），它们是测试与回归的最小载体；
 4. 每步只做“移动 + re-export”，不同时改语义，语义变更单独一步便于回滚；

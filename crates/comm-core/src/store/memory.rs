@@ -93,9 +93,17 @@ impl PointStore {
                 .read()
                 .map_err(|_| PointError::LockPoisoned)?;
 
-            map.get(id)
-                .cloned()
-                .ok_or_else(|| PointError::NotFound(id.to_string()))?
+            match map.get(id).cloned() {
+                Some(metadata) => metadata,
+                // `register` 不写 metadata（可写性必须由业务显式声明），所以这里要
+                // 区分「点位根本没有」和「点位存在但没声明可写」：
+                // 后者报 NotFound 会让人以为点位注册失败，排查方向完全错。
+                None => {
+                    drop(map);
+                    self.get(id)?;
+                    return Err(PointError::NotWritable(id.to_string()));
+                }
+            }
         };
 
         if !metadata.writable {

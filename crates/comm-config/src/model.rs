@@ -506,6 +506,9 @@ pub struct MqttConfig {
     pub topic_prefix: String,
     pub qos: u8,
     pub retain: bool,
+    /// 上行合并间隔（毫秒）；缺省 200ms。同一间隔内每个点位只发最新值。
+    #[serde(default)]
+    pub flush_interval_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

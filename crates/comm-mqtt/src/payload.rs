@@ -1,0 +1,274 @@
+//! Payload 编解码（JSON，单行）。
+//!
+//! 上行（`<prefix>/points/<id>`）：
+//!
+//! ```json
+//! {"value":1.5,"type":"double","quality":"good","ts_ms":1763500000000,"revision":42}
+//! ```
+//!
+//! `type` 是自描述字段：JSON 数字本身分不清 i32/i64/f64，外部系统（Node-RED、
+//! 组态软件）靠它决定怎么解释 `value`。
+//!
+//! 下行（`<prefix>/set/<id>`）只需要 `value`：
+//!
+//! ```json
+//! {"value":1.5}
+//! ```
+//!
+//! 也接受裸文本（`1.5`、`true`、`hello`）——手写工具和 `mosquitto_pub` 不用拼 JSON。
+//! 目标类型以 `PointStore` 里的当前值为准，不信任 payload 里的 `type`：
+//! 让外部系统声明类型会导致「写错类型却覆盖成功」，宁可报类型不匹配。
+
+use anyhow::{Context, Result, bail};
+use comm_core::{PointQuality, PointState, PointValue};
+use serde_json::{Map, Value};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn type_name(value: &PointValue) -> &'static str {
+    match value {
+        PointValue::Boolean(_) => "boolean",
+        PointValue::Int32(_) => "int32",
+        PointValue::Int64(_) => "int64",
+        PointValue::Double(_) => "double",
+        PointValue::String(_) => "string",
+        PointValue::DoubleArray(_) => "double_array",
+        PointValue::Int32Array(_) => "int32_array",
+    }
+}
+
+fn quality_name(quality: PointQuality) -> &'static str {
+    match quality {
+        PointQuality::Good => "good",
+        PointQuality::Uncertain => "uncertain",
+        PointQuality::Bad => "bad",
+    }
+}
+
+fn value_to_json(value: &PointValue) -> Value {
+    match value {
+        PointValue::Boolean(value) => Value::Bool(*value),
+        PointValue::Int32(value) => Value::from(*value),
+        PointValue::Int64(value) => Value::from(*value),
+        PointValue::Double(value) => Value::from(*value),
+        PointValue::String(value) => Value::String(value.clone()),
+        PointValue::DoubleArray(values) => {
+            Value::Array(values.iter().map(|value| Value::from(*value)).collect())
+        }
+        PointValue::Int32Array(values) => {
+            Value::Array(values.iter().map(|value| Value::from(*value)).collect())
+        }
+    }
+}
+
+fn unix_millis(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64)
+}
+
+/// 编码一条点位状态为 MQTT payload。
+pub fn encode(state: &PointState) -> String {
+    let mut object = Map::new();
+    object.insert("value".into(), value_to_json(&state.value));
+    object.insert("type".into(), Value::String(type_name(&state.value).into()));
+    object.insert(
+        "quality".into(),
+        Value::String(quality_name(state.quality).into()),
+    );
+    object.insert("ts_ms".into(), Value::from(unix_millis(state.timestamp)));
+    object.insert("revision".into(), Value::from(state.revision));
+    Value::Object(object).to_string()
+}
+
+/// 从下行 payload 解码出目标点位的新值。
+///
+/// `current` 是 `PointStore` 里的现有值，决定目标类型；类型对不上直接报错，
+/// 不做隐式截断（`3.7` 写进 Int32 会被截成 3，在现场是难查的错值）。
+pub fn decode_value(payload: &str, current: &PointValue) -> Result<PointValue> {
+    let trimmed = payload.trim();
+    if trimmed.is_empty() {
+        bail!("payload 为空");
+    }
+
+    // 有 `{` 开头就按 JSON 对象取 `value`；否则整段当裸值（含 JSON 标量）。
+    let raw: Value = if trimmed.starts_with('{') {
+        let object: Value = serde_json::from_str(trimmed)
+            .with_context(|| format!("payload 不是合法 JSON: {trimmed}"))?;
+        object
+            .get("value")
+            .cloned()
+            .with_context(|| format!("payload 缺少 value 字段: {trimmed}"))?
+    } else {
+        serde_json::from_str(trimmed)
+            .unwrap_or_else(|_| Value::String(trimmed.trim_matches('"').to_owned()))
+    };
+
+    convert(raw, current).with_context(|| {
+        format!(
+            "payload 与点位类型 {} 不匹配: {trimmed}",
+            type_name(current)
+        )
+    })
+}
+
+fn convert(raw: Value, current: &PointValue) -> Result<PointValue> {
+    Ok(match current {
+        PointValue::Boolean(_) => PointValue::Boolean(as_bool(&raw)?),
+        PointValue::Int32(_) => PointValue::Int32(as_i64(&raw)? as i32),
+        PointValue::Int64(_) => PointValue::Int64(as_i64(&raw)?),
+        PointValue::Double(_) => PointValue::Double(as_f64(&raw)?),
+        PointValue::String(_) => PointValue::String(as_string(&raw)?),
+        PointValue::DoubleArray(_) => PointValue::DoubleArray(as_array(&raw, as_f64)?),
+        PointValue::Int32Array(_) => {
+            PointValue::Int32Array(as_array(&raw, |value| as_i64(value).map(|v| v as i32))?)
+        }
+    })
+}
+
+fn as_bool(raw: &Value) -> Result<bool> {
+    match raw {
+        Value::Bool(value) => Ok(*value),
+        Value::Number(number) => Ok(number.as_i64().unwrap_or(0) != 0),
+        Value::String(text) => match text.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "on" => Ok(true),
+            "false" | "0" | "off" => Ok(false),
+            other => bail!("不是布尔值: {other}"),
+        },
+        other => bail!("不是布尔值: {other}"),
+    }
+}
+
+fn as_i64(raw: &Value) -> Result<i64> {
+    match raw {
+        Value::Number(number) => number
+            .as_i64()
+            .or_else(|| {
+                number
+                    .as_f64()
+                    .filter(|v| v.fract() == 0.0)
+                    .map(|v| v as i64)
+            })
+            .with_context(|| format!("不是整数: {number}")),
+        Value::String(text) => text
+            .trim()
+            .parse::<i64>()
+            .with_context(|| format!("不是整数: {text}")),
+        other => bail!("不是整数: {other}"),
+    }
+}
+
+fn as_f64(raw: &Value) -> Result<f64> {
+    match raw {
+        Value::Number(number) => number.as_f64().context("不是数字"),
+        Value::String(text) => text
+            .trim()
+            .parse::<f64>()
+            .with_context(|| format!("不是数字: {text}")),
+        other => bail!("不是数字: {other}"),
+    }
+}
+
+fn as_string(raw: &Value) -> Result<String> {
+    match raw {
+        Value::String(text) => Ok(text.clone()),
+        Value::Bool(value) => Ok(value.to_string()),
+        Value::Number(number) => Ok(number.to_string()),
+        other => bail!("不是可转成字符串的标量: {other}"),
+    }
+}
+
+fn as_array<T>(raw: &Value, convert: impl Fn(&Value) -> Result<T>) -> Result<Vec<T>> {
+    let Value::Array(items) = raw else {
+        bail!("不是数组: {raw}");
+    };
+    items.iter().map(convert).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{decode_value, encode};
+    use comm_core::{PointQuality, PointState, PointValue};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    fn state(value: PointValue) -> PointState {
+        PointState {
+            id: "Process.Pressure".into(),
+            value,
+            quality: PointQuality::Good,
+            timestamp: UNIX_EPOCH + Duration::from_millis(1_763_500_000_000),
+            revision: 7,
+        }
+    }
+
+    #[test]
+    fn encode_carries_type_quality_and_time() {
+        let payload = encode(&state(PointValue::Double(1.25)));
+        let parsed: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(parsed["value"], serde_json::json!(1.25));
+        assert_eq!(parsed["type"], "double");
+        assert_eq!(parsed["quality"], "good");
+        assert_eq!(parsed["ts_ms"], 1_763_500_000_000_u64);
+        assert_eq!(parsed["revision"], 7);
+    }
+
+    #[test]
+    fn decode_accepts_json_and_bare_payloads() {
+        let current = PointValue::Double(0.0);
+        assert_eq!(
+            decode_value(r#"{"value":1.5}"#, &current).unwrap(),
+            PointValue::Double(1.5)
+        );
+        assert_eq!(
+            decode_value("2.5", &current).unwrap(),
+            PointValue::Double(2.5)
+        );
+        assert_eq!(
+            decode_value(r#"{"value":"3.5"}"#, &current).unwrap(),
+            PointValue::Double(3.5)
+        );
+
+        let boolean = PointValue::Boolean(false);
+        assert_eq!(
+            decode_value("true", &boolean).unwrap(),
+            PointValue::Boolean(true)
+        );
+        assert_eq!(
+            decode_value("0", &boolean).unwrap(),
+            PointValue::Boolean(false)
+        );
+
+        let text = PointValue::String(String::new());
+        assert_eq!(
+            decode_value("hello", &text).unwrap(),
+            PointValue::String("hello".into())
+        );
+    }
+
+    #[test]
+    fn decode_arrays_and_int_ranges() {
+        let doubles = PointValue::DoubleArray(vec![]);
+        assert_eq!(
+            decode_value("[1,2.5]", &doubles).unwrap(),
+            PointValue::DoubleArray(vec![1.0, 2.5])
+        );
+
+        let ints = PointValue::Int32Array(vec![]);
+        assert_eq!(
+            decode_value("[1,2]", &ints).unwrap(),
+            PointValue::Int32Array(vec![1, 2])
+        );
+        assert_eq!(
+            decode_value("42", &PointValue::Int64(0)).unwrap(),
+            PointValue::Int64(42)
+        );
+    }
+
+    #[test]
+    fn type_mismatch_is_rejected_not_truncated() {
+        // 小数写进 Int32：宁可报错，也不静默截断成 3。
+        assert!(decode_value("3.7", &PointValue::Int32(0)).is_err());
+        assert!(decode_value("abc", &PointValue::Int32(0)).is_err());
+        assert!(decode_value(r#"{"value":1}"#, &PointValue::String(String::new())).is_ok());
+        assert!(decode_value("", &PointValue::Double(0.0)).is_err());
+        assert!(decode_value(r#"{"x":1}"#, &PointValue::Double(0.0)).is_err());
+    }
+}
