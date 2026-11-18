@@ -1,113 +1,21 @@
-//! 点位数据源抽象。
+//! 内置数据源实现。
 //!
-//! 数据源自己决定节奏：模拟器按 `interval_ms` 推送，正式 PLC/采集程序在采集
-//! 回调或自己的线程里推送。生命周期只消费 [`PointUpdateSink`]，不轮询数据源。
+//! 数据源抽象（[`PointValueSource`] / [`PointUpdateSink`] / [`PointValueUpdate`] /
+//! [`SourceRuntimeContext`]）已上移到 `comm-core::source`：采集端（Modbus / PLC）
+//! 不该为了共用这套 trait 反向依赖 OPC UA 协议层。这里保留原有的导出路径，
+//! 并继续提供模拟与静态两个内置实现。
 
 use comm_config::{PointDataType, PointsConfig};
 use comm_core::{PointStore, PointValue};
 use std::{
-    sync::{
-        Arc, RwLock, RwLockReadGuard,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-    },
     thread,
     time::{Duration, Instant},
 };
 
-/// 数据源要求写入 `PointStore` 的一次点位更新。
-#[derive(Debug, Clone)]
-pub struct PointValueUpdate {
-    pub point_id: String,
-    pub value: PointValue,
-}
-
-impl PointValueUpdate {
-    pub fn new(point_id: impl Into<String>, value: PointValue) -> Self {
-        Self {
-            point_id: point_id.into(),
-            value,
-        }
-    }
-}
-
-/// 数据源运行时可见的上下文。
-///
-/// 数据源可以读取当前点位配置、配置代次、`PointStore` 和停止标志；
-/// 不能直接操作 UA Server。
-pub struct SourceRuntimeContext {
-    points: Arc<RwLock<PointsConfig>>,
-    generation: Arc<AtomicU64>,
-    shutdown: Arc<AtomicBool>,
-    store: PointStore,
-}
-
-impl SourceRuntimeContext {
-    pub(crate) fn new(
-        points: Arc<RwLock<PointsConfig>>,
-        generation: Arc<AtomicU64>,
-        shutdown: Arc<AtomicBool>,
-        store: PointStore,
-    ) -> Self {
-        Self {
-            points,
-            generation,
-            shutdown,
-            store,
-        }
-    }
-
-    /// 当前点位配置快照；热重载后读到的就是新配置。
-    pub fn points(&self) -> RwLockReadGuard<'_, PointsConfig> {
-        self.points.read().unwrap_or_else(|err| err.into_inner())
-    }
-
-    /// 点位配置代次；变化时数据源应重置计时/缓存。
-    pub fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Relaxed)
-    }
-
-    pub fn is_shutdown(&self) -> bool {
-        self.shutdown.load(Ordering::Relaxed)
-    }
-
-    pub fn store(&self) -> &PointStore {
-        &self.store
-    }
-}
-
-/// 数据源把值交给生命周期的出口。
-///
-/// `send` 返回 `false` 表示生命周期已停止（或消费端不可用），数据源应退出。
-pub struct PointUpdateSink {
-    handler: Box<dyn FnMut(PointValueUpdate) -> bool + Send>,
-}
-
-impl PointUpdateSink {
-    pub(crate) fn new(handler: impl FnMut(PointValueUpdate) -> bool + Send + 'static) -> Self {
-        Self {
-            handler: Box::new(handler),
-        }
-    }
-
-    /// 推送一次更新；返回 `false` 时数据源应停止。
-    pub fn send(&mut self, update: PointValueUpdate) -> bool {
-        (self.handler)(update)
-    }
-}
-
-/// 可替换的点位数据源。
-///
-/// 实现方自己控制发送节奏；生命周期只负责把 `sink` 收到的值写入 `PointStore`，
-/// 并保留权限、限值、诊断与订阅逻辑。
-pub trait PointValueSource: Send {
-    /// 日志与诊断用的数据源名称（可以是运行期配置出来的名字）。
-    fn name(&self) -> &str;
-
-    /// 运行数据源直到停止或 `sink.send` 返回 `false`。
-    ///
-    /// 高频源应先合并同一批点位，只推送最新值，避免无界堆积。
-    fn run(&mut self, context: &SourceRuntimeContext, sink: &mut PointUpdateSink);
-}
+// 保持原有 import 路径可用：`comm_opcua::server::simulation::PointValueSource` 等。
+pub use comm_core::source::{
+    PointUpdateSink, PointValueSource, PointValueUpdate, SourceRuntimeContext,
+};
 
 /// 默认数据源：按 `[points.simulation]` 做增量模拟。
 ///

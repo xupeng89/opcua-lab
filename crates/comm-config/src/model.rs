@@ -514,8 +514,15 @@ pub struct MqttConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModbusConfig {
+    /// Server 角色：监听地址；Client 角色：从站地址（`host:port`）。
     pub bind: String,
     pub unit_id: u8,
+    /// 轮询周期（毫秒）；缺省 200ms。
+    #[serde(default)]
+    pub poll_interval_ms: Option<u64>,
+    /// 单次请求超时（毫秒）；缺省 1000ms。
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
 }
 
 #[cfg(test)]

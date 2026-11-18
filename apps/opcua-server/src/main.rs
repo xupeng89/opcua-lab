@@ -2,33 +2,72 @@ use anyhow::{Result, bail};
 use comm_config::{
     OpcuaConnections, OpcuaRole, load_config, load_points, validate_config, validate_points,
 };
+use comm_modbus::{ModbusConnections, ModbusSource};
 use comm_opcua::{PointValueSource, SimulationSource, StaticSource, run_server_with_source};
 use std::path::Path;
 
-/// 解析 `--source <simulation|static>`；缺省 simulation，保持既有启动行为。
-fn parse_source(args: impl Iterator<Item = String>) -> Result<Box<dyn PointValueSource + Send>> {
-    let mut kind = "simulation".to_owned();
+/// 数据源选择；具体实例要等配置加载后才能构造（Modbus 需要连接参数）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SourceKind {
+    Simulation,
+    Static,
+    Modbus,
+}
+
+/// 解析 `--source <simulation|static|modbus>`；缺省 simulation，保持既有启动行为。
+fn parse_source_kind(args: impl Iterator<Item = String>) -> Result<SourceKind> {
+    let mut kind = SourceKind::Simulation;
     let mut args = args.peekable();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--source" => {
                 let Some(value) = args.next() else {
-                    bail!("--source 需要一个取值：simulation 或 static");
+                    bail!("--source 需要一个取值：simulation / static / modbus");
                 };
-                kind = value;
+                kind = match value.as_str() {
+                    "simulation" => SourceKind::Simulation,
+                    "static" => SourceKind::Static,
+                    "modbus" => SourceKind::Modbus,
+                    other => bail!("未知数据源 {other}；可选 simulation / static / modbus"),
+                };
             }
-            other => bail!("未知参数 {other}；用法：opcua-server [--source simulation|static]"),
+            other => {
+                bail!("未知参数 {other}；用法：opcua-server [--source simulation|static|modbus]")
+            }
         }
     }
-    match kind.as_str() {
-        "simulation" => Ok(Box::new(SimulationSource::default())),
-        "static" => Ok(Box::new(StaticSource)),
-        other => bail!("未知数据源 {other}；可选 simulation 或 static"),
-    }
+    Ok(kind)
+}
+
+fn build_source(
+    kind: SourceKind,
+    app: &comm_config::AppConfig,
+) -> Result<Box<dyn PointValueSource + Send>> {
+    Ok(match kind {
+        SourceKind::Simulation => Box::new(SimulationSource::default()),
+        SourceKind::Static => Box::new(StaticSource),
+        SourceKind::Modbus => {
+            let connections = ModbusConnections::from_config(app);
+            let Some(connection) = connections.iter().next() else {
+                bail!(
+                    "未配置 Modbus 采集连接：请在 config/server.toml 里加一条 \
+                     protocol = \"modbus_tcp\"、role = \"client\"、enabled = true 的连接"
+                );
+            };
+            println!(
+                "[Source] Modbus 采集: {} → {}（unit {}，周期 {}ms）",
+                connection.id,
+                connection.endpoint,
+                connection.unit_id,
+                connection.poll_interval.as_millis()
+            );
+            Box::new(ModbusSource::from_connection(connection))
+        }
+    })
 }
 
 fn main() -> Result<()> {
-    let source = parse_source(std::env::args().skip(1))?;
+    let kind = parse_source_kind(std::env::args().skip(1))?;
 
     let server_path = Path::new("config/server.toml");
     let app = load_config(server_path)?;
@@ -38,6 +77,7 @@ fn main() -> Result<()> {
     validate_config(&app)?;
     validate_points(&points)?;
 
+    let source = build_source(kind, &app)?;
     println!("[Source] 数据源: {}", source.name());
 
     // 应用层负责从整份配置里提取 OPC UA 角色配置，协议层只看到 UA 连接。
@@ -55,24 +95,50 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_source;
+    use super::{SourceKind, build_source, parse_source_kind};
+    use comm_config::{AppConfig, ApplicationConfig};
+
+    fn empty_app() -> AppConfig {
+        AppConfig {
+            application: ApplicationConfig {
+                name: "test".into(),
+                config_version: 1,
+            },
+            connections: Vec::new(),
+        }
+    }
 
     #[test]
     fn default_source_is_simulation() {
-        let source = parse_source(std::iter::empty()).unwrap();
+        let kind = parse_source_kind(std::iter::empty()).unwrap();
+        assert_eq!(kind, SourceKind::Simulation);
+        let source = build_source(kind, &empty_app()).unwrap();
         assert_eq!(source.name(), "Simulation");
     }
 
     #[test]
     fn static_source_is_selectable() {
-        let source = parse_source(["--source", "static"].into_iter().map(String::from)).unwrap();
-        assert_eq!(source.name(), "Static");
+        let kind = parse_source_kind(["--source", "static"].into_iter().map(String::from)).unwrap();
+        assert_eq!(kind, SourceKind::Static);
+        assert_eq!(build_source(kind, &empty_app()).unwrap().name(), "Static");
+    }
+
+    #[test]
+    fn modbus_without_connection_fails_with_actionable_message() {
+        let kind = parse_source_kind(["--source", "modbus"].into_iter().map(String::from)).unwrap();
+        assert_eq!(kind, SourceKind::Modbus);
+        let result = build_source(kind, &empty_app());
+        let Err(error) = result else {
+            panic!("没有 Modbus 连接时应当报错");
+        };
+        let message = format!("{error:#}");
+        assert!(message.contains("modbus_tcp"), "{message}");
     }
 
     #[test]
     fn unknown_source_and_args_are_rejected() {
-        assert!(parse_source(["--source", "plc"].into_iter().map(String::from)).is_err());
-        assert!(parse_source(["--source"].into_iter().map(String::from)).is_err());
-        assert!(parse_source(["--foo"].into_iter().map(String::from)).is_err());
+        assert!(parse_source_kind(["--source", "plc"].into_iter().map(String::from)).is_err());
+        assert!(parse_source_kind(["--source"].into_iter().map(String::from)).is_err());
+        assert!(parse_source_kind(["--foo"].into_iter().map(String::from)).is_err());
     }
 }

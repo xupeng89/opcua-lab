@@ -1,0 +1,71 @@
+# Modbus 采集示例点位：配合 config/server.toml 里 role = "client" 的 Modbus 连接使用。
+#
+#   cargo run -p opcua-server -- --source modbus
+#
+# 地址一律 0 起算（现场手册的 40001 对应 holding.address = 0）。
+# 点位不配 [points.modbus] 时不会被采集，但仍可作为 OPC UA 点位对外提供。
+
+[[objects]]
+id = "Plc"
+browse_name = "Plc"
+display_name = "Plc 设备"
+
+[[points]]
+id = "Plc.Pressure"
+parent = "Plc"
+browse_name = "Pressure"
+display_name = "压力"
+description = "现场变送器压力"
+engineering_unit = "bar"
+data_type = "double"
+access = "read_only"
+
+[points.modbus]
+register = "holding"
+address = 100
+# 原始为 16 位无符号整数，乘以 0.1 得到 bar。
+raw = "u16"
+scale = 0.1
+
+[[points]]
+id = "Plc.Temperature"
+parent = "Plc"
+browse_name = "Temperature"
+display_name = "温度"
+engineering_unit = "°C"
+data_type = "double"
+access = "read_only"
+
+[points.modbus]
+register = "holding"
+address = 102
+# 原始就是 IEEE754 单精度，占两个寄存器。
+raw = "f32"
+word_order = "big"
+
+[[points]]
+id = "Plc.Counter"
+parent = "Plc"
+browse_name = "Counter"
+display_name = "产量计数"
+data_type = "int32"
+access = "read_only"
+
+[points.modbus]
+register = "input"
+address = 300
+raw = "i32"
+
+[[points]]
+id = "Plc.Running"
+parent = "Plc"
+browse_name = "Running"
+display_name = "运行状态"
+point_kind = "status"
+data_type = "boolean"
+access = "read_only"
+
+[points.modbus]
+register = "coil"
+address = 7
+raw = "bool"

@@ -103,3 +103,17 @@ keep_alive_secs = 30
 topic_prefix = "dtsp/process"
 qos = 1
 retain = false
+
+# Modbus TCP 采集示例：role = "client" 时 bind 是从站地址（host:port）。
+# 启用后可用 `cargo run -p opcua-server -- --source modbus` 以 Modbus 为数据源。
+[[connections]]
+id = "plc-line-1"
+protocol = "modbus_tcp"
+role = "client"
+enabled = false
+
+[connections.modbus_tcp]
+bind = "192.168.1.10:502"
+unit_id = 1
+poll_interval_ms = 200
+timeout_ms = 1000

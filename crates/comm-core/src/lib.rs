@@ -22,4 +22,9 @@ pub use identity::{ExternalIdentity, RemotePointMapping};
 pub use point::{
     DataFreshness, FreshnessPolicy, PointMetadata, PointQuality, PointState, PointValue,
 };
+pub mod source;
+pub use source::{
+    CollectorHandle, CollectorSource, CollectorStats, PointUpdateSink, PointValueSource,
+    PointValueUpdate, SourceRuntimeContext,
+};
 pub use store::PointStore;

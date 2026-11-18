@@ -210,10 +210,22 @@ dependencies = [
 name = "comm-core"
 version = "0.1.0"
 dependencies = [
+ "comm-config",
  "criterion",
  "serde",
  "thiserror 2.0.21",
  "tokio",
+ "toml",
+]
+
+[[package]]
+name = "comm-modbus"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "comm-config",
+ "comm-core",
+ "toml",
 ]
 
 [[package]]
@@ -859,6 +871,7 @@ dependencies = [
  "anyhow",
  "comm-config",
  "comm-core",
+ "comm-modbus",
  "comm-opcua",
  "comm-tui",
  "open62541",

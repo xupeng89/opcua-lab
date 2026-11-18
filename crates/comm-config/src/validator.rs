@@ -1,6 +1,6 @@
 use crate::model::*;
 use crate::points::PointsConfig;
-use crate::points::{PointConfig, PointDataType};
+use crate::points::{ModbusAddressConfig, PointConfig, PointDataType};
 use anyhow::{Result, bail};
 use std::collections::HashSet;
 
@@ -399,6 +399,10 @@ pub fn validate_points(config: &PointsConfig) -> Result<()> {
             bail!("点位 {} 引用了不存在的父对象 {}", point.id, point.parent);
         }
 
+        if let Some(modbus) = &point.modbus {
+            validate_modbus_address(point, modbus)?;
+        }
+
         if let Err(message) = validate_initial_value(point) {
             bail!("{}: {}", point.id, message);
         }
@@ -516,6 +520,92 @@ fn validate_initial_value(point: &PointConfig) -> Result<(), String> {
         }
 
         PointDataType::Struct => unreachable!("结构体在上方已拦截"),
+    }
+
+    Ok(())
+}
+
+/// 校验点位上的 Modbus 地址映射。
+///
+/// 规则刻意严格：地址/编码一旦写错，采集端读回来的是「看起来正常的错值」，
+/// 比读不到更难发现，所以在启动阶段就把不可能的组合拦下来。
+fn validate_modbus_address(point: &PointConfig, modbus: &ModbusAddressConfig) -> Result<()> {
+    use crate::points::{ModbusRawType, PointDataType};
+
+    // 目标类型决定了能承载什么：字符串/数组/结构体在 Modbus 单值寄存器里没有对应编码。
+    match point.data_type {
+        PointDataType::Boolean | PointDataType::Int32 | PointDataType::Double => {}
+        PointDataType::Int64 => bail!(
+            "{}: Int64 在 Modbus 里需要 4 个寄存器，当前实现不支持（请用 double + scale 拆分）",
+            point.id
+        ),
+        other => bail!(
+            "{}: Modbus 采集不支持 data_type = {other:?}（仅 boolean / int32 / double）",
+            point.id
+        ),
+    }
+
+    let raw = modbus.raw.unwrap_or(match point.data_type {
+        PointDataType::Boolean => ModbusRawType::Bool,
+        PointDataType::Int32 => ModbusRawType::I32,
+        // double 默认按 32 位浮点读；整数寄存器 + scale 要显式写 raw。
+        _ => ModbusRawType::F32,
+    });
+
+    if raw == ModbusRawType::Bool {
+        if !modbus.register.is_bit() {
+            bail!(
+                "{}: raw = bool 只能用 coil / discrete 区（现为 {:?}）",
+                point.id,
+                modbus.register
+            );
+        }
+    } else if modbus.register.is_bit() {
+        bail!(
+            "{}: coil / discrete 区只能配 raw = bool（现为 {}）",
+            point.id,
+            raw.as_str()
+        );
+    }
+
+    if point.data_type == PointDataType::Boolean && raw != ModbusRawType::Bool {
+        bail!("{}: boolean 点位在 Modbus 侧必须用 raw = bool", point.id);
+    }
+
+    if point.data_type == PointDataType::Int32
+        && matches!(raw, ModbusRawType::F32 | ModbusRawType::Bool)
+    {
+        bail!("{}: int32 点位不能用 raw = {}", point.id, raw.as_str());
+    }
+
+    if let Some(scale) = modbus.scale
+        && (!scale.is_finite() || scale == 0.0)
+    {
+        bail!(
+            "{}: modbus.scale 必须是有限的非 0 值（现为 {scale}）",
+            point.id
+        );
+    }
+
+    if let Some(offset) = modbus.offset
+        && !offset.is_finite()
+    {
+        bail!("{}: modbus.offset 必须是有限值（现为 {offset}）", point.id);
+    }
+
+    let count = if modbus.register.is_bit() {
+        1
+    } else {
+        raw.register_count()
+    };
+    let end = u32::from(modbus.address) + u32::from(count);
+    if end > 65_536 {
+        bail!(
+            "{}: 地址 {} + {} 个寄存器超出 65535",
+            point.id,
+            modbus.address,
+            count
+        );
     }
 
     Ok(())

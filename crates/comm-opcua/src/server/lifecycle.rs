@@ -24,7 +24,7 @@ use super::diagnostics::write_u64;
 use super::node_registry::{apply_points_store, ensure_compatible_points};
 use super::reload::{Baseline, ReloadKind, wait_for_file_change_or_shutdown};
 use super::simulation::{
-    PointUpdateSink, PointValueSource, SimulationSource, SourceRuntimeContext,
+    PointUpdateSink, PointValueSource, PointValueUpdate, SimulationSource, SourceRuntimeContext,
 };
 
 enum GenerationEnd {
@@ -236,17 +236,20 @@ pub fn run_server_with_source(
         let sink_store = point_store.clone();
         let sink_counter = Arc::clone(&simulation_updates);
         let sink_shutdown = Arc::clone(&shutdown);
-        let mut sink = PointUpdateSink::new(move |update: super::simulation::PointValueUpdate| {
+        let mut sink = PointUpdateSink::new(move |update: PointValueUpdate| {
             if sink_shutdown.load(Ordering::Relaxed) {
                 return false;
             }
-            match sink_store.update(&update.point_id, update.value) {
+            // 采集侧读失败时用 Bad 推同一点位：值可能没变，但质量必须体现出来。
+            let quality = update.quality;
+            match sink_store.update_with_quality(&update.point_id, update.value, quality) {
                 Ok(state) => {
                     sink_counter.fetch_add(1, Ordering::Relaxed);
                     println!(
-                        "[Source:{source_name}] {} = {}, revision={}",
+                        "[Source:{source_name}] {} = {}, quality={:?}, revision={}",
                         update.point_id,
                         format_value(&state.value),
+                        state.quality,
                         state.revision
                     );
                 }

@@ -11,7 +11,6 @@
 
 mod address_space;
 mod builder;
-mod collector;
 mod diagnostics;
 mod lifecycle;
 mod node_registry;
@@ -22,7 +21,7 @@ mod values;
 #[cfg(test)]
 mod integration_test;
 
-pub use collector::{CollectorHandle, CollectorSource, CollectorStats};
+pub use comm_core::source::{CollectorHandle, CollectorSource, CollectorStats};
 pub use lifecycle::{run_server, run_server_with_source};
 pub use simulation::{
     PointUpdateSink, PointValueSource, PointValueUpdate, SimulationSource, SourceRuntimeContext,

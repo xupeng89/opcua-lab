@@ -121,6 +121,7 @@ impl PointsConfig {
                         .clone()
                         .unwrap_or_else(|| format!("{} {}", point.display_name, field.id)),
                     description: field.description.clone(),
+                    modbus: None,
                     point_kind: field.point_kind,
                     engineering_unit: field.engineering_unit.clone(),
                     data_type: field.data_type,
@@ -187,6 +188,99 @@ pub struct PointConfig {
     /// 结构体字段；仅 `data_type = "struct"` 时使用，加载时展开为「对象 + 子点位」。
     #[serde(default, rename = "struct")]
     pub struct_fields: Option<StructConfig>,
+    /// Modbus 侧地址映射；缺省表示该点位不参与 Modbus 采集。
+    #[serde(default)]
+    pub modbus: Option<ModbusAddressConfig>,
+}
+
+/// 点位在 Modbus 侧的地址映射。
+///
+/// 地址一律「0 起算」：现场手册写的 40001 对应 `address = 0`（holding 区第一点），
+/// 混用 1 起算/4xxxx 编号是最常见的错值来源，所以配置里不提供任何自动偏移。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModbusAddressConfig {
+    /// 从站地址；缺省用连接上的 `unit_id`。
+    #[serde(default)]
+    pub unit_id: Option<u8>,
+    /// 寄存器区；缺省 `holding`。
+    #[serde(default)]
+    pub register: ModbusRegister,
+    /// 起始地址（0 起算）。
+    pub address: u16,
+    /// 原始编码；缺省按点位 `data_type` 推断。
+    #[serde(default)]
+    pub raw: Option<ModbusRawType>,
+    /// 工程值 = 原始值 × scale + offset；缺省 1 / 0。
+    #[serde(default)]
+    pub scale: Option<f64>,
+    #[serde(default)]
+    pub offset: Option<f64>,
+    /// 32 位跨两个寄存器时的高低位顺序；缺省 `big`。
+    #[serde(default)]
+    pub word_order: WordOrder,
+}
+
+/// Modbus 寄存器区。
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ModbusRegister {
+    Coil,
+    Discrete,
+    #[default]
+    Holding,
+    Input,
+}
+
+impl ModbusRegister {
+    pub fn is_bit(self) -> bool {
+        matches!(self, Self::Coil | Self::Discrete)
+    }
+}
+
+/// 寄存器原始编码。
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ModbusRawType {
+    U16,
+    I16,
+    U32,
+    I32,
+    F32,
+    /// 仅位区（coil / discrete）可用。
+    Bool,
+}
+
+impl ModbusRawType {
+    /// 占用多少个 16 位寄存器（位区恒为 1）。
+    pub const fn register_count(self) -> u16 {
+        match self {
+            Self::U16 | Self::I16 | Self::Bool => 1,
+            Self::U32 | Self::I32 | Self::F32 => 2,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::U16 => "u16",
+            Self::I16 => "i16",
+            Self::U32 => "u32",
+            Self::I32 => "i32",
+            Self::F32 => "f32",
+            Self::Bool => "bool",
+        }
+    }
+}
+
+/// 32 位值跨两个寄存器时的拼接顺序。
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WordOrder {
+    /// 高字在前（多数 PLC 的默认）。
+    #[default]
+    Big,
+    /// 低字在前（部分仪表/老设备）。
+    Little,
 }
 
 /// 结构体点位定义：本身不承载值，展开成 OPC UA 的「Object + HasComponent 子变量」。

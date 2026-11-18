@@ -1,0 +1,350 @@
+//! 端到端：真实 Modbus TCP 报文往返（测试内起假从站）。
+
+mod support;
+
+use comm_config::{PointDataType, PointsConfig};
+use comm_core::source::{PointUpdateSink, PointValueSource, SourceRuntimeContext};
+use comm_core::{PointQuality, PointStore, PointValue};
+use comm_modbus::{ModbusClient, ModbusSource};
+use std::{
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    thread,
+    time::Duration,
+};
+use support::{FakeSlave, spawn_fake_slave};
+
+fn points_config(toml_text: &str) -> PointsConfig {
+    toml::from_str(toml_text).expect("点位配置解析失败")
+}
+
+/// 起一个采集线程：假从站 → ModbusSource → PointStore。
+struct Harness {
+    shutdown: Arc<AtomicBool>,
+    store: PointStore,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl Harness {
+    fn start(points: PointsConfig, slave: &FakeSlave) -> Self {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let store = PointStore::new(64);
+        for point in &points.points {
+            // 初始值类型必须和点位类型一致，否则后续 update 会类型不匹配。
+            let initial = match point.data_type {
+                PointDataType::Boolean => PointValue::Boolean(false),
+                PointDataType::Int32 => PointValue::Int32(0),
+                _ => PointValue::Double(0.0),
+            };
+            store.register(point.id.clone(), initial).unwrap();
+        }
+
+        let context = SourceRuntimeContext::new(
+            Arc::new(RwLock::new(points)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::clone(&shutdown),
+            store.clone(),
+        );
+
+        let mut source = ModbusSource::new(
+            "test",
+            format!("127.0.0.1:{}", slave.port()),
+            1,
+            Duration::from_millis(20),
+            Duration::from_millis(500),
+        );
+
+        let sink_store = store.clone();
+        let worker = thread::spawn(move || {
+            let mut sink = PointUpdateSink::new(move |update| {
+                sink_store
+                    .update_with_quality(&update.point_id, update.value, update.quality)
+                    .is_ok()
+            });
+            source.run(&context, &mut sink);
+        });
+
+        Self {
+            shutdown,
+            store,
+            worker: Some(worker),
+        }
+    }
+
+    fn stop(&mut self) {
+        self.shutdown.store(true, Ordering::Relaxed);
+        if let Some(worker) = self.worker.take() {
+            worker.join().expect("采集线程异常退出");
+        }
+    }
+}
+
+fn wait_until(mut predicate: impl FnMut() -> bool, timeout: Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        if predicate() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    predicate()
+}
+
+const OBJECT: &str = r#"
+[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+"#;
+
+#[test]
+fn reads_holding_registers_and_scales_into_points() {
+    let slave = spawn_fake_slave();
+    // 原始 1500 → 150.0（scale 0.1）
+    slave.set_register(100, 1500);
+    // 0x42480000 = 50.0 的 f32，高字在前
+    slave.set_register(102, 0x4248);
+    slave.set_register(103, 0x0000);
+
+    let points = points_config(&format!(
+        r#"{OBJECT}
+[[points]]
+id = "Pressure"
+parent = "Process"
+browse_name = "Pressure"
+display_name = "Pressure"
+data_type = "double"
+access = "read_only"
+[points.modbus]
+address = 100
+raw = "u16"
+scale = 0.1
+
+[[points]]
+id = "Temperature"
+parent = "Process"
+browse_name = "Temperature"
+display_name = "Temperature"
+data_type = "double"
+access = "read_only"
+[points.modbus]
+address = 102
+raw = "f32"
+"#
+    ));
+
+    let mut harness = Harness::start(points, &slave);
+    let ok = wait_until(
+        || {
+            harness
+                .store
+                .get("Pressure")
+                .map(|s| s.value == PointValue::Double(150.0))
+                .unwrap_or(false)
+                && harness
+                    .store
+                    .get("Temperature")
+                    .map(|s| s.value == PointValue::Double(50.0))
+                    .unwrap_or(false)
+        },
+        Duration::from_secs(3),
+    );
+
+    assert!(
+        ok,
+        "没读到期望值：Pressure={:?} Temperature={:?}",
+        harness.store.get("Pressure").ok().map(|s| s.value),
+        harness.store.get("Temperature").ok().map(|s| s.value)
+    );
+    assert_eq!(
+        harness.store.get("Pressure").unwrap().quality,
+        PointQuality::Good
+    );
+    harness.stop();
+}
+
+#[test]
+fn exception_response_degrades_points_to_bad() {
+    let slave = spawn_fake_slave();
+    slave.set_register(200, 1000);
+
+    let points = points_config(&format!(
+        r#"{OBJECT}
+[[points]]
+id = "Flow"
+parent = "Process"
+browse_name = "Flow"
+display_name = "Flow"
+data_type = "double"
+access = "read_only"
+[points.modbus]
+address = 200
+raw = "u16"
+"#
+    ));
+
+    let mut harness = Harness::start(points, &slave);
+    assert!(
+        wait_until(
+            || harness
+                .store
+                .get("Flow")
+                .map(|s| s.value == PointValue::Double(1000.0))
+                .unwrap_or(false),
+            Duration::from_secs(3),
+        ),
+        "先要读到正常值"
+    );
+
+    // 从站开始返回异常码 0x02（非法数据地址）
+    slave.set_exception(Some(0x02));
+    let degraded = wait_until(
+        || {
+            harness
+                .store
+                .get("Flow")
+                .map(|s| s.quality == PointQuality::Bad)
+                .unwrap_or(false)
+        },
+        Duration::from_secs(3),
+    );
+    assert!(degraded, "异常响应应把点位质量降为 Bad");
+    // 值保持上一次采集结果，不清零。
+    assert_eq!(
+        harness.store.get("Flow").unwrap().value,
+        PointValue::Double(1000.0)
+    );
+
+    // 恢复后质量回到 Good。
+    slave.set_exception(None);
+    assert!(
+        wait_until(
+            || harness
+                .store
+                .get("Flow")
+                .map(|s| s.quality == PointQuality::Good)
+                .unwrap_or(false),
+            Duration::from_secs(3),
+        ),
+        "异常恢复后质量应回到 Good"
+    );
+    harness.stop();
+}
+
+#[test]
+fn reads_coils_as_booleans() {
+    let slave = spawn_fake_slave();
+    slave.set_bit(7, true);
+    slave.set_bit(9, true);
+
+    let points = points_config(&format!(
+        r#"{OBJECT}
+[[points]]
+id = "Running"
+parent = "Process"
+browse_name = "Running"
+display_name = "Running"
+data_type = "boolean"
+access = "read_only"
+[points.modbus]
+register = "coil"
+address = 7
+raw = "bool"
+"#
+    ));
+
+    let mut harness = Harness::start(points, &slave);
+    assert!(
+        wait_until(
+            || harness
+                .store
+                .get("Running")
+                .map(|s| s.value == PointValue::Boolean(true))
+                .unwrap_or(false),
+            Duration::from_secs(3),
+        ),
+        "线圈应为 true"
+    );
+    harness.stop();
+}
+
+#[test]
+fn client_writes_registers_on_the_slave() {
+    let slave = spawn_fake_slave();
+    let mut client = ModbusClient::new(
+        format!("127.0.0.1:{}", slave.port()),
+        Duration::from_millis(500),
+    );
+
+    client
+        .write_single_register(1, 50, 1234)
+        .expect("写单寄存器");
+    assert_eq!(slave.register(50), Some(1234));
+
+    client
+        .write_multiple_registers(1, 60, &[11, 22, 33])
+        .expect("写多寄存器");
+    assert_eq!(slave.register(60), Some(11));
+    assert_eq!(slave.register(61), Some(22));
+    assert_eq!(slave.register(62), Some(33));
+
+    // 写完能读回来。
+    let result = client
+        .read(1, comm_modbus::RegisterKind::Holding, 60, 3)
+        .unwrap();
+    match result {
+        comm_modbus::ReadResult::Words(words) => assert_eq!(words, vec![11, 22, 33]),
+        other => panic!("期望寄存器数据，得到 {other:?}"),
+    }
+
+    slave.shutdown();
+}
+
+#[test]
+fn collection_survives_slave_going_away() {
+    let slave = spawn_fake_slave();
+    slave.set_register(10, 7);
+
+    let points = points_config(&format!(
+        r#"{OBJECT}
+[[points]]
+id = "P"
+parent = "Process"
+browse_name = "P"
+display_name = "P"
+data_type = "double"
+access = "read_only"
+[points.modbus]
+address = 10
+raw = "u16"
+"#
+    ));
+
+    let mut harness = Harness::start(points, &slave);
+    assert!(wait_until(
+        || harness
+            .store
+            .get("P")
+            .map(|s| s.value == PointValue::Double(7.0))
+            .unwrap_or(false),
+        Duration::from_secs(3),
+    ));
+
+    // 从站整体消失：采集线程不该 panic 退出，质量降 Bad。
+    slave.shutdown();
+    assert!(
+        wait_until(
+            || harness
+                .store
+                .get("P")
+                .map(|s| s.quality == PointQuality::Bad)
+                .unwrap_or(false),
+            Duration::from_secs(3),
+        ),
+        "断链后应降 Bad"
+    );
+
+    harness.stop();
+}

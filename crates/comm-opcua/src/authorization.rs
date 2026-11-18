@@ -573,6 +573,7 @@ mod tests {
             simulation: None,
             limits: None,
             struct_fields: None,
+            modbus: None,
         }
     }
 

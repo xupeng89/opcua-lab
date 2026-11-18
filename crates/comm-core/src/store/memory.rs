@@ -151,6 +151,19 @@ impl PointStore {
     }
 
     pub fn update(&self, id: &str, value: PointValue) -> Result<PointState, PointError> {
+        self.update_with_quality(id, value, PointQuality::Good)
+    }
+
+    /// 带质量的一次写入。
+    ///
+    /// 采集侧读失败时要用 `Bad` 推「上次的值」：值本身没变，但上层必须看到
+    /// 这个点已经不可信。`update` 是它 `Good` 的简写。
+    pub fn update_with_quality(
+        &self,
+        id: &str,
+        value: PointValue,
+        quality: PointQuality,
+    ) -> Result<PointState, PointError> {
         validate_value(id, &value)?;
 
         let mut points = self
@@ -168,7 +181,7 @@ impl PointStore {
         }
 
         point.value = value;
-        point.quality = PointQuality::Good;
+        point.quality = quality;
         point.timestamp = SystemTime::now();
         point.revision += 1;
 

@@ -1,25 +1,140 @@
-//! 正式采集数据源适配器骨架。
+//! 数据源抽象与采集合并。
 //!
-//! 采集侧（PLC 轮询线程、SDK 回调、OPC UA 客户端订阅等）在**自己的线程**里
-//! 调 [`CollectorHandle::publish`]；适配器内部按点位合并、只保留最新值，
-//! [`PointValueSource::run`] 只负责把合并结果转发给 sink，绝不做网络读。
+//! 这里只描述「某个东西往 `PointStore` 推点位值」，不涉及任何具体协议：
+//! OPC UA 服务端、Modbus 采集器、模拟器实现同一个 [`PointValueSource`]，
+//! 生命周期只消费 [`PointUpdateSink`]，不轮询数据源。
 //!
-//! 这样高频采集不会刷爆 PointStore/日志：两次转发之间同一点位发布 N 次，
-//! sink 只收到最后一个值（合并计数见 [`CollectorStats`]）。
+//! 放在 `comm-core` 而不是 `comm-opcua`，是因为采集端（Modbus/PLC）不该为了
+//! 用一套 trait 去反向依赖 OPC UA 协议层。
 
-use super::simulation::{
-    PointUpdateSink, PointValueSource, PointValueUpdate, SourceRuntimeContext,
-};
-use comm_core::PointValue;
+use crate::{PointQuality, PointStore, PointValue};
+use comm_config::PointsConfig;
 use std::{
     collections::HashMap,
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, RwLock, RwLockReadGuard,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
     time::Duration,
 };
+
+/// 数据源要求写入 `PointStore` 的一次点位更新。
+#[derive(Debug, Clone)]
+pub struct PointValueUpdate {
+    pub point_id: String,
+    pub value: PointValue,
+    /// 本次采样的质量。正常采样为 `Good`；采集失败（超时、异常码、断链）
+    /// 用 `Bad` 推同一个点位，让上层看到「这个值已经不新鲜」而不是继续显示旧值。
+    pub quality: PointQuality,
+}
+
+impl PointValueUpdate {
+    pub fn new(point_id: impl Into<String>, value: PointValue) -> Self {
+        Self {
+            point_id: point_id.into(),
+            value,
+            quality: PointQuality::Good,
+        }
+    }
+
+    /// 指定质量的更新。
+    pub fn with_quality(
+        point_id: impl Into<String>,
+        value: PointValue,
+        quality: PointQuality,
+    ) -> Self {
+        Self {
+            point_id: point_id.into(),
+            value,
+            quality,
+        }
+    }
+
+    /// 采集侧读失败：沿用上一次的值，只把质量降为 `Bad`。
+    pub fn degraded(point_id: impl Into<String>, last_value: PointValue) -> Self {
+        Self::with_quality(point_id, last_value, PointQuality::Bad)
+    }
+}
+
+/// 数据源运行时可见的上下文。
+///
+/// 数据源可以读取当前点位配置、配置代次、`PointStore` 和停止标志；
+/// 不能直接操作 UA Server。
+pub struct SourceRuntimeContext {
+    points: Arc<RwLock<PointsConfig>>,
+    generation: Arc<AtomicU64>,
+    shutdown: Arc<AtomicBool>,
+    store: PointStore,
+}
+
+impl SourceRuntimeContext {
+    pub fn new(
+        points: Arc<RwLock<PointsConfig>>,
+        generation: Arc<AtomicU64>,
+        shutdown: Arc<AtomicBool>,
+        store: PointStore,
+    ) -> Self {
+        Self {
+            points,
+            generation,
+            shutdown,
+            store,
+        }
+    }
+
+    /// 当前点位配置快照；热重载后读到的就是新配置。
+    pub fn points(&self) -> RwLockReadGuard<'_, PointsConfig> {
+        self.points.read().unwrap_or_else(|err| err.into_inner())
+    }
+
+    /// 点位配置代次；变化时数据源应重置计时/缓存。
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Relaxed)
+    }
+
+    pub fn is_shutdown(&self) -> bool {
+        self.shutdown.load(Ordering::Relaxed)
+    }
+
+    pub fn store(&self) -> &PointStore {
+        &self.store
+    }
+}
+
+/// 数据源把值交给生命周期的出口。
+///
+/// `send` 返回 `false` 表示生命周期已停止（或消费端不可用），数据源应退出。
+pub struct PointUpdateSink {
+    handler: Box<dyn FnMut(PointValueUpdate) -> bool + Send>,
+}
+
+impl PointUpdateSink {
+    pub fn new(handler: impl FnMut(PointValueUpdate) -> bool + Send + 'static) -> Self {
+        Self {
+            handler: Box::new(handler),
+        }
+    }
+
+    /// 推送一次更新；返回 `false` 时数据源应停止。
+    pub fn send(&mut self, update: PointValueUpdate) -> bool {
+        (self.handler)(update)
+    }
+}
+
+/// 可替换的点位数据源。
+///
+/// 实现方自己控制发送节奏；生命周期只负责把 `sink` 收到的值写入 `PointStore`，
+/// 并保留权限、限值、诊断与订阅逻辑。
+pub trait PointValueSource: Send {
+    /// 日志与诊断用的数据源名称（可以是运行期配置出来的名字）。
+    fn name(&self) -> &str;
+
+    /// 运行数据源直到停止或 `sink.send` 返回 `false`。
+    ///
+    /// 高频源应先合并同一批点位，只推送最新值，避免无界堆积。
+    fn run(&mut self, context: &SourceRuntimeContext, sink: &mut PointUpdateSink);
+}
 
 /// 采集侧共享的合并缓存：同一点位只保留最新值。
 #[derive(Default)]
@@ -136,12 +251,11 @@ impl PointValueSource for CollectorSource {
 
 #[cfg(test)]
 mod tests {
-    use super::CollectorSource;
-    use crate::server::simulation::{
-        PointUpdateSink, PointValueSource, PointValueUpdate, SourceRuntimeContext,
+    use super::{
+        CollectorSource, PointUpdateSink, PointValueSource, PointValueUpdate, SourceRuntimeContext,
     };
+    use crate::{PointQuality, PointStore, PointValue};
     use comm_config::PointsConfig;
-    use comm_core::{PointStore, PointValue};
     use std::{
         sync::{
             Arc, Mutex, RwLock,
@@ -197,6 +311,7 @@ mod tests {
         assert_eq!(updates.len(), 1, "200 次发布应合并为 1 次转发");
         assert_eq!(updates[0].point_id, "Pressure");
         assert!(matches!(updates[0].value, PointValue::Double(v) if v == 199.0));
+        assert_eq!(updates[0].quality, PointQuality::Good);
     }
 
     #[test]
@@ -208,5 +323,12 @@ mod tests {
         let mut sink = PointUpdateSink::new(|_| false);
         // sink 返回 false：run 应立即返回，而不是等 shutdown。
         source.run(&ctx, &mut sink);
+    }
+
+    #[test]
+    fn degraded_update_keeps_value_and_marks_bad() {
+        let update = PointValueUpdate::degraded("Pressure", PointValue::Double(1.5));
+        assert_eq!(update.quality, PointQuality::Bad);
+        assert_eq!(update.value, PointValue::Double(1.5));
     }
 }

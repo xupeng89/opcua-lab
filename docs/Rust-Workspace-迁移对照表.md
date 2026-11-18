@@ -94,7 +94,7 @@
 
 依赖方向单向无环：`mod → lifecycle → {address_space, builder, values, node_registry, diagnostics, reload, simulation}`。`'static` 回调所需的共享状态集中在 `builder` / `lifecycle` 一处，其余模块只接收引用。
 
-验证：`cargo test --workspace` 实测 230 passed / 0 failed / 6 ignored（27 个测试目标，2026-11-18 本机 debug 构建）；`cargo clippy --workspace --all-targets` 无告警；CI 同口径（`.github/workflows/ci.yml`），基准见 `docs/CI-与性能基准.md`。
+验证：`cargo test --workspace` 实测 252 passed / 0 failed / 6 ignored（30 个测试目标，2026-11-18 本机 debug 构建）；`cargo clippy --workspace --all-targets` 无告警；CI 同口径（`.github/workflows/ci.yml`），基准见 `docs/CI-与性能基准.md`。
 
 ### 8. `common::conversion` 统一
 
@@ -106,6 +106,7 @@
 | --- | --- | --- | --- |
 | `client::discovery` | `GetEndpoints`、局域网扫描、mDNS 浏览已完成；`FindServers` / LDS 注册未做 | 已知地址和探测发现可用，标准 LDS 发现不可用 | P1 |
 | 订阅恢复 | 重连后重建订阅，未用 `TransferSubscriptions` | 断线期间的通知丢失无法续传 | P1 |
+| `comm-modbus` 写回 PLC | 仅采集，UA 写入不下发到从站 | 设定值下发需要区分采集值与外部写入 | P1 |
 | `comm-mqtt` 鉴权与 TLS | 只有 broker/port/client_id 等基础字段，无 username/password、无 TLS | 接真实产线 broker 前必须补 | P1 |
 | 跨协议 Point Registry | 只有 OPC UA 侧的 `NodeMapping` | 多协议统一映射无公共层 | P2 |
 | 删除 `client_api` 兼容层 | 仍保留 re-export | 两套入口并存，新人易用旧路径 | P3 |

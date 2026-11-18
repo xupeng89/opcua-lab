@@ -5,6 +5,7 @@ members = [
     "crates/comm-core",
     "crates/comm-opcua",
     "crates/comm-mqtt",
+    "crates/comm-modbus",
     "apps/opcua-server",
     "apps/opcua-client",
     "crates/comm-tui",

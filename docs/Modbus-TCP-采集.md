@@ -1,0 +1,124 @@
+# Modbus TCP 采集
+
+`crates/comm-modbus` 把 PLC 寄存器接进统一点位模型：采集侧的 Modbus 轮询 → `PointStore` → OPC UA 对外提供，业务层不需要知道数据来自 PLC 还是模拟器。
+
+## 分层位置
+
+```
+Modbus PLC ──► comm-modbus（协议 + 采集）
+                  │  publish / sink
+                  ▼
+              comm-core（PointStore / 质量 / 事件）
+                  ▲
+                  │  同一套 PointValueSource / PointUpdateSink
+              comm-opcua（对外 OPC UA）
+```
+
+关键约束：`comm-modbus` **只依赖 `comm-core` 与 `comm-config`**，不依赖 `comm-opcua`。为此数据源抽象（`PointValueSource` / `PointUpdateSink` / `PointValueUpdate` / `SourceRuntimeContext` / `CollectorHandle`）已从 `comm-opcua` 上移到 `comm-core::source`——采集端为了共用一套 trait 去反向依赖 OPC UA 是不合理的。`comm_opcua::PointValueSource` 等旧路径仍然可用（re-export）。
+
+## 配置
+
+连接（`config/server.toml`，仓库里已带一条 `enabled = false` 的示例）：
+
+```toml
+[[connections]]
+id = "plc-line-1"
+protocol = "modbus_tcp"
+role = "client"          # client = 采集端；server = 监听端（未实现）
+enabled = true
+
+[connections.modbus_tcp]
+bind = "192.168.1.10:502"   # client 角色下是「从站地址」，省略端口按 502
+unit_id = 1
+poll_interval_ms = 200      # 可选，缺省 200
+timeout_ms = 1000           # 可选，缺省 1000
+```
+
+点位（`config/points.toml`，示例见 `config/points-modbus-demo.toml`）：
+
+```toml
+[[points]]
+id = "Plc.Pressure"
+parent = "Plc"
+browse_name = "Pressure"
+display_name = "压力"
+data_type = "double"
+access = "read_only"
+
+[points.modbus]
+register = "holding"    # holding | input | coil | discrete，缺省 holding
+address = 100           # 0 起算！手册里的 40001 对应 0
+raw = "u16"             # u16 | i16 | u32 | i32 | f32 | bool，缺省按 data_type 推断
+scale = 0.1             # 工程值 = 原始值 × scale + offset
+offset = 0.0
+word_order = "big"      # 32 位跨两寄存器时的高低位顺序
+```
+
+**地址 0 起算**是硬约定：现场手册常用 1 起算或 4xxxx 编号，混用是「值看起来正常但全错」的典型来源，所以配置里不提供任何自动偏移。
+
+## 数据类型映射
+
+| 点位 `data_type` | 缺省 `raw` | 说明 |
+|---|---|---|
+| `double` | `f32` | 2 个寄存器；整数寄存器 + 工程量要用 `raw = "u16"/"i16"` 加 `scale` |
+| `int32` | `i32` | 2 个寄存器 |
+| `boolean` | `bool` | 只能配 `coil` / `discrete` |
+| `int64` | — | 需要 4 个寄存器，暂不支持（启动校验直接拒绝） |
+| `string` / 数组 / `struct` | — | 不支持 |
+
+启动校验会拦下所有「不可能正确」的组合（`bool` 落在寄存器区、`int32` 配 `f32`、`scale = 0`、地址越界等），因为读回来的是「看起来正常的错值」，比读不到更难发现。
+
+## 批量读与节流
+
+两层节流别混：
+
+1. **采集层**：`poll_interval_ms` 决定多久读一次从站；
+2. **合并层**：`CollectorSource` / 生命周期按自己的节拍把值写进 `PointStore`。
+
+同一从站、同一寄存器区、间隔 ≤ 16 个寄存器的点位会合并成一次读请求——500 个离散点位不会变成 500 条报文。合并后的块可能带空洞，解码时按各自地址算偏移。
+
+## 失败处理
+
+读失败（超时、断链、异常码）**不逐点位报错**：同一个块里的点位一起推 `Bad` 质量，值沿用上一次采集结果。
+
+- 断链时 PLC 整片失败，逐条打日志只会把日志刷爆；
+- 上层真正需要的信号是「值在，但已不可信」——`PointQuality::Bad` 会带到 OPC UA 的 `StatusCode`；
+- 连接失败后客户端主动断开，下一轮重新建连，采集线程不退出，PLC 重启一次不影响进程。
+
+`PointStore::update_with_quality` 是为这条路径新增的核心能力：值可以不变，质量必须能独立变化。
+
+## 怎么跑
+
+```sh
+# 1. 启用 config/server.toml 里的 modbus 连接，按现场改地址
+# 2. 把要采集的点位写进 config/points.toml（参考 points-modbus-demo.toml）
+cargo run -p opcua-server -- --source modbus
+```
+
+启动日志会打印采集计划：
+
+```
+[Source] Modbus 采集: plc-line-1 → 192.168.1.10:502（unit 1，周期 200ms）
+[Modbus:plc-line-1] 采集计划: 4 个点位 / 2 个读块（跳过 12 个未配 modbus 的点位）
+```
+
+## 测试
+
+不依赖真实 PLC：测试内起一个假从站（真 TCP + 真 MBAP 报文），覆盖
+
+- 保持寄存器读 + `scale` 换算、`f32` 双寄存器解码
+- 线圈读成布尔
+- 异常码（0x02 非法数据地址）→ 质量降 `Bad`、值不变；异常解除后回到 `Good`
+- 从站彻底消失 → 仍降 `Bad` 且采集线程不退出
+- 客户端写单寄存器 / 写多寄存器并读回校验
+
+```sh
+cargo test -p comm-modbus
+```
+
+## 已知边界
+
+- **只做采集，还没做写回 PLC**：UA 侧写入走 `PointStore`，目前不会下发到 Modbus 从站（`ModbusClient` 已有写能力，缺的是「外部写入 → 回写 PLC」的旁路，需要区分采集值与外部写入，否则会自己写自己）。
+- **不支持 Modbus 串口（RTU）**、不支持 FC05/FC15（写线圈）、FC23（读写复合）。
+- **单从站单连接**：一条连接对应一个 `unit_id` 缺省值；多点位可用 `[points.modbus].unit_id` 覆盖，但同一 TCP 连接上串行请求，不并发。
+- **不做写值反算**：`scale`/`offset` 只用于读取方向，将来做写回时必须同时实现反向换算并处理量程裁剪。
