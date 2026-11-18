@@ -265,9 +265,7 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
                 }
                 app.group_panel = false;
                 app.active_group = None;
-                // 应用后直接按组展开节点树；All points 回到全量树。
-                app.group_view = !app.subscribe_all;
-                app.rebuild_view();
+                // 视图切换放到订阅重建成功之后，失败时保持当前节点树。
                 return Some(Command::ApplyGroups);
             }
             KeyCode::Char(' ') => {
@@ -296,6 +294,9 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
                 app.active_group = None;
                 if app.groups.is_empty() {
                     app.subscribe_all = true;
+                    // 没有分组就回到全量树，避免面板关闭后残留分组视图。
+                    app.group_view = false;
+                    app.rebuild_view();
                 }
                 app.log(format!("Group '{}' removed", removed.name));
             }
@@ -312,15 +313,6 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
             KeyCode::Char('q') => app.quit = true,
             KeyCode::Char('d') => return Some(Command::Scan),
             KeyCode::Char('m') => return Some(Command::Mdns),
-            KeyCode::Char('v') if !app.groups.is_empty() => {
-                app.group_view = !app.group_view;
-                app.rebuild_view();
-                app.log(if app.group_view {
-                    "View: grouped"
-                } else {
-                    "View: browse tree"
-                });
-            }
             KeyCode::Char('g') => {
                 if app.active_group.is_some() {
                     app.active_group = None;
@@ -526,10 +518,27 @@ mod tests {
             Some(Command::ApplyGroups)
         ));
         assert!(!app.group_panel);
-        assert!(app.group_view, "应用分组后应切到按组视图");
+        // 视图切换由 Runtime 在订阅重建成功后执行，输入层不再提前改树。
+        assert!(!app.group_view);
+        app.show_scope_view();
+        assert!(app.group_view, "订阅成功后才切到按组视图");
         assert_eq!(app.entries[0].name, "[line1]");
         assert_eq!(app.entries[1].name, "Process.Temperature");
         assert_eq!(app.entries[1].depth, 1);
+
+        // 删除最后一个分组：回到全量范围且恢复 Browse 树。
+        handle_key(&mut app, key(KeyCode::Char('g')));
+        app.group_selected = 1;
+        handle_key(&mut app, key(KeyCode::Char('x')));
+        assert!(app.groups.is_empty());
+        assert!(app.subscribe_all);
+        assert!(!app.group_view);
+        assert_eq!(app.entries[0].name, "Process");
+        assert!(
+            app.entries
+                .iter()
+                .all(|entry| entry.depth == 0 || entry.depth == 1)
+        );
     }
 
     #[test]

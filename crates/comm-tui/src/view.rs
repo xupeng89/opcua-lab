@@ -583,10 +583,22 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
         .collect::<Vec<_>>()
         .join("\n");
     if group_height > 0 {
+        // 面板内容区按行滚动，选中项尽量居中，避免分组多时选中行被裁掉。
+        let inner_rows = group_height.saturating_sub(2) as usize;
+        let (group_start, group_end) =
+            visible_window(app.groups.len() + 1, app.group_selected, inner_rows);
+        let title = if app.group_panel {
+            format!(
+                " Groups {}/{} ",
+                app.group_selected + 1,
+                app.groups.len() + 1
+            )
+        } else {
+            " Groups ".into()
+        };
         frame.render_widget(
-            Paragraph::new(group_panel_lines(app))
-                .block(Block::default().borders(Borders::ALL).title(" Groups "))
-                .wrap(Wrap { trim: false }),
+            Paragraph::new(group_panel_lines(app, group_start, group_end))
+                .block(Block::default().borders(Borders::ALL).title(title)),
             vertical[3],
         );
     }
@@ -642,30 +654,38 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
 }
 
 /// 分组面板内容：首行固定为 `All points`，其后是会话内手工分组。
-fn group_panel_lines(app: &App) -> Vec<Line<'static>> {
+fn group_panel_lines(app: &App, start: usize, end: usize) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     if app.group_panel {
         let marker = |selected: bool| if selected { "▶" } else { " " };
-        let all_checked = if app.subscribe_all { "x" } else { " " };
-        lines.push(Line::styled(
-            format!(
-                "{} [{all_checked}] All points",
-                marker(app.group_selected == 0)
-            ),
-            if app.group_selected == 0 {
-                Style::default().fg(Color::Cyan).bold()
-            } else {
-                Style::default()
-            },
-        ));
-        for (index, group) in app.groups.iter().enumerate() {
+        // 第 0 行是 All points，其余行对应 groups[index - 1]。
+        for row in start..end {
+            if row == 0 {
+                let all_checked = if app.subscribe_all { "x" } else { " " };
+                lines.push(Line::styled(
+                    format!(
+                        "{} [{all_checked}] All points",
+                        marker(app.group_selected == 0)
+                    ),
+                    if app.group_selected == 0 {
+                        Style::default().fg(Color::Cyan).bold()
+                    } else {
+                        Style::default()
+                    },
+                ));
+                continue;
+            }
+            let Some(group) = app.groups.get(row - 1) else {
+                continue;
+            };
+            let index = row - 1;
             let checked = if group.enabled { "x" } else { " " };
             let editing = if app.active_group == Some(index) {
                 "  <- editing"
             } else {
                 ""
             };
-            let selected = app.group_selected == index + 1;
+            let selected = app.group_selected == row;
             lines.push(Line::styled(
                 format!(
                     "{} [{checked}] {} ({} pts){editing}",
@@ -860,6 +880,30 @@ mod tests {
             .join(" ");
         assert!(compact.contains("[x] All points") || compact.contains("[ ] All points"));
         assert!(compact.contains("drive (1 pts)"));
+    }
+
+    #[test]
+    fn group_panel_scrolls_to_selected_row() {
+        let mut app = App::new();
+        for index in 0..20 {
+            app.groups.push(crate::state::PointGroup {
+                name: format!("group{index:02}"),
+                enabled: true,
+                points: Default::default(),
+            });
+        }
+        app.group_panel = true;
+        app.subscribe_all = false;
+        app.group_selected = app.groups.len();
+
+        let mut terminal = Terminal::new(TestBackend::new(140, 40)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &app, "opc.tcp://127.0.0.1:0", "CLIENT"))
+            .unwrap();
+        let compact: String = buffer_text(&terminal).split_whitespace().collect();
+        assert!(compact.contains("group19"), "选中项应滚动到可见区域");
+        assert!(!compact.contains("group00"), "窗口外首行不应渲染");
+        assert!(compact.contains("Groups21/21"), "标题应显示选中位置");
     }
 
     #[test]

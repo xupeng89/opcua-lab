@@ -243,6 +243,8 @@ async fn session(
                                     let subscribed: std::collections::HashSet<&str> =
                                         target.iter().map(|(name, _)| name.as_str()).collect();
                                     app.values.retain(|name, _| subscribed.contains(name.as_str()));
+                                    // 订阅重建成功后再切节点树，失败时保持原视图。
+                                    app.show_scope_view();
                                     app.log(format!(
                                         "Subscription applied: {} point(s) [{}]",
                                         target.len(),

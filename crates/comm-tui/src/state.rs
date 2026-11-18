@@ -274,6 +274,12 @@ impl App {
         self.refresh_visible();
     }
 
+    /// 订阅范围应用成功后切换节点树：分组范围按组显示，全量范围恢复 Browse 树。
+    pub fn show_scope_view(&mut self) {
+        self.group_view = !self.subscribe_all;
+        self.rebuild_view();
+    }
+
     /// 当前订阅范围：`None` 表示全量，`Some` 为启用分组的点位并集。
     pub fn subscription_filter(&self) -> Option<Vec<String>> {
         if self.subscribe_all {
@@ -395,7 +401,7 @@ impl App {
             if !hidden {
                 visible.push(i);
             }
-            if entry.data_type == "Object" {
+            if matches!(entry.data_type.as_str(), "Object" | "Group") {
                 ancestors.push((entry.depth, self.collapsed.contains(&i)));
             }
         }
@@ -426,7 +432,7 @@ impl App {
             return false;
         };
         match self.entries.get(focus) {
-            Some(entry) if entry.data_type == "Object" => {}
+            Some(entry) if matches!(entry.data_type.as_str(), "Object" | "Group") => {}
             _ => return false,
         }
 
@@ -623,6 +629,13 @@ mod tests {
         assert_eq!(app.entries[0].data_type, "Group");
         assert_eq!(app.entries[1].name, "Process.Motor.Speed");
         assert_eq!(app.entries[1].depth, 1);
+
+        // 组头是容器，Enter 应能折叠组内点位。
+        app.group_view = true;
+        app.rebuild_view();
+        app.selected = 0;
+        assert!(app.toggle_selected_collapse(), "组头应可折叠");
+        assert_eq!(app.visible.len(), 1, "折叠后只保留组头");
 
         app.group_view = false;
         app.rebuild_view();
