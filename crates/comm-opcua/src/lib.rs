@@ -18,7 +18,10 @@ pub mod server;
 pub use client::run_client;
 /// 端点发现配置随协议层导出，上层不必直接依赖 `comm-config`。
 pub use comm_config::{DiscoveryConfig, DiscoveryScanConfig, MdnsConfig};
-pub use server::run_server;
+pub use server::{
+    PointUpdateSink, PointValueSource, PointValueUpdate, SimulationSource, SourceRuntimeContext,
+    run_server, run_server_with_source,
+};
 pub mod reliability;
 pub mod security;
 
@@ -35,7 +38,7 @@ pub const UPTIME_NODE_ID: &str = "server_uptime_seconds";
 /// 服务端业务点位数量（UInt32，不含诊断节点）。
 pub const POINT_COUNT_NODE_ID: &str = "server_point_count";
 
-/// 仿真线程成功更新 PointStore 的累计次数（UInt64）。
+/// 数据源（模拟或正式采集）成功更新 PointStore 的累计次数（UInt64）。
 pub const SIMULATION_UPDATES_NODE_ID: &str = "server_simulation_updates";
 
 /// 外部写入成功次数（UInt64）。

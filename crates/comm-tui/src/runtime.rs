@@ -23,9 +23,10 @@ use open62541::{AsyncClient, ua};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
-/// 每秒一次的模拟更新会刷屏 Events，只保留错误行和写入等有效日志。
+/// 周期性的模拟更新会刷屏 Events，只保留错误行和写入等有效日志。
 pub fn is_noisy_server_log(line: &str) -> bool {
-    line.starts_with("[Simulation]") && line.contains(", revision=")
+    // 数据源（模拟或正式采集）的周期更新会刷屏，只保留错误行和写入日志。
+    line.starts_with("[Source:") && line.contains(", revision=")
 }
 
 /// 轮询服务端子进程日志；Client TUI 没有日志源时永远挂起。
@@ -950,10 +951,13 @@ mod tests {
     #[test]
     fn simulation_updates_are_filtered_but_errors_are_kept() {
         assert!(is_noisy_server_log(
-            "[Simulation] Pressure = 1.234, revision=42"
+            "[Source:Simulation] Pressure = 1.234, revision=42"
+        ));
+        assert!(is_noisy_server_log(
+            "[Source:Plc] Pressure = 1.234, revision=42"
         ));
         assert!(!is_noisy_server_log(
-            "[Simulation] Pressure 更新失败: not writable"
+            "[Source:Simulation] Pressure 更新失败: not writable"
         ));
         assert!(!is_noisy_server_log(
             "[OPC UA Write → PointStore] Temperature = Double(50.0), revision=7"

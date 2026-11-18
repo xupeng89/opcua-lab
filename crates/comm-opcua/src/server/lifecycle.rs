@@ -5,9 +5,7 @@
 
 use crate::data_source::WriteStats;
 use anyhow::{Context, Result};
-use comm_config::{
-    OpcuaConnections, OpcuaRole, PointDataType, PointsConfig, load_points, validate_points,
-};
+use comm_config::{OpcuaConnections, OpcuaRole, PointsConfig, load_points, validate_points};
 use comm_core::{PointStore, PointValue};
 use open62541::ua;
 use std::{
@@ -25,6 +23,9 @@ use super::builder::build_runtimes;
 use super::diagnostics::write_u64;
 use super::node_registry::{apply_points_store, ensure_compatible_points};
 use super::reload::{Baseline, ReloadKind, wait_for_file_change_or_shutdown};
+use super::simulation::{
+    PointUpdateSink, PointValueSource, SimulationSource, SourceRuntimeContext,
+};
 
 enum GenerationEnd {
     Shutdown,
@@ -159,11 +160,39 @@ fn run_generation(
     })
 }
 
+/// 数据源日志里的值格式化；Double 保持三位小数，其他类型用调试格式。
+fn format_value(value: &PointValue) -> String {
+    match value {
+        PointValue::Double(value) => format!("{value:.3}"),
+        other => format!("{other:?}"),
+    }
+}
+
 pub fn run_server(
     connections: &OpcuaConnections,
     points: &PointsConfig,
     points_path: Option<&Path>,
     server_path: Option<&Path>,
+) -> Result<()> {
+    run_server_with_source(
+        connections,
+        points,
+        points_path,
+        server_path,
+        Box::new(SimulationSource::default()),
+    )
+}
+
+/// 与 [`run_server`] 相同，但允许注入自定义点位数据源。
+///
+/// 正式采集程序实现 [`PointValueSource`] 后从这里传入，即可复用 Server 生命周期、
+/// 地址空间、订阅与诊断；数据源只负责产生点位值，不直接操作 UA Server。
+pub fn run_server_with_source(
+    connections: &OpcuaConnections,
+    points: &PointsConfig,
+    points_path: Option<&Path>,
+    server_path: Option<&Path>,
+    source: Box<dyn PointValueSource + Send>,
 ) -> Result<()> {
     // 1. 初始化统一点位存储：所有 Server 实例共享，任一实例写入对其他实例可见。
     let point_store = PointStore::new(1024);
@@ -171,7 +200,7 @@ pub fn run_server(
     let simulation_updates = Arc::new(AtomicU64::new(0));
     apply_points_store(&point_store, points)?;
 
-    // 点位配置由模拟线程与重载流程共享；generation 用于重载后重置模拟调度。
+    // 点位配置由数据源线程与重载流程共享；generation 用于重载后让数据源重置计时。
     let points_config: Arc<RwLock<PointsConfig>> = Arc::new(RwLock::new((*points).clone()));
     let points_generation = Arc::new(AtomicU64::new(0));
 
@@ -201,90 +230,49 @@ pub fn run_server(
     let uptime_start = Instant::now();
 
     thread::scope(|scope| -> Result<()> {
-        // 3.1 Simulation 线程：只更新 PointStore，不直接操作 OPC UA Server
-        let simulation_store = point_store.clone();
-        let simulation_shutdown = &shutdown;
-        let simulation_points = Arc::clone(&points_config);
-        let simulation_generation = Arc::clone(&points_generation);
-        let simulation_counter = Arc::clone(&simulation_updates);
-
-        let simulation_thread = scope.spawn(move || {
-            let mut last_updates: Vec<Instant> = Vec::new();
-            let mut generation = u64::MAX;
-
-            while !simulation_shutdown.load(Ordering::Relaxed) {
-                thread::sleep(Duration::from_millis(20));
-
-                // 点位配置重载后重置所有模拟定时，避免沿用旧点位的索引与计时。
-                let points = simulation_points
-                    .read()
-                    .unwrap_or_else(|err| err.into_inner());
-                let current_generation = simulation_generation.load(Ordering::Relaxed);
-                if generation != current_generation {
-                    last_updates = vec![Instant::now(); points.points.len()];
-                    generation = current_generation;
+        // 3.1 数据源线程：自己控制节奏，通过 sink 推送到 PointStore。
+        // 生命周期不再轮询；模拟器按 interval_ms 推送，正式采集实现同一接缝。
+        let source_name = source.name().to_owned();
+        let sink_store = point_store.clone();
+        let sink_counter = Arc::clone(&simulation_updates);
+        let sink_shutdown = Arc::clone(&shutdown);
+        let mut sink = PointUpdateSink::new(move |update: super::simulation::PointValueUpdate| {
+            if sink_shutdown.load(Ordering::Relaxed) {
+                return false;
+            }
+            match sink_store.update(&update.point_id, update.value) {
+                Ok(state) => {
+                    sink_counter.fetch_add(1, Ordering::Relaxed);
+                    println!(
+                        "[Source:{source_name}] {} = {}, revision={}",
+                        update.point_id,
+                        format_value(&state.value),
+                        state.revision
+                    );
                 }
-
-                for (i, point) in points.points.iter().enumerate() {
-                    if simulation_shutdown.load(Ordering::Relaxed) {
-                        break;
-                    }
-
-                    let Some(sim) = &point.simulation else {
-                        continue;
-                    };
-                    // 当前 Simulation 只支持 Double
-                    if point.data_type != PointDataType::Double {
-                        continue;
-                    }
-
-                    if !sim.enabled {
-                        continue;
-                    }
-
-                    if last_updates[i].elapsed() < Duration::from_millis(sim.interval_ms) {
-                        continue;
-                    }
-
-                    last_updates[i] = Instant::now();
-
-                    let current = match simulation_store.get(&point.id) {
-                        Ok(state) => state,
-                        Err(err) => {
-                            eprintln!("[Simulation] {} 读取失败: {err}", point.id);
-                            continue;
-                        }
-                    };
-
-                    let PointValue::Double(current_value) = current.value else {
-                        eprintln!("[Simulation] {} 不是 Double 类型", point.id);
-                        continue;
-                    };
-
-                    let mut next_value = current_value + sim.step;
-
-                    if next_value > sim.max {
-                        next_value = sim.min;
-                    }
-
-                    match simulation_store.update(&point.id, PointValue::Double(next_value)) {
-                        Ok(state) => {
-                            simulation_counter.fetch_add(1, Ordering::Relaxed);
-                            println!(
-                                "[Simulation] {} = {:.3}, revision={}",
-                                point.id, next_value, state.revision
-                            );
-                        }
-                        Err(err) => {
-                            eprintln!("[Simulation] {} 更新失败: {err}", point.id);
-                        }
-                    }
+                Err(error) => {
+                    eprintln!(
+                        "[Source:{source_name}] {} 更新失败: {error}",
+                        update.point_id
+                    );
                 }
             }
+            true
+        });
+
+        let source_context = SourceRuntimeContext::new(
+            Arc::clone(&points_config),
+            Arc::clone(&points_generation),
+            Arc::clone(&shutdown),
+            point_store.clone(),
+        );
+        let mut source = source;
+        let source_thread = scope.spawn(move || {
+            source.run(&source_context, &mut sink);
         });
 
         // 3.2 逐代运行：配置文件变化时重建全部 Server；
-        // PointStore、模拟线程与诊断计数跨代保留。
+        // PointStore、数据源线程与诊断计数跨代保留。
         let result = (|| -> Result<()> {
             let mut started = false;
             let mut pending_reload = None;
@@ -436,9 +424,9 @@ pub fn run_server(
             Ok(())
         })();
 
-        // 无论正常结束还是失败，都先停下模拟线程。
+        // 无论正常结束还是失败，都先停下数据源线程。
         shutdown.store(true, Ordering::Relaxed);
-        simulation_thread.join().expect("Simulation 线程异常");
+        source_thread.join().expect("数据源线程异常");
         result
     })
 }

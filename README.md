@@ -30,7 +30,7 @@ scripts/        开发证书、证书轮换、互操作脚本
 docs/           设计、操作与演进文档
 ```
 
-分层原则：`comm-opcua` 不依赖仿真业务模块，只通过 `comm-core` 的点位接口交互；协议层只接收自己的配置段，不接收应用级配置。
+分层原则：`comm-opcua` 不依赖 DTSP 仿真业务模块，只通过统一的数据源接口与 `comm-core` 的点位存储交互；默认 `SimulationSource` 仅用于本地演示，正式采集通过 `PointValueSource` 注入。协议层只接收自己的配置段，不接收应用级配置。
 
 ## 快速开始（本机）
 
@@ -217,6 +217,7 @@ cargo run -p comm-opcua --example mdns_check
 ## 已实现能力（摘要）
 
 - **Server**：多实例共享 `PointStore`、安全通道与角色授权、诊断节点、写入/会话审计、点位配置热重载；
+- **可替换点位数据源**：`server/simulation.rs` 定义推送式 `PointValueSource`，数据源自己控制节奏，通过 `PointUpdateSink::send` 交给生命周期写入 `PointStore`；默认 `SimulationSource` 内部按 20ms tick 检查、按点位 `interval_ms` 推送（默认 1s，可配 20ms），正式采集程序实现同一 trait 后用 `run_server_with_source` 注入，地址空间、订阅、诊断与热重载全部复用；
 - **Client**：连接状态机 + 心跳判活 + 指数退避、递归 Browse、类型化读写、批处理、订阅重建；
 - **数据质量**：`FreshnessPolicy`（`reliability.stale_after_ms`）把陈旧值降为 `Uncertain`，断线置 `Bad` 并清空值，三条断线路径统一处理；
 - **端点发现**：`GetEndpoints` 封装 + 按安全策略/模式筛选排序，`connect_with_discovery` 发现失败即报错（不回退直连）；

@@ -12,10 +12,10 @@
 | `comm-opcua::node_mapping` | ✅ 已完成 | `node_mapping.rs`（`NodeMapper` + `NodeMapping`） |
 | `client_api.rs` 拆分 | ✅ 已完成 | `client/` 7 个文件 |
 | `NodeMapping` 接入订阅 | ✅ 已完成 | `client/subscription.rs::start_mapped` |
-| `server.rs` 拆分收口 | ✅ 已完成 | `server/` 8 个文件（原 1068 行） |
+| `server.rs` 拆分收口 | ✅ 已完成 | `server/` 9 个模块文件 + `integration_test.rs`（原 1068 行） |
 | 诊断节点模块化 | ✅ 已完成 | `server/diagnostics.rs` |
 | `common::conversion` 统一 | ✅ 已完成 | `common/conversion.rs`（112 行） |
-| `client::discovery`（FindServers / GetEndpoints） | ❌ 未做 | — |
+| `client::discovery`（FindServers / GetEndpoints） | ⚠️ 部分：GetEndpoints 已完成，FindServers 未做 | `crates/comm-opcua/src/client/discovery.rs` |
 | 订阅恢复（`TransferSubscriptions`） | ❌ 未做（仅重建） | `client/run.rs` 重连后重建订阅 |
 | `comm-mqtt` 接入 workspace | ❌ 未做 | `crates/comm-mqtt/src/lib.rs` 0 行，member 注释 |
 | 跨协议 Point Registry / Router | ❌ 未做 | — |
@@ -78,22 +78,23 @@
 
 ### 7. `server.rs` 拆分收口
 
-原 1068 行单文件 → `server/` 8 个文件：
+原 1068 行单文件 → `server/` 9 个模块文件（另有 `integration_test.rs`）：
 
 | 文件 | 行数 | 职责 |
 | --- | --- | --- |
-| `server/mod.rs` | 88 | 对外入口、模块编排 |
-| `server/lifecycle.rs` | 441 | 启动、运行、停机、重载循环 |
+| `server/mod.rs` | 95 | 对外入口、模块编排 |
+| `server/lifecycle.rs` | 432 | 启动、运行、停机、重载循环、数据源线程 |
 | `server/address_space.rs` | 230 | 地址空间构建 |
 | `server/builder.rs` | 93 | `ServerBuilder` 与回调装配 |
 | `server/values.rs` | 77 | 值读写回调与 Variant 转换 |
 | `server/node_registry.rs` | 48 | 节点注册与 NodeId 分配 |
 | `server/diagnostics.rs` | 47 | `ServerDiagnostics` 节点与指标 |
 | `server/reload.rs` | 133 | 200ms 文件监听与重建判定 |
+| `server/simulation.rs` | 356 | 推送式数据源、模拟器与运行时上下文 |
 
-依赖方向单向无环：`mod → lifecycle → {address_space, builder, values, node_registry, diagnostics, reload}`。`'static` 回调所需的共享状态集中在 `builder` / `lifecycle` 一处，其余模块只接收引用。
+依赖方向单向无环：`mod → lifecycle → {address_space, builder, values, node_registry, diagnostics, reload, simulation}`。`'static` 回调所需的共享状态集中在 `builder` / `lifecycle` 一处，其余模块只接收引用。
 
-验证：`cargo test --workspace` 实测 88 passed / 0 failed / 4 ignored（19 个测试目标，2026-11-05 本机 debug 构建）；`cargo clippy --workspace --all-targets` 无告警。
+验证：`cargo test --workspace` 实测 188 passed / 0 failed / 5 ignored（21 个测试目标，2026-11-18 本机 debug 构建）；`cargo clippy --workspace --all-targets` 无告警。
 
 ### 8. `common::conversion` 统一
 
@@ -103,7 +104,7 @@
 
 | 缺口 | 现状 | 影响 | 优先级 |
 | --- | --- | --- | --- |
-| `client::discovery` | 无 `FindServers` / `GetEndpoints` / mDNS 调用 | 只能静态 endpoint 直连 | P1 |
+| `client::discovery` | `GetEndpoints`、局域网扫描、mDNS 浏览已完成；`FindServers` / LDS 注册未做 | 已知地址和探测发现可用，标准 LDS 发现不可用 | P1 |
 | 订阅恢复 | 重连后重建订阅，未用 `TransferSubscriptions` | 断线期间的通知丢失无法续传 | P1 |
 | `comm-mqtt` | `src/lib.rs` 0 行、未加入 workspace members | 多协议扩展没有落点 | P2 |
 | 跨协议 Point Registry | 只有 OPC UA 侧的 `NodeMapping` | 多协议统一映射无公共层 | P2 |

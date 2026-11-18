@@ -7,7 +7,7 @@
 //! - `lifecycle`：按代运行、配置变更重建；
 //! - `values` / `diagnostics` / `reload`：纯转换、内部诊断节点、文件指纹。
 //!
-//! 对外只有 [`run_server`] 一个入口。
+//! 对外入口是 [`run_server`]；需要替换模拟数据源时用 [`run_server_with_source`]。
 
 mod address_space;
 mod builder;
@@ -15,12 +15,16 @@ mod diagnostics;
 mod lifecycle;
 mod node_registry;
 mod reload;
+mod simulation;
 mod values;
 
 #[cfg(test)]
 mod integration_test;
 
-pub use lifecycle::run_server;
+pub use lifecycle::{run_server, run_server_with_source};
+pub use simulation::{
+    PointUpdateSink, PointValueSource, PointValueUpdate, SimulationSource, SourceRuntimeContext,
+};
 
 #[cfg(test)]
 mod tests {

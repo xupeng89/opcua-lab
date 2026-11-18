@@ -42,4 +42,4 @@
 - **所有功能状态以 `main` 分支的实际代码为准**：文档里写“已实现”的条目，都能在 `crates/` 或测试里找到对应位置；没有实现对应物的一律标「未实现」或「部分」，不写目标态。
 - 远程点位与本地点位使用独立身份（`ExternalIdentity` + `NodeMapping`），不直接复用外部 NodeId。
 - NodeId 的稳定身份是 **namespace URI + 标识符**，`ns` 索引只是运行时下标，必须运行时解析。
-- 通信层（`comm-opcua`）不依赖仿真业务模块，只通过 `comm-core` 的点位接口交互；协议层只接收本协议配置段，不接收应用级配置。
+- 通信层（`comm-opcua`）不依赖 DTSP 仿真业务模块，只通过统一的数据源接口与 `comm-core` 的点位存储交互；默认 `SimulationSource` 仅用于本地演示，正式采集通过 `PointValueSource` 注入。协议层只接收本协议配置段，不接收应用级配置。

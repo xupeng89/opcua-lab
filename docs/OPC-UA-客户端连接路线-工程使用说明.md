@@ -417,8 +417,8 @@ sequenceDiagram
 
 | 步骤 | 协议动作 | 本工程实现位置 |
 | --- | --- | --- |
-| 一 发现 | `FindServers`（未实现）/ endpoint 配置 | `config/client.toml`、`comm-config/src/validator.rs` 的 `opc.tcp://` 校验 |
-| 二 选 Endpoint | `GetEndpoints`（由配置表达） | `SecuritySettings::from_config` |
+| 一 发现 | `FindServers`（未实现）/ `GetEndpoints` / 局域网扫描 / mDNS | `client/discovery.rs`、`client/scan.rs`、`mdns.rs`；静态地址仍可直接配置 |
+| 二 选 Endpoint | `GetEndpoints` + 安全策略/模式筛选 | `client/discovery.rs`、`SecuritySettings::from_config` |
 | 三 证书 | SecureChannel 双向信任 | `security.rs`、`scripts/gen-dev-certs.sh`、`server/reload.rs::security_stamp` |
 | 四 建连 | `CreateSession` / `ActivateSession` | `client/connection.rs::connect_checked`（建连后读 `i=2255` 探测一次）、`client/run.rs::heartbeat_loop`（持续判活） |
 | 五 找 Node | `GetNamespaceArray` / `Browse` | `resolve_namespace`、`browse_objects`、`browse_tree`、`node_mapping.rs` |
