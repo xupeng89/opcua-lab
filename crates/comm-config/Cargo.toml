@@ -3,7 +3,14 @@ name = "comm-config"
 version = "0.1.0"
 edition = "2024"
 
+[[bench]]
+name = "config"
+harness = false
+
 [dependencies]
 serde.workspace = true
 toml.workspace = true
 anyhow.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true

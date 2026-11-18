@@ -1,0 +1,61 @@
+name: Benchmarks
+
+# 基准不在每次 PR 跑（构建 open62541 + criterion 采样成本高），改按周定时 + 手动触发。
+on:
+  schedule:
+    # 每周一 03:00 UTC（北京时间 11:00），避开工作时段。
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
+    inputs:
+      baseline:
+        description: "对比基线名（criterion --baseline），留空则只采集"
+        required: false
+        default: ""
+
+jobs:
+  bench:
+    name: criterion (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install build dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake libclang-dev clang
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: bench-${{ matrix.os }}
+      # comm-core：PointStore 写入/快照吞吐；comm-config：点位解析与校验、CIDR 展开。
+      - name: Run benchmarks
+        run: |
+          BASELINE="${{ github.event.inputs.baseline }}"
+          if [ -n "$BASELINE" ]; then
+            cargo bench -p comm-core -p comm-config -- --baseline "$BASELINE"
+          else
+            cargo bench -p comm-core -p comm-config
+          fi
+      # stress 的端到端基线（1k/10k 点位启动、发现、批量读写、订阅），
+      # 与 docs/成熟度与演进路线.md 里的参考基线口径一致。
+      - name: End-to-end stress baseline
+        run: cargo test -p opcua-server --test stress -- --nocapture 2>&1 | tee stress-${{ matrix.os }}.log
+      - name: Upload criterion report
+        uses: actions/upload-artifact@v4
+        with:
+          name: criterion-${{ matrix.os }}
+          path: target/criterion
+          retention-days: 30
+      - name: Upload stress log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stress-log-${{ matrix.os }}
+          path: stress-${{ matrix.os }}.log
+          if-no-files-found: ignore
+          retention-days: 30

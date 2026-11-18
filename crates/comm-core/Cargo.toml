@@ -3,7 +3,14 @@ name = "comm-core"
 version = "0.1.0"
 edition = "2024"
 
+[[bench]]
+name = "store"
+harness = false
+
 [dependencies]
 serde = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+
+[dev-dependencies]
+criterion.workspace = true

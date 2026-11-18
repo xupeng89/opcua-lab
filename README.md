@@ -219,6 +219,7 @@ cargo run -p comm-opcua --example mdns_check
 ```
 
 可选：故障注入约 70s，压力测试生成临时 1,000/10,000 点配置、不碰本地 8840/8841，命令见 [docs/TUI-使用与测试.md](docs/TUI-使用与测试.md)。
+- [CI 与性能基准](docs/CI-与性能基准.md)：流水线结构、基准怎么跑、本机基线数字
 
 ### 9. 常见问题
 
