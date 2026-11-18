@@ -21,16 +21,198 @@ crates/
   comm-tui/      终端界面公共实现
   comm-mqtt/     MQTT 方向（尚未纳入 workspace）
 apps/
+  opcua-server/       服务端入口
+  opcua-client/       客户端入口
   opcua-client-tui/   客户端调试端
   opcua-server-tui/   服务端监控端
-opcua-server/   服务端入口
-opcua-client/   客户端入口
 config/         server / client / points 配置，证书在 config/pki（不入库）
 scripts/        开发证书、证书轮换、互操作脚本
 docs/           设计、操作与演进文档
 ```
 
 分层原则：`comm-opcua` 不依赖仿真业务模块，只通过 `comm-core` 的点位接口交互；协议层只接收自己的配置段，不接收应用级配置。
+
+## 快速开始（本机）
+
+以下命令都在**仓库根目录**执行；配置路径是相对路径，换目录会找不到 `config/*.toml`。
+
+### 1. 准备环境
+
+- Rust stable（2024 edition）与 Cargo
+- `openssl`（生成开发证书与后续 DER 转换）
+- macOS / Linux 终端；TUI 需要能正常使用 ANSI 终端的 shell
+
+### 2. 首次运行前生成开发证书
+
+仓库**不会在启动时自动生成密钥**，Server/Client 启动只加载已配置的证书。首次运行或重新生成 CA 后执行：
+
+```sh
+./scripts/gen-dev-certs.sh
+```
+
+输出到 `config/pki/`（已被 `.gitignore` 忽略，不要入库）：
+
+```
+config/pki/
+  ca/ca.der, ca/ca.key                 开发根 CA
+  server.der, server.key               服务端叶子证书/私钥
+  client.der, client.key               客户端叶子证书/私钥
+  trust-client/                        客户端信任目录（根 CA）
+  trust-server/                        服务端信任目录（根 CA）
+```
+
+证书 SAN 已包含 `localhost`、`127.0.0.1` 与对应的 Application URI。脚本每次重跑都会重建 CA 并清空信任目录，已经运行的客户端需要重启；只换服务端叶子证书用：
+
+```sh
+./scripts/rotate-server-cert.sh
+```
+
+服务端约 1 秒内自动重载新证书，客户端不用改信任目录。脚本不生成 CRL；配置了 `crl_list` 时按 [docs/安全配置与多实例.md](docs/安全配置与多实例.md) 用 `openssl ca -gencrl` 生成并转 DER。
+
+证书、私钥、信任目录在 `config/server.toml`、`config/client.toml` 的 `[connections.opcua.security]` 中配置；`certificate` / `private_key` 必须是 DER，PEM 会被拒绝。
+
+### 3. 构建
+
+服务端监控端会拉起**同目录**的 `opcua-server` 可执行文件，所以先构建它，再构建两个 TUI：
+
+```sh
+cargo build -p opcua-server -p opcua-client-tui -p opcua-server-tui
+```
+
+### 4. 启动 Server 与 Client
+
+终端 A：启动服务端监控端（同时拉起 `opcua-server` 子进程，退出时停止子进程）：
+
+```sh
+cargo run -p opcua-server-tui
+```
+
+默认同时提供 `config/server.toml` 里所有启用的 Server：`opcua-main` → `opc.tcp://127.0.0.1:8840`，`opcua-secondary` → `opc.tcp://127.0.0.1:8841`。`--server` 只决定主面板监控哪一个：
+
+```sh
+cargo run -p opcua-server-tui -- --server opcua-secondary
+```
+
+终端 B：启动客户端调试端：
+
+```sh
+# 默认第一个启用的 Client：opcua-client-main → 8840
+cargo run -p opcua-client-tui
+
+# 连接 8841
+cargo run -p opcua-client-tui -- --connection opcua-client-secondary
+```
+
+如果不想用 Server TUI，也可以直接跑无界面的 Server：
+
+```sh
+cargo run -p opcua-server
+```
+
+但不要同时手动启动 `opcua-server` 和 Server TUI，否则 8840/8841 会被两个进程同时监听。
+
+### 5. 客户端常用操作
+
+| 按键 | 作用 |
+| --- | --- |
+| `↑↓` / `j k`、`Home/End`、`PgUp/PgDn` | 在节点树/列表中选择、跳转 |
+| `Enter` / 空格 | 展开/折叠节点；分组组名 `[组名]` 也可折叠 |
+| `/` | 过滤节点，`Enter` 应用，`Esc` 清除 |
+| `r` | 读取选中点位 |
+| `w` | 输入写入值，`Enter` 后按 `y` 确认提交，其他键取消 |
+| `d` | 扫描 `discovery.scan` 配置的网段，结果进 Discovery 面板 |
+| `Tab` | 打开/收起 Discovery 设备列表（有设备时） |
+| `↑↓` + `Enter`（Discovery） | 选中设备后断开当前会话并按该端点重连；列表保留 |
+| `a` | 会话内手动添加 `host:port`，落到 `Manual` 组，不写回配置 |
+| `m` | mDNS 浏览 `_opcua-tcp._tcp.local.` 并做 `GetEndpoints` |
+| `g` | 创建/打开点位分组面板 |
+| `Space`（分组勾选模式） | 把当前点位或整棵子树加入/移出当前组 |
+| `n` / `x`（分组面板） | 新建 / 删除分组 |
+| `Enter`（分组面板） | 应用订阅范围（不重连） |
+| `v` | 切换“按组视图 / 完整 Browse 树”（先应用分组范围） |
+| `q` / `Ctrl-C` | 退出 |
+
+点位分组流程：
+
+1. 连接后默认订阅**全部点位**，指标行显示 `Scope All points`。
+2. 按 `g` → 输入组名 → 回车，进入勾选模式。
+3. 在节点树选中点位或对象，按 `Space` 加入当前组；对象会连同整棵子树变量一起加入。
+4. 再按 `g` 回到面板：`Space` 启用/停用组，`Enter` 应用；首行 `All points` 与分组互斥，多个启用组取并集。
+5. 应用成功后节点树自动切到 `[组名]` + 组内点位，指标行显示 `Scope Groups: n/m (k pts)`；`v` 可切回完整树。分组只在当前 TUI 会话有效，不写回配置。
+
+### 6. 打包可执行文件（release）
+
+仓库不提交二进制，也没有安装器；发布版需要自己构建。三个程序必须放在**同一目录**，因为 Server TUI 会拉起同目录的 `opcua-server`：
+
+```sh
+cargo build --release -p opcua-server -p opcua-server-tui -p opcua-client-tui
+```
+
+产物在 `target/release/`：
+
+```
+opcua-server(.exe)        服务端
+opcua-server-tui(.exe)    服务端监控端
+opcua-client-tui(.exe)    客户端调试端
+```
+
+分发目录建议：
+
+```
+opcua-lab-release/
+  opcua-server(.exe)
+  opcua-server-tui(.exe)
+  opcua-client-tui(.exe)
+  config/
+    server.toml
+    client.toml
+    points.toml
+    pki/                开发证书，仅实验环境随包分发
+```
+
+运行时必须在发布目录内（配置是相对路径）：
+
+```sh
+./opcua-server-tui
+./opcua-client-tui
+```
+
+### 7. Windows 说明
+
+**Ratatui 不是 Unix-only**：它本身只是终端渲染库，配 `crossterm` 后端在 Windows 10/11 上可用，Server/Client TUI 都能跑。`tokio::signal` 的 HUP/TERM 处理已用 `#[cfg(unix)]` 隔离，Windows 走 `Ctrl-C` 分支。
+
+Windows 上真正的门槛是**编译 open62541/mbedTLS**，不是 TUI：
+
+- Rust 使用 MSVC toolchain（`x86_64-pc-windows-msvc`）
+- 安装 Visual Studio Build Tools，勾选“使用 C++ 的桌面开发”和 Windows SDK
+- 安装 CMake 并加入 `PATH`；`open62541-sys` 会用 CMake 编译内置 open62541 + mbedTLS
+- 建议在 Windows Terminal 里运行；老版控制台请先 `chcp 65001`，否则中文/边框可能异常
+- 证书脚本是 bash：用 Git Bash / WSL 执行 `./scripts/gen-dev-certs.sh`，或把已生成的 `config/pki` 一起复制过去（仅实验环境）
+- mDNS 首次运行会被 Windows 防火墙询问，需允许专用网络；否则只能扫描发现或手动添加端点
+- 不能把 macOS/Linux 的二进制直接复制到 Windows；也不建议从 macOS 交叉编译（open62541 的 CMake/C 依赖很容易失败），优先在 Windows 本机或 CI 构建
+
+### 8. 验证与测试
+
+```sh
+# 全量单测 + 集成测试
+cargo test --workspace
+
+# 静态检查
+cargo clippy --workspace --all-targets
+
+# mDNS 自检（另开终端；期望看到 first ...ms / window ...）
+cargo run -p comm-opcua --example mdns_check
+```
+
+可选：故障注入约 70s，压力测试生成临时 1,000/10,000 点配置、不碰本地 8840/8841，命令见 [docs/TUI-使用与测试.md](docs/TUI-使用与测试.md)。
+
+### 9. 常见问题
+
+- **启动报端口被占 / Server TUI 子进程退出**：先用 `lsof -nP -iTCP:8840 -sTCP:LISTEN`（8841 同理）查旧进程；open62541 允许 `SO_REUSEPORT` 共存，但客户端可能连到另一个实例，必须清掉旧进程。
+- **切换到发现服务器后连接失败**：TUI 只切换端点 URL，不切换安全配置。目标只公布 `None` 时，先把 `security_policy` / `security_mode` 改成 `None` 并删除 `[connections.opcua.security]` 段。
+- **mDNS 看不到服务**：多播常被容器/防火墙拦截，失败只记日志、不阻断 Server；跨机演示还要把 Server `endpoint` 从 `127.0.0.1` 改成 `0.0.0.0` 或具体网卡 IP。
+- **证书启动报错**：确认已跑过 `gen-dev-certs.sh`、配置路径指向 `config/pki` 下的 DER 文件；`accept_all = true` 只适合实验环境，未配 `trust_list` 又未显式 `accept_all` 时服务端会拒绝启动。
+- **Server TUI 报找不到 `opcua-server`**：先执行 `cargo build -p opcua-server`，不要只 `cargo run -p opcua-server-tui`。
 
 ## 已实现能力（摘要）
 

@@ -46,10 +46,16 @@ fn forward_server_logs<R: Read + Send + 'static>(reader: R, tx: mpsc::UnboundedS
 fn launch_server() -> Result<(ServerProcess, mpsc::UnboundedReceiver<String>)> {
     // Prefer the compiled binary; avoids launching Cargo from inside a Cargo-run binary.
     let exe = std::env::current_exe()?;
+    // Windows 的可执行文件必须带 .exe；其他平台保持无后缀。
+    let server_binary = if cfg!(windows) {
+        "opcua-server.exe"
+    } else {
+        "opcua-server"
+    };
     let path = exe
         .parent()
         .context("No executable directory")?
-        .join("opcua-server");
+        .join(server_binary);
     let mut child = Command::new(&path)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

@@ -1,7 +1,7 @@
 //! 进程内真实 Server 集成测试：同进程启动 open62541 Server（真实 TCP 端点），
 //! 测试自身持有 PointStore 句柄，可直接验证 OPC UA 写入是否落到内部存储与 revision。
 //!
-//! 子进程方式的测试（opcua-server/tests）无法接触 Server 内部 PointStore，
+//! 子进程方式的测试（apps/opcua-server/tests）无法接触 Server 内部 PointStore，
 //! 因此任务 4.5/4.7 的存储一致性部分放在这里。全程走真实 OPC UA 协议与
 //! open62541 客户端，不使用 Mock，也不新增任何对外 API。
 

@@ -63,7 +63,7 @@ cargo run -p opcua-client-tui -- --connection opcua-client-secondary
 
 ## 压力与长期运行测试
 
-测试位于 `opcua-server/tests/stress.rs`：自动生成 1,000/10,000 点的临时配置，用临时端口起停真实 server，不影响本地 8840/8841。
+测试位于 `apps/opcua-server/tests/stress.rs`：自动生成 1,000/10,000 点的临时配置，用临时端口起停真实 server，不影响本地 8840/8841。
 
 ```sh
 # 默认：1,000 点完整链路（启动、发现、批量读写、订阅），并检查宽松耗时上限
@@ -80,7 +80,7 @@ STRESS_SOAK_SECS=3600 cargo test -p opcua-server --test stress soak -- --ignored
 
 ## 故障注入测试
 
-`opcua-server/tests/fault.rs` 默认随 `cargo test` 执行：
+`apps/opcua-server/tests/fault.rs` 默认随 `cargo test` 执行：
 
 ```sh
 cargo test -p opcua-server --test fault -- --nocapture
@@ -88,7 +88,7 @@ cargo test -p opcua-server --test fault -- --nocapture
 
 覆盖：服务端晚于客户端启动（持续重试而非放弃）、运行中崩溃后自动重连并重建订阅、端口可连但不完成 OPC UA 握手时的超时与退避、半开连接（TCP 仍连着但不再转发）靠心跳发现并在解冻后恢复、两个客户端并发写共享点位与共享 `PointStore` 的一致性、约 6s 长时断线期间退避递增且重启后恢复订阅。整套用例约 70s。
 
-连接层另有 `opcua-server/tests/reconnect.rs`（重连状态机）与 `opcua-server/tests/metrics.rs`（诊断节点指标）两个独立测试目标。
+连接层另有 `apps/opcua-server/tests/reconnect.rs`（重连状态机）与 `apps/opcua-server/tests/metrics.rs`（诊断节点指标）两个独立测试目标。
 
 ## 互操作性测试
 

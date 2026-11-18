@@ -7,5 +7,5 @@ edition = "2024"
 anyhow.workspace = true
 tokio = { workspace = true }
 
-comm-config = { path = "../crates/comm-config" }
-comm-opcua = { path = "../crates/comm-opcua" }
+comm-config = { path = "../../crates/comm-config" }
+comm-opcua = { path = "../../crates/comm-opcua" }

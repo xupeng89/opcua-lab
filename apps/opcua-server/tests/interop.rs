@@ -26,7 +26,7 @@ use std::{
 use tokio::{sync::mpsc, task::LocalSet, time::timeout};
 
 const NAMESPACE_URI: &str = "urn:dtsp:opcua:lab";
-const SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../scripts/interop_asyncua.py");
+const SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/interop_asyncua.py");
 
 /// 静态点位：订阅初始值即可验证通知；写入校验不会被模拟更新干扰。
 const INTEROP_POINTS: &str = r#"[[objects]]

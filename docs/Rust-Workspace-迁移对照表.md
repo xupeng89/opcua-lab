@@ -44,7 +44,7 @@
 
 `ExternalIdentity`（`endpoint` + 可选 `namespace_uri` + 规范化 `identifier`）与 `RemotePointMapping`（`local_id` ↔ `ExternalIdentity`）。命名空间索引用 URI 表达，索引本身只是运行时下标。
 
-验证：`identity` 模块单测 + `opcua-server/tests/mapping.rs`。
+验证：`identity` 模块单测 + `apps/opcua-server/tests/mapping.rs`。
 
 ### 4. `comm-opcua::node_mapping`
 
