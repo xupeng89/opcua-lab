@@ -38,6 +38,14 @@ pub enum InputMode {
     GroupName(String),
 }
 
+/// 一次成功应用的订阅范围快照：应用失败时按它回滚，保证界面与订阅一致。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScopeSnapshot {
+    pub subscribe_all: bool,
+    /// 按分组下标记录启用状态；快照之后新建的分组回滚时视为停用。
+    pub group_enabled: Vec<bool>,
+}
+
 /// 一个会话内点位分组：手动命名 + 勾选点位；不持久化到配置。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PointGroup {
@@ -186,6 +194,10 @@ pub struct App {
     pub group_selected: usize,
     /// 正在往哪个分组里勾选点位（`None` 表示未在编辑）。
     pub active_group: Option<usize>,
+    /// 最近一次成功应用的订阅范围；分组应用失败时回滚到这里。
+    pub applied_scope: ScopeSnapshot,
+    /// 分组范围下实际订阅成功的点位数（服务器缺失的点位不计入）；全量时为 None。
+    pub scope_actual: Option<usize>,
     pub logs: Vec<String>,
     pub quit: bool,
 }
@@ -225,6 +237,11 @@ impl App {
             group_panel: false,
             group_selected: 0,
             active_group: None,
+            applied_scope: ScopeSnapshot {
+                subscribe_all: true,
+                group_enabled: Vec::new(),
+            },
+            scope_actual: None,
             logs: vec![],
             quit: false,
         }
@@ -280,6 +297,27 @@ impl App {
         self.rebuild_view();
     }
 
+    /// 记录当前范围选择；订阅建立/重建成功后调用。
+    pub fn capture_scope(&mut self) {
+        self.applied_scope = ScopeSnapshot {
+            subscribe_all: self.subscribe_all,
+            group_enabled: self.groups.iter().map(|group| group.enabled).collect(),
+        };
+    }
+
+    /// 应用失败时回滚到最近一次成功应用的范围；快照后新建的分组视为停用。
+    pub fn restore_applied_scope(&mut self) {
+        self.subscribe_all = self.applied_scope.subscribe_all;
+        for (index, group) in self.groups.iter_mut().enumerate() {
+            group.enabled = self
+                .applied_scope
+                .group_enabled
+                .get(index)
+                .copied()
+                .unwrap_or(false);
+        }
+    }
+
     /// 当前订阅范围：`None` 表示全量，`Some` 为启用分组的点位并集。
     pub fn subscription_filter(&self) -> Option<Vec<String>> {
         if self.subscribe_all {
@@ -298,17 +336,27 @@ impl App {
             return "All points".into();
         }
         let enabled = self.groups.iter().filter(|group| group.enabled).count();
-        let points = self
+        let configured = self
             .subscription_filter()
             .map(|points| points.len())
             .unwrap_or(0);
-        format!("Groups: {enabled}/{} ({points} pts)", self.groups.len())
+        match self.scope_actual {
+            // 实际订阅数与配置数不一致时（服务器缺部分点位）两者都显示。
+            Some(actual) if actual != configured => format!(
+                "Groups: {enabled}/{} ({actual}/{configured} pts)",
+                self.groups.len()
+            ),
+            _ => format!("Groups: {enabled}/{} ({configured} pts)", self.groups.len()),
+        }
     }
 
-    /// 新建分组；重名返回 `None`。新分组默认启用并成为编辑目标。
+    /// 新建分组；空名、重名或超过 32 字符返回 `None`。新分组默认启用并成为编辑目标。
     pub fn create_group(&mut self, name: &str) -> Option<usize> {
         let name = name.trim();
-        if name.is_empty() || self.groups.iter().any(|group| group.name == name) {
+        if name.is_empty()
+            || name.chars().count() > 32
+            || self.groups.iter().any(|group| group.name == name)
+        {
             return None;
         }
         self.groups.push(PointGroup {
@@ -641,6 +689,43 @@ mod tests {
         app.rebuild_view();
         assert_eq!(app.entries.len(), 2, "切回全量 Browse 树");
         assert!(app.entries.iter().all(|entry| entry.depth == 0));
+    }
+
+    #[test]
+    fn group_name_length_is_limited() {
+        let mut app = App::new();
+        assert!(app.create_group(&"x".repeat(32)).is_some());
+        assert!(app.create_group(&"y".repeat(33)).is_none());
+    }
+
+    #[test]
+    fn failed_apply_restores_last_applied_scope() {
+        let mut app = App::new();
+        app.create_group("drive").unwrap();
+        app.capture_scope(); // 成功应用：drive 启用
+
+        // 用户在面板里改了选择：停用 drive、新建并启用 extra。
+        app.groups[0].enabled = false;
+        app.create_group("extra").unwrap();
+        assert!(app.groups[1].enabled);
+
+        // 订阅重建失败 → 回滚到快照：drive 恢复启用，extra 停用。
+        app.restore_applied_scope();
+        assert!(!app.subscribe_all);
+        assert!(app.groups[0].enabled);
+        assert!(!app.groups[1].enabled);
+    }
+
+    #[test]
+    fn scope_summary_shows_actual_when_points_missing() {
+        let mut app = App::new();
+        app.create_group("drive").unwrap();
+        app.groups[0].points.insert("A".into());
+        app.groups[0].points.insert("B".into());
+        app.scope_actual = Some(1);
+        assert_eq!(app.group_summary(), "Groups: 1/1 (1/2 pts)");
+        app.scope_actual = Some(2);
+        assert_eq!(app.group_summary(), "Groups: 1/1 (2 pts)");
     }
 
     #[test]

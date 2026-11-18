@@ -195,7 +195,7 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
                         ));
                     }
                     None => {
-                        app.log("Group name empty or duplicated");
+                        app.log("Group name empty, duplicated or too long (max 32 chars)");
                         app.input = Some(InputMode::GroupName(text));
                     }
                 },

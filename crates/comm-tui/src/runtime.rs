@@ -169,10 +169,13 @@ async fn session(
     // 创建订阅/监控项失败直接返回 Err，由外层按断线处理（退避重连）。
     // Drop 时自动取消全部监控项任务并删除订阅，重连不会遗留旧任务。
     // 分组选择在会话内保留：重连后仍按当前范围重建订阅。
-    let subscribed_points = points_for_subscription(app, &points);
+    let (subscribed_points, missing) = points_for_subscription(app, &points);
+    log_missing_points(app, &missing);
     let mut subscription =
         SubscriptionSession::start(client, &subscribed_points, tx, subscription_options).await?;
     app.subscription = Some(subscription.snapshot());
+    app.scope_actual = (!app.subscribe_all).then_some(subscribed_points.len());
+    app.capture_scope();
 
     let mut heartbeat = tokio::time::interval(settings.heartbeat_interval);
     // interval ticks immediately on its first poll; skip that synthetic first tick.
@@ -233,7 +236,8 @@ async fn session(
                             }
                         }
                         Command::ApplyGroups => {
-                            let target = points_for_subscription(app, &points);
+                            let (target, missing) = points_for_subscription(app, &points);
+                            log_missing_points(app, &missing);
                             let (new_tx, new_rx) = mpsc::unbounded_channel::<PointUpdate>();
                             match SubscriptionSession::start(client, &target, new_tx, subscription_options).await {
                                 Ok(new_subscription) => {
@@ -244,6 +248,8 @@ async fn session(
                                     let subscribed: std::collections::HashSet<&str> =
                                         target.iter().map(|(name, _)| name.as_str()).collect();
                                     app.values.retain(|name, _| subscribed.contains(name.as_str()));
+                                    app.scope_actual = (!app.subscribe_all).then_some(target.len());
+                                    app.capture_scope();
                                     // 订阅重建成功后再切节点树，失败时保持原视图。
                                     app.show_scope_view();
                                     app.log(format!(
@@ -253,7 +259,12 @@ async fn session(
                                     ));
                                 }
                                 Err(error) => {
-                                    app.log(format!("Subscription rebuild failed: {error:#}"));
+                                    // 回滚范围选择，保持界面显示与实际订阅一致。
+                                    app.restore_applied_scope();
+                                    app.log(format!(
+                                        "Subscription rebuild failed: {error:#}; scope reverted to last applied [{}]",
+                                        app.group_summary()
+                                    ));
                                 }
                             }
                         }
@@ -562,19 +573,52 @@ fn start_mdns(
 }
 
 /// 按当前分组范围筛选订阅点位：全量时原样返回，否则只保留启用分组里的点位。
+///
+/// 第二个返回值是分组里勾选了、但当前服务器上不存在的点位（如切换 Server 后
+/// 路径对不上）；调用方必须打日志，不允许静默丢弃。
 fn points_for_subscription(
     app: &App,
     points: &[(String, ua::NodeId)],
-) -> Vec<(String, ua::NodeId)> {
+) -> (Vec<(String, ua::NodeId)>, Vec<String>) {
     let Some(selected) = app.subscription_filter() else {
-        return points.to_vec();
+        return (points.to_vec(), Vec::new());
     };
+    let available: std::collections::HashSet<&str> =
+        points.iter().map(|(name, _)| name.as_str()).collect();
+    let missing: Vec<String> = selected
+        .iter()
+        .filter(|name| !available.contains(name.as_str()))
+        .cloned()
+        .collect();
     let selected: std::collections::HashSet<&str> = selected.iter().map(String::as_str).collect();
-    points
+    let target = points
         .iter()
         .filter(|(name, _)| selected.contains(name.as_str()))
         .cloned()
-        .collect()
+        .collect();
+    (target, missing)
+}
+
+/// 缺失点位统一日志：截断到前 5 个，避免大分组刷屏。
+fn log_missing_points(app: &mut App, missing: &[String]) {
+    if missing.is_empty() {
+        return;
+    }
+    let shown = missing
+        .iter()
+        .take(5)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    let more = missing.len().saturating_sub(5);
+    app.log(format!(
+        "Group points not on this server (skipped): {shown}{}",
+        if more > 0 {
+            format!(" (+{more} more)")
+        } else {
+            String::new()
+        }
+    ));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -782,7 +826,10 @@ pub async fn run(
 
 #[cfg(test)]
 mod tests {
-    use super::{DiscoveryOutcome, apply_discovery, devices_from_report, is_noisy_server_log};
+    use super::{
+        DiscoveryOutcome, apply_discovery, devices_from_report, is_noisy_server_log,
+        points_for_subscription,
+    };
     use crate::state::{App, Device, DeviceSource};
     use comm_opcua::client_api::{DiscoveredServer, EndpointInfo, ScanReport};
     use std::net::SocketAddr;
@@ -962,5 +1009,27 @@ mod tests {
         assert!(!is_noisy_server_log(
             "[OPC UA Write → PointStore] Temperature = Double(50.0), revision=7"
         ));
+    }
+
+    #[test]
+    fn subscription_scope_reports_missing_points_instead_of_dropping_silently() {
+        use crate::state::App;
+        use open62541::ua;
+        let mut app = App::new();
+        let group = app.create_group("drive").unwrap();
+        app.groups[group].points.insert("Process.A".into());
+        app.groups[group].points.insert("Process.Gone".into());
+
+        // 切换后的服务器只有 Process.A：Gone 必须出现在缺失清单里。
+        let points = vec![("Process.A".to_owned(), ua::NodeId::string(2, "Process.A"))];
+        let (target, missing) = points_for_subscription(&app, &points);
+        assert_eq!(target.len(), 1);
+        assert_eq!(missing, vec!["Process.Gone".to_owned()]);
+
+        // 全量订阅不产生缺失清单。
+        app.subscribe_all = true;
+        let (target, missing) = points_for_subscription(&app, &points);
+        assert_eq!(target.len(), 1);
+        assert!(missing.is_empty());
     }
 }

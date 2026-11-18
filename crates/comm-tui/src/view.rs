@@ -8,6 +8,29 @@ use ratatui::{
 };
 use std::time::Instant;
 
+/// Live values 面板的行：可见点位（排除 Object/Group 容器），
+/// 且分组订阅范围生效时只显示范围内的点位——切到全量 Browse 树（`v`）时
+/// 未订阅的点位不出现在实时值表里。
+fn live_point_indices(app: &App) -> Vec<usize> {
+    let scope = app.subscription_filter();
+    let scope: Option<std::collections::HashSet<String>> =
+        scope.map(|points| points.into_iter().collect());
+    app.visible
+        .iter()
+        .copied()
+        .filter(|&i| {
+            let entry = &app.entries[i];
+            if matches!(entry.data_type.as_str(), "Object" | "Group") {
+                return false;
+            }
+            match &scope {
+                Some(points) => points.contains(&entry.name),
+                None => true,
+            }
+        })
+        .collect()
+}
+
 fn quality_label(quality: PointQuality) -> &'static str {
     match quality {
         PointQuality::Good => "G",
@@ -493,12 +516,7 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
         columns[0],
         &mut state,
     );
-    let points: Vec<usize> = app
-        .visible
-        .iter()
-        .copied()
-        .filter(|&i| app.entries[i].data_type != "Object")
-        .collect();
+    let points = live_point_indices(app);
     // 选中项在右表中的行号；选中对象节点时按它在可见列表中的位置定位。
     let row_pos = match app.visible.get(app.selected).copied() {
         Some(focus) => points
@@ -715,12 +733,49 @@ fn group_panel_lines(app: &App, start: usize, end: usize) -> Vec<Line<'static>> 
 
 #[cfg(test)]
 mod tests {
-    use super::{draw, metrics, server_metrics_line, summary_style, visible_window};
+    use super::{
+        draw, live_point_indices, metrics, server_metrics_line, summary_style, visible_window,
+    };
     use crate::state::{App, Entry, InputMode, LiveValue, STALE_AFTER, ServerMetrics};
     use comm_core::PointQuality;
     use open62541::ua;
     use ratatui::{Terminal, backend::TestBackend, style::Color};
     use std::time::Instant;
+
+    #[test]
+    fn live_values_follow_group_scope_and_skip_group_headers() {
+        let mut app = App::new();
+        let entry = |name: &str, data_type: &str| Entry {
+            name: name.into(),
+            depth: 0,
+            node_id: ua::NodeId::string(1, name),
+            data_type: data_type.into(),
+            writable: true,
+            metadata: Default::default(),
+        };
+        app.browse_entries = vec![entry("Process.A", "Double"), entry("Process.B", "Double")];
+        let group = app.create_group("drive").unwrap();
+        app.groups[group].points.insert("Process.A".into());
+
+        // 分组视图：组头不进 Live values，只显示组内点位。
+        app.group_view = true;
+        app.rebuild_view();
+        let rows = live_point_indices(&app);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(app.entries[rows[0]].name, "Process.A");
+
+        // 切回全量 Browse 树（v）：范围仍生效，未订阅的 Process.B 不出现。
+        app.group_view = false;
+        app.rebuild_view();
+        let rows = live_point_indices(&app);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(app.entries[rows[0]].name, "Process.A");
+
+        // 全量订阅：所有点位都显示。
+        app.subscribe_all = true;
+        let rows = live_point_indices(&app);
+        assert_eq!(rows.len(), 2);
+    }
 
     #[test]
     fn connection_color_separates_client_and_server_monitor_semantics() {
