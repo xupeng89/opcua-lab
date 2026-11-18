@@ -24,6 +24,7 @@ mod integration_test;
 pub use lifecycle::{run_server, run_server_with_source};
 pub use simulation::{
     PointUpdateSink, PointValueSource, PointValueUpdate, SimulationSource, SourceRuntimeContext,
+    StaticSource,
 };
 
 #[cfg(test)]

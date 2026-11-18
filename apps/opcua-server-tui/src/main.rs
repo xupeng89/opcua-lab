@@ -43,7 +43,9 @@ fn forward_server_logs<R: Read + Send + 'static>(reader: R, tx: mpsc::UnboundedS
     });
 }
 
-fn launch_server() -> Result<(ServerProcess, mpsc::UnboundedReceiver<String>)> {
+fn launch_server(
+    source_args: &[String],
+) -> Result<(ServerProcess, mpsc::UnboundedReceiver<String>)> {
     // Prefer the compiled binary; avoids launching Cargo from inside a Cargo-run binary.
     let exe = std::env::current_exe()?;
     // Windows 的可执行文件必须带 .exe；其他平台保持无后缀。
@@ -57,6 +59,7 @@ fn launch_server() -> Result<(ServerProcess, mpsc::UnboundedReceiver<String>)> {
         .context("No executable directory")?
         .join(server_binary);
     let mut child = Command::new(&path)
+        .args(source_args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -81,23 +84,33 @@ fn launch_server() -> Result<(ServerProcess, mpsc::UnboundedReceiver<String>)> {
         log_rx,
     ))
 }
-/// 解析 `--server <id>` / `--server=<id>`；缺省监控第一个启用的 Server 连接。
-/// 子进程仍会启动全部启用的 Server，本参数只决定监控目标。
-fn parse_server_id() -> Result<Option<String>> {
-    let Some(arg) = std::env::args().nth(1) else {
-        return Ok(None);
-    };
-
-    if let Some(id) = arg.strip_prefix("--server=") {
-        return Ok(Some(id.to_owned()));
+/// 解析 `--server <id>` / `--server=<id>` 与 `--source <simulation|static>`。
+/// `--server` 只决定监控目标；`--source` 原样透传给 opcua-server 子进程。
+fn parse_args() -> Result<(Option<String>, Vec<String>)> {
+    let mut server_id = None;
+    let mut source_args = Vec::new();
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if let Some(id) = arg.strip_prefix("--server=") {
+            server_id = Some(id.to_owned());
+            continue;
+        }
+        match arg.as_str() {
+            "--server" => {
+                server_id = Some(args.next().context("--server 缺少连接 ID")?);
+            }
+            "--source" => {
+                let kind = args
+                    .next()
+                    .context("--source 缺少取值（simulation|static）")?;
+                source_args = vec!["--source".to_owned(), kind];
+            }
+            other => anyhow::bail!(
+                "未知参数: {other}（可用: --server <id> / --source <simulation|static>）"
+            ),
+        }
     }
-
-    if arg == "--server" {
-        let id = std::env::args().nth(2).context("--server 缺少连接 ID")?;
-        return Ok(Some(id));
-    }
-
-    anyhow::bail!("未知参数: {arg}（可用: --server <id>）");
+    Ok((server_id, source_args))
 }
 
 /// 监控客户端复用服务端配置：多用户模式下取 admin（优先）或第一个用户登录，
@@ -171,7 +184,7 @@ fn apply_peer_event(summaries: &Mutex<Vec<ServerSummary>>, event: ConnectionEven
 fn main() -> Result<()> {
     // 监控连接目标与 Server 配置同源，避免两处常量漂移。
     let config = load_config("config/server.toml")?;
-    let requested = parse_server_id()?;
+    let (requested, source_args) = parse_args()?;
     let (connection_id, opcua) = match requested.as_deref() {
         Some(id) => (
             id,
@@ -213,7 +226,7 @@ fn main() -> Result<()> {
         });
     }
 
-    let (mut server, mut server_logs) = launch_server()?;
+    let (mut server, mut server_logs) = launch_server(&source_args)?;
     let mut terminal = TerminalGuard::new()?;
     let (tx, mut keys) = mpsc::unbounded_channel();
     spawn_keyboard(tx);

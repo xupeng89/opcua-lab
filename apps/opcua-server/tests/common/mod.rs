@@ -76,8 +76,14 @@ security_mode = "None"
 }
 
 pub fn spawn_server(cwd: &Path) -> Result<Child> {
+    spawn_server_with_args(cwd, &[])
+}
+
+/// 带命令行参数启动服务端（如 `--source static`）。
+pub fn spawn_server_with_args(cwd: &Path, args: &[&str]) -> Result<Child> {
     Command::new(env!("CARGO_BIN_EXE_opcua-server"))
         .current_dir(cwd)
+        .args(args)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()

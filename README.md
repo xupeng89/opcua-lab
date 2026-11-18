@@ -93,6 +93,19 @@ cargo run -p opcua-server-tui
 cargo run -p opcua-server-tui -- --server opcua-secondary
 ```
 
+数据源可选（`--source` 会透传给 `opcua-server` 子进程）：
+
+```sh
+# 默认 simulation：按 points.toml 的 [points.simulation] 自动递增
+cargo run -p opcua-server-tui -- --source simulation
+
+# static：点位保持初始值，只随外部写入变化（对接正式采集前联调）
+cargo run -p opcua-server-tui -- --source static
+
+# 也可以直接跑服务端二进制
+cargo run -p opcua-server -- --source static
+```
+
 终端 B：启动客户端调试端：
 
 ```sh
@@ -217,7 +230,7 @@ cargo run -p comm-opcua --example mdns_check
 ## 已实现能力（摘要）
 
 - **Server**：多实例共享 `PointStore`、安全通道与角色授权、诊断节点、写入/会话审计、点位配置热重载；
-- **可替换点位数据源**：`server/simulation.rs` 定义推送式 `PointValueSource`，数据源自己控制节奏，通过 `PointUpdateSink::send` 交给生命周期写入 `PointStore`；默认 `SimulationSource` 内部按 20ms tick 检查、按点位 `interval_ms` 推送（默认 1s，可配 20ms），正式采集程序实现同一 trait 后用 `run_server_with_source` 注入，地址空间、订阅、诊断与热重载全部复用；
+- **可替换点位数据源**：`server/simulation.rs` 定义推送式 `PointValueSource`，数据源自己控制节奏，通过 `PointUpdateSink::send` 交给生命周期写入 `PointStore`；默认 `SimulationSource` 内部按 20ms tick 检查、按点位 `interval_ms` 推送（默认 1s，可配 20ms），入口已打通：`opcua-server --source simulation|static`（Server TUI 同名参数透传），`static` 为不产数的 `StaticSource`；正式采集程序实现同一 trait 后用 `run_server_with_source` 注入，地址空间、订阅、诊断与热重载全部复用；
 - **Client**：连接状态机 + 心跳判活 + 指数退避、递归 Browse、类型化读写、批处理、订阅重建；
 - **数据质量**：`FreshnessPolicy`（`reliability.stale_after_ms`）把陈旧值降为 `Uncertain`，断线置 `Bad` 并清空值，三条断线路径统一处理；
 - **端点发现**：`GetEndpoints` 封装 + 按安全策略/模式筛选排序，`connect_with_discovery` 发现失败即报错（不回退直连）；

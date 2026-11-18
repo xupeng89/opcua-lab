@@ -204,6 +204,25 @@ impl PointValueSource for SimulationSource {
     }
 }
 
+/// 静态数据源：不主动产生任何值。
+///
+/// 点位保持初始值，只随外部写入变化；用于对接正式采集前的联调，
+/// 或验证“数据只来自写入”的场景。正式 PLC 适配器实现同一 trait 后替换。
+#[derive(Debug, Default)]
+pub struct StaticSource;
+
+impl PointValueSource for StaticSource {
+    fn name(&self) -> &str {
+        "Static"
+    }
+
+    fn run(&mut self, context: &SourceRuntimeContext, _sink: &mut PointUpdateSink) {
+        while !context.is_shutdown() {
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::SimulationSource;
@@ -329,6 +348,38 @@ max = 10.0
                 .iter()
                 .all(|update| update.point_id == "Temperature")
         );
+    }
+
+    #[test]
+    fn static_source_exits_on_shutdown_without_updates() {
+        use super::{PointUpdateSink, PointValueSource, SourceRuntimeContext, StaticSource};
+        use std::{
+            sync::{
+                Arc, RwLock,
+                atomic::{AtomicBool, AtomicU64},
+            },
+            thread,
+            time::Duration,
+        };
+
+        let points = config("");
+        let store = PointStore::new(16);
+        store
+            .register("Temperature", PointValue::Double(1.0))
+            .unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let context = SourceRuntimeContext::new(
+            Arc::new(RwLock::new(points)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::clone(&shutdown),
+            store,
+        );
+        let mut sink = PointUpdateSink::new(|_| panic!("StaticSource 不应推送任何更新"));
+        let mut source = StaticSource;
+        let worker = thread::spawn(move || source.run(&context, &mut sink));
+        thread::sleep(Duration::from_millis(120));
+        shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
+        worker.join().expect("静态数据源线程异常");
     }
 
     #[test]

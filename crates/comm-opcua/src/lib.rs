@@ -20,7 +20,7 @@ pub use client::run_client;
 pub use comm_config::{DiscoveryConfig, DiscoveryScanConfig, MdnsConfig};
 pub use server::{
     PointUpdateSink, PointValueSource, PointValueUpdate, SimulationSource, SourceRuntimeContext,
-    run_server, run_server_with_source,
+    StaticSource, run_server, run_server_with_source,
 };
 pub mod reliability;
 pub mod security;

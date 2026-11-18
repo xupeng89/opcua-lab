@@ -41,6 +41,9 @@ cargo run -p opcua-server-tui
 
 # 主面板切到 8841；8840 仍由同一子进程提供，并在汇总行显示状态
 cargo run -p opcua-server-tui -- --server opcua-secondary
+
+# --source 透传给 opcua-server 子进程：simulation（默认）自动递增；static 保持初始值只随写入变化
+cargo run -p opcua-server-tui -- --source static
 ```
 
 另开终端启动客户端调试端；`--connection` 选择 `config/client.toml` 中启用的 Client 连接：
