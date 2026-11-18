@@ -83,7 +83,7 @@ fn run_generation(
                             &diagnostics.session_count,
                             &ua::Variant::scalar(ua::UInt32::new(value)),
                         ) {
-                            eprintln!("[Diagnostics] 写入会话数失败: {err:#}");
+                            comm_core::log_err!("[Diagnostics] 写入会话数失败: {err:#}");
                         }
                         last_sessions = Some(count);
                     }
@@ -198,7 +198,7 @@ async fn wait_for_shutdown_signal() -> Option<&'static str> {
         signal(SignalKind::terminate()),
         signal(SignalKind::hangup()),
     ) else {
-        eprintln!("[Shutdown] 注册 SIGTERM/SIGHUP 失败，仅监听 Ctrl-C");
+        comm_core::log_err!("[Shutdown] 注册 SIGTERM/SIGHUP 失败，仅监听 Ctrl-C");
         return tokio::signal::ctrl_c().await.ok().map(|()| "Ctrl-C");
     };
 
@@ -234,7 +234,7 @@ fn spawn_orphan_watchdog(shutdown: Arc<AtomicBool>) {
             // Safety: 同上，仅读取当前父进程 PID。
             let current = unsafe { libc::getppid() };
             if current != initial_parent || current <= 1 {
-                eprintln!("[Shutdown] 父进程 {initial_parent} 已退出，Server 主动收尾");
+                comm_core::log_err!("[Shutdown] 父进程 {initial_parent} 已退出，Server 主动收尾");
                 shutdown.store(true, Ordering::Relaxed);
                 return;
             }
@@ -275,17 +275,17 @@ pub fn run_server_with_source(
             .enable_all()
             .build()
         else {
-            eprintln!("[Shutdown] 无法创建信号监听运行时");
+            comm_core::log_err!("[Shutdown] 无法创建信号监听运行时");
             return;
         };
 
         runtime.block_on(async move {
             match wait_for_shutdown_signal().await {
                 Some(name) => {
-                    eprintln!("[Shutdown] 收到 {name}，正在停止 Server");
+                    comm_core::log_err!("[Shutdown] 收到 {name}，正在停止 Server");
                     signal_shutdown.store(true, Ordering::Relaxed);
                 }
-                None => eprintln!("[Shutdown] 未能注册任何终止信号，仅能用 kill 强杀"),
+                None => comm_core::log_err!("[Shutdown] 未能注册任何终止信号，仅能用 kill 强杀"),
             }
         });
     });
@@ -312,7 +312,7 @@ pub fn run_server_with_source(
             match sink_store.update_with_quality(&update.point_id, update.value, quality) {
                 Ok(state) => {
                     sink_counter.fetch_add(1, Ordering::Relaxed);
-                    println!(
+                    comm_core::log_out!(
                         "[Source:{source_name}] {} = {}, quality={:?}, revision={}",
                         update.point_id,
                         format_value(&state.value),
@@ -321,7 +321,7 @@ pub fn run_server_with_source(
                     );
                 }
                 Err(error) => {
-                    eprintln!(
+                    comm_core::log_err!(
                         "[Source:{source_name}] {} 更新失败: {error}",
                         update.point_id
                     );
@@ -370,7 +370,7 @@ pub fn run_server_with_source(
                     Ok(runtimes) => runtimes,
                     Err(err) if !started => return Err(err),
                     Err(err) => {
-                        eprintln!("[ConfigReload] 重新创建 Server 失败: {err:#}");
+                        comm_core::log_err!("[ConfigReload] 重新创建 Server 失败: {err:#}");
                         let failed =
                             Baseline::current(&current_connections, points_path, server_path);
                         wait_for_file_change_or_shutdown(
@@ -386,13 +386,13 @@ pub fn run_server_with_source(
 
                 match pending_reload.take() {
                     Some(ReloadKind::Security) => {
-                        println!("[CertReload] Server 已重新加载安全配置并重启");
+                        comm_core::log_out!("[CertReload] Server 已重新加载安全配置并重启");
                     }
                     Some(ReloadKind::Points) => {
-                        println!("[ConfigReload] 点位配置已重载，Server 已重启");
+                        comm_core::log_out!("[ConfigReload] 点位配置已重载，Server 已重启");
                     }
                     Some(ReloadKind::Server) => {
-                        println!("[ConfigReload] server.toml 已重载，Server 已重启");
+                        comm_core::log_out!("[ConfigReload] server.toml 已重载，Server 已重启");
                     }
                     None => {}
                 }
@@ -421,10 +421,12 @@ pub fn run_server_with_source(
 
                         match kind {
                             ReloadKind::Security => {
-                                println!("[CertReload] 检测到服务端安全文件变更，正在重启 Server");
+                                comm_core::log_out!(
+                                    "[CertReload] 检测到服务端安全文件变更，正在重启 Server"
+                                );
                             }
                             ReloadKind::Points => {
-                                println!(
+                                comm_core::log_out!(
                                     "[ConfigReload] 检测到 points.toml 变更，正在重载点位配置"
                                 );
 
@@ -446,14 +448,14 @@ pub fn run_server_with_source(
                                 })();
 
                                 if let Err(err) = result {
-                                    eprintln!(
+                                    comm_core::log_err!(
                                         "[ConfigReload] 拒绝 points.toml 变更: {err:#}；继续使用旧配置"
                                     );
                                     pending_reload = None;
                                 }
                             }
                             ReloadKind::Server => {
-                                println!(
+                                comm_core::log_out!(
                                     "[ConfigReload] 检测到 server.toml 变更，正在重载服务端配置"
                                 );
 
@@ -466,7 +468,7 @@ pub fn run_server_with_source(
                                 })();
 
                                 if let Err(err) = result {
-                                    eprintln!(
+                                    comm_core::log_err!(
                                         "[ConfigReload] 拒绝 server.toml 变更: {err:#}；继续使用旧配置"
                                     );
                                     pending_reload = None;
@@ -479,7 +481,7 @@ pub fn run_server_with_source(
                     }
                     Err(err) if !was_started => return Err(err),
                     Err(err) => {
-                        eprintln!("[CertReload] Server 运行失败: {err:#}");
+                        comm_core::log_err!("[CertReload] Server 运行失败: {err:#}");
                         let failed =
                             Baseline::current(&current_connections, points_path, server_path);
                         wait_for_file_change_or_shutdown(

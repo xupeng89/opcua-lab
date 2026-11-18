@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 anyhow.workspace = true
 comm-config = { path = "../../crates/comm-config" }
+comm-core = { path = "../../crates/comm-core" }
 comm-modbus = { path = "../../crates/comm-modbus" }
 comm-opcua = { path = "../../crates/comm-opcua" }
 

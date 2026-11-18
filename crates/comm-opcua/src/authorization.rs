@@ -363,7 +363,7 @@ unsafe extern "C" fn login_callback(
     let password = ua::ByteString::raw_ref(password);
 
     let Some(user_name) = user_name.as_str() else {
-        println!(
+        comm_core::log_out!(
             "{}",
             session_audit_line(
                 "login-rejected",
@@ -376,7 +376,7 @@ unsafe extern "C" fn login_callback(
         return UA_STATUSCODE_BADUSERACCESSDENIED;
     };
     let Some(password) = password.as_bytes() else {
-        println!(
+        comm_core::log_out!(
             "{}",
             session_audit_line(
                 "login-rejected",
@@ -391,14 +391,14 @@ unsafe extern "C" fn login_callback(
 
     let state = unsafe { &*(login_context.cast::<LoginState>()) };
     let Some(user) = state.users.iter().find(|user| user.username == user_name) else {
-        println!(
+        comm_core::log_out!(
             "{}",
             session_audit_line("login-rejected", user_name, "-", None, Some("unknown-user"))
         );
         return UA_STATUSCODE_BADUSERACCESSDENIED;
     };
     if !constant_time_eq(password, user.password.as_bytes()) {
-        println!(
+        comm_core::log_out!(
             "{}",
             session_audit_line(
                 "login-rejected",
@@ -411,7 +411,7 @@ unsafe extern "C" fn login_callback(
         return UA_STATUSCODE_BADUSERACCESSDENIED;
     }
 
-    println!(
+    comm_core::log_out!(
         "{}",
         session_audit_line("login", user_name, user.role.as_str(), None, None)
     );
@@ -442,7 +442,7 @@ unsafe extern "C" fn close_session(
                 ua::NodeId::raw_ref(&*session_id)
             }))
         };
-        println!(
+        comm_core::log_out!(
             "{}",
             session_audit_line(
                 "logout",

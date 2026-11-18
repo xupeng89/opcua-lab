@@ -17,7 +17,7 @@ pub(crate) struct DiagnosticsNodes {
 }
 pub(crate) fn write_u64(server: &Server, node: &ua::NodeId, value: u64) {
     if let Err(err) = server.write_value(node, &ua::Variant::scalar(ua::UInt64::new(value))) {
-        eprintln!("[Diagnostics] 写入 {node:?} 失败: {err:#}");
+        comm_core::log_err!("[Diagnostics] 写入 {node:?} 失败: {err:#}");
     }
 }
 

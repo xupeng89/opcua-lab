@@ -62,13 +62,13 @@ impl SimulationSource {
             let current = match store.get(&point.id) {
                 Ok(state) => state,
                 Err(error) => {
-                    eprintln!("[Source:{}] {} 读取失败: {error}", self.name(), point.id);
+                    comm_core::log_err!("[Source:{}] {} 读取失败: {error}", self.name(), point.id);
                     continue;
                 }
             };
 
             let PointValue::Double(current_value) = current.value else {
-                eprintln!("[Source:{}] {} 不是 Double 类型", self.name(), point.id);
+                comm_core::log_err!("[Source:{}] {} 不是 Double 类型", self.name(), point.id);
                 continue;
             };
 

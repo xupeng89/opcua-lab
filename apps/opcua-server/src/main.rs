@@ -54,7 +54,7 @@ fn build_source(
                      protocol = \"modbus_tcp\"、role = \"client\"、enabled = true 的连接"
                 );
             };
-            println!(
+            comm_core::log_out!(
                 "[Source] Modbus 采集: {} → {}（unit {}，周期 {}ms）",
                 connection.id,
                 connection.endpoint,
@@ -78,7 +78,7 @@ fn main() -> Result<()> {
     validate_points(&points)?;
 
     let source = build_source(kind, &app)?;
-    println!("[Source] 数据源: {}", source.name());
+    comm_core::log_out!("[Source] 数据源: {}", source.name());
 
     // 应用层负责从整份配置里提取 OPC UA 角色配置，协议层只看到 UA 连接。
     let opcua = OpcuaConnections::from_config(&app, OpcuaRole::Server);

@@ -173,7 +173,7 @@ impl DataSource for PointDataSource {
         let result = self.write_inner(ctx, &mut parsed_value);
         let error = result.as_ref().err().map(ToString::to_string);
 
-        println!(
+        comm_core::log_out!(
             "{}",
             audit_line(
                 access

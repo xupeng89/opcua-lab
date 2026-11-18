@@ -75,7 +75,7 @@ impl PointValueSource for ModbusSource {
                 };
                 match result {
                     Ok(next) => {
-                        println!(
+                        comm_core::log_out!(
                             "[{}] 采集计划: {} 个点位 / {} 个读块（跳过 {} 个未配 modbus 的点位）",
                             self.name,
                             next.bound_points(),
@@ -86,7 +86,7 @@ impl PointValueSource for ModbusSource {
                         plan_generation = Some(generation);
                     }
                     Err(error) => {
-                        eprintln!("[{}] 采集计划构建失败: {error:#}", self.name);
+                        comm_core::log_err!("[{}] 采集计划构建失败: {error:#}", self.name);
                         plan = ModbusPlan::default();
                         plan_generation = Some(generation);
                     }
@@ -110,7 +110,7 @@ impl PointValueSource for ModbusSource {
                         }
                     }
                     Err(error) => {
-                        eprintln!("[{}] 读块失败: {error:#}", self.name);
+                        comm_core::log_err!("[{}] 读块失败: {error:#}", self.name);
                         if !degrade_block(block, context, sink) {
                             return;
                         }
@@ -119,7 +119,7 @@ impl PointValueSource for ModbusSource {
             }
 
             if rounds.is_multiple_of(50) {
-                println!(
+                comm_core::log_out!(
                     "[{}] 已采集 {rounds} 轮，块数 {}",
                     self.name,
                     plan.blocks.len()
@@ -168,7 +168,7 @@ fn publish_block(values: &BlockValues, block: &ReadBlock, sink: &mut PointUpdate
         (BlockValues::Words(_), true) | (BlockValues::Bits(_), false)
     );
     if mismatched {
-        eprintln!(
+        comm_core::log_err!(
             "[Modbus] 读块 {}(0x{:02x} @{}) 返回的数据形态与寄存器区不符",
             block.kind.as_str(),
             block.kind.read_function(),
@@ -186,7 +186,7 @@ fn publish_block(values: &BlockValues, block: &ReadBlock, sink: &mut PointUpdate
                 }
             }
             Err(error) => {
-                eprintln!("[Modbus] {} 解码失败: {error:#}", binding.point_id);
+                comm_core::log_err!("[Modbus] {} 解码失败: {error:#}", binding.point_id);
                 if !sink.send(PointValueUpdate::with_quality(
                     binding.point_id.clone(),
                     PointValue::Double(0.0),

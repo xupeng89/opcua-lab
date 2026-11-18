@@ -231,6 +231,7 @@ cargo run -p comm-opcua --example mdns_check
   1. TUI 退出时先发 `SIGTERM`，2 秒内不退才 `SIGKILL`（`request_graceful_shutdown`）；
   2. Server 侧监听 `SIGINT` / `SIGTERM` / `SIGHUP`（Ctrl-C、`kill`、终端关闭都能触发），置取消标志后关监听、注销 mDNS/LDS 注册；
   3. Server 侧还有孤儿看门狗：每秒核对父进程 PID，父进程没了（`PPID` 变成 1）就自己收尾，覆盖「TUI 被 `kill -9` / 崩溃」这种 `Drop` 来不及执行的场景。
+  4. 日志写入用 `comm_core::log_out!` / `log_err!` 而不是 `println!`：stdout 管道被关掉时丢弃而不是 panic（`println!` 写失败会 panic，实测会把退出拖到 8 秒以上，改掉后 0.7 秒释放端口、1.7 秒退出）。
   仍残留旧实例时，清理命令同上一条。信号自检：`cargo run -p comm-opcua --example signal_check`，启动后 `kill -TERM <pid>`，10 秒内应打印收到的信号名（`blocked=1` 说明信号被当前 shell 屏蔽，换终端验证）。
 - **切换到发现服务器后连接失败**：TUI 只切换端点 URL，不切换安全配置。目标只公布 `None` 时，先把 `security_policy` / `security_mode` 改成 `None` 并删除 `[connections.opcua.security]` 段。
 - **mDNS 看不到服务**：多播常被容器/防火墙拦截，失败只记日志、不阻断 Server；跨机演示还要把 Server `endpoint` 从 `127.0.0.1` 改成 `0.0.0.0` 或具体网卡 IP。

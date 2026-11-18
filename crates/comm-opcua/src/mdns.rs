@@ -268,7 +268,7 @@ impl MdnsRegistration {
             .with_context(|| format!("注册 mDNS 服务失败: {fullname}"))?;
 
         if target.addresses.iter().all(IpAddr::is_loopback) {
-            eprintln!(
+            comm_core::log_err!(
                 "[mDNS] 警告：{endpoint} 宣告的是回环地址，只有本机能连；跨机发现请把 endpoint 改成 0.0.0.0 或网卡 IP"
             );
         }
@@ -306,7 +306,7 @@ pub fn register_servers(connections: &comm_config::OpcuaConnections) -> Vec<Mdns
 
             match MdnsRegistration::register(config, &connection.opcua.endpoint, &connection.id) {
                 Ok(registration) => {
-                    println!(
+                    comm_core::log_out!(
                         "[mDNS] 已注册 {} → {}",
                         registration.fullname(),
                         connection.opcua.endpoint
@@ -314,7 +314,7 @@ pub fn register_servers(connections: &comm_config::OpcuaConnections) -> Vec<Mdns
                     Some(registration)
                 }
                 Err(error) => {
-                    eprintln!("[mDNS] 注册失败（{}）: {error:#}", connection.id);
+                    comm_core::log_err!("[mDNS] 注册失败（{}）: {error:#}", connection.id);
                     None
                 }
             }

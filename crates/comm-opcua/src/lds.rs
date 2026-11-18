@@ -503,13 +503,16 @@ impl LdsRegistration {
                 let outcome = register_server(&worker_url, &worker_info, timeout);
                 match (&outcome, last_ok) {
                     (Ok(()), false) => {
-                        println!("[LDS] 已注册 {} → {worker_url}", worker_info.server_uri);
+                        comm_core::log_out!(
+                            "[LDS] 已注册 {} → {worker_url}",
+                            worker_info.server_uri
+                        );
                     }
                     (Err(error), true) => {
-                        eprintln!("[LDS] 注册中断（{worker_url}）: {error:#}");
+                        comm_core::log_err!("[LDS] 注册中断（{worker_url}）: {error:#}");
                     }
                     (Err(error), false) => {
-                        eprintln!("[LDS] 注册失败（{worker_url}）: {error:#}");
+                        comm_core::log_err!("[LDS] 注册失败（{worker_url}）: {error:#}");
                     }
                     (Ok(()), true) => {}
                 }
@@ -547,7 +550,7 @@ impl Drop for LdsRegistration {
             ..self.info.clone()
         };
         if let Err(error) = register_server(&self.lds_url, &offline, self.timeout) {
-            eprintln!("[LDS] 注销失败（{}）: {error:#}", self.lds_url);
+            comm_core::log_err!("[LDS] 注销失败（{}）: {error:#}", self.lds_url);
         }
     }
 }
@@ -582,7 +585,7 @@ pub fn register_servers(connections: &comm_config::OpcuaConnections) -> Vec<LdsR
                     })
                     .collect(),
                 Err(error) => {
-                    eprintln!("[LDS] 解析注册端点失败（{}）: {error:#}", connection.id);
+                    comm_core::log_err!("[LDS] 解析注册端点失败（{}）: {error:#}", connection.id);
                     return None;
                 }
             };
