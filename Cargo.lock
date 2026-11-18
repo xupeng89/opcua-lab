@@ -612,6 +612,7 @@ dependencies = [
  "comm-config",
  "comm-core",
  "comm-opcua",
+ "comm-tui",
  "open62541",
  "tokio",
 ]

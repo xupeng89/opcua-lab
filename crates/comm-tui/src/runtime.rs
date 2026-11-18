@@ -576,7 +576,7 @@ fn start_mdns(
 ///
 /// 第二个返回值是分组里勾选了、但当前服务器上不存在的点位（如切换 Server 后
 /// 路径对不上）；调用方必须打日志，不允许静默丢弃。
-fn points_for_subscription(
+pub fn points_for_subscription(
     app: &App,
     points: &[(String, ua::NodeId)],
 ) -> (Vec<(String, ua::NodeId)>, Vec<String>) {

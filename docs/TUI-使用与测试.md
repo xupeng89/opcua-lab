@@ -93,6 +93,16 @@ cargo test -p opcua-server --test fault -- --nocapture
 
 连接层另有 `apps/opcua-server/tests/reconnect.rs`（重连状态机）与 `apps/opcua-server/tests/metrics.rs`（诊断节点指标）两个独立测试目标。
 
+## 分组订阅端到端测试
+
+`apps/opcua-server/tests/grouping.rs` 默认随 `cargo test` 执行，与 TUI 走同一条链路（`App` 分组状态 → `points_for_subscription` → 真实 `SubscriptionSession` 重建）：
+
+```sh
+cargo test -p opcua-server --test grouping -- --nocapture
+```
+
+覆盖：应用分组后只有组内点位收到通知（组外模拟点位持续变化也不推送）、组内缺失点位给出清单且其余点位订阅成功、重建失败时旧订阅继续交付并回滚范围选择。另有 `tests/source.rs` 验证 `--source static` 数据源注入（点位保持初始值、只随写入变化）。
+
 ## 互操作性测试
 
 `scripts/interop_asyncua.py` 使用独立实现的纯 Python OPC UA 栈（asyncua）双向验证：
