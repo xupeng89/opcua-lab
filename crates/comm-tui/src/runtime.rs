@@ -63,7 +63,10 @@ async fn connect(
     let tree = browse_tree(client, ua::NodeId::numeric(0, 85), ns, 5).await?;
     let mut entries = Vec::new();
     flatten(&tree, 0, ns, "", &mut entries);
+    // 保留 Browse 全量树，分组视图切换/重连时从这里重建。
+    app.browse_entries = entries.clone();
     app.entries = entries;
+    app.rebuild_view();
     // 重连后节点下标可能整体变化，折叠状态不能跨连接保留。
     app.collapsed.clear();
     app.values.clear();
@@ -164,8 +167,10 @@ async fn session(
     let (tx, mut updates) = mpsc::unbounded_channel::<PointUpdate>();
     // 创建订阅/监控项失败直接返回 Err，由外层按断线处理（退避重连）。
     // Drop 时自动取消全部监控项任务并删除订阅，重连不会遗留旧任务。
+    // 分组选择在会话内保留：重连后仍按当前范围重建订阅。
+    let subscribed_points = points_for_subscription(app, &points);
     let mut subscription =
-        SubscriptionSession::start(client, &points, tx, subscription_options).await?;
+        SubscriptionSession::start(client, &subscribed_points, tx, subscription_options).await?;
     app.subscription = Some(subscription.snapshot());
 
     let mut heartbeat = tokio::time::interval(settings.heartbeat_interval);
@@ -226,6 +231,29 @@ async fn session(
                                 app.log("mDNS disabled: set discovery.mdns.enabled = true");
                             }
                         }
+                        Command::ApplyGroups => {
+                            let target = points_for_subscription(app, &points);
+                            let (new_tx, new_rx) = mpsc::unbounded_channel::<PointUpdate>();
+                            match SubscriptionSession::start(client, &target, new_tx, subscription_options).await {
+                                Ok(new_subscription) => {
+                                    // 旧订阅 Drop 即删除监控项；随后替换事件通道。
+                                    subscription = new_subscription;
+                                    updates = new_rx;
+                                    app.subscription = Some(subscription.snapshot());
+                                    let subscribed: std::collections::HashSet<&str> =
+                                        target.iter().map(|(name, _)| name.as_str()).collect();
+                                    app.values.retain(|name, _| subscribed.contains(name.as_str()));
+                                    app.log(format!(
+                                        "Subscription applied: {} point(s) [{}]",
+                                        target.len(),
+                                        app.group_summary()
+                                    ));
+                                }
+                                Err(error) => {
+                                    app.log(format!("Subscription rebuild failed: {error:#}"));
+                                }
+                            }
+                        }
                         Command::Switch(endpoint) => {
                             app.log(format!("Switch to discovered server: {endpoint}"));
                             // 再次收起面板（设备列表保留），避免非按键路径留下残影。
@@ -255,7 +283,15 @@ async fn session(
                     app.log(format!("[server] {line}"));
                 }
             }
-            ended = subscription.join_next() => {
+            ended = async {
+                // 空订阅（没有监控项）时 JoinSet 立即返回 None，不能当成断线；
+                // 挂起等待后续重新选择分组。
+                if subscription.snapshot().monitored_items == 0 {
+                    std::future::pending::<()>().await;
+                    unreachable!()
+                }
+                subscription.join_next().await
+            } => {
                 handle_disconnect(app, &points, format!("monitor task ended: {ended:?}"));
                 return Err(anyhow::anyhow!("monitor task ended: {ended:?}"));
             }
@@ -520,6 +556,22 @@ fn start_mdns(
             .map_err(|error| format!("{error:#}"));
         let _ = tx.send(DiscoveryOutcome::Mdns(result));
     });
+}
+
+/// 按当前分组范围筛选订阅点位：全量时原样返回，否则只保留启用分组里的点位。
+fn points_for_subscription(
+    app: &App,
+    points: &[(String, ua::NodeId)],
+) -> Vec<(String, ua::NodeId)> {
+    let Some(selected) = app.subscription_filter() else {
+        return points.to_vec();
+    };
+    let selected: std::collections::HashSet<&str> = selected.iter().map(String::as_str).collect();
+    points
+        .iter()
+        .filter(|(name, _)| selected.contains(name.as_str()))
+        .cloned()
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]

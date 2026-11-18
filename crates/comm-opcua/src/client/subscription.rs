@@ -151,6 +151,10 @@ pub struct SubscriptionSession {
     #[allow(dead_code)]
     subscription: AsyncSubscription,
     tasks: JoinSet<()>,
+    /// 保持事件通道存活：空订阅（0 个监控项）时任务侧没有 sender，
+    /// 否则接收端会立刻收到 None 被误判成断线。仅靠 Drop 释放，不读取。
+    #[allow(dead_code)]
+    keepalive_tx: mpsc::UnboundedSender<PointUpdate>,
     counters: Arc<SubscriptionCounters>,
     options: SubscriptionOptions,
     /// 实际建成监控项的数量（配置点位数；任一失败整个会话即报错）。
@@ -269,12 +273,14 @@ impl SubscriptionSession {
             });
         }
 
-        // 显式丢弃根 sender：只有任务持有的 clone 存活，通道关闭成为真实的生命周期信号。
+        // 会话自身保留一个 clone，空订阅也不会关闭通道；Drop 时随会话一起释放。
+        let keepalive_tx = tx.clone();
         drop(tx);
 
         Ok(Self {
             subscription,
             tasks,
+            keepalive_tx,
             counters,
             options,
             monitored_items: points.len(),

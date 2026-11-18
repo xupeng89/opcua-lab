@@ -42,6 +42,7 @@ docs/           设计、操作与演进文档
 - **局域网探测发现**：`discovery.scan` 配网段后，`client/scan.rs` 并发探端口（默认 4840/4841）+ 对命中主机 `GetEndpoints`，Client TUI 按 `d` 触发并显示 `Discovery: ... → N server(s)`；不需要对方广播，因此能发现任意厂商 Server（标准 LDS 仍受 open62541 0.12 绑定限制，见 `docs/成熟度与演进路线.md`）；
 - **发现结果直接切换 + 分组**：客户端 TUI 里按 `d` 才扫描（示例配置 `cidr = "127.0.0.1/32"` 本机演示、`ports = [4840, 4841, 8840, 8841]`、超时 200ms），扫描中/有设备时才出现独立 Discovery 面板；设备按**安全策略（设备类型）**分组，组标题带台数，多设备时窗口滚动且选中项居中。`↑/↓` 选、`Enter` 断开当前会话并按该端点重连（只收起面板，设备列表保留，再按 `Tab` 可重新打开）、`Esc`/`Tab` 回到节点树、`d` 重扫、`a` 会话内手动添加 `host:port`（固定落 `Manual` 组，重扫不覆盖，不写回配置；TUI 文案统一英文）。切换只改端点 URL，安全设置仍取 `security` 段——若目标服务器只公布 `None` 策略，需要先把 `security_policy/security_mode` 改成 `None`；
 - **订阅可观测性**：`SubscriptionSnapshot`（监控项数、通知数、Bad 通知数、最后通知时间），TUI 单行展示；
+- **会话内点位分组**：连上后默认订阅全部点位；按 `g` 创建手工分组（输入组名 → 节点树 `Space` 把当前节点/整棵子树勾进组 → 再按 `g` 回到面板 `Enter` 应用）。面板首行 `All points` 与分组互斥，多个启用分组取并集；应用时只重建订阅范围（不重连），节点树自动切到按组视图（`[组名]` 顶层 + 组内点位），`v` 可在分组视图/完整 Browse 树之间切换；指标行显示 `Scope ...`，取消订阅的点位值会被清掉。分组不写回配置，重启 TUI 即消失；
 - **点位元数据**：`description` / `point_kind`（telemetry/setpoint/status/command）/ `engineering_unit` 写进地址空间——open62541 0.12 的封装不能直接写 `Description` 属性，因此统一用标准 `HasProperty` 子节点承载（`Description`、`PointKind`、`EngineeringUnits`，NodeId 约定 `<点位id>.__meta.<属性名>`），UaExpert 可见；客户端 `read_point_metadata()` 按 `HasProperty` 浏览发现并读值，TUI `Details` 面板展示 `Kind` / `Unit` / `Description` / `Namespace`（`ns` 索引来自运行时按 URI 解析，配置里不存）；
 - **类型体系**：标量 5 种 + `DoubleArray`/`Int32Array`（ValueRank=1）+ `Struct`（配置语法糖，加载期展开为 Object + 子点位，只能按字段读写）。
 

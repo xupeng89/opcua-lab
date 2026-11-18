@@ -115,7 +115,7 @@ fn metrics_line(app: &App, now: Instant) -> String {
         last_update,
         app.attempt.saturating_sub(1),
         subscription_line(app),
-    )
+    ) + &format!("  |  Scope {}", app.group_summary())
 }
 
 /// 订阅侧统计。服务端队列的丢弃量客户端不可见，这里只报本端真实收到的通知。
@@ -320,10 +320,19 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
         0
     };
     let header_height = 4 + peers.len() as u16 + u16::from(app.server_metrics.is_some());
+    // 分组面板：面板焦点时显示分组列表；勾选模式下常驻显示当前分组与操作提示。
+    let group_height: u16 = if app.group_panel {
+        (app.groups.len() as u16 + 3).clamp(6, 12)
+    } else if app.active_group.is_some() {
+        3
+    } else {
+        0
+    };
     let vertical = Layout::vertical([
         Constraint::Length(header_height),
         Constraint::Length(discovery_height),
         Constraint::Min(8),
+        Constraint::Length(group_height),
         Constraint::Length(8),
         Constraint::Length(3),
     ])
@@ -573,11 +582,19 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
         .cloned()
         .collect::<Vec<_>>()
         .join("\n");
+    if group_height > 0 {
+        frame.render_widget(
+            Paragraph::new(group_panel_lines(app))
+                .block(Block::default().borders(Borders::ALL).title(" Groups "))
+                .wrap(Wrap { trim: false }),
+            vertical[3],
+        );
+    }
     frame.render_widget(
         Paragraph::new(log)
             .block(Block::default().borders(Borders::ALL).title(" Events "))
             .wrap(Wrap { trim: false }),
-        vertical[3],
+        vertical[4],
     );
     let help = match (&app.pending_write, &app.input) {
         (Some(pending), _) => format!(
@@ -595,19 +612,85 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
         (None, Some(InputMode::Device(text))) => {
             format!("Add device: {text}█   [Enter] add host:port [Esc] cancel")
         }
+        (None, Some(InputMode::GroupName(text))) => {
+            format!("New group: {text}█   [Enter] create [Esc] cancel")
+        }
+        (None, None) if app.group_panel => {
+            "↑↓/jk select | Space toggle | Enter apply | n new group | x delete | g/Esc close | q quit"
+                .into()
+        }
+        (None, None) if app.active_group.is_some() => {
+            "Space add/remove selected subtree | ↑↓ navigate | g apply groups | Esc finish".into()
+        }
         (None, None) => {
             if app.discovery_focus {
                 "↑↓/jk select | Enter connect | Esc/Tab back to tree | d scan | m mDNS | a add device | q quit"
                     .into()
+            } else if app.group_view {
+                "Grouped view | v browse tree | g groups | ↑↓/jk select | Enter fold | Tab discovery | q quit"
+                    .into()
             } else {
-                "↑↓/jk select | Enter fold | Tab discovery | d scan | m mDNS | a add device | / filter | q quit".into()
+                "↑↓/jk select | Enter fold | g groups | v view | Tab discovery | d scan | m mDNS | a add | / filter | q quit"
+                    .into()
             }
         }
     };
     frame.render_widget(
         Paragraph::new(help).block(Block::default().borders(Borders::ALL).title(" Controls ")),
-        vertical[4],
+        vertical[5],
     );
+}
+
+/// 分组面板内容：首行固定为 `All points`，其后是会话内手工分组。
+fn group_panel_lines(app: &App) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    if app.group_panel {
+        let marker = |selected: bool| if selected { "▶" } else { " " };
+        let all_checked = if app.subscribe_all { "x" } else { " " };
+        lines.push(Line::styled(
+            format!(
+                "{} [{all_checked}] All points",
+                marker(app.group_selected == 0)
+            ),
+            if app.group_selected == 0 {
+                Style::default().fg(Color::Cyan).bold()
+            } else {
+                Style::default()
+            },
+        ));
+        for (index, group) in app.groups.iter().enumerate() {
+            let checked = if group.enabled { "x" } else { " " };
+            let editing = if app.active_group == Some(index) {
+                "  <- editing"
+            } else {
+                ""
+            };
+            let selected = app.group_selected == index + 1;
+            lines.push(Line::styled(
+                format!(
+                    "{} [{checked}] {} ({} pts){editing}",
+                    marker(selected),
+                    group.name,
+                    group.points.len()
+                ),
+                if selected {
+                    Style::default().fg(Color::Cyan).bold()
+                } else {
+                    Style::default()
+                },
+            ));
+        }
+    } else if let Some(group) = app.active_group.and_then(|index| app.groups.get(index)) {
+        lines.push(Line::styled(
+            format!(
+                "Editing '{}' ({} pts): Space add/remove subtree, g to apply",
+                group.name,
+                group.points.len()
+            ),
+            Style::default().fg(Color::Yellow),
+        ));
+    }
+    lines
 }
 
 #[cfg(test)]
@@ -745,6 +828,65 @@ mod tests {
             text.push('\n');
         }
         text
+    }
+
+    #[test]
+    fn group_panel_shows_scope_and_editing_group() {
+        let mut app = App::new();
+        let index = app.create_group("drive").expect("建组");
+        app.groups[index]
+            .points
+            .insert("Process.Motor.Speed".into());
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &app, "opc.tcp://127.0.0.1:0", "CLIENT"))
+            .unwrap();
+        let compact: String = buffer_text(&terminal)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(compact.contains("Groups"), "勾选模式下应显示分组面板");
+        assert!(compact.contains("Editing 'drive'"));
+        assert!(compact.contains("Scope"));
+
+        app.group_panel = true;
+        terminal
+            .draw(|frame| draw(frame, &app, "opc.tcp://127.0.0.1:0", "CLIENT"))
+            .unwrap();
+        let compact: String = buffer_text(&terminal)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(compact.contains("[x] All points") || compact.contains("[ ] All points"));
+        assert!(compact.contains("drive (1 pts)"));
+    }
+
+    #[test]
+    fn controls_mention_v_for_grouped_view() {
+        let mut app = App::new();
+        app.groups.push(crate::state::PointGroup {
+            name: "drive".into(),
+            enabled: true,
+            points: Default::default(),
+        });
+
+        let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &app, "opc.tcp://127.0.0.1:0", "CLIENT"))
+            .unwrap();
+        let compact: String = buffer_text(&terminal).split_whitespace().collect();
+        assert!(compact.contains("vview"), "普通视图 Controls 应提示 v view");
+
+        app.group_view = true;
+        terminal
+            .draw(|frame| draw(frame, &app, "opc.tcp://127.0.0.1:0", "CLIENT"))
+            .unwrap();
+        let compact: String = buffer_text(&terminal).split_whitespace().collect();
+        assert!(
+            compact.contains("vbrowsetree"),
+            "分组视图 Controls 应提示 v browse tree"
+        );
     }
 
     #[test]

@@ -78,6 +78,8 @@ pub enum Command {
     Mdns,
     /// 切换到发现列表里选中的服务器：断开会话并按新端点重连。
     Switch(String),
+    /// 按当前分组选择重建订阅（全量或启用分组并集）。
+    ApplyGroups,
 }
 
 pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
@@ -176,6 +178,37 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
                 }
                 _ => app.input = Some(InputMode::Device(text)),
             },
+            InputMode::GroupName(mut text) => match key.code {
+                KeyCode::Esc => {
+                    app.log("Group creation cancelled");
+                    app.group_panel = true;
+                }
+                KeyCode::Enter => match app.create_group(&text) {
+                    Some(index) => {
+                        // 建组后直接进入勾选模式：节点树 Space 加入当前分组。
+                        app.group_panel = false;
+                        app.group_view = false;
+                        app.rebuild_view();
+                        app.log(format!(
+                            "Group '{}' created; Space on nodes to add/remove, g to apply",
+                            app.groups[index].name
+                        ));
+                    }
+                    None => {
+                        app.log("Group name empty or duplicated");
+                        app.input = Some(InputMode::GroupName(text));
+                    }
+                },
+                KeyCode::Backspace => {
+                    text.pop();
+                    app.input = Some(InputMode::GroupName(text));
+                }
+                KeyCode::Char(c) => {
+                    text.push(c);
+                    app.input = Some(InputMode::GroupName(text));
+                }
+                _ => app.input = Some(InputMode::GroupName(text)),
+            },
             InputMode::Write(mut text) => match key.code {
                 KeyCode::Esc => app.log("Write cancelled"),
                 KeyCode::Enter => match app.selected_entry() {
@@ -202,6 +235,76 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
         return None;
     }
 
+    // 分组面板获得焦点时，按键全部归面板使用。
+    if app.group_panel {
+        let rows = app.groups.len() + 1;
+        match key.code {
+            KeyCode::Char('q') => app.quit = true,
+            KeyCode::Esc | KeyCode::Char('g') => {
+                app.group_panel = false;
+                app.active_group = None;
+            }
+            KeyCode::Char('n') => {
+                app.input = Some(InputMode::GroupName(String::new()));
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                app.group_selected = app.group_selected.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                app.group_selected = (app.group_selected + 1).min(rows.saturating_sub(1));
+            }
+            KeyCode::Enter => {
+                // 分组模式下一个点位都没选时不要重建空订阅（空订阅会立即结束会话）。
+                if !app.subscribe_all
+                    && app
+                        .subscription_filter()
+                        .is_some_and(|points| points.is_empty())
+                {
+                    app.log("No points selected: add points with Space before applying");
+                    return None;
+                }
+                app.group_panel = false;
+                app.active_group = None;
+                // 应用后直接按组展开节点树；All points 回到全量树。
+                app.group_view = !app.subscribe_all;
+                app.rebuild_view();
+                return Some(Command::ApplyGroups);
+            }
+            KeyCode::Char(' ') => {
+                if app.group_selected == 0 {
+                    app.subscribe_all = true;
+                    // 「全量」与分组勾选互斥：清掉分组勾选，避免面板同时显示两组对勾。
+                    for group in &mut app.groups {
+                        group.enabled = false;
+                    }
+                    app.log("Subscription scope: all points");
+                } else if let Some(group) = app.groups.get_mut(app.group_selected - 1) {
+                    group.enabled = !group.enabled;
+                    let name = group.name.clone();
+                    let enabled = group.enabled;
+                    app.subscribe_all = false;
+                    app.log(format!(
+                        "Group '{name}' {}",
+                        if enabled { "enabled" } else { "disabled" }
+                    ));
+                }
+            }
+            KeyCode::Char('x') if app.group_selected > 0 => {
+                let index = app.group_selected - 1;
+                let removed = app.groups.remove(index);
+                app.group_selected = app.group_selected.saturating_sub(1);
+                app.active_group = None;
+                if app.groups.is_empty() {
+                    app.subscribe_all = true;
+                }
+                app.log(format!("Group '{}' removed", removed.name));
+            }
+            KeyCode::Char('d') => return Some(Command::Scan),
+            _ => {}
+        }
+        return None;
+    }
+
     // 发现列表获得焦点时，方向键/Enter 归它用，节点树暂不响应。
     if app.discovery_focus && !app.devices.is_empty() {
         let count = app.devices.len();
@@ -209,6 +312,25 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
             KeyCode::Char('q') => app.quit = true,
             KeyCode::Char('d') => return Some(Command::Scan),
             KeyCode::Char('m') => return Some(Command::Mdns),
+            KeyCode::Char('v') if !app.groups.is_empty() => {
+                app.group_view = !app.group_view;
+                app.rebuild_view();
+                app.log(if app.group_view {
+                    "View: grouped"
+                } else {
+                    "View: browse tree"
+                });
+            }
+            KeyCode::Char('g') => {
+                if app.active_group.is_some() {
+                    app.active_group = None;
+                    app.group_panel = true;
+                } else if app.groups.is_empty() {
+                    app.input = Some(InputMode::GroupName(String::new()));
+                } else {
+                    app.group_panel = true;
+                }
+            }
             KeyCode::Char('a') => {
                 app.input = Some(InputMode::Device(String::new()));
             }
@@ -262,7 +384,27 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
             }
         }
         KeyCode::Enter | KeyCode::Char(' ') if app.filter_text().is_none() => {
-            app.toggle_selected_collapse();
+            // 新建分组后进入勾选模式：Space 把当前节点（或整棵子树）加入该分组。
+            if let Some(index) = app.active_group {
+                let selected = app.visible.get(app.selected).copied();
+                match selected.and_then(|selected| app.toggle_group_subtree(selected)) {
+                    Some((added, count)) => {
+                        let name = app.groups[index].name.clone();
+                        app.log(format!(
+                            "{} {count} point(s) {} group '{name}'",
+                            if added { "Added" } else { "Removed" },
+                            if added { "to" } else { "from" }
+                        ));
+                    }
+                    None => app.log("Selected node has no assignable points"),
+                }
+            } else {
+                app.toggle_selected_collapse();
+            }
+        }
+        KeyCode::Esc if app.active_group.is_some() => {
+            app.active_group = None;
+            app.log("Group selection finished; press g to apply");
         }
         KeyCode::Char('/') => {
             app.input = Some(InputMode::Filter(app.filter.clone().unwrap_or_default()));
@@ -270,7 +412,7 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
         }
         KeyCode::Char('r') => {
             if let Some(e) = app.selected_entry()
-                && e.data_type != "Object"
+                && !matches!(e.data_type.as_str(), "Object" | "Group")
             {
                 return Some(Command::Read(e.name.clone(), e.node_id.clone()));
             }
@@ -284,6 +426,29 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
             app.input = Some(InputMode::Device(String::new()));
         }
         KeyCode::Char('m') => return Some(Command::Mdns),
+        KeyCode::Char('v') if !app.groups.is_empty() => {
+            if app.subscribe_all {
+                app.log("Select a group scope (g) before grouped view");
+            } else {
+                app.group_view = !app.group_view;
+                app.rebuild_view();
+                app.log(if app.group_view {
+                    "View: grouped"
+                } else {
+                    "View: browse tree"
+                });
+            }
+        }
+        KeyCode::Char('g') => {
+            if app.active_group.is_some() {
+                app.active_group = None;
+                app.group_panel = true;
+            } else if app.groups.is_empty() {
+                app.input = Some(InputMode::GroupName(String::new()));
+            } else {
+                app.group_panel = true;
+            }
+        }
         KeyCode::Char('w') => {
             if let Some(e) = app.selected_entry() {
                 if e.writable && app.connected {
@@ -321,8 +486,50 @@ mod tests {
                 metadata: Default::default(),
             })
             .collect();
+        app.browse_entries = app.entries.clone();
         app.refresh_visible();
         app
+    }
+
+    #[test]
+    fn group_creation_then_space_assignment_then_apply() {
+        let mut app = app_with(&[("Process", true), ("Process.Temperature", true)]);
+        app.entries[0].data_type = "Object".into();
+        app.entries[1].depth = 1;
+        app.browse_entries = app.entries.clone();
+        app.refresh_visible();
+
+        handle_key(&mut app, key(KeyCode::Char('g')));
+        let Some(InputMode::GroupName(mut text)) = app.input.take() else {
+            panic!("g 应进入分组名输入");
+        };
+        text.push_str("line1");
+        app.input = Some(InputMode::GroupName(text));
+        handle_key(&mut app, key(KeyCode::Enter));
+
+        assert_eq!(app.groups.len(), 1);
+        assert_eq!(app.groups[0].name, "line1");
+        assert_eq!(app.active_group, Some(0));
+        assert!(!app.subscribe_all);
+
+        // 选中 Process 对象，Space 把整棵子树加入分组。
+        app.selected = 0;
+        assert!(handle_key(&mut app, key(KeyCode::Char(' '))).is_none());
+        assert_eq!(app.groups[0].points.len(), 1);
+        assert!(app.groups[0].points.contains("Process.Temperature"));
+
+        // g 打开面板，Enter 应用分组订阅。
+        handle_key(&mut app, key(KeyCode::Char('g')));
+        assert!(app.group_panel);
+        assert!(matches!(
+            handle_key(&mut app, key(KeyCode::Enter)),
+            Some(Command::ApplyGroups)
+        ));
+        assert!(!app.group_panel);
+        assert!(app.group_view, "应用分组后应切到按组视图");
+        assert_eq!(app.entries[0].name, "[line1]");
+        assert_eq!(app.entries[1].name, "Process.Temperature");
+        assert_eq!(app.entries[1].depth, 1);
     }
 
     #[test]

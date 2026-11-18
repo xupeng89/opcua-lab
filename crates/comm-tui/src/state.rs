@@ -2,7 +2,7 @@ use comm_core::{DataFreshness, FreshnessPolicy, PointQuality};
 use comm_opcua::client_api::SubscriptionSnapshot;
 use open62541::ua;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -28,12 +28,23 @@ pub struct Entry {
     pub metadata: comm_opcua::client_api::PointMetadata,
 }
 
-/// 底部输入行当前模式：过滤输入、写入值输入或手动加设备。
+/// 底部输入行当前模式：过滤输入、写入值输入、手动加设备或新建分组。
 pub enum InputMode {
     Filter(String),
     Write(String),
     /// 手动添加设备：输入 `host` 或 `host:port`。
     Device(String),
+    /// 新建点位分组：输入分组名。
+    GroupName(String),
+}
+
+/// 一个会话内点位分组：手动命名 + 勾选点位；不持久化到配置。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PointGroup {
+    pub name: String,
+    /// 是否参与当前订阅；多个分组取并集。
+    pub enabled: bool,
+    pub points: BTreeSet<String>,
 }
 
 /// 发现面板里的一台设备：按 `group` 分组展示，选中即连。
@@ -133,6 +144,10 @@ pub struct App {
     /// 陈旧判定策略；由调用方按配置注入，默认 10s。
     pub freshness: FreshnessPolicy,
     pub entries: Vec<Entry>,
+    /// Browse 得到的完整节点树；分组视图切换时从这里重建。
+    pub browse_entries: Vec<Entry>,
+    /// 节点树是否按分组显示（应用分组后自动开启）。
+    pub group_view: bool,
     /// 当前过滤条件下可见 entry 的下标；`selected` 指向这个数组。
     pub visible: Vec<usize>,
     /// 被折叠的对象节点下标；只在不使用过滤时生效。
@@ -161,6 +176,16 @@ pub struct App {
     pub devices: Vec<Device>,
     /// 待切换的端点：由按键置位，重连循环在下一轮连接时取用。
     pub switch_endpoint: Option<String>,
+    /// 订阅范围：`true` 表示全量点位，`false` 表示只订阅启用的分组。
+    pub subscribe_all: bool,
+    /// 会话内手工分组。
+    pub groups: Vec<PointGroup>,
+    /// 分组面板焦点：方向键/Enter 归面板使用。
+    pub group_panel: bool,
+    /// 分组面板当前行：0 为「All points」，其余对应 `groups[i-1]`。
+    pub group_selected: usize,
+    /// 正在往哪个分组里勾选点位（`None` 表示未在编辑）。
+    pub active_group: Option<usize>,
     pub logs: Vec<String>,
     pub quit: bool,
 }
@@ -177,6 +202,8 @@ impl App {
             subscription: None,
             freshness: FreshnessPolicy::DEFAULT,
             entries: vec![],
+            browse_entries: vec![],
+            group_view: false,
             visible: vec![],
             collapsed: HashSet::new(),
             values: HashMap::new(),
@@ -193,6 +220,11 @@ impl App {
             discovery_selected: 0,
             devices: Vec::new(),
             switch_endpoint: None,
+            subscribe_all: true,
+            groups: Vec::new(),
+            group_panel: false,
+            group_selected: 0,
+            active_group: None,
             logs: vec![],
             quit: false,
         }
@@ -206,6 +238,118 @@ impl App {
     /// 是否有任一发现任务在跑（面板高度/状态行共用）。
     pub fn discovery_running(&self) -> bool {
         self.scan_running || self.mdns_running
+    }
+
+    /// 按分组重建节点树：每个启用分组变成顶层 `[组名]`，下面只挂组内点位。
+    /// 关闭分组视图时恢复 Browse 的全量树。
+    pub fn rebuild_view(&mut self) {
+        if self.group_view {
+            let mut entries = Vec::new();
+            for group in self.groups.iter().filter(|group| group.enabled) {
+                entries.push(Entry {
+                    name: format!("[{}]", group.name),
+                    depth: 0,
+                    node_id: ua::NodeId::string(1, &format!("__group__{}", group.name)),
+                    data_type: "Group".into(),
+                    writable: false,
+                    metadata: Default::default(),
+                });
+                let mut points: Vec<&Entry> = self
+                    .browse_entries
+                    .iter()
+                    .filter(|entry| group.points.contains(&entry.name))
+                    .collect();
+                points.sort_by(|left, right| left.name.cmp(&right.name));
+                for point in points {
+                    let mut point = point.clone();
+                    point.depth = 1;
+                    entries.push(point);
+                }
+            }
+            self.entries = entries;
+        } else {
+            self.entries = self.browse_entries.clone();
+        }
+        self.collapsed.clear();
+        self.refresh_visible();
+    }
+
+    /// 当前订阅范围：`None` 表示全量，`Some` 为启用分组的点位并集。
+    pub fn subscription_filter(&self) -> Option<Vec<String>> {
+        if self.subscribe_all {
+            return None;
+        }
+        let mut points = BTreeSet::new();
+        for group in self.groups.iter().filter(|group| group.enabled) {
+            points.extend(group.points.iter().cloned());
+        }
+        Some(points.into_iter().collect())
+    }
+
+    /// 头部摘要：`All points` 或 `Groups: 2/3 (5 pts)`。
+    pub fn group_summary(&self) -> String {
+        if self.subscribe_all {
+            return "All points".into();
+        }
+        let enabled = self.groups.iter().filter(|group| group.enabled).count();
+        let points = self
+            .subscription_filter()
+            .map(|points| points.len())
+            .unwrap_or(0);
+        format!("Groups: {enabled}/{} ({points} pts)", self.groups.len())
+    }
+
+    /// 新建分组；重名返回 `None`。新分组默认启用并成为编辑目标。
+    pub fn create_group(&mut self, name: &str) -> Option<usize> {
+        let name = name.trim();
+        if name.is_empty() || self.groups.iter().any(|group| group.name == name) {
+            return None;
+        }
+        self.groups.push(PointGroup {
+            name: name.to_owned(),
+            enabled: true,
+            points: BTreeSet::new(),
+        });
+        let index = self.groups.len() - 1;
+        self.subscribe_all = false;
+        self.active_group = Some(index);
+        self.group_selected = index + 1;
+        Some(index)
+    }
+
+    /// 把选中节点加入/移出当前编辑分组；对象节点连同其全部后代点位一起处理。
+    /// 返回 `(是否新增, 涉及点位数)`。
+    pub fn toggle_group_subtree(&mut self, entry_index: usize) -> Option<(bool, usize)> {
+        let index = self.active_group?;
+        let depth = self.entries.get(entry_index)?.depth;
+        let mut points = Vec::new();
+        for entry in self.entries.iter().skip(entry_index) {
+            // 自身及更深节点属于该子树；遇到同级/更浅节点即结束。
+            if entry.depth < depth {
+                break;
+            }
+            if entry.depth == depth && entry.name != self.entries[entry_index].name {
+                break;
+            }
+            if entry.data_type != "Object" {
+                points.push(entry.name.clone());
+            }
+        }
+        if points.is_empty() {
+            return None;
+        }
+
+        let group = self.groups.get_mut(index)?;
+        let all_present = points.iter().all(|point| group.points.contains(point));
+        let count = points.len();
+        if all_present {
+            for point in points {
+                group.points.remove(&point);
+            }
+        } else {
+            group.points.extend(points);
+        }
+        Some((!all_present, count))
     }
 
     pub fn selected_entry(&self) -> Option<&Entry> {
@@ -319,6 +463,7 @@ mod tests {
             })
             .collect();
         app.connected = true;
+        app.browse_entries = app.entries.clone();
         app.refresh_visible();
         app
     }
@@ -411,6 +556,78 @@ mod tests {
 
         app.selected = 1;
         assert!(!app.toggle_selected_collapse());
+    }
+
+    #[test]
+    fn groups_filter_subscription_and_toggle_subtree() {
+        let mut app = App::new();
+        app.entries = vec![
+            entry("Process", 0, "Object"),
+            entry("Process.Motor", 1, "Object"),
+            entry("Process.Motor.Speed", 2, "Double"),
+            entry("Process.Temperature", 1, "Double"),
+            entry("Server", 0, "Object"),
+        ];
+        app.connected = true;
+        app.refresh_visible();
+
+        assert!(app.subscription_filter().is_none(), "默认全量");
+        let index = app.create_group("drive").expect("新建分组");
+        assert!(!app.subscribe_all);
+        assert_eq!(app.active_group, Some(index));
+
+        // 选中 Process 对象：整棵子树里的变量一并加入。
+        app.toggle_group_subtree(0).expect("子树应有点位");
+        assert_eq!(app.groups[index].points.len(), 2);
+        assert!(app.groups[index].points.contains("Process.Motor.Speed"));
+        assert!(app.groups[index].points.contains("Process.Temperature"));
+        assert_eq!(
+            app.subscription_filter().unwrap(),
+            vec![
+                "Process.Motor.Speed".to_owned(),
+                "Process.Temperature".to_owned()
+            ]
+        );
+
+        // 再次切换同一子树 = 全部移出。
+        app.toggle_group_subtree(0).expect("撤销子树");
+        assert!(app.groups[index].points.is_empty());
+
+        // 重名与空名拒绝。
+        assert!(app.create_group("drive").is_none());
+        assert!(app.create_group("  ").is_none());
+    }
+
+    #[test]
+    fn grouped_view_only_shows_enabled_groups() {
+        let mut app = App::new();
+        app.entries = vec![
+            entry("Process.Motor.Speed", 0, "Double"),
+            entry("Process.Temperature", 0, "Double"),
+        ];
+        app.browse_entries = app.entries.clone();
+        let first = app.create_group("drive").unwrap();
+        app.groups[first]
+            .points
+            .insert("Process.Motor.Speed".into());
+        let second = app.create_group("temperature").unwrap();
+        app.groups[second]
+            .points
+            .insert("Process.Temperature".into());
+        app.groups[second].enabled = false;
+
+        app.group_view = true;
+        app.rebuild_view();
+        assert_eq!(app.entries.len(), 2, "停用分组不显示");
+        assert_eq!(app.entries[0].name, "[drive]");
+        assert_eq!(app.entries[0].data_type, "Group");
+        assert_eq!(app.entries[1].name, "Process.Motor.Speed");
+        assert_eq!(app.entries[1].depth, 1);
+
+        app.group_view = false;
+        app.rebuild_view();
+        assert_eq!(app.entries.len(), 2, "切回全量 Browse 树");
+        assert!(app.entries.iter().all(|entry| entry.depth == 0));
     }
 
     #[test]
