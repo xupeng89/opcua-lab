@@ -1,3 +1,5 @@
+mod portcheck;
+
 use anyhow::{Context, Result};
 use comm_config::{OpcuaConfig, OpcuaRole, load_config};
 use comm_opcua::{
@@ -225,6 +227,10 @@ fn main() -> Result<()> {
             status: "Connecting".into(),
         });
     }
+
+    // 端口被别人占着的话，子进程会在绑定阶段直接退出；提前给出可执行的说明，
+    // 省掉「Server process exited → 自己 lsof」这一圈。
+    portcheck::ensure_ports_free(&config)?;
 
     let (mut server, mut server_logs) = launch_server(&source_args)?;
     let mut terminal = TerminalGuard::new()?;

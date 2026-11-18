@@ -226,7 +226,8 @@ cargo run -p comm-opcua --example mdns_check
 
 ### 9. 常见问题
 
-- **启动报端口被占 / Server TUI 子进程退出**：先用 `lsof -nP -iTCP:8840 -sTCP:LISTEN`（8841 同理）查旧进程；open62541 允许 `SO_REUSEPORT` 共存，但客户端可能连到另一个实例，必须清掉旧进程。
+- **启动报端口被占 / Server TUI 子进程退出**：TUI 启动前已做端口预检，会直接告诉你「哪个端口、被哪个 PID 占着、用什么命令清掉」，按提示 `kill <PID>`（无效再 `kill -9`）或 `pkill -f target/debug/opcua-server` 即可。手动排查用 `lsof -nP -iTCP:8840 -sTCP:LISTEN`（8841 同理）。open62541 允许 `SO_REUSEPORT` 共存，但客户端可能连到另一个实例，必须清掉旧进程。
+- **终端直接关掉后仍占端口**：TUI 只在正常退出时回收子进程，窗口被强关/进程被强杀会留下孤儿 `opcua-server`（`PPID=1` 继续监听 8840）。这是已知边界，清理同上一条。
 - **切换到发现服务器后连接失败**：TUI 只切换端点 URL，不切换安全配置。目标只公布 `None` 时，先把 `security_policy` / `security_mode` 改成 `None` 并删除 `[connections.opcua.security]` 段。
 - **mDNS 看不到服务**：多播常被容器/防火墙拦截，失败只记日志、不阻断 Server；跨机演示还要把 Server `endpoint` 从 `127.0.0.1` 改成 `0.0.0.0` 或具体网卡 IP。
 - **证书启动报错**：确认已跑过 `gen-dev-certs.sh`、配置路径指向 `config/pki` 下的 DER 文件；`accept_all = true` 只适合实验环境，未配 `trust_list` 又未显式 `accept_all` 时服务端会拒绝启动。
