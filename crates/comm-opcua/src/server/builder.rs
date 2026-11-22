@@ -73,10 +73,8 @@ pub(crate) fn build_server(
 
     Ok(builder.build())
 }
-/// 绑定前的端口预检：能 bind 就说明没有别的进程在监听，随即释放交给 open62541。
-fn ensure_endpoint_free(endpoint: &str) -> Result<()> {
-    use std::net::{SocketAddr, TcpListener};
-
+/// 把 `opc.tcp://IP:port` 解析成监听地址。
+fn parse_endpoint(endpoint: &str) -> Result<(IpAddr, u16)> {
     let body = endpoint
         .trim()
         .strip_prefix("opc.tcp://")
@@ -91,6 +89,14 @@ fn ensure_endpoint_free(endpoint: &str) -> Result<()> {
     let port = port
         .parse::<u16>()
         .with_context(|| format!("端点端口非法: {endpoint}"))?;
+    Ok((address, port))
+}
+
+/// 绑定前的端口预检：能 bind 就说明没有别的进程在监听，随即释放交给 open62541。
+fn ensure_endpoint_free(endpoint: &str) -> Result<()> {
+    use std::net::{SocketAddr, TcpListener};
+
+    let (address, port) = parse_endpoint(endpoint)?;
 
     match TcpListener::bind(SocketAddr::new(address, port)) {
         Ok(listener) => {
@@ -103,6 +109,39 @@ fn ensure_endpoint_free(endpoint: &str) -> Result<()> {
     }
 }
 
+/// 同一进程内的 Server 端点不能重叠。
+///
+/// 端口预检在真正绑定之前执行，两个都还没占端口，所以「完全相同」和
+/// 「一方是通配地址（0.0.0.0 / ::）、另一方同端口」都会通过单项 bind 检查；
+/// 等 open62541 带 SO_REUSEPORT 绑定时，客户端会被静默分到另一个实例。
+fn ensure_no_overlapping_endpoints<'a>(
+    endpoints: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Result<()> {
+    let mut seen: Vec<(&str, &str, IpAddr, u16)> = Vec::new();
+
+    for (id, endpoint) in endpoints {
+        let (address, port) =
+            parse_endpoint(endpoint).with_context(|| format!("Server 连接 {id} 端点非法"))?;
+
+        for (other_id, other_endpoint, other_address, other_port) in &seen {
+            let same_port = *other_port == port;
+            let overlap = address == *other_address
+                || address.is_unspecified()
+                || other_address.is_unspecified();
+
+            if same_port && overlap {
+                anyhow::bail!(
+                    "Server 连接 {id} 与 {other_id} 的端点重叠（{endpoint} 与 {other_endpoint}）：端口 {port} 会被两个实例同时监听"
+                );
+            }
+        }
+
+        seen.push((id, endpoint, address, port));
+    }
+
+    Ok(())
+}
+
 pub(crate) fn build_runtimes(
     connections: &OpcuaConnections,
     points: &PointsConfig,
@@ -110,6 +149,12 @@ pub(crate) fn build_runtimes(
     write_stats: &Arc<WriteStats>,
 ) -> Result<Vec<ServerRuntime>> {
     let mut runtimes = Vec::new();
+
+    ensure_no_overlapping_endpoints(
+        connections
+            .iter()
+            .map(|connection| (connection.id.as_str(), connection.opcua.endpoint.as_str())),
+    )?;
 
     for connection in connections.iter() {
         // 这个绑定允许同端口多进程共存（SO_REUSEPORT），不检查会出现「两个 server
@@ -132,18 +177,24 @@ mod tests {
 
     #[test]
     fn occupied_endpoint_is_rejected_before_bind() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("占用一个临时端口");
-        let port = listener.local_addr().expect("取临时端口").port();
-        let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+        // 并行测试可能刚好复用释放出来的临时端口，失败时换一个端口重试。
+        for _ in 0..5 {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("占用一个临时端口");
+            let port = listener.local_addr().expect("取临时端口").port();
+            let endpoint = format!("opc.tcp://127.0.0.1:{port}");
 
-        let error = ensure_endpoint_free(&endpoint).expect_err("已占用端口必须报错");
-        assert!(
-            error.to_string().contains("已有进程在监听"),
-            "错误信息应直接说明端口被占用: {error}"
-        );
+            let error = ensure_endpoint_free(&endpoint).expect_err("已占用端口必须报错");
+            assert!(
+                error.to_string().contains("已有进程在监听"),
+                "错误信息应直接说明端口被占用: {error}"
+            );
 
-        drop(listener);
-        ensure_endpoint_free(&endpoint).expect("释放后应可用");
+            drop(listener);
+            if ensure_endpoint_free(&endpoint).is_ok() {
+                return;
+            }
+        }
+        panic!("释放后的端口持续被其他并行测试占用");
     }
 
     #[test]
@@ -151,5 +202,30 @@ mod tests {
         assert!(ensure_endpoint_free("opc.tcp://127.0.0.1").is_err());
         assert!(ensure_endpoint_free("opc.tcp://localhost:4840").is_err());
         assert!(ensure_endpoint_free("opc.tcp://[::1]:4840").is_ok());
+    }
+
+    #[test]
+    fn duplicate_and_wildcard_endpoints_are_rejected() {
+        let error = ensure_no_overlapping_endpoints([
+            ("a", "opc.tcp://127.0.0.1:8840"),
+            ("b", "opc.tcp://127.0.0.1:8840"),
+        ])
+        .expect_err("完全相同的端点应报错");
+        assert!(error.to_string().contains("端点重叠"), "{error}");
+
+        let error = ensure_no_overlapping_endpoints([
+            ("a", "opc.tcp://0.0.0.0:8840"),
+            ("b", "opc.tcp://127.0.0.1:8840"),
+        ])
+        .expect_err("通配地址与同端口具体地址应报错");
+        assert!(error.to_string().contains("端点重叠"), "{error}");
+
+        // 同端口不同具体地址、或不同端口可以共存。
+        ensure_no_overlapping_endpoints([
+            ("a", "opc.tcp://127.0.0.1:8840"),
+            ("b", "opc.tcp://127.0.0.2:8840"),
+            ("c", "opc.tcp://127.0.0.1:8841"),
+        ])
+        .expect("不重叠的端点应通过");
     }
 }

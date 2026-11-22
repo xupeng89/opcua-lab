@@ -127,25 +127,25 @@ cargo run -p opcua-server
 
 ### 5. 客户端常用操作
 
-| 按键 | 作用 |
-| --- | --- |
-| `↑↓` / `j k`、`Home/End`、`PgUp/PgDn` | 在节点树/列表中选择、跳转 |
-| `Enter` / 空格 | 展开/折叠节点；分组组名 `[组名]` 也可折叠 |
-| `/` | 过滤节点，`Enter` 应用，`Esc` 清除 |
-| `r` | 读取选中点位 |
-| `w` | 输入写入值，`Enter` 后按 `y` 确认提交，其他键取消 |
-| `d` | 扫描 `discovery.scan` 配置的网段，结果进 Discovery 面板 |
-| `Tab` | 打开/收起 Discovery 设备列表（有设备时） |
-| `↑↓` + `Enter`（Discovery） | 选中设备后断开当前会话并按该端点重连；列表保留 |
-| `a` | 会话内手动添加 `host:port`，落到 `Manual` 组，不写回配置 |
-| `m` | mDNS 浏览 `_opcua-tcp._tcp.local.` 并做 `GetEndpoints` |
-| `l` | LDS 查询：向 `discovery.lds.url` 发 FindServers 并做 `GetEndpoints` |
-| `g` | 创建/打开点位分组面板 |
-| `Space`（分组勾选模式） | 把当前点位或整棵子树加入/移出当前组 |
-| `n` / `x`（分组面板） | 新建 / 删除分组 |
-| `Enter`（分组面板） | 应用订阅范围（不重连） |
-| `v` | 切换“按组视图 / 完整 Browse 树”（先应用分组范围） |
-| `q` / `Ctrl-C` | 退出 |
+| 按键                                  | 作用                                                                |
+| ------------------------------------- | ------------------------------------------------------------------- |
+| `↑↓` / `j k`、`Home/End`、`PgUp/PgDn` | 在节点树/列表中选择、跳转                                           |
+| `Enter` / 空格                        | 展开/折叠节点；分组组名 `[组名]` 也可折叠                           |
+| `/`                                   | 过滤节点，`Enter` 应用，`Esc` 清除                                  |
+| `r`                                   | 读取选中点位                                                        |
+| `w`                                   | 输入写入值，`Enter` 后按 `y` 确认提交，其他键取消                   |
+| `d`                                   | 扫描 `discovery.scan` 配置的网段，结果进 Discovery 面板             |
+| `Tab`                                 | 打开/收起 Discovery 设备列表（有设备时）                            |
+| `↑↓` + `Enter`（Discovery）           | 选中设备后断开当前会话并按该端点重连；列表保留                      |
+| `a`                                   | 会话内手动添加 `host:port`，落到 `Manual` 组，不写回配置            |
+| `m`                                   | mDNS 浏览 `_opcua-tcp._tcp.local.` 并做 `GetEndpoints`              |
+| `l`                                   | LDS 查询：向 `discovery.lds.url` 发 FindServers 并做 `GetEndpoints` |
+| `g`                                   | 创建/打开点位分组面板                                               |
+| `Space`（分组勾选模式）               | 把当前点位或整棵子树加入/移出当前组                                 |
+| `n` / `x`（分组面板）                 | 新建 / 删除分组                                                     |
+| `Enter`（分组面板）                   | 应用订阅范围（不重连）                                              |
+| `v`                                   | 切换“按组视图 / 完整 Browse 树”（先应用分组范围）                   |
+| `q` / `Ctrl-C`                        | 退出                                                                |
 
 点位分组流程：
 
@@ -220,6 +220,7 @@ cargo run -p comm-opcua --example mdns_check
 ```
 
 可选：故障注入约 70s，压力测试生成临时 1,000/10,000 点配置、不碰本地 8840/8841，命令见 [docs/TUI-使用与测试.md](docs/TUI-使用与测试.md)。
+
 - [CI 与性能基准](docs/CI-与性能基准.md)：流水线结构、基准怎么跑、本机基线数字
 - [MQTT 桥接](docs/MQTT-桥接.md)：topic/payload 约定、合并节流、断线重连、接入方式
 - [Modbus TCP 采集](docs/Modbus-TCP-采集.md)：地址映射、批量合并、失败降级、数据类型对照
@@ -228,11 +229,11 @@ cargo run -p comm-opcua --example mdns_check
 
 - **启动报端口被占 / Server TUI 子进程退出**：TUI 启动前已做端口预检，会直接告诉你「哪个端口、被哪个 PID 占着、用什么命令清掉」，按提示 `kill <PID>`（无效再 `kill -9`）或 `pkill -f target/debug/opcua-server` 即可。手动排查用 `lsof -nP -iTCP:8840 -sTCP:LISTEN`（8841 同理）。open62541 允许 `SO_REUSEPORT` 共存，但客户端可能连到另一个实例，必须清掉旧进程。
 - **终端直接关掉后仍占端口**：已做三层防护，正常情况下不会留下孤儿——
-  1. TUI 退出时先发 `SIGTERM`，2 秒内不退才 `SIGKILL`（`request_graceful_shutdown`）；
-  2. Server 侧监听 `SIGINT` / `SIGTERM` / `SIGHUP`（Ctrl-C、`kill`、终端关闭都能触发），置取消标志后关监听、注销 mDNS/LDS 注册；
-  3. Server 侧还有孤儿看门狗：每秒核对父进程 PID，父进程没了（`PPID` 变成 1）就自己收尾，覆盖「TUI 被 `kill -9` / 崩溃」这种 `Drop` 来不及执行的场景。
-  4. 日志写入用 `comm_core::log_out!` / `log_err!` 而不是 `println!`：stdout 管道被关掉时丢弃而不是 panic（`println!` 写失败会 panic，实测会把退出拖到 8 秒以上，改掉后 0.7 秒释放端口、1.7 秒退出）。
-  仍残留旧实例时，清理命令同上一条。信号自检：`cargo run -p comm-opcua --example signal_check`，启动后 `kill -TERM <pid>`，10 秒内应打印收到的信号名（`blocked=1` 说明信号被当前 shell 屏蔽，换终端验证）。
+    1. TUI 退出时先发 `SIGTERM`，2 秒内不退才 `SIGKILL`（`request_graceful_shutdown`）；
+    2. Server 侧监听 `SIGINT` / `SIGTERM` / `SIGHUP`（Ctrl-C、`kill`、终端关闭都能触发），置取消标志后关监听、注销 mDNS/LDS 注册；
+    3. Server 侧还有孤儿看门狗：每秒核对父进程 PID，父进程没了（`PPID` 变成 1）就自己收尾，覆盖「TUI 被 `kill -9` / 崩溃」这种 `Drop` 来不及执行的场景。
+    4. 日志写入用 `comm_core::log_out!` / `log_err!` 而不是 `println!`：stdout 管道被关掉时丢弃而不是 panic（`println!` 写失败会 panic，实测会把退出拖到 8 秒以上，改掉后 0.7 秒释放端口、1.7 秒退出）。
+       仍残留旧实例时，清理命令同上一条。信号自检：`cargo run -p comm-opcua --example signal_check`，启动后 `kill -TERM <pid>`，10 秒内应打印收到的信号名（`blocked=1` 说明信号被当前 shell 屏蔽，换终端验证）。
 - **切换到发现服务器后连接失败**：TUI 只切换端点 URL，不切换安全配置。目标只公布 `None` 时，先把 `security_policy` / `security_mode` 改成 `None` 并删除 `[connections.opcua.security]` 段。
 - **mDNS 看不到服务**：多播常被容器/防火墙拦截，失败只记日志、不阻断 Server；跨机演示还要把 Server `endpoint` 从 `127.0.0.1` 改成 `0.0.0.0` 或具体网卡 IP。
 - **证书启动报错**：确认已跑过 `gen-dev-certs.sh`、配置路径指向 `config/pki` 下的 DER 文件；`accept_all = true` 只适合实验环境，未配 `trust_list` 又未显式 `accept_all` 时服务端会拒绝启动。

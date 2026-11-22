@@ -34,6 +34,13 @@ id = "Process"
 browse_name = "Process"
 display_name = "In-process Process"
 
+# 带 Description 的对象：该属性用 HasProperty 承载，不能被当成业务点位。
+[[objects]]
+id = "Line"
+browse_name = "Line"
+display_name = "Line 1"
+description = "产线对象描述"
+
 [[points]]
 id = "Temperature"
 parent = "Process"
@@ -502,6 +509,60 @@ async fn point_metadata_properties_are_readable() {
         "__meta 属性不应出现在点位列表: {:?}",
         discovered.keys().collect::<Vec<_>>()
     );
+    // 对象上的 Description 是 HasProperty 子节点，同样不能被当成业务点位。
+    assert!(
+        !discovered.contains_key("Line.Description"),
+        "Description 属性不应出现在点位列表: {:?}",
+        discovered.keys().collect::<Vec<_>>()
+    );
+
+    let _ = tokio::time::timeout(Duration::from_secs(5), client.disconnect()).await;
+    server.shutdown();
+}
+
+/// PointStore 的质量必须反映到 OPC UA 读取结果的状态码上；
+/// 否则采集侧标记为 Bad 的点位会被客户端当成可信实时值。
+#[tokio::test]
+async fn point_quality_is_reported_as_ua_status() {
+    let store = PointStore::new(64);
+    let points: PointsConfig = toml::from_str(POINTS_TOML).expect("测试点位配置解析失败");
+    apply_points_store(&store, &points).expect("初始化 PointStore 失败");
+
+    let server = start_server(&store);
+    let client = wait_connectable(&server.endpoint()).await;
+    let ns = resolve_namespace(&client, NAMESPACE_URI)
+        .await
+        .expect("解析命名空间失败");
+    let temperature = ua::NodeId::string(ns, "Temperature");
+
+    let good = client
+        .read_value(&temperature)
+        .await
+        .expect("读取初始值失败");
+    assert_eq!(good.status(), Some(ua::StatusCode::GOOD));
+
+    store
+        .update_with_quality("Temperature", PointValue::Double(25.0), PointQuality::Bad)
+        .expect("写入 Bad 质量失败");
+    let bad = client
+        .read_value(&temperature)
+        .await
+        .expect("读取 Bad 点失败");
+    assert_eq!(bad.status(), Some(ua::StatusCode::BAD));
+    assert!(bad.value().is_some(), "Bad 质量仍应返回最后一次的值");
+
+    store
+        .update_with_quality(
+            "Temperature",
+            PointValue::Double(25.0),
+            PointQuality::Uncertain,
+        )
+        .expect("写入 Uncertain 质量失败");
+    let uncertain = client
+        .read_value(&temperature)
+        .await
+        .expect("读取 Uncertain 点失败");
+    assert_eq!(uncertain.status(), Some(ua::StatusCode::UNCERTAIN));
 
     let _ = tokio::time::timeout(Duration::from_secs(5), client.disconnect()).await;
     server.shutdown();

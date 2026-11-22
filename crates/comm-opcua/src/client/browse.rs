@@ -2,6 +2,7 @@
 
 use anyhow::{Context, Result};
 use open62541::{AsyncClient, ua};
+use open62541_sys::UA_NS0ID_HASPROPERTY;
 use std::collections::{HashMap, HashSet};
 
 use crate::client::attributes::{
@@ -123,6 +124,13 @@ pub async fn browse_tree(
         let mut pending = Vec::new();
 
         for reference in references {
+            // HasProperty 是层级引用的子类型，默认 Browse 会把它带出来。Description /
+            // EngineeringUnits / PointKind 等属性是点位附加信息（由 read_point_metadata
+            // 单独读取），不是业务点位，不能进入发现树污染点位列表与订阅。
+            if reference.reference_type_id() == &ua::NodeId::ns0(UA_NS0ID_HASPROPERTY) {
+                continue;
+            }
+
             let expanded = reference.node_id();
 
             if expanded.server_index() != 0 || !expanded.namespace_uri().is_null() {

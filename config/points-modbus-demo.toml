@@ -18,6 +18,7 @@ display_name = "压力"
 description = "现场变送器压力"
 engineering_unit = "bar"
 data_type = "double"
+initial_value = 0.0
 access = "read_only"
 
 [points.modbus]
@@ -34,6 +35,7 @@ browse_name = "Temperature"
 display_name = "温度"
 engineering_unit = "°C"
 data_type = "double"
+initial_value = 0.0
 access = "read_only"
 
 [points.modbus]
@@ -49,6 +51,7 @@ parent = "Plc"
 browse_name = "Counter"
 display_name = "产量计数"
 data_type = "int32"
+initial_value = 0
 access = "read_only"
 
 [points.modbus]
@@ -63,6 +66,7 @@ browse_name = "Running"
 display_name = "运行状态"
 point_kind = "status"
 data_type = "boolean"
+initial_value = false
 access = "read_only"
 
 [points.modbus]

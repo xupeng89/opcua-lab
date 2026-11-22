@@ -113,14 +113,12 @@ pub fn decode_value(payload: &str, current: &PointValue) -> Result<PointValue> {
 fn convert(raw: Value, current: &PointValue) -> Result<PointValue> {
     Ok(match current {
         PointValue::Boolean(_) => PointValue::Boolean(as_bool(&raw)?),
-        PointValue::Int32(_) => PointValue::Int32(as_i64(&raw)? as i32),
+        PointValue::Int32(_) => PointValue::Int32(as_i32(&raw)?),
         PointValue::Int64(_) => PointValue::Int64(as_i64(&raw)?),
         PointValue::Double(_) => PointValue::Double(as_f64(&raw)?),
         PointValue::String(_) => PointValue::String(as_string(&raw)?),
         PointValue::DoubleArray(_) => PointValue::DoubleArray(as_array(&raw, as_f64)?),
-        PointValue::Int32Array(_) => {
-            PointValue::Int32Array(as_array(&raw, |value| as_i64(value).map(|v| v as i32))?)
-        }
+        PointValue::Int32Array(_) => PointValue::Int32Array(as_array(&raw, as_i32)?),
     })
 }
 
@@ -154,6 +152,11 @@ fn as_i64(raw: &Value) -> Result<i64> {
             .with_context(|| format!("不是整数: {text}")),
         other => bail!("不是整数: {other}"),
     }
+}
+
+fn as_i32(raw: &Value) -> Result<i32> {
+    let value = as_i64(raw)?;
+    i32::try_from(value).with_context(|| format!("超出 Int32 范围: {value}"))
 }
 
 fn as_f64(raw: &Value) -> Result<f64> {
@@ -267,6 +270,9 @@ mod tests {
         // 小数写进 Int32：宁可报错，也不静默截断成 3。
         assert!(decode_value("3.7", &PointValue::Int32(0)).is_err());
         assert!(decode_value("abc", &PointValue::Int32(0)).is_err());
+        // 超出 Int32 的整数也必须拒绝，不能 `as` 回绕成负数。
+        assert!(decode_value("3000000000", &PointValue::Int32(0)).is_err());
+        assert!(decode_value("[2147483648]", &PointValue::Int32Array(vec![])).is_err());
         assert!(decode_value(r#"{"value":1}"#, &PointValue::String(String::new())).is_ok());
         assert!(decode_value("", &PointValue::Double(0.0)).is_err());
         assert!(decode_value(r#"{"x":1}"#, &PointValue::Double(0.0)).is_err());

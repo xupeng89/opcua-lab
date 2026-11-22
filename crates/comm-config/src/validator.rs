@@ -303,6 +303,18 @@ pub fn validate_config(config: &AppConfig) -> Result<()> {
                 if modbus_tcp.bind.trim().is_empty() {
                     bail!("{id}: Modbus TCP bind 不能为空");
                 }
+
+                if let Some(raw) = modbus_tcp.poll_interval_ms
+                    && !(1..=60_000).contains(&raw)
+                {
+                    bail!("{id}: Modbus poll_interval_ms 需在 1..=60000 之间（现为 {raw}）");
+                }
+
+                if let Some(raw) = modbus_tcp.timeout_ms
+                    && !(1..=60_000).contains(&raw)
+                {
+                    bail!("{id}: Modbus timeout_ms 需在 1..=60000 之间（现为 {raw}）");
+                }
             }
         }
     }
@@ -572,6 +584,15 @@ fn validate_modbus_address(point: &PointConfig, modbus: &ModbusAddressConfig) ->
         bail!("{}: boolean 点位在 Modbus 侧必须用 raw = bool", point.id);
     }
 
+    // 位区只有 1 bit，不承载寄存器编码；只有 boolean 目标类型有意义。
+    // 否则 decode_binding 会在每次轮询时报类型不匹配，点位永远停在 Bad。
+    if point.data_type == PointDataType::Double && modbus.register.is_bit() {
+        bail!(
+            "{}: double 点位不能用 coil / discrete 区（位区只支持 boolean）",
+            point.id
+        );
+    }
+
     if point.data_type == PointDataType::Int32
         && matches!(raw, ModbusRawType::F32 | ModbusRawType::Bool)
     {
@@ -728,6 +749,65 @@ access = "read_only"
         );
         let error = validate_points(&parse(&missing)).expect_err("缺少初始值应报错");
         assert!(error.to_string().contains("缺少 initial_value"), "{error}");
+    }
+
+    #[test]
+    fn modbus_double_on_bit_register_is_rejected() {
+        let config = parse(&format!(
+            "{}{}",
+            nested_points("Plant"),
+            r#"
+[[points]]
+id = "Pressure"
+parent = "Line1"
+browse_name = "Pressure"
+display_name = "压力"
+data_type = "double"
+initial_value = 0.0
+access = "read_only"
+
+[points.modbus]
+register = "coil"
+address = 7
+raw = "bool"
+"#
+        ));
+        let error = validate_points(&config).expect_err("double 落在位区应报错");
+        assert!(error.to_string().contains("boolean"), "{error}");
+    }
+
+    fn modbus_connection(poll: &str, timeout: &str) -> AppConfig {
+        toml::from_str(&format!(
+            r#"[application]
+name = "test"
+config_version = 1
+
+[[connections]]
+id = "plc"
+protocol = "modbus_tcp"
+role = "client"
+enabled = true
+
+[connections.modbus_tcp]
+bind = "127.0.0.1:502"
+unit_id = 1
+poll_interval_ms = {poll}
+timeout_ms = {timeout}
+"#
+        ))
+        .expect("测试 TOML 解析失败")
+    }
+
+    #[test]
+    fn modbus_zero_intervals_are_rejected() {
+        let error =
+            validate_config(&modbus_connection("0", "1000")).expect_err("轮询周期 0 应报错");
+        assert!(error.to_string().contains("poll_interval_ms"), "{error}");
+
+        let error = validate_config(&modbus_connection("200", "0")).expect_err("超时 0 应报错");
+        assert!(error.to_string().contains("timeout_ms"), "{error}");
+
+        validate_config(&modbus_connection("200", "1000")).expect("合法配置应通过");
     }
 
     #[test]

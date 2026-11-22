@@ -40,6 +40,13 @@ impl ModbusClient {
         self.stream.is_some()
     }
 
+    /// 取下一条请求的事务号。必须写回，否则整条连接永远发事务号 1，
+    /// 网关/重放防护会丢弃重复事务，抓包也无法把请求与响应配对。
+    fn next_transaction(&mut self) -> u16 {
+        self.transaction = self.transaction.wrapping_add(1);
+        self.transaction
+    }
+
     fn ensure_connected(&mut self) -> Result<&mut TcpStream> {
         if self.stream.is_none() {
             let addresses: Vec<SocketAddr> = self
@@ -87,7 +94,7 @@ impl ModbusClient {
             bail!("读数量必须在 1..={limit}（现为 {count}）");
         }
 
-        let transaction = self.transaction.wrapping_add(1);
+        let transaction = self.next_transaction();
         let frame = codec::encode_read(transaction, unit_id, kind, address, count);
         let response = self
             .send_frame(unit_id, frame)
@@ -96,7 +103,7 @@ impl ModbusClient {
     }
 
     pub fn write_single_register(&mut self, unit_id: u8, address: u16, value: u16) -> Result<()> {
-        let transaction = self.transaction.wrapping_add(1);
+        let transaction = self.next_transaction();
         let frame = codec::encode_write_single_register(transaction, unit_id, address, value);
         let response = self
             .send_frame(unit_id, frame)
@@ -117,7 +124,7 @@ impl ModbusClient {
                 values.len()
             );
         }
-        let transaction = self.transaction.wrapping_add(1);
+        let transaction = self.next_transaction();
         let frame = codec::encode_write_multiple_registers(transaction, unit_id, address, values);
         let response = self
             .send_frame(unit_id, frame)
@@ -156,5 +163,20 @@ impl ModbusClient {
             self.stream = None;
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ModbusClient;
+    use std::time::Duration;
+
+    #[test]
+    fn transaction_id_advances_per_request() {
+        let mut client = ModbusClient::new("127.0.0.1:502", Duration::from_millis(1));
+        assert_eq!(client.next_transaction(), 1);
+        assert_eq!(client.next_transaction(), 2);
+        client.transaction = u16::MAX;
+        assert_eq!(client.next_transaction(), 0, "事务号应按 u16 回绕");
     }
 }

@@ -10,6 +10,10 @@
 //!
 //! 断线由 `rumqttc` 的 event loop 自己重连：`poll()` 返回 `Err` 时只记日志、
 //! 计一次重连并退避，pending 里的最新值保留，重连后照常发出去。
+//!
+//! 发布一律走非阻塞的 `try_publish`：请求通道（容量 64）满时 `publish().await`
+//! 会卡住整个 select 分支，而唯一能排空通道的 `eventloop.poll()` 也在这个 select
+//! 里，双方互等就是死锁。发送失败的值放回 pending，下个周期继续发。
 
 use crate::config::MqttConnection;
 use crate::payload;
@@ -154,10 +158,10 @@ async fn run(
         tokio::select! {
             _ = shutdown.changed() => break,
             _ = interval.tick() => {
-                flush_pending(&client, &topics, &stats, &mut pending, config.qos, config.retain).await;
+                flush_pending(&client, &topics, &stats, &mut pending, config.qos, config.retain);
                 if announce_snapshot {
                     announce_snapshot = false;
-                    publish_snapshot(&client, &store, &topics, &stats, config.qos, config.retain).await;
+                    publish_snapshot(&client, &store, &topics, &stats, &mut pending, config.qos, config.retain);
                 }
             }
             event = eventloop.poll() => {
@@ -195,7 +199,7 @@ async fn run(
     Ok(())
 }
 
-async fn flush_pending(
+fn flush_pending(
     client: &AsyncClient,
     topics: &TopicMap,
     stats: &BridgeStats,
@@ -206,8 +210,10 @@ async fn flush_pending(
     if pending.is_empty() {
         return;
     }
-    let drained: Vec<PointState> = pending.drain().map(|(_, state)| state).collect();
-    for state in drained {
+    let drained: Vec<(String, PointState)> = pending.drain().collect();
+    let mut deferred = 0usize;
+    let mut last_error = None;
+    for (point_id, state) in drained {
         let topic = match topics.point(&state.id) {
             Ok(topic) => topic,
             Err(error) => {
@@ -216,21 +222,28 @@ async fn flush_pending(
             }
         };
         let body = payload::encode(&state);
-        if let Err(error) = client.publish(topic, qos_from(qos), retain, body).await {
-            eprintln!("[mqtt] 发布失败: {error}");
+        if let Err(error) = client.try_publish(topic, qos_from(qos), retain, body) {
+            // 通道满/event loop 关闭：保留最新值，下个周期重试，不阻塞 select。
+            pending.insert(point_id, state);
+            deferred += 1;
+            last_error = Some(error);
             continue;
         }
         stats.published.fetch_add(1, Ordering::Relaxed);
+    }
+    if let Some(error) = last_error {
+        eprintln!("[mqtt] {deferred} 条发布暂缓（与 event loop 背压有关），下个周期重试: {error}");
     }
 }
 
 /// 首轮发布全量当前值：配合 `retain = true` 时，后连的订阅者能立刻看到状态，
 /// 不必等到下一次值变化。
-async fn publish_snapshot(
+fn publish_snapshot(
     client: &AsyncClient,
     store: &PointStore,
     topics: &TopicMap,
     stats: &BridgeStats,
+    pending: &mut HashMap<String, PointState>,
     qos: u8,
     retain: bool,
 ) {
@@ -241,18 +254,26 @@ async fn publish_snapshot(
             return;
         }
     };
+    let mut deferred = 0usize;
+    let mut last_error = None;
     for state in snapshot {
         let Ok(topic) = topics.point(&state.id) else {
             continue;
         };
         let body = payload::encode(&state);
-        if client
-            .publish(topic, qos_from(qos), retain, body)
-            .await
-            .is_ok()
-        {
-            stats.published.fetch_add(1, Ordering::Relaxed);
+        if let Err(error) = client.try_publish(topic, qos_from(qos), retain, body) {
+            // 快照发不出去也并入 pending；已有更新的 pending 值时以新值为准。
+            pending.entry(state.id.clone()).or_insert(state);
+            deferred += 1;
+            last_error = Some(error);
+            continue;
         }
+        stats.published.fetch_add(1, Ordering::Relaxed);
+    }
+    if let Some(error) = last_error {
+        eprintln!(
+            "[mqtt] {deferred} 条快照发布暂缓（与 event loop 背压有关），下个周期重试: {error}"
+        );
     }
 }
 

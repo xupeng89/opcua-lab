@@ -477,10 +477,19 @@ fn apply_discovery(app: &mut App, outcome: Option<DiscoveryOutcome>) {
             for server in &report.servers {
                 app.log(format!("  {}", server.summary()));
             }
-            // 只替换上一次扫描条目：手动添加与 mDNS 发现的结果保留。
+            // 只替换上一次扫描条目：手动添加与 mDNS/LDS 发现的结果保留。
+            // 新扫描结果也按端点去重，否则同一台设备会以 Scan/mDNS 两个标签各出现一次。
             app.devices
                 .retain(|device| device.source != DeviceSource::Scan);
-            app.devices.extend(devices_from_report(&report));
+            for device in devices_from_report(&report) {
+                if !app
+                    .devices
+                    .iter()
+                    .any(|existing| existing.endpoint == device.endpoint)
+                {
+                    app.devices.push(device);
+                }
+            }
             app.discovery_summary = Some(report.summary());
             finish_discovery(app);
         }

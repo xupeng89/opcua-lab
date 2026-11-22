@@ -1,5 +1,5 @@
 use crate::authorization::{take_access_context, unix_millis};
-use comm_core::{PointError, PointStore, PointValue};
+use comm_core::{PointError, PointQuality, PointStore, PointValue};
 use open62541::{
     DataSource, DataSourceError, DataSourceReadContext, DataSourceResult, DataSourceWriteContext,
     ua,
@@ -62,6 +62,16 @@ impl PointDataSource {
         };
 
         Self::error(status)
+    }
+
+    /// 把内部质量映射成 UA 状态码。只写值、不写状态时 open62541 一律按 Good 上报，
+    /// 采集侧标记为 Bad/Uncertain 的点位就会被客户端当成可信实时值。
+    fn quality_status(quality: PointQuality) -> ua::StatusCode {
+        match quality {
+            PointQuality::Good => ua::StatusCode::GOOD,
+            PointQuality::Uncertain => ua::StatusCode::UNCERTAIN,
+            PointQuality::Bad => ua::StatusCode::BAD,
+        }
     }
 
     fn to_variant(value: PointValue) -> Result<ua::Variant, DataSourceError> {
@@ -162,7 +172,9 @@ impl DataSource for PointDataSource {
             .get(&self.point_id)
             .map_err(Self::map_point_error)?;
 
-        ctx.set_variant(Self::to_variant(state.value)?);
+        let variant = Self::to_variant(state.value)?;
+        let status = Self::quality_status(state.quality);
+        ctx.set_value(ua::DataValue::new(variant).with_status(&status));
 
         Ok(())
     }
@@ -233,7 +245,25 @@ impl PointDataSource {
 
 #[cfg(test)]
 mod tests {
-    use super::audit_line;
+    use super::{PointDataSource, audit_line};
+    use comm_core::PointQuality;
+    use open62541::ua;
+
+    #[test]
+    fn quality_maps_to_ua_status_code() {
+        assert_eq!(
+            PointDataSource::quality_status(PointQuality::Good),
+            ua::StatusCode::GOOD
+        );
+        assert_eq!(
+            PointDataSource::quality_status(PointQuality::Uncertain),
+            ua::StatusCode::UNCERTAIN
+        );
+        assert_eq!(
+            PointDataSource::quality_status(PointQuality::Bad),
+            ua::StatusCode::BAD
+        );
+    }
 
     #[test]
     fn audit_line_includes_user_point_value_and_result() {
