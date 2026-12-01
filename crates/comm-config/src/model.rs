@@ -400,6 +400,10 @@ pub struct SecurityConfig {
     /// 配置该项时不能再同时配置 username/password。
     #[serde(default)]
     pub users: Vec<UserConfig>,
+    /// 仅服务端生效：安全模式下允许 None 通道建立会话（调试用，默认关闭）。
+    /// 默认 false 时 None 通道只能做端点发现，不能读写点位。
+    #[serde(default)]
+    pub allow_none_sessions: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]

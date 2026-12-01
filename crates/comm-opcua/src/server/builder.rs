@@ -9,7 +9,9 @@ use crate::security::SecuritySettings;
 use anyhow::{Context, Result};
 use comm_config::{OpcuaConnections, PointsConfig};
 use comm_core::PointStore;
-use open62541::{DEFAULT_PORT_NUMBER, Server, ServerBuilder, ServerRunner};
+use open62541::{
+    Certificate, DEFAULT_PORT_NUMBER, PrivateKey, Server, ServerBuilder, ServerRunner,
+};
 use std::{net::IpAddr, sync::Arc};
 
 use super::address_space::{ServerRuntime, configure_server};
@@ -21,6 +23,10 @@ pub(crate) fn build_server(
     security: &SecuritySettings,
     authorization: Option<&Authorization>,
 ) -> Result<(Server, ServerRunner)> {
+    security
+        .validate_server_security()
+        .context("服务端安全配置校验失败")?;
+
     let trust_list = if security.is_secure() && !security.accept_all {
         anyhow::ensure!(
             security.trust_list.is_some(),
@@ -36,7 +42,12 @@ pub(crate) fn build_server(
     };
 
     let builder = if security.is_secure() {
-        let (certificate, private_key) = security.load_certificate()?;
+        let (certificate_bytes, private_key_bytes) = security.load_certificate_bytes()?;
+        let certificate = Certificate::from_bytes(&certificate_bytes);
+        let private_key = PrivateKey::from_bytes(&private_key_bytes);
+
+        // 同时保留 None 端点用于标准客户端发现；随后由 ServerAccessControl
+        // 把 None 通道限制为只能执行发现服务（或按调试开关放开）。
         let builder = ServerBuilder::default_with_security_policies(
             DEFAULT_PORT_NUMBER,
             &certificate,
@@ -54,10 +65,12 @@ pub(crate) fn build_server(
         ServerBuilder::default().server_urls(&[endpoint])
     };
 
-    let access_control = if authorization.is_some() || trust_list.is_some() {
+    let none_discovery_only = security.is_secure() && !security.allow_none_sessions;
+    let access_control = if authorization.is_some() || trust_list.is_some() || none_discovery_only {
         Some(ServerAccessControl::new(
             authorization.map(Authorization::access_control),
             trust_list,
+            none_discovery_only,
         ))
     } else {
         None

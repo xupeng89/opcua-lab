@@ -6,8 +6,8 @@
 use anyhow::{Context, Result, bail};
 use comm_opcua::{
     client_api::{
-        SubscriptionOptions, browse_objects, connect_checked, read_typed_value, read_values,
-        resolve_namespace, write_typed_value, write_values,
+        SubscriptionOptions, browse_objects, connect_checked, discover_endpoints, read_typed_value,
+        read_values, resolve_namespace, write_typed_value, write_values,
     },
     managed::{ConnectionEvent, ManagedConnection, run_managed_connection},
     reliability::ReliabilitySettings,
@@ -589,6 +589,7 @@ fn prepare_secure_config(
             trust_list: Some(trust.clone()),
             crl_list: None,
             accept_all: false,
+            allow_none_sessions: false,
             username: Some((*username).into()),
             password: Some((*password).into()),
             users: Vec::new(),
@@ -810,6 +811,123 @@ async fn secure_login_accepts_valid_credentials_and_rejects_wrong_password() -> 
 
     let _ = server.kill();
     let _ = server.wait();
+    Ok(())
+}
+
+#[tokio::test]
+async fn secure_server_limits_none_channel_to_discovery() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let (config, _settings) =
+        prepare_secure_config(port, &[("operator", "secret", "operator")], DEFAULT_POINTS)?;
+    let mut server = spawn_server(&config.0)?;
+
+    let endpoints = timeout(WAIT_TIMEOUT, async {
+        loop {
+            match discover_endpoints(&endpoint, PROBE_TIMEOUT).await {
+                Ok(endpoints) => break endpoints,
+                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+            }
+        }
+    })
+    .await
+    .context("等待 GetEndpoints 超时")?;
+
+    assert!(
+        endpoints.iter().any(|e| e.policy_name() == "none"),
+        "应保留 None 端点供标准客户端发现: {endpoints:?}"
+    );
+    assert!(
+        endpoints
+            .iter()
+            .any(|e| e.policy_name() == "basic256sha256"),
+        "应保留已配置的加密端点: {endpoints:?}"
+    );
+
+    // None 端点只允许发现服务：匿名连接可以取端点清单，但建立会话/读取会被拒绝。
+    let anonymous = SecuritySettings::default();
+    let result = timeout(
+        Duration::from_secs(10),
+        connect_checked(&endpoint, PROBE_TIMEOUT, &anonymous),
+    )
+    .await;
+    let error = match result {
+        Ok(Err(error)) => error,
+        Ok(Ok(_)) => panic!("None 通道不应允许建立会话"),
+        Err(error) => return Err(error).context("None 通道连接超时"),
+    };
+    assert!(
+        format!("{error:#}").contains("BadSecurityPolicyRejected"),
+        "None 通道应以 BadSecurityPolicyRejected 拒绝，实际: {error:#}"
+    );
+
+    let _ = server.kill();
+    let _ = server.wait();
+    Ok(())
+}
+
+#[tokio::test]
+async fn secure_server_rejects_anonymous_session() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let (config, settings) =
+        prepare_secure_config(port, &[("operator", "secret", "operator")], DEFAULT_POINTS)?;
+    let mut anonymous = settings.into_iter().next().context("缺少客户端安全设置")?;
+    anonymous.username = None;
+    anonymous.password = None;
+
+    let mut server = spawn_server(&config.0)?;
+    let result = timeout(
+        Duration::from_secs(10),
+        connect_checked(&endpoint, PROBE_TIMEOUT, &anonymous),
+    )
+    .await;
+
+    let error = match result {
+        Ok(Err(error)) => error,
+        Ok(Ok(_)) => panic!("匿名客户端不应能建立安全会话"),
+        Err(error) => return Err(error).context("匿名连接超时"),
+    };
+    let message = format!("{error:#}");
+    assert!(
+        [
+            "BadUserAccessDenied",
+            "BadIdentityTokenRejected",
+            "BadConnectionRejected"
+        ]
+        .iter()
+        .any(|code| message.contains(code)),
+        "匿名会话应被拒绝，实际: {message}"
+    );
+
+    let _ = server.kill();
+    let _ = server.wait();
+    Ok(())
+}
+
+#[tokio::test]
+async fn secure_server_without_users_refuses_to_start() -> Result<()> {
+    let port = free_port()?;
+    let (config, _settings) = prepare_secure_config(port, &[], DEFAULT_POINTS)?;
+    let (mut server, mut logs) = spawn_server_capture(&config.0)?;
+
+    let line = timeout(Duration::from_secs(10), async {
+        while let Some(line) = logs.recv().await {
+            if line.contains("security.users") {
+                return line;
+            }
+        }
+        String::new()
+    })
+    .await
+    .context("等待服务端启动失败日志超时")?;
+
+    assert!(
+        line.contains("security.users"),
+        "应输出缺少用户的启动错误，实际: {line}"
+    );
+    let status = server.wait()?;
+    assert!(!status.success(), "安全模式无用户时进程应非 0 退出");
     Ok(())
 }
 
@@ -1218,7 +1336,7 @@ async fn crl_revoked_client_is_rejected() -> Result<()> {
 
     let ca = CaPki::create(&dir.join("ca"), &dir.join("trust-server"), &dir.join("crl"))?;
     let security_section = format!(
-        "\n[connections.opcua.security]\ncertificate = \"{}\"\nprivate_key = \"{}\"\ntrust_list = \"{}\"\ncrl_list = \"{}\"\n",
+        "\n[connections.opcua.security]\ncertificate = \"{}\"\nprivate_key = \"{}\"\ntrust_list = \"{}\"\ncrl_list = \"{}\"\n\n[[connections.opcua.security.users]]\nusername = \"operator\"\npassword = \"secret\"\nrole = \"admin\"\n",
         server_certificate.display(),
         server_key.display(),
         dir.join("trust-server").display(),
@@ -1239,8 +1357,9 @@ async fn crl_revoked_client_is_rejected() -> Result<()> {
         trust_list: Some(client_trust),
         crl_list: None,
         accept_all: false,
-        username: None,
-        password: None,
+        allow_none_sessions: false,
+        username: Some("operator".into()),
+        password: Some("secret".into()),
         users: Vec::new(),
     };
 

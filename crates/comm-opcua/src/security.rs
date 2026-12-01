@@ -98,6 +98,9 @@ pub struct SecuritySettings {
     /// 服务端信任的客户端证书吊销列表目录（DER CRL）；客户端不使用。
     pub crl_list: Option<PathBuf>,
     pub accept_all: bool,
+    /// 仅服务端生效：安全模式下允许 None 通道建立会话（调试用）。
+    /// 默认 false 时 None 通道只能执行 GetEndpoints/FindServers 等发现服务。
+    pub allow_none_sessions: bool,
     pub username: Option<String>,
     pub password: Option<String>,
     /// 多用户凭据；服务端用于角色授权，客户端只使用 username/password。
@@ -115,6 +118,7 @@ impl Default for SecuritySettings {
             trust_list: None,
             crl_list: None,
             accept_all: false,
+            allow_none_sessions: false,
             username: None,
             password: None,
             users: Vec::new(),
@@ -204,6 +208,7 @@ impl SecuritySettings {
             trust_list: security.trust_list.map(PathBuf::from),
             crl_list: security.crl_list.map(PathBuf::from),
             accept_all: security.accept_all,
+            allow_none_sessions: security.allow_none_sessions,
             username: security.username,
             password: security.password,
             users,
@@ -218,8 +223,21 @@ impl SecuritySettings {
         !self.users.is_empty()
     }
 
-    /// 载入本端证书与私钥（DER/PEM 均可）。
-    pub fn load_certificate(&self) -> Result<(Certificate, PrivateKey)> {
+    /// 服务端启动前校验：启用安全策略时必须配置用户。
+    ///
+    /// 否则 open62541 会使用默认访问控制，匿名客户端可获得全部点位权限；
+    /// 与 None 端点叠加就是“配了证书但没配认证”。
+    pub fn validate_server_security(&self) -> Result<()> {
+        anyhow::ensure!(
+            !self.is_secure() || self.has_credentials(),
+            "启用安全策略时必须配置 security.users（至少一个用户）；否则匿名客户端会获得全权限"
+        );
+
+        Ok(())
+    }
+
+    /// 载入本端证书与私钥原始字节（DER/PEM 均可）。
+    pub fn load_certificate_bytes(&self) -> Result<(Vec<u8>, Vec<u8>)> {
         let certificate_path = self
             .certificate
             .as_deref()
@@ -233,6 +251,13 @@ impl SecuritySettings {
             .with_context(|| format!("读取证书失败: {}", certificate_path.display()))?;
         let private_key = fs::read(private_key_path)
             .with_context(|| format!("读取私钥失败: {}", private_key_path.display()))?;
+
+        Ok((certificate, private_key))
+    }
+
+    /// 载入本端证书与私钥（DER/PEM 均可）。
+    pub fn load_certificate(&self) -> Result<(Certificate, PrivateKey)> {
+        let (certificate, private_key) = self.load_certificate_bytes()?;
 
         Ok((
             Certificate::from_bytes(&certificate),
@@ -372,6 +397,34 @@ mod tests {
         ))
         .unwrap();
         assert!(settings.is_secure());
+    }
+
+    #[test]
+    fn secure_server_requires_users() {
+        let secure = SecuritySettings {
+            policy: SecurityPolicy::Basic256Sha256,
+            mode: SecurityMode::SignAndEncrypt,
+            ..SecuritySettings::default()
+        };
+        assert!(
+            secure.validate_server_security().is_err(),
+            "安全模式下无用户应拒绝启动服务端"
+        );
+
+        let with_user = SecuritySettings {
+            users: vec![UserAccount {
+                username: "operator".into(),
+                password: "secret".into(),
+                role: ADMIN_ROLE.into(),
+            }],
+            ..secure
+        };
+        assert!(with_user.validate_server_security().is_ok());
+        assert!(
+            SecuritySettings::default()
+                .validate_server_security()
+                .is_ok()
+        );
     }
 
     #[test]

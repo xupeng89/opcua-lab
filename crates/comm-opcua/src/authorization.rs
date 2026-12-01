@@ -230,9 +230,12 @@ unsafe impl AccessControl for RoleBasedAccessControl {
         };
 
         let status = unsafe {
+            // 保留 Anonymous 用户令牌策略：标准客户端连接前会用匿名 Endpoint 匹配
+            // 做 GetEndpoints 发现。匿名会话可以建立，但下面的节点回调一律拒绝，
+            // 实际读写仍必须登录（P0-4 已把匿名访问级别压到 0）。
             UA_AccessControl_defaultWithLoginCallback(
                 config,
-                false,
+                true,
                 ptr::null(),
                 1,
                 &login,
@@ -262,16 +265,20 @@ unsafe impl AccessControl for RoleBasedAccessControl {
 pub(crate) struct ServerAccessControl {
     authorization: Option<RoleBasedAccessControl>,
     trust_list: Option<ua::TrustListDataType>,
+    /// 安全模式下限制 None 通道只能执行发现服务。
+    none_discovery_only: bool,
 }
 
 impl ServerAccessControl {
     pub(crate) fn new(
         authorization: Option<RoleBasedAccessControl>,
         trust_list: Option<ua::TrustListDataType>,
+        none_discovery_only: bool,
     ) -> Self {
         Self {
             authorization,
             trust_list,
+            none_discovery_only,
         }
     }
 }
@@ -282,6 +289,10 @@ unsafe impl AccessControl for ServerAccessControl {
     type Sentinel = Option<Box<LoginState>>;
 
     unsafe fn apply(self, config: &mut UA_ServerConfig) -> open62541::Result<Self::Sentinel> {
+        if self.none_discovery_only {
+            unsafe { restrict_none_channel_to_discovery(config) };
+        }
+
         let sentinel = match self.authorization {
             Some(access_control) => Some(unsafe { access_control.apply(config)? }),
             None => None,
@@ -293,6 +304,16 @@ unsafe impl AccessControl for ServerAccessControl {
 
         Ok(sentinel)
     }
+}
+
+/// 限制 None SecureChannel 只能执行发现服务（GetEndpoints / FindServers）。
+///
+/// 不能直接删除 None 端点：open62541 客户端在 GetEndpoints 前后都会按自身
+/// 安全策略匹配端点，删掉 None 端点后匿名发现客户端会收到 BadIdentityTokenRejected；
+/// UaExpert 等标准工具也依赖 None 端点做发现。这里保留端点，但除发现服务外的
+/// 请求在服务层直接返回 BadSecurityPolicyRejected，会话无法建立。
+unsafe fn restrict_none_channel_to_discovery(config: &mut UA_ServerConfig) {
+    config.securityPolicyNoneDiscoveryOnly = true;
 }
 
 /// 用 mbedtls memory store 安装服务端信任列表（信任证书 + CRL）。
@@ -520,7 +541,8 @@ unsafe extern "C" fn allow_browse_node(
     _node_context: *mut c_void,
 ) -> UA_Boolean {
     if session_context.is_null() || node_id.is_null() {
-        return true;
+        // 匿名会话仅用于端点发现，不允许浏览地址空间。
+        return false;
     }
 
     let identity = unsafe { &*(session_context.cast::<SessionIdentity>()) };

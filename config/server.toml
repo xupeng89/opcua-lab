@@ -42,6 +42,7 @@ register_interval_secs = 30        # 周期注册间隔，5..=3600，须明显�
 certificate = "config/pki/server.der"
 private_key = "config/pki/server.key"
 trust_list = "config/pki/trust-server"  # 服务端信任的客户端证书（gen-dev-certs.sh 生成根 CA）
+# allow_none_sessions = true            # 仅调试：允许 None 通道建立会话；默认 None 通道只做 GetEndpoints 发现
 # crl_list = "config/pki/crl-server"    # 可选：DER CRL 目录；加载后未覆盖的签发者会被拒绝
 # accept_all = true                     # 仅实验环境：跳过客户端证书校验（优先于 trust_list）
 # username = "operator"
@@ -78,6 +79,7 @@ security_mode = "SignAndEncrypt"
 certificate = "config/pki/server.der"
 private_key = "config/pki/server.key"
 trust_list = "config/pki/trust-server"
+# allow_none_sessions = true   # 仅调试：允许 None 通道建立会话；默认 None 通道只做 GetEndpoints 发现
 
 [[connections.opcua.security.users]]
 username = "operator"

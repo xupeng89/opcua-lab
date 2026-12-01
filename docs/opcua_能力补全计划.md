@@ -1,7 +1,7 @@
 # OPC UA 能力补全计划（v2）
 
-> 状态：执行中（P0-A）
-> 进度：P0-1、P0-2、P0-3、P0-4 已完成（2026-12-01，未提交）；P0-7 被绑定层阻塞，待定
+> 状态：执行中（P0 完成）
+> 进度：P0-1、P0-2、P0-3、P0-4、P0-5、P0-6 已完成（2026-12-01，未提交）；P0-7 被绑定层阻塞，待定
 > 验证：`cargo test -p comm-opcua -p comm-tui` 全绿；死区集成测试通过（0.5 变化被抑制、1.5 变化上报）；TUI pty 实测 Details 显示 `Source: 8.0s ago`
 > 依据：`docs/成熟度与演进路线.md` + 2026-12-01 对 `crates/comm-opcua`、open62541 源码与绑定 API 的逐项核对
 > v2 修订：按评审意见拆分 P0、补死区语义、安全迁移清单、Methods 契约、事件队列策略、History 线程约束
@@ -93,28 +93,29 @@
 
 > 与 P0-A 分开提交，先改测试夹具与示例配置，再收紧默认值，避免回归测试大面积卡住。
 
-### P0-5 只暴露加密端点
+### P0-5 None 通道仅限发现（已完成 2026-12-01）
 
-- 现状：`builder.rs:40` 用 `default_with_security_policies`，open62541 默认策略集含 `SecurityPolicy#None`，配了 Basic256Sha256 也会开 None 端点
-- 改动：
-  - 安全模式下改用 `Server::default_with_secure_security_policies`（open62541-rs 已提供）
-  - 增加配置开关 `allow_none_endpoint`（默认 false）：为 true 时保留旧路径，供本地调试
+- 现状：`builder.rs` 用 `default_with_security_policies`，open62541 默认策略集含 `SecurityPolicy#None`，配了 Basic256Sha256 也会开 None 端点
+- 验证结论：直接改用 `default_with_secure_security_policies`（端点列表不含 None）不可行——open62541 客户端连接前必须先通过 None 通道做 GetEndpoints 并匹配端点，列表无 None 时返回 `BadIdentityTokenRejected`；UaExpert 等标准发现流程同样依赖 None 端点
+- 改动：保留 `default_with_security_policies`；安全模式且 `allow_none_sessions=false` 时，在 `ServerAccessControl::apply` 里设置 `UA_ServerConfig.securityPolicyNoneDiscoveryOnly = true`。None 通道只允许 GetEndpoints / FindServers / FindServersOnNetwork，其它请求直接 `BadSecurityPolicyRejected`，无法建立会话
+- 配置：`allow_none_sessions`（默认 false）为 true 时恢复旧的“None 通道可建会话”行为，仅供本地调试
+- 访问控制：保留 Anonymous 用户令牌策略供端点匹配，`login_callback` 对空凭据直接拒绝；新增 `secure_server_rejects_anonymous_session` 验证匿名安全会话无法建立
 - 迁移：
-  - `config/server.toml` 注释更新，明确“默认只开加密端点”
-  - 新增 GetEndpoints 断言：安全模式下列表不含 None
-  - 检查依赖 None 端点的测试：现有 None 用例走的是 `security_policy = "None"` 明文模式，不受影响；安全用例需确认客户端只协商 Basic256Sha256
+  - `config/server.toml` 注释更新，明确“默认 None 通道只做发现”
+  - 新增 `secure_server_limits_none_channel_to_discovery`：断言端点列表含 None（供发现）与 Basic256Sha256，匿名 None 连接读点位返回 `BadSecurityPolicyRejected`
 - 验收：
-  - `GetEndpoints` 无 None 策略
-  - asyncua 以 None 策略连接安全端口被拒
+  - 安全模式下 None 通道只能 GetEndpoints，建立会话/读点位被拒
   - 加密连接、订阅、重连回归通过
 
-### P0-6 安全模式必须配用户
+### P0-6 安全模式必须配用户（已完成 2026-12-01）
 
-- 现状：`authorization.rs:66-76`，`security.users` 为空时不安装访问控制，open62541 默认允许匿名全权限；与 None 端点叠加等于“配了证书但没配认证”
-- 改动：`security_policy != None` 且无用户时启动失败，报配置错误；同步更新 `config/server.toml` 注释与 `docs/安全配置与多实例.md`
+- 现状：`authorization.rs` 在 `security.users` 为空时不安装访问控制，open62541 默认允许匿名全权限；与 None 端点叠加等于“配了证书但没配认证”
+- 改动：`build_server` 启动前调用 `SecuritySettings::validate_server_security()`；`security_policy != None` 且无用户时启动失败，报配置错误
+- 不改 `SecuritySettings::from_config`：客户端安全配置允许只带证书/凭据、不带 `users`
 - 迁移（评审补充）：
-  - 单测 `security.rs` 的 `secure_requires_certificate_and_non_none_mode` 目前断言“有证书、无用户”也能通过，需要改为断言失败
-  - `apps/opcua-server/tests/reconnect.rs` 的 `prepare_secure_config` 已带 users，不受影响
+  - 单测新增 `secure_server_requires_users`，覆盖“安全 + 无用户失败 / 有用户通过 / 明文无用户通过”
+  - `apps/opcua-server/tests/reconnect.rs` 的 `crl_revoked_client_is_rejected` 原来没有 users，已补 operator 用户与客户端凭据
+  - 新增 `secure_server_without_users_refuses_to_start`：无用户安全配置启动即失败，进程非 0 退出
   - 仓库内示例配置只有 `config/server.toml` 的安全段，已带 users，无需改数据，只改注释
 - 验收：空用户 + 安全策略启动失败且错误信息明确；带 users 的示例启动通过；现有安全测试全绿
 
@@ -210,7 +211,7 @@
 
 | 风险 | 影响 | 对策 |
 | --- | --- | --- |
-| 关闭 None 端点 | 现有调试客户端连不上 | `allow_none_endpoint` 开关 + 迁移说明 |
+| 关闭 None 端点 | 标准客户端无法发现，连接报 BadIdentityTokenRejected | None 通道仅限发现（`securityPolicyNoneDiscoveryOnly`）；`allow_none_sessions` 仅调试 |
 | P0-7 证书 URI 不匹配 | 安全测试与旧证书连接失败 | 测试证书 SAN 同步改；文档注明重建证书 |
 | P0-2 构造过滤器走 unsafe | 字段写错导致行为异常 | 集中封装 + 字段单测 + 状态跳变用例 |
 | SourceTimestamp 改变 TUI 显示 | 详情布局变化 | 缺失时显示 `-`，不阻塞 |
