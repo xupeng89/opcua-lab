@@ -311,6 +311,39 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
         return None;
     }
 
+    // Events 面板：e 打开/关闭；聚焦后方向键只动事件列表，不穿透到节点树。
+    if key.code == KeyCode::Char('e') {
+        app.toggle_event_focus();
+        return None;
+    }
+    if app.event_focus {
+        match key.code {
+            KeyCode::Esc => app.toggle_event_focus(),
+            KeyCode::Char('q') => app.quit = true,
+            KeyCode::Tab | KeyCode::Char('t') => app.cycle_event_tab(),
+            KeyCode::Up | KeyCode::Char('k') => {
+                app.event_selected = app.event_selected.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                let last = app.events.len().saturating_sub(1);
+                app.event_selected = (app.event_selected + 1).min(last);
+            }
+            KeyCode::Home => app.event_selected = 0,
+            KeyCode::End => app.event_selected = app.events.len().saturating_sub(1),
+            KeyCode::PageUp => app.event_selected = app.event_selected.saturating_sub(10),
+            KeyCode::PageDown => {
+                let last = app.events.len().saturating_sub(1);
+                app.event_selected = (app.event_selected + 10).min(last);
+            }
+            KeyCode::Char('x') => {
+                app.clear_events();
+                app.log("Event queue cleared");
+            }
+            _ => {}
+        }
+        return None;
+    }
+
     // 分组面板获得焦点时，按键全部归面板使用。
     if app.group_panel {
         let rows = app.groups.len() + 1;

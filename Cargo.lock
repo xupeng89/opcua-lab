@@ -896,8 +896,6 @@ dependencies = [
 [[package]]
 name = "open62541"
 version = "0.12.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "981cb8f3d1861debcdad0e95b0ce212a5e5e8104adb6b5c49ceea95fe76d6dd7"
 dependencies = [
  "derive_more",
  "futures-channel",

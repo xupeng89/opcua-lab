@@ -21,6 +21,7 @@ use std::{
 use super::address_space::ServerRuntime;
 use super::builder::build_runtimes;
 use super::diagnostics::write_u64;
+use super::events::{EventTarget, monitor_events};
 use super::node_registry::{apply_points_store, ensure_compatible_points};
 use super::reload::{Baseline, ReloadKind, wait_for_file_change_or_shutdown};
 use super::simulation::{
@@ -41,6 +42,8 @@ struct ServerContext<'a> {
     uptime_start: Instant,
     write_stats: &'a Arc<WriteStats>,
     simulation_updates: &'a Arc<AtomicU64>,
+    points: &'a PointsConfig,
+    point_store: &'a PointStore,
 }
 
 /// 运行一代 Server 实例，直到收到停止信号或配置文件发生变化。
@@ -56,12 +59,33 @@ fn run_generation(
         let mut stats_handles = Vec::new();
         let mut runner_handles = Vec::new();
 
+        // 事件监控线程与 Server 同代：配置重载后 rules/source 映射一起重建。
+        let event_rules = context.points.events.clone();
+        let event_targets: Vec<EventTarget> = runtimes
+            .iter()
+            .map(|runtime| EventTarget {
+                server: runtime.server.clone(),
+                sources: runtime.event_sources.clone(),
+            })
+            .collect();
+        let event_running = Arc::new(AtomicBool::new(true));
+        let event_monitor = if event_rules.is_empty() {
+            None
+        } else {
+            let store = context.point_store.clone();
+            let running = Arc::clone(&event_running);
+            Some(scope.spawn(move || {
+                monitor_events(&event_targets, &event_rules, &store, &running);
+            }))
+        };
+
         for runtime in runtimes {
             let ServerRuntime {
                 runner,
                 server,
                 diagnostics,
                 _authorization: authorization,
+                event_sources: _,
             } = runtime;
 
             // 每个 Server 一个诊断线程：UA_Server_getStatistics 线程安全。
@@ -138,6 +162,11 @@ fn run_generation(
             thread::sleep(Duration::from_millis(200));
         }
         running.store(false, Ordering::Relaxed);
+        event_running.store(false, Ordering::Relaxed);
+
+        if let Some(handle) = event_monitor {
+            handle.join().expect("Event 线程异常");
+        }
 
         for handle in stats_handles {
             handle.join().expect("Diagnostics 线程异常");
@@ -411,6 +440,8 @@ pub fn run_server_with_source(
                     uptime_start,
                     write_stats: &write_stats,
                     simulation_updates: &simulation_updates,
+                    points: &current_points,
+                    point_store: &point_store,
                 };
 
                 match run_generation(runtimes, &context, &baseline) {

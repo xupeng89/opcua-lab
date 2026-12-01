@@ -1,8 +1,8 @@
 use comm_core::{DataFreshness, FreshnessPolicy, PointQuality};
-use comm_opcua::client_api::{MethodArgument, SubscriptionSnapshot};
+use comm_opcua::client_api::{EventNotification, MethodArgument, SubscriptionSnapshot};
 use open62541::ua;
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime},
 };
@@ -173,6 +173,23 @@ pub struct PendingWrite {
     pub value: String,
 }
 
+/// Events 面板里的一条 UA 事件及其本地到达时间。
+#[derive(Clone, Debug)]
+pub struct EventItem {
+    pub received_at: Instant,
+    pub notification: EventNotification,
+}
+
+/// Events 面板的两个页签：UA 事件流与本地运行日志。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EventPaneTab {
+    Events,
+    Logs,
+}
+
+/// TUI 事件队列容量：按计划取 1024，超出丢最旧并累计 dropped。
+pub const EVENT_QUEUE_CAPACITY: usize = 1024;
+
 /// 一次订阅/读取得到的实时值及其新鲜度元数据。
 #[derive(Clone)]
 pub struct LiveValue {
@@ -305,6 +322,17 @@ pub struct App {
     /// 分组范围下实际订阅成功的点位数（服务器缺失的点位不计入）；全量时为 None。
     pub scope_actual: Option<usize>,
     pub logs: Vec<String>,
+    /// UA 事件队列（新的在后）；超过容量时丢最旧，`events_dropped` 累计。
+    pub events: VecDeque<EventItem>,
+    pub events_dropped: u64,
+    /// 未读事件数：Events 面板未聚焦时累加。
+    pub unread_events: usize,
+    /// Events 面板是否聚焦（方向键用于选择事件，树导航暂停）。
+    pub event_focus: bool,
+    /// Events 面板当前页签。
+    pub event_tab: EventPaneTab,
+    /// 事件列表选中下标，0 为最新一条。
+    pub event_selected: usize,
     pub quit: bool,
 }
 impl App {
@@ -354,9 +382,62 @@ impl App {
             },
             scope_actual: None,
             logs: vec![],
+            events: VecDeque::new(),
+            events_dropped: 0,
+            unread_events: 0,
+            event_focus: false,
+            event_tab: EventPaneTab::Events,
+            event_selected: 0,
             quit: false,
         }
     }
+    /// 追加一条 UA 事件；队列满时丢最旧并累计 dropped。
+    pub fn push_event(&mut self, notification: EventNotification) {
+        if self.events.len() >= EVENT_QUEUE_CAPACITY {
+            self.events.pop_front();
+            self.events_dropped = self.events_dropped.saturating_add(1);
+        }
+        self.events.push_back(EventItem {
+            received_at: Instant::now(),
+            notification,
+        });
+        if !self.event_focus {
+            self.unread_events = self.unread_events.saturating_add(1);
+        }
+    }
+
+    /// 当前选中的事件（0 为最新）；队列为空时返回 None。
+    #[must_use]
+    pub fn selected_event(&self) -> Option<&EventItem> {
+        self.events.iter().rev().nth(self.event_selected)
+    }
+
+    /// 打开/关闭 Events 面板；打开即清除未读，关闭后树导航恢复。
+    pub fn toggle_event_focus(&mut self) {
+        self.event_focus = !self.event_focus;
+        if self.event_focus {
+            self.unread_events = 0;
+            self.event_tab = EventPaneTab::Events;
+            self.event_selected = 0;
+        }
+    }
+
+    /// 在 Events / Logs 两个页签之间切换。
+    pub fn cycle_event_tab(&mut self) {
+        self.event_tab = match self.event_tab {
+            EventPaneTab::Events => EventPaneTab::Logs,
+            EventPaneTab::Logs => EventPaneTab::Events,
+        };
+    }
+
+    /// 清空事件队列与 dropped 计数；只影响界面缓存，不影响服务端。
+    pub fn clear_events(&mut self) {
+        self.events.clear();
+        self.events_dropped = 0;
+        self.unread_events = 0;
+        self.event_selected = 0;
+    }
+
     pub fn log(&mut self, text: impl Into<String>) {
         self.logs.push(text.into());
         if self.logs.len() > 120 {
@@ -676,6 +757,43 @@ mod tests {
             writable: true,
             metadata: Default::default(),
         }
+    }
+
+    fn event(severity: u16) -> EventNotification {
+        EventNotification {
+            event_id: "event-1".into(),
+            event_type: "BaseEventType".into(),
+            source_name: "Process".into(),
+            severity,
+            time: None,
+            message: "Temperature high".into(),
+            raw_fields: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn event_queue_drops_oldest_tracks_unread_and_clears_on_focus() {
+        let mut app = App::new();
+        for index in 0..=EVENT_QUEUE_CAPACITY {
+            app.push_event(event(if index == EVENT_QUEUE_CAPACITY {
+                900
+            } else {
+                600
+            }));
+        }
+        assert_eq!(app.events.len(), EVENT_QUEUE_CAPACITY);
+        assert_eq!(app.events_dropped, 1);
+        assert_eq!(app.unread_events, EVENT_QUEUE_CAPACITY + 1);
+        assert_eq!(app.selected_event().map(|item| item.notification.severity), Some(900));
+
+        app.toggle_event_focus();
+        assert_eq!(app.unread_events, 0);
+        assert!(app.event_focus);
+
+        app.clear_events();
+        assert!(app.events.is_empty());
+        assert_eq!(app.events_dropped, 0);
+        assert_eq!(app.event_selected, 0);
     }
 
     #[test]

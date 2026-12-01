@@ -783,6 +783,7 @@ mod tests {
             }],
             points,
             methods: Vec::new(),
+            events: Vec::new(),
         }
     }
 

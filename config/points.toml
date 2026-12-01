@@ -226,3 +226,16 @@ target = "ValveOpening"
 input_args = [{ name = "Opening", type = "double", description = "目标开度 0..100" }]
 output_args = [{ name = "Current", type = "double" }]
 idempotent = true
+
+# === Events 事件与报警（P2） ===
+# 阈值规则：点位值越过 threshold 的上升沿触发一次 BaseEventType；回落后可再次触发。
+# source 必须是已存在的对象 ID，服务端只对该对象打开 EventNotifier。
+[[events]]
+id = "TemperatureHigh"
+display_name = "Temperature High"
+source = "Process"
+point = "Temperature"
+condition = "above"
+threshold = 38.0
+severity = 600
+message = "Temperature above 38 °C"

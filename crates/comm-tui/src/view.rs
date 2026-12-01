@@ -1,4 +1,4 @@
-use crate::state::{App, Entry, InputMode, ServerMetrics};
+use crate::state::{App, Entry, EventPaneTab, InputMode, ServerMetrics};
 use comm_core::PointQuality;
 use ratatui::{
     prelude::*,
@@ -357,15 +357,23 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
     } else {
         0
     };
-    let vertical = Layout::vertical([
+    // 未聚焦且有未读/丢弃时，在 Events 面板上方加一条非侵入提示；
+    // 聚焦后提示行收起，把高度让给事件列表。
+    let event_hint = !app.event_focus && (app.unread_events > 0 || app.events_dropped > 0);
+    let mut constraints = vec![
         Constraint::Length(header_height),
         Constraint::Length(discovery_height),
         Constraint::Min(8),
         Constraint::Length(group_height),
-        Constraint::Length(8),
-        Constraint::Length(3),
-    ])
-    .split(area);
+    ];
+    if event_hint {
+        constraints.push(Constraint::Length(1));
+    }
+    constraints.push(Constraint::Length(8));
+    constraints.push(Constraint::Length(3));
+    let vertical = Layout::vertical(constraints).split(area);
+    let event_index = 4 + usize::from(event_hint);
+    let controls_index = event_index + 1;
     let mut lines = vec![Line::styled(
         format!(
             "{}  |  {}  |  {}{}",
@@ -613,15 +621,21 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
             .wrap(Wrap { trim: false }),
         columns[2],
     );
-    let log = app
-        .logs
-        .iter()
-        .rev()
-        .take(6)
-        .rev()
-        .cloned()
-        .collect::<Vec<_>>()
-        .join("\n");
+    if event_hint {
+        let dropped = if app.events_dropped > 0 {
+            format!(" | {} dropped", app.events_dropped)
+        } else {
+            String::new()
+        };
+        frame.render_widget(
+            Paragraph::new(format!(
+                "Events: {} unread{}  |  press e to open",
+                app.unread_events, dropped
+            ))
+            .style(Style::default().fg(Color::Yellow)),
+            vertical[4],
+        );
+    }
     if group_height > 0 {
         // 面板内容区按行滚动，选中项尽量居中，避免分组多时选中行被裁掉。
         let inner_rows = group_height.saturating_sub(2) as usize;
@@ -642,11 +656,47 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
             vertical[3],
         );
     }
+    let event_title = match (app.event_tab, app.event_focus) {
+        (EventPaneTab::Events, true) => " Events [focus] ".to_owned(),
+        (EventPaneTab::Logs, true) => " Logs [focus] ".to_owned(),
+        (EventPaneTab::Events, false) => {
+            let mut title = " Events ".to_owned();
+            if app.unread_events > 0 {
+                title = format!(" Events ({} unread) ", app.unread_events);
+            }
+            if app.events_dropped > 0 {
+                title.push_str(&format!("{} dropped ", app.events_dropped));
+            }
+            title
+        }
+        (EventPaneTab::Logs, false) => " Logs ".to_owned(),
+    };
+    let event_style = if app.event_focus {
+        Style::default().fg(Color::Cyan)
+    } else {
+        Style::default()
+    };
+    let event_body = match app.event_tab {
+        EventPaneTab::Events => event_panel_lines(app, 6),
+        EventPaneTab::Logs => app
+            .logs
+            .iter()
+            .rev()
+            .take(6)
+            .rev()
+            .map(|line| Line::raw(line.clone()))
+            .collect(),
+    };
     frame.render_widget(
-        Paragraph::new(log)
-            .block(Block::default().borders(Borders::ALL).title(" Events "))
+        Paragraph::new(event_body)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(event_style)
+                    .title(event_title),
+            )
             .wrap(Wrap { trim: false }),
-        vertical[4],
+        vertical[event_index],
     );
     let help = match (&app.pending_write, &app.pending_call, &app.input) {
         (Some(pending), _, _) => format!(
@@ -674,6 +724,9 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
         (_, _, Some(InputMode::GroupName(text))) => {
             format!("New group: {text}█   [Enter] create [Esc] cancel")
         }
+        (None, None, None) if app.event_focus => {
+            "↑↓/jk select | Tab events/logs | x clear | Esc close | q quit".into()
+        }
         (None, None, None) if app.group_panel => {
             "↑↓/jk select | Space toggle | Enter apply | n new group | x delete | g/Esc close | q quit"
                 .into()
@@ -689,15 +742,62 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
                 "Grouped view | v browse tree | g groups | ↑↓/jk select | Enter fold | Tab discovery | q quit"
                     .into()
             } else {
-                "↑↓/jk select | Enter fold | c call | o root | Bksp back | g groups | v view | Tab discovery | d scan | m mDNS | l LDS | a add | / filter | q quit"
+                "↑↓/jk select | Enter fold | c call | o root | Bksp back | g groups | v view | e events | Tab discovery | d scan | m mDNS | l LDS | a add | / filter | q quit"
                     .into()
             }
         }
     };
     frame.render_widget(
         Paragraph::new(help).block(Block::default().borders(Borders::ALL).title(" Controls ")),
-        vertical[5],
+        vertical[controls_index],
     );
+}
+
+/// 事件严重度着色：>=700 红、>=500 黄，其余默认。
+fn event_severity_style(severity: u16) -> Style {
+    if severity >= 700 {
+        Style::default().fg(Color::Red)
+    } else if severity >= 500 {
+        Style::default().fg(Color::Yellow)
+    } else {
+        Style::default()
+    }
+}
+
+/// Events 页签内容：最新事件在最上面，选中项高亮。
+fn event_panel_lines(app: &App, rows: usize) -> Vec<Line<'static>> {
+    if app.events.is_empty() {
+        return vec![Line::styled(
+            "No UA events yet; waiting for an EventNotifier source",
+            Style::default().fg(Color::DarkGray),
+        )];
+    }
+    let total = app.events.len();
+    let selected = app.event_selected.min(total - 1);
+    let start = selected
+        .saturating_sub(rows / 2)
+        .min(total.saturating_sub(rows));
+    let now = Instant::now();
+    app.events
+        .iter()
+        .rev()
+        .skip(start)
+        .take(rows)
+        .enumerate()
+        .map(|(offset, item)| {
+            let index = start + offset;
+            let age = now.duration_since(item.received_at).as_secs_f32();
+            let text = format!("{:>5.1}s  {}", age, item.notification.summary());
+            if index == selected {
+                Line::styled(
+                    text,
+                    Style::default().fg(Color::Black).bg(Color::Cyan),
+                )
+            } else {
+                Line::styled(text, event_severity_style(item.notification.severity))
+            }
+        })
+        .collect()
 }
 
 /// 分组面板内容：首行固定为 `All points`，其后是会话内手工分组。

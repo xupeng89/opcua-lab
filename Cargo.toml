@@ -22,3 +22,8 @@ tokio = { version = "1", features = ["full"] }
 open62541 = { version = "=0.12.1", features = ["mbedtls"] }
 open62541-sys = "=0.6.5"
 criterion = { version = "0.5", features = ["html_reports"] }
+
+# open62541 0.12.1 的事件回调仍按旧版 UA_Variant 数组解析；open62541 1.4 实际传入
+# UA_KeyValueMap，导致客户端事件订阅在回调中崩溃。此补丁仅修正该回调签名与取值。
+[patch.crates-io]
+open62541 = { path = "vendor/open62541" }

@@ -1,6 +1,7 @@
 use serde::Deserialize;
 use std::collections::HashSet;
 
+use crate::events::EventConfig;
 use crate::methods::MethodConfig;
 
 /// 点位用途分类：工业现场常见的四类语义，用于分组展示与下游映射。
@@ -55,6 +56,10 @@ pub struct PointsConfig {
     /// OPC UA Methods：挂在对象下的命令节点，v1 由服务端写点位执行。
     #[serde(default)]
     pub methods: Vec<MethodConfig>,
+
+    /// 事件规则：点位阈值越限时由服务端触发 OPC UA Event。
+    #[serde(default)]
+    pub events: Vec<EventConfig>,
 }
 
 impl PointsConfig {

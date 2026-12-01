@@ -16,7 +16,10 @@ use open62541_sys::{
     UA_NS0ID_HASPROPERTY, UA_NS0ID_OBJECTSFOLDER, UA_NS0ID_ORGANIZES, UA_NS0ID_PROPERTYTYPE,
     UA_NS0ID_STRING, UA_NS0ID_UINT32, UA_NS0ID_UINT64,
 };
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use super::builder::build_server;
 use super::diagnostics::{DiagnosticsNodes, add_diagnostic_node, write_u64};
@@ -29,6 +32,8 @@ pub(crate) struct ServerRuntime {
     pub(crate) diagnostics: DiagnosticsNodes,
     /// 访问控制回调在 Server 运行期间必须保持有效，不能提前释放。
     pub(crate) _authorization: Option<Authorization>,
+    /// 事件规则引用到的对象 ID → 本 Server 命名空间下的 NodeId。
+    pub(crate) event_sources: HashMap<String, ua::NodeId>,
 }
 /// 给业务节点挂一个只读字符串 Property 子节点（`HasProperty`）。
 ///
@@ -168,6 +173,13 @@ pub(crate) fn configure_server(
         write_u64(&server, node, 0);
     }
 
+    // 只有被事件规则引用的事件源对象才打开 EventNotifier，避免所有对象都允许订阅事件。
+    let event_source_ids: HashSet<&str> = points
+        .events
+        .iter()
+        .map(|event| event.source.as_str())
+        .collect();
+
     // 创建 OPC UA Object 节点：按父子依赖分层，父对象必须先创建。
     let mut objects: HashMap<String, ua::NodeId> = HashMap::new();
     let mut pending: Vec<_> = points.objects.iter().collect();
@@ -190,13 +202,18 @@ pub(crate) fn configure_server(
 
             let display_name = ua::LocalizedText::new("zh-CN", &object.display_name)?;
 
+            let mut attributes = ua::ObjectAttributes::default().with_display_name(&display_name);
+            if event_source_ids.contains(object.id.as_str()) {
+                attributes = super::events::with_event_notifier(attributes);
+            }
+
             let node_id = server.add_object_node(ObjectNode {
                 requested_new_node_id: Some(ua::NodeId::string(ns, &object.id)),
                 parent_node_id,
                 reference_type_id: ua::NodeId::ns0(UA_NS0ID_ORGANIZES),
                 browse_name: ua::QualifiedName::new(ns, &object.browse_name),
                 type_definition: ua::NodeId::ns0(UA_NS0ID_BASEOBJECTTYPE),
-                attributes: ua::ObjectAttributes::default().with_display_name(&display_name),
+                attributes,
             })?;
 
             if let Some(description) = object.description.as_deref() {
@@ -320,6 +337,16 @@ pub(crate) fn configure_server(
         }
     }
 
+    let event_sources = points
+        .events
+        .iter()
+        .filter_map(|event| {
+            objects
+                .get(&event.source)
+                .map(|node_id| (event.source.clone(), node_id.clone()))
+        })
+        .collect();
+
     Ok(ServerRuntime {
         server,
         runner,
@@ -331,5 +358,6 @@ pub(crate) fn configure_server(
             write_rejects,
         },
         _authorization: authorization,
+        event_sources,
     })
 }

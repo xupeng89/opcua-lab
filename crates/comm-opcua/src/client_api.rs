@@ -5,8 +5,10 @@
 
 pub use crate::client::{
     BatchReadItem, BatchWriteItem, BrowseNode, DEFAULT_CALL_TIMEOUT, DiscoveredServer,
-    EndpointInfo, EndpointPreference, MAX_BROWSE_DEPTH, MethodArgument, MethodCallError,
-    MethodCallFailure, PointMetadata, PointUpdate, ResolvedEndpoint, ScanReport,
+    EndpointInfo, EndpointPreference, EventNotification, EventOptions, EventSession,
+    discover_event_sources,
+    MAX_BROWSE_DEPTH, MethodArgument, MethodCallError, MethodCallFailure, PointMetadata,
+    PointUpdate, ResolvedEndpoint, ScanReport,
     SubscriptionOptions, SubscriptionSession, SubscriptionSnapshot, browse_objects, browse_tree,
     call_method, call_method_with_default_timeout, connect_checked, connect_with_discovery,
     discover_endpoints, parse_method_arguments, read_access_level, read_data_type,

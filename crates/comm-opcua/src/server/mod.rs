@@ -12,6 +12,7 @@
 mod address_space;
 mod builder;
 mod diagnostics;
+mod events;
 mod lifecycle;
 mod methods;
 mod node_registry;

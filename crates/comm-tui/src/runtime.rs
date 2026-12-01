@@ -15,10 +15,10 @@ use comm_opcua::{
     SIMULATION_UPDATES_NODE_ID, UPTIME_NODE_ID, WRITE_REJECTS_NODE_ID,
     client_api::{
         DEFAULT_CALL_TIMEOUT, MAX_BROWSE_DEPTH, MethodCallError, PointUpdate, ScanReport,
-        SubscriptionOptions, SubscriptionSession, browse_objects, browse_tree, call_method,
-        connect_with_discovery, data_type_name, read_method_arguments, read_typed_value,
-        read_values, resolve_namespace, scan_lan, scan_target_cidr, unavailable_updates,
-        write_typed_value,
+        EventOptions, EventSession, SubscriptionOptions, SubscriptionSession, browse_objects,
+        browse_tree, call_method, connect_with_discovery, data_type_name, discover_event_sources,
+        read_method_arguments, read_typed_value, read_values, resolve_namespace, scan_lan,
+        scan_target_cidr, unavailable_updates, write_typed_value,
     },
     common::conversion::variant_to_string,
     reliability::{ConnectionStateMachine, ReliabilitySettings, RetryPolicy},
@@ -222,6 +222,43 @@ async fn session(
     app.subscription = Some(subscription.snapshot());
     app.scope_actual = (!app.subscribe_all).then_some(subscribed_points.len());
     app.capture_scope();
+
+    // 事件源从当前 Browse 树的对象节点里按 EventNotifier 发现；外部 Server 不提供
+    // 可订阅事件时保持空列表，事件通道继续存在，界面显示等待状态而不是反复重连。
+    let event_candidates: Vec<_> = app
+        .browse_entries
+        .iter()
+        .filter(|entry| entry.data_type == "Object")
+        .map(|entry| entry.node_id.clone())
+        .take(256)
+        .collect();
+    let event_sources = tokio::time::timeout(
+        settings.heartbeat_timeout,
+        discover_event_sources(client, &event_candidates),
+    )
+    .await
+    .unwrap_or_default();
+    app.log(format!(
+        "Event source discovery: {} candidate(s), {} subscribed source(s)",
+        event_candidates.len(),
+        event_sources.len()
+    ));
+    let (event_tx, mut events) = mpsc::unbounded_channel();
+    let mut event_sessions = Vec::new();
+    for source in &event_sources {
+        match EventSession::start(client, source, event_tx.clone(), EventOptions::default()).await {
+            Ok(session) => event_sessions.push(session),
+            Err(error) => app.log(format!("Event subscription for {source:?} failed: {error:#}")),
+        }
+    }
+    if event_sessions.is_empty() {
+        app.log("No event source available; Events panel waits for EventNotifier nodes");
+    } else {
+        app.log(format!(
+            "Event subscription active on {} source(s)",
+            event_sessions.len()
+        ));
+    }
 
     let mut heartbeat = tokio::time::interval(settings.heartbeat_interval);
     // interval ticks immediately on its first poll; skip that synthetic first tick.
@@ -499,6 +536,11 @@ async fn session(
                         handle_disconnect(app, &points, "subscription event channel closed");
                         return Err(anyhow::anyhow!("Subscription event channel closed"));
                     }
+                }
+            }
+            event = events.recv() => {
+                if let Some(event) = event {
+                    app.push_event(event);
                 }
             }
             _ = heartbeat.tick() => {

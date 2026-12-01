@@ -15,6 +15,7 @@
 pub mod attributes;
 pub mod browse;
 pub mod call;
+pub mod events;
 pub mod connection;
 pub mod discovery;
 pub mod read;
@@ -32,6 +33,7 @@ pub use call::{
     DEFAULT_CALL_TIMEOUT, MethodArgument, MethodCallError, MethodCallFailure, call_method,
     call_method_with_default_timeout, parse_method_arguments, read_method_arguments,
 };
+pub use events::{EventNotification, EventOptions, EventSession, discover_event_sources};
 pub use connection::{connect_checked, connect_with_discovery, resolve_namespace};
 pub use discovery::{
     EndpointInfo, EndpointPreference, ResolvedEndpoint, discover_endpoints, resolve_endpoint,

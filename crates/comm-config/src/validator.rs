@@ -1,7 +1,7 @@
 use crate::model::*;
 use crate::points::PointsConfig;
 use crate::points::{ModbusAddressConfig, PointConfig, PointDataType};
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use std::collections::HashSet;
 
 /// 取出该连接上的 mDNS 配置；非 OPC UA 连接没有发现配置。
@@ -459,6 +459,66 @@ pub fn validate_points(config: &PointsConfig) -> Result<()> {
     }
 
     crate::methods::validate_methods(config)?;
+    validate_events(config)?;
+
+    Ok(())
+}
+
+/// 事件规则校验：事件源对象、数值点位与阈值必须在启动前闭合。
+fn validate_events(config: &PointsConfig) -> Result<()> {
+    let object_ids: HashSet<&str> = config.objects.iter().map(|object| object.id.as_str()).collect();
+    let points: std::collections::HashMap<&str, &PointConfig> = config
+        .points
+        .iter()
+        .map(|point| (point.id.as_str(), point))
+        .collect();
+    let mut event_ids = HashSet::new();
+
+    for event in &config.events {
+        if event.id.trim().is_empty() {
+            bail!("事件 ID 不能为空");
+        }
+        if !event_ids.insert(event.id.as_str()) {
+            bail!("事件 ID 重复: {}", event.id);
+        }
+        if event.display_name.trim().is_empty() {
+            bail!("{}: display_name 不能为空", event.id);
+        }
+        if event.display_name.chars().count() > 100 {
+            bail!("{}: display_name 超过 100 字符", event.id);
+        }
+        if !event.threshold.is_finite() {
+            bail!("{}: threshold 必须是有限数", event.id);
+        }
+        if !(1..=1000).contains(&event.severity) {
+            bail!("{}: severity 需在 1..=1000 之间", event.id);
+        }
+        if let Some(message) = event.message.as_deref() {
+            if message.trim().is_empty() {
+                bail!("{}: message 不能为空白", event.id);
+            }
+            if message.chars().count() > 200 {
+                bail!("{}: message 超过 200 字符", event.id);
+            }
+        }
+        if !object_ids.contains(event.source.as_str()) {
+            bail!("{}: 事件源对象不存在: {}", event.id, event.source);
+        }
+
+        let point = points
+            .get(event.point.as_str())
+            .with_context(|| format!("{}: 事件点位不存在: {}", event.id, event.point))?;
+        if !matches!(
+            point.data_type,
+            PointDataType::Int32 | PointDataType::Int64 | PointDataType::Double
+        ) {
+            bail!(
+                "{}: 事件点位 {} 必须是标量数值类型（Int32/Int64/Double）",
+                event.id,
+                event.point
+            );
+        }
+    }
 
     Ok(())
 }
@@ -1346,5 +1406,79 @@ access = "read_write"
             .expect("结构体字段应展开");
         assert_eq!(field.engineering_unit.as_deref(), Some("rpm"));
         assert_eq!(field.point_kind, crate::PointKind::Telemetry);
+    }
+
+    fn event_points(event_extra: &str) -> String {
+        format!(
+            r#"
+[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+[[points]]
+id = "Temperature"
+parent = "Process"
+browse_name = "Temperature"
+display_name = "Temperature"
+data_type = "double"
+initial_value = 25.0
+access = "read_write"
+
+[[events]]
+id = "TemperatureHigh"
+display_name = "Temperature High"
+source = "Process"
+point = "Temperature"
+condition = "above"
+threshold = 30.0
+severity = 600
+{event_extra}
+"#
+        )
+    }
+
+    #[test]
+    fn events_accept_numeric_threshold_rules() {
+        validate_points(&parse(&event_points("message = \"Temperature high\"")))
+            .expect("数值点位阈值事件应通过校验");
+    }
+
+    #[test]
+    fn events_reject_duplicate_ids() {
+        let toml = event_points(
+            r#"
+[[events]]
+id = "TemperatureHigh"
+display_name = "Duplicate"
+source = "Process"
+point = "Temperature"
+condition = "below"
+threshold = 10.0
+severity = 500
+"#,
+        );
+        let error = validate_points(&parse(&toml)).expect_err("重复事件 ID 应报错");
+        assert!(error.to_string().contains("事件 ID 重复"));
+    }
+
+    #[test]
+    fn events_reject_missing_source_and_bad_severity() {
+        let missing_source = event_points("").replace("source = \"Process\"", "source = \"Missing\"");
+        let error =
+            validate_points(&parse(&missing_source)).expect_err("不存在的事件源应报错");
+        assert!(error.to_string().contains("事件源对象不存在"));
+
+        let bad_severity = event_points("").replace("severity = 600", "severity = 0");
+        let error = validate_points(&parse(&bad_severity)).expect_err("severity 越界应报错");
+        assert!(error.to_string().contains("severity"));
+    }
+
+    #[test]
+    fn events_reject_non_numeric_point() {
+        let toml = event_points("").replace("data_type = \"double\"", "data_type = \"string\"")
+            .replace("initial_value = 25.0", "initial_value = \"ok\"");
+        let error = validate_points(&parse(&toml)).expect_err("字符串点位不能作为阈值事件源");
+        assert!(error.to_string().contains("标量数值类型"));
     }
 }

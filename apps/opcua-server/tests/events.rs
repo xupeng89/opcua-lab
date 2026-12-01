@@ -1,0 +1,92 @@
+//! Events 端到端：真实服务端按阈值越限触发 BaseEventType，客户端按标准字段订阅。
+
+mod common;
+
+use anyhow::{Context, Result};
+use comm_opcua::{
+    client_api::{
+        EventOptions, EventSession, discover_event_sources, resolve_namespace, write_typed_value,
+    },
+};
+use common::{TestServer, disconnect, free_port, wait_connectable};
+use open62541::ua;
+use std::time::Duration;
+use tokio::{sync::mpsc, time::timeout};
+
+const NAMESPACE_URI: &str = "urn:dtsp:opcua:lab";
+
+const POINTS: &str = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "DTSP Process"
+
+[[points]]
+id = "Temperature"
+parent = "Process"
+browse_name = "Temperature"
+display_name = "Temperature"
+data_type = "double"
+initial_value = 25.0
+access = "read_write"
+
+[[events]]
+id = "TemperatureHigh"
+display_name = "Temperature High"
+source = "Process"
+point = "Temperature"
+condition = "above"
+threshold = 30.0
+severity = 600
+message = "Temperature over limit"
+"#;
+
+async fn wait_event(
+    rx: &mut mpsc::UnboundedReceiver<comm_opcua::client_api::EventNotification>,
+) -> Result<comm_opcua::client_api::EventNotification> {
+    timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .context("等待事件超时")?
+        .context("事件通道关闭")
+}
+
+#[tokio::test]
+async fn threshold_event_is_triggered_once_per_rising_edge() -> Result<()> {
+    let port = free_port()?;
+    let (endpoint, _server) = TestServer::start(port, POINTS)?;
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, NAMESPACE_URI).await?;
+    let process = ua::NodeId::string(ns, "Process");
+    let temperature = ua::NodeId::string(ns, "Temperature");
+
+    let sources =
+        discover_event_sources(&client, &[process.clone(), temperature.clone()]).await;
+    assert_eq!(sources, vec![process.clone()], "只有 Process 打开 EventNotifier");
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let _events = EventSession::start(&client, &process, tx, EventOptions::default()).await?;
+
+    // 持续越限只报一次：第一次越限触发，继续写入更高值不重复触发。
+    write_typed_value(&client, &temperature, "35").await?;
+    let event = wait_event(&mut rx).await?;
+    assert_eq!(event.severity, 600);
+    assert!(
+        event.message.contains("Temperature over limit"),
+        "事件消息应来自配置: {event:?}"
+    );
+    assert!(!event.source_name.is_empty(), "SourceName 应被服务端填充");
+    assert!(!event.event_id.is_empty(), "EventId 应被服务端填充");
+
+    write_typed_value(&client, &temperature, "31").await?;
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    assert!(rx.try_recv().is_err(), "阈值持续越限不应重复触发");
+
+    // 回落后再次越限：重新触发，验证边沿检测。
+    write_typed_value(&client, &temperature, "25").await?;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    write_typed_value(&client, &temperature, "36").await?;
+    let second = wait_event(&mut rx).await?;
+    assert_eq!(second.severity, 600);
+
+    disconnect(client).await;
+    Ok(())
+}
