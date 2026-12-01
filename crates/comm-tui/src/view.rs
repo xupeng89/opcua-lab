@@ -1352,4 +1352,34 @@ mod tests {
             "页脚给总数: {compact}"
         );
     }
+    #[test]
+    fn event_panel_renders_queued_event() {
+        let mut app = App::new();
+        app.push_event(comm_opcua::client_api::EventNotification {
+            event_id: "event-1".into(),
+            event_type: "BaseEventType".into(),
+            source_name: "Process".into(),
+            severity: 600,
+            time: None,
+            message: "Temperature over limit".into(),
+            raw_fields: vec!["event-1".into()],
+        });
+        app.toggle_event_focus();
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &app, "opc.tcp://127.0.0.1:0", "CLIENT"))
+            .unwrap();
+        let compact: String = buffer_text(&terminal).split_whitespace().collect();
+        assert!(
+            compact.contains("Temperatureoverlimit"),
+            "事件消息应出现在 Events 面板: {compact}"
+        );
+        assert!(compact.contains("severity600"), "严重度应可见: {compact}");
+        assert!(
+            compact.contains("Events[focus]"),
+            "面板标题应标记聚焦: {compact}"
+        );
+    }
+
 }
