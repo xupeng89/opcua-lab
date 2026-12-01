@@ -21,9 +21,12 @@ use open62541::{
     MethodNode, Server, ua,
 };
 use open62541_sys::UA_NS0ID_HASCOMPONENT;
-use std::{collections::HashMap, time::Instant};
+use std::{collections::HashMap, sync::Arc, time::Instant};
+
+use super::history::HistoryStore;
 
 /// 注册全部 `[[methods]]` 节点，并把方法节点登记到授权表。
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn register_methods(
     server: &Server,
     ns: u16,
@@ -32,6 +35,7 @@ pub(crate) fn register_methods(
     objects: &HashMap<String, ua::NodeId>,
     point_store: &PointStore,
     authorization: Option<&Authorization>,
+    history: &Arc<HistoryStore>,
 ) -> Result<()> {
     let points_by_id: HashMap<&str, &PointConfig> = points
         .points
@@ -81,6 +85,7 @@ pub(crate) fn register_methods(
                     input_arg: method.input_arg().cloned(),
                     output_arg: method.output_arg().cloned(),
                     store: point_store.clone(),
+                    history: Arc::clone(history),
                 },
             )
             .with_context(|| format!("注册方法 {} 失败", method.id))?;
@@ -175,6 +180,7 @@ struct PointWriteMethod {
     input_arg: Option<MethodArgConfig>,
     output_arg: Option<MethodArgConfig>,
     store: PointStore,
+    history: Arc<HistoryStore>,
 }
 
 impl MethodCallback for PointWriteMethod {
@@ -236,10 +242,14 @@ impl MethodCallback for PointWriteMethod {
             None => None,
         };
 
-        if let Err(error) = self.store.update(&self.target, value) {
-            let status = point_error_status(&error);
-            return self.reject(access.as_ref(), &args, status, "point-write");
-        }
+        let state = match self.store.update(&self.target, value) {
+            Ok(state) => state,
+            Err(error) => {
+                let status = point_error_status(&error);
+                return self.reject(access.as_ref(), &args, status, "point-write");
+            }
+        };
+        self.history.record(&self.target, &state);
 
         if let Some(output) = output {
             let Some(slot) = context.output_arguments_mut().first_mut() else {

@@ -23,6 +23,36 @@ pub struct PointDataSource {
     pub store: PointStore,
     pub writable: bool,
     pub write_stats: Arc<WriteStats>,
+    pub(crate) history: Arc<crate::server::history::HistoryStore>,
+}
+
+/// 把内部点位值转成 UA Variant；字符串含 NUL 等非法内容时返回 `None`。
+pub(crate) fn point_value_variant(value: &PointValue) -> Option<ua::Variant> {
+    let variant = match value {
+        PointValue::Boolean(v) => ua::Variant::scalar(ua::Boolean::new(*v)),
+        PointValue::Int32(v) => ua::Variant::scalar(ua::Int32::new(*v)),
+        PointValue::Int64(v) => ua::Variant::scalar(ua::Int64::new(*v)),
+        PointValue::Double(v) => ua::Variant::scalar(ua::Double::new(*v)),
+        PointValue::String(v) => ua::Variant::scalar(ua::String::new(v).ok()?),
+        PointValue::DoubleArray(values) => {
+            let items = values
+                .iter()
+                .copied()
+                .map(ua::Double::new)
+                .collect::<Vec<_>>();
+            ua::Variant::array(ua::Array::from_slice(&items))
+        }
+        PointValue::Int32Array(values) => {
+            let items = values
+                .iter()
+                .copied()
+                .map(ua::Int32::new)
+                .collect::<Vec<_>>();
+            ua::Variant::array(ua::Array::from_slice(&items))
+        }
+    };
+
+    Some(variant)
 }
 
 fn audit_line(
@@ -67,7 +97,7 @@ impl PointDataSource {
 
     /// 把内部质量映射成 UA 状态码。只写值、不写状态时 open62541 一律按 Good 上报，
     /// 采集侧标记为 Bad/Uncertain 的点位就会被客户端当成可信实时值。
-    fn quality_status(quality: PointQuality) -> ua::StatusCode {
+    pub(crate) fn quality_status(quality: PointQuality) -> ua::StatusCode {
         match quality {
             PointQuality::Good => ua::StatusCode::GOOD,
             PointQuality::Uncertain => ua::StatusCode::UNCERTAIN,
@@ -76,30 +106,7 @@ impl PointDataSource {
     }
 
     fn to_variant(value: PointValue) -> Result<ua::Variant, DataSourceError> {
-        let variant = match value {
-            PointValue::Boolean(v) => ua::Variant::scalar(ua::Boolean::new(v)),
-            PointValue::Int32(v) => ua::Variant::scalar(ua::Int32::new(v)),
-            PointValue::Int64(v) => ua::Variant::scalar(ua::Int64::new(v)),
-            PointValue::Double(v) => ua::Variant::scalar(ua::Double::new(v)),
-            PointValue::String(v) => {
-                let s = ua::String::new(&v)
-                    .map_err(|_| Self::error(ua::StatusCode::BADINVALIDARGUMENT))?;
-
-                ua::Variant::scalar(s)
-            }
-            PointValue::DoubleArray(values) => {
-                let items = values.into_iter().map(ua::Double::new).collect::<Vec<_>>();
-
-                ua::Variant::array(ua::Array::from_slice(&items))
-            }
-            PointValue::Int32Array(values) => {
-                let items = values.into_iter().map(ua::Int32::new).collect::<Vec<_>>();
-
-                ua::Variant::array(ua::Array::from_slice(&items))
-            }
-        };
-
-        Ok(variant)
+        point_value_variant(&value).ok_or_else(|| Self::error(ua::StatusCode::BADINVALIDARGUMENT))
     }
 
     /// 构造读回值：状态 + 数据源时间戳。
@@ -250,9 +257,11 @@ impl PointDataSource {
         let value = Self::from_variant(variant, &current.value)?;
         *parsed_value = Some(format!("{value:?}"));
 
-        self.store
+        let state = self
+            .store
             .write_external(&self.point_id, value)
             .map_err(Self::map_point_error)?;
+        self.history.record(&self.point_id, &state);
 
         Ok(())
     }

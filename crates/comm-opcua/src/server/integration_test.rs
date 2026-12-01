@@ -12,6 +12,7 @@ use crate::client::{
 use crate::data_source::WriteStats;
 use crate::security::SecuritySettings;
 use crate::server::address_space::configure_server;
+use crate::server::history::{DEFAULT_HISTORY_CAPACITY, HistoryStore};
 use crate::server::node_registry::apply_points_store;
 use comm_config::{OpcuaConfig, PointsConfig};
 use comm_core::{PointQuality, PointStore, PointValue};
@@ -119,7 +120,9 @@ fn start_server_with(store: &PointStore, points_toml: &str) -> InProcessServer {
         events: None,
     };
     let write_stats = Arc::new(WriteStats::default());
-    let runtime = configure_server(&opcua, &points, store, &write_stats).expect("创建 Server 失败");
+    let history = Arc::new(HistoryStore::new(DEFAULT_HISTORY_CAPACITY));
+    let runtime =
+        configure_server(&opcua, &points, store, &write_stats, &history).expect("创建 Server 失败");
 
     let stop = Arc::new(AtomicBool::new(false));
     let runner_stop = Arc::clone(&stop);

@@ -73,7 +73,7 @@ min_severity = 500
 
 `open62541 1.4` 的客户端事件回调参数是 `UA_KeyValueMap`（字段按 select-clause 顺序），而 `open62541-rs 0.12.1` 仍按旧版 `UA_Variant*` 数组解析，导致回调在 `ua::Array::from_raw_parts` 复制时崩溃。
 
-仓库在 `vendor/open62541` 保留最小补丁：只改事件回调签名，并按键值对顺序取 `ua::Variant`。`Cargo.toml` 通过 `[patch.crates-io]` 指向该目录；补丁不含其他行为改动。
+仓库在 `crates/open62541` 保留最小补丁：只改事件回调签名，并按键值对顺序取 `ua::Variant`。`Cargo.toml` 通过 `[patch.crates-io]` 指向该目录；补丁不含其他行为改动。
 
 ## 4. TUI
 

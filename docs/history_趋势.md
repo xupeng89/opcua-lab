@@ -1,0 +1,62 @@
+# History 趋势（P3 spike）
+
+## 状态
+
+最小闭环已打通：服务端注册原生 `UA_HistoryDatabase`，外部写入、Methods 写入与模拟源更新进入内存环形缓冲，客户端可通过 raw `HistoryRead` 按时间范围读回样本。
+
+这是 **spike 实现**，不是最终持久化方案：
+
+- 数据只存在进程内存，重启即丢失；
+- 每个点位固定保留最近 1024 条；
+- 每次读取最多返回 1000 条，不支持 continuation point；
+- 只实现 `readRaw`，不支持聚合、修改历史、事件历史；
+- History 回调未做会话级权限判断，依赖 Server 端点本身的访问控制。
+
+## 实现位置
+
+- `crates/comm-opcua/src/server/history.rs`
+  - `HistoryStore`：点位 ID → `VecDeque<HistorySample>`；
+  - `install()`：把 `UA_HistoryDatabase { readRaw, clear, context }` 写入 `UA_ServerConfig`；
+  - `read_raw`：在 open62541 服务线程内同步读取内存，填充 `UA_HistoryData`。
+- `crates/comm-opcua/src/data_source.rs`
+  - 外部写入成功后记录一条历史；
+- `crates/comm-opcua/src/server/methods.rs`
+  - 方法写点位成功后记录一条历史；
+  - `point_value_variant` / `quality_status` 供实时读和历史读共用。
+- `crates/comm-opcua/src/server/lifecycle.rs`
+  - 模拟源每次成功更新 `PointStore` 后记录历史；
+  - 所有 Server 实例共享同一个 `HistoryStore`。
+- `crates/comm-opcua/src/server/address_space.rs`
+  - 创建变量节点后写 `Historizing = true`。
+- `crates/comm-opcua/src/client/history.rs`
+  - `read_raw_history()`：调用 `UA_Client_HistoryRead_raw`，回调内深拷贝 `UA_DataValue`。
+
+## 线程与锁
+
+- `readRaw` 运行在 open62541 服务线程，只做 `Mutex<HashMap>` 的短查询和值拷贝，不跨 await、不访问网络。
+- 写路径在数据源线程/外部写入回调中加锁追加，单次操作是 `VecDeque` 的 `pop_front` + `push_back`。
+- 读路径在锁内完成过滤和克隆，单次上限 1000 条；比写路径重，但 spike 阶段先保证语义正确。
+- 停服时 open62541 调用 `UA_HistoryDatabase.clear`，通过 `Arc::from_raw` 释放回调上下文强引用；`ServerRuntime` 同时持有 `Arc`，避免回调期间悬空。
+
+## 验证
+
+```bash
+cargo test -p opcua-server --test history
+cargo test -p comm-opcua --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+端到端测试覆盖：
+
+- 外部写入 3 个值后，HistoryRead 至少返回 3 条，顺序为 31/32/33；
+- 每条返回 `SourceTimestamp`；
+- `numValuesPerNode = 2` 时只返回 2 条；
+- 请求未来时间范围返回空。
+
+## 后续（若立项）
+
+1. 存储换成 SQLite（`busy_timeout` + 单次查询上限），写路径通过 `std::sync::mpsc` 投递，避免服务线程做磁盘 IO。
+2. 补 continuation point，保证大时间范围分页正确。
+3. 增加 History 配置：启用开关、每点位容量/保留时长、采样策略。
+4. 按会话/角色校验 HistoryRead 权限。
+5. 压测 p99 回调耗时、并发读写、停服回调，确认后再考虑聚合读取。

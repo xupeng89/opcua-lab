@@ -22,6 +22,7 @@ use super::address_space::ServerRuntime;
 use super::builder::build_runtimes;
 use super::diagnostics::write_u64;
 use super::events::{EventTarget, monitor_events};
+use super::history::{DEFAULT_HISTORY_CAPACITY, HistoryStore};
 use super::node_registry::{apply_points_store, ensure_compatible_points};
 use super::reload::{Baseline, ReloadKind, wait_for_file_change_or_shutdown};
 use super::simulation::{
@@ -86,6 +87,7 @@ fn run_generation(
                 diagnostics,
                 _authorization: authorization,
                 event_sources: _,
+                _history: _,
             } = runtime;
 
             // 每个 Server 一个诊断线程：UA_Server_getStatistics 线程安全。
@@ -324,6 +326,7 @@ pub fn run_server_with_source(
     spawn_orphan_watchdog(Arc::clone(&shutdown));
 
     let uptime_start = Instant::now();
+    let history = Arc::new(HistoryStore::new(DEFAULT_HISTORY_CAPACITY));
 
     thread::scope(|scope| -> Result<()> {
         // 3.1 数据源线程：自己控制节奏，通过 sink 推送到 PointStore。
@@ -332,6 +335,7 @@ pub fn run_server_with_source(
         let sink_store = point_store.clone();
         let sink_counter = Arc::clone(&simulation_updates);
         let sink_shutdown = Arc::clone(&shutdown);
+        let sink_history = Arc::clone(&history);
         let mut sink = PointUpdateSink::new(move |update: PointValueUpdate| {
             if sink_shutdown.load(Ordering::Relaxed) {
                 return false;
@@ -340,6 +344,7 @@ pub fn run_server_with_source(
             let quality = update.quality;
             match sink_store.update_with_quality(&update.point_id, update.value, quality) {
                 Ok(state) => {
+                    sink_history.record(&update.point_id, &state);
                     sink_counter.fetch_add(1, Ordering::Relaxed);
                     comm_core::log_out!(
                         "[Source:{source_name}] {} = {}, quality={:?}, revision={}",
@@ -395,6 +400,7 @@ pub fn run_server_with_source(
                     &current_points,
                     &point_store,
                     &write_stats,
+                    &history,
                 ) {
                     Ok(runtimes) => runtimes,
                     Err(err) if !started => return Err(err),

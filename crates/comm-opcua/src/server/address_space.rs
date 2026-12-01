@@ -23,6 +23,7 @@ use std::{
 
 use super::builder::build_server;
 use super::diagnostics::{DiagnosticsNodes, add_diagnostic_node, write_u64};
+use super::history::{self, HistoryStore};
 use super::values::point_ua_data_type;
 
 /// 单个已配置完成、等待启动的 Server 实例。
@@ -34,6 +35,8 @@ pub(crate) struct ServerRuntime {
     pub(crate) _authorization: Option<Authorization>,
     /// 事件规则引用到的对象 ID → 本 Server 命名空间下的 NodeId。
     pub(crate) event_sources: HashMap<String, ua::NodeId>,
+    /// 历史缓冲由所有 Server 实例共享；同时用于保持原生回调上下文存活。
+    pub(crate) _history: Arc<HistoryStore>,
 }
 /// 给业务节点挂一个只读字符串 Property 子节点（`HasProperty`）。
 ///
@@ -81,6 +84,7 @@ pub(crate) fn configure_server(
     points: &PointsConfig,
     point_store: &PointStore,
     write_stats: &Arc<WriteStats>,
+    history: &Arc<HistoryStore>,
 ) -> Result<ServerRuntime> {
     let endpoint = opcua.endpoint.trim();
 
@@ -91,6 +95,7 @@ pub(crate) fn configure_server(
     let security = SecuritySettings::from_config(opcua)?;
     let authorization = Authorization::from_config(&security, points)?;
     let (server, runner) = build_server(endpoint, &security, authorization.as_ref())?;
+    history::install(&server, history);
 
     // 注册命名空间
     let ns = server.add_namespace(&opcua.namespace_uri);
@@ -247,6 +252,7 @@ pub(crate) fn configure_server(
         &objects,
         point_store,
         authorization.as_ref(),
+        history,
     )?;
 
     // 创建 OPC UA Variable 节点（读写都由 PointDataSource 回调处理）
@@ -299,9 +305,15 @@ pub(crate) fn configure_server(
                     store: point_store.clone(),
                     writable: matches!(point.access, PointAccess::ReadWrite),
                     write_stats: write_stats.clone(),
+                    history: Arc::clone(history),
                 },
             )
             .with_context(|| format!("注册点位 {} 的变量节点失败", point.id))?;
+
+        // 标记 Historizing，第三方客户端才会认为该节点支持 HistoryRead。
+        server
+            .write_historizing(&point_node_id, true)
+            .with_context(|| format!("设置点位 {} 的 Historizing 失败", point.id))?;
 
         // 元数据：Description / EngineeringUnits / PointKind。
         // 直接按配置写标准 Property 子节点，客户端可读、UaExpert 可见。
@@ -359,5 +371,6 @@ pub(crate) fn configure_server(
         },
         _authorization: authorization,
         event_sources,
+        _history: Arc::clone(history),
     })
 }

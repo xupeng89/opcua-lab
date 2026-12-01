@@ -15,9 +15,10 @@
 pub mod attributes;
 pub mod browse;
 pub mod call;
-pub mod events;
 pub mod connection;
 pub mod discovery;
+pub mod events;
+pub mod history;
 pub mod read;
 pub mod run;
 pub mod scan;
@@ -33,12 +34,13 @@ pub use call::{
     DEFAULT_CALL_TIMEOUT, MethodArgument, MethodCallError, MethodCallFailure, call_method,
     call_method_with_default_timeout, parse_method_arguments, read_method_arguments,
 };
-pub use events::{EventNotification, EventOptions, EventSession, discover_event_sources};
 pub use connection::{connect_checked, connect_with_discovery, resolve_namespace};
 pub use discovery::{
     EndpointInfo, EndpointPreference, ResolvedEndpoint, discover_endpoints, resolve_endpoint,
     select_endpoint,
 };
+pub use events::{EventNotification, EventOptions, EventSession, discover_event_sources};
+pub use history::read_raw_history;
 pub use read::{BatchReadItem, read_typed_value, read_values};
 pub use run::run_client;
 pub use scan::{DiscoveredServer, ScanReport, scan_lan, scan_target_cidr};

@@ -170,7 +170,12 @@
 
 ## 7. P3：History 趋势（先 2 人日 spike）
 
-- 现状：open62541-rs 没有 `historyDatabase` 绑定，`Service_HistoryRead` 在无后端时直接 `BadNotSupported`
+- 当前状态：spike 最小闭环已完成，详见 [`history_趋势.md`](history_趋势.md)
+  - 内存环形缓冲 + `UA_HistoryDatabase.readRaw` 已打通；
+  - 外部写入、Methods 写入与模拟源更新都会记录；
+  - 客户端 raw `HistoryRead` 可按时间范围读回，`numValuesPerNode` 生效；
+  - 持久化、continuation、聚合和权限校验仍未实现。
+- 原始现状：open62541-rs 没有 `historyDatabase` 高层绑定，`Service_HistoryRead` 在无后端时直接 `BadNotSupported`
 - 方案 A（推荐）：外部时序存储（SQLite 起步，量大换 Timescale）+ 通过 `open62541-sys` 注册原生 `UA_HistoryDatabase` 回调
 - 方案 B：仅客户端本地缓存历史，不实现服务端 History（第三方客户端不可用，不满足“完整”目标）
 - 线程约束（评审补充）：

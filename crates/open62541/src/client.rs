@@ -1,7 +1,8 @@
 use std::{ffi::CString, ptr, time::Duration};
 
 use open62541_sys::{
-    UA_CertificateGroup_AcceptAll, UA_Client_connect, UA_Client_getEndpoints, UA_ClientConfig,
+    UA_CertificateGroup_AcceptAll, UA_Client, UA_Client_connect, UA_Client_getEndpoints,
+    UA_ClientConfig,
 };
 
 use crate::{DataType as _, Error, Result, ua};
@@ -384,6 +385,16 @@ impl Client {
     #[must_use]
     pub fn state(&self) -> ua::ClientState {
         self.0.state()
+    }
+
+    /// Returns the raw `UA_Client` pointer for low-level service calls.
+    ///
+    /// # Safety
+    ///
+    /// The pointer is valid only while the client is alive. The caller must not delete it or
+    /// retain it beyond the lifetime of this client.
+    pub unsafe fn as_mut_ptr(&mut self) -> *mut UA_Client {
+        unsafe { self.0.as_mut_ptr() }
     }
 
     /// Connects to endpoint.

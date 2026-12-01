@@ -14,6 +14,12 @@ impl StatusCode {
         Self(src)
     }
 
+    /// Creates wrapper from a raw status code.
+    #[must_use]
+    pub const fn from_raw(src: UA_StatusCode) -> Self {
+        Self(src)
+    }
+
     /// Checks if status code is good.
     ///
     /// Good status codes indicate that the operation was successful and the associated results may

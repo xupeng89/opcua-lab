@@ -21,8 +21,10 @@ use open62541_sys::{
     UA_Server_addNode_finish, UA_Server_addReference, UA_Server_browse, UA_Server_browseNext,
     UA_Server_browseRecursive, UA_Server_browseSimplifiedBrowsePath, UA_Server_createEvent,
     UA_Server_deleteNode, UA_Server_deleteReference, UA_Server_getConfig,
-    UA_Server_getNamespaceByIndex, UA_Server_getNamespaceByName, UA_Server_getStatistics,
+    UA_NodeId_clear, UA_NodeId_copy, UA_Server_getNamespaceByIndex, UA_Server_getNamespaceByName,
+    UA_Server_getStatistics,
     UA_Server_read, UA_Server_readObjectProperty, UA_Server_run_iterate, UA_Server_run_shutdown,
+    UA_Server_writeHistorizing,
     UA_Server_run_startup, UA_Server_runUntilInterrupt, UA_Server_translateBrowsePathToNodeIds,
     UA_Server_writeDataValue, UA_Server_writeObjectProperty, UA_Server_writeValue, UA_ServerConfig,
 };
@@ -469,6 +471,57 @@ impl Server {
 
     unsafe fn as_mut_ptr(&self) -> *mut UA_Server {
         unsafe { self.as_ptr().cast_mut() }
+    }
+
+    /// Returns the raw `UA_Server` pointer for diagnostics and low-level integrations.
+    ///
+    /// # Safety
+    ///
+    /// The pointer is valid only while the server is alive. The caller must not delete it.
+    pub unsafe fn raw_ptr(&self) -> *mut UA_Server {
+        unsafe { self.as_mut_ptr() }
+    }
+
+    /// Installs a raw history database into the server configuration.
+    ///
+    /// # Safety
+    ///
+    /// `database.context` and every callback must stay valid until the server is deleted.
+    pub unsafe fn set_history_database(&self, database: open62541_sys::UA_HistoryDatabase) {
+        let config = unsafe { UA_Server_getConfig(self.as_mut_ptr()) };
+        // SAFETY: `config` belongs to `self` and remains valid while the server exists.
+        unsafe {
+            (*config).historyDatabase = database;
+        }
+    }
+
+    /// Writes the `Historizing` attribute of a node.
+    pub fn write_historizing(&self, node_id: &ua::NodeId, historizing: bool) -> Result<()> {
+        let mut raw_node_id = node_id.clone().into_raw();
+        let mut call_node_id = open62541_sys::UA_NodeId::default();
+        // SAFETY: both node IDs are stack-owned; `UA_NodeId_copy` deep-copies the identifier.
+        let copied = unsafe { UA_NodeId_copy(&raw_node_id, &mut call_node_id) };
+        if copied != open62541_sys::UA_STATUSCODE_GOOD {
+            unsafe {
+                UA_NodeId_clear(&mut raw_node_id);
+            }
+            return Err(Error::internal("failed to copy node ID"));
+        }
+
+        // SAFETY: `call_node_id` is a deep copy; `UA_Server_writeHistorizing` only inspects it.
+        let status_code = ua::StatusCode::new(unsafe {
+            UA_Server_writeHistorizing(
+                self.as_mut_ptr(),
+                call_node_id,
+                ua::Boolean::new(historizing).into_raw(),
+            )
+        });
+        // SAFETY: `UA_Server_writeHistorizing` does not take ownership of the node ID.
+        unsafe {
+            UA_NodeId_clear(&mut raw_node_id);
+        }
+
+        Error::verify_good(&status_code)
     }
 
     /// Gets discovery URLs.
