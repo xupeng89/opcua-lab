@@ -206,7 +206,7 @@ impl EventSession {
             .context("创建事件订阅失败")?;
 
         let keepalive_tx = tx.clone();
-        let min_severity = options.min_severity;
+        let event_options = options;
         let request = MonitoredItemCreateRequestBuilder::new([source_id.clone()])
             .attribute_id(ua::AttributeId::EVENTNOTIFIER)
             .filter(event_filter())
@@ -221,7 +221,7 @@ impl EventSession {
                         return;
                     };
                     let event = parse_event(fields);
-                    if event.severity >= min_severity {
+                    if event_options.allows(event.severity) {
                         let _unused = tx.send(event);
                     }
                 }

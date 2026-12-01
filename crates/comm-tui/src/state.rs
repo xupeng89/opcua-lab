@@ -797,6 +797,17 @@ mod tests {
     }
 
     #[test]
+    fn event_storm_keeps_bounded_queue() {
+        let mut app = App::new();
+        for index in 0..10_000 {
+            app.push_event(event(if index % 2 == 0 { 600 } else { 300 }));
+        }
+        assert_eq!(app.events.len(), EVENT_QUEUE_CAPACITY);
+        assert_eq!(app.events_dropped, 10_000 - EVENT_QUEUE_CAPACITY as u64);
+        assert_eq!(app.unread_events, 10_000);
+    }
+
+    #[test]
     fn live_value_keeps_source_time() {
         let source_time = SystemTime::now();
         let value = LiveValue::new(Some("25.000".into()), PointQuality::Good)
