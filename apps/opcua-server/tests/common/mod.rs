@@ -5,8 +5,11 @@
 #![allow(dead_code)]
 
 use anyhow::{Context, Result};
-use comm_opcua::{client_api::connect_checked, security::SecuritySettings};
-use open62541::AsyncClient;
+use comm_opcua::{
+    client_api::connect_checked,
+    security::{SecurityMode, SecurityPolicy, SecuritySettings},
+};
+use open62541::{AsyncClient, ua};
 use std::{
     net::TcpListener,
     path::{Path, PathBuf},
@@ -149,6 +152,119 @@ data_type = "double"
 initial_value = 50.0
 access = "read_only"
 "#;
+
+/// 生成自签名证书（DER 证书 + 私钥），用于临时安全服务端与客户端。
+pub fn make_certificate(
+    dir: &Path,
+    name: &str,
+    application_uri: &str,
+) -> Result<(PathBuf, PathBuf)> {
+    let subject = ua::Array::from_slice(&[
+        ua::String::new("C=CN")?,
+        ua::String::new("O=DTSP")?,
+        ua::String::new(&format!("CN={name}"))?,
+    ]);
+    let subject_alt_name = ua::Array::from_slice(&[
+        ua::String::new("DNS:localhost")?,
+        ua::String::new("IP:127.0.0.1")?,
+        ua::String::new(&format!("URI:{application_uri}"))?,
+    ]);
+
+    let (certificate, private_key) = open62541::create_certificate(
+        &subject,
+        &subject_alt_name,
+        &ua::CertificateFormat::DER,
+        None,
+    )?;
+
+    let certificate_path = dir.join(format!("{name}.der"));
+    let private_key_path = dir.join(format!("{name}.key"));
+    std::fs::write(&certificate_path, certificate.as_bytes())?;
+    std::fs::write(&private_key_path, private_key.as_bytes())?;
+    Ok((certificate_path, private_key_path))
+}
+
+fn secure_server_toml(port: u16, security: &str) -> String {
+    format!(
+        r#"[application]
+name = "OPC UA secure test server"
+config_version = 1
+
+[[connections]]
+id = "opcua-main"
+protocol = "opcua"
+role = "server"
+enabled = true
+
+[connections.opcua]
+endpoint = "opc.tcp://127.0.0.1:{port}"
+application_uri = "urn:dtsp:opcua:server"
+namespace_uri = "urn:dtsp:opcua:lab"
+security_policy = "Basic256Sha256"
+security_mode = "SignAndEncrypt"
+{security}"#
+    )
+}
+
+/// 安全配置的服务端：自签名证书、Basic256Sha256 + 多用户。
+/// 返回服务端配置目录，以及按 users 顺序对应的客户端设置。
+pub fn prepare_secure_config(
+    port: u16,
+    users: &[(&str, &str, &str)],
+    points_toml: &str,
+) -> Result<(TempConfig, Vec<SecuritySettings>)> {
+    let dir = temp_dir(port);
+    let pki = dir.join("pki");
+    let trust = dir.join("trust");
+    let server_trust = dir.join("trust-server");
+    std::fs::create_dir_all(&pki)?;
+    std::fs::create_dir_all(&trust)?;
+    std::fs::create_dir_all(&server_trust)?;
+
+    let (server_certificate, server_key) =
+        make_certificate(&pki, "server", "urn:open62541.unconfigured.application")?;
+    let (client_certificate, client_key) =
+        make_certificate(&pki, "client", "urn:dtsp:opcua:client")?;
+
+    std::fs::copy(&server_certificate, trust.join("server.der"))?;
+    std::fs::copy(&client_certificate, server_trust.join("client.der"))?;
+
+    let mut security_section = format!(
+        "\n[connections.opcua.security]\ncertificate = \"{}\"\nprivate_key = \"{}\"\ntrust_list = \"{}\"\n",
+        server_certificate.display(),
+        server_key.display(),
+        server_trust.display()
+    );
+    for (username, password, role) in users {
+        security_section.push_str(&format!(
+            "\n[[connections.opcua.security.users]]\nusername = \"{username}\"\npassword = \"{password}\"\nrole = \"{role}\"\n"
+        ));
+    }
+    let server_toml = secure_server_toml(port, &security_section);
+
+    let settings = users
+        .iter()
+        .map(|(username, password, _)| SecuritySettings {
+            policy: SecurityPolicy::Basic256Sha256,
+            mode: SecurityMode::SignAndEncrypt,
+            application_uri: "urn:dtsp:opcua:client".into(),
+            certificate: Some(client_certificate.clone()),
+            private_key: Some(client_key.clone()),
+            trust_list: Some(trust.clone()),
+            crl_list: None,
+            accept_all: false,
+            allow_none_sessions: false,
+            username: Some((*username).into()),
+            password: Some((*password).into()),
+            users: Vec::new(),
+        })
+        .collect();
+
+    Ok((
+        TempConfig::write(port, &server_toml, points_toml)?,
+        settings,
+    ))
+}
 
 /// RAII 测试服务端：无论测试成功还是 panic，drop 时都 kill 并 wait 子进程，
 /// 临时目录由 [`TempConfig`] 自行清理，避免遗留进程与端口占用。

@@ -199,3 +199,30 @@ point_kind = "status"
 data_type = "boolean"
 initial_value = true
 access = "read_write"
+
+# === Methods 命令下发（P1） ===
+# 方法节点挂在对象下，v1 只做“写点位”：固定 value 或唯一输入参数写入 target，
+# 可选的唯一输出参数返回写入后的值。role 为可调用角色（admin 始终可调用）。
+# 注意：配置了 methods 时必须同时配置 server.toml 的 security.users；
+# 方法变更不支持热重载，需要重启进程。
+[[methods]]
+id = "ResetBatchCount"
+display_name = "Reset Batch Count"
+parent = "Process"
+role = "operator"
+description = "把本班批次计数清零"
+target = "BatchCount"
+value = 0
+output_args = [{ name = "Current", type = "int32" }]
+idempotent = true
+
+[[methods]]
+id = "SetValveOpening"
+display_name = "Set Valve Opening"
+parent = "Process"
+role = "operator"
+description = "设置阀门开度，返回写入后的开度"
+target = "ValveOpening"
+input_args = [{ name = "Opening", type = "double", description = "目标开度 0..100" }]
+output_args = [{ name = "Current", type = "double" }]
+idempotent = true

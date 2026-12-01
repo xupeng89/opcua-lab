@@ -1,6 +1,8 @@
 use serde::Deserialize;
 use std::collections::HashSet;
 
+use crate::methods::MethodConfig;
+
 /// 点位用途分类：工业现场常见的四类语义，用于分组展示与下游映射。
 ///
 /// 对应 PPT 里的 `point_kind`：遥测/设定值/状态/指令。UA 侧以字符串属性
@@ -49,6 +51,10 @@ pub struct PointsConfig {
 
     #[serde(default)]
     pub points: Vec<PointConfig>,
+
+    /// OPC UA Methods：挂在对象下的命令节点，v1 由服务端写点位执行。
+    #[serde(default)]
+    pub methods: Vec<MethodConfig>,
 }
 
 impl PointsConfig {

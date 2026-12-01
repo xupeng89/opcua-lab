@@ -11,6 +11,13 @@ use super::values::{point_initial_value, write_limits};
 
 /// 已有点位的数据类型变化无法在运行中平滑迁移，拒绝本次更新并保留旧配置。
 pub(crate) fn ensure_compatible_points(current: &PointsConfig, next: &PointsConfig) -> Result<()> {
+    // 方法节点在启动时一次性注册，无法像点位变量那样热替换；任何签名/动作变化
+    // 都要求重启，避免配置热重载后客户端看到旧方法却按新配置调用。
+    anyhow::ensure!(
+        current.methods == next.methods,
+        "Methods 配置变化需要重启进程"
+    );
+
     for point in &next.points {
         if let Some(old) = current.points.iter().find(|old| old.id == point.id)
             && old.data_type != point.data_type

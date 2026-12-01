@@ -5,6 +5,7 @@
 //! - [`scan`]：局域网探测发现（按网段探端口 + GetEndpoints）
 //! - [`attributes`]：节点属性读取
 //! - [`browse`]：地址空间浏览与点位发现
+//! - [`call`]：Methods 调用、超时与错误码归类
 //! - [`read`] / [`write`]：单点与批量读写
 //! - [`subscription`]：订阅与监控项
 //! - [`run`]：`run_client` 完整生命周期
@@ -13,6 +14,7 @@
 
 pub mod attributes;
 pub mod browse;
+pub mod call;
 pub mod connection;
 pub mod discovery;
 pub mod read;
@@ -26,6 +28,10 @@ pub use attributes::{
     read_value_rank,
 };
 pub use browse::{BrowseNode, MAX_BROWSE_DEPTH, browse_objects, browse_tree};
+pub use call::{
+    DEFAULT_CALL_TIMEOUT, MethodCallError, MethodCallFailure, call_method,
+    call_method_with_default_timeout,
+};
 pub use connection::{connect_checked, connect_with_discovery, resolve_namespace};
 pub use discovery::{
     EndpointInfo, EndpointPreference, ResolvedEndpoint, discover_endpoints, resolve_endpoint,

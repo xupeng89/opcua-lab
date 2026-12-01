@@ -254,6 +254,7 @@ dependencies = [
  "mdns-sd",
  "open62541",
  "open62541-sys",
+ "thiserror 2.0.21",
  "tokio",
  "toml",
 ]

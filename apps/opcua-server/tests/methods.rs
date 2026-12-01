@@ -1,0 +1,309 @@
+//! Methods 端到端：真实 opcua-server + None 通道多用户登录。
+//!
+//! 覆盖参数校验、写点位、输出参数、角色拒绝与审计行；不依赖证书，
+//! 通过 `allow_none_sessions = true` 打开本地调试用的 None 会话。
+
+mod common;
+
+use anyhow::{Context, Result, bail};
+use comm_opcua::{
+    client::{MethodCallError, MethodCallFailure, browse_tree, call_method},
+    client_api::{connect_checked, resolve_namespace},
+    security::SecuritySettings,
+};
+use common::{TempConfig, free_port, prepare_secure_config};
+use open62541::{AsyncClient, ua};
+use std::{
+    io::{BufRead, BufReader},
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
+};
+use tokio::{sync::mpsc, time::timeout};
+
+const NAMESPACE_URI: &str = "urn:dtsp:opcua:lab";
+const WAIT_TIMEOUT: Duration = Duration::from_secs(15);
+const CALL_TIMEOUT: Duration = Duration::from_secs(3);
+
+const POINTS: &str = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "DTSP Process"
+
+[[points]]
+id = "Counter"
+parent = "Process"
+browse_name = "Counter"
+display_name = "Counter"
+data_type = "int64"
+initial_value = 0
+access = "read_write"
+
+[[points]]
+id = "Temperature"
+parent = "Process"
+browse_name = "Temperature"
+display_name = "Temperature"
+data_type = "double"
+initial_value = 25.0
+access = "read_write"
+
+[[methods]]
+id = "ResetCounter"
+display_name = "Reset Counter"
+parent = "Process"
+role = "operator"
+target = "Counter"
+value = 0
+output_args = [{ name = "Current", type = "int64" }]
+idempotent = true
+
+[[methods]]
+id = "SetCounter"
+display_name = "Set Counter"
+parent = "Process"
+role = "operator"
+target = "Counter"
+input_args = [{ name = "Value", type = "uint32" }]
+output_args = [{ name = "Current", type = "uint32" }]
+"#;
+
+struct TestServer {
+    child: Child,
+    _config: TempConfig,
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn spawn_capture(cwd: &std::path::Path) -> Result<(Child, mpsc::UnboundedReceiver<String>)> {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_opcua-server"))
+        .current_dir(cwd)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("启动 opcua-server 失败")?;
+    let stdout = child.stdout.take().context("读取 Server stdout 失败")?;
+    let stderr = child.stderr.take().context("读取 Server stderr 失败")?;
+    let (tx, rx) = mpsc::unbounded_channel();
+
+    for reader in [
+        Box::new(stdout) as Box<dyn std::io::Read + Send>,
+        Box::new(stderr),
+    ] {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(reader).lines() {
+                let Ok(line) = line else { break };
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
+    Ok((child, rx))
+}
+
+async fn wait_connectable(endpoint: &str, security: &SecuritySettings) -> Result<AsyncClient> {
+    let deadline = Instant::now() + WAIT_TIMEOUT;
+    loop {
+        match connect_checked(endpoint, Duration::from_secs(2), security).await {
+            Ok(client) => return Ok(client),
+            Err(_) if Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("server 在 {WAIT_TIMEOUT:?} 内未可连接"));
+            }
+        }
+    }
+}
+
+async fn wait_audit(logs: &mut mpsc::UnboundedReceiver<String>, expected: &str) -> Result<String> {
+    let mut seen = Vec::new();
+    let result = timeout(Duration::from_secs(5), async {
+        while let Some(line) = logs.recv().await {
+            seen.push(line.clone());
+            if line.contains("[MethodAudit]") && line.contains(expected) {
+                return Ok(line);
+            }
+        }
+        bail!("服务端日志通道关闭")
+    })
+    .await;
+
+    match result {
+        Ok(result) => result,
+        Err(_) => bail!("等待审计日志超时，已看到: {}", seen.join(" | ")),
+    }
+}
+
+#[tokio::test]
+async fn methods_call_write_point_and_return_output() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let (config, settings) = prepare_secure_config(
+        port,
+        &[
+            ("operator", "secret", "operator"),
+            ("viewer", "secret", "viewer"),
+        ],
+        POINTS,
+    )?;
+    let (child, mut logs) = spawn_capture(config.dir())?;
+    let _server = TestServer {
+        child,
+        _config: config,
+    };
+    let client = wait_connectable(&endpoint, &settings[0]).await?;
+    let ns = resolve_namespace(&client, NAMESPACE_URI).await?;
+
+    // 方法节点作为 Process 的 METHOD 子节点可见。
+    let tree = browse_tree(&client, ua::NodeId::numeric(0, 85), ns, 10).await?;
+    let process = tree
+        .iter()
+        .find(|node| node.browse_name.ends_with("Process"))
+        .context("未发现 Process 对象")?;
+    assert!(
+        process
+            .children
+            .iter()
+            .any(|node| node.node_class == ua::NodeClass::METHOD
+                && node.browse_name.ends_with("ResetCounter")),
+        "Process 下应发现 ResetCounter 方法节点"
+    );
+
+    let process_id = ua::NodeId::string(ns, "Process");
+    let reset = ua::NodeId::string(ns, "ResetCounter");
+    let set = ua::NodeId::string(ns, "SetCounter");
+
+    let outputs = match call_method(&client, &process_id, &reset, &[], CALL_TIMEOUT).await {
+        Ok(outputs) => outputs,
+        Err(error) => {
+            while let Ok(line) = logs.try_recv() {
+                eprintln!("SERVER: {line}");
+            }
+            return Err(error).context("ResetCounter 调用失败");
+        }
+    };
+    assert_eq!(outputs.len(), 1);
+    assert_eq!(
+        outputs[0]
+            .to_scalar::<ua::Int64>()
+            .map(|value| value.value()),
+        Some(0)
+    );
+
+    let outputs = call_method(
+        &client,
+        &process_id,
+        &set,
+        &[ua::Variant::scalar(ua::UInt32::new(42))],
+        CALL_TIMEOUT,
+    )
+    .await
+    .context("SetCounter 调用失败")?;
+    assert_eq!(
+        outputs[0]
+            .to_scalar::<ua::UInt32>()
+            .map(|value| value.value()),
+        Some(42)
+    );
+
+    let counter = ua::NodeId::string(ns, "Counter");
+    let value = client.read_value(&counter).await?;
+    assert_eq!(
+        value
+            .value()
+            .and_then(|value| value.to_scalar::<ua::Int64>())
+            .map(|value| value.value()),
+        Some(42),
+        "方法写入应落到 PointStore"
+    );
+
+    let accepted = wait_audit(&mut logs, "method=SetCounter").await?;
+    assert!(accepted.contains("user=operator"), "{accepted}");
+    assert!(accepted.contains("role=operator"), "{accepted}");
+    assert!(accepted.contains("result=accepted"), "{accepted}");
+    assert!(accepted.contains("args=42"), "{accepted}");
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn methods_reject_bad_arguments_and_viewer_role() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let (config, settings) = prepare_secure_config(
+        port,
+        &[
+            ("operator", "secret", "operator"),
+            ("viewer", "secret", "viewer"),
+        ],
+        POINTS,
+    )?;
+    let (child, mut logs) = spawn_capture(config.dir())?;
+    let _server = TestServer {
+        child,
+        _config: config,
+    };
+
+    let operator = wait_connectable(&endpoint, &settings[0]).await?;
+    let ns = resolve_namespace(&operator, NAMESPACE_URI).await?;
+    let process_id = ua::NodeId::string(ns, "Process");
+    let set = ua::NodeId::string(ns, "SetCounter");
+
+    let missing = call_method(&operator, &process_id, &set, &[], CALL_TIMEOUT)
+        .await
+        .expect_err("缺参数应被拒绝");
+    assert!(matches!(
+        missing,
+        MethodCallError::Rejected {
+            failure: MethodCallFailure::ArgumentsMissing,
+            ..
+        }
+    ));
+
+    let wrong_type = call_method(
+        &operator,
+        &process_id,
+        &set,
+        &[ua::Variant::scalar(ua::Double::new(1.5))],
+        CALL_TIMEOUT,
+    )
+    .await
+    .expect_err("类型不符应被拒绝");
+    assert!(matches!(
+        wrong_type,
+        MethodCallError::Rejected {
+            failure: MethodCallFailure::TypeMismatch,
+            ..
+        }
+    ));
+
+    let viewer = wait_connectable(&endpoint, &settings[1]).await?;
+    let reset = ua::NodeId::string(ns, "ResetCounter");
+    let denied = call_method(&viewer, &process_id, &reset, &[], CALL_TIMEOUT)
+        .await
+        .expect_err("viewer 不应能调用 operator 方法");
+    assert!(matches!(
+        denied,
+        MethodCallError::Rejected {
+            failure: MethodCallFailure::AccessDenied,
+            ..
+        }
+    ));
+
+    let rejected = wait_audit(&mut logs, "method=ResetCounter").await?;
+    assert!(rejected.contains("user=viewer"), "{rejected}");
+    assert!(rejected.contains("role=viewer"), "{rejected}");
+    assert!(rejected.contains("result=rejected"), "{rejected}");
+    assert!(rejected.contains("BadUserAccessDenied"), "{rejected}");
+
+    Ok(())
+}

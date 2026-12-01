@@ -1,0 +1,468 @@
+//! OPC UA Methods 配置：方法节点签名与“写点位”动作。
+//!
+//! v1 只提供一种动作：把固定值或唯一输入参数写入 `target` 点位，并把写入后的
+//! 值作为唯一输出参数返回。方法节点本身不带业务逻辑，执行仍由 Server 侧完成；
+//! 这样配置可以独立校验，客户端也能通过 `InputArguments` 读到完整签名。
+
+use serde::Deserialize;
+use std::collections::{HashMap, HashSet};
+
+use crate::points::{PointConfig, PointDataType, PointsConfig};
+
+/// 方法参数类型；仅覆盖 P1 冻结的标量集合。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MethodArgType {
+    Boolean,
+    Int32,
+    #[serde(rename = "uint32")]
+    UInt32,
+    Int64,
+    Double,
+    String,
+}
+
+impl MethodArgType {
+    /// UA 内置类型的 Numeric NodeId（ns=0）。
+    pub const fn ua_data_type_id(self) -> u32 {
+        match self {
+            Self::Boolean => 1,
+            Self::Int32 => 6,
+            Self::UInt32 => 7,
+            Self::Int64 => 8,
+            Self::Double => 11,
+            Self::String => 12,
+        }
+    }
+
+    /// 配置里展示的类型名；与方法签名、错误信息保持一致。
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Boolean => "Boolean",
+            Self::Int32 => "Int32",
+            Self::UInt32 => "UInt32",
+            Self::Int64 => "Int64",
+            Self::Double => "Double",
+            Self::String => "String",
+        }
+    }
+
+    /// 输入参数能否写入该点位类型。
+    ///
+    /// `UInt32` 是本项目唯一没有对应 PointValue 的标量：内部按 `Int64` 承载，
+    /// 由回调做 0..=u32::MAX 的范围检查。
+    pub const fn can_write(self, point: PointDataType) -> bool {
+        matches!(
+            (self, point),
+            (Self::Boolean, PointDataType::Boolean)
+                | (Self::Int32, PointDataType::Int32)
+                | (Self::UInt32, PointDataType::Int64)
+                | (Self::Int64, PointDataType::Int64)
+                | (Self::Double, PointDataType::Double)
+                | (Self::String, PointDataType::String)
+        )
+    }
+
+    /// 点位值能否作为该输出参数返回。
+    pub const fn can_read(self, point: PointDataType) -> bool {
+        matches!(
+            (point, self),
+            (PointDataType::Boolean, Self::Boolean)
+                | (PointDataType::Int32, Self::Int32)
+                | (PointDataType::Int64, Self::UInt32)
+                | (PointDataType::Int64, Self::Int64)
+                | (PointDataType::Double, Self::Double)
+                | (PointDataType::String, Self::String)
+        )
+    }
+}
+
+/// 一个方法参数：名称、类型、可选描述。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MethodArgConfig {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub data_type: MethodArgType,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+/// 一个方法节点及其写入动作。
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MethodConfig {
+    pub id: String,
+    pub display_name: String,
+    pub parent: String,
+    /// 可调用角色；`admin` 始终可调用。
+    pub role: String,
+    /// BrowseName；缺省使用 `id`，避免简单配置重复写两遍。
+    #[serde(default)]
+    pub browse_name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    /// 非幂等方法由 TUI 做二次确认；协议层不强制。
+    #[serde(default)]
+    pub idempotent: bool,
+    /// v1 最多一个输入参数；有固定 `value` 时不允许再配置输入参数。
+    #[serde(default)]
+    pub input_args: Vec<MethodArgConfig>,
+    /// v1 最多一个输出参数；写入成功后返回目标点位的新值。
+    #[serde(default)]
+    pub output_args: Vec<MethodArgConfig>,
+    /// 写入目标点位 ID。
+    pub target: String,
+    /// 固定写入值；缺省时使用唯一的输入参数。
+    #[serde(default)]
+    pub value: Option<toml::Value>,
+}
+
+impl MethodConfig {
+    /// BrowseName 缺省回退 ID。
+    pub fn browse_name(&self) -> &str {
+        self.browse_name.as_deref().unwrap_or(&self.id)
+    }
+
+    /// 固定值模式下不允许输入参数；参数模式下必须且只能有一个输入参数。
+    pub fn input_arg(&self) -> Option<&MethodArgConfig> {
+        self.input_args.first()
+    }
+
+    pub fn output_arg(&self) -> Option<&MethodArgConfig> {
+        self.output_args.first()
+    }
+}
+
+/// 校验 `[[methods]]`；由 [`crate::validate_points`] 统一调用。
+///
+/// 节点 ID 与对象、点位共用命名空间；父节点必须是对象，目标必须是标量点位。
+pub fn validate_methods(config: &PointsConfig) -> anyhow::Result<()> {
+    let object_ids: HashSet<&str> = config
+        .objects
+        .iter()
+        .map(|object| object.id.as_str())
+        .collect();
+    let points: HashMap<&str, &PointConfig> = config
+        .points
+        .iter()
+        .map(|point| (point.id.as_str(), point))
+        .collect();
+
+    let mut node_ids: HashSet<&str> = object_ids.iter().copied().collect();
+    node_ids.extend(points.keys().copied());
+
+    let mut method_ids = HashSet::new();
+
+    for method in &config.methods {
+        if method.id.trim().is_empty() || method.display_name.trim().is_empty() {
+            anyhow::bail!("Method ID 和 DisplayName 不能为空");
+        }
+        if method.browse_name().trim().is_empty() {
+            anyhow::bail!("{}: browse_name 不能为空白", method.id);
+        }
+        if method.role.trim().is_empty() {
+            anyhow::bail!("{}: role 不能为空", method.id);
+        }
+        if !node_ids.insert(method.id.as_str()) {
+            anyhow::bail!("节点 ID 重复: {}", method.id);
+        }
+        if !method_ids.insert(method.id.as_str()) {
+            anyhow::bail!("Method ID 重复: {}", method.id);
+        }
+
+        if !object_ids.contains(method.parent.as_str()) {
+            anyhow::bail!("方法 {} 引用了不存在的父对象 {}", method.id, method.parent);
+        }
+
+        if let Some(description) = method.description.as_deref() {
+            let trimmed = description.trim();
+            if trimmed.is_empty() {
+                anyhow::bail!("{}: description 不能为空白", method.id);
+            }
+            if trimmed.chars().count() > 200 {
+                anyhow::bail!("{}: description 超过 200 字符", method.id);
+            }
+        }
+
+        let Some(target) = points.get(method.target.as_str()) else {
+            anyhow::bail!(
+                "方法 {} 引用了不存在的目标点位 {}",
+                method.id,
+                method.target
+            );
+        };
+        if !matches!(
+            target.data_type,
+            PointDataType::Boolean
+                | PointDataType::Int32
+                | PointDataType::Int64
+                | PointDataType::Double
+                | PointDataType::String
+        ) {
+            anyhow::bail!(
+                "方法 {} 的目标点位 {} 必须是标量（Boolean/Int32/Int64/Double/String）",
+                method.id,
+                method.target
+            );
+        }
+
+        if method.input_args.len() > 1 {
+            anyhow::bail!("{}: v1 最多支持一个 input_args", method.id);
+        }
+        if method.output_args.len() > 1 {
+            anyhow::bail!("{}: v1 最多支持一个 output_args", method.id);
+        }
+
+        let mut arg_names = HashSet::new();
+        for arg in method.input_args.iter().chain(&method.output_args) {
+            if arg.name.trim().is_empty() {
+                anyhow::bail!("{}: 参数 name 不能为空", method.id);
+            }
+            if !arg_names.insert(arg.name.as_str()) {
+                anyhow::bail!("{}: 参数名重复 {}", method.id, arg.name);
+            }
+            if let Some(description) = arg.description.as_deref() {
+                let trimmed = description.trim();
+                if trimmed.is_empty() {
+                    anyhow::bail!("{}: 参数 {} description 不能为空白", method.id, arg.name);
+                }
+                if trimmed.chars().count() > 200 {
+                    anyhow::bail!("{}: 参数 {} description 超过 200 字符", method.id, arg.name);
+                }
+            }
+        }
+
+        match (&method.value, method.input_arg()) {
+            (Some(_), Some(arg)) => anyhow::bail!(
+                "{}: 已配置固定 value，不能再配置 input_args（{}）",
+                method.id,
+                arg.name
+            ),
+            (None, None) => anyhow::bail!("{}: 缺少 value 时必须配置一个 input_args", method.id),
+            (None, Some(arg)) if !arg.data_type.can_write(target.data_type) => anyhow::bail!(
+                "{}: 输入参数 {} 类型 {} 无法写入目标点位 {}（{}）",
+                method.id,
+                arg.name,
+                arg.data_type.label(),
+                method.target,
+                point_type_label(target.data_type)
+            ),
+            _ => {}
+        }
+
+        if let Some(value) = &method.value {
+            validate_fixed_value(method, target, value)?;
+        }
+
+        if let Some(arg) = method.output_arg()
+            && !arg.data_type.can_read(target.data_type)
+        {
+            anyhow::bail!(
+                "{}: 输出参数 {} 类型 {} 无法返回目标点位 {}（{}）",
+                method.id,
+                arg.name,
+                arg.data_type.label(),
+                method.target,
+                point_type_label(target.data_type)
+            );
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_fixed_value(
+    method: &MethodConfig,
+    target: &PointConfig,
+    value: &toml::Value,
+) -> anyhow::Result<()> {
+    let valid = match target.data_type {
+        PointDataType::Boolean => value.as_bool().is_some(),
+        PointDataType::Int32 => value
+            .as_integer()
+            .and_then(|number| i32::try_from(number).ok())
+            .is_some(),
+        PointDataType::Int64 => value.as_integer().is_some(),
+        PointDataType::Double => value
+            .as_float()
+            .or_else(|| value.as_integer().map(|number| number as f64))
+            .is_some_and(f64::is_finite),
+        PointDataType::String => value.as_str().is_some(),
+        _ => false,
+    };
+
+    if !valid {
+        anyhow::bail!(
+            "{}: value 与目标点位 {} 的类型 {} 不匹配",
+            method.id,
+            method.target,
+            point_type_label(target.data_type)
+        );
+    }
+    Ok(())
+}
+
+fn point_type_label(point: PointDataType) -> &'static str {
+    match point {
+        PointDataType::Boolean => "Boolean",
+        PointDataType::Int32 => "Int32",
+        PointDataType::Int64 => "Int64",
+        PointDataType::Double => "Double",
+        PointDataType::String => "String",
+        PointDataType::DoubleArray => "Double[]",
+        PointDataType::Int32Array => "Int32[]",
+        PointDataType::Struct => "Struct",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::validate_points;
+
+    fn parse(methods: &str) -> PointsConfig {
+        let text = format!(
+            r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+[[points]]
+id = "Counter"
+parent = "Process"
+browse_name = "Counter"
+display_name = "Counter"
+data_type = "int64"
+initial_value = 0
+access = "read_write"
+
+[[points]]
+id = "Running"
+parent = "Process"
+browse_name = "Running"
+display_name = "Running"
+data_type = "boolean"
+initial_value = false
+access = "read_write"
+{methods}"#
+        );
+        toml::from_str(&text).expect("解析点位配置失败")
+    }
+
+    #[test]
+    fn fixed_value_method_passes_validation() {
+        let config = parse(
+            r#"
+[[methods]]
+id = "ResetCounter"
+display_name = "Reset Counter"
+parent = "Process"
+role = "operator"
+target = "Counter"
+value = 0
+idempotent = true
+"#,
+        );
+
+        validate_points(&config).expect("固定值方法应通过校验");
+        let method = &config.methods[0];
+        assert_eq!(method.browse_name(), "ResetCounter");
+    }
+
+    #[test]
+    fn input_argument_method_supports_uint32_to_int64() {
+        let config = parse(
+            r#"
+[[methods]]
+id = "SetCounter"
+display_name = "Set Counter"
+parent = "Process"
+role = "operator"
+target = "Counter"
+input_args = [{ name = "Value", type = "uint32" }]
+output_args = [{ name = "Current", type = "uint32" }]
+"#,
+        );
+
+        validate_points(&config).expect("UInt32 参数应可映射到 Int64 点位");
+    }
+
+    #[test]
+    fn fixed_value_and_input_argument_conflict() {
+        let config = parse(
+            r#"
+[[methods]]
+id = "SetCounter"
+display_name = "Set Counter"
+parent = "Process"
+role = "operator"
+target = "Counter"
+value = 0
+input_args = [{ name = "Value", type = "int64" }]
+"#,
+        );
+
+        let error = validate_points(&config).expect_err("固定值与输入参数不能同时存在");
+        assert!(
+            error.to_string().contains("不能再配置 input_args"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn missing_value_and_input_argument_is_rejected() {
+        let config = parse(
+            r#"
+[[methods]]
+id = "SetCounter"
+display_name = "Set Counter"
+parent = "Process"
+role = "operator"
+target = "Counter"
+"#,
+        );
+
+        let error = validate_points(&config).expect_err("缺少 value 和 input_args 应报错");
+        assert!(
+            error.to_string().contains("必须配置一个 input_args"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn method_id_cannot_collide_with_point() {
+        let config = parse(
+            r#"
+[[methods]]
+id = "Counter"
+display_name = "Counter Method"
+parent = "Process"
+role = "operator"
+target = "Counter"
+value = 0
+"#,
+        );
+
+        let error = validate_points(&config).expect_err("方法 ID 与点位 ID 不能重复");
+        assert!(error.to_string().contains("节点 ID 重复"), "{error}");
+    }
+
+    #[test]
+    fn fixed_value_type_must_match_target() {
+        let config = parse(
+            r#"
+[[methods]]
+id = "ResetCounter"
+display_name = "Reset Counter"
+parent = "Process"
+role = "operator"
+target = "Running"
+value = 0
+"#,
+        );
+
+        let error = validate_points(&config).expect_err("Boolean 点位不能写整数");
+        assert!(error.to_string().contains("value 与目标点位"), "{error}");
+    }
+}

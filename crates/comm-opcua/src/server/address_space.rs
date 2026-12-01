@@ -221,6 +221,17 @@ pub(crate) fn configure_server(
         pending = unresolved;
     }
 
+    // Methods 挂在对象下，先于点位变量注册；回调直接写 PointStore。
+    super::methods::register_methods(
+        &server,
+        ns,
+        &points.methods,
+        points,
+        &objects,
+        point_store,
+        authorization.as_ref(),
+    )?;
+
     // 创建 OPC UA Variable 节点（读写都由 PointDataSource 回调处理）
     // 注意：不要再对这类节点调用 server.write_value()，它会回调 DataSource::write，
     // 造成 PointStore.update → 回写 → update 的死循环。

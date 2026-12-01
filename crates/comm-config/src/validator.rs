@@ -458,6 +458,8 @@ pub fn validate_points(config: &PointsConfig) -> Result<()> {
         }
     }
 
+    crate::methods::validate_methods(config)?;
+
     Ok(())
 }
 

@@ -16,7 +16,7 @@ use std::{
 };
 
 use anyhow::{Result, ensure};
-use comm_config::{PointConfig, PointsConfig};
+use comm_config::{MethodConfig, PointConfig, PointsConfig};
 use open62541::{AccessControl, DataType as _, Error, ua};
 use open62541_sys::{
     UA_AccessControl, UA_AccessControl_defaultWithLoginCallback, UA_Boolean, UA_Byte,
@@ -34,6 +34,7 @@ const WRITE_BIT: u8 = 0x02;
 const FULL_ACCESS: u8 = 0xFF;
 
 type Policies = Arc<RwLock<HashMap<ua::NodeId, NodePolicy>>>;
+type MethodPolicies = Arc<RwLock<HashMap<ua::NodeId, MethodPolicy>>>;
 
 struct NodePolicy {
     /// `None` 表示所有已登录用户可读。
@@ -56,15 +57,26 @@ impl NodePolicy {
     }
 }
 
+struct MethodPolicy {
+    /// 配置里的方法 ID，审计行直接使用，避免输出 NodeId。
+    id: String,
+    roles: HashSet<String>,
+}
+
 pub struct Authorization {
     users: Vec<UserAccount>,
     policies: Policies,
+    method_policies: MethodPolicies,
 }
 
 impl Authorization {
     /// 构建授权；未配置 `security.users` 时返回 `None`（不启用节点级授权）。
     pub fn from_config(security: &SecuritySettings, points: &PointsConfig) -> Result<Option<Self>> {
         if security.users.is_empty() {
+            ensure!(
+                points.methods.is_empty(),
+                "配置了 methods 但未配置 security.users"
+            );
             ensure!(
                 points
                     .points
@@ -94,10 +106,19 @@ impl Authorization {
                 );
             }
         }
+        for method in &points.methods {
+            ensure!(
+                method.role == ADMIN_ROLE || configured_roles.contains(method.role.as_str()),
+                "方法 {} 引用了未配置的角色: {}",
+                method.id,
+                method.role
+            );
+        }
 
         Ok(Some(Self {
             users: security.users.clone(),
             policies: Arc::new(RwLock::new(HashMap::new())),
+            method_policies: Arc::new(RwLock::new(HashMap::new())),
         }))
     }
 
@@ -123,10 +144,23 @@ impl Authorization {
         }
     }
 
+    /// 方法节点创建后登记可调用角色。
+    pub fn register_method(&self, node_id: ua::NodeId, method: &MethodConfig) {
+        let policy = MethodPolicy {
+            id: method.id.clone(),
+            roles: HashSet::from([method.role.clone()]),
+        };
+
+        if let Ok(mut policies) = self.method_policies.write() {
+            policies.insert(node_id, policy);
+        }
+    }
+
     pub(crate) fn access_control(&self) -> RoleBasedAccessControl {
         RoleBasedAccessControl {
             users: self.users.clone(),
             policies: Arc::clone(&self.policies),
+            method_policies: Arc::clone(&self.method_policies),
         }
     }
 }
@@ -135,17 +169,20 @@ impl Authorization {
 pub(crate) struct RoleBasedAccessControl {
     users: Vec<UserAccount>,
     policies: Policies,
+    method_policies: MethodPolicies,
 }
 
 pub(crate) struct LoginState {
     users: Vec<UserAccount>,
     policies: Policies,
+    method_policies: MethodPolicies,
 }
 
 struct SessionIdentity {
     username: String,
     role: String,
     policies: Policies,
+    method_policies: MethodPolicies,
 }
 
 /// open62541 的写服务先同步调用 `getUserAccessLevel`，随后调用 `DataSource::write`，
@@ -210,6 +247,60 @@ pub(crate) fn take_access_context(node_id: &ua::NodeId) -> Option<AccessContext>
     })
 }
 
+/// Method 执行审计所需的会话信息。
+///
+/// open62541-rs 的 `MethodCallbackContext` 不暴露 session/role，因此在
+/// `getUserExecutableOnObject`（Call 前的同步权限检查）里暂存，方法回调紧接
+/// 着在同一线程执行时取走。
+#[derive(Clone, Debug)]
+pub(crate) struct MethodAccessContext {
+    pub username: String,
+    pub role: String,
+    pub session_id: String,
+    pub method_node_id: ua::NodeId,
+}
+
+thread_local! {
+    static METHOD_ACCESS_CONTEXT: RefCell<Option<MethodAccessContext>> = const { RefCell::new(None) };
+}
+
+fn save_method_access_context(context: MethodAccessContext) {
+    METHOD_ACCESS_CONTEXT.with(|cell| *cell.borrow_mut() = Some(context));
+}
+
+/// 取出与当前方法匹配的会话上下文；不匹配时保留，避免串到别的方法。
+pub(crate) fn take_method_access_context(
+    method_node_id: &ua::NodeId,
+) -> Option<MethodAccessContext> {
+    METHOD_ACCESS_CONTEXT.with(|cell| {
+        let mut context = cell.borrow_mut();
+
+        if context
+            .as_ref()
+            .is_some_and(|context| context.method_node_id == *method_node_id)
+        {
+            context.take()
+        } else {
+            None
+        }
+    })
+}
+
+pub(crate) fn method_audit_line(
+    user: &str,
+    role: &str,
+    session: &str,
+    method: &str,
+    args: &str,
+    result: &str,
+    error: &str,
+) -> String {
+    format!(
+        "[MethodAudit] ts={} user={user} role={role} session={session} method={method} args={args} result={result} error={error}",
+        unix_millis()
+    )
+}
+
 // SAFETY: `apply` 先调用默认插件替换旧配置，再覆盖两个回调；
 // 登录状态由返回的 Sentinel 保活，直到 Server 销毁。
 unsafe impl AccessControl for RoleBasedAccessControl {
@@ -219,6 +310,7 @@ unsafe impl AccessControl for RoleBasedAccessControl {
         let state = Box::new(LoginState {
             users: self.users,
             policies: self.policies,
+            method_policies: self.method_policies,
         });
         let login_context = state.as_ref() as *const LoginState as *mut c_void;
 
@@ -252,6 +344,8 @@ unsafe impl AccessControl for RoleBasedAccessControl {
         config.accessControl.closeSession = Some(close_session);
         // 无读权限的点位也不允许直接 Browse / 读取 BrowseName 等属性。
         config.accessControl.allowBrowseNode = Some(allow_browse_node);
+        // Method 节点按 role 控制可执行性；服务端在 Call 前同步调用此回调。
+        config.accessControl.getUserExecutableOnObject = Some(get_user_executable_on_object);
 
         Ok(state)
     }
@@ -440,6 +534,7 @@ unsafe extern "C" fn login_callback(
         username: user.username.clone(),
         role: user.role.clone(),
         policies: Arc::clone(&state.policies),
+        method_policies: Arc::clone(&state.method_policies),
     });
     unsafe {
         *session_context = Box::into_raw(identity).cast();
@@ -561,6 +656,82 @@ unsafe extern "C" fn allow_browse_node(
     }
 }
 
+/// 方法可执行性检查：按方法节点登记的角色放行，并暂存审计上下文。
+///
+/// 这是 OPC UA 规范里的 `UserExecutable` 检查，open62541 在真正进入
+/// `MethodCallback` 前同步调用；拒绝时返回 `BadUserAccessDenied`。
+unsafe extern "C" fn get_user_executable_on_object(
+    _server: *mut UA_Server,
+    _access_control: *mut UA_AccessControl,
+    session_id: *const UA_NodeId,
+    session_context: *mut c_void,
+    method_id: *const UA_NodeId,
+    _method_context: *mut c_void,
+    _object_id: *const UA_NodeId,
+    _object_context: *mut c_void,
+) -> UA_Boolean {
+    if method_id.is_null() {
+        return false;
+    }
+    let method_node_id = unsafe { ua::NodeId::raw_ref(&*method_id) };
+
+    if session_context.is_null() {
+        comm_core::log_out!(
+            "{}",
+            method_audit_line(
+                "<anonymous>",
+                "-",
+                "-",
+                &format!("{method_node_id:?}"),
+                "-",
+                "rejected",
+                "BadUserAccessDenied",
+            )
+        );
+        return false;
+    }
+
+    let identity = unsafe { &*(session_context.cast::<SessionIdentity>()) };
+    let session = if session_id.is_null() {
+        "-".into()
+    } else {
+        format!("{:?}", unsafe { ua::NodeId::raw_ref(&*session_id) })
+    };
+
+    let Ok(policies) = identity.method_policies.read() else {
+        return false;
+    };
+    let Some(policy) = policies.get(method_node_id) else {
+        // 未登记的方法节点保持 open62541 默认：可执行。
+        return true;
+    };
+
+    let allowed = identity.role == ADMIN_ROLE || policy.roles.contains(&identity.role);
+    if !allowed {
+        comm_core::log_out!(
+            "{}",
+            method_audit_line(
+                &identity.username,
+                &identity.role,
+                &session,
+                &policy.id,
+                "-",
+                "rejected",
+                "BadUserAccessDenied",
+            )
+        );
+        return false;
+    }
+
+    save_method_access_context(MethodAccessContext {
+        username: identity.username.clone(),
+        role: identity.role.clone(),
+        session_id: session,
+        method_node_id: method_node_id.clone(),
+    });
+    true
+}
+
 /// 长度相同前提下逐字节比较，避免提前返回泄露密码差异位置。
 fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
@@ -611,6 +782,7 @@ mod tests {
                 display_name: "Process".into(),
             }],
             points,
+            methods: Vec::new(),
         }
     }
 

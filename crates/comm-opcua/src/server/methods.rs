@@ -1,0 +1,423 @@
+//! Methods 节点注册与“写点位”回调。
+//!
+//! 每个方法节点对应一个 [`PointWriteMethod`]：同步校验参数、写入 `PointStore`，
+//! 并在配置了输出参数时返回写入后的值。回调直接运行在 open62541 服务线程，
+//! 只做内存写入，不 await、不持 tokio 锁。
+//!
+//! 角色控制在 `authorization::get_user_executable_on_object` 中完成；本模块只负责
+//! 业务动作与审计。
+
+use crate::authorization::{
+    Authorization, MethodAccessContext, method_audit_line, take_method_access_context,
+};
+use crate::common::conversion::variant_to_string;
+use anyhow::{Context, Result};
+use comm_config::{
+    MethodArgConfig, MethodArgType, MethodConfig, PointConfig, PointDataType, PointsConfig,
+};
+use comm_core::{PointStore, PointValue};
+use open62541::{
+    Attributes, DataType as _, MethodCallback, MethodCallbackContext, MethodCallbackError,
+    MethodNode, Server, ua,
+};
+use open62541_sys::UA_NS0ID_HASCOMPONENT;
+use std::{collections::HashMap, time::Instant};
+
+/// 注册全部 `[[methods]]` 节点，并把方法节点登记到授权表。
+pub(crate) fn register_methods(
+    server: &Server,
+    ns: u16,
+    methods: &[MethodConfig],
+    points: &PointsConfig,
+    objects: &HashMap<String, ua::NodeId>,
+    point_store: &PointStore,
+    authorization: Option<&Authorization>,
+) -> Result<()> {
+    let points_by_id: HashMap<&str, &PointConfig> = points
+        .points
+        .iter()
+        .map(|point| (point.id.as_str(), point))
+        .collect();
+
+    for method in methods {
+        let parent_node_id = objects
+            .get(&method.parent)
+            .with_context(|| format!("找不到方法 {} 的父对象: {}", method.id, method.parent))?;
+        let target = points_by_id
+            .get(method.target.as_str())
+            .with_context(|| format!("找不到方法 {} 的目标点位: {}", method.id, method.target))?;
+
+        let input_arguments = build_arguments(&method.input_args)
+            .with_context(|| format!("构建方法 {} 输入参数失败", method.id))?;
+        let output_arguments = build_arguments(&method.output_args)
+            .with_context(|| format!("构建方法 {} 输出参数失败", method.id))?;
+        let fixed_value = method
+            .value
+            .as_ref()
+            .map(|_| fixed_point_value(method, target))
+            .transpose()?;
+
+        let display_name = ua::LocalizedText::new("zh-CN", &method.display_name)?;
+        let node_id = ua::NodeId::string(ns, &method.id);
+        let (actual_node_id, _) = server
+            .add_method_node(
+                MethodNode {
+                    requested_new_node_id: Some(node_id.clone()),
+                    parent_node_id: parent_node_id.clone(),
+                    reference_type_id: ua::NodeId::ns0(UA_NS0ID_HASCOMPONENT),
+                    browse_name: ua::QualifiedName::new(ns, method.browse_name()),
+                    attributes: ua::MethodAttributes::default().with_display_name(&display_name),
+                    input_arguments,
+                    input_arguments_requested_new_node_id: None,
+                    output_arguments,
+                    output_arguments_requested_new_node_id: None,
+                },
+                PointWriteMethod {
+                    method_id: method.id.clone(),
+                    node_id: actual_node_id_for_callback(ns, &method.id),
+                    target: method.target.clone(),
+                    target_type: target.data_type,
+                    fixed_value,
+                    input_arg: method.input_arg().cloned(),
+                    output_arg: method.output_arg().cloned(),
+                    store: point_store.clone(),
+                },
+            )
+            .with_context(|| format!("注册方法 {} 失败", method.id))?;
+
+        if let Some(authorization) = authorization {
+            authorization.register_method(actual_node_id, method);
+        }
+    }
+
+    Ok(())
+}
+
+/// 回调里用来匹配审计上下文的 NodeId；注册前即可确定（请求 NodeId 固定）。
+fn actual_node_id_for_callback(ns: u16, method_id: &str) -> ua::NodeId {
+    ua::NodeId::string(ns, method_id)
+}
+
+fn build_arguments(args: &[MethodArgConfig]) -> Result<ua::Array<ua::Argument>> {
+    let mut arguments = Vec::with_capacity(args.len());
+
+    for arg in args {
+        let name = ua::String::new(&arg.name)?;
+        let mut argument = ua::Argument::init()
+            .with_name(&name)
+            .with_data_type(&ua::NodeId::ns0(arg.data_type.ua_data_type_id()))
+            .with_value_rank(-1);
+
+        if let Some(description) = arg.description.as_deref() {
+            let description = ua::LocalizedText::new("zh-CN", description)?;
+            argument = argument.with_description(&description);
+        }
+
+        arguments.push(argument);
+    }
+
+    Ok(ua::Array::from_slice(&arguments))
+}
+
+fn fixed_point_value(method: &MethodConfig, target: &PointConfig) -> Result<PointValue> {
+    let value = method
+        .value
+        .as_ref()
+        .with_context(|| format!("{}: 缺少固定 value", method.id))?;
+
+    let parsed = match target.data_type {
+        PointDataType::Boolean => value
+            .as_bool()
+            .map(PointValue::Boolean)
+            .with_context(|| format!("{}: value 必须是 Boolean", method.id))?,
+        PointDataType::Int32 => value
+            .as_integer()
+            .and_then(|number| i32::try_from(number).ok())
+            .map(PointValue::Int32)
+            .with_context(|| format!("{}: value 超出 Int32 范围", method.id))?,
+        PointDataType::Int64 => value
+            .as_integer()
+            .map(PointValue::Int64)
+            .with_context(|| format!("{}: value 必须是 Int64", method.id))?,
+        PointDataType::Double => {
+            let number = value
+                .as_float()
+                .or_else(|| value.as_integer().map(|number| number as f64))
+                .with_context(|| format!("{}: value 必须是 Double", method.id))?;
+            anyhow::ensure!(
+                number.is_finite(),
+                "{}: value 不能是 NaN/Infinity",
+                method.id
+            );
+            PointValue::Double(number)
+        }
+        PointDataType::String => value
+            .as_str()
+            .map(|text| PointValue::String(text.to_owned()))
+            .with_context(|| format!("{}: value 必须是 String", method.id))?,
+        other => anyhow::bail!(
+            "{}: 目标点位类型 {:?} 不支持 Methods 写入",
+            method.id,
+            other
+        ),
+    };
+
+    Ok(parsed)
+}
+
+/// 方法执行体：固定值或唯一输入参数 → `PointStore::update` → 可选输出值。
+struct PointWriteMethod {
+    method_id: String,
+    node_id: ua::NodeId,
+    target: String,
+    target_type: PointDataType,
+    fixed_value: Option<PointValue>,
+    input_arg: Option<MethodArgConfig>,
+    output_arg: Option<MethodArgConfig>,
+    store: PointStore,
+}
+
+impl MethodCallback for PointWriteMethod {
+    fn call(&mut self, context: &mut MethodCallbackContext) -> Result<(), MethodCallbackError> {
+        let started = Instant::now();
+        let access = take_method_access_context(&self.node_id);
+
+        // open62541-rs 的 `input_arguments()` 在“0 个参数但指针不是空数组哨兵”时会
+        // 触发其内部 debug_assert。无输入参数的方法不要调用该访问器；有参数的方法
+        // 由 open62541 在进入回调前完成个数/类型检查，拿到的就是 1 个参数。
+        let input_arguments = self.input_arg.as_ref().map(|_| context.input_arguments());
+        let args = input_arguments.map_or_else(|| "-".into(), audit_args);
+
+        let value = match (&self.input_arg, &self.fixed_value) {
+            (Some(arg), _) => {
+                let Some(input_arguments) = input_arguments else {
+                    return self.reject(
+                        access.as_ref(),
+                        &args,
+                        ua::StatusCode::BADARGUMENTSMISSING,
+                        "argument-view-missing",
+                    );
+                };
+                let Some(input) = input_arguments.first() else {
+                    return self.reject(
+                        access.as_ref(),
+                        &args,
+                        ua::StatusCode::BADARGUMENTSMISSING,
+                        "argument-missing",
+                    );
+                };
+                match input_point_value(arg, input, self.target_type) {
+                    Ok(value) => value,
+                    Err(status) => {
+                        return self.reject(access.as_ref(), &args, status, "input-argument");
+                    }
+                }
+            }
+            (None, Some(value)) => value.clone(),
+            (None, None) => {
+                return self.reject(
+                    access.as_ref(),
+                    &args,
+                    ua::StatusCode::BADINTERNALERROR,
+                    "missing-action-value",
+                );
+            }
+        };
+
+        // 先校验输出参数能否表示目标值，再落库；避免“已经写入但返回参数失败”
+        // 让调用方误以为方法整体失败。
+        let output = match &self.output_arg {
+            Some(arg) => match output_variant(arg, &value) {
+                Ok(output) => Some(output),
+                Err(status) => {
+                    return self.reject(access.as_ref(), &args, status, "output-argument");
+                }
+            },
+            None => None,
+        };
+
+        if let Err(error) = self.store.update(&self.target, value) {
+            let status = point_error_status(&error);
+            return self.reject(access.as_ref(), &args, status, "point-write");
+        }
+
+        if let Some(output) = output {
+            let Some(slot) = context.output_arguments_mut().first_mut() else {
+                return self.reject(
+                    access.as_ref(),
+                    &args,
+                    ua::StatusCode::BADINTERNALERROR,
+                    "output-slot-missing",
+                );
+            };
+            *slot = output;
+        }
+
+        let elapsed = started.elapsed();
+        self.accept(access.as_ref(), &args);
+        if elapsed.as_millis() > 100 {
+            comm_core::log_out!(
+                "[MethodAudit] slow method={} duration_ms={}",
+                self.method_id,
+                elapsed.as_millis()
+            );
+        }
+
+        Ok(())
+    }
+}
+
+impl PointWriteMethod {
+    fn accept(&self, access: Option<&MethodAccessContext>, args: &str) {
+        log_audit(access, &self.method_id, args, "accepted", "-");
+    }
+
+    fn reject(
+        &self,
+        access: Option<&MethodAccessContext>,
+        args: &str,
+        status: ua::StatusCode,
+        reason: &str,
+    ) -> Result<(), MethodCallbackError> {
+        log_audit(
+            access,
+            &self.method_id,
+            args,
+            "rejected",
+            &format!("{status} ({reason})"),
+        );
+        Err(MethodCallbackError::from_status_code(status))
+    }
+}
+
+fn log_audit(
+    access: Option<&MethodAccessContext>,
+    method_id: &str,
+    args: &str,
+    result: &str,
+    error: &str,
+) {
+    let (user, role, session) = access.map_or(("<unknown>", "-", "-"), |access| {
+        (
+            access.username.as_str(),
+            access.role.as_str(),
+            access.session_id.as_str(),
+        )
+    });
+    comm_core::log_out!(
+        "{}",
+        method_audit_line(user, role, session, method_id, args, result, error)
+    );
+}
+
+/// 输入 Variant 先按声明类型校验，再转换为目标点位类型。
+fn input_point_value(
+    arg: &MethodArgConfig,
+    variant: &ua::Variant,
+    target_type: PointDataType,
+) -> Result<PointValue, ua::StatusCode> {
+    match arg.data_type {
+        MethodArgType::Boolean => variant
+            .to_scalar::<ua::Boolean>()
+            .map(|value| PointValue::Boolean(value.value()))
+            .ok_or(ua::StatusCode::BADTYPEMISMATCH),
+        MethodArgType::Int32 => variant
+            .to_scalar::<ua::Int32>()
+            .map(|value| PointValue::Int32(value.value()))
+            .ok_or(ua::StatusCode::BADTYPEMISMATCH),
+        MethodArgType::UInt32 => {
+            let value = variant
+                .to_scalar::<ua::UInt32>()
+                .map(|value| value.value())
+                .ok_or(ua::StatusCode::BADTYPEMISMATCH)?;
+            match target_type {
+                PointDataType::Int64 => Ok(PointValue::Int64(i64::from(value))),
+                _ => Err(ua::StatusCode::BADTYPEMISMATCH),
+            }
+        }
+        MethodArgType::Int64 => variant
+            .to_scalar::<ua::Int64>()
+            .map(|value| PointValue::Int64(value.value()))
+            .ok_or(ua::StatusCode::BADTYPEMISMATCH),
+        MethodArgType::Double => {
+            let value = variant
+                .to_scalar::<ua::Double>()
+                .map(|value| value.value())
+                .ok_or(ua::StatusCode::BADTYPEMISMATCH)?;
+            if value.is_finite() {
+                Ok(PointValue::Double(value))
+            } else {
+                Err(ua::StatusCode::BADOUTOFRANGE)
+            }
+        }
+        MethodArgType::String => variant
+            .to_scalar::<ua::String>()
+            .and_then(|value| {
+                value
+                    .as_str()
+                    .map(|text| PointValue::String(text.to_owned()))
+            })
+            .ok_or(ua::StatusCode::BADTYPEMISMATCH),
+    }
+}
+
+/// 目标点位的新值转换为声明输出类型；UInt32 由 Int64 做范围收窄。
+fn output_variant(
+    arg: &MethodArgConfig,
+    value: &PointValue,
+) -> Result<ua::Variant, ua::StatusCode> {
+    match (arg.data_type, value) {
+        (MethodArgType::Boolean, PointValue::Boolean(value)) => {
+            Ok(ua::Variant::scalar(ua::Boolean::new(*value)))
+        }
+        (MethodArgType::Int32, PointValue::Int32(value)) => {
+            Ok(ua::Variant::scalar(ua::Int32::new(*value)))
+        }
+        (MethodArgType::UInt32, PointValue::Int64(value)) => {
+            let value = u32::try_from(*value).map_err(|_| ua::StatusCode::BADOUTOFRANGE)?;
+            Ok(ua::Variant::scalar(ua::UInt32::new(value)))
+        }
+        (MethodArgType::Int64, PointValue::Int64(value)) => {
+            Ok(ua::Variant::scalar(ua::Int64::new(*value)))
+        }
+        (MethodArgType::Double, PointValue::Double(value)) => {
+            Ok(ua::Variant::scalar(ua::Double::new(*value)))
+        }
+        (MethodArgType::String, PointValue::String(value)) => ua::String::new(value)
+            .map(ua::Variant::scalar)
+            .map_err(|_| ua::StatusCode::BADINTERNALERROR),
+        _ => Err(ua::StatusCode::BADTYPEMISMATCH),
+    }
+}
+
+fn point_error_status(error: &comm_core::PointError) -> ua::StatusCode {
+    use comm_core::PointError;
+    match error {
+        PointError::NotFound(_) | PointError::LockPoisoned | PointError::NotWritable(_) => {
+            ua::StatusCode::BADINTERNALERROR
+        }
+        PointError::TypeMismatch(_) => ua::StatusCode::BADTYPEMISMATCH,
+        PointError::OutOfRange { .. } | PointError::InvalidValue(_) => {
+            ua::StatusCode::BADOUTOFRANGE
+        }
+        _ => ua::StatusCode::BADINTERNALERROR,
+    }
+}
+
+fn audit_args(arguments: &[ua::Variant]) -> String {
+    if arguments.is_empty() {
+        return "-".into();
+    }
+
+    let mut text = arguments
+        .iter()
+        .map(variant_to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    text = text.replace(['\r', '\n'], " ");
+    if text.chars().count() > 200 {
+        text = text.chars().take(200).collect();
+        text.push('…');
+    }
+    text
+}

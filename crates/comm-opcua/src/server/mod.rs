@@ -13,6 +13,7 @@ mod address_space;
 mod builder;
 mod diagnostics;
 mod lifecycle;
+mod methods;
 mod node_registry;
 mod reload;
 mod simulation;

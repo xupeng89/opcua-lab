@@ -9,6 +9,7 @@ open62541.workspace = true
 open62541-sys.workspace = true
 comm-config = { path = "../comm-config" }
 comm-core = { path = "../comm-core" }
+thiserror.workspace = true
 tokio = { workspace = true }
 futures-util = "0.3"
 mdns-sd = "0.22.0"

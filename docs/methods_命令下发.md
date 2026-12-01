@@ -1,0 +1,108 @@
+# Methods 命令下发（P1）
+
+> 状态：服务端 + 客户端调用已落地；TUI 调用入口待接入。
+> 范围：只做“同步短动作 + 写点位”，不做长任务、异步回调、数组/结构体参数。
+
+## 1. 配置契约
+
+在 `config/points.toml` 增加 `[[methods]]`：
+
+```toml
+[[methods]]
+id = "SetValveOpening"
+display_name = "Set Valve Opening"
+parent = "Process"          # 必须是已定义的对象
+role = "operator"           # 可调用角色；admin 始终可调用
+browse_name = "SetValveOpening"  # 可选，缺省用 id
+description = "设置阀门开度"
+idempotent = true           # 非幂等方法由 TUI 二次确认
+
+target = "ValveOpening"     # 写入目标点位
+input_args = [{ name = "Opening", type = "double" }]
+output_args = [{ name = "Current", type = "double" }]
+```
+
+固定值命令不需要输入参数：
+
+```toml
+[[methods]]
+id = "ResetBatchCount"
+display_name = "Reset Batch Count"
+parent = "Process"
+role = "operator"
+target = "BatchCount"
+value = 0
+output_args = [{ name = "Current", type = "int32" }]
+idempotent = true
+```
+
+### 参数类型
+
+`Boolean`、`Int32`、`UInt32`、`Int64`、`Double`、`String`。v1 最多一个输入参数、一个输出参数；数组与结构体不支持。
+
+`UInt32` 没有对应的 `PointValue` 变体，落库时映射到 `Int64` 目标点位，并在输出时做 `0..=u32::MAX` 收窄。其他参数类型必须与目标点位类型一致。
+
+### 动作语义
+
+1. 有固定 `value`：忽略输入参数，把固定值写入 `target`；
+2. 无固定 `value`：必须配置一个输入参数，把参数写入 `target`；
+3. 配置输出参数：先检查目标值能否用输出类型表示，再写入，最后返回写入后的值；
+4. 写入走 `PointStore::update`（内部更新入口），不经过外部写入的 `writable/limits` 校验；方法本身由 `role` 控制。
+
+固定值与输入参数不能同时存在；`target` 必须是标量点位（Boolean/Int32/Int64/Double/String）。
+
+## 2. 权限与安全
+
+- 方法节点注册在对象下，`role` 为唯一允许调用的角色（`admin` 例外）；
+- 权限检查走 open62541 的 `getUserExecutableOnObject`，在进入业务回调前返回 `BadUserAccessDenied`；
+- **配置了 methods 必须配置 `server.toml` 的 `security.users`**，否则启动失败；这与点位 `read_roles/write_roles` 的约束一致；
+- None 安全策略不能使用用户名密码登录，因此 methods 实际需要 Basic256Sha256 等安全端点；本地调试可显式打开 `allow_none_sessions = true`，但不建议用于交付。
+
+## 3. 审计与错误码
+
+每次允许执行的方法都会输出一行：
+
+```text
+[MethodAudit] ts=... user=operator role=operator session=... method=SetValveOpening args=75 result=accepted error=-
+```
+
+被角色拒绝的方法在权限回调输出 `result=rejected error=BadUserAccessDenied`；参数/写入失败输出对应状态码。参数文本会去掉换行并截断到 200 字符，避免日志注入。
+
+客户端错误码归类：
+
+| 服务端状态 | 客户端分类 | 典型原因 |
+| --- | --- | --- |
+| `BadArgumentsMissing` | `ArgumentsMissing` | 参数个数不足 |
+| `BadInvalidArgument` / `BadTypeMismatch` | `TypeMismatch` | 参数类型不符（open62541 在回调前预检，通常返回前者） |
+| `BadOutOfRange` | `OutOfRange` | 数值越界或 UInt32 收窄失败 |
+| `BadUserAccessDenied` | `AccessDenied` | 角色不足 |
+| `BadNotExecutable` / `BadMethodInvalid` | `NotExecutable` | 方法不存在/不可执行 |
+| `BadInternalError` | `Internal` | 服务端内部错误 |
+
+客户端 `call_timeout` 默认 5 秒（`DEFAULT_CALL_TIMEOUT`）；超时只返回 `Timeout`，不自动重试，避免非幂等方法重复执行。
+
+## 4. 代码位置
+
+- 配置模型与校验：`crates/comm-config/src/methods.rs`
+- 服务端方法节点与回调：`crates/comm-opcua/src/server/methods.rs`
+- 地址空间装配：`crates/comm-opcua/src/server/address_space.rs`
+- 角色授权：`crates/comm-opcua/src/authorization.rs`
+- 客户端调用封装：`crates/comm-opcua/src/client/call.rs`
+- 端到端测试：`apps/opcua-server/tests/methods.rs`
+
+## 5. 验证
+
+```bash
+cargo test -p comm-config methods --lib
+cargo test -p comm-opcua call:: --lib
+cargo test -p opcua-server --test methods
+```
+
+集成测试覆盖：方法节点浏览、固定值调用、带参数调用、输出参数、PointStore 落库、缺参/类型错误、viewer 角色拒绝、审计行。
+
+## 6. 已知边界
+
+- 方法节点启动时一次性注册，**Methods 配置变更不支持热重载**，需要重启进程；
+- 回调运行在 open62541 服务线程，禁止 await、持有 tokio 锁或长阻塞；超过 100ms 会输出 slow 审计行；
+- open62541-rs 的 `MethodCallbackContext::input_arguments()` 在“0 个参数且底层指针不是空数组哨兵”时会触发内部断言，当前无参数方法不调用该访问器；有参数方法的类型/个数由 open62541 在回调前预检；
+- 不支持方法级自定义属性、数组参数、结构体参数与异步任务编排。
