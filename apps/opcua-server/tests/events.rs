@@ -140,3 +140,34 @@ async fn severity_below_threshold_is_filtered() -> Result<()> {
     disconnect(client).await;
     Ok(())
 }
+
+#[tokio::test]
+async fn event_subscription_recovers_after_client_reconnect() -> Result<()> {
+    let port = free_port()?;
+    let (endpoint, _server) = TestServer::start(port, POINTS)?;
+    let ns = resolve_namespace(&wait_connectable(&endpoint).await?, NAMESPACE_URI).await?;
+    let process = ua::NodeId::string(ns, "Process");
+    let temperature = ua::NodeId::string(ns, "Temperature");
+
+    let first = wait_connectable(&endpoint).await?;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let _events = EventSession::start(&first, &process, tx, EventOptions::default()).await?;
+    write_typed_value(&first, &temperature, "40").await?;
+    wait_event(&mut rx).await?;
+    disconnect(first).await;
+
+    // 新客户端模拟 TUI 重连后的会话：重新发现、重新订阅，再触发一次上升沿。
+    let second = wait_connectable(&endpoint).await?;
+    let sources = discover_event_sources(&second, std::slice::from_ref(&process)).await;
+    assert_eq!(sources, vec![process.clone()]);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let _events = EventSession::start(&second, &process, tx, EventOptions::default()).await?;
+    write_typed_value(&second, &temperature, "25").await?;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    write_typed_value(&second, &temperature, "40").await?;
+    let event = wait_event(&mut rx).await?;
+    assert_eq!(event.severity, 600);
+
+    disconnect(second).await;
+    Ok(())
+}
