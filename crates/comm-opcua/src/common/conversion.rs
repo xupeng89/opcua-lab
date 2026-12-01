@@ -172,6 +172,7 @@ pub fn parse_write_variant_by_rank(
     Ok(match type_name {
         "Boolean" => ua::Variant::scalar(ua::Boolean::new(input.parse::<bool>()?)),
         "Int32" => ua::Variant::scalar(ua::Int32::new(input.parse::<i32>()?)),
+        "UInt32" => ua::Variant::scalar(ua::UInt32::new(input.parse::<u32>()?)),
         "Int64" => ua::Variant::scalar(ua::Int64::new(input.parse::<i64>()?)),
         "Double" => {
             let value = input.parse::<f64>()?;

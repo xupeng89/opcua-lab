@@ -29,8 +29,8 @@ pub use attributes::{
 };
 pub use browse::{BrowseNode, MAX_BROWSE_DEPTH, browse_objects, browse_tree};
 pub use call::{
-    DEFAULT_CALL_TIMEOUT, MethodCallError, MethodCallFailure, call_method,
-    call_method_with_default_timeout,
+    DEFAULT_CALL_TIMEOUT, MethodArgument, MethodCallError, MethodCallFailure, call_method,
+    call_method_with_default_timeout, parse_method_arguments, read_method_arguments,
 };
 pub use connection::{connect_checked, connect_with_discovery, resolve_namespace};
 pub use discovery::{

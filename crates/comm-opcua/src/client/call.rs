@@ -3,6 +3,7 @@
 //! 协议层不自动重试：方法可能有副作用，重试必须由调用方（TUI）在确认
 //! `idempotent` 后自行决定。这里只保证“超时即失败”，不会在后台继续等待。
 
+use anyhow::{Context, Result, bail};
 use open62541::{AsyncClient, Error, ua};
 use std::time::Duration;
 use thiserror::Error;
@@ -65,6 +66,91 @@ impl MethodCallError {
             Self::Timeout { .. } | Self::Protocol(_) => None,
         }
     }
+}
+
+/// 方法签名里的一条输入/输出参数；从服务端 `InputArguments` 属性读取。
+#[derive(Debug, Clone)]
+pub struct MethodArgument {
+    pub name: String,
+    pub data_type: ua::NodeId,
+    pub value_rank: i32,
+}
+
+/// 读取方法节点的 `InputArguments` 列表；没有该属性时返回空列表。
+pub async fn read_method_arguments(
+    client: &AsyncClient,
+    method_id: &ua::NodeId,
+) -> Result<Vec<MethodArgument>> {
+    let description = ua::BrowseDescription::default().with_node_id(method_id);
+    let (references, _) = client.browse(&description).await?;
+    let Some(reference) = references
+        .iter()
+        .find(|reference| reference.browse_name().name().as_str() == Some("InputArguments"))
+    else {
+        return Ok(Vec::new());
+    };
+
+    let node_id = reference.node_id().node_id().clone();
+    let value = client
+        .read_value(&node_id)
+        .await
+        .context("读取 InputArguments 失败")?;
+    let Some(value) = value.value() else {
+        return Ok(Vec::new());
+    };
+    let Some(arguments) = value.to_array::<ua::Argument>() else {
+        bail!("InputArguments 不是 Argument[]");
+    };
+
+    Ok(arguments
+        .iter()
+        .map(|argument| MethodArgument {
+            name: argument
+                .name()
+                .as_str()
+                .unwrap_or("<invalid UTF-8>")
+                .to_owned(),
+            data_type: argument.data_type().clone(),
+            value_rank: argument.value_rank(),
+        })
+        .collect())
+}
+
+/// 把 TUI 的逗号分隔文本解析为方法输入参数；个数/类型由 `MethodArgument` 约束。
+pub fn parse_method_arguments(
+    input: &str,
+    arguments: &[MethodArgument],
+) -> Result<Vec<ua::Variant>> {
+    if arguments.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let items: Vec<&str> = input
+        .split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .collect();
+    if items.len() != arguments.len() {
+        bail!(
+            "需要 {} 个参数（{}），实际 {} 个",
+            arguments.len(),
+            arguments
+                .iter()
+                .map(|argument| argument.name.as_str())
+                .collect::<Vec<_>>()
+                .join(","),
+            items.len()
+        );
+    }
+
+    arguments
+        .iter()
+        .zip(items)
+        .map(|(argument, item)| {
+            crate::common::conversion::parse_write_variant(&argument.data_type, item)
+                .with_context(|| format!("参数 {} 解析失败", argument.name))
+        })
+        .collect()
 }
 
 /// 调用方法并返回输出参数；超时返回 [`MethodCallError::Timeout`]。
@@ -168,6 +254,46 @@ mod tests {
             let error = classify(Error::Server(status));
             assert_eq!(error.failure(), expected);
         }
+    }
+
+    #[test]
+    fn method_arguments_parse_by_signature_order_and_type() {
+        let arguments = vec![
+            MethodArgument {
+                name: "Count".into(),
+                data_type: ua::NodeId::ns0(7),
+                value_rank: -1,
+            },
+            MethodArgument {
+                name: "Label".into(),
+                data_type: ua::NodeId::ns0(12),
+                value_rank: -1,
+            },
+        ];
+
+        let values = parse_method_arguments("42, hello", &arguments).unwrap();
+        assert_eq!(values.len(), 2);
+        assert_eq!(
+            values[0]
+                .to_scalar::<ua::UInt32>()
+                .map(|value| value.value()),
+            Some(42)
+        );
+        assert_eq!(
+            values[1]
+                .to_scalar::<ua::String>()
+                .and_then(|value| value.as_str().map(str::to_owned)),
+            Some("hello".to_owned())
+        );
+        assert!(parse_method_arguments("42", &arguments).is_err());
+        assert!(parse_method_arguments("42,hello,extra", &arguments).is_err());
+        assert!(parse_method_arguments("", &arguments).is_err());
+    }
+
+    #[test]
+    fn bad_invalid_argument_is_reported_as_type_mismatch() {
+        let error = classify(Error::Server(ua::StatusCode::BADINVALIDARGUMENT));
+        assert_eq!(error.failure(), MethodCallFailure::TypeMismatch);
     }
 
     #[test]

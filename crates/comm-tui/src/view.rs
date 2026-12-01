@@ -90,7 +90,7 @@ fn metrics(app: &App, now: Instant) -> Metrics {
         points: app
             .entries
             .iter()
-            .filter(|entry| entry.data_type != "Object")
+            .filter(|entry| !matches!(entry.data_type.as_str(), "Object" | "Group" | "Method"))
             .count(),
         live: 0,
         good: 0,
@@ -648,33 +648,40 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
             .wrap(Wrap { trim: false }),
         vertical[4],
     );
-    let help = match (&app.pending_write, &app.input) {
-        (Some(pending), _) => format!(
+    let help = match (&app.pending_write, &app.pending_call, &app.input) {
+        (Some(pending), _, _) => format!(
             "Confirm write {} = {}?   [y] commit / other key cancel",
             pending.name, pending.value
         ),
-        (None, Some(InputMode::Filter(text))) => format!(
+        (None, Some(pending), None) => format!(
+            "Confirm method {}?   [y] call / other key cancel",
+            pending.name
+        ),
+        (_, _, Some(InputMode::MethodArgs(text))) => format!(
+            "Method args: {text}█   [Enter] next [Esc] cancel"
+        ),
+        (_, _, Some(InputMode::Filter(text))) => format!(
             "Filter: {text}█   [Enter] apply [Esc] clear   ({}/{} nodes)",
             app.visible.len(),
             app.entries.len()
         ),
-        (None, Some(InputMode::Write(text))) => {
+        (_, _, Some(InputMode::Write(text))) => {
             format!("Write value: {text}█   [Enter] next [Esc] cancel")
         }
-        (None, Some(InputMode::Device(text))) => {
+        (_, _, Some(InputMode::Device(text))) => {
             format!("Add device: {text}█   [Enter] add host:port [Esc] cancel")
         }
-        (None, Some(InputMode::GroupName(text))) => {
+        (_, _, Some(InputMode::GroupName(text))) => {
             format!("New group: {text}█   [Enter] create [Esc] cancel")
         }
-        (None, None) if app.group_panel => {
+        (None, None, None) if app.group_panel => {
             "↑↓/jk select | Space toggle | Enter apply | n new group | x delete | g/Esc close | q quit"
                 .into()
         }
-        (None, None) if app.active_group.is_some() => {
+        (None, None, None) if app.active_group.is_some() => {
             "Space add/remove selected subtree | ↑↓ navigate | g apply groups | Esc finish".into()
         }
-        (None, None) => {
+        (None, None, None) => {
             if app.discovery_focus {
                 "↑↓/jk select | Enter connect | Esc/Tab back to tree | d scan | m mDNS | l LDS | a add device | q quit"
                     .into()
@@ -682,7 +689,7 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
                 "Grouped view | v browse tree | g groups | ↑↓/jk select | Enter fold | Tab discovery | q quit"
                     .into()
             } else {
-                "↑↓/jk select | Enter fold | o root | Bksp back | g groups | v view | Tab discovery | d scan | m mDNS | l LDS | a add | / filter | q quit"
+                "↑↓/jk select | Enter fold | c call | o root | Bksp back | g groups | v view | Tab discovery | d scan | m mDNS | l LDS | a add | / filter | q quit"
                     .into()
             }
         }

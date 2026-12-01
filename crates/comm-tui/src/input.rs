@@ -1,4 +1,5 @@
 use crate::state::{App, BrowseRoot, Device, DeviceSource, InputMode, PendingWrite};
+use comm_opcua::client_api::parse_method_arguments;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use open62541::ua;
 use std::time::Duration;
@@ -86,6 +87,28 @@ pub enum Command {
     BrowseRoot(BrowseRoot),
     /// 回到上一个浏览根。
     BrowseRootBack,
+    /// 读取方法签名；运行时决定直接确认还是先输入参数。
+    PrepareCall {
+        name: String,
+        object_id: ua::NodeId,
+        method_id: ua::NodeId,
+    },
+    /// 参数已确认，执行 Call 服务。
+    Call {
+        name: String,
+        object_id: ua::NodeId,
+        method_id: ua::NodeId,
+        arguments: Vec<ua::Variant>,
+    },
+}
+
+/// 方法节点路径 `Parent.Method` 的父对象 NodeId；父对象丢了就要求重新 Browse。
+fn parent_object_id(app: &App, name: &str) -> Option<ua::NodeId> {
+    let (parent, _) = name.rsplit_once('.')?;
+    app.entries
+        .iter()
+        .find(|entry| entry.name == parent && entry.data_type == "Object")
+        .map(|entry| entry.node_id.clone())
 }
 
 pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
@@ -93,6 +116,7 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
     if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
         app.input = None;
         app.pending_write = None;
+        app.pending_call = None;
         app.quit = true;
         return None;
     }
@@ -106,6 +130,22 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
             "Write cancelled: {} = {}",
             pending.name, pending.value
         ));
+        return None;
+    }
+
+    // 方法确认：无输入模式时 y 提交；输入参数阶段由 InputMode::MethodArgs 处理。
+    if app.input.is_none()
+        && let Some(pending) = app.pending_call.take()
+    {
+        if matches!(key.code, KeyCode::Char('y' | 'Y')) {
+            return Some(Command::Call {
+                name: pending.name,
+                object_id: pending.object_id,
+                method_id: pending.method_id,
+                arguments: pending.values,
+            });
+        }
+        app.log(format!("Method call cancelled: {}", pending.name));
         return None;
     }
 
@@ -214,6 +254,36 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
                     app.input = Some(InputMode::GroupName(text));
                 }
                 _ => app.input = Some(InputMode::GroupName(text)),
+            },
+            InputMode::MethodArgs(mut text) => match key.code {
+                KeyCode::Esc => {
+                    app.pending_call = None;
+                    app.log("Method call cancelled");
+                }
+                KeyCode::Enter => match app.pending_call.take() {
+                    Some(mut pending) => match parse_method_arguments(&text, &pending.arguments) {
+                        Ok(values) => {
+                            pending.values = values;
+                            app.pending_call = Some(pending);
+                            app.log("Press y to call method, any other key cancels");
+                        }
+                        Err(error) => {
+                            app.log(format!("Invalid method arguments: {error:#}"));
+                            app.pending_call = Some(pending);
+                            app.input = Some(InputMode::MethodArgs(text));
+                        }
+                    },
+                    None => app.log("No pending method call"),
+                },
+                KeyCode::Backspace => {
+                    text.pop();
+                    app.input = Some(InputMode::MethodArgs(text));
+                }
+                KeyCode::Char(c) => {
+                    text.push(c);
+                    app.input = Some(InputMode::MethodArgs(text));
+                }
+                _ => app.input = Some(InputMode::MethodArgs(text)),
             },
             InputMode::Write(mut text) => match key.code {
                 KeyCode::Esc => app.log("Write cancelled"),
@@ -411,7 +481,7 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
         }
         KeyCode::Char('r') => {
             if let Some(e) = app.selected_entry()
-                && !matches!(e.data_type.as_str(), "Object" | "Group")
+                && !matches!(e.data_type.as_str(), "Object" | "Group" | "Method")
             {
                 return Some(Command::Read(e.name.clone(), e.node_id.clone()));
             }
@@ -449,6 +519,30 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
                 app.group_panel = true;
             }
         }
+        // c: 方法节点调用；m 已被 mDNS 占用，这里用 Call 的首字母。
+        KeyCode::Char('c') => {
+            if !app.connected {
+                app.log("Not connected");
+                return None;
+            }
+            let entry = app.selected_entry().cloned()?;
+            if entry.data_type != "Method" {
+                app.log("Only method nodes can be called");
+                return None;
+            }
+            let Some(object_id) = parent_object_id(app, &entry.name) else {
+                app.log(format!(
+                    "Cannot resolve parent object for method {}; re-browse the tree",
+                    entry.name
+                ));
+                return None;
+            };
+            return Some(Command::PrepareCall {
+                name: entry.name,
+                object_id,
+                method_id: entry.node_id,
+            });
+        }
         KeyCode::Char('w') => {
             if let Some(e) = app.selected_entry() {
                 if e.writable && app.connected {
@@ -481,7 +575,8 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::Entry;
+    use crate::state::{Entry, PendingCall};
+    use comm_opcua::client_api::MethodArgument;
 
     fn key(code: KeyCode) -> event::KeyEvent {
         event::KeyEvent::new(code, KeyModifiers::NONE)
@@ -508,9 +603,15 @@ mod tests {
 
     #[test]
     fn group_creation_then_space_assignment_then_apply() {
-        let mut app = app_with(&[("Process", true), ("Process.Temperature", true)]);
+        let mut app = app_with(&[
+            ("Process", true),
+            ("Process.Temperature", true),
+            ("Process.SetCounter", false),
+        ]);
         app.entries[0].data_type = "Object".into();
         app.entries[1].depth = 1;
+        app.entries[2].depth = 1;
+        app.entries[2].data_type = "Method".into();
         app.browse_entries = app.entries.clone();
         app.refresh_visible();
 
@@ -532,6 +633,7 @@ mod tests {
         assert!(handle_key(&mut app, key(KeyCode::Char(' '))).is_none());
         assert_eq!(app.groups[0].points.len(), 1);
         assert!(app.groups[0].points.contains("Process.Temperature"));
+        assert!(!app.groups[0].points.contains("Process.SetCounter"));
 
         // g 打开面板，Enter 应用分组订阅。
         handle_key(&mut app, key(KeyCode::Char('g')));
@@ -592,6 +694,74 @@ mod tests {
             command,
             Some(Command::Write(name, _, value))
                 if name == "Temperature" && value == "42"
+        ));
+    }
+
+    #[test]
+    fn method_call_requires_parent_and_explicit_confirmation() {
+        let mut app = App::new();
+        app.connected = true;
+        app.entries = vec![
+            Entry {
+                name: "Process".into(),
+                depth: 0,
+                node_id: ua::NodeId::string(1, "Process"),
+                data_type: "Object".into(),
+                writable: false,
+                metadata: Default::default(),
+            },
+            Entry {
+                name: "Process.SetCounter".into(),
+                depth: 1,
+                node_id: ua::NodeId::string(1, "SetCounter"),
+                data_type: "Method".into(),
+                writable: false,
+                metadata: Default::default(),
+            },
+        ];
+        app.browse_entries = app.entries.clone();
+        app.refresh_visible();
+        app.selected = 1;
+
+        let command = handle_key(&mut app, key(KeyCode::Char('c')));
+        assert!(matches!(
+            command,
+            Some(Command::PrepareCall { name, ref object_id, ref method_id })
+                if name == "Process.SetCounter"
+                    && *object_id == ua::NodeId::string(1, "Process")
+                    && *method_id == ua::NodeId::string(1, "SetCounter")
+        ));
+
+        // 模拟 Runtime 读完 InputArguments 后进入参数输入阶段。
+        app.pending_call = Some(PendingCall {
+            name: "Process.SetCounter".into(),
+            object_id: ua::NodeId::string(1, "Process"),
+            method_id: ua::NodeId::string(1, "SetCounter"),
+            arguments: vec![MethodArgument {
+                name: "Value".into(),
+                data_type: ua::NodeId::ns0(7),
+                value_rank: -1,
+            }],
+            values: Vec::new(),
+        });
+        app.input = Some(InputMode::MethodArgs(String::new()));
+        for c in "42".chars() {
+            assert!(handle_key(&mut app, key(KeyCode::Char(c))).is_none());
+        }
+        assert!(handle_key(&mut app, key(KeyCode::Enter)).is_none());
+        assert!(app.input.is_none());
+        assert_eq!(
+            app.pending_call.as_ref().unwrap().values[0]
+                .to_scalar::<ua::UInt32>()
+                .map(|value| value.value()),
+            Some(42)
+        );
+
+        let command = handle_key(&mut app, key(KeyCode::Char('y')));
+        assert!(matches!(
+            command,
+            Some(Command::Call { name, arguments, .. })
+                if name == "Process.SetCounter" && arguments.len() == 1
         ));
     }
 

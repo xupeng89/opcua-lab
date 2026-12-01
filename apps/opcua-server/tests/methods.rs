@@ -7,7 +7,7 @@ mod common;
 
 use anyhow::{Context, Result, bail};
 use comm_opcua::{
-    client::{MethodCallError, MethodCallFailure, browse_tree, call_method},
+    client::{MethodCallError, MethodCallFailure, browse_tree, call_method, read_method_arguments},
     client_api::{connect_checked, resolve_namespace},
     security::SecuritySettings,
 };
@@ -181,6 +181,14 @@ async fn methods_call_write_point_and_return_output() -> Result<()> {
     let process_id = ua::NodeId::string(ns, "Process");
     let reset = ua::NodeId::string(ns, "ResetCounter");
     let set = ua::NodeId::string(ns, "SetCounter");
+
+    let reset_arguments = read_method_arguments(&client, &reset).await?;
+    assert!(reset_arguments.is_empty(), "ResetCounter 无输入参数");
+    let set_arguments = read_method_arguments(&client, &set).await?;
+    assert_eq!(set_arguments.len(), 1);
+    assert_eq!(set_arguments[0].name, "Value");
+    assert_eq!(set_arguments[0].data_type, ua::NodeId::ns0(7));
+    assert_eq!(set_arguments[0].value_rank, -1);
 
     let outputs = match call_method(&client, &process_id, &reset, &[], CALL_TIMEOUT).await {
         Ok(outputs) => outputs,

@@ -88,19 +88,34 @@ idempotent = true
 - 地址空间装配：`crates/comm-opcua/src/server/address_space.rs`
 - 角色授权：`crates/comm-opcua/src/authorization.rs`
 - 客户端调用封装：`crates/comm-opcua/src/client/call.rs`
+- TUI 调用入口：`crates/comm-tui/src/input.rs`、`crates/comm-tui/src/runtime.rs`
 - 端到端测试：`apps/opcua-server/tests/methods.rs`
 
-## 5. 验证
+## 5. TUI 调用
+
+1. 在节点树中选中 `Method` 节点（树的类型列显示 `Method`）；
+2. 按 `c`：客户端读取服务端 `InputArguments` 签名；
+3. 无参数方法直接在底部提示 `Confirm method ...`，按 `y` 执行；
+4. 有参数方法在 `Method args:` 行按签名顺序输入逗号分隔值，`Enter` 进入确认；
+5. 再按 `y` 才真正下发调用；其他键取消。当前统一二次确认（`idempotent` 尚未作为节点属性暴露）；
+6. 成功时 Events 输出 `Method ... accepted -> 输出值`，失败按 `MethodCallError` 分类输出。
+
+`m` 已被 mDNS 浏览占用，因此方法调用使用 `c`（Call）。
+
+## 6. 验证
 
 ```bash
 cargo test -p comm-config methods --lib
 cargo test -p comm-opcua call:: --lib
 cargo test -p opcua-server --test methods
+cargo test -p comm-tui
 ```
 
-集成测试覆盖：方法节点浏览、固定值调用、带参数调用、输出参数、PointStore 落库、缺参/类型错误、viewer 角色拒绝、审计行。
+TUI pty 冒烟：`/` 过滤 `SetValve` → `c` → 输入 `75` → `Enter` → `y`，Events 输出 `Method Process.SetValveOpening(75.000) accepted -> 75.000`。
 
-## 6. 已知边界
+集成测试覆盖：方法节点浏览、`InputArguments` 读取、固定值调用、带参数调用、输出参数、PointStore 落库、缺参/类型错误、viewer 角色拒绝、审计行。TUI 单测覆盖方法节点标记、父对象解析、参数解析与 `y` 确认。
+
+## 7. 已知边界
 
 - 方法节点启动时一次性注册，**Methods 配置变更不支持热重载**，需要重启进程；
 - 回调运行在 open62541 服务线程，禁止 await、持有 tokio 锁或长阻塞；超过 100ms 会输出 slow 审计行；

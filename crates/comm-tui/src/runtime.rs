@@ -1,6 +1,9 @@
 use crate::{
     input::{Command, handle_key},
-    state::{App, BrowseRoot, Device, DeviceSource, Entry, LiveValue, ServerMetrics},
+    state::{
+        App, BrowseRoot, Device, DeviceSource, Entry, InputMode, LiveValue, PendingCall,
+        ServerMetrics,
+    },
     terminal::TerminalGuard,
     tree::flatten,
     view::draw,
@@ -11,10 +14,13 @@ use comm_opcua::{
     DiscoveryConfig, DiscoveryScanConfig, EXTERNAL_WRITES_NODE_ID, POINT_COUNT_NODE_ID,
     SIMULATION_UPDATES_NODE_ID, UPTIME_NODE_ID, WRITE_REJECTS_NODE_ID,
     client_api::{
-        MAX_BROWSE_DEPTH, PointUpdate, ScanReport, SubscriptionOptions, SubscriptionSession,
-        browse_objects, browse_tree, connect_with_discovery, read_typed_value, read_values,
-        resolve_namespace, scan_lan, scan_target_cidr, unavailable_updates, write_typed_value,
+        DEFAULT_CALL_TIMEOUT, MAX_BROWSE_DEPTH, MethodCallError, PointUpdate, ScanReport,
+        SubscriptionOptions, SubscriptionSession, browse_objects, browse_tree, call_method,
+        connect_with_discovery, data_type_name, read_method_arguments, read_typed_value,
+        read_values, resolve_namespace, scan_lan, scan_target_cidr, unavailable_updates,
+        write_typed_value,
     },
+    common::conversion::variant_to_string,
     reliability::{ConnectionStateMachine, ReliabilitySettings, RetryPolicy},
     security::SecuritySettings,
 };
@@ -327,6 +333,88 @@ async fn session(
                             app.switch_endpoint = Some(endpoint);
                             // 返回外层：断开当前会话，下一轮按新端点重连。
                             return Ok(());
+                        }
+                        Command::PrepareCall { name, object_id, method_id } => {
+                            match read_method_arguments(client, &method_id).await {
+                                Ok(arguments) => {
+                                    let signature = arguments
+                                        .iter()
+                                        .map(|argument| {
+                                            format!(
+                                                "{}:{}",
+                                                argument.name,
+                                                data_type_name(&argument.data_type)
+                                            )
+                                        })
+                                        .collect::<Vec<_>>()
+                                        .join(", ");
+                                    let has_arguments = !arguments.is_empty();
+                                    app.pending_call = Some(PendingCall {
+                                        name: name.clone(),
+                                        object_id,
+                                        method_id,
+                                        arguments,
+                                        values: Vec::new(),
+                                    });
+                                    if has_arguments {
+                                        app.input = Some(InputMode::MethodArgs(String::new()));
+                                        app.log(format!(
+                                            "Method {name} inputs [{signature}]: type comma-separated values, Enter to continue"
+                                        ));
+                                    } else {
+                                        app.log(format!("Method {name} has no inputs; press y to call"));
+                                    }
+                                }
+                                Err(error) => app.log(format!(
+                                    "Read method {name} signature failed: {error:#}"
+                                )),
+                            }
+                        }
+                        Command::Call { name, object_id, method_id, arguments } => {
+                            let rendered = if arguments.is_empty() {
+                                "-".to_owned()
+                            } else {
+                                arguments
+                                    .iter()
+                                    .map(variant_to_string)
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            };
+                            match call_method(
+                                client,
+                                &object_id,
+                                &method_id,
+                                &arguments,
+                                DEFAULT_CALL_TIMEOUT,
+                            )
+                            .await
+                            {
+                                Ok(outputs) => {
+                                    if outputs.is_empty() {
+                                        app.log(format!("Method {name}({rendered}) accepted"));
+                                    } else {
+                                        let outputs = outputs
+                                            .iter()
+                                            .map(variant_to_string)
+                                            .collect::<Vec<_>>()
+                                            .join(", ");
+                                        app.log(format!(
+                                            "Method {name}({rendered}) accepted -> {outputs}"
+                                        ));
+                                    }
+                                }
+                                Err(MethodCallError::Timeout { timeout }) => app.log(format!(
+                                    "Method {name} timed out after {timeout:?}; result may be unknown (not retried)"
+                                )),
+                                Err(MethodCallError::Rejected { status, failure }) => app.log(
+                                    format!(
+                                        "Method {name} rejected: {failure:?} ({status:?})"
+                                    ),
+                                ),
+                                Err(MethodCallError::Protocol(error)) => {
+                                    app.log(format!("Method {name} protocol error: {error}"))
+                                }
+                            }
                         }
                         Command::Write(name, id, value) => {
                             match tokio::time::timeout(settings.heartbeat_timeout, write_typed_value(client, &id, &value)).await {

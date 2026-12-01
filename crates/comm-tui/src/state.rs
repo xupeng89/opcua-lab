@@ -1,5 +1,5 @@
 use comm_core::{DataFreshness, FreshnessPolicy, PointQuality};
-use comm_opcua::client_api::SubscriptionSnapshot;
+use comm_opcua::client_api::{MethodArgument, SubscriptionSnapshot};
 use open62541::ua;
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
@@ -101,14 +101,26 @@ pub fn parse_browse_root(text: &str) -> Result<BrowseRoot, String> {
     ))
 }
 
-/// 底部输入行当前模式：过滤输入、写入值输入、手动加设备或新建分组。
+/// 底部输入行当前模式：过滤输入、写入值输入、方法参数、手动加设备或新建分组。
 pub enum InputMode {
     Filter(String),
     Write(String),
+    /// 方法参数：按方法签名的顺序输入逗号分隔值。
+    MethodArgs(String),
     /// 手动添加设备：输入 `host` 或 `host:port`。
     Device(String),
     /// 新建点位分组：输入分组名。
     GroupName(String),
+}
+
+/// 一次等待确认的方法调用；参数已解析成 UA Variant。
+pub struct PendingCall {
+    pub name: String,
+    pub object_id: ua::NodeId,
+    pub method_id: ua::NodeId,
+    /// 服务端 `InputArguments` 签名，用于提示和参数解析。
+    pub arguments: Vec<MethodArgument>,
+    pub values: Vec<ua::Variant>,
 }
 
 /// 一次成功应用的订阅范围快照：应用失败时按它回滚，保证界面与订阅一致。
@@ -256,6 +268,8 @@ pub struct App {
     /// 已确认的过滤条件；输入过程中以 `InputMode::Filter` 的文本为准。
     pub filter: Option<String>,
     pub pending_write: Option<PendingWrite>,
+    /// 等待 y 确认的方法调用；`c` 后在无输入模式生效。
+    pub pending_call: Option<PendingCall>,
     /// 最近一次发现摘要（局域网扫描或 mDNS 浏览）；按 `d`/`m` 触发，结果回填后展示。
     pub discovery_summary: Option<String>,
     /// 面板被用户收起（选定并连接后置位），但设备列表保留，`Tab` 可重新打开。
@@ -318,6 +332,7 @@ impl App {
             input: None,
             filter: None,
             pending_write: None,
+            pending_call: None,
             discovery_summary: None,
             discovery_dismissed: false,
             scan_running: false,
@@ -514,7 +529,8 @@ impl App {
             if entry.depth == depth && entry.name != self.entries[entry_index].name {
                 break;
             }
-            if entry.data_type != "Object" {
+            // Method 不是可订阅点位，选择一个对象时不能把方法名当点位加进分组。
+            if !matches!(entry.data_type.as_str(), "Object" | "Method") {
                 points.push(entry.name.clone());
             }
         }

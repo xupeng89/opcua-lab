@@ -1,8 +1,8 @@
 # OPC UA 能力补全计划（v2）
 
-> 状态：执行中（P0 完成，P1 进行中）
-> 进度：P0-1、P0-2、P0-3、P0-4、P0-5、P0-6 已完成；P1 服务端方法注册与客户端调用已完成，TUI 入口待接入；P0-7 被绑定层阻塞，待定
-> 验证：`cargo test -p comm-opcua -p comm-tui` 全绿；死区集成测试通过（0.5 变化被抑制、1.5 变化上报）；TUI pty 实测 Details 显示 `Source: 8.0s ago`
+> 状态：执行中（P0、P1 完成；P2 待开始）
+> 进度：P0-1、P0-2、P0-3、P0-4、P0-5、P0-6 已完成；P1 服务端方法注册、客户端调用与 TUI 入口均已完成；P0-7 被绑定层阻塞，待定
+> 验证：`cargo test --workspace` 全绿、clippy 干净；死区集成测试通过（0.5 变化被抑制、1.5 变化上报）；TUI pty 实测 Details 显示 `Source: 8.0s ago`，Methods 调用 `SetValveOpening(75)` 返回 75
 > 依据：`docs/成熟度与演进路线.md` + 2026-12-01 对 `crates/comm-opcua`、open62541 源码与绑定 API 的逐项核对
 > v2 修订：按评审意见拆分 P0、补死区语义、安全迁移清单、Methods 契约、事件队列策略、History 线程约束
 
@@ -139,12 +139,13 @@
 
 - 服务端：`Server::add_method_node` 注册；回调内参数校验 → 调用 `PointStore` 写入或内置动作；复用点位 ACL
 - 客户端：`client/call.rs` 封装 `AsyncClient::call_method`，参数编解码、超时、错误码转业务错误
-- TUI：Method 节点标记 `m`，`c` 调用选中方法，参数逗号分隔，结果进 Events/日志面板
+- TUI：Method 节点按 NodeClass 标记为 `Method`；`c` 调用选中方法，参数按 `InputArguments` 顺序逗号分隔，结果进 Events；`m` 已被 mDNS 占用，不复用
 
 ### 5.3 验收
 
-- 单测：参数个数/类型错误返回预期状态码
-- 集成：asyncua 调用成功；viewer 角色调用被拒；审计行落盘
+- 单测：参数个数/类型错误返回预期状态码；TUI 参数解析与二次确认
+- 集成：客户端调用成功；viewer 角色调用被拒；审计行落盘
+- TUI：Method 节点可见，`c` 读取签名、参数输入、`y` 确认，结果进 Events
 - 回归：现有读写/订阅不受影响
 
 ## 6. P2：Events 报警（约 1.5 周）
