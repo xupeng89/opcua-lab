@@ -56,7 +56,16 @@ message = "Temperature above 38 °C"
 
 `comm-opcua/src/client/events.rs`：
 
-- `EventOptions`：发布周期、队列长度、生命周期、keepalive。
+客户端 `config/client.toml` 可选配置 severity 下限：
+
+```toml
+[connections.opcua.events]
+min_severity = 500
+```
+
+缺省 `0`，表示接收全部 severity。过滤在客户端回调内完成（severity 低于下限不进入通道），不依赖服务端 WhereClause。
+
+- `EventOptions`：发布周期、队列长度、生命周期、keepalive、`min_severity`。
 - `EventSession::start`：在事件源上创建 EventNotifier 监控项，选择标准 BaseEventType 六字段，回调转成 `EventNotification`。
 - `discover_event_sources`：读取候选对象的 `EventNotifier` 属性，筛出可订阅源；单个节点失败不阻断整体发现。
 
@@ -95,7 +104,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 ## 6. 已知限制
 
-- 事件 severity 下限过滤尚未实现：客户端当前只选择六个标准字段，没有 WhereClause，也没有后置过滤。
+- severity 下限过滤是客户端后置过滤，不是服务端 WhereClause；大量低 severity 事件仍会占用网络与服务端队列。
 - TUI 事件面板已验证真实回调、入队与渲染；事件风暴（1000 条/秒）与断线重连后的事件订阅恢复仍未专项压测。
 - 事件字段目前固定为标准 BaseEventType 六字段，不支持自定义 EventType 或额外字段。
 - `EventNotifier` 只对配置中显式引用的事件源对象打开；未引用对象不会出现在事件源发现结果中。

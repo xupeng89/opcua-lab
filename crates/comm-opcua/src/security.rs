@@ -367,6 +367,7 @@ mod tests {
             reliability: None,
             security,
             discovery: None,
+            events: None,
         }
     }
 

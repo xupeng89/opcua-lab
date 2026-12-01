@@ -104,6 +104,7 @@ mod tests {
             reliability: None,
             security: Some(SecurityConfig::default()),
             discovery: None,
+            events: None,
         }
     }
 

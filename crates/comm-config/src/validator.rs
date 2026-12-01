@@ -169,6 +169,19 @@ pub fn validate_config(config: &AppConfig) -> Result<()> {
                     bail!("{id}: Application URI 和 Namespace URI 不能为空");
                 }
 
+                if let Some(events) = &opcua.events {
+                    if *role == OpcuaRole::Server {
+                        bail!("{id}: events 只用于 Client 角色");
+                    }
+                    if events.min_severity > 1000 {
+                        bail!(
+                            "{id}: events.min_severity 需在 0..=1000 之间（现为 {}）",
+                            events.min_severity
+                        );
+                    }
+                }
+
+
                 let policy_supported = matches!(
                     opcua.security_policy.as_str(),
                     "None" | "Basic256Sha256" | "Aes128_Sha256_RsaOaep" | "Aes256_Sha256_RsaPss"
@@ -1122,6 +1135,45 @@ security_mode = "None"
 
         let error = validate_config(&config).expect_err("重复端点应报错");
         assert!(error.to_string().contains("Server Endpoint 重复"));
+    }
+
+    fn config_with_events(role: &str, min_severity: u16) -> AppConfig {
+        toml::from_str(&format!(
+            r#"[application]
+name = "test"
+config_version = 1
+
+[[connections]]
+id = "conn"
+protocol = "opcua"
+role = "{role}"
+enabled = true
+
+[connections.opcua]
+endpoint = "opc.tcp://127.0.0.1:4840"
+application_uri = "urn:test:a"
+namespace_uri = "urn:test:ns"
+security_policy = "None"
+security_mode = "None"
+
+[connections.opcua.events]
+min_severity = {min_severity}
+"#
+        ))
+        .expect("测试 TOML 解析失败")
+    }
+
+    #[test]
+    fn event_severity_filter_is_client_only_and_bounded() {
+        validate_config(&config_with_events("client", 500)).expect("合法 severity 应通过");
+
+        let error = validate_config(&config_with_events("client", 1001))
+            .expect_err("severity 超过 1000 应报错");
+        assert!(error.to_string().contains("events.min_severity"));
+
+        let error =
+            validate_config(&config_with_events("server", 500)).expect_err("Server 不应配置 events");
+        assert!(error.to_string().contains("events 只用于 Client"));
     }
 
     fn config_with_discovery(role: &str, discovery: &str) -> AppConfig {

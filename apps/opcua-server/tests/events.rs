@@ -90,3 +90,53 @@ async fn threshold_event_is_triggered_once_per_rising_edge() -> Result<()> {
     disconnect(client).await;
     Ok(())
 }
+
+#[tokio::test]
+async fn severity_below_threshold_is_filtered() -> Result<()> {
+    let port = free_port()?;
+    let (endpoint, _server) = TestServer::start(port, POINTS)?;
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, NAMESPACE_URI).await?;
+    let process = ua::NodeId::string(ns, "Process");
+    let temperature = ua::NodeId::string(ns, "Temperature");
+
+    let (filtered_tx, mut filtered_rx) = mpsc::unbounded_channel();
+    let _filtered = EventSession::start(
+        &client,
+        &process,
+        filtered_tx,
+        EventOptions {
+            min_severity: 700,
+            ..EventOptions::default()
+        },
+    )
+    .await?;
+
+    write_typed_value(&client, &temperature, "40").await?;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert!(
+        filtered_rx.try_recv().is_err(),
+        "severity 600 低于 700 下限，不应进入客户端通道"
+    );
+
+    // 同一服务端事件仍在上升沿；回落再越限后，低阈值订阅应收到。
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let _accepted = EventSession::start(
+        &client,
+        &process,
+        tx,
+        EventOptions {
+            min_severity: 500,
+            ..EventOptions::default()
+        },
+    )
+    .await?;
+    write_typed_value(&client, &temperature, "25").await?;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    write_typed_value(&client, &temperature, "40").await?;
+    let event = wait_event(&mut rx).await?;
+    assert_eq!(event.severity, 600);
+
+    disconnect(client).await;
+    Ok(())
+}

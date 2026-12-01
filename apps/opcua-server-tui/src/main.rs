@@ -3,7 +3,7 @@ mod portcheck;
 use anyhow::{Context, Result};
 use comm_config::{OpcuaConfig, OpcuaRole, load_config};
 use comm_opcua::{
-    client_api::SubscriptionOptions,
+    client_api::{EventOptions, SubscriptionOptions},
     managed::{ConnectionEvent, ManagedConnection, run_managed_connection},
     reliability::ReliabilitySettings,
     security::{ADMIN_ROLE, SecuritySettings},
@@ -315,7 +315,7 @@ fn main() -> Result<()> {
         });
 
         tokio::select! {
-            result = run(&opcua.endpoint,&opcua.namespace_uri,&role,&mut app,&mut keys,&mut terminal, SubscriptionOptions::default(), ReliabilitySettings::default(), Some(&mut server_logs), security, opcua.discovery.clone(), None, None, None) => result,
+            result = run(&opcua.endpoint,&opcua.namespace_uri,&role,&mut app,&mut keys,&mut terminal, SubscriptionOptions::default(), EventOptions::default(), ReliabilitySettings::default(), Some(&mut server_logs), security, opcua.discovery.clone(), None, None, None) => result,
             _ = async { loop { tokio::time::sleep(Duration::from_secs(1)).await; if let Ok(Some(status))=server.child.try_wait() { return status; } } } => Err(anyhow::anyhow!("Server process exited; 若提示端口被占用，先用 lsof 找到旧实例并停止")),
         }
     })

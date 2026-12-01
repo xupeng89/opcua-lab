@@ -191,6 +191,7 @@ async fn session(
     terminal: &mut TerminalGuard,
     connection: &mut ConnectionStateMachine,
     subscription_options: SubscriptionOptions,
+    event_options: EventOptions,
     settings: ReliabilitySettings,
     server_logs: &mut Option<&mut mpsc::UnboundedReceiver<String>>,
     quit: &mut mpsc::UnboundedReceiver<()>,
@@ -246,7 +247,7 @@ async fn session(
     let (event_tx, mut events) = mpsc::unbounded_channel();
     let mut event_sessions = Vec::new();
     for source in &event_sources {
-        match EventSession::start(client, source, event_tx.clone(), EventOptions::default()).await {
+        match EventSession::start(client, source, event_tx.clone(), event_options).await {
             Ok(session) => event_sessions.push(session),
             Err(error) => app.log(format!("Event subscription for {source:?} failed: {error:#}")),
         }
@@ -924,6 +925,7 @@ pub async fn run(
     keys: &mut mpsc::UnboundedReceiver<event::KeyEvent>,
     terminal: &mut TerminalGuard,
     subscription_options: SubscriptionOptions,
+    event_options: EventOptions,
     settings: ReliabilitySettings,
     mut server_logs: Option<&mut mpsc::UnboundedReceiver<String>>,
     security: SecuritySettings,
@@ -1025,6 +1027,7 @@ pub async fn run(
                     terminal,
                     &mut connection,
                     subscription_options,
+                    event_options,
                     settings,
                     &mut server_logs,
                     &mut quit,

@@ -29,6 +29,10 @@ max_keep_alive_count = 10
 # 数值型标量点位的绝对死区（可选）：变化小于该值不上报，状态码变化仍上报。
 # deadband = 1.0
 
+# 事件订阅（可选；缺省接收全部 severity，0..=1000）
+[connections.opcua.events]
+min_severity = 0
+
 # 连接/心跳可靠性参数（可选；缺省值如下）
 [connections.opcua.reliability]
 connect_timeout_ms = 5000

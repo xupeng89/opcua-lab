@@ -124,6 +124,7 @@ mod tests {
                     reliability: None,
                     security: None,
                     discovery: None,
+                    events: None,
                 },
             }],
         }

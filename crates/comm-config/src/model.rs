@@ -156,6 +156,17 @@ pub struct OpcuaConfig {
     /// 端点发现：连接前先 GetEndpoints，按安全偏好挑选端点；缺省关闭。
     #[serde(default)]
     pub discovery: Option<DiscoveryConfig>,
+    /// 事件订阅参数；缺省时接收全部 severity。
+    #[serde(default)]
+    pub events: Option<EventSubscriptionConfig>,
+}
+
+/// 客户端事件订阅参数。
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct EventSubscriptionConfig {
+    /// severity 下限（0..=1000）；低于该值的通知在客户端丢弃。
+    pub min_severity: u16,
 }
 
 /// 连接前的端点发现与选择策略。
@@ -550,6 +561,7 @@ mod tests {
             reliability: None,
             security: None,
             discovery: None,
+            events: None,
         }
     }
 

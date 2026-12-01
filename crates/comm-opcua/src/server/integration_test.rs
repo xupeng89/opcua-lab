@@ -116,6 +116,7 @@ fn start_server_with(store: &PointStore, points_toml: &str) -> InProcessServer {
         reliability: None,
         security: None,
         discovery: None,
+        events: None,
     };
     let write_stats = Arc::new(WriteStats::default());
     let runtime = configure_server(&opcua, &points, store, &write_stats).expect("创建 Server 失败");

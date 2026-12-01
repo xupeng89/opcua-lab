@@ -1,7 +1,7 @@
 # OPC UA 能力补全计划（v2）
 
-> 状态：执行中（P0、P1 完成；P2 服务端/客户端/TUI 事件流已通，severity 下限过滤待补）
-> 进度：P0-1、P0-2、P0-3、P0-4、P0-5、P0-6 已完成；P1 服务端方法注册、客户端调用与 TUI 入口均已完成；P0-7 被绑定层阻塞，待定；P2 配置校验、服务端事件源、客户端事件订阅与端到端测试已完成，TUI 面板、队列与真实事件回调已验证；severity 下限过滤尚未实现
+> 状态：执行中（P0、P1 完成；P2 服务端/客户端/TUI 事件流已通，severity 下限过滤已实现）
+> 进度：P0-1、P0-2、P0-3、P0-4、P0-5、P0-6 已完成；P1 服务端方法注册、客户端调用与 TUI 入口均已完成；P0-7 被绑定层阻塞，待定；P2 配置校验、服务端事件源、客户端事件订阅与端到端测试已完成，TUI 面板、队列与真实事件回调已验证；severity 下限过滤已在客户端实现
 > 验证：`cargo test --workspace` 全绿、clippy 干净；死区集成测试通过（0.5 变化被抑制、1.5 变化上报）；TUI pty 实测 Details 显示 `Source: 8.0s ago`，Methods 调用 `SetValveOpening(75)` 返回 75；事件端到端测试通过（上升沿触发、持续越限不重复、回落再触发）
 > 依据：`docs/成熟度与演进路线.md` + 2026-12-01 对 `crates/comm-opcua`、open62541 源码与绑定 API 的逐项核对
 > v2 修订：按评审意见拆分 P0、补死区语义、安全迁移清单、Methods 契约、事件队列策略、History 线程约束
@@ -150,13 +150,13 @@
 
 ## 6. P2：Events 报警（约 1.5 周）
 
-> 实施状态（2026-12-01）：配置模型/校验、服务端 EventNotifier 与阈值监控、客户端 EventSession、事件端到端测试已完成；TUI 事件面板、1024 条队列、未读/丢弃提示与 Logs 页签已完成。TUI 会话内真实事件回调已验证，事件入队与面板渲染有回归测试；severity 下限过滤仍待实现。协议层事件订阅已由 `apps/opcua-server/tests/events.rs` 验证。
+> 实施状态（2026-12-01）：配置模型/校验、服务端 EventNotifier 与阈值监控、客户端 EventSession、事件端到端测试已完成；TUI 事件面板、1024 条队列、未读/丢弃提示与 Logs 页签已完成。TUI 会话内真实事件回调已验证，事件入队与面板渲染有回归测试；severity 下限过滤已在客户端实现并覆盖集成测试。协议层事件订阅已由 `apps/opcua-server/tests/events.rs` 验证。
 
 - 服务端：
   - 设备对象设置 `EventNotifier`，注册 `BaseEventType`（或自定义子类型）
   - 模拟/阈值模块触发 `Server::create_event`（如 Speed 超限 → severity 500）
 - 客户端：
-  - `client/events.rs`：EventFilter 选择 `EventId / EventType / Severity / Time / Message / SourceName`；severity 下限过滤待补（WhereClause 或客户端后置过滤）
+  - `client/events.rs`：EventFilter 选择 `EventId / EventType / Severity / Time / Message / SourceName`；severity 下限在客户端回调内过滤（`EventOptions.min_severity`，配置项 `connections.opcua.events.min_severity`）
   - 重连后重建事件订阅
 - TUI：
   - Events 面板改为真正的 UA 事件流；本地运行日志保留为第二个 tab

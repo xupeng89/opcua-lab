@@ -60,6 +60,8 @@ pub struct EventOptions {
     pub queue_size: u32,
     pub lifetime_count: u32,
     pub max_keep_alive_count: NonZeroU32,
+    /// 事件 severity 下限；低于该值的通知在客户端丢弃，0 表示不过滤。
+    pub min_severity: u16,
 }
 
 impl Default for EventOptions {
@@ -69,7 +71,16 @@ impl Default for EventOptions {
             queue_size: 100,
             lifetime_count: 10_000,
             max_keep_alive_count: NonZeroU32::new(10).expect("10 非零"),
+            min_severity: 0,
         }
+    }
+}
+
+impl EventOptions {
+    /// severity 是否达到下限。
+    #[must_use]
+    pub const fn allows(&self, severity: u16) -> bool {
+        severity >= self.min_severity
     }
 }
 
@@ -195,6 +206,7 @@ impl EventSession {
             .context("创建事件订阅失败")?;
 
         let keepalive_tx = tx.clone();
+        let min_severity = options.min_severity;
         let request = MonitoredItemCreateRequestBuilder::new([source_id.clone()])
             .attribute_id(ua::AttributeId::EVENTNOTIFIER)
             .filter(event_filter())
@@ -208,7 +220,10 @@ impl EventSession {
                     let Some(fields) = value.fields() else {
                         return;
                     };
-                    let _unused = tx.send(parse_event(fields));
+                    let event = parse_event(fields);
+                    if event.severity >= min_severity {
+                        let _unused = tx.send(event);
+                    }
                 }
             })
             .await
@@ -232,6 +247,18 @@ impl EventSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn severity_filter_is_inclusive() {
+        let options = EventOptions {
+            min_severity: 500,
+            ..EventOptions::default()
+        };
+        assert!(!options.allows(499));
+        assert!(options.allows(500));
+        assert!(options.allows(600));
+        assert!(EventOptions::default().allows(0));
+    }
 
     #[test]
     fn filter_selects_standard_fields_in_order() {
