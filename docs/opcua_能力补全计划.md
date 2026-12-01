@@ -1,8 +1,8 @@
 # OPC UA 能力补全计划（v2）
 
 > 状态：执行中（P0-A）
-> 进度：P0-1（SourceTimestamp）、P0-3（统一浏览深度）已完成（2026-12-01，未提交）
-> 验证：`cargo test -p comm-opcua -p comm-tui` 81 + 47 passed；`cargo check/clippy --workspace --all-targets` 干净；TUI pty 实测 Details 显示 `Source: 8.0s ago`
+> 进度：P0-1、P0-2、P0-3、P0-4 已完成（2026-12-01，未提交）；P0-7 被绑定层阻塞，待定
+> 验证：`cargo test -p comm-opcua -p comm-tui` 全绿；死区集成测试通过（0.5 变化被抑制、1.5 变化上报）；TUI pty 实测 Details 显示 `Source: 8.0s ago`
 > 依据：`docs/成熟度与演进路线.md` + 2026-12-01 对 `crates/comm-opcua`、open62541 源码与绑定 API 的逐项核对
 > v2 修订：按评审意见拆分 P0、补死区语义、安全迁移清单、Methods 契约、事件队列策略、History 线程约束
 
@@ -38,7 +38,7 @@
 
 > 原则：不改默认连通性、不改安全默认值，现有联调链路保持可用。
 
-### P0-1 补 SourceTimestamp
+### P0-1 补 SourceTimestamp（已完成 2026-12-01）
 
 - 现状：`crates/comm-opcua/src/data_source.rs:177` 只 `with_status`，`PointState.timestamp` 没有传给客户端
 - 改动：
@@ -50,7 +50,7 @@
   - 集成：asyncua 读取断言 SourceTimestamp 非空且随模拟更新推进
   - TUI：模拟更新后 Details 显示源时间
 
-### P0-2 订阅死区（DataChangeFilter）
+### P0-2 订阅死区（DataChangeFilter，已完成 2026-12-01）
 
 - 现状：`client/subscription.rs` 的 `SubscriptionOptions` 无过滤项，值抖动即上报
 - 语义（评审补充）：
@@ -66,25 +66,27 @@
   - Boolean / String 点位配置 deadband 不报错、不挂过滤器
   - 单测覆盖 filter 字段值（trigger=StatusValue、deadbandType=Absolute）
 
-### P0-3 统一浏览深度
+### P0-3 统一浏览深度（已完成 2026-12-01）
 
 - 现状：发现用 10 层（`client/browse.rs:34`），TUI 树用 5 层（`comm-tui/src/runtime.rs:59`），深层点位“能订阅、树里看不到”
 - 改动：抽 `MAX_BROWSE_DEPTH`（默认 10）到 `comm-opcua::client`，两处共用；TUI 超深节点显示 `…` 提示
 - 验收：构造 8 层点位，TUI 可见、可勾选、可订阅
 
-### P0-4 匿名访问分支收口
+### P0-4 匿名访问分支收口（已完成 2026-12-01）
 
 - 现状：`authorization.rs:465-470`，`session_context` 为空返回 `FULL_ACCESS`；当前 `allowAnonymous=false` 走不到，但属于危险默认
 - 改动：返回 0，并补注释说明“匿名会话不应获得任何点位权限”
 - 验收：单测直接调用回调，null 上下文返回 0；现有登录测试不回归
 
-### P0-7 注入 applicationUri
+### P0-7 注入 applicationUri（阻塞，待定）
 
-- 现状：`security.rs:112` 仍是 `urn:open62541.unconfigured.application`，配置项存在但没进 Server 配置，影响 LDS/GDS 识别
-- 改动：`ServerBuilder` 安全分支传入 `OpcuaConfig.application_uri`
-- 迁移（评审补充）：测试证书 SAN 要同步改
-  - `apps/opcua-server/tests/reconnect.rs` 的 `make_certificate(..., "urn:open62541.unconfigured.application")` 只含默认 URI，注入后会因证书 URI 不匹配失败（`BadCertificateUriInvalid`），需改为 `urn:dtsp:opcua:server`
-  - `scripts/gen-dev-certs.sh` 已同时包含默认 URI 与 `urn:dtsp:opcua:server`，无需改
+- 现状：`security.rs:112` 仍是 `urn:open62541.unconfigured.application`，配置项存在但没进 Server 配置，`GetEndpoints`/`FindServers` 返回默认值
+- 阻塞原因：open62541-rs 0.12.1 的 `ServerBuilder` 只暴露 `server_urls` / `access_control`，没有 applicationUri 入口；`Server::config` 是私有方法，`UA_Server_getConfig` 拿不到裸指针
+- 可选方案：
+  1. 给 open62541-rs 提 upstream patch，暴露 `application_uri` builder（推荐，改动小）
+  2. 本地 fork `open62541` crate，加一行 setter（维护成本高）
+  3. 暂不注入，证书 SAN 继续包含默认 URI（现状，仅影响 GetEndpoints 元数据）
+- 迁移（若解阻）：`apps/opcua-server/tests/reconnect.rs` 的测试证书只含默认 URI，需同步改成 `urn:dtsp:opcua:server`；`gen-dev-certs.sh` 已含两个 URI
 - 验收：`GetEndpoints` / `FindServers` 返回配置值；LDS 注册信息随之变化；安全重连测试全绿
 
 ## 4. P0-B：安全默认收紧（约 2–3 天 + 回归）

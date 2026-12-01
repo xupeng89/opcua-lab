@@ -116,6 +116,67 @@ async fn single_point_subscription_delivers_initial_value() -> Result<()> {
     Ok(())
 }
 
+/// P0-2：Absolute 死区抑制小幅抖动，超过死区后正常上报。
+#[tokio::test]
+async fn subscription_deadband_suppresses_small_changes() -> Result<()> {
+    let port = free_port()?;
+    let (endpoint, _server) = TestServer::start(port, BASIC_POINTS)?;
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, NAMESPACE_URI).await?;
+    let node = browse_objects(&client, ns)
+        .await?
+        .remove("Process.Temperature")
+        .context("未发现 Process.Temperature")?;
+
+    let local = LocalSet::new();
+    local
+        .run_until(async {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let options = SubscriptionOptions {
+                publishing_interval: Duration::from_millis(100),
+                deadband: Some(1.0),
+                ..SubscriptionOptions::default()
+            };
+            let subscription = SubscriptionSession::start(
+                &client,
+                &[("Process.Temperature".into(), node.clone())],
+                tx,
+                options,
+            )
+            .await?;
+
+            let initial = timeout(Duration::from_secs(10), rx.recv())
+                .await
+                .context("等待初始值超时")?
+                .context("订阅通道已关闭")?;
+            assert_eq!(initial.value.as_deref(), Some("25.000"));
+
+            // 变化 0.5，小于死区 1.0：不应产生通知。
+            write_typed_value(&client, &node, "25.5").await?;
+            assert!(
+                timeout(Duration::from_millis(800), rx.recv())
+                    .await
+                    .is_err(),
+                "死区内的变化不应上报"
+            );
+
+            // 变化 1.5，超过死区：应上报新值。
+            write_typed_value(&client, &node, "27.0").await?;
+            let update = timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .context("等待超过死区的更新超时")?
+                .context("订阅通道已关闭")?;
+            assert_eq!(update.value.as_deref(), Some("27.000"));
+
+            drop(subscription);
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?;
+
+    disconnect(client).await;
+    Ok(())
+}
+
 /// 三-2/4/5：多点位订阅，外部客户端分别写入后通知按 point_id 正确映射。
 #[tokio::test]
 async fn multi_point_subscription_maps_change_notifications() -> Result<()> {

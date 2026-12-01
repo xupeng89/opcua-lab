@@ -474,6 +474,12 @@ pub struct SubscriptionConfig {
     /// 无数据时的 keep-alive 周期数（× 发布间隔）。
     #[serde(default = "default_max_keep_alive_count")]
     pub max_keep_alive_count: u32,
+    /// 数值型标量点位的绝对死区；缺省关闭。
+    ///
+    /// 只作用于 Int32 / Int64 / Double 标量监控项：变化幅度小于该值不上报，
+    /// 状态码变化仍会立即上报。数组、Boolean、String 点位会跳过该过滤器。
+    #[serde(default)]
+    pub deadband: Option<f64>,
 }
 
 fn default_publishing_interval_ms() -> u64 {

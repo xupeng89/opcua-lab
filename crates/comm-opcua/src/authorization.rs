@@ -465,7 +465,9 @@ unsafe extern "C" fn get_user_access_level(
     _node_context: *mut c_void,
 ) -> UA_Byte {
     if session_context.is_null() || node_id.is_null() {
-        return FULL_ACCESS;
+        // 匿名会话（或非法调用）不授予任何点位权限。open62541 默认访问控制
+        // 允许匿名，这里必须显式关死，避免配置遗漏时变成全权限。
+        return 0;
     }
 
     let identity = unsafe { &*(session_context.cast::<SessionIdentity>()) };
@@ -682,5 +684,26 @@ mod tests {
             Some("operator".into())
         );
         assert!(take_access_context(&node).is_none());
+    }
+
+    #[test]
+    fn anonymous_session_gets_no_access_level() {
+        let node = ua::NodeId::string(1, "Temperature");
+        // SAFETY: `as_ptr` 只借用 node，返回其内部 UA_NodeId 指针。
+        let node_ptr = unsafe { ua::NodeId::as_ptr(&node) };
+
+        // SAFETY: 只读传入 node 指针；session_context 为 null 时回调不解引用它。
+        let level = unsafe {
+            get_user_access_level(
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null(),
+                ptr::null_mut(),
+                node_ptr,
+                ptr::null_mut(),
+            )
+        };
+
+        assert_eq!(level, 0, "匿名会话不应获得任何点位权限");
     }
 }

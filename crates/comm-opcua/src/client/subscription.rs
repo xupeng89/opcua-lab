@@ -4,9 +4,10 @@ use anyhow::{Context, Result};
 use comm_config::SubscriptionConfig;
 use comm_core::PointQuality;
 use open62541::{
-    AsyncClient, AsyncMonitoredItem, AsyncSubscription, MonitoredItemCreateRequestBuilder,
-    SubscriptionBuilder,
+    AsyncClient, AsyncMonitoredItem, AsyncSubscription, DataType as _,
+    MonitoredItemCreateRequestBuilder, SubscriptionBuilder, ua,
 };
+use open62541_sys::{UA_DataChangeTrigger, UA_DeadbandType};
 use std::collections::HashSet;
 use std::num::NonZeroU32;
 use std::sync::{
@@ -17,6 +18,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
+use crate::client::attributes::{read_data_type, read_value_rank};
 use crate::common::conversion::{status_to_quality, ua_datetime_to_systemtime, variant_to_string};
 use crate::node_mapping::{NodeMapper, NodeMapping};
 
@@ -32,7 +34,7 @@ pub struct PointUpdate {
 
 /// 订阅与监控项参数。默认值取自 OPC UA 规范默认值，显式暴露以便按采样率、
 /// 网络带宽和点位数调整。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SubscriptionOptions {
     pub publishing_interval: Duration,
     /// `None` 表示跟随发布间隔（UA 的 samplingInterval = -1）。
@@ -41,6 +43,8 @@ pub struct SubscriptionOptions {
     pub discard_oldest: bool,
     pub lifetime_count: u32,
     pub max_keep_alive_count: NonZeroU32,
+    /// 数值型标量监控项的绝对死区；`None` 表示不过滤。
+    pub deadband: Option<f64>,
 }
 
 impl Default for SubscriptionOptions {
@@ -52,6 +56,7 @@ impl Default for SubscriptionOptions {
             discard_oldest: true,
             lifetime_count: 10_000,
             max_keep_alive_count: NonZeroU32::new(10).expect("10 非零"),
+            deadband: None,
         }
     }
 }
@@ -71,6 +76,12 @@ impl SubscriptionOptions {
         anyhow::ensure!(config.queue_size > 0, "subscription.queue_size 必须大于 0");
         let max_keep_alive_count = NonZeroU32::new(config.max_keep_alive_count)
             .context("subscription.max_keep_alive_count 必须大于 0")?;
+        if let Some(deadband) = config.deadband {
+            anyhow::ensure!(
+                deadband.is_finite() && deadband >= 0.0,
+                "subscription.deadband 必须是 >= 0 的有限数"
+            );
+        }
 
         Ok(Self {
             publishing_interval: Duration::from_millis(config.publishing_interval_ms),
@@ -79,8 +90,36 @@ impl SubscriptionOptions {
             discard_oldest: config.discard_oldest,
             lifetime_count: config.lifetime_count,
             max_keep_alive_count,
+            deadband: config.deadband,
         })
     }
+}
+
+/// 构造 Absolute 死区过滤器。
+///
+/// open62541-rs 只导出 `DataChangeFilter` 包装，没有字段构造器；这里在
+/// `DataType::init()` 之后通过受控 unsafe 写入三个 POD 字段。
+fn absolute_deadband_filter(deadband: f64) -> ua::DataChangeFilter {
+    let mut filter = ua::DataChangeFilter::init();
+    // SAFETY: `init()` 已完成 UA_DataChangeFilter 初始化；三个字段都是 POD，
+    // 不持有堆内存，写入不会与包装类型的 Drop 冲突。
+    let raw = unsafe { filter.as_mut() };
+    raw.trigger = UA_DataChangeTrigger::UA_DATACHANGETRIGGER_STATUSVALUE;
+    raw.deadbandType = UA_DeadbandType::UA_DEADBANDTYPE_ABSOLUTE.0;
+    raw.deadbandValue = deadband;
+    filter
+}
+
+/// 只有数值型标量点位支持 Absolute 死区；数组与 Boolean/String 跳过过滤器。
+async fn supports_absolute_deadband(client: &AsyncClient, node_id: &ua::NodeId) -> bool {
+    let Ok(data_type) = read_data_type(client, node_id).await else {
+        return false;
+    };
+    let numeric = data_type == ua::NodeId::numeric(0, open62541_sys::UA_NS0ID_DOUBLE)
+        || data_type == ua::NodeId::numeric(0, open62541_sys::UA_NS0ID_INT32)
+        || data_type == ua::NodeId::numeric(0, open62541_sys::UA_NS0ID_INT64);
+
+    numeric && matches!(read_value_rank(client, node_id).await, Ok(-1))
 }
 
 /// 订阅运行期计数：由监控项任务逐条累加，供上层做可观测性展示。
@@ -242,10 +281,15 @@ impl SubscriptionSession {
         let counters = Arc::new(SubscriptionCounters::default());
 
         for (name, node_id) in points {
-            let request = MonitoredItemCreateRequestBuilder::new([node_id.clone()])
+            let mut request = MonitoredItemCreateRequestBuilder::new([node_id.clone()])
                 .sampling_interval(options.sampling_interval)
                 .queue_size(options.queue_size)
                 .discard_oldest(options.discard_oldest);
+            if let Some(deadband) = options.deadband
+                && supports_absolute_deadband(client, node_id).await
+            {
+                request = request.filter(absolute_deadband_filter(deadband));
+            }
             let results = AsyncMonitoredItem::create(&subscription, request).await?;
             let Ok::<[_; 1], _>([result]) = results.try_into() else {
                 anyhow::bail!("创建监控项返回了意外数量的结果");
@@ -306,6 +350,7 @@ mod tests {
             discard_oldest: false,
             lifetime_count: 300,
             max_keep_alive_count: 3,
+            deadband: Some(0.5),
         };
         let options = SubscriptionOptions::from_config(Some(&config)).unwrap();
         assert_eq!(options.publishing_interval, Duration::from_millis(1_000));
@@ -313,6 +358,7 @@ mod tests {
         assert_eq!(options.queue_size, 10);
         assert!(!options.discard_oldest);
         assert_eq!(options.max_keep_alive_count.get(), 3);
+        assert_eq!(options.deadband, Some(0.5));
 
         assert_eq!(
             SubscriptionOptions::from_config(None).unwrap(),
@@ -327,8 +373,36 @@ mod tests {
 
         let invalid = SubscriptionConfig {
             max_keep_alive_count: 0,
-            ..config
+            ..config.clone()
         };
         assert!(SubscriptionOptions::from_config(Some(&invalid)).is_err());
+
+        for deadband in [-1.0, f64::NAN, f64::INFINITY] {
+            let invalid = SubscriptionConfig {
+                deadband: Some(deadband),
+                ..config.clone()
+            };
+            assert!(
+                SubscriptionOptions::from_config(Some(&invalid)).is_err(),
+                "非法 deadband 应被拒绝: {deadband}"
+            );
+        }
+    }
+
+    #[test]
+    fn absolute_deadband_filter_sets_trigger_and_value() {
+        let filter = absolute_deadband_filter(0.75);
+        // SAFETY: 过滤器由本测试构造，字段只读。
+        let raw = unsafe { filter.as_ref() };
+
+        assert_eq!(
+            raw.trigger,
+            UA_DataChangeTrigger::UA_DATACHANGETRIGGER_STATUSVALUE
+        );
+        assert_eq!(
+            raw.deadbandType,
+            UA_DeadbandType::UA_DEADBANDTYPE_ABSOLUTE.0
+        );
+        assert_eq!(raw.deadbandValue, 0.75);
     }
 }

@@ -296,6 +296,7 @@ mapping.insert(mapper.mapping("Temperature", &node_id)?)?   // local_id ↔ 外�
 | --- | --- | --- |
 | `publishing_interval_ms` | 500 | 服务端向客户端推报文的周期；越小越实时，越费带宽 |
 | `sampling_interval_ms` | 跟随发布 | 服务端采样周期；**小于发布周期不会更实时**，只增加服务端负担 |
+| `deadband` | 关闭 | 数值型标量点位的绝对死区；变化小于该值不上报，状态码变化仍上报。数组/Boolean/String 自动跳过 |
 | `queue_size` | 1 | 单个监控项的缓存深度；丢数就靠它 |
 | `discard_oldest` | true | 队列满时丢最旧（保留最新值，适合过程量） |
 | `lifetime_count` | 10000 | 多少次发布无订阅者应答后销毁订阅 |
