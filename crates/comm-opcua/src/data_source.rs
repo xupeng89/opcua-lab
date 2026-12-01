@@ -1,5 +1,6 @@
 use crate::authorization::{take_access_context, unix_millis};
-use comm_core::{PointError, PointQuality, PointStore, PointValue};
+use crate::common::conversion::systemtime_to_ua_datetime;
+use comm_core::{PointError, PointQuality, PointState, PointStore, PointValue};
 use open62541::{
     DataSource, DataSourceError, DataSourceReadContext, DataSourceResult, DataSourceWriteContext,
     ua,
@@ -101,6 +102,22 @@ impl PointDataSource {
         Ok(variant)
     }
 
+    /// 构造读回值：状态 + 数据源时间戳。
+    ///
+    /// 时间戳取采集侧写入 `PointStore` 的时刻，不是 Server 响应时刻；
+    /// 客户端据此判断数据在链路上停留了多久。
+    fn data_value(state: &PointState) -> Result<ua::DataValue, DataSourceError> {
+        let variant = Self::to_variant(state.value.clone())?;
+        let status = Self::quality_status(state.quality);
+        let mut data_value = ua::DataValue::new(variant).with_status(&status);
+
+        if let Some(source_timestamp) = systemtime_to_ua_datetime(state.timestamp) {
+            data_value = data_value.with_source_timestamp(&source_timestamp);
+        }
+
+        Ok(data_value)
+    }
+
     fn from_variant(
         variant: &ua::Variant,
         expected: &PointValue,
@@ -172,9 +189,7 @@ impl DataSource for PointDataSource {
             .get(&self.point_id)
             .map_err(Self::map_point_error)?;
 
-        let variant = Self::to_variant(state.value)?;
-        let status = Self::quality_status(state.quality);
-        ctx.set_value(ua::DataValue::new(variant).with_status(&status));
+        ctx.set_value(Self::data_value(&state)?);
 
         Ok(())
     }
@@ -246,8 +261,33 @@ impl PointDataSource {
 #[cfg(test)]
 mod tests {
     use super::{PointDataSource, audit_line};
-    use comm_core::PointQuality;
+    use comm_core::{PointQuality, PointState, PointValue};
     use open62541::ua;
+
+    #[test]
+    fn data_value_carries_source_timestamp_and_status() {
+        let timestamp = std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_700_000_000_123);
+        let state = PointState {
+            id: "Temperature".into(),
+            value: PointValue::Double(25.0),
+            quality: PointQuality::Uncertain,
+            timestamp,
+            revision: 7,
+        };
+
+        let data_value = PointDataSource::data_value(&state).expect("构造 DataValue 失败");
+        let source_timestamp = data_value.source_timestamp().expect("缺少 SourceTimestamp");
+        let expected = i128::try_from(
+            timestamp
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("时间早于 epoch")
+                .as_nanos(),
+        )
+        .expect("纳秒超出 i128");
+
+        assert_eq!(source_timestamp.as_unix_timestamp_nanos(), expected);
+        assert_eq!(data_value.status(), Some(ua::StatusCode::UNCERTAIN));
+    }
 
     #[test]
     fn quality_maps_to_ua_status_code() {

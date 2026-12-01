@@ -1,0 +1,227 @@
+# OPC UA 能力补全计划（v2）
+
+> 状态：执行中（P0-A）
+> 进度：P0-1（SourceTimestamp）、P0-3（统一浏览深度）已完成（2026-12-01，未提交）
+> 验证：`cargo test -p comm-opcua -p comm-tui` 81 + 47 passed；`cargo check/clippy --workspace --all-targets` 干净；TUI pty 实测 Details 显示 `Source: 8.0s ago`
+> 依据：`docs/成熟度与演进路线.md` + 2026-12-01 对 `crates/comm-opcua`、open62541 源码与绑定 API 的逐项核对
+> v2 修订：按评审意见拆分 P0、补死区语义、安全迁移清单、Methods 契约、事件队列策略、History 线程约束
+
+## 1. 现状判定
+
+当前项目是 **“OPC UA 数据访问（DA）子集”的完整实现**，不是全服务集实现：
+
+- 已通：SecureChannel / Session / Read / Write / Browse / Subscription / GetEndpoints / LDS / mDNS / 重连 / 点位 ACL / 审计
+- 未通：Methods、Events、History、PubSub、运行时 NodeManagement、复杂类型、TransferSubscriptions、GDS
+- 半通：类型系统（Struct 摊平为 Object）、订阅过滤（无 deadband）、View（open62541 不支持 viewId 过滤）、安全（无 ECC / X509 用户令牌）
+
+成熟度自评 60%–70%，与代码核对一致。补全按“先正确性、再业务能力、最后交付级”推进。
+
+## 2. 范围
+
+| 阶段 | 主题 | 目标 |
+| --- | --- | --- |
+| P0-A | 正确性与一致性 | P0-1/2/3/4/7，不改变现有默认连通性，随时可回归 |
+| P0-B | 安全默认收紧 | P0-5/6，会改变默认行为，单独一批做迁移与回归 |
+| P1 | Methods 命令下发 | 支持客户端调用服务端方法（带权限与审计） |
+| P2 | Events 报警 | 服务端事件源 + 客户端事件订阅 + TUI 事件流 |
+| P3 | History 趋势 | 历史数据读取（依赖外部存储，先做方案验证） |
+| P4 | 交付级能力 | TransferSubscriptions / GDS / ECC，观察项，不排期 |
+
+### 不做（本期）
+
+- PubSub：无业务驱动，库虽编译开启但配置面与测试成本高
+- 服务端冗余（Redundancy）：超出单机 lab 定位
+- 完整信息模型建模（ObjectType / VariableType / 自定义 DataType）：等真实设备模型需求
+- GDS 服务端：open62541 不提供，需外部 PKI，单独立项
+
+## 3. P0-A：正确性与一致性（约 1 周）
+
+> 原则：不改默认连通性、不改安全默认值，现有联调链路保持可用。
+
+### P0-1 补 SourceTimestamp
+
+- 现状：`crates/comm-opcua/src/data_source.rs:177` 只 `with_status`，`PointState.timestamp` 没有传给客户端
+- 改动：
+  - `common/conversion.rs` 增加 `systemtime_to_ua_datetime`（Unix epoch → 100ns ticks）
+  - `PointDataSource::read` 改为 `DataValue::new(variant).with_status(&status).with_source_timestamp(&ts)`
+  - 客户端链路已解析 `source_time`，TUI Details 增加“源时间”一行（缺失显示 `-`）
+- 验收：
+  - 单测：读回 DataValue 的 `source_timestamp` 等于 `PointStore` 中的 `timestamp`
+  - 集成：asyncua 读取断言 SourceTimestamp 非空且随模拟更新推进
+  - TUI：模拟更新后 Details 显示源时间
+
+### P0-2 订阅死区（DataChangeFilter）
+
+- 现状：`client/subscription.rs` 的 `SubscriptionOptions` 无过滤项，值抖动即上报
+- 语义（评审补充）：
+  - **只对数值型生效**：Int32 / Int64 / Double（数组本期不挂）
+  - `DataChangeTrigger = StatusValue`：数值变化小于死区被抑制，**状态码变化（Good → Uncertain/Bad）不受死区抑制，必须立即上报**
+  - Boolean / String 等非数值点位跳过 filter，行为与现状一致，启动时记一次 debug 日志
+  - Percent 死区依赖 EURange，本期不做，只支持 Absolute
+- 边界：**仅客户端订阅侧**；服务端采样仍按 `sampling_interval`，不做服务端死区。配置项写在 `config/client.toml` 的订阅段，作用到该连接的所有数值型监控项
+- 实现：`MonitoredItemCreateRequestBuilder::filter()` 已可用；但 `ua::DataChangeFilter` 绑定没有字段构造器，需要通过 `DataType::as_mut`（或 sys 层）写 `trigger` / `deadbandType` / `deadbandValue`。这部分受控 unsafe 集中封装在一个函数里，加注释与单测
+- 验收：
+  - 抖动幅度 0.1、死区 1.0、发布周期 500ms → 10 秒内除首个值外 **0 次**更新
+  - 模拟质量置 Bad → 下一次发布立即上报（不被死区吞掉）
+  - Boolean / String 点位配置 deadband 不报错、不挂过滤器
+  - 单测覆盖 filter 字段值（trigger=StatusValue、deadbandType=Absolute）
+
+### P0-3 统一浏览深度
+
+- 现状：发现用 10 层（`client/browse.rs:34`），TUI 树用 5 层（`comm-tui/src/runtime.rs:59`），深层点位“能订阅、树里看不到”
+- 改动：抽 `MAX_BROWSE_DEPTH`（默认 10）到 `comm-opcua::client`，两处共用；TUI 超深节点显示 `…` 提示
+- 验收：构造 8 层点位，TUI 可见、可勾选、可订阅
+
+### P0-4 匿名访问分支收口
+
+- 现状：`authorization.rs:465-470`，`session_context` 为空返回 `FULL_ACCESS`；当前 `allowAnonymous=false` 走不到，但属于危险默认
+- 改动：返回 0，并补注释说明“匿名会话不应获得任何点位权限”
+- 验收：单测直接调用回调，null 上下文返回 0；现有登录测试不回归
+
+### P0-7 注入 applicationUri
+
+- 现状：`security.rs:112` 仍是 `urn:open62541.unconfigured.application`，配置项存在但没进 Server 配置，影响 LDS/GDS 识别
+- 改动：`ServerBuilder` 安全分支传入 `OpcuaConfig.application_uri`
+- 迁移（评审补充）：测试证书 SAN 要同步改
+  - `apps/opcua-server/tests/reconnect.rs` 的 `make_certificate(..., "urn:open62541.unconfigured.application")` 只含默认 URI，注入后会因证书 URI 不匹配失败（`BadCertificateUriInvalid`），需改为 `urn:dtsp:opcua:server`
+  - `scripts/gen-dev-certs.sh` 已同时包含默认 URI 与 `urn:dtsp:opcua:server`，无需改
+- 验收：`GetEndpoints` / `FindServers` 返回配置值；LDS 注册信息随之变化；安全重连测试全绿
+
+## 4. P0-B：安全默认收紧（约 2–3 天 + 回归）
+
+> 与 P0-A 分开提交，先改测试夹具与示例配置，再收紧默认值，避免回归测试大面积卡住。
+
+### P0-5 只暴露加密端点
+
+- 现状：`builder.rs:40` 用 `default_with_security_policies`，open62541 默认策略集含 `SecurityPolicy#None`，配了 Basic256Sha256 也会开 None 端点
+- 改动：
+  - 安全模式下改用 `Server::default_with_secure_security_policies`（open62541-rs 已提供）
+  - 增加配置开关 `allow_none_endpoint`（默认 false）：为 true 时保留旧路径，供本地调试
+- 迁移：
+  - `config/server.toml` 注释更新，明确“默认只开加密端点”
+  - 新增 GetEndpoints 断言：安全模式下列表不含 None
+  - 检查依赖 None 端点的测试：现有 None 用例走的是 `security_policy = "None"` 明文模式，不受影响；安全用例需确认客户端只协商 Basic256Sha256
+- 验收：
+  - `GetEndpoints` 无 None 策略
+  - asyncua 以 None 策略连接安全端口被拒
+  - 加密连接、订阅、重连回归通过
+
+### P0-6 安全模式必须配用户
+
+- 现状：`authorization.rs:66-76`，`security.users` 为空时不安装访问控制，open62541 默认允许匿名全权限；与 None 端点叠加等于“配了证书但没配认证”
+- 改动：`security_policy != None` 且无用户时启动失败，报配置错误；同步更新 `config/server.toml` 注释与 `docs/安全配置与多实例.md`
+- 迁移（评审补充）：
+  - 单测 `security.rs` 的 `secure_requires_certificate_and_non_none_mode` 目前断言“有证书、无用户”也能通过，需要改为断言失败
+  - `apps/opcua-server/tests/reconnect.rs` 的 `prepare_secure_config` 已带 users，不受影响
+  - 仓库内示例配置只有 `config/server.toml` 的安全段，已带 users，无需改数据，只改注释
+- 验收：空用户 + 安全策略启动失败且错误信息明确；带 users 的示例启动通过；现有安全测试全绿
+
+## 5. P1：Methods 命令下发（约 1.5 周）
+
+### 5.1 契约（先冻结再写代码）
+
+- 配置：`[[methods]]`，字段 `id`、`display_name`、`parent`（对象路径）、`role`（可调用角色）、`input_args` / `output_args`
+- 参数类型（v1）：`Boolean`、`Int32`、`UInt32`、`Int64`、`Double`、`String`；数组与结构体本期不支持
+- 执行模型：
+  - `MethodCallback` 在 open62541 服务线程同步执行，**回调内禁止 await、禁止持有 tokio 锁、禁止长阻塞**
+  - v1 只允许 < 50ms 的短动作（如置位、复位计数）；长任务改为“投递到核心任务 + 状态点位回传”，不在回调里等结果
+  - 服务端回调超过 100ms 记 warning（含方法名与耗时）
+- 超时与幂等：
+  - 客户端 `call_timeout` 默认 5s，超时返回业务错误，不自动重试
+  - 配置 `idempotent` 标记；非幂等方法在 TUI 调用时二次确认（`c` 后 `y`），协议层不做强制
+- 错误码映射：参数缺失 `BadArgumentsMissing`、类型不符 `BadTypeMismatch`、越界 `BadOutOfRange`、无权限 `BadUserAccessDenied`、内部错误 `BadInternalError`
+- 审计：新增 `[MethodAudit] ts=… user=… role=… session=… method=… args=… result=accepted|rejected error=…`
+
+### 5.2 实现
+
+- 服务端：`Server::add_method_node` 注册；回调内参数校验 → 调用 `PointStore` 写入或内置动作；复用点位 ACL
+- 客户端：`client/call.rs` 封装 `AsyncClient::call_method`，参数编解码、超时、错误码转业务错误
+- TUI：Method 节点标记 `m`，`c` 调用选中方法，参数逗号分隔，结果进 Events/日志面板
+
+### 5.3 验收
+
+- 单测：参数个数/类型错误返回预期状态码
+- 集成：asyncua 调用成功；viewer 角色调用被拒；审计行落盘
+- 回归：现有读写/订阅不受影响
+
+## 6. P2：Events 报警（约 1.5 周）
+
+- 服务端：
+  - 设备对象设置 `EventNotifier`，注册 `BaseEventType`（或自定义子类型）
+  - 模拟/阈值模块触发 `Server::create_event`（如 Speed 超限 → severity 500）
+- 客户端：
+  - `client/events.rs`：EventFilter 选择 `EventId / EventType / Severity / Time / Message / SourceName`，severity 下限走 WhereClause
+  - 重连后重建事件订阅
+- TUI：
+  - Events 面板改为真正的 UA 事件流；本地运行日志保留为第二个 tab
+  - **队列策略**：有界队列 1024，满时丢最旧、`dropped` 计数并在状态栏提示；渲染侧按帧合并，避免高频事件刷爆
+- 风险缓冲：EventFilter 的 SimpleAttributeOperand 路径匹配在绑定层比普通订阅更容易踩坑，预留 1–2 天调试；先做最小可用字段集，再扩
+- 验收：
+  - 触发事件 → asyncua 收到且字段齐全
+  - severity 过滤生效
+  - 断线重连后事件订阅恢复
+  - 事件风暴（1000 条/秒）下 TUI 不卡死，dropped 计数可见
+
+## 7. P3：History 趋势（先 2 人日 spike）
+
+- 现状：open62541-rs 没有 `historyDatabase` 绑定，`Service_HistoryRead` 在无后端时直接 `BadNotSupported`
+- 方案 A（推荐）：外部时序存储（SQLite 起步，量大换 Timescale）+ 通过 `open62541-sys` 注册原生 `UA_HistoryDatabase` 回调
+- 方案 B：仅客户端本地缓存历史，不实现服务端 History（第三方客户端不可用，不满足“完整”目标）
+- 线程约束（评审补充）：
+  - 回调运行在 open62541 服务线程，**不能跨 await 持锁**，不能把 tokio 异步查询直接塞进回调
+  - 读路径从同步快照/环形缓冲或带 `busy_timeout` 的 SQLite 短查询取数，单次查询设上限（如 1000 条）
+  - 写路径通过 `std::sync::mpsc` 投递给采集任务，回调只做内存追加
+  - spike 必须测：p99 回调耗时、并发读写下无死锁、服务端停机时回调不悬挂
+- spike 产出：最小 `HistoryRead` raw 返回 N 条，评估 sys 层 unsafe 范围与测试成本
+- 验收（若立项）：`HistoryRead` raw 返回正确条数与时间范围；聚合读取（Avg）作为可选二期
+
+## 8. P4：交付级观察项
+
+| 项 | 说明 | 触发条件 |
+| --- | --- | --- |
+| TransferSubscriptions | 客户端重连不丢订阅，需会话恢复 | 有长稳/无中断要求时 |
+| GDS | 证书颁发、信任列表更新 | 对外多客户交付时 |
+| ECC 安全策略 | 需换 OpenSSL 后端，影响打包 | 客户强制 ECC 时 |
+| 运行时 NodeManagement | 在线增删点位，替代重建式热重载 | 点位频繁变更场景 |
+
+## 9. 里程碑
+
+| 里程碑 | 内容 | 周期 |
+| --- | --- | --- |
+| M1a | P0-A（P0-1/2/3/4/7）+ 全量回归 | 约 1 周 |
+| M1b | P0-B（P0-5/6）+ 夹具迁移 + 回归 | +2–3 天 |
+| M1.5 | 契约冻结：`[[methods]]` / 事件阈值配置 / 错误码表评审 | 0.5 天 |
+| M2 | P1 Methods + 文档/示例 | +1.5 周 |
+| M3 | P2 Events + TUI 事件面板 | +1.5 周 |
+| M4 | P3 History spike（立项另定） | 2 人日 |
+
+## 10. 测试与验收策略
+
+- 每项改动：单测 + 集成测试（Python asyncua 双向）+ TUI pty 冒烟
+- P0-A 不改默认连通性，任何时点都能跑全量回归
+- P0-B 先迁移夹具与示例，再改默认值；回归前先跑 `reconnect` 与安全相关用例
+- 回归基线：`cargo test --workspace`、`cargo clippy --workspace --all-targets`、现有 14 个集成测试全绿
+- 手工验收：UaExpert 连接（加密 / None 各一次）、浏览、读写、订阅、方法调用、事件订阅
+- 文档同步：`docs/成熟度与演进路线.md` 能力表、`docs/安全配置与多实例.md`、`docs/点位配置说明.md`
+
+## 11. 风险与回滚
+
+| 风险 | 影响 | 对策 |
+| --- | --- | --- |
+| 关闭 None 端点 | 现有调试客户端连不上 | `allow_none_endpoint` 开关 + 迁移说明 |
+| P0-7 证书 URI 不匹配 | 安全测试与旧证书连接失败 | 测试证书 SAN 同步改；文档注明重建证书 |
+| P0-2 构造过滤器走 unsafe | 字段写错导致行为异常 | 集中封装 + 字段单测 + 状态跳变用例 |
+| SourceTimestamp 改变 TUI 显示 | 详情布局变化 | 缺失时显示 `-`，不阻塞 |
+| Methods 引入写路径 | 权限/审计漏洞 | 复用点位 ACL，默认不配置任何 method |
+| 方法回调阻塞服务线程 | 整个 Server 卡死 | 只允许短动作，超时告警，长任务走异步+状态点 |
+| History 走 sys 层 | unsafe 与维护成本、死锁 | 先 spike，线程约束写入设计，不达标就砍 |
+| 事件风暴 | TUI/带宽压力 | severity 下限 + 有界队列 + dropped 计数 |
+
+## 12. 待确认
+
+1. 是否接受 P0-A / P0-B 两批推进（先不破坏连通性，再收紧安全默认）？
+2. P1 / P2 的优先级：命令下发和报警，哪个有真实业务在等？
+3. Methods v1 是否只需要短动作；有没有“长任务 + 状态点位”的真实需求？
+4. History 是否已有外部时序库选型（SQLite / Timescale / 其他）？
+
+确认后从 P0-1 开始，按文件分批改，不提交 git。

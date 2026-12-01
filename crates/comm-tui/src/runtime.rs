@@ -1,6 +1,6 @@
 use crate::{
     input::{Command, handle_key},
-    state::{App, Device, DeviceSource, LiveValue, ServerMetrics},
+    state::{App, BrowseRoot, Device, DeviceSource, Entry, LiveValue, ServerMetrics},
     terminal::TerminalGuard,
     tree::flatten,
     view::draw,
@@ -11,9 +11,9 @@ use comm_opcua::{
     DiscoveryConfig, DiscoveryScanConfig, EXTERNAL_WRITES_NODE_ID, POINT_COUNT_NODE_ID,
     SIMULATION_UPDATES_NODE_ID, UPTIME_NODE_ID, WRITE_REJECTS_NODE_ID,
     client_api::{
-        PointUpdate, ScanReport, SubscriptionOptions, SubscriptionSession, browse_objects,
-        browse_tree, connect_with_discovery, read_typed_value, read_values, resolve_namespace,
-        scan_lan, scan_target_cidr, unavailable_updates, write_typed_value,
+        MAX_BROWSE_DEPTH, PointUpdate, ScanReport, SubscriptionOptions, SubscriptionSession,
+        browse_objects, browse_tree, connect_with_discovery, read_typed_value, read_values,
+        resolve_namespace, scan_lan, scan_target_cidr, unavailable_updates, write_typed_value,
     },
     reliability::{ConnectionStateMachine, ReliabilitySettings, RetryPolicy},
     security::SecuritySettings,
@@ -47,11 +47,31 @@ fn handle_disconnect(app: &mut App, points: &[(String, ua::NodeId)], reason: imp
     for update in unavailable_updates(points) {
         app.values.insert(
             update.point_id.clone(),
-            LiveValue::new(update.value, update.quality),
+            LiveValue::new(update.value, update.quality).with_source_time(update.source_time),
         );
     }
     app.subscription = None;
     app.log(format!("{reason}; subscribed points set to Bad"));
+}
+
+/// 按浏览根抓一棵树并扁平成展示条目；View 节点与普通对象走同一路径。
+async fn browse_entries(client: &AsyncClient, ns: u16, root: &BrowseRoot) -> Result<Vec<Entry>> {
+    let tree = browse_tree(client, root.node_id(ns), ns, MAX_BROWSE_DEPTH).await?;
+    let mut entries = Vec::new();
+    flatten(&tree, 0, ns, "", &mut entries);
+    Ok(entries)
+}
+
+/// 按键触发的换根：超时也算失败，保持原树不动。
+async fn browse_into(
+    client: &AsyncClient,
+    ns: u16,
+    root: &BrowseRoot,
+    timeout_duration: Duration,
+) -> Result<Vec<Entry>> {
+    tokio::time::timeout(timeout_duration, browse_entries(client, ns, root))
+        .await
+        .map_err(|_| anyhow::anyhow!("browse timeout after {timeout_duration:?}"))?
 }
 
 async fn connect(
@@ -61,9 +81,23 @@ async fn connect(
 ) -> Result<(Vec<(String, ua::NodeId)>, u16)> {
     let ns = resolve_namespace(client, namespace).await?;
     let discovered = browse_objects(client, ns).await?;
-    let tree = browse_tree(client, ua::NodeId::numeric(0, 85), ns, 5).await?;
-    let mut entries = Vec::new();
-    flatten(&tree, 0, ns, "", &mut entries);
+    // 起始根可配（默认 Objects，可设 Views 或某个 View 节点），订阅发现仍固定走 Objects。
+    // 根节点在目标 Server 上不存在时退回 Objects，避免配置笔误导致会话反复重连。
+    let entries = match browse_entries(client, ns, &app.browse_root).await {
+        Ok(entries) => entries,
+        Err(error) => {
+            if app.browse_root == BrowseRoot::Standard(85) {
+                return Err(error);
+            }
+            app.log(format!(
+                "Browse root {} failed: {error:#}; falling back to Objects",
+                app.browse_root.label()
+            ));
+            app.browse_root = BrowseRoot::Standard(85);
+            app.browse_root_history.clear();
+            browse_entries(client, ns, &app.browse_root).await?
+        }
+    };
     // 保留 Browse 全量树，分组视图切换/重连时从这里重建。
     app.browse_entries = entries.clone();
     app.entries = entries;
@@ -79,6 +113,11 @@ async fn connect(
     ));
     let mut points: Vec<_> = discovered.into_iter().collect();
     points.sort_by(|a, b| a.0.cmp(&b.0));
+    // 换根后树内路径会变短，实时值要靠 NodeId 反查订阅路径。
+    app.point_names = points
+        .iter()
+        .map(|(name, node_id)| (node_id.clone(), name.clone()))
+        .collect();
     Ok((points, ns))
 }
 
@@ -296,6 +335,41 @@ async fn session(
                                 Err(_) => app.log(format!("Write {name} timed out; result may be unknown")),
                             }
                         }
+                        Command::BrowseRoot(root) => {
+                            let label = root.label();
+                            match browse_into(client, ns, &root, settings.heartbeat_timeout).await {
+                                Ok(entries) => {
+                                    let count = entries.len();
+                                    app.push_browse_root(root, entries);
+                                    app.log(format!("Browse root: {label} ({count} node(s))"));
+                                }
+                                Err(error) => app.log(format!(
+                                    "Browse root {label} failed: {error:#}; staying on {}",
+                                    app.browse_root.label()
+                                )),
+                            }
+                        }
+                        Command::BrowseRootBack => {
+                            // 先取栈顶再浏览：失败时保留历史，避免回退路径被吃掉。
+                            match app.browse_root_history.last().cloned() {
+                                Some(previous) => {
+                                    let label = previous.label();
+                                    match browse_into(client, ns, &previous, settings.heartbeat_timeout).await {
+                                        Ok(entries) => {
+                                            app.browse_root_history.pop();
+                                            let count = entries.len();
+                                            app.replace_browse_root(previous, entries);
+                                            app.log(format!("Browse root back: {label} ({count} node(s))"));
+                                        }
+                                        Err(error) => app.log(format!(
+                                            "Browse root back to {label} failed: {error:#}; staying on {}",
+                                            app.browse_root.label()
+                                        )),
+                                    }
+                                }
+                                None => app.log("No previous browse root"),
+                            }
+                        }
                     }
                 }
                 if app.quit {
@@ -324,8 +398,11 @@ async fn session(
                     Some(update) => {
                         let no_value = update.value.is_none();
                         let quality = update.quality;
-                        app.values
-                            .insert(update.point_id.clone(), crate::state::LiveValue::new(update.value, quality));
+                        app.values.insert(
+                            update.point_id.clone(),
+                            crate::state::LiveValue::new(update.value, quality)
+                                .with_source_time(update.source_time),
+                        );
                         if no_value {
                             app.log(format!("{point} has no value; quality={quality:?}", point = update.point_id));
                         }

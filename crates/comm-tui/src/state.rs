@@ -4,7 +4,7 @@ use open62541::ua;
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 /// Server TUI 中其他 Server 实例的汇总状态；Client TUI 保持为空。
@@ -26,6 +26,79 @@ pub struct Entry {
     pub writable: bool,
     /// 由 Browse 读到的点位元数据；缺省表示服务端没有暴露。
     pub metadata: comm_opcua::client_api::PointMetadata,
+}
+
+/// 节点树的浏览根：默认 Objects 文件夹，可切到 Views 文件夹或任意已浏览节点（含 View）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BrowseRoot {
+    /// ns=0 的标准节点，如 Root(84)、Objects(85)、Types(86)、Views(87)。
+    Standard(u32),
+    /// 本连接命名空间里的字符串 NodeId（如 View 节点 `ProcessView`），连接后按 ns 索引解析。
+    Local(String),
+    /// 已经解析好的 NodeId（选中节点设为根时使用）。
+    Node { node_id: ua::NodeId, label: String },
+}
+
+impl BrowseRoot {
+    /// 面板标题显示用的名字；未单独命名的标准节点显示为 `i=<id>`。
+    #[must_use]
+    pub fn label(&self) -> String {
+        match self {
+            Self::Standard(id) => match id {
+                84 => "Root".into(),
+                85 => "Objects".into(),
+                86 => "Types".into(),
+                87 => "Views".into(),
+                other => format!("i={other}"),
+            },
+            Self::Local(name) => name.clone(),
+            Self::Node { label, .. } => label.clone(),
+        }
+    }
+
+    /// 解析成当前连接可用的 NodeId；`Local` 需要连接后才知道 ns 索引。
+    #[must_use]
+    pub fn node_id(&self, ns: u16) -> ua::NodeId {
+        match self {
+            Self::Standard(id) => ua::NodeId::numeric(0, *id),
+            Self::Local(name) => ua::NodeId::string(ns, name),
+            Self::Node { node_id, .. } => node_id.clone(),
+        }
+    }
+}
+
+/// 解析命令行 `--root` 取值：`objects` / `views` / `types` / `root`、`i=<n>`、`<n>`、`s=<名称>`。
+pub fn parse_browse_root(text: &str) -> Result<BrowseRoot, String> {
+    let text = text.trim();
+    let lower = text.to_ascii_lowercase();
+    let standard = match lower.as_str() {
+        "root" => Some(84),
+        "objects" => Some(85),
+        "types" => Some(86),
+        "views" => Some(87),
+        _ => None,
+    };
+    if let Some(id) = standard {
+        return Ok(BrowseRoot::Standard(id));
+    }
+    if let Some(id) = lower.strip_prefix("i=") {
+        return id
+            .parse()
+            .map(BrowseRoot::Standard)
+            .map_err(|_| format!("无法解析 NodeId 数字: {text}"));
+    }
+    if let Ok(id) = lower.parse::<u32>() {
+        return Ok(BrowseRoot::Standard(id));
+    }
+    if let Some(name) = text.strip_prefix("s=") {
+        if name.is_empty() {
+            return Err("--root s= 后缺少 NodeId 名称".into());
+        }
+        return Ok(BrowseRoot::Local(name.to_owned()));
+    }
+    Err(format!(
+        "无法识别 --root 取值: {text}（可用 objects / views / types / root / i=<n> / s=<名称>）"
+    ))
 }
 
 /// 底部输入行当前模式：过滤输入、写入值输入、手动加设备或新建分组。
@@ -94,6 +167,8 @@ pub struct LiveValue {
     pub value: Option<String>,
     pub quality: PointQuality,
     pub updated_at: Instant,
+    /// 服务端数据源时间戳（采集侧写入时刻）；读取/本地更新缺失时为 None。
+    pub source_time: Option<SystemTime>,
 }
 
 /// 服务端通过诊断对象暴露的内部指标；外部 Server 未暴露时为 None。
@@ -117,7 +192,14 @@ impl LiveValue {
             value,
             quality,
             updated_at: Instant::now(),
+            source_time: None,
         }
+    }
+
+    /// 附加服务端数据源时间戳；链路上没有时间戳时保持 None。
+    pub fn with_source_time(mut self, source_time: Option<SystemTime>) -> Self {
+        self.source_time = source_time;
+        self
     }
 
     /// 按新鲜度策略判定；陈旧值对外应按 Uncertain 展示。
@@ -156,6 +238,12 @@ pub struct App {
     pub entries: Vec<Entry>,
     /// Browse 得到的完整节点树；分组视图切换时从这里重建。
     pub browse_entries: Vec<Entry>,
+    /// 节点树当前浏览根（`o` 换根、`Backspace` 回退）。
+    pub browse_root: BrowseRoot,
+    /// 浏览根历史，栈顶是上一个根。
+    pub browse_root_history: Vec<BrowseRoot>,
+    /// 点位 NodeId → 订阅路径名；换根后树内名字变短，用它把实时值对上号。
+    pub point_names: HashMap<ua::NodeId, String>,
     /// 节点树是否按分组显示（应用分组后自动开启）。
     pub group_view: bool,
     /// 当前过滤条件下可见 entry 的下标；`selected` 指向这个数组。
@@ -219,6 +307,9 @@ impl App {
             freshness: FreshnessPolicy::DEFAULT,
             entries: vec![],
             browse_entries: vec![],
+            browse_root: BrowseRoot::Standard(85),
+            browse_root_history: Vec::new(),
+            point_names: HashMap::new(),
             group_view: false,
             visible: vec![],
             collapsed: HashSet::new(),
@@ -260,6 +351,39 @@ impl App {
     /// 是否有任一发现任务在跑（面板高度/状态行共用）。
     pub fn discovery_running(&self) -> bool {
         self.scan_running || self.mdns_running || self.lds_running
+    }
+
+    /// 订阅/展示用的点位路径名。
+    ///
+    /// 当前树的名字随浏览根变化（`Process.Motor.Speed` 换根后只剩 `Speed`），
+    /// 所以优先按 NodeId 反查连接时发现的路径；查不到再退回树内名字。
+    #[must_use]
+    pub fn point_name<'a>(&'a self, entry: &'a Entry) -> &'a str {
+        self.point_names
+            .get(&entry.node_id)
+            .map_or(entry.name.as_str(), String::as_str)
+    }
+
+    /// 换根并记录历史（`o` 把选中节点设为浏览根）。
+    pub fn push_browse_root(&mut self, root: BrowseRoot, entries: Vec<Entry>) {
+        if self.browse_root != root {
+            self.browse_root_history.push(self.browse_root.clone());
+        }
+        self.replace_browse_root(root, entries);
+    }
+
+    /// 直接落位浏览根，不写历史（`Backspace` 回退时用）。
+    ///
+    /// 换根后就离开了原树的层级和分组，折叠状态与分组视图都要重置；
+    /// 订阅不受影响，点位发现仍按 Objects 下的全量树进行。
+    pub fn replace_browse_root(&mut self, root: BrowseRoot, entries: Vec<Entry>) {
+        self.browse_root = root;
+        self.browse_entries = entries.clone();
+        self.entries = entries;
+        self.group_view = false;
+        self.collapsed.clear();
+        self.selected = 0;
+        self.refresh_visible();
     }
 
     /// 按分组重建节点树：每个启用分组变成顶层 `[组名]`，下面只挂组内点位。
@@ -539,6 +663,15 @@ mod tests {
     }
 
     #[test]
+    fn live_value_keeps_source_time() {
+        let source_time = SystemTime::now();
+        let value = LiveValue::new(Some("25.000".into()), PointQuality::Good)
+            .with_source_time(Some(source_time));
+
+        assert_eq!(value.source_time, Some(source_time));
+    }
+
+    #[test]
     fn stale_policy_degrades_quality_and_disconnect_marks_bad() {
         let policy = FreshnessPolicy::DEFAULT;
         let now = Instant::now();
@@ -750,5 +883,80 @@ mod tests {
         app.filter = None;
         app.refresh_visible();
         assert_eq!(app.visible.len(), 3);
+    }
+
+    #[test]
+    fn browse_root_parses_cli_forms() {
+        assert_eq!(parse_browse_root("objects"), Ok(BrowseRoot::Standard(85)));
+        assert_eq!(parse_browse_root(" Views "), Ok(BrowseRoot::Standard(87)));
+        assert_eq!(parse_browse_root("i=87"), Ok(BrowseRoot::Standard(87)));
+        assert_eq!(parse_browse_root("87"), Ok(BrowseRoot::Standard(87)));
+        assert_eq!(
+            parse_browse_root("s=ProcessView"),
+            Ok(BrowseRoot::Local("ProcessView".into()))
+        );
+        assert!(parse_browse_root("s=").is_err());
+        assert!(parse_browse_root("not-a-root").is_err());
+    }
+
+    #[test]
+    fn browse_root_resolves_local_ids_against_namespace() {
+        let root = BrowseRoot::Local("ProcessView".into());
+        assert_eq!(root.node_id(2), ua::NodeId::string(2, "ProcessView"));
+        assert_eq!(
+            BrowseRoot::Standard(87).node_id(2),
+            ua::NodeId::numeric(0, 87)
+        );
+        assert_eq!(BrowseRoot::Standard(85).label(), "Objects");
+        assert_eq!(BrowseRoot::Standard(1234).label(), "i=1234");
+    }
+
+    #[test]
+    fn browse_root_switch_records_history_and_resets_tree_state() {
+        let mut app = app_with(&["Process.Temperature"]);
+        app.collapsed.insert(0);
+        app.group_view = true;
+        app.selected = 0;
+
+        let root = BrowseRoot::Node {
+            node_id: ua::NodeId::string(2, "ProcessView"),
+            label: "ProcessView".into(),
+        };
+        app.push_browse_root(root.clone(), Vec::new());
+
+        assert_eq!(app.browse_root, root);
+        assert_eq!(app.browse_root_history, vec![BrowseRoot::Standard(85)]);
+        assert!(!app.group_view);
+        assert!(app.collapsed.is_empty());
+        assert!(app.entries.is_empty());
+
+        // 回退：历史弹出，根落位，不再重复记录。
+        let previous = app.browse_root_history.pop().unwrap();
+        app.replace_browse_root(previous, Vec::new());
+        assert_eq!(app.browse_root, BrowseRoot::Standard(85));
+        assert!(app.browse_root_history.is_empty());
+    }
+
+    #[test]
+    fn point_name_falls_back_to_node_id_mapping_after_reroot() {
+        let mut app = app_with(&["Process.Motor.Speed"]);
+        let node_id = app.entries[0].node_id.clone();
+        app.point_names
+            .insert(node_id, "Process.Motor.Speed".into());
+
+        // 换根后树内只剩短名，实时值仍要按 NodeId 对上原路径。
+        app.entries[0].name = "Speed".into();
+        assert_eq!(app.point_name(&app.entries[0]), "Process.Motor.Speed");
+
+        // 没有 NodeId 映射的节点（对象、视图等）退回树内名字。
+        app.entries.push(Entry {
+            name: "Motor".into(),
+            depth: 0,
+            node_id: ua::NodeId::string(1, "Motor"),
+            data_type: "Object".into(),
+            writable: false,
+            metadata: Default::default(),
+        });
+        assert_eq!(app.point_name(&app.entries[1]), "Motor");
     }
 }

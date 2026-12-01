@@ -11,7 +11,7 @@ use comm_opcua::{
 use comm_tui::{
     input::spawn_keyboard,
     runtime::{is_noisy_server_log, run},
-    state::{App, ServerSummary},
+    state::{App, BrowseRoot, ServerSummary, parse_browse_root},
     terminal::TerminalGuard,
 };
 use std::{
@@ -113,10 +113,12 @@ fn launch_server(
         log_rx,
     ))
 }
-/// 解析 `--server <id>` / `--server=<id>` 与 `--source <simulation|static>`。
-/// `--server` 只决定监控目标；`--source` 原样透传给 opcua-server 子进程。
-fn parse_args() -> Result<(Option<String>, Vec<String>)> {
+/// 解析 `--server <id>` / `--server=<id>`、`--root <取值>` 与 `--source <simulation|static>`。
+/// `--server` 只决定监控目标；`--source` 原样透传给 opcua-server 子进程；
+/// `--root` 决定节点树的浏览根（默认 objects，可设 views 或某个 View 节点）。
+fn parse_args() -> Result<(Option<String>, Option<BrowseRoot>, Vec<String>)> {
     let mut server_id = None;
+    let mut root = None;
     let mut source_args = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -124,9 +126,17 @@ fn parse_args() -> Result<(Option<String>, Vec<String>)> {
             server_id = Some(id.to_owned());
             continue;
         }
+        if let Some(value) = arg.strip_prefix("--root=") {
+            root = Some(parse_browse_root(value).map_err(anyhow::Error::msg)?);
+            continue;
+        }
         match arg.as_str() {
             "--server" => {
                 server_id = Some(args.next().context("--server 缺少连接 ID")?);
+            }
+            "--root" => {
+                let value = args.next().context("--root 缺选取值")?;
+                root = Some(parse_browse_root(&value).map_err(anyhow::Error::msg)?);
             }
             "--source" => {
                 let kind = args
@@ -135,11 +145,11 @@ fn parse_args() -> Result<(Option<String>, Vec<String>)> {
                 source_args = vec!["--source".to_owned(), kind];
             }
             other => anyhow::bail!(
-                "未知参数: {other}（可用: --server <id> / --source <simulation|static>）"
+                "未知参数: {other}（可用: --server <id> / --root <objects|views|i=<n>|s=<名称>> / --source <simulation|static>）"
             ),
         }
     }
-    Ok((server_id, source_args))
+    Ok((server_id, root, source_args))
 }
 
 /// 监控客户端复用服务端配置：多用户模式下取 admin（优先）或第一个用户登录，
@@ -213,7 +223,7 @@ fn apply_peer_event(summaries: &Mutex<Vec<ServerSummary>>, event: ConnectionEven
 fn main() -> Result<()> {
     // 监控连接目标与 Server 配置同源，避免两处常量漂移。
     let config = load_config("config/server.toml")?;
-    let (requested, source_args) = parse_args()?;
+    let (requested, browse_root, source_args) = parse_args()?;
     let (connection_id, opcua) = match requested.as_deref() {
         Some(id) => (
             id,
@@ -270,6 +280,10 @@ fn main() -> Result<()> {
     let mut app = App::new();
     // 绿色只在出现外部客户端时显示；仅自身监控连接时为黄色。
     app.server_monitor = true;
+    if let Some(root) = browse_root {
+        app.log(format!("Browse root: {}", root.label()));
+        app.browse_root = root;
+    }
     if let Ok(mut peers) = app.peer_servers.lock() {
         *peers = summaries;
     }

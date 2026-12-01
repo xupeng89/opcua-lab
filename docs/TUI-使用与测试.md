@@ -56,11 +56,26 @@ cargo run -p opcua-client-tui
 cargo run -p opcua-client-tui -- --connection opcua-client-secondary
 ```
 
+两个 TUI 都支持 `--root` 指定节点树的浏览根（默认 `objects`）：`views` 从标准 Views 文件夹（`i=87`）起浏览，`i=<n>` 指定任意 ns=0 数字 NodeId，`s=<名称>` 指定本命名空间里的字符串 NodeId（例如某个 View 节点）：
+
+```sh
+# 列出 Views 文件夹下的 View 节点
+cargo run -p opcua-client-tui -- --root views
+
+# 直接以某个 View 为根
+cargo run -p opcua-client-tui -- --root s=ProcessView
+
+# 服务端监控端同样支持；--root 只影响节点树，不影响点位发现与订阅
+cargo run -p opcua-server-tui -- --root views
+```
+
+注意：open62541 服务端不支持 Browse 请求里的 `viewId` 过滤（带 viewId 一律返回 `BadViewIdUnknown`），所以「选中 View」的做法是把这个 View 节点本身当浏览根，而不是发带 view 的 Browse 请求。
+
 注意：启动服务端监控端之前，不要再手动跑一个占用 8840/8841 的 `opcua-server`，否则子进程会因端口被占而启动失败。
 
 ## 快捷键
 
-`↑↓` / `j k` 选中节点；`Enter` 或空格折叠/展开选中的对象节点（`▾` 展开、`▸` 折叠）；`Home/End`、`PgUp/PgDn` 跳转；`/` 输入过滤条件（`Enter` 应用、`Esc` 清除）；`r` 读取；`w` 输入写入值，`Enter` 后按 `y` 确认提交，其他键取消；`Esc` 取消输入；`q` 或 `Ctrl-C` 退出。
+`↑↓` / `j k` 选中节点；`Enter` 或空格折叠/展开选中的对象节点（`▾` 展开、`▸` 折叠）；`Home/End`、`PgUp/PgDn` 跳转；`/` 输入过滤条件（`Enter` 应用、`Esc` 清除）；`r` 读取；`w` 输入写入值，`Enter` 后按 `y` 确认提交，其他键取消；`o` 把选中的对象/View 设为浏览根，`Backspace` 回到上一个根（标题里的 `Nodes · <根名>` 显示当前根）；`Esc` 取消输入；`q` 或 `Ctrl-C` 退出。
 
 节点列表与实时值表只渲染选中项附近的一屏（右表跟随选中行滚动），10k 点位下每帧成本与屏幕高度相关，而不是与点位总数相关；过滤生效时标题显示 `匹配数/总数`，并临时忽略折叠以显示全部匹配节点。折叠状态在重连后清空，避免节点下标变化后错位。空闲重绘周期为 500ms，键盘和数据更新仍即时刷新。连接区倒数第二行汇总监控客户端可观测指标：点位数、有值数、Good/Uncertain/Bad 分布、陈旧值、最近更新时间和重连次数。最后一行（Server TUI 且服务端暴露诊断节点时）显示服务端内部指标：运行秒数、业务点位数、仿真更新次数、外部写入成功/拒绝次数。
 

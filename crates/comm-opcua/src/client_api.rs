@@ -5,9 +5,9 @@
 
 pub use crate::client::{
     BatchReadItem, BatchWriteItem, BrowseNode, DiscoveredServer, EndpointInfo, EndpointPreference,
-    PointMetadata, PointUpdate, ResolvedEndpoint, ScanReport, SubscriptionOptions,
-    SubscriptionSession, SubscriptionSnapshot, browse_objects, browse_tree, connect_checked,
-    connect_with_discovery, discover_endpoints, read_access_level, read_data_type,
+    MAX_BROWSE_DEPTH, PointMetadata, PointUpdate, ResolvedEndpoint, ScanReport,
+    SubscriptionOptions, SubscriptionSession, SubscriptionSnapshot, browse_objects, browse_tree,
+    connect_checked, connect_with_discovery, discover_endpoints, read_access_level, read_data_type,
     read_point_metadata, read_typed_value, read_user_access_level, read_value_rank, read_values,
     resolve_endpoint, resolve_namespace, scan_lan, scan_target_cidr, select_endpoint,
     unavailable_updates, write_typed_value, write_values,

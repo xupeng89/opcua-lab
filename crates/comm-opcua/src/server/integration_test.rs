@@ -100,8 +100,12 @@ struct InProcessServer {
 }
 
 fn start_server(store: &PointStore) -> InProcessServer {
+    start_server_with(store, POINTS_TOML)
+}
+
+fn start_server_with(store: &PointStore, points_toml: &str) -> InProcessServer {
     let port = free_port();
-    let points: PointsConfig = toml::from_str(POINTS_TOML).expect("测试点位配置解析失败");
+    let points: PointsConfig = toml::from_str(points_toml).expect("测试点位配置解析失败");
     let opcua = OpcuaConfig {
         endpoint: format!("opc.tcp://127.0.0.1:{port}"),
         application_uri: "urn:dtsp:opcua:server".into(),
@@ -226,6 +230,26 @@ async fn opcua_write_updates_point_store_value_and_revision() {
     assert_eq!(after_first.revision, 1);
     assert_eq!(after_first.quality, PointQuality::Good);
 
+    // Read 回调必须带采集侧 SourceTimestamp（此前只写 value + status）。
+    let data_value = client
+        .read_value(&temperature)
+        .await
+        .expect("读取 DataValue 失败");
+    let source_timestamp = data_value.source_timestamp().expect("缺少 SourceTimestamp");
+    let expected = i128::try_from(
+        after_first
+            .timestamp
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("时间早于 epoch")
+            .as_nanos(),
+    )
+    .expect("纳秒超出 i128");
+    let delta = (source_timestamp.as_unix_timestamp_nanos() - expected).abs();
+    assert!(
+        delta < 1_000_000,
+        "SourceTimestamp 与存储时间偏差过大: {delta}ns"
+    );
+
     // 第二次写入 revision 继续递增。
     write_typed_value(&client, &temperature, "42.5")
         .await
@@ -248,6 +272,52 @@ async fn opcua_write_updates_point_store_value_and_revision() {
         .expect("PointStore 缺少 Temperature");
     assert_eq!(after_reject.value, PointValue::Double(42.5));
     assert_eq!(after_reject.revision, 2);
+
+    let _ = tokio::time::timeout(Duration::from_secs(5), client.disconnect()).await;
+    server.shutdown();
+}
+
+fn nested_points_toml() -> String {
+    let mut toml = String::new();
+    for level in 0..8 {
+        toml.push_str("[[objects]]\n");
+        toml.push_str(&format!("id = \"Level{level}\"\n"));
+        if level > 0 {
+            toml.push_str(&format!("parent = \"Level{}\"\n", level - 1));
+        }
+        toml.push_str(&format!(
+            "browse_name = \"Level{level}\"\ndisplay_name = \"Level {level}\"\n\n"
+        ));
+    }
+    toml.push_str(
+        "[[points]]\nid = \"Deep\"\nparent = \"Level7\"\nbrowse_name = \"Deep\"\n\
+         display_name = \"Deep\"\ndata_type = \"double\"\ninitial_value = 1.0\n\
+         access = \"read_only\"\n",
+    );
+    toml
+}
+
+/// P0-3：发现与 TUI 共用 `MAX_BROWSE_DEPTH`，旧 TUI 的 5 层上限会漏掉深层点位。
+#[tokio::test]
+async fn browse_discovers_point_nested_below_old_tui_limit() {
+    let store = PointStore::new(64);
+    let points_toml = nested_points_toml();
+    let points: PointsConfig = toml::from_str(&points_toml).expect("测试点位配置解析失败");
+    apply_points_store(&store, &points).expect("初始化 PointStore 失败");
+
+    let server = start_server_with(&store, &points_toml);
+    let client = wait_connectable(&server.endpoint()).await;
+    let ns = resolve_namespace(&client, NAMESPACE_URI)
+        .await
+        .expect("解析命名空间失败");
+
+    let discovered = browse_objects(&client, ns).await.expect("浏览失败");
+    let expected = "Level0.Level1.Level2.Level3.Level4.Level5.Level6.Level7.Deep";
+    assert!(
+        discovered.contains_key(expected),
+        "未发现深层点位，已发现: {:?}",
+        discovered.keys()
+    );
 
     let _ = tokio::time::timeout(Duration::from_secs(5), client.disconnect()).await;
     server.shutdown();

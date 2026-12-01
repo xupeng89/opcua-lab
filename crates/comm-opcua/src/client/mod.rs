@@ -25,7 +25,7 @@ pub use attributes::{
     PointMetadata, read_access_level, read_data_type, read_point_metadata, read_user_access_level,
     read_value_rank,
 };
-pub use browse::{BrowseNode, browse_objects, browse_tree};
+pub use browse::{BrowseNode, MAX_BROWSE_DEPTH, browse_objects, browse_tree};
 pub use connection::{connect_checked, connect_with_discovery, resolve_namespace};
 pub use discovery::{
     EndpointInfo, EndpointPreference, ResolvedEndpoint, discover_endpoints, resolve_endpoint,

@@ -1,4 +1,4 @@
-use crate::state::{App, Device, DeviceSource, InputMode, PendingWrite};
+use crate::state::{App, BrowseRoot, Device, DeviceSource, InputMode, PendingWrite};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use open62541::ua;
 use std::time::Duration;
@@ -82,6 +82,10 @@ pub enum Command {
     Switch(String),
     /// 按当前分组选择重建订阅（全量或启用分组并集）。
     ApplyGroups,
+    /// 以选中节点为浏览根重新 Browse（View 节点同样走这条路径）。
+    BrowseRoot(BrowseRoot),
+    /// 回到上一个浏览根。
+    BrowseRootBack,
 }
 
 pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
@@ -454,6 +458,21 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
                 }
             }
         }
+        // View 节点没有 DataType，和对象一样落在 "Object" 分支里，这里一并放行。
+        KeyCode::Char('o') => {
+            if let Some(e) = app.selected_entry() {
+                if e.data_type == "Object" {
+                    return Some(Command::BrowseRoot(BrowseRoot::Node {
+                        node_id: e.node_id.clone(),
+                        label: e.name.clone(),
+                    }));
+                }
+                app.log("Only objects/views can be a browse root");
+            }
+        }
+        KeyCode::Backspace if !app.browse_root_history.is_empty() => {
+            return Some(Command::BrowseRootBack);
+        }
         _ => {}
     }
     None
@@ -752,5 +771,34 @@ mod tests {
         // 焦点回到节点树后，Enter 恢复折叠语义。
         handle_key(&mut app, key(KeyCode::Enter));
         assert_eq!(app.visible.len(), 1);
+    }
+
+    #[test]
+    fn o_key_uses_selected_object_as_browse_root() {
+        let mut app = app_with(&[("ProcessView", false), ("Temperature", true)]);
+        app.entries[0].data_type = "Object".into();
+        app.browse_entries = app.entries.clone();
+        app.refresh_visible();
+
+        app.selected = 0;
+        match handle_key(&mut app, key(KeyCode::Char('o'))) {
+            Some(Command::BrowseRoot(BrowseRoot::Node { node_id, label })) => {
+                assert_eq!(label, "ProcessView");
+                assert_eq!(node_id, app.entries[0].node_id);
+            }
+            _ => panic!("o 应把选中对象设为浏览根"),
+        }
+
+        // 变量不能作为浏览根。
+        app.selected = 1;
+        assert!(handle_key(&mut app, key(KeyCode::Char('o'))).is_none());
+
+        // 没有历史时 Backspace 不发命令；有历史时回退。
+        assert!(handle_key(&mut app, key(KeyCode::Backspace)).is_none());
+        app.browse_root_history.push(BrowseRoot::Standard(85));
+        assert!(matches!(
+            handle_key(&mut app, key(KeyCode::Backspace)),
+            Some(Command::BrowseRootBack)
+        ));
     }
 }

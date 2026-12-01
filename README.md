@@ -29,6 +29,7 @@ apps/
 config/         server / client / points 配置，证书在 config/pki（不入库）
 scripts/        开发证书、证书轮换、互操作脚本
 docs/           设计、操作与演进文档
+ppt-work/       演示说明的ppt
 ```
 
 分层原则：`comm-opcua` 不依赖 DTSP 仿真业务模块，只通过统一的数据源接口与 `comm-core` 的点位存储交互；默认 `SimulationSource` 仅用于本地演示，正式采集通过 `PointValueSource` 注入。协议层只接收自己的配置段，不接收应用级配置。
@@ -115,7 +116,12 @@ cargo run -p opcua-client-tui
 
 # 连接 8841
 cargo run -p opcua-client-tui -- --connection opcua-client-secondary
+
+# 节点树从 Views 文件夹（i=87）起浏览，用来选某个 View；--root 也支持 i=<n> / s=<名称>
+cargo run -p opcua-client-tui -- --root views
 ```
+
+节点树根可以在运行中切换：`o` 把选中的对象/View 设为浏览根，`Backspace` 回到上一个根（详见 `docs/TUI-使用与测试.md`）。
 
 如果不想用 Server TUI，也可以直接跑无界面的 Server：
 

@@ -27,6 +27,15 @@ pub(crate) fn ua_datetime_to_systemtime(time: &ua::DateTime) -> Option<SystemTim
     Some(UNIX_EPOCH + std::time::Duration::from_nanos(nanos))
 }
 
+/// 标准库时间 → UA 时间戳；早于 Unix epoch 或超出 `i64` 范围时返回 `None`。
+///
+/// UA 的 `DateTime` 精度是 100ns，纳秒部分会被向下取整到 100ns。
+pub(crate) fn systemtime_to_ua_datetime(time: SystemTime) -> Option<ua::DateTime> {
+    let nanos = time.duration_since(UNIX_EPOCH).ok()?.as_nanos();
+    let nanos = i128::try_from(nanos).ok()?;
+    ua::DateTime::try_from_unix_timestamp_nanos(nanos).ok()
+}
+
 /// Variant 标量 → 字符串；无法识别的类型退回 Debug 输出。
 pub fn variant_to_string(variant: &ua::Variant) -> String {
     if let Some(v) = variant.to_scalar::<ua::Boolean>() {
@@ -213,6 +222,20 @@ mod tests {
             status_to_quality(Some(ua::StatusCode::BAD)),
             PointQuality::Bad
         );
+    }
+
+    #[test]
+    fn systemtime_roundtrips_through_ua_datetime() {
+        // 毫秒是 100ns 的整数倍，往返应完全相等。
+        let timestamp = UNIX_EPOCH + std::time::Duration::from_millis(1_707_482_096_123);
+        let datetime = systemtime_to_ua_datetime(timestamp).expect("转 UA 时间失败");
+        assert_eq!(ua_datetime_to_systemtime(&datetime), Some(timestamp));
+    }
+
+    #[test]
+    fn pre_epoch_systemtime_has_no_ua_datetime() {
+        let timestamp = UNIX_EPOCH - std::time::Duration::from_secs(1);
+        assert!(systemtime_to_ua_datetime(timestamp).is_none());
     }
 
     fn double_node() -> ua::NodeId {

@@ -10,6 +10,12 @@ use crate::client::attributes::{
     read_value_rank,
 };
 
+/// 地址空间浏览的最大深度。
+///
+/// 点位发现与 TUI 树必须使用同一个上限：否则深于上限的点位会出现
+/// 「能订阅、但界面树里看不到」的不一致。
+pub const MAX_BROWSE_DEPTH: usize = 10;
+
 /// 浏览树中的一个节点；与 `data_source`/TUI 共享的数据结构。
 #[derive(Debug, Clone)]
 pub struct BrowseNode {
@@ -30,8 +36,8 @@ pub struct BrowseNode {
 /// 返回「层级路径 → NodeId」，例如 `Plant.Line1.Temperature`；
 /// 路径保证不同分支的同名点位不会互相覆盖。
 pub async fn browse_objects(client: &AsyncClient, ns: u16) -> Result<HashMap<String, ua::NodeId>> {
-    // 服务端业务对象层级上限按配置校验保证无环，这里用深度上限防御异常 Server。
-    let tree = browse_tree(client, ua::NodeId::numeric(0, 85), ns, 10).await?;
+    // 服务端业务对象层级上限按配置校验保证无环，这里用统一深度上限防御异常 Server。
+    let tree = browse_tree(client, ua::NodeId::numeric(0, 85), ns, MAX_BROWSE_DEPTH).await?;
     let mut discovered = HashMap::new();
     collect_variables(&tree, ns, "", &mut discovered);
     Ok(discovered)

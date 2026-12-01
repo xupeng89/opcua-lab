@@ -3,33 +3,48 @@ use comm_config::{OpcuaRole, load_config, validate_config};
 use comm_opcua::{
     client_api::SubscriptionOptions, reliability::ReliabilitySettings, security::SecuritySettings,
 };
-use comm_tui::{input::spawn_keyboard, runtime::run, state::App, terminal::TerminalGuard};
+use comm_tui::{
+    input::spawn_keyboard,
+    runtime::run,
+    state::{App, BrowseRoot, parse_browse_root},
+    terminal::TerminalGuard,
+};
 use tokio::{sync::mpsc, task::LocalSet};
 
-/// 解析 `--connection <id>` / `--connection=<id>`；缺省使用第一个启用的连接。
-fn parse_connection_id() -> Result<Option<String>> {
-    let Some(arg) = std::env::args().nth(1) else {
-        return Ok(None);
-    };
-
-    if let Some(id) = arg.strip_prefix("--connection=") {
-        return Ok(Some(id.to_owned()));
+/// 解析 `--connection <id>`、`--root <objects|views|i=<n>|s=<名称>>`；缺省用第一个启用的连接。
+fn parse_args() -> Result<(Option<String>, Option<BrowseRoot>)> {
+    let mut connection = None;
+    let mut root = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if let Some(id) = arg.strip_prefix("--connection=") {
+            connection = Some(id.to_owned());
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--root=") {
+            root = Some(parse_browse_root(value).map_err(anyhow::Error::msg)?);
+            continue;
+        }
+        match arg.as_str() {
+            "--connection" => {
+                connection = Some(args.next().context("--connection 缺少连接 ID")?);
+            }
+            "--root" => {
+                let value = args.next().context("--root 缺选取值")?;
+                root = Some(parse_browse_root(&value).map_err(anyhow::Error::msg)?);
+            }
+            other => anyhow::bail!(
+                "未知参数: {other}（可用: --connection <id> / --root <objects|views|i=<n>|s=<名称>>）"
+            ),
+        }
     }
-
-    if arg == "--connection" {
-        let id = std::env::args()
-            .nth(2)
-            .context("--connection 缺少连接 ID")?;
-        return Ok(Some(id));
-    }
-
-    anyhow::bail!("未知参数: {arg}（可用: --connection <id>）");
+    Ok((connection, root))
 }
 
 fn main() -> Result<()> {
     let config = load_config("config/client.toml")?;
     validate_config(&config)?;
-    let requested = parse_connection_id()?;
+    let (requested, browse_root) = parse_args()?;
     let (connection_id, opcua) = match requested.as_deref() {
         Some(id) => (
             id,
@@ -54,6 +69,9 @@ fn main() -> Result<()> {
         .build()?;
     let local = LocalSet::new();
     let mut app = App::new();
+    if let Some(root) = browse_root {
+        app.browse_root = root;
+    }
     // 分组标签显式写在配置里；有分组时顶栏形如 `[车间A] OPC UA CLIENT [id]`。
     let role = match config.connection_group(connection_id) {
         Some(group) => format!("[{group}] OPC UA CLIENT [{connection_id}]"),

@@ -24,7 +24,7 @@ fn live_point_indices(app: &App) -> Vec<usize> {
                 return false;
             }
             match &scope {
-                Some(points) => points.contains(&entry.name),
+                Some(points) => points.contains(app.point_name(entry)),
                 None => true,
             }
         })
@@ -174,7 +174,7 @@ fn server_metrics_line(metrics: &ServerMetrics) -> String {
 }
 
 fn point_row(app: &App, entry: &Entry, now: Instant) -> Row<'static> {
-    let live = app.values.get(&entry.name);
+    let live = app.values.get(app.point_name(entry));
     let quality = live.map(|v| v.reported_quality(now, app.freshness));
     let stale = live.is_some_and(|v| v.is_stale(now, app.freshness));
     let value = live
@@ -512,8 +512,13 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
         state.select(Some(app.selected - list_start));
     }
     let nodes_title = match app.filter_text() {
-        Some(_) => format!(" Nodes {}/{} ", app.visible.len(), app.entries.len()),
-        None => " Nodes ".into(),
+        Some(_) => format!(
+            " Nodes {}/{} · {} ",
+            app.visible.len(),
+            app.entries.len(),
+            app.browse_root.label()
+        ),
+        None => format!(" Nodes · {} ", app.browse_root.label()),
     };
     frame.render_stateful_widget(
         List::new(items)
@@ -561,7 +566,7 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
     .row_highlight_style(Style::default().fg(Color::Black).bg(Color::Cyan));
     frame.render_stateful_widget(table, columns[1], &mut table_state);
     let detail = if let Some(e) = app.selected_entry() {
-        let live = app.values.get(&e.name);
+        let live = app.values.get(app.point_name(e));
         let value = live
             .and_then(|v| v.value.clone())
             .unwrap_or_else(|| "--".into());
@@ -571,11 +576,21 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
         let updated = live
             .map(|v| format!("{:.1}s ago", now.duration_since(v.updated_at).as_secs_f32()))
             .unwrap_or_else(|| "-".into());
+        // 源时间相对本地时钟的滞后，能直接看出数据在链路上停了多久。
+        let source = live
+            .and_then(|v| v.source_time)
+            .map(
+                |time| match std::time::SystemTime::now().duration_since(time) {
+                    Ok(elapsed) => format!("{:.1}s ago", elapsed.as_secs_f32()),
+                    Err(_) => "clock skew".into(),
+                },
+            )
+            .unwrap_or_else(|| "-".into());
         let description = e.metadata.description.as_deref().unwrap_or("-");
         let point_kind = e.metadata.point_kind.as_deref().unwrap_or("-");
         let engineering_unit = e.metadata.engineering_unit.as_deref().unwrap_or("-");
         format!(
-            "Name: {}\nType: {}\nKind: {}\nUnit: {}\nDescription: {}\nAccess: {}\nNamespace: {}\nNode: {:?}\nValue: {}\nQuality: {}\nUpdated: {}",
+            "Name: {}\nType: {}\nKind: {}\nUnit: {}\nDescription: {}\nAccess: {}\nNamespace: {}\nNode: {:?}\nValue: {}\nQuality: {}\nUpdated: {}\nSource: {}",
             e.name,
             e.data_type,
             point_kind,
@@ -587,6 +602,7 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
             value,
             quality,
             updated,
+            source,
         )
     } else {
         "No node selected".into()
@@ -666,7 +682,7 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
                 "Grouped view | v browse tree | g groups | ↑↓/jk select | Enter fold | Tab discovery | q quit"
                     .into()
             } else {
-                "↑↓/jk select | Enter fold | g groups | v view | Tab discovery | d scan | m mDNS | l LDS | a add | / filter | q quit"
+                "↑↓/jk select | Enter fold | o root | Bksp back | g groups | v view | Tab discovery | d scan | m mDNS | l LDS | a add | / filter | q quit"
                     .into()
             }
         }
