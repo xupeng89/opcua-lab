@@ -6,9 +6,10 @@ mod common;
 
 use anyhow::{Context, Result};
 use comm_opcua::client_api::{
-    HistoryUpdateMode, connect_sync, delete_raw_modified_history, read_at_time_history,
-    read_modified_history, read_processed_average_history, read_processed_history,
-    read_raw_history, resolve_namespace, update_history_data, write_typed_value,
+    HistoryUpdateMode, ModifiedHistoryUpdateType, connect_sync, delete_raw_modified_history,
+    read_at_time_history, read_modified_history, read_modified_history_entries,
+    read_processed_average_history, read_processed_history, read_raw_history, resolve_namespace,
+    update_history_data, write_typed_value,
 };
 use common::{
     TestServer, disconnect, free_port, prepare_secure_config, wait_connectable,
@@ -181,6 +182,30 @@ async fn history_read_requires_point_read_role() -> Result<()> {
         "operator 应能读取历史，实际 {} 条",
         values.len()
     );
+
+    let inserted = ua::DataValue::new(ua::Variant::scalar(ua::Double::new(77.0)))
+        .with_source_timestamp(&ua::DateTime::try_from_unix_timestamp_nanos(now)?);
+    let statuses = update_history_data(
+        &mut operator_history,
+        &temperature,
+        &[inserted],
+        HistoryUpdateMode::Insert,
+    )?;
+    assert!(statuses[0].is_good(), "operator 应能写入历史");
+    let entries =
+        read_modified_history_entries(&mut operator_history, &temperature, &start, &end, 0)?;
+    let inserted = entries
+        .iter()
+        .find(|entry| {
+            entry
+                .value
+                .value()
+                .and_then(|variant| variant.to_scalar::<ua::Double>())
+                .is_some_and(|value| (value.value() - 77.0).abs() < f64::EPSILON)
+        })
+        .context("未找到 operator 插入的历史样本")?;
+    assert_eq!(inserted.user_name, "operator");
+    assert_eq!(inserted.update_type, ModifiedHistoryUpdateType::Insert);
     operator_history.disconnect();
 
     let mut viewer_history = connect_sync(&endpoint, &settings[1])?;
@@ -528,6 +553,21 @@ async fn history_update_survives_restart() -> Result<()> {
     disconnect(probe).await;
 
     let mut history_client = Client::new(&endpoint)?;
+    let entries =
+        read_modified_history_entries(&mut history_client, &temperature, &start, &end, 0)?;
+    let replaced = entries
+        .iter()
+        .find(|entry| {
+            entry
+                .value
+                .value()
+                .and_then(|variant| variant.to_scalar::<ua::Double>())
+                .is_some_and(|value| (value.value() - 88.0).abs() < f64::EPSILON)
+        })
+        .context("重启后未找到 Replace 样本")?;
+    assert_eq!(replaced.update_type, ModifiedHistoryUpdateType::Replace);
+    assert!(replaced.modification_time_ns > 0);
+
     let values = read_raw_history(&mut history_client, &temperature, &start, &end, 0)?;
     let doubles: Vec<f64> = values
         .iter()

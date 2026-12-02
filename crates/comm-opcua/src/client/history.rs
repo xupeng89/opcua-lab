@@ -19,12 +19,12 @@ use open62541_sys::{
     UA_DeleteRawModifiedDetails_clear, UA_ExtensionObject, UA_ExtensionObjectEncoding,
     UA_HistoryData, UA_HistoryModifiedData, UA_HistoryReadRequest, UA_HistoryReadResponse_clear,
     UA_HistoryReadValueId, UA_HistoryReadValueId_clear, UA_HistoryUpdateRequest,
-    UA_HistoryUpdateResponse_clear, UA_NS0ID_AGGREGATEFUNCTION_AVERAGE, UA_PerformUpdateType,
-    UA_ReadAtTimeDetails, UA_ReadProcessedDetails, UA_ReadRawModifiedDetails, UA_String, UA_TYPES,
-    UA_TYPES_DATAVALUE, UA_TYPES_DELETERAWMODIFIEDDETAILS, UA_TYPES_HISTORYDATA,
-    UA_TYPES_HISTORYMODIFIEDDATA, UA_TYPES_READATTIMEDETAILS, UA_TYPES_READPROCESSEDDETAILS,
-    UA_TYPES_READRAWMODIFIEDDETAILS, UA_TYPES_UPDATEDATADETAILS, UA_TimestampsToReturn,
-    UA_UpdateDataDetails, UA_UpdateDataDetails_clear,
+    UA_HistoryUpdateResponse_clear, UA_HistoryUpdateType, UA_NS0ID_AGGREGATEFUNCTION_AVERAGE,
+    UA_PerformUpdateType, UA_ReadAtTimeDetails, UA_ReadProcessedDetails, UA_ReadRawModifiedDetails,
+    UA_String, UA_TYPES, UA_TYPES_DATAVALUE, UA_TYPES_DELETERAWMODIFIEDDETAILS,
+    UA_TYPES_HISTORYDATA, UA_TYPES_HISTORYMODIFIEDDATA, UA_TYPES_READATTIMEDETAILS,
+    UA_TYPES_READPROCESSEDDETAILS, UA_TYPES_READRAWMODIFIEDDETAILS, UA_TYPES_UPDATEDATADETAILS,
+    UA_TimestampsToReturn, UA_UpdateDataDetails, UA_UpdateDataDetails_clear,
 };
 use std::{ffi::c_void, ptr};
 
@@ -74,10 +74,27 @@ pub fn read_raw_history(
     Ok(collector.values)
 }
 
-/// 读取指定节点的修改历史；当前服务端把所有历史样本视为 INSERT 修改。
+/// 修改历史中的更新类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModifiedHistoryUpdateType {
+    Insert,
+    Replace,
+    Update,
+    Delete,
+}
+
+/// 一条修改历史值及其修改信息。
+#[derive(Debug, Clone)]
+pub struct ModifiedHistoryEntry {
+    pub value: ua::DataValue,
+    pub modification_time_ns: i128,
+    pub update_type: ModifiedHistoryUpdateType,
+    pub user_name: String,
+}
+
+/// 读取指定节点的修改历史，返回数据值。
 ///
-/// 返回值只包含数据值，修改信息（时间、类型、用户）暂不暴露；服务端尚未实现
-/// `updateData` / `deleteRawModified`，因此这里不会出现 REPLACE / DELETE 记录。
+/// 需要修改类型、修改时间和用户信息时使用 [`read_modified_history_entries`]。
 pub fn read_modified_history(
     client: &mut Client,
     node_id: &ua::NodeId,
@@ -85,7 +102,23 @@ pub fn read_modified_history(
     end: &ua::DateTime,
     max_values: u32,
 ) -> Result<Vec<ua::DataValue>> {
-    let mut values = Vec::new();
+    Ok(
+        read_modified_history_entries(client, node_id, start, end, max_values)?
+            .into_iter()
+            .map(|entry| entry.value)
+            .collect(),
+    )
+}
+
+/// 读取指定节点的修改历史，并保留每条值的修改类型、修改时间和用户。
+pub fn read_modified_history_entries(
+    client: &mut Client,
+    node_id: &ua::NodeId,
+    start: &ua::DateTime,
+    end: &ua::DateTime,
+    max_values: u32,
+) -> Result<Vec<ModifiedHistoryEntry>> {
+    let mut entries = Vec::new();
     let mut continuation = None;
     for _ in 0..1024 {
         let (page, status, next) = request_modified_page(
@@ -99,9 +132,9 @@ pub fn read_modified_history(
         if !status.is_good() {
             bail!("HistoryRead Modified 失败: {status:?}");
         }
-        values.extend(page);
+        entries.extend(page);
         let Some(next) = next else {
-            return Ok(values);
+            return Ok(entries);
         };
         continuation = Some(next);
     }
@@ -116,7 +149,7 @@ fn request_modified_page(
     end: &ua::DateTime,
     max_values: u32,
     continuation: Option<&[u8]>,
-) -> Result<(Vec<ua::DataValue>, ua::StatusCode, Option<Vec<u8>>)> {
+) -> Result<(Vec<ModifiedHistoryEntry>, ua::StatusCode, Option<Vec<u8>>)> {
     let mut details = UA_ReadRawModifiedDetails {
         isReadModified: UA_Boolean::from(true),
         startTime: start.clone().into_raw(),
@@ -152,7 +185,7 @@ fn request_modified_page(
     // SAFETY: request 指向的 details/node 在调用期间存活；response 由本函数清理。
     let mut response = unsafe { UA_Client_Service_historyRead(client.as_mut_ptr(), request) };
     let service_status = ua::StatusCode::from_raw(response.responseHeader.serviceResult);
-    let mut collector = Collector::default();
+    let mut collector = ModifiedCollector::default();
     let mut result_status = service_status.clone();
     let mut next = None;
 
@@ -184,11 +217,14 @@ fn request_modified_page(
     if !service_status.is_good() {
         bail!("HistoryRead Modified 服务失败: {service_status:?}");
     }
-    Ok((collector.values, result_status, next))
+    Ok((collector.entries, result_status, next))
 }
 
 /// 把响应里的 `UA_HistoryModifiedData` 深拷贝到 collector；非预期类型直接忽略。
-unsafe fn append_modified_history_data(data: *const UA_ExtensionObject, collector: &mut Collector) {
+unsafe fn append_modified_history_data(
+    data: *const UA_ExtensionObject,
+    collector: &mut ModifiedCollector,
+) {
     if data.is_null() {
         return;
     }
@@ -210,12 +246,54 @@ unsafe fn append_modified_history_data(data: *const UA_ExtensionObject, collecto
     if history.dataValuesSize == 0 || history.dataValues.is_null() {
         return;
     }
+    let has_infos = history.modificationInfosSize == history.dataValuesSize
+        && !history.modificationInfos.is_null();
 
     for index in 0..history.dataValuesSize {
         // SAFETY: `dataValues` 指向 `dataValuesSize` 个有效元素。
         let value = unsafe { &*history.dataValues.add(index) };
-        collector.values.push(ua::DataValue::raw_ref(value).clone());
+        let value = ua::DataValue::raw_ref(value).clone();
+        let (modification_time_ns, update_type, user_name) = if has_infos {
+            // SAFETY: `modificationInfos` 与 `dataValues` 等长且有效。
+            let info = unsafe { &*history.modificationInfos.add(index) };
+            (
+                ua::DateTime::raw_ref(&info.modificationTime).as_unix_timestamp_nanos(),
+                update_type_from_raw(info.updateType.clone()),
+                ua::String::raw_ref(&info.userName)
+                    .as_str()
+                    .unwrap_or("")
+                    .to_owned(),
+            )
+        } else {
+            (
+                value
+                    .source_timestamp()
+                    .map_or(0, ua::DateTime::as_unix_timestamp_nanos),
+                ModifiedHistoryUpdateType::Insert,
+                String::new(),
+            )
+        };
+        collector.entries.push(ModifiedHistoryEntry {
+            value,
+            modification_time_ns,
+            update_type,
+            user_name,
+        });
     }
+}
+
+fn update_type_from_raw(update_type: UA_HistoryUpdateType) -> ModifiedHistoryUpdateType {
+    match update_type {
+        UA_HistoryUpdateType::UA_HISTORYUPDATETYPE_REPLACE => ModifiedHistoryUpdateType::Replace,
+        UA_HistoryUpdateType::UA_HISTORYUPDATETYPE_UPDATE => ModifiedHistoryUpdateType::Update,
+        UA_HistoryUpdateType::UA_HISTORYUPDATETYPE_DELETE => ModifiedHistoryUpdateType::Delete,
+        _ => ModifiedHistoryUpdateType::Insert,
+    }
+}
+
+#[derive(Default)]
+struct ModifiedCollector {
+    entries: Vec<ModifiedHistoryEntry>,
 }
 
 /// 历史更新模式，对应 OPC UA `PerformUpdateType`。

@@ -98,6 +98,7 @@ struct StoredSample {
     timestamp_ns: i128,
     value: PointValue,
     quality: PointQuality,
+    modification: Option<HistoryModification>,
 }
 
 /// SQLite 后台线程要执行的变更；与内存更新保持同一顺序。
@@ -345,6 +346,7 @@ impl HistoryStore {
                 .collect::<HashSet<_>>(),
         );
         let mut points = HashMap::new();
+        let mut modifications = HashMap::new();
         let mut writer = None;
 
         if config.enabled
@@ -366,9 +368,10 @@ impl HistoryStore {
                 .with_context(|| format!("打开 History SQLite 失败: {}", path.display()))?;
             configure_connection(&connection)?;
             init_schema(&connection)?;
-            points = load_samples(&connection, capacity, retention_ns)?;
+            (points, modifications) = load_samples(&connection, capacity, retention_ns)?;
             if let Some(enabled_points) = &enabled_points {
                 points.retain(|point_id, _| enabled_points.contains(point_id));
+                modifications.retain(|(point_id, _), _| enabled_points.contains(point_id));
             }
             writer = Some(HistoryWriter::spawn(connection, capacity, retention_ns)?);
         }
@@ -382,7 +385,7 @@ impl HistoryStore {
             point_deadbands,
             enabled_points,
             points: Mutex::new(points),
-            modifications: Mutex::new(HashMap::new()),
+            modifications: Mutex::new(modifications),
             writer,
         })
     }
@@ -438,16 +441,21 @@ impl HistoryStore {
             return;
         }
 
+        let mut evicted = Vec::new();
         if let Some(cutoff) = cutoff_ns {
             while samples
                 .front()
                 .is_some_and(|sample| sample.timestamp_ns < cutoff)
             {
-                samples.pop_front();
+                if let Some(sample) = samples.pop_front() {
+                    evicted.push(sample.timestamp_ns);
+                }
             }
         }
-        if samples.len() == self.capacity {
-            samples.pop_front();
+        if samples.len() == self.capacity
+            && let Some(sample) = samples.pop_front()
+        {
+            evicted.push(sample.timestamp_ns);
         }
         samples.push_back(HistorySample {
             timestamp_ns,
@@ -456,12 +464,23 @@ impl HistoryStore {
         });
         drop(points);
 
+        if !evicted.is_empty() {
+            let mut modifications = self
+                .modifications
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            for timestamp in evicted {
+                modifications.remove(&(point_id.to_owned(), timestamp));
+            }
+        }
+
         if let Some(writer) = &self.writer {
             writer.send(StoredSample {
                 point_id: point_id.to_owned(),
                 timestamp_ns,
                 value: state.value.clone(),
                 quality: state.quality,
+                modification: None,
             });
         }
     }
@@ -480,8 +499,8 @@ impl HistoryStore {
 
     /// 应用一条历史更新。返回 OPC UA 状态码，供 HistoryUpdate 的逐条结果使用。
     ///
-    /// 样本变更同步投递给 SQLite；修改类型/时间/用户不落盘，重启后 `readModified`
-    /// 会把这些样本回退为普通 INSERT 历史。
+    /// 样本变更和修改类型/时间/用户都通过 `HistoryCommand` 投递给 SQLite 后台线程，
+    /// 重启后 `readModified` 仍能恢复修改信息。
     fn apply_update(
         &self,
         point_id: &str,
@@ -489,6 +508,7 @@ impl HistoryStore {
         value: PointValue,
         quality: PointQuality,
         update_type: HistoryUpdateType,
+        user_name: &str,
     ) -> open62541_sys::UA_StatusCode {
         if !self.point_enabled(point_id) {
             return open62541_sys::UA_STATUSCODE_BADNODEIDUNKNOWN;
@@ -554,18 +574,18 @@ impl HistoryStore {
         if let Some(evicted) = evicted {
             modifications.remove(&(point_id.to_owned(), evicted));
         }
-        if matches!(update_type, HistoryUpdateType::Delete) {
+        let modification = if matches!(update_type, HistoryUpdateType::Delete) {
             modifications.remove(&key);
+            None
         } else {
-            modifications.insert(
-                key,
-                HistoryModification {
-                    time_ns: unix_nanos(SystemTime::now()),
-                    update_type,
-                    user_name: String::new(),
-                },
-            );
-        }
+            let modification = HistoryModification {
+                time_ns: unix_nanos(SystemTime::now()),
+                update_type,
+                user_name: user_name.to_owned(),
+            };
+            modifications.insert(key, modification.clone());
+            Some(modification)
+        };
         drop(modifications);
         drop(points);
 
@@ -575,6 +595,7 @@ impl HistoryStore {
                 timestamp_ns,
                 value: stored_value,
                 quality,
+                modification,
             };
             match update_type {
                 HistoryUpdateType::Insert => writer.send(stored),
@@ -912,20 +933,51 @@ fn init_schema(connection: &Connection) -> Result<()> {
                 point_id TEXT NOT NULL,
                 timestamp_ns INTEGER NOT NULL,
                 value_json TEXT NOT NULL,
-                quality INTEGER NOT NULL
+                quality INTEGER NOT NULL,
+                update_type INTEGER NOT NULL DEFAULT 1,
+                modification_time_ns INTEGER NOT NULL DEFAULT 0,
+                user_name TEXT NOT NULL DEFAULT ''
             );
             CREATE INDEX IF NOT EXISTS idx_history_samples_point_time
                 ON history_samples (point_id, timestamp_ns);",
         )
         .context("创建 History SQLite 表失败")?;
+    ensure_history_columns(connection)
+}
+
+/// 旧版本表没有修改元信息列；启动时按列名补列，保留已有 raw 样本。
+fn ensure_history_columns(connection: &Connection) -> Result<()> {
+    let existing = connection
+        .prepare("PRAGMA table_info(history_samples)")?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (name, definition) in [
+        ("update_type", "INTEGER NOT NULL DEFAULT 1"),
+        ("modification_time_ns", "INTEGER NOT NULL DEFAULT 0"),
+        ("user_name", "TEXT NOT NULL DEFAULT ''"),
+    ] {
+        if !existing.iter().any(|column| column == name) {
+            connection
+                .execute(
+                    &format!("ALTER TABLE history_samples ADD COLUMN {name} {definition}"),
+                    [],
+                )
+                .with_context(|| format!("补充 History SQLite 列失败: {name}"))?;
+        }
+    }
     Ok(())
 }
+
+type LoadedHistory = (
+    HashMap<String, VecDeque<HistorySample>>,
+    HashMap<(String, i128), HistoryModification>,
+);
 
 fn load_samples(
     connection: &Connection,
     capacity: usize,
     retention_ns: Option<i128>,
-) -> Result<HashMap<String, VecDeque<HistorySample>>> {
+) -> Result<LoadedHistory> {
     let cutoff = retention_ns
         .map(|retention| to_sqlite_ns(unix_nanos(SystemTime::now()).saturating_sub(retention)));
     let point_ids = connection
@@ -936,26 +988,32 @@ fn load_samples(
     let limit = i64::try_from(capacity).unwrap_or(i64::MAX);
     let cutoff = cutoff.unwrap_or(i64::MIN);
     let mut points = HashMap::new();
+    let mut modifications = HashMap::new();
 
     for point_id in point_ids {
         let mut statement = connection.prepare(
-            "SELECT timestamp_ns, value_json, quality
+            "SELECT timestamp_ns, value_json, quality, update_type,
+                    modification_time_ns, user_name
              FROM history_samples
              WHERE point_id = ?1 AND timestamp_ns >= ?2
              ORDER BY timestamp_ns DESC
              LIMIT ?3",
         )?;
-        let rows = statement.query_map(params![point_id, cutoff, limit], |row| {
+        let rows = statement.query_map(params![&point_id, cutoff, limit], |row| {
             Ok((
                 row.get::<_, i64>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, u8>(2)?,
+                row.get::<_, u8>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, String>(5)?,
             ))
         })?;
 
         let mut samples = VecDeque::new();
         for row in rows {
-            let (timestamp_ns, value_json, quality) = row?;
+            let (timestamp_ns, value_json, quality, update_type, modification_time_ns, user_name) =
+                row?;
             let value = match serde_json::from_str::<PointValue>(&value_json) {
                 Ok(value) => value,
                 Err(error) => {
@@ -965,8 +1023,26 @@ fn load_samples(
                     continue;
                 }
             };
+            let timestamp_ns = i128::from(timestamp_ns);
+            if update_type != update_type_code(HistoryUpdateType::Insert)
+                || modification_time_ns != 0
+                || !user_name.is_empty()
+            {
+                modifications.insert(
+                    (point_id.clone(), timestamp_ns),
+                    HistoryModification {
+                        time_ns: if modification_time_ns == 0 {
+                            timestamp_ns
+                        } else {
+                            i128::from(modification_time_ns)
+                        },
+                        update_type: update_type_from_code(update_type),
+                        user_name,
+                    },
+                );
+            }
             samples.push_front(HistorySample {
-                timestamp_ns: i128::from(timestamp_ns),
+                timestamp_ns,
                 value,
                 quality: quality_from_code(quality),
             });
@@ -977,7 +1053,7 @@ fn load_samples(
         }
     }
 
-    Ok(points)
+    Ok((points, modifications))
 }
 
 fn writer_loop(
@@ -1062,14 +1138,30 @@ fn insert_sample(connection: &Connection, sample: &StoredSample) -> rusqlite::Re
             return Ok(());
         }
     };
+    let (update_type, modification_time_ns, user_name) =
+        sample
+            .modification
+            .as_ref()
+            .map_or((HistoryUpdateType::Insert, 0, ""), |modification| {
+                (
+                    modification.update_type,
+                    to_sqlite_ns(modification.time_ns),
+                    modification.user_name.as_str(),
+                )
+            });
     connection.execute(
-        "INSERT INTO history_samples (point_id, timestamp_ns, value_json, quality)
-         VALUES (?1, ?2, ?3, ?4)",
+        "INSERT INTO history_samples
+            (point_id, timestamp_ns, value_json, quality,
+             update_type, modification_time_ns, user_name)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
             &sample.point_id,
             to_sqlite_ns(sample.timestamp_ns),
             value_json,
             quality_code(sample.quality),
+            update_type_code(update_type),
+            modification_time_ns,
+            user_name,
         ],
     )?;
     Ok(())
@@ -1124,6 +1216,24 @@ fn quality_from_code(code: u8) -> PointQuality {
         0 => PointQuality::Good,
         1 => PointQuality::Uncertain,
         _ => PointQuality::Bad,
+    }
+}
+
+fn update_type_code(update_type: HistoryUpdateType) -> u8 {
+    match update_type {
+        HistoryUpdateType::Insert => 1,
+        HistoryUpdateType::Replace => 2,
+        HistoryUpdateType::Update => 3,
+        HistoryUpdateType::Delete => 4,
+    }
+}
+
+fn update_type_from_code(code: u8) -> HistoryUpdateType {
+    match code {
+        2 => HistoryUpdateType::Replace,
+        3 => HistoryUpdateType::Update,
+        4 => HistoryUpdateType::Delete,
+        _ => HistoryUpdateType::Insert,
     }
 }
 
@@ -1487,6 +1597,7 @@ unsafe extern "C" fn update_data(
         result.statusCode = open62541_sys::UA_STATUSCODE_BADNODEIDUNKNOWN;
         return;
     };
+    let user_name = Authorization::history_user_name(session_context);
     let update_type = match details.performInsertReplace {
         open62541_sys::UA_PerformUpdateType::UA_PERFORMUPDATETYPE_INSERT => {
             HistoryUpdateType::Insert
@@ -1532,6 +1643,7 @@ unsafe extern "C" fn update_data(
                 value,
                 quality,
                 update_type,
+                &user_name,
             ),
             None => open62541_sys::UA_STATUSCODE_BADINVALIDARGUMENT,
         };
@@ -1588,6 +1700,7 @@ unsafe extern "C" fn delete_raw_modified(
     result.statusCode = store_delete_range(context.store.as_ref(), &point_id, start_ns, end_ns);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn store_apply_update(
     store: &HistoryStore,
     point_id: &str,
@@ -1595,8 +1708,16 @@ fn store_apply_update(
     value: PointValue,
     quality: PointQuality,
     update_type: HistoryUpdateType,
+    user_name: &str,
 ) -> open62541_sys::UA_StatusCode {
-    store.apply_update(point_id, timestamp_ns, value, quality, update_type)
+    store.apply_update(
+        point_id,
+        timestamp_ns,
+        value,
+        quality,
+        update_type,
+        user_name,
+    )
 }
 
 fn store_delete_range(
@@ -2255,6 +2376,7 @@ mod tests {
             timestamp_ns,
             value: PointValue::Double(timestamp_ns as f64),
             quality: PointQuality::Good,
+            modification: None,
         }
     }
 
@@ -2422,6 +2544,68 @@ mod tests {
 
         assert!(!store.enabled());
         assert_eq!(store.len("Temperature"), 0);
+    }
+
+    #[test]
+    fn sqlite_schema_adds_modification_columns() {
+        let dir = std::env::temp_dir().join(format!(
+            "opcua-history-migrate-{}-{}",
+            std::process::id(),
+            unix_nanos(SystemTime::now())
+        ));
+        fs::create_dir_all(&dir).expect("创建临时目录");
+        let path = dir.join("history.sqlite3");
+        let value_json = serde_json::to_string(&PointValue::Double(42.0)).unwrap();
+        {
+            let connection = Connection::open(&path).expect("创建旧表");
+            connection
+                .execute_batch(
+                    "CREATE TABLE history_samples (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        point_id TEXT NOT NULL,
+                        timestamp_ns INTEGER NOT NULL,
+                        value_json TEXT NOT NULL,
+                        quality INTEGER NOT NULL
+                    );",
+                )
+                .expect("旧表结构");
+            connection
+                .execute(
+                    "INSERT INTO history_samples (point_id, timestamp_ns, value_json, quality)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params!["Temperature", to_sqlite_ns(1_000), value_json, 0u8],
+                )
+                .expect("旧样本");
+        }
+
+        let config = comm_config::HistoryConfig {
+            sqlite_path: Some("history.sqlite3".into()),
+            ..comm_config::HistoryConfig::default()
+        };
+        let store = HistoryStore::from_config(
+            &config,
+            vec![history_point("Temperature", None, None)],
+            &dir,
+        )
+        .expect("迁移旧表");
+        let samples = store.read("Temperature", 0, i128::MAX, 0);
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].value, PointValue::Double(42.0));
+        drop(store);
+
+        let connection = Connection::open(&path).expect("复查表结构");
+        let columns = connection
+            .prepare("PRAGMA table_info(history_samples)")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        for name in ["update_type", "modification_time_ns", "user_name"] {
+            assert!(columns.iter().any(|column| column == name), "缺少列 {name}");
+        }
+        drop(connection);
+        fs::remove_dir_all(dir).ok();
     }
 
     #[test]

@@ -41,8 +41,10 @@ pub use discovery::{
 };
 pub use events::{EventNotification, EventOptions, EventSession, discover_event_sources};
 pub use history::{
-    HistoryUpdateMode, delete_raw_modified_history, read_at_time_history, read_modified_history,
-    read_processed_average_history, read_processed_history, read_raw_history, update_history_data,
+    HistoryUpdateMode, ModifiedHistoryEntry, ModifiedHistoryUpdateType,
+    delete_raw_modified_history, read_at_time_history, read_modified_history,
+    read_modified_history_entries, read_processed_average_history, read_processed_history,
+    read_raw_history, update_history_data,
 };
 pub use read::{BatchReadItem, read_typed_value, read_values};
 pub use run::run_client;

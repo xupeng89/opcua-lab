@@ -189,6 +189,16 @@ impl Authorization {
             .is_none_or(|policy| policy.write_allowed(&identity.role))
     }
 
+    /// HistoryUpdate 修改信息的用户字段：返回会话用户名，匿名会话为空字符串。
+    pub(crate) fn history_user_name(session_context: *mut c_void) -> String {
+        if session_context.is_null() {
+            return String::new();
+        }
+        // SAFETY: 上下文由 `login_callback` 创建，生命周期由 open62541 会话持有。
+        let identity = unsafe { &*(session_context.cast::<SessionIdentity>()) };
+        identity.username.clone()
+    }
+
     /// 方法节点创建后登记可调用角色。
     pub fn register_method(&self, node_id: ua::NodeId, method: &MethodConfig) {
         let policy = MethodPolicy {

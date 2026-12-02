@@ -10,7 +10,7 @@
 - 每个点位默认保留最近 1024 条，可通过 `[history].capacity` 调整；
 - 可按 `[history].retention_secs` 按时间淘汰样本；省略时只受容量限制；
 - 每次读取最多返回 1000 条，超过时通过 continuation point 分页；
-- 已实现 `readRaw`、`readProcessed`（Average/Minimum/Maximum/TimeAverage/Count，含 continuation point）、`readAtTime`（含 continuation point）、`readModified`，以及 `updateData` / `deleteRawModified`；SQLite 会持久化样本变更，但修改类型/时间/用户不落盘；事件历史仍未实现；
+- 已实现 `readRaw`、`readProcessed`（Average/Minimum/Maximum/TimeAverage/Count，含 continuation point）、`readAtTime`（含 continuation point）、`readModified`，以及 `updateData` / `deleteRawModified`；SQLite 会持久化样本变更和修改类型/修改时间/修改用户，重启后 `readModified` 仍能返回 REPLACE / UPDATE 及原用户名；事件历史仍未实现；
 - HistoryRead 复用点位 `read_roles`：配置了 `security.users` 时按会话角色校验，未登录会话拒绝读取；
 - HistoryUpdate 复用点位 `write_roles`：配置了 `security.users` 时按会话角色校验，未登录会话拒绝写入。
 
@@ -24,8 +24,8 @@
   - `read_page`：按 offset 返回一页，并把下一页 offset 编码进 continuation point；
   - `read_processed`：按 `processingInterval` 分桶，返回 Average/Minimum/Maximum/TimeAverage/Count 聚合值，空桶跳过；每页最多 1000 个桶，超过时通过 continuation point 续读；
   - `read_at_time`：按请求时间返回最近一个不晚于该时刻的样本，缺失时间点返回 `BadNoData`；每次最多处理 1000 个时间点，超过时通过 continuation point 续读；
-  - `read_modified`：把历史样本连同 `UA_ModificationInfo` 返回；普通样本按 INSERT，`updateData` 写入的样本带 REPLACE / UPDATE 类型；复用 raw 分页；
-  - `update_data` / `delete_raw_modified`：解析 `UA_UpdateDataDetails` / `UA_DeleteRawModifiedDetails`，在内存环形缓冲中插入、替换、更新或删除样本，并维护修改信息；变更通过 `HistoryCommand` 投递给 SQLite 后台线程，Replace/Update 先删同时间戳旧行再插入；
+  - `read_modified`：把历史样本连同 `UA_ModificationInfo` 返回；普通样本按 INSERT，`updateData` 写入的样本带 REPLACE / UPDATE 类型；修改元信息随样本写入 SQLite，重启后加载回内存；复用 raw 分页；
+  - `update_data` / `delete_raw_modified`：解析 `UA_UpdateDataDetails` / `UA_DeleteRawModifiedDetails`，在内存环形缓冲中插入、替换、更新或删除样本，并维护修改信息；变更通过 `HistoryCommand` 投递给 SQLite 后台线程，Replace/Update 先删同时间戳旧行再插入，同时写入 `update_type` / `modification_time_ns` / `user_name`；
   - `latest_at_or_before` / `aggregate_page`：在锁内完成按时点查找和分桶计算，`offset`/`max` 控制分页。
 - `crates/comm-opcua/src/data_source.rs`
   - 外部写入成功后记录一条历史；
@@ -43,7 +43,8 @@
   - `read_processed_average_history()`：手工构造 `UA_ReadProcessedDetails` + `UA_HistoryReadRequest`，请求 Average 聚合；
   - `read_processed_history()`：按 AggregateFunction 节点 ID 请求 Average/Minimum/Maximum/TimeAverage/Count，并自动跟随 continuation point；
   - `read_at_time_history()`：按请求时间列表读取最近样本，并自动跟随 continuation point；
-  - `read_modified_history()`：按时间范围读取修改历史，自动跟随 continuation point，当前只暴露数据值；
+  - `read_modified_history()`：按时间范围读取修改历史，自动跟随 continuation point，只返回数据值；
+  - `read_modified_history_entries()`：同上，但保留每条值的 `update_type`、`modification_time_ns` 和 `user_name`；
   - `update_history_data()` / `delete_raw_modified_history()`：手工构造 `UA_HistoryUpdateRequest`，分别提交数据更新和范围删除。
 
 ## 线程与锁
@@ -52,6 +53,7 @@
 - 写路径在数据源线程/外部写入回调中加锁追加，单次操作是 `VecDeque` 的 `pop_front` + `push_back`；SQLite 写入只投递到有界队列，不阻塞回调。
 - 读路径在锁内完成过滤和克隆，单次上限 1000 条；比写路径重，但 spike 阶段先保证语义正确。
 - SQLite 后台线程每批最多 64 条变更事务写入，每 128 条清理一次超出容量/保留时长的行；队列满时丢弃最旧变更，保留最新趋势，并累计计数/定期告警。
+- `history_samples` 保存 `point_id`、`timestamp_ns`、`value_json`、`quality`、`update_type`、`modification_time_ns`、`user_name`；`user_name` 取自 HistoryUpdate 的登录会话，匿名会话为空；旧库启动时通过 `PRAGMA table_info` 检查并按列名 `ALTER TABLE` 补列，已有 raw 样本按 INSERT 解释，不需要手工迁移。
 - 停服时 open62541 调用 `UA_HistoryDatabase.clear`，通过 `Arc::from_raw` 释放回调上下文强引用；`ServerRuntime` 同时持有 `Arc`，避免回调期间悬空。
 - 服务端注册一个 20 ms 的空心跳回调，把 `UA_Server_run_iterate(waitInternal = true)` 的等待上限压到 20 ms，避免 open62541 内部最长 10 s 的等待拖慢 SIGTERM 停机和配置重载；空闲时仍由回调驱动，不忙等。
 - 测试启动服务端时通过 `pre_exec` 清空继承的信号掩码；否则测试进程被阻塞的 SIGTERM 会让优雅停机退化到 10 s 后强杀。
@@ -82,7 +84,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 - `readAtTime` 一次请求 1005 个时间点，客户端自动续读并返回全部 1005 个结果；
 - `readModified` 读取 3 条外部写入，`numValuesPerNode = 2` 时自动续读并返回 41/42/43；
 - `updateData(Insert)` 插入 99 后 raw 历史变为 4 条；`deleteRawModified` 删除时间范围后 raw 历史为空；
-- HistoryUpdate Replace/Insert 后优雅重启，SQLite 恢复 71/72/88/99；再删除并重启，历史保持为空；
+- HistoryUpdate Replace/Insert 后优雅重启，SQLite 恢复 71/72/88/99，且 `readModified` 仍把 88 标记为 REPLACE；安全模式下 `operator` 插入的样本，`readModified` 返回 `user_name = "operator"`；再删除并重启，历史保持为空；
 - 3 个并发读取线程与外部写入同时运行，75 次 HistoryRead 全部成功，p99 低于 2 s；
 - 读取线程持续请求时发送 SIGTERM，服务端完成正常收尾，读取线程退出且测试在 10 s 内结束。
 
@@ -113,4 +115,4 @@ capacity = 1024
 1. 调整 SQLite 批大小/检查点策略，并评估大批量下的写入延迟。
 2. 已覆盖并发读写与停服回调；生产环境仍建议用独立压测工具测 p99 回调耗时；
 3. 聚合结果统一按 `Double` 返回，Count 尚未使用规范要求的 `UInt32`；聚合配置项尚未实现。
-4. HistoryUpdate 的样本变更已写入 SQLite，但修改类型、修改时间、用户信息仍未落盘；重启后 `readModified` 会回退为 INSERT。事件历史仍未实现。
+4. HistoryUpdate 的修改类型、修改时间和用户名已落盘；事件历史仍未实现。
