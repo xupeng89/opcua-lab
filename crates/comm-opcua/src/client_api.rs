@@ -5,8 +5,8 @@
 
 pub use crate::client::{
     BatchReadItem, BatchWriteItem, BrowseNode, DEFAULT_CALL_TIMEOUT, DiscoveredServer,
-    EndpointInfo, EndpointPreference, EventNotification, EventOptions, EventSession,
-    HistoryUpdateMode, MAX_BROWSE_DEPTH, MethodArgument, MethodCallError, MethodCallFailure,
+    AggregateOptions, EndpointInfo, EndpointPreference, EventNotification, EventOptions,
+    EventSession, HistoryUpdateMode, MAX_BROWSE_DEPTH, MethodArgument, MethodCallError, MethodCallFailure,
     ModifiedHistoryEntry, ModifiedHistoryUpdateType, PointMetadata, PointUpdate, ResolvedEndpoint,
     ScanReport, SubscriptionOptions, SubscriptionSession, SubscriptionSnapshot, browse_objects,
     browse_tree, call_method, call_method_with_default_timeout, connect_checked, connect_sync,
@@ -15,7 +15,8 @@ pub use crate::client::{
     read_at_time_history_with_bounds, read_data_type, read_event_history, read_method_arguments,
     read_modified_history,
     read_modified_history_entries, read_point_metadata, read_processed_average_history,
-    read_processed_history, read_raw_history, read_typed_value, read_user_access_level,
+    read_processed_history, read_processed_history_with_options, read_raw_history,
+    read_typed_value, read_user_access_level,
     read_value_rank, read_values, resolve_endpoint, resolve_namespace, scan_lan, scan_target_cidr,
     select_endpoint, unavailable_updates, update_history_data, write_typed_value, write_values,
 };

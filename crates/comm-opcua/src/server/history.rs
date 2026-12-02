@@ -66,6 +66,58 @@ pub(crate) enum AggregateKind {
     Count,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct AggregateConfig {
+    treat_uncertain_as_bad: bool,
+    percent_data_bad: u8,
+    percent_data_good: u8,
+}
+
+impl Default for AggregateConfig {
+    fn default() -> Self {
+        Self {
+            treat_uncertain_as_bad: false,
+            percent_data_bad: 100,
+            percent_data_good: 100,
+        }
+    }
+}
+
+impl AggregateConfig {
+    fn from_details(details: &UA_ReadProcessedDetails) -> Self {
+        let config = &details.aggregateConfiguration;
+        if config.useServerCapabilitiesDefaults {
+            Self::default()
+        } else {
+            Self {
+                treat_uncertain_as_bad: config.treatUncertainAsBad,
+                percent_data_bad: config.percentDataBad,
+                percent_data_good: config.percentDataGood,
+            }
+        }
+    }
+
+    fn usable(self, quality: PointQuality) -> bool {
+        quality == PointQuality::Good
+            || (!self.treat_uncertain_as_bad && quality == PointQuality::Uncertain)
+    }
+
+    fn quality(self, usable: usize, bad: usize) -> PointQuality {
+        let total = usable + bad;
+        if total == 0 {
+            return PointQuality::Good;
+        }
+        if bad * 100 / total >= usize::from(self.percent_data_bad) {
+            return PointQuality::Bad;
+        }
+        if usable * 100 / total >= usize::from(self.percent_data_good) {
+            PointQuality::Good
+        } else {
+            PointQuality::Uncertain
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct HistorySample {
     pub(crate) timestamp_ns: i128,
@@ -874,6 +926,7 @@ impl HistoryStore {
     }
 
     /// 聚合读取的一页；`offset` 是起始桶序号，`next_offset` 用于 continuation point。
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn aggregate_page(
         &self,
@@ -882,6 +935,30 @@ impl HistoryStore {
         end_ns: i128,
         interval_ns: i128,
         kind: AggregateKind,
+        offset: usize,
+        max: usize,
+    ) -> HistoryPage {
+        self.aggregate_page_with_config(
+            point_id,
+            start_ns,
+            end_ns,
+            interval_ns,
+            kind,
+            AggregateConfig::default(),
+            offset,
+            max,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn aggregate_page_with_config(
+        &self,
+        point_id: &str,
+        start_ns: i128,
+        end_ns: i128,
+        interval_ns: i128,
+        kind: AggregateKind,
+        config: AggregateConfig,
         offset: usize,
         max: usize,
     ) -> HistoryPage {
@@ -933,7 +1010,8 @@ impl HistoryStore {
                 let mut maximum = f64::NEG_INFINITY;
                 let mut count = 0usize;
                 let mut total = 0usize;
-                let mut quality = PointQuality::Good;
+                let mut usable = 0usize;
+                let mut bad = 0usize;
                 // TimeAverage 用上一个桶末尾的样本作为桶起点的保持值。
                 let mut current = if matches!(kind, AggregateKind::TimeAverage) {
                     samples
@@ -941,6 +1019,7 @@ impl HistoryStore {
                         .rev()
                         .find(|sample| {
                             sample.timestamp_ns <= bucket_start
+                                && config.usable(sample.quality)
                                 && numeric_value(&sample.value).is_some()
                         })
                         .and_then(|sample| numeric_value(&sample.value))
@@ -956,7 +1035,11 @@ impl HistoryStore {
                             || (is_last && sample.timestamp_ns <= end_ns))
                 }) {
                     total += 1;
-                    quality = worse_quality(quality, sample.quality);
+                    if !config.usable(sample.quality) {
+                        bad += 1;
+                        continue;
+                    }
+                    usable += 1;
                     if let Some(value) = numeric_value(&sample.value) {
                         if matches!(kind, AggregateKind::TimeAverage) {
                             if let Some(previous) = current {
@@ -985,6 +1068,7 @@ impl HistoryStore {
                         weighted_ns += width;
                     }
                 }
+                let quality = config.quality(usable, bad);
                 let value = match kind {
                     AggregateKind::Count if total > 0 => Some(total as f64),
                     AggregateKind::Average if count > 0 => Some(sum / count as f64),
@@ -2366,12 +2450,13 @@ unsafe extern "C" fn read_processed(
         };
 
         let offset = continuation_offset(&node.continuationPoint);
-        let page = store.aggregate_page(
+        let page = store.aggregate_page_with_config(
             &point_id,
             start_ns,
             end_ns,
             interval_ns,
             kind,
+            AggregateConfig::from_details(details),
             offset,
             MAX_VALUES_PER_READ,
         );
@@ -2651,10 +2736,14 @@ mod tests {
     use std::time::Duration;
 
     fn state(value: f64, timestamp: SystemTime) -> PointState {
+        state_with_quality(value, timestamp, PointQuality::Good)
+    }
+
+    fn state_with_quality(value: f64, timestamp: SystemTime, quality: PointQuality) -> PointState {
         PointState {
             id: "Temperature".into(),
             value: PointValue::Double(value),
-            quality: PointQuality::Good,
+            quality,
             timestamp,
             revision: 0,
         }
@@ -2732,6 +2821,82 @@ mod tests {
                 .at_time_sample("Temperature", i128::MIN, true)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn aggregate_config_uses_quality_percentages_and_skips_bad_values() {
+        let store = HistoryStore::new(10);
+        let now = SystemTime::now();
+        store.record("Temperature", &state(1.0, now));
+        store.record(
+            "Temperature",
+            &state_with_quality(2.0, now + Duration::from_millis(10), PointQuality::Bad),
+        );
+        store.record("Temperature", &state(3.0, now + Duration::from_millis(20)));
+
+        let start = unix_nanos(now);
+        let end = unix_nanos(now + Duration::from_millis(100));
+        let aggregate = |config| {
+            store.aggregate_page_with_config(
+                "Temperature",
+                start,
+                end,
+                100_000_000,
+                AggregateKind::Average,
+                config,
+                0,
+                10,
+            )
+        };
+
+        let uncertain = aggregate(AggregateConfig::default());
+        assert_eq!(uncertain.samples[0].value, PointValue::Double(2.0));
+        assert_eq!(uncertain.samples[0].quality, PointQuality::Uncertain);
+
+        let bad = aggregate(AggregateConfig {
+            percent_data_bad: 30,
+            ..AggregateConfig::default()
+        });
+        assert_eq!(bad.samples[0].quality, PointQuality::Bad);
+
+        let good = aggregate(AggregateConfig {
+            percent_data_good: 50,
+            ..AggregateConfig::default()
+        });
+        assert_eq!(good.samples[0].quality, PointQuality::Good);
+    }
+
+    #[test]
+    fn aggregate_config_reads_details_and_server_defaults() {
+        let details = UA_ReadProcessedDetails {
+            aggregateConfiguration: open62541_sys::UA_AggregateConfiguration {
+                useServerCapabilitiesDefaults: false,
+                treatUncertainAsBad: true,
+                percentDataBad: 30,
+                percentDataGood: 50,
+                useSlopedExtrapolation: false,
+            },
+            ..UA_ReadProcessedDetails::default()
+        };
+        let config = AggregateConfig::from_details(&details);
+        assert!(config.treat_uncertain_as_bad);
+        assert_eq!(config.percent_data_bad, 30);
+        assert_eq!(config.percent_data_good, 50);
+
+        let defaults = UA_ReadProcessedDetails {
+            aggregateConfiguration: open62541_sys::UA_AggregateConfiguration {
+                useServerCapabilitiesDefaults: true,
+                treatUncertainAsBad: true,
+                percentDataBad: 1,
+                percentDataGood: 1,
+                useSlopedExtrapolation: true,
+            },
+            ..UA_ReadProcessedDetails::default()
+        };
+        let config = AggregateConfig::from_details(&defaults);
+        assert!(!config.treat_uncertain_as_bad);
+        assert_eq!(config.percent_data_bad, 100);
+        assert_eq!(config.percent_data_good, 100);
     }
 
     #[test]

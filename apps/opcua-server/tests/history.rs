@@ -6,10 +6,11 @@ mod common;
 
 use anyhow::{Context, Result};
 use comm_opcua::client_api::{
-    HistoryUpdateMode, ModifiedHistoryUpdateType, connect_sync, delete_raw_modified_history,
-    read_at_time_history, read_at_time_history_with_bounds, read_modified_history,
-    read_modified_history_entries, read_processed_average_history, read_processed_history,
-    read_raw_history, resolve_namespace, update_history_data, write_typed_value,
+    AggregateOptions, HistoryUpdateMode, ModifiedHistoryUpdateType, connect_sync,
+    delete_raw_modified_history, read_at_time_history, read_at_time_history_with_bounds,
+    read_modified_history, read_modified_history_entries, read_processed_average_history,
+    read_processed_history, read_processed_history_with_options, read_raw_history,
+    resolve_namespace, update_history_data, write_typed_value,
 };
 use common::{
     TestServer, disconnect, free_port, prepare_secure_config, wait_connectable,
@@ -17,8 +18,9 @@ use common::{
 };
 use open62541::{Client, ua};
 use open62541_sys::{
-    UA_NS0ID_AGGREGATEFUNCTION_COUNT, UA_NS0ID_AGGREGATEFUNCTION_MAXIMUM,
-    UA_NS0ID_AGGREGATEFUNCTION_MINIMUM, UA_NS0ID_AGGREGATEFUNCTION_TIMEAVERAGE,
+    UA_NS0ID_AGGREGATEFUNCTION_AVERAGE, UA_NS0ID_AGGREGATEFUNCTION_COUNT,
+    UA_NS0ID_AGGREGATEFUNCTION_MAXIMUM, UA_NS0ID_AGGREGATEFUNCTION_MINIMUM,
+    UA_NS0ID_AGGREGATEFUNCTION_TIMEAVERAGE,
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -331,6 +333,90 @@ async fn history_read_processed_aggregates() -> Result<()> {
     assert!(
         (3.9..=4.0).contains(&average),
         "TimeAverage 应接近最后保持值 4.0，实际 {average}"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn history_read_processed_honors_aggregate_config() -> Result<()> {
+    let port = free_port()?;
+    let (endpoint, _server) = TestServer::start(port, POINTS)?;
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, NAMESPACE_URI).await?;
+    let temperature = ua::NodeId::string(ns, "Temperature");
+    disconnect(client).await;
+    let mut history_client = Client::new(&endpoint)?;
+
+    let now = unix_nanos(Duration::ZERO)?;
+    let at = |offset_secs: i128| {
+        ua::DateTime::try_from_unix_timestamp_nanos(now + offset_secs * 1_000_000_000)
+            .context("构造聚合配置样本时间失败")
+    };
+    let good_one = ua::DataValue::new(ua::Variant::scalar(ua::Double::new(1.0)))
+        .with_source_timestamp(&at(-3)?);
+    let bad = ua::DataValue::new(ua::Variant::scalar(ua::Double::new(2.0)))
+        .with_source_timestamp(&at(-2)?)
+        .with_status(&ua::StatusCode::BAD);
+    let good_three = ua::DataValue::new(ua::Variant::scalar(ua::Double::new(3.0)))
+        .with_source_timestamp(&at(-1)?);
+    let statuses = update_history_data(
+        &mut history_client,
+        &temperature,
+        &[good_one, bad, good_three],
+        HistoryUpdateMode::Insert,
+    )?;
+    assert!(
+        statuses.iter().all(|status| status.is_good()),
+        "插入聚合配置样本失败: {statuses:?}"
+    );
+
+    let start = at(-4)?;
+    let end = at(1)?;
+    let mut read = |options| {
+        read_processed_history_with_options(
+            &mut history_client,
+            &temperature,
+            &start,
+            &end,
+            10_000.0,
+            UA_NS0ID_AGGREGATEFUNCTION_AVERAGE,
+            options,
+        )
+    };
+    let default = read(AggregateOptions::default())?;
+    let bad = read(AggregateOptions {
+        percent_data_bad: 30,
+        ..AggregateOptions::default()
+    })?;
+    let good = read(AggregateOptions {
+        percent_data_good: 50,
+        ..AggregateOptions::default()
+    })?;
+    history_client.disconnect();
+
+    let value = |values: &[ua::DataValue]| -> Result<f64> {
+        assert_eq!(values.len(), 1, "应返回一个聚合桶");
+        values[0]
+            .value()
+            .and_then(|variant| variant.to_scalar::<ua::Double>())
+            .map(|value| value.value())
+            .context("聚合配置结果不是 Double")
+    };
+    assert_eq!(value(&default)?, 2.0, "Bad 样本不应参与 Average");
+    assert!(
+        default[0]
+            .status()
+            .is_some_and(|status| status.is_uncertain()),
+        "默认阈值下 2/3 Good 应为 Uncertain"
+    );
+    assert!(
+        bad[0].status().is_some_and(|status| status.is_bad()),
+        "PercentDataBad=30 时应为 Bad"
+    );
+    assert!(
+        good[0].status().is_some_and(|status| status.is_good()),
+        "PercentDataGood=50 时应为 Good"
     );
 
     Ok(())

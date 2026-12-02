@@ -4,7 +4,8 @@
 //! - `read_raw_history()` 使用 `UA_Client_HistoryRead_raw` 自动跟随 continuation point；
 //! - `read_processed_average_history()` / `read_processed_history()` 手工构造
 //!   `UA_HistoryReadRequest`，请求 Average/Minimum/Maximum/TimeAverage/Count 聚合，
-//!   并自动跟随 continuation point；
+//!   并自动跟随 continuation point；`read_processed_history_with_options()` 可指定
+//!   `AggregateConfiguration` 质量阈值；
 //! - `read_at_time_history()` / `read_at_time_history_with_bounds()` 请求指定时间点的历史值，
 //!   支持 `useSimpleBounds`，并自动跟随 continuation point；
 //! - `read_modified_history()` 请求修改历史；
@@ -33,6 +34,24 @@ use open62541_sys::{
 use std::{ffi::c_void, ptr};
 
 use super::events::{EventNotification, event_filter, parse_event};
+
+/// 聚合读取的质量配置；默认值等价于服务端能力默认值。
+#[derive(Debug, Clone, Copy)]
+pub struct AggregateOptions {
+    pub treat_uncertain_as_bad: bool,
+    pub percent_data_bad: u8,
+    pub percent_data_good: u8,
+}
+
+impl Default for AggregateOptions {
+    fn default() -> Self {
+        Self {
+            treat_uncertain_as_bad: false,
+            percent_data_bad: 100,
+            percent_data_good: 100,
+        }
+    }
+}
 
 /// 读取指定节点的原始历史值，返回最旧样本优先。
 ///
@@ -654,6 +673,27 @@ pub fn read_processed_history(
     processing_interval_ms: f64,
     aggregate_id: u32,
 ) -> Result<Vec<ua::DataValue>> {
+    read_processed_history_with_options(
+        client,
+        node_id,
+        start,
+        end,
+        processing_interval_ms,
+        aggregate_id,
+        AggregateOptions::default(),
+    )
+}
+
+/// 读取聚合历史，并显式指定 AggregateConfiguration 的质量阈值。
+pub fn read_processed_history_with_options(
+    client: &mut Client,
+    node_id: &ua::NodeId,
+    start: &ua::DateTime,
+    end: &ua::DateTime,
+    processing_interval_ms: f64,
+    aggregate_id: u32,
+    options: AggregateOptions,
+) -> Result<Vec<ua::DataValue>> {
     if !processing_interval_ms.is_finite() || processing_interval_ms <= 0.0 {
         bail!("processing_interval_ms 必须是正的有限数");
     }
@@ -669,6 +709,7 @@ pub fn read_processed_history(
             end,
             processing_interval_ms,
             aggregate_id,
+            options,
             continuation.as_deref(),
         )?;
         if !status.is_good() {
@@ -684,6 +725,7 @@ pub fn read_processed_history(
 }
 
 /// 请求一页聚合结果；返回本页值、节点状态和下一页 continuation point。
+#[allow(clippy::too_many_arguments)]
 fn request_processed_page(
     client: &mut Client,
     node_id: &ua::NodeId,
@@ -691,6 +733,7 @@ fn request_processed_page(
     end: &ua::DateTime,
     processing_interval_ms: f64,
     aggregate_id: u32,
+    options: AggregateOptions,
     continuation: Option<&[u8]>,
 ) -> Result<(Vec<ua::DataValue>, ua::StatusCode, Option<Vec<u8>>)> {
     let mut aggregate_type = ua::NodeId::numeric(0, aggregate_id).into_raw();
@@ -700,7 +743,13 @@ fn request_processed_page(
         processingInterval: processing_interval_ms,
         aggregateTypeSize: 1,
         aggregateType: &mut aggregate_type,
-        ..UA_ReadProcessedDetails::default()
+        aggregateConfiguration: open62541_sys::UA_AggregateConfiguration {
+            useServerCapabilitiesDefaults: false,
+            treatUncertainAsBad: options.treat_uncertain_as_bad,
+            percentDataBad: options.percent_data_bad,
+            percentDataGood: options.percent_data_good,
+            useSlopedExtrapolation: false,
+        },
     };
     let mut node = UA_HistoryReadValueId {
         nodeId: node_id.clone().into_raw(),
