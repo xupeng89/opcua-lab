@@ -40,6 +40,9 @@ condition = "above"
 threshold = 30.0
 severity = 600
 message = "Temperature over limit"
+
+[history]
+sqlite_path = "history.sqlite3"
 "#;
 
 async fn wait_event(
@@ -99,7 +102,7 @@ async fn threshold_event_is_triggered_once_per_rising_edge() -> Result<()> {
 #[tokio::test]
 async fn event_history_returns_triggered_base_events() -> Result<()> {
     let port = free_port()?;
-    let (endpoint, _server) = TestServer::start(port, POINTS)?;
+    let (endpoint, mut server) = TestServer::start(port, POINTS)?;
     let client = wait_connectable(&endpoint).await?;
     let ns = resolve_namespace(&client, NAMESPACE_URI).await?;
     let process = ua::NodeId::string(ns, "Process");
@@ -131,6 +134,20 @@ async fn event_history_returns_triggered_base_events() -> Result<()> {
         events.len() >= 2,
         "应至少返回两条事件，实际 {}",
         events.len()
+    );
+
+    // 事件历史随 SQLite 持久化，优雅重启后仍能读回。
+    server.stop_gracefully()?;
+    server.restart()?;
+    let probe = wait_connectable(&endpoint).await?;
+    disconnect(probe).await;
+    let mut history = connect_sync(&endpoint, &SecuritySettings::default())?;
+    let persisted = read_event_history(&mut history, &process, &start, &end, 0)?;
+    history.disconnect();
+    assert!(
+        persisted.len() >= 2,
+        "重启后事件应恢复，实际 {} 条",
+        persisted.len()
     );
 
     let recorded = events

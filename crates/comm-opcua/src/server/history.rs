@@ -103,11 +103,20 @@ struct StoredSample {
     modification: Option<HistoryModification>,
 }
 
+#[derive(Debug, Clone)]
+struct StoredEvent {
+    source: String,
+    timestamp_ns: i128,
+    severity: u16,
+    message: String,
+}
+
 /// SQLite 后台线程要执行的变更；与内存更新保持同一顺序。
 enum HistoryCommand {
     Sample(StoredSample),
     /// 先删除同时间戳的旧行再插入，用于 Replace / Update。
     Upsert(StoredSample),
+    Event(StoredEvent),
     Delete {
         point_id: String,
         start_ns: i128,
@@ -245,6 +254,10 @@ impl HistoryWriter {
         self.send_command(HistoryCommand::Upsert(sample));
     }
 
+    fn send_event(&self, event: StoredEvent) {
+        self.send_command(HistoryCommand::Event(event));
+    }
+
     fn send_delete(&self, point_id: &str, start_ns: i128, end_ns: i128) {
         self.send_command(HistoryCommand::Delete {
             point_id: point_id.to_owned(),
@@ -365,6 +378,7 @@ impl HistoryStore {
         );
         let mut points = HashMap::new();
         let mut modifications = HashMap::new();
+        let mut events = VecDeque::new();
         let mut writer = None;
 
         if config.enabled
@@ -391,6 +405,7 @@ impl HistoryStore {
                 points.retain(|point_id, _| enabled_points.contains(point_id));
                 modifications.retain(|(point_id, _), _| enabled_points.contains(point_id));
             }
+            events = load_events(&connection, capacity, retention_ns)?;
             writer = Some(HistoryWriter::spawn(connection, capacity, retention_ns)?);
         }
 
@@ -404,7 +419,7 @@ impl HistoryStore {
             enabled_points,
             points: Mutex::new(points),
             modifications: Mutex::new(modifications),
-            events: Mutex::new(VecDeque::new()),
+            events: Mutex::new(events),
             writer,
         })
     }
@@ -678,12 +693,22 @@ impl HistoryStore {
         if events.len() >= self.capacity {
             events.pop_front();
         }
-        events.push_back(HistoryEventRecord {
+        let record = HistoryEventRecord {
             source: source.to_owned(),
             time_ns: unix_nanos(SystemTime::now()),
             severity,
             message: message.to_owned(),
-        });
+        };
+        events.push_back(record.clone());
+        drop(events);
+        if let Some(writer) = &self.writer {
+            writer.send_event(StoredEvent {
+                source: record.source,
+                timestamp_ns: record.time_ns,
+                severity: record.severity,
+                message: record.message,
+            });
+        }
     }
 
     /// 读取一个事件源的事件，按记录顺序分页。
@@ -1008,7 +1033,16 @@ fn init_schema(connection: &Connection) -> Result<()> {
                 user_name TEXT NOT NULL DEFAULT ''
             );
             CREATE INDEX IF NOT EXISTS idx_history_samples_point_time
-                ON history_samples (point_id, timestamp_ns);",
+                ON history_samples (point_id, timestamp_ns);
+            CREATE TABLE IF NOT EXISTS history_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source TEXT NOT NULL,
+                timestamp_ns INTEGER NOT NULL,
+                severity INTEGER NOT NULL,
+                message TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_history_events_source_time
+                ON history_events (source, timestamp_ns);",
         )
         .context("创建 History SQLite 表失败")?;
     ensure_history_columns(connection)
@@ -1125,6 +1159,37 @@ fn load_samples(
     Ok((points, modifications))
 }
 
+fn load_events(
+    connection: &Connection,
+    capacity: usize,
+    retention_ns: Option<i128>,
+) -> Result<VecDeque<HistoryEventRecord>> {
+    let cutoff = retention_ns
+        .map(|retention| to_sqlite_ns(unix_nanos(SystemTime::now()).saturating_sub(retention)))
+        .unwrap_or(i64::MIN);
+    let limit = i64::try_from(capacity).unwrap_or(i64::MAX);
+    let mut statement = connection.prepare(
+        "SELECT source, timestamp_ns, severity, message
+         FROM history_events
+         WHERE timestamp_ns >= ?1
+         ORDER BY id DESC
+         LIMIT ?2",
+    )?;
+    let rows = statement.query_map(params![cutoff, limit], |row| {
+        Ok(HistoryEventRecord {
+            source: row.get(0)?,
+            time_ns: i128::from(row.get::<_, i64>(1)?),
+            severity: row.get(2)?,
+            message: row.get(3)?,
+        })
+    })?;
+    let mut events = VecDeque::new();
+    for row in rows {
+        events.push_front(row?);
+    }
+    Ok(events)
+}
+
 fn writer_loop(
     queue: Arc<HistoryQueue>,
     mut connection: Connection,
@@ -1173,6 +1238,10 @@ fn write_batch(
                 insert_sample(&transaction, sample)?;
                 written += 1;
             }
+            HistoryCommand::Event(event) => {
+                insert_event(&transaction, event)?;
+                written += 1;
+            }
             HistoryCommand::Upsert(sample) => {
                 transaction.execute(
                     "DELETE FROM history_samples
@@ -1197,6 +1266,20 @@ fn write_batch(
     }
     transaction.commit()?;
     Ok(written)
+}
+
+fn insert_event(connection: &Connection, event: &StoredEvent) -> rusqlite::Result<()> {
+    connection.execute(
+        "INSERT INTO history_events (source, timestamp_ns, severity, message)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![
+            &event.source,
+            to_sqlite_ns(event.timestamp_ns),
+            event.severity,
+            &event.message,
+        ],
+    )?;
+    Ok(())
 }
 
 fn insert_sample(connection: &Connection, sample: &StoredSample) -> rusqlite::Result<()> {
@@ -1258,6 +1341,21 @@ fn prune(
                         ROW_NUMBER() OVER (PARTITION BY point_id ORDER BY id DESC) AS rn
                  FROM history_samples
              ) WHERE rn <= ?1
+         )",
+        params![limit],
+    )?;
+
+    if let Some(retention) = retention_ns {
+        let cutoff = to_sqlite_ns(unix_nanos(SystemTime::now()).saturating_sub(retention));
+        connection.execute(
+            "DELETE FROM history_events WHERE timestamp_ns < ?1",
+            params![cutoff],
+        )?;
+    }
+    connection.execute(
+        "DELETE FROM history_events
+         WHERE id NOT IN (
+             SELECT id FROM history_events ORDER BY id DESC LIMIT ?1
          )",
         params![limit],
     )?;
