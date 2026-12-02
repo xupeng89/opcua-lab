@@ -15,7 +15,8 @@
 | `server.rs` 拆分收口 | ✅ 已完成 | `server/` 9 个模块文件 + `integration_test.rs`（原 1068 行） |
 | 诊断节点模块化 | ✅ 已完成 | `server/diagnostics.rs` |
 | `common::conversion` 统一 | ✅ 已完成 | `common/conversion.rs`（112 行） |
-| `client::discovery`（FindServers / GetEndpoints） | ⚠️ 部分：GetEndpoints 已完成，FindServers 未做 | `crates/comm-opcua/src/client/discovery.rs` |
+| `client::discovery`（GetEndpoints） | ✅ 已完成 | `crates/comm-opcua/src/client/discovery.rs` |
+| LDS 发现（`FindServers` / `FindServersOnNetwork` / `RegisterServer`） | ✅ 已完成（直调 `open62541-sys`） | `crates/comm-opcua/src/lds.rs` |
 | 订阅恢复（`TransferSubscriptions`） | ❌ 未做（仅重建） | `client/run.rs` 重连后重建订阅 |
 | `comm-mqtt` 接入 workspace | ✅ 已完成 | `crates/comm-mqtt/`：topic/payload/config/bridge + 4 个端到端测试，见 `docs/MQTT-桥接.md` |
 | 跨协议 Point Registry / Router | ❌ 未做 | — |
@@ -104,7 +105,7 @@
 
 | 缺口 | 现状 | 影响 | 优先级 |
 | --- | --- | --- | --- |
-| `client::discovery` | `GetEndpoints`、局域网扫描、mDNS 浏览已完成；`FindServers` / LDS 注册未做 | 已知地址和探测发现可用，标准 LDS 发现不可用 | P1 |
+| LDS 依赖现成 DiscoveryServer | `lds.rs` 已实现 `FindServers` / `FindServersOnNetwork` 查询与 `RegisterServer` 周期注册，但没有内置 LDS 服务端 | 现场需要一台 LDS 才能走目录发现；可用局域网扫描 / mDNS 兜底 | P2 |
 | 订阅恢复 | 重连后重建订阅，未用 `TransferSubscriptions` | 断线期间的通知丢失无法续传 | P1 |
 | `comm-modbus` 写回 PLC | 仅采集，UA 写入不下发到从站 | 设定值下发需要区分采集值与外部写入 | P1 |
 | `comm-mqtt` 鉴权与 TLS | 只有 broker/port/client_id 等基础字段，无 username/password、无 TLS | 接真实产线 broker 前必须补 | P1 |

@@ -4,8 +4,9 @@
 //! 配错策略时立刻拿到“服务端提供了哪些端点”，而不是在安全握手阶段收到一条
 //! 难以定位的 BadSecurityPolicyRejected。
 //!
-//! 已知限制：`open62541` 绑定没有暴露 `FindServers`（LDS/LDS-ME 发现），
-//! 因此这里只能对**已知地址**做端点枚举；网络级自动发现需要扩展 `open62541-sys`。
+//! 边界：这里只做**已知地址**的端点枚举（`GetEndpoints`）。LDS 目录查询
+//! （`FindServers` / `FindServersOnNetwork`）在 `crate::lds`，直调
+//! `open62541-sys` 补齐了高层封装未暴露的这三个发现服务。
 
 use anyhow::{Context, Result};
 use comm_config::DiscoveryConfig;
