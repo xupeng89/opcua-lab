@@ -7,7 +7,7 @@
 当前仍是 **spike 实现**：
 
 - 默认只存在进程内存，重启即丢失；配置 `[history].sqlite_path` 后才持久化；
-- 每个点位默认保留最近 1024 条，可通过 `[history].capacity` 调整；
+- 每个点位默认保留最近 1024 条，可通过 `[history].capacity` 调整；事件按事件源（source）各自计数，每个源同样保留最近 `capacity` 条，单源事件风暴不会挤占其他源的历史；
 - 可按 `[history].retention_secs` 按时间淘汰样本；省略时只受容量限制；
 - 每次读取最多返回 1000 条，超过时通过 continuation point 分页；
 - 已实现 `readRaw`、`readProcessed`（Average/Minimum/Maximum/TimeAverage/Count，含 continuation point）、`readAtTime`（含 continuation point）、`readModified`，以及 `updateData` / `deleteRawModified`；SQLite 会持久化样本变更和修改类型/修改时间/修改用户，重启后 `readModified` 仍能返回 REPLACE / UPDATE 及原用户名；`readEvent` 支持内部阈值事件的标准 BaseEventType 字段（SourceName=对象 display name、Time=点位源时间戳、ReceiveTime=服务端记录时间）和 `whereClause` 的 Severity 数值比较、SourceName/Message 等值过滤，`deleteEvent` 按 EventId（ReceiveTime 编码）删除事件（逐 ID 返回操作状态），事件与样本一样写入 SQLite；
@@ -59,7 +59,7 @@
 - 读路径在锁内完成过滤和克隆，单次上限 1000 条；比写路径重，但 spike 阶段先保证语义正确。
 - SQLite 后台线程每批最多 64 条变更事务写入，每 128 条清理一次超出容量/保留时长的行；队列满时丢弃最旧变更，保留最新趋势，并累计计数/定期告警。
 - `history_samples` 保存 `point_id`、`timestamp_ns`、`value_json`、`quality`、`update_type`、`modification_time_ns`、`user_name`；`user_name` 取自 HistoryUpdate 的登录会话，匿名会话为空；旧库启动时通过 `PRAGMA table_info` 检查并按列名 `ALTER TABLE` 补列，已有 raw 样本按 INSERT 解释，不需要手工迁移。
-- `history_events` 保存 `source`、`timestamp_ns`、`severity`、`message`；事件容量与 `[history].capacity` 一致，`retention_secs` 同时作用于事件和样本。
+- `history_events` 保存 `source`、`source_name`、`timestamp_ns`、`receive_time_ns`、`severity`、`message`；事件容量按 `source` 分区各保留 `[history].capacity` 条（内存与 SQLite 裁剪均按 `PARTITION BY source`），`retention_secs` 同时作用于事件和样本。
 - 停服时 open62541 调用 `UA_HistoryDatabase.clear`，通过 `Arc::from_raw` 释放回调上下文强引用；`ServerRuntime` 同时持有 `Arc`，避免回调期间悬空。
 - 服务端注册一个 20 ms 的空心跳回调，把 `UA_Server_run_iterate(waitInternal = true)` 的等待上限压到 20 ms，避免 open62541 内部最长 10 s 的等待拖慢 SIGTERM 停机和配置重载；空闲时仍由回调驱动，不忙等。
 - 测试启动服务端时通过 `pre_exec` 清空继承的信号掩码；否则测试进程被阻塞的 SIGTERM 会让优雅停机退化到 10 s 后强杀。
@@ -93,6 +93,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 - HistoryUpdate Replace/Insert 后优雅重启，SQLite 恢复 71/72/88/99，且 `readModified` 仍把 88 标记为 REPLACE；安全模式下 `operator` 插入的样本，`readModified` 返回 `user_name = "operator"`；再删除并重启，历史保持为空；
 - 阈值事件触发后，`readEvent` 返回 severity=600、SourceName=DTSP Process（对象 display name，与 live 事件一致）、非空 EventId、Time 和 ReceiveTime；Time 落在触发点位的写入时间区间内（而非监控检测时刻），ReceiveTime 不早于 Time；回落再触发产生第二条事件，`numValuesPerNode = 1` 时客户端自动续读返回两条；优雅重启后事件历史仍能读回；SourceName 等值过滤按 display name 命中、按旧 source ID 不再命中；
 - SQLite 路径切换后，合并的样本、事件与 Replace 修改元信息（类型/用户）持久化到新库，重启可读回；旧写队列在 Drop 时排空到旧库，无竞态丢写；
+- 单源连发 5 条事件（capacity=3）时该源只保留最近 3 条，另一源事件不受影响；重启后按源配额从 SQLite 恢复；
 - 3 个并发读取线程与外部写入同时运行，75 次 HistoryRead 全部成功，p99 低于 2 s；
 - 读取线程持续请求时发送 SIGTERM，服务端完成正常收尾，读取线程退出且测试在 10 s 内结束。
 
@@ -110,7 +111,7 @@ capacity = 1024
 ```
 
 - `enabled` 缺省 `true`，保持旧配置行为；关闭后不注册历史数据库，也不写 `Historizing`。
-- `capacity` 缺省 1024，校验范围 `1..=1_000_000`。
+- `capacity` 缺省 1024，校验范围 `1..=1_000_000`；样本按点位、事件按事件源分别计数，总内存上限约为 `capacity × 点位数`（样本）与 `capacity × 事件源数`（事件）。
 - `retention_secs` 省略表示不按时间淘汰；设置后不能为 0。
 - `sample_interval_ms` 是全局最小采样间隔；省略表示记录每次更新，设置后不能为 0。点位可用同名 `sample_interval_ms` 覆盖全局值。
 - 点位 `deadband` 是绝对死区，仅数值型标量生效；与上一条已记录样本比较，小于死区且质量未变化时跳过，质量变化始终记录。

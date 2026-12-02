@@ -490,8 +490,35 @@ pub(crate) struct HistoryStore {
     enabled_points: Option<HashSet<String>>,
     points: Mutex<HashMap<String, VecDeque<HistorySample>>>,
     modifications: Mutex<HashMap<(String, i128), HistoryModification>>,
+    /// 事件按时间有序存放；容量按事件源（source）独立计数，单源风暴不会挤掉其他源。
     events: Mutex<VecDeque<HistoryEventRecord>>,
     writer: Option<HistoryWriter>,
+}
+
+/// 按事件源各自保留最近 `capacity` 条，删除各源中较旧的多余记录。
+fn trim_events(events: &mut VecDeque<HistoryEventRecord>, capacity: usize) {
+    // 总量不超过单源配额时任何源都不可能超限，避免常见路径逐次扫描。
+    if events.len() <= capacity {
+        return;
+    }
+    let mut kept: HashMap<&str, usize> = HashMap::new();
+    let mut keep = vec![false; events.len()];
+    for (index, event) in events.iter().enumerate().rev() {
+        let count = kept.entry(event.source.as_str()).or_default();
+        if *count < capacity {
+            *count += 1;
+            keep[index] = true;
+        }
+    }
+    if keep.iter().all(|keep| *keep) {
+        return;
+    }
+    let mut index = 0;
+    events.retain(|_| {
+        let keep_current = keep[index];
+        index += 1;
+        keep_current
+    });
 }
 
 impl HistoryStore {
@@ -686,9 +713,7 @@ impl HistoryStore {
             events
                 .make_contiguous()
                 .sort_unstable_by_key(|event| event.time_ns);
-            while events.len() > self.capacity {
-                events.pop_front();
-            }
+            trim_events(&mut events, self.capacity);
         }
 
         // 合并数据落盘到新库。样本统一用 Upsert（先删同时间戳旧行再插入），
@@ -1055,9 +1080,6 @@ impl HistoryStore {
             return;
         }
         let mut events = self.events.lock().unwrap_or_else(|err| err.into_inner());
-        if events.len() >= self.capacity {
-            events.pop_front();
-        }
         let record = HistoryEventRecord {
             source: source.to_owned(),
             source_name: source_name.to_owned(),
@@ -1067,6 +1089,7 @@ impl HistoryStore {
             message: message.to_owned(),
         };
         events.push_back(record.clone());
+        trim_events(&mut events, self.capacity);
         drop(events);
         if let Some(writer) = &self.writer {
             writer.send_event(StoredEvent {
@@ -1823,10 +1846,14 @@ fn load_events(
     let limit = i64::try_from(capacity).unwrap_or(i64::MAX);
     let mut statement = connection.prepare(
         "SELECT source, source_name, timestamp_ns, receive_time_ns, severity, message
-         FROM history_events
-         WHERE timestamp_ns >= ?1
-         ORDER BY id DESC
-         LIMIT ?2",
+         FROM (
+             SELECT source, source_name, timestamp_ns, receive_time_ns, severity, message, id,
+                    ROW_NUMBER() OVER (PARTITION BY source ORDER BY id DESC) AS rn
+             FROM history_events
+             WHERE timestamp_ns >= ?1
+         )
+         WHERE rn <= ?2
+         ORDER BY id ASC",
     )?;
     let rows = statement.query_map(params![cutoff, limit], |row| {
         Ok(HistoryEventRecord {
@@ -1840,7 +1867,7 @@ fn load_events(
     })?;
     let mut events = VecDeque::new();
     for row in rows {
-        events.push_front(row?);
+        events.push_back(row?);
     }
     Ok(events)
 }
@@ -2036,7 +2063,11 @@ fn prune(
     connection.execute(
         "DELETE FROM history_events
          WHERE id NOT IN (
-             SELECT id FROM history_events ORDER BY id DESC LIMIT ?1
+             SELECT id FROM (
+                 SELECT id,
+                        ROW_NUMBER() OVER (PARTITION BY source ORDER BY id DESC) AS rn
+                 FROM history_events
+             ) WHERE rn <= ?1
          )",
         params![limit],
     )?;
@@ -4368,6 +4399,79 @@ mod tests {
         assert_eq!(modification.user_name, "operator");
         drop(modifications);
         drop(store_b2);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn event_capacity_is_per_source() {
+        let store = HistoryStore::new(3);
+        let now = SystemTime::now();
+        for index in 0..5 {
+            store.record_event(
+                "Process",
+                "DTSP Process",
+                600,
+                &format!("p{index}"),
+                unix_nanos(now + Duration::from_millis(index)),
+            );
+        }
+        for index in 0..2 {
+            store.record_event(
+                "Reactor",
+                "DTSP Reactor",
+                900,
+                &format!("r{index}"),
+                unix_nanos(now + Duration::from_millis(index)),
+            );
+        }
+
+        let process = store.read_event_page("Process", 0, i128::MAX, 0, 0, None);
+        assert_eq!(process.events.len(), 3, "单源应保留 capacity 条");
+        assert_eq!(process.events[0].message, "p2", "应淘汰该源最旧的记录");
+        // 另一事件源不受单源风暴影响。
+        let reactor = store.read_event_page("Reactor", 0, i128::MAX, 0, 0, None);
+        assert_eq!(reactor.events.len(), 2);
+        assert_eq!(store.events.lock().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn sqlite_keeps_event_quota_per_source() {
+        let dir = std::env::temp_dir().join(format!(
+            "opcua-history-event-quota-{}-{}",
+            std::process::id(),
+            unix_nanos(SystemTime::now())
+        ));
+        fs::create_dir_all(&dir).expect("创建临时目录");
+        let config = comm_config::HistoryConfig {
+            capacity: 3,
+            sqlite_path: Some("history.sqlite3".into()),
+            ..comm_config::HistoryConfig::default()
+        };
+        let points = || vec![history_point("Temperature", None, None)];
+        let now = SystemTime::now();
+
+        {
+            let store =
+                HistoryStore::from_config(&config, points(), &dir).expect("创建 SQLite 历史");
+            for index in 0..5 {
+                store.record_event(
+                    "Process",
+                    "DTSP Process",
+                    600,
+                    &format!("p{index}"),
+                    unix_nanos(now + Duration::from_millis(index)),
+                );
+            }
+            store.record_event("Reactor", "DTSP Reactor", 900, "r0", unix_nanos(now));
+        }
+
+        let store = HistoryStore::from_config(&config, points(), &dir).expect("重开 SQLite 历史");
+        let process = store.read_event_page("Process", 0, i128::MAX, 0, 0, None);
+        assert_eq!(process.events.len(), 3, "重启后单源配额应保持");
+        assert_eq!(process.events[0].message, "p2");
+        let reactor = store.read_event_page("Reactor", 0, i128::MAX, 0, 0, None);
+        assert_eq!(reactor.events.len(), 1, "其他源事件不应被挤掉");
+        drop(store);
         fs::remove_dir_all(dir).ok();
     }
 }
