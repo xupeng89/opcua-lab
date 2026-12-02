@@ -3,6 +3,7 @@
 enabled = true
 capacity = 1024
 # retention_secs = 86400
+# sqlite_path = "data/history.sqlite3"
 
 [[objects]]
 id = "Process"

@@ -2,11 +2,11 @@
 
 ## 状态
 
-最小闭环已打通：服务端注册原生 `UA_HistoryDatabase`，外部写入、Methods 写入与模拟源更新进入内存环形缓冲，客户端可通过 raw `HistoryRead` 按时间范围读回样本。
+最小闭环已打通：服务端注册原生 `UA_HistoryDatabase`，外部写入、Methods 写入与模拟源更新进入内存环形缓冲，客户端可通过 raw `HistoryRead` 按时间范围读回样本。配置 `sqlite_path` 后，样本同时由后台线程写入 SQLite，进程重启时恢复。
 
-这是 **spike 实现**，不是最终持久化方案：
+当前仍是 **spike 实现**：
 
-- 数据只存在进程内存，重启即丢失；
+- 默认只存在进程内存，重启即丢失；配置 `[history].sqlite_path` 后才持久化；
 - 每个点位默认保留最近 1024 条，可通过 `[history].capacity` 调整；
 - 可按 `[history].retention_secs` 按时间淘汰样本；省略时只受容量限制；
 - 每次读取最多返回 1000 条，超过时通过 continuation point 分页；
@@ -17,6 +17,7 @@
 
 - `crates/comm-opcua/src/server/history.rs`
   - `HistoryStore`：点位 ID → `VecDeque<HistorySample>`；
+  - `HistoryWriter`：有界 mpsc + 后台线程，把样本写入 SQLite；启动时按容量/保留时长恢复；
   - `install()`：把 `UA_HistoryDatabase { readRaw, clear, context }` 写入 `UA_ServerConfig`；
   - `read_raw`：在 open62541 服务线程内同步读取内存，填充 `UA_HistoryData`；
   - `read_page`：按 offset 返回一页，并把下一页 offset 编码进 continuation point。
@@ -37,8 +38,9 @@
 ## 线程与锁
 
 - `readRaw` 运行在 open62541 服务线程，只做 `Mutex<HashMap>` 的短查询和值拷贝，不跨 await、不访问网络。
-- 写路径在数据源线程/外部写入回调中加锁追加，单次操作是 `VecDeque` 的 `pop_front` + `push_back`。
+- 写路径在数据源线程/外部写入回调中加锁追加，单次操作是 `VecDeque` 的 `pop_front` + `push_back`；SQLite 写入只投递到有界队列，不阻塞回调。
 - 读路径在锁内完成过滤和克隆，单次上限 1000 条；比写路径重，但 spike 阶段先保证语义正确。
+- SQLite 后台线程每 128 条清理一次超出容量/保留时长的行；队列满时丢弃最旧样本，保留最新趋势，并累计计数/定期告警。
 - 停服时 open62541 调用 `UA_HistoryDatabase.clear`，通过 `Arc::from_raw` 释放回调上下文强引用；`ServerRuntime` 同时持有 `Arc`，避免回调期间悬空。
 
 ## 验证
@@ -66,16 +68,18 @@ cargo clippy --workspace --all-targets -- -D warnings
 enabled = true
 capacity = 1024
 # retention_secs = 86400
+# sqlite_path = "data/history.sqlite3"
 ```
 
 - `enabled` 缺省 `true`，保持旧配置行为；关闭后不注册历史数据库，也不写 `Historizing`。
 - `capacity` 缺省 1024，校验范围 `1..=1_000_000`。
 - `retention_secs` 省略表示不按时间淘汰；设置后不能为 0。
+- `sqlite_path` 省略时只使用内存；相对路径按 `points.toml` 所在目录解析。
 - 配置在 Server 启动时读取；当前进程内热重载不会改变已创建的历史存储。
 
 ## 后续（若立项）
 
-1. 存储换成 SQLite（`busy_timeout` + 单次查询上限），写路径通过 `std::sync::mpsc` 投递，避免服务线程做磁盘 IO。
+1. SQLite 写路径改为批量事务/批量 INSERT，降低每条样本一次提交的开销。
 2. 增加采样策略（按最小间隔/死区）和点位级历史开关。
 3. 按会话/角色校验 HistoryRead 权限。
 4. 压测 p99 回调耗时、并发读写、停服回调，确认后再考虑聚合读取。

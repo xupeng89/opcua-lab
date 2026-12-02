@@ -1,9 +1,10 @@
-//! 服务端历史数据：内存环形缓冲 + 原生 `UA_HistoryDatabase` 回调。
+//! 服务端历史数据：内存环形缓冲 + 可选 SQLite 持久化 + 原生 `UA_HistoryDatabase` 回调。
 //!
-//! 这是 P3 的 spike 实现：先把 HistoryRead 的最小链路打通，存储只保留每点位最近
-//! `capacity` 条样本，进程退出即丢失。回调运行在 open62541 服务线程，只做内存读写，
-//! 不跨线程 await，也不访问网络。
+//! 回调运行在 open62541 服务线程，只做内存读写，不跨线程 await，也不访问网络或磁盘。
+//! 配置 `sqlite_path` 时，写路径通过有界 mpsc 交给后台线程落盘，启动时从 SQLite
+//! 恢复每个点位最近的样本；未配置时保持纯内存。
 
+use anyhow::{Context, Result};
 use comm_core::{PointQuality, PointState, PointValue};
 use open62541::{DataType as _, Server, ua};
 use open62541_sys::{
@@ -11,12 +12,16 @@ use open62541_sys::{
     UA_HistoryReadResult, UA_HistoryReadValueId, UA_ReadRawModifiedDetails, UA_RequestHeader,
     UA_Server, UA_TYPES, UA_TYPES_DATAVALUE, UA_TimestampsToReturn,
 };
+use rusqlite::{Connection, params};
 use std::{
     collections::{HashMap, VecDeque},
     ffi::c_void,
+    fmt, fs,
+    path::{Path, PathBuf},
     ptr,
-    sync::{Arc, Mutex},
-    time::{SystemTime, UNIX_EPOCH},
+    sync::{Arc, Condvar, Mutex},
+    thread::{self, JoinHandle},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 /// 每个点位保留的样本数；与 TUI 事件队列一样，用固定上限防止长期运行吃满内存。
@@ -24,6 +29,10 @@ use std::{
 pub(crate) const DEFAULT_HISTORY_CAPACITY: usize = comm_config::DEFAULT_HISTORY_CAPACITY;
 /// 单次 HistoryRead 最多返回的样本数；客户端传 0 时也按这个上限截断。
 pub(crate) const MAX_VALUES_PER_READ: usize = 1000;
+/// SQLite 写队列长度；磁盘慢时丢最旧样本，绝不阻塞采集/服务线程。
+const HISTORY_QUEUE_CAPACITY: usize = 4096;
+/// 每写入这么多条，清理一次超出容量/保留时长的行。
+const PRUNE_INTERVAL: usize = 128;
 
 #[derive(Debug, Clone)]
 pub(crate) struct HistorySample {
@@ -38,6 +47,147 @@ pub(crate) struct HistoryPage {
     pub(crate) next_offset: Option<usize>,
 }
 
+#[derive(Debug)]
+struct StoredSample {
+    point_id: String,
+    timestamp_ns: i128,
+    value: PointValue,
+    quality: PointQuality,
+}
+
+/// 有界写队列。与 mpsc 的 `try_send` 不同，满时淘汰最旧样本，保留最新趋势。
+struct HistoryQueue {
+    capacity: usize,
+    state: Mutex<HistoryQueueState>,
+    ready: Condvar,
+}
+
+struct HistoryQueueState {
+    samples: VecDeque<StoredSample>,
+    closed: bool,
+    dropped: u64,
+}
+
+impl HistoryQueue {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            state: Mutex::new(HistoryQueueState {
+                samples: VecDeque::new(),
+                closed: false,
+                dropped: 0,
+            }),
+            ready: Condvar::new(),
+        }
+    }
+
+    /// 返回累计丢弃数（本次发生了淘汰时）；队列已关闭时返回 `None`。
+    fn push(&self, sample: StoredSample) -> Option<u64> {
+        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        if state.closed {
+            return None;
+        }
+        let dropped = if state.samples.len() >= self.capacity {
+            state.samples.pop_front();
+            state.dropped += 1;
+            Some(state.dropped)
+        } else {
+            None
+        };
+        state.samples.push_back(sample);
+        drop(state);
+        self.ready.notify_one();
+        dropped
+    }
+
+    fn pop(&self) -> Option<StoredSample> {
+        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        loop {
+            if let Some(sample) = state.samples.pop_front() {
+                return Some(sample);
+            }
+            if state.closed {
+                return None;
+            }
+            state = self
+                .ready
+                .wait(state)
+                .unwrap_or_else(|err| err.into_inner());
+        }
+    }
+
+    fn close(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        state.closed = true;
+        drop(state);
+        self.ready.notify_all();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .samples
+            .len()
+    }
+
+    #[cfg(test)]
+    fn dropped(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .dropped
+    }
+}
+
+/// SQLite 后台写线程句柄；Drop 时关闭队列并等待线程收尾。
+struct HistoryWriter {
+    queue: Arc<HistoryQueue>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl fmt::Debug for HistoryWriter {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("HistoryWriter")
+            .finish_non_exhaustive()
+    }
+}
+
+impl HistoryWriter {
+    fn spawn(connection: Connection, capacity: usize, retention_ns: Option<i128>) -> Result<Self> {
+        let queue = Arc::new(HistoryQueue::new(HISTORY_QUEUE_CAPACITY));
+        let writer_queue = Arc::clone(&queue);
+        let handle = thread::Builder::new()
+            .name("history-sqlite".to_owned())
+            .spawn(move || writer_loop(writer_queue, connection, capacity, retention_ns))
+            .context("启动 History SQLite 写线程失败")?;
+        Ok(Self {
+            queue,
+            handle: Some(handle),
+        })
+    }
+
+    fn send(&self, sample: StoredSample) {
+        if let Some(dropped) = self.queue.push(sample)
+            && (dropped == 1 || dropped.is_multiple_of(1000))
+        {
+            comm_core::log_err!("[History] SQLite 队列满，已丢弃最旧样本，累计 {dropped} 条");
+        }
+    }
+}
+
+impl Drop for HistoryWriter {
+    fn drop(&mut self) {
+        // 先关闭队列，writer_loop 排空后退出；再 join 等最后一次清理完成。
+        self.queue.close();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// 所有 Server 实例共享的历史缓冲。键是点位配置里的 `point.id`，与 NodeId 字符串一致。
 #[derive(Debug)]
 pub(crate) struct HistoryStore {
@@ -45,6 +195,7 @@ pub(crate) struct HistoryStore {
     capacity: usize,
     retention_ns: Option<i128>,
     points: Mutex<HashMap<String, VecDeque<HistorySample>>>,
+    writer: Option<HistoryWriter>,
 }
 
 impl HistoryStore {
@@ -54,25 +205,58 @@ impl HistoryStore {
     }
 
     #[cfg(test)]
-    pub(crate) fn with_retention(capacity: usize, retention: Option<std::time::Duration>) -> Self {
+    pub(crate) fn with_retention(capacity: usize, retention: Option<Duration>) -> Self {
         Self {
             enabled: true,
             capacity: capacity.max(1),
             retention_ns: retention
                 .map(|duration| i128::try_from(duration.as_nanos()).unwrap_or(i128::MAX)),
             points: Mutex::new(HashMap::new()),
+            writer: None,
         }
     }
 
-    pub(crate) fn from_config(config: &comm_config::HistoryConfig) -> Self {
-        Self {
-            enabled: config.enabled,
-            capacity: config.capacity.max(1),
-            retention_ns: config
-                .retention_secs
-                .map(|seconds| i128::from(seconds).saturating_mul(1_000_000_000)),
-            points: Mutex::new(HashMap::new()),
+    pub(crate) fn from_config(
+        config: &comm_config::HistoryConfig,
+        base_dir: &Path,
+    ) -> Result<Self> {
+        let capacity = config.capacity.max(1);
+        let retention_ns = config
+            .retention_secs
+            .map(|seconds| i128::from(seconds).saturating_mul(1_000_000_000));
+        let mut points = HashMap::new();
+        let mut writer = None;
+
+        if config.enabled
+            && let Some(raw_path) = config
+                .sqlite_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+        {
+            let path = resolve_history_path(base_dir, raw_path);
+            if let Some(parent) = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+            {
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("创建 History 目录失败: {}", parent.display()))?;
+            }
+            let connection = Connection::open(&path)
+                .with_context(|| format!("打开 History SQLite 失败: {}", path.display()))?;
+            configure_connection(&connection)?;
+            init_schema(&connection)?;
+            points = load_samples(&connection, capacity, retention_ns)?;
+            writer = Some(HistoryWriter::spawn(connection, capacity, retention_ns)?);
         }
+
+        Ok(Self {
+            enabled: config.enabled,
+            capacity,
+            retention_ns,
+            points: Mutex::new(points),
+            writer,
+        })
     }
 
     pub(crate) fn enabled(&self) -> bool {
@@ -110,6 +294,16 @@ impl HistoryStore {
             value: state.value.clone(),
             quality: state.quality,
         });
+        drop(points);
+
+        if let Some(writer) = &self.writer {
+            writer.send(StoredSample {
+                point_id: point_id.to_owned(),
+                timestamp_ns,
+                value: state.value.clone(),
+                quality: state.quality,
+            });
+        }
     }
 
     /// 按时间范围读取，返回最旧的样本优先；`max == 0` 时使用默认上限。
@@ -174,6 +368,195 @@ fn unix_nanos(time: SystemTime) -> i128 {
     match time.duration_since(UNIX_EPOCH) {
         Ok(duration) => duration.as_nanos().cast_signed(),
         Err(error) => -error.duration().as_nanos().cast_signed(),
+    }
+}
+
+fn resolve_history_path(base_dir: &Path, raw: &str) -> PathBuf {
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        path.to_owned()
+    } else {
+        base_dir.join(path)
+    }
+}
+
+fn configure_connection(connection: &Connection) -> Result<()> {
+    connection
+        .busy_timeout(Duration::from_millis(500))
+        .context("设置 History SQLite busy_timeout 失败")?;
+    connection
+        .execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")
+        .context("配置 History SQLite 失败")?;
+    Ok(())
+}
+
+fn init_schema(connection: &Connection) -> Result<()> {
+    connection
+        .execute_batch(
+            "CREATE TABLE IF NOT EXISTS history_samples (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                point_id TEXT NOT NULL,
+                timestamp_ns INTEGER NOT NULL,
+                value_json TEXT NOT NULL,
+                quality INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_history_samples_point_time
+                ON history_samples (point_id, timestamp_ns);",
+        )
+        .context("创建 History SQLite 表失败")?;
+    Ok(())
+}
+
+fn load_samples(
+    connection: &Connection,
+    capacity: usize,
+    retention_ns: Option<i128>,
+) -> Result<HashMap<String, VecDeque<HistorySample>>> {
+    let cutoff = retention_ns
+        .map(|retention| to_sqlite_ns(unix_nanos(SystemTime::now()).saturating_sub(retention)));
+    let point_ids = connection
+        .prepare("SELECT DISTINCT point_id FROM history_samples")?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let limit = i64::try_from(capacity).unwrap_or(i64::MAX);
+    let cutoff = cutoff.unwrap_or(i64::MIN);
+    let mut points = HashMap::new();
+
+    for point_id in point_ids {
+        let mut statement = connection.prepare(
+            "SELECT timestamp_ns, value_json, quality
+             FROM history_samples
+             WHERE point_id = ?1 AND timestamp_ns >= ?2
+             ORDER BY timestamp_ns DESC
+             LIMIT ?3",
+        )?;
+        let rows = statement.query_map(params![point_id, cutoff, limit], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, u8>(2)?,
+            ))
+        })?;
+
+        let mut samples = VecDeque::new();
+        for row in rows {
+            let (timestamp_ns, value_json, quality) = row?;
+            let value = match serde_json::from_str::<PointValue>(&value_json) {
+                Ok(value) => value,
+                Err(error) => {
+                    comm_core::log_err!(
+                        "[History] 跳过无法解析的 SQLite 样本 point={point_id}: {error}"
+                    );
+                    continue;
+                }
+            };
+            samples.push_front(HistorySample {
+                timestamp_ns: i128::from(timestamp_ns),
+                value,
+                quality: quality_from_code(quality),
+            });
+        }
+
+        if !samples.is_empty() {
+            points.insert(point_id, samples);
+        }
+    }
+
+    Ok(points)
+}
+
+fn writer_loop(
+    queue: Arc<HistoryQueue>,
+    connection: Connection,
+    capacity: usize,
+    retention_ns: Option<i128>,
+) {
+    let mut writes = 0usize;
+    while let Some(sample) = queue.pop() {
+        let value_json = match serde_json::to_string(&sample.value) {
+            Ok(value) => value,
+            Err(error) => {
+                comm_core::log_err!("[History] 序列化样本失败: {error}");
+                continue;
+            }
+        };
+        if let Err(error) = connection.execute(
+            "INSERT INTO history_samples (point_id, timestamp_ns, value_json, quality)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                sample.point_id,
+                to_sqlite_ns(sample.timestamp_ns),
+                value_json,
+                quality_code(sample.quality),
+            ],
+        ) {
+            comm_core::log_err!("[History] 写入 SQLite 失败: {error}");
+            continue;
+        }
+
+        writes += 1;
+        if writes.is_multiple_of(PRUNE_INTERVAL)
+            && let Err(error) = prune(&connection, capacity, retention_ns)
+        {
+            comm_core::log_err!("[History] 清理 SQLite 失败: {error}");
+        }
+    }
+
+    if let Err(error) = prune(&connection, capacity, retention_ns) {
+        comm_core::log_err!("[History] 退出前清理 SQLite 失败: {error}");
+    }
+}
+
+fn prune(
+    connection: &Connection,
+    capacity: usize,
+    retention_ns: Option<i128>,
+) -> rusqlite::Result<()> {
+    if let Some(retention) = retention_ns {
+        let cutoff = to_sqlite_ns(unix_nanos(SystemTime::now()).saturating_sub(retention));
+        connection.execute(
+            "DELETE FROM history_samples WHERE timestamp_ns < ?1",
+            params![cutoff],
+        )?;
+    }
+
+    let limit = i64::try_from(capacity).unwrap_or(i64::MAX);
+    connection.execute(
+        "DELETE FROM history_samples
+         WHERE id NOT IN (
+             SELECT id FROM (
+                 SELECT id,
+                        ROW_NUMBER() OVER (PARTITION BY point_id ORDER BY id DESC) AS rn
+                 FROM history_samples
+             ) WHERE rn <= ?1
+         )",
+        params![limit],
+    )?;
+    Ok(())
+}
+
+fn to_sqlite_ns(timestamp_ns: i128) -> i64 {
+    i64::try_from(timestamp_ns).unwrap_or(if timestamp_ns.is_negative() {
+        i64::MIN
+    } else {
+        i64::MAX
+    })
+}
+
+fn quality_code(quality: PointQuality) -> u8 {
+    match quality {
+        PointQuality::Good => 0,
+        PointQuality::Uncertain => 1,
+        PointQuality::Bad => 2,
+    }
+}
+
+fn quality_from_code(code: u8) -> PointQuality {
+    match code {
+        0 => PointQuality::Good,
+        1 => PointQuality::Uncertain,
+        _ => PointQuality::Bad,
     }
 }
 
@@ -445,16 +828,73 @@ mod tests {
         assert_eq!(samples[0].value, PointValue::Double(1.0));
     }
 
+    fn stored(timestamp_ns: i128) -> StoredSample {
+        StoredSample {
+            point_id: "Temperature".into(),
+            timestamp_ns,
+            value: PointValue::Double(timestamp_ns as f64),
+            quality: PointQuality::Good,
+        }
+    }
+
+    #[test]
+    fn queue_drops_oldest_when_full() {
+        let queue = HistoryQueue::new(2);
+        assert!(queue.push(stored(1)).is_none());
+        assert!(queue.push(stored(2)).is_none());
+        assert_eq!(queue.push(stored(3)), Some(1));
+        assert_eq!(queue.len(), 2);
+        assert_eq!(queue.dropped(), 1);
+
+        assert_eq!(queue.pop().unwrap().timestamp_ns, 2);
+        assert_eq!(queue.pop().unwrap().timestamp_ns, 3);
+    }
+
     #[test]
     fn disabled_store_records_nothing() {
         let config = comm_config::HistoryConfig {
             enabled: false,
             ..comm_config::HistoryConfig::default()
         };
-        let store = HistoryStore::from_config(&config);
+        let store = HistoryStore::from_config(&config, Path::new(".")).expect("创建内存历史");
         store.record("Temperature", &state(1.0, SystemTime::now()));
 
         assert!(!store.enabled());
         assert_eq!(store.len("Temperature"), 0);
+    }
+
+    #[test]
+    fn sqlite_round_trips_latest_samples() {
+        let dir = std::env::temp_dir().join(format!(
+            "opcua-history-{}-{}",
+            std::process::id(),
+            unix_nanos(SystemTime::now())
+        ));
+        fs::create_dir_all(&dir).expect("创建临时目录");
+        let config = comm_config::HistoryConfig {
+            capacity: 2,
+            sqlite_path: Some("history.sqlite3".into()),
+            ..comm_config::HistoryConfig::default()
+        };
+        let now = SystemTime::now();
+
+        {
+            let store = HistoryStore::from_config(&config, &dir).expect("创建 SQLite 历史");
+            for value in 0..3 {
+                store.record(
+                    "Temperature",
+                    &state(value as f64, now + Duration::from_millis(value)),
+                );
+            }
+        }
+
+        let store = HistoryStore::from_config(&config, &dir).expect("重新打开 SQLite 历史");
+        let samples = store.read("Temperature", 0, i128::MAX, 0);
+        assert_eq!(samples.len(), 2);
+        assert_eq!(samples[0].value, PointValue::Double(1.0));
+        assert_eq!(samples[1].value, PointValue::Double(2.0));
+
+        drop(store);
+        fs::remove_dir_all(dir).ok();
     }
 }

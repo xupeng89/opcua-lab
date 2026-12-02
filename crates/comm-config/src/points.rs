@@ -57,6 +57,8 @@ pub struct HistoryConfig {
     pub capacity: usize,
     /// 样本保留时长（秒）；缺省不按时间淘汰，仅受容量限制。
     pub retention_secs: Option<u64>,
+    /// SQLite 历史文件；省略时只使用进程内内存，重启丢失。
+    pub sqlite_path: Option<String>,
 }
 
 impl Default for HistoryConfig {
@@ -65,6 +67,7 @@ impl Default for HistoryConfig {
             enabled: true,
             capacity: DEFAULT_HISTORY_CAPACITY,
             retention_secs: None,
+            sqlite_path: None,
         }
     }
 }

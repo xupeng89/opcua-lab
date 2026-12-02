@@ -349,6 +349,14 @@ pub fn validate_points(config: &PointsConfig) -> Result<()> {
     if config.history.retention_secs == Some(0) {
         bail!("history.retention_secs 必须大于 0，或省略表示不按时间淘汰");
     }
+    if config
+        .history
+        .sqlite_path
+        .as_deref()
+        .is_some_and(|path| path.trim().is_empty())
+    {
+        bail!("history.sqlite_path 不能为空白；省略表示只使用内存");
+    }
 
     let mut ids = HashSet::new();
     let mut object_ids = HashSet::new();
@@ -762,7 +770,7 @@ access = "read_only"
     #[test]
     fn history_config_is_bounded() {
         let valid = format!(
-            "{}\n[history]\nenabled = false\ncapacity = 64\nretention_secs = 3600",
+            "{}\n[history]\nenabled = false\ncapacity = 64\nretention_secs = 3600\nsqlite_path = \"history.sqlite3\"",
             nested_points("Plant")
         );
         validate_points(&parse(&valid)).expect("合法 history 配置应通过");
@@ -774,6 +782,10 @@ access = "read_only"
         let zero_retention = format!("{}\n[history]\nretention_secs = 0", nested_points("Plant"));
         let error = validate_points(&parse(&zero_retention)).expect_err("保留时长为 0 应报错");
         assert!(error.to_string().contains("history.retention_secs"));
+
+        let blank_path = format!("{}\n[history]\nsqlite_path = \"  \"", nested_points("Plant"));
+        let error = validate_points(&parse(&blank_path)).expect_err("空白 SQLite 路径应报错");
+        assert!(error.to_string().contains("history.sqlite_path"));
     }
 
     #[test]

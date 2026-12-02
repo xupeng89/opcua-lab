@@ -326,7 +326,11 @@ pub fn run_server_with_source(
     spawn_orphan_watchdog(Arc::clone(&shutdown));
 
     let uptime_start = Instant::now();
-    let history = Arc::new(HistoryStore::from_config(&points.history));
+    let history_base = points_path
+        .and_then(Path::parent)
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let history = Arc::new(HistoryStore::from_config(&points.history, history_base)?);
 
     thread::scope(|scope| -> Result<()> {
         // 3.1 数据源线程：自己控制节奏，通过 sink 推送到 PointStore。
