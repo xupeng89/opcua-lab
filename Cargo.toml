@@ -12,6 +12,12 @@ members = [
     "apps/opcua-client-tui",
     "apps/opcua-server-tui",
 ]
+# 仓库内 vendored 的 open62541 fork：仅通过 [patch.crates-io] 参与构建，刻意不作为
+# workspace 成员。它的 Cargo.toml 由上游发布流程生成（autotests/autoexamples=false），
+# 纳入成员会把上游代码带进 fmt/clippy -D warnings，且其测试并不属于本项目。
+# 其编译仍被任何 workspace 构建覆盖（在依赖图中）；需要单独类型检查时用
+#   cargo check --manifest-path crates/open62541/Cargo.toml
+exclude = ["crates/open62541"]
 
 [workspace.dependencies]
 anyhow = "1"

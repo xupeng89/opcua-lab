@@ -118,6 +118,7 @@
 2. **`PointStore` 不改成 Trait**：具体结构体已满足 Server / Client 共享，抽象成 Trait 只引入 `dyn` 分发与 mock 维护成本。
 3. **`comm-core` 保留 tokio 依赖**：目前只有 `subscribe()` 一处暴露 `broadcast::Receiver`；等真正需要“core 可被非 tokio 宿主使用”时再包 `EventStream`。
 4. **`comm-tui::runtime`（461 行）不下沉到 `comm-opcua`**：它是 UI 编排（连接/订阅/重连/读写的界面状态），不属于协议层。
+5. **`crates/open62541`（vendored fork）不作为 workspace 成员**：它只通过根 `Cargo.toml` 的 `[patch.crates-io]` 进入依赖图，用来修正 0.12.1 的事件回调签名（open62541 1.4 传 `UA_KeyValueMap`，旧版按 `UA_Variant` 数组解析会崩）。不纳入成员的原因是：它的 `Cargo.toml` 由上游发布流程生成（`autotests/autoexamples=false`），纳入后 `cargo fmt --all` 与 `clippy -D warnings` 会去检查上游代码，而它的测试也不属于本项目。根清单已用 `exclude = ["crates/open62541"]` 固化这一决定；它的编译仍被任何 workspace 构建覆盖，需要单独类型检查时用 `cargo check --manifest-path crates/open62541/Cargo.toml`（会生成自己的 `Cargo.lock`，不要提交）。
 
 ## 五、明确不做
 

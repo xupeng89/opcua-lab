@@ -13,6 +13,7 @@
 - **缓存**：`Swatinem/rust-cache@v2` 按 job/平台分别缓存，命中后主要省的是依赖编译；C 库的 CMake 产物也在 `target` 里，一并命中。
 - **触发**：`push`（main）、`pull_request`、手动 `workflow_dispatch`；同一分支并发提交取消旧流水线。
 - **不纳入 Windows**：Windows 构建验证是独立待办（`scripts/gen-dev-certs.sh` 目前是 bash、open62541 需要 MSVC 工具链适配），先加进来只会长期红灯、掩盖真实回归，等 Windows 路走通后再扩矩阵。
+- **vendored fork 不在成员里**：`crates/open62541`（`[patch.crates-io]` 的补丁 fork）被根清单 `exclude`，因此 `fmt --all` / `clippy --workspace` / `test --workspace` 都不覆盖它；它的编译仍随依赖图被 `build --workspace` 覆盖。要单独类型检查：`cargo check --manifest-path crates/open62541/Cargo.toml`（会生成独立 `Cargo.lock`，勿提交）。
 - **ignored 用例**：`interop`（需要 Python 侧 `asyncua`）与 soak（`STRESS_SOAK_SECS`）默认 `#[ignore]`，CI 只跑常规用例；stress 的 16 个用例约 1 分钟，正常跑。
 
 ## 性能基准（`.github/workflows/bench.yml`）
