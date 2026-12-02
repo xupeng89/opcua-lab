@@ -101,8 +101,11 @@ fn event_operand(name: &str) -> ua::SimpleAttributeOperand {
         .with_attribute_id(&ua::AttributeId::VALUE)
 }
 
-fn event_filter() -> ua::EventFilter {
-    let clauses: Vec<_> = EVENT_FIELDS.iter().map(|name| event_operand(name)).collect();
+pub(crate) fn event_filter() -> ua::EventFilter {
+    let clauses: Vec<_> = EVENT_FIELDS
+        .iter()
+        .map(|name| event_operand(name))
+        .collect();
     ua::EventFilter::init().with_select_clauses(&clauses)
 }
 
@@ -112,7 +115,7 @@ fn localized_text(value: &ua::Variant) -> Option<String> {
         .map(|text| text.text().as_str().unwrap_or("").to_owned())
 }
 
-fn parse_event(fields: &[ua::Variant]) -> EventNotification {
+pub(crate) fn parse_event(fields: &[ua::Variant]) -> EventNotification {
     let field = |index: usize| fields.get(index);
     let event_id = field(0).map(variant_to_string).unwrap_or_default();
     let event_type = field(1).map(variant_to_string).unwrap_or_default();
@@ -144,7 +147,10 @@ fn parse_event(fields: &[ua::Variant]) -> EventNotification {
 }
 
 /// 读取单个节点的 `EventNotifier` 属性；节点不支持该属性时返回错误。
-async fn read_event_notifier(client: &AsyncClient, node_id: &ua::NodeId) -> Result<ua::EventNotifierType> {
+async fn read_event_notifier(
+    client: &AsyncClient,
+    node_id: &ua::NodeId,
+) -> Result<ua::EventNotifierType> {
     let value = client
         .read_attribute(node_id, ua::AttributeId::EVENTNOTIFIER_T)
         .await?;

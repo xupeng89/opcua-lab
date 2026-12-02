@@ -10,7 +10,7 @@
 - 每个点位默认保留最近 1024 条，可通过 `[history].capacity` 调整；
 - 可按 `[history].retention_secs` 按时间淘汰样本；省略时只受容量限制；
 - 每次读取最多返回 1000 条，超过时通过 continuation point 分页；
-- 已实现 `readRaw`、`readProcessed`（Average/Minimum/Maximum/TimeAverage/Count，含 continuation point）、`readAtTime`（含 continuation point）、`readModified`，以及 `updateData` / `deleteRawModified`；SQLite 会持久化样本变更和修改类型/修改时间/修改用户，重启后 `readModified` 仍能返回 REPLACE / UPDATE 及原用户名；事件历史仍未实现；
+- 已实现 `readRaw`、`readProcessed`（Average/Minimum/Maximum/TimeAverage/Count，含 continuation point）、`readAtTime`（含 continuation point）、`readModified`，以及 `updateData` / `deleteRawModified`；SQLite 会持久化样本变更和修改类型/修改时间/修改用户，重启后 `readModified` 仍能返回 REPLACE / UPDATE 及原用户名；`readEvent` 支持内部阈值事件的标准 BaseEventType 字段，事件历史暂存内存；
 - HistoryRead 复用点位 `read_roles`：配置了 `security.users` 时按会话角色校验，未登录会话拒绝读取；
 - HistoryUpdate 复用点位 `write_roles`：配置了 `security.users` 时按会话角色校验，未登录会话拒绝写入。
 
@@ -19,12 +19,14 @@
 - `crates/comm-opcua/src/server/history.rs`
   - `HistoryStore`：点位 ID → `VecDeque<HistorySample>`；
   - `HistoryWriter`：有界队列 + 后台线程，按批事务写入 SQLite；启动时按容量/保留时长恢复；
-  - `install()`：把 `UA_HistoryDatabase { readRaw, readModified, readProcessed, readAtTime, updateData, deleteRawModified, clear, context }` 写入 `UA_ServerConfig`；
+  - `install()`：把 `UA_HistoryDatabase { readRaw, readModified, readEvent, readProcessed, readAtTime, updateData, deleteRawModified, clear, context }` 写入 `UA_ServerConfig`；
   - `read_raw`：在 open62541 服务线程内同步读取内存，填充 `UA_HistoryData`；
   - `read_page`：按 offset 返回一页，并把下一页 offset 编码进 continuation point；
   - `read_processed`：按 `processingInterval` 分桶，返回 Average/Minimum/Maximum/TimeAverage/Count 聚合值，空桶跳过；每页最多 1000 个桶，超过时通过 continuation point 续读；
   - `read_at_time`：按请求时间返回最近一个不晚于该时刻的样本，缺失时间点返回 `BadNoData`；每次最多处理 1000 个时间点，超过时通过 continuation point 续读；
   - `read_modified`：把历史样本连同 `UA_ModificationInfo` 返回；普通样本按 INSERT，`updateData` 写入的样本带 REPLACE / UPDATE 类型；修改元信息随样本写入 SQLite，重启后加载回内存；复用 raw 分页；
+  - `read_event`：从事件环形缓冲读取事件源的历史事件，按记录顺序分页；按请求过滤器构造标准 BaseEventType 字段，复用 continuation point；
+  - `record_event`：事件监控线程在 `create_event` 成功后写一条事件记录，事件历史容量与样本容量一致；
   - `update_data` / `delete_raw_modified`：解析 `UA_UpdateDataDetails` / `UA_DeleteRawModifiedDetails`，在内存环形缓冲中插入、替换、更新或删除样本，并维护修改信息；变更通过 `HistoryCommand` 投递给 SQLite 后台线程，Replace/Update 先删同时间戳旧行再插入，同时写入 `update_type` / `modification_time_ns` / `user_name`；
   - `latest_at_or_before` / `aggregate_page`：在锁内完成按时点查找和分桶计算，`offset`/`max` 控制分页。
 - `crates/comm-opcua/src/data_source.rs`
@@ -45,6 +47,7 @@
   - `read_at_time_history()`：按请求时间列表读取最近样本，并自动跟随 continuation point；
   - `read_modified_history()`：按时间范围读取修改历史，自动跟随 continuation point，只返回数据值；
   - `read_modified_history_entries()`：同上，但保留每条值的 `update_type`、`modification_time_ns` 和 `user_name`；
+  - `read_event_history()`：按标准 BaseEventType 字段读取事件历史，自动跟随 continuation point；
   - `update_history_data()` / `delete_raw_modified_history()`：手工构造 `UA_HistoryUpdateRequest`，分别提交数据更新和范围删除。
 
 ## 线程与锁
@@ -85,6 +88,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 - `readModified` 读取 3 条外部写入，`numValuesPerNode = 2` 时自动续读并返回 41/42/43；
 - `updateData(Insert)` 插入 99 后 raw 历史变为 4 条；`deleteRawModified` 删除时间范围后 raw 历史为空；
 - HistoryUpdate Replace/Insert 后优雅重启，SQLite 恢复 71/72/88/99，且 `readModified` 仍把 88 标记为 REPLACE；安全模式下 `operator` 插入的样本，`readModified` 返回 `user_name = "operator"`；再删除并重启，历史保持为空；
+- 阈值事件触发后，`readEvent` 返回 severity=600、SourceName=Process、非空 EventId 和 Time；回落再触发产生第二条事件，`numValuesPerNode = 1` 时客户端自动续读返回两条；
 - 3 个并发读取线程与外部写入同时运行，75 次 HistoryRead 全部成功，p99 低于 2 s；
 - 读取线程持续请求时发送 SIGTERM，服务端完成正常收尾，读取线程退出且测试在 10 s 内结束。
 
@@ -115,4 +119,4 @@ capacity = 1024
 1. 调整 SQLite 批大小/检查点策略，并评估大批量下的写入延迟。
 2. 已覆盖并发读写与停服回调；生产环境仍建议用独立压测工具测 p99 回调耗时；
 3. 聚合结果统一按 `Double` 返回，Count 尚未使用规范要求的 `UInt32`；聚合配置项尚未实现。
-4. HistoryUpdate 的修改类型、修改时间和用户名已落盘；事件历史仍未实现。
+4. 事件历史只支持内部阈值事件和标准 BaseEventType 字段，暂存内存；`whereClause` 暂不生效，`deleteEvent` 未实现，重启后事件不恢复。

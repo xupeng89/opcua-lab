@@ -50,6 +50,7 @@ pub(crate) fn monitor_events(
     targets: &[EventTarget],
     rules: &[EventConfig],
     store: &PointStore,
+    history: Option<&super::history::HistoryStore>,
     running: &AtomicBool,
 ) {
     let mut active = vec![false; rules.len()];
@@ -61,9 +62,8 @@ pub(crate) fn monitor_events(
             }
 
             let triggered = match store.get(&rule.point) {
-                Ok(state) if state.quality == PointQuality::Good => {
-                    numeric_value(&state.value).map(|value| rule.condition.matches(value, rule.threshold))
-                }
+                Ok(state) if state.quality == PointQuality::Good => numeric_value(&state.value)
+                    .map(|value| rule.condition.matches(value, rule.threshold)),
                 Ok(_) | Err(_) => None,
             };
 
@@ -81,6 +81,7 @@ pub(crate) fn monitor_events(
                     .unwrap_or(rule.threshold);
                 let message = rule.message(value).replace('\0', " ");
 
+                let mut recorded = false;
                 for target in targets {
                     let Some(source) = target.sources.get(&rule.source) else {
                         continue;
@@ -98,15 +99,21 @@ pub(crate) fn monitor_events(
                         rule.severity,
                         &localized,
                     ) {
-                        Ok(event_id) => comm_core::log_out!(
-                            "[Event:{}] source={} point={} value={:.3} severity={} id={:?}",
-                            rule.id,
-                            rule.source,
-                            rule.point,
-                            value,
-                            rule.severity,
-                            event_id
-                        ),
+                        Ok(event_id) => {
+                            if !recorded && let Some(history) = history {
+                                history.record_event(&rule.source, rule.severity, &message);
+                                recorded = true;
+                            }
+                            comm_core::log_out!(
+                                "[Event:{}] source={} point={} value={:.3} severity={} id={:?}",
+                                rule.id,
+                                rule.source,
+                                rule.point,
+                                value,
+                                rule.severity,
+                                event_id
+                            );
+                        }
                         Err(error) => comm_core::log_err!(
                             "[Event:{}] 触发失败 source={} point={}: {error:#}",
                             rule.id,

@@ -5,12 +5,14 @@ mod common;
 use anyhow::{Context, Result};
 use comm_opcua::{
     client_api::{
-        EventOptions, EventSession, discover_event_sources, resolve_namespace, write_typed_value,
+        EventOptions, EventSession, connect_sync, discover_event_sources, read_event_history,
+        resolve_namespace, write_typed_value,
     },
+    security::SecuritySettings,
 };
 use common::{TestServer, disconnect, free_port, wait_connectable};
 use open62541::ua;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::{sync::mpsc, time::timeout};
 
 const NAMESPACE_URI: &str = "urn:dtsp:opcua:lab";
@@ -58,9 +60,12 @@ async fn threshold_event_is_triggered_once_per_rising_edge() -> Result<()> {
     let process = ua::NodeId::string(ns, "Process");
     let temperature = ua::NodeId::string(ns, "Temperature");
 
-    let sources =
-        discover_event_sources(&client, &[process.clone(), temperature.clone()]).await;
-    assert_eq!(sources, vec![process.clone()], "只有 Process 打开 EventNotifier");
+    let sources = discover_event_sources(&client, &[process.clone(), temperature.clone()]).await;
+    assert_eq!(
+        sources,
+        vec![process.clone()],
+        "只有 Process 打开 EventNotifier"
+    );
 
     let (tx, mut rx) = mpsc::unbounded_channel();
     let _events = EventSession::start(&client, &process, tx, EventOptions::default()).await?;
@@ -88,6 +93,54 @@ async fn threshold_event_is_triggered_once_per_rising_edge() -> Result<()> {
     assert_eq!(second.severity, 600);
 
     disconnect(client).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn event_history_returns_triggered_base_events() -> Result<()> {
+    let port = free_port()?;
+    let (endpoint, _server) = TestServer::start(port, POINTS)?;
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, NAMESPACE_URI).await?;
+    let process = ua::NodeId::string(ns, "Process");
+    let temperature = ua::NodeId::string(ns, "Temperature");
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let _events = EventSession::start(&client, &process, tx, EventOptions::default()).await?;
+    write_typed_value(&client, &temperature, "35").await?;
+    let event = wait_event(&mut rx).await?;
+    assert_eq!(event.severity, 600);
+
+    // 回落再越限，产生第二条事件，用 max=1 验证事件历史分页。
+    write_typed_value(&client, &temperature, "25").await?;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    write_typed_value(&client, &temperature, "36").await?;
+    wait_event(&mut rx).await?;
+    disconnect(client).await;
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .context("系统时间早于 Unix epoch")?
+        .as_nanos();
+    let start = ua::DateTime::try_from_unix_timestamp_nanos(i128::try_from(now)? - 60_000_000_000)?;
+    let end = ua::DateTime::try_from_unix_timestamp_nanos(i128::try_from(now)? + 60_000_000_000)?;
+    let mut history = connect_sync(&endpoint, &SecuritySettings::default())?;
+    let events = read_event_history(&mut history, &process, &start, &end, 1)?;
+    history.disconnect();
+    assert!(
+        events.len() >= 2,
+        "应至少返回两条事件，实际 {}",
+        events.len()
+    );
+
+    let recorded = events
+        .iter()
+        .find(|event| event.message.contains("Temperature over limit"))
+        .context("服务端没有记录阈值事件")?;
+    assert_eq!(recorded.severity, 600);
+    assert_eq!(recorded.source_name, "Process");
+    assert!(!recorded.event_id.is_empty(), "EventId 应被填充");
+    assert!(recorded.time.is_some(), "Time 应被填充");
     Ok(())
 }
 

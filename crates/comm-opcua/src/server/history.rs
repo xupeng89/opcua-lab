@@ -9,14 +9,16 @@ use anyhow::{Context, Result};
 use comm_core::{PointQuality, PointState, PointValue};
 use open62541::{DataType as _, Server, ua};
 use open62541_sys::{
-    UA_Array_delete, UA_Array_new, UA_DataValue, UA_DeleteRawModifiedDetails, UA_HistoryData,
-    UA_HistoryDatabase, UA_HistoryModifiedData, UA_HistoryReadResponse, UA_HistoryReadResult,
-    UA_HistoryReadValueId, UA_HistoryUpdateResult, UA_ModificationInfo,
-    UA_NS0ID_AGGREGATEFUNCTION_AVERAGE, UA_NS0ID_AGGREGATEFUNCTION_COUNT,
-    UA_NS0ID_AGGREGATEFUNCTION_MAXIMUM, UA_NS0ID_AGGREGATEFUNCTION_MINIMUM,
-    UA_NS0ID_AGGREGATEFUNCTION_TIMEAVERAGE, UA_ReadAtTimeDetails, UA_ReadProcessedDetails,
-    UA_ReadRawModifiedDetails, UA_RequestHeader, UA_Server, UA_TYPES, UA_TYPES_DATAVALUE,
-    UA_TYPES_MODIFICATIONINFO, UA_TYPES_STATUSCODE, UA_TimestampsToReturn, UA_UpdateDataDetails,
+    UA_Array_delete, UA_Array_new, UA_DataValue, UA_DeleteRawModifiedDetails, UA_EventFilter,
+    UA_HistoryData, UA_HistoryDatabase, UA_HistoryEvent, UA_HistoryEventFieldList,
+    UA_HistoryModifiedData, UA_HistoryReadResponse, UA_HistoryReadResult, UA_HistoryReadValueId,
+    UA_HistoryUpdateResult, UA_ModificationInfo, UA_NS0ID_AGGREGATEFUNCTION_AVERAGE,
+    UA_NS0ID_AGGREGATEFUNCTION_COUNT, UA_NS0ID_AGGREGATEFUNCTION_MAXIMUM,
+    UA_NS0ID_AGGREGATEFUNCTION_MINIMUM, UA_NS0ID_AGGREGATEFUNCTION_TIMEAVERAGE,
+    UA_ReadAtTimeDetails, UA_ReadEventDetails, UA_ReadProcessedDetails, UA_ReadRawModifiedDetails,
+    UA_RequestHeader, UA_Server, UA_SimpleAttributeOperand, UA_TYPES, UA_TYPES_DATAVALUE,
+    UA_TYPES_HISTORYEVENTFIELDLIST, UA_TYPES_MODIFICATIONINFO, UA_TYPES_STATUSCODE,
+    UA_TYPES_VARIANT, UA_TimestampsToReturn, UA_UpdateDataDetails,
 };
 use rusqlite::{Connection, params};
 use std::{
@@ -270,6 +272,20 @@ impl Drop for HistoryWriter {
     }
 }
 
+#[derive(Debug, Clone)]
+struct HistoryEventRecord {
+    source: String,
+    time_ns: i128,
+    severity: u16,
+    message: String,
+}
+
+#[derive(Debug)]
+struct HistoryEventPage {
+    events: Vec<HistoryEventRecord>,
+    next_offset: Option<usize>,
+}
+
 /// 所有 Server 实例共享的历史缓冲。键是点位配置里的 `point.id`，与 NodeId 字符串一致。
 #[derive(Debug)]
 pub(crate) struct HistoryStore {
@@ -282,6 +298,7 @@ pub(crate) struct HistoryStore {
     enabled_points: Option<HashSet<String>>,
     points: Mutex<HashMap<String, VecDeque<HistorySample>>>,
     modifications: Mutex<HashMap<(String, i128), HistoryModification>>,
+    events: Mutex<VecDeque<HistoryEventRecord>>,
     writer: Option<HistoryWriter>,
 }
 
@@ -304,6 +321,7 @@ impl HistoryStore {
             enabled_points: None,
             points: Mutex::new(HashMap::new()),
             modifications: Mutex::new(HashMap::new()),
+            events: Mutex::new(VecDeque::new()),
             writer: None,
         }
     }
@@ -386,6 +404,7 @@ impl HistoryStore {
             enabled_points,
             points: Mutex::new(points),
             modifications: Mutex::new(modifications),
+            events: Mutex::new(VecDeque::new()),
             writer,
         })
     }
@@ -650,6 +669,56 @@ impl HistoryStore {
     }
 
     /// 分页读取：`offset` 是本页之前已返回的样本数。
+    /// 记录一条内部事件；历史关闭时忽略。事件历史只保存在内存，不落 SQLite。
+    pub(crate) fn record_event(&self, source: &str, severity: u16, message: &str) {
+        if !self.enabled {
+            return;
+        }
+        let mut events = self.events.lock().unwrap_or_else(|err| err.into_inner());
+        if events.len() >= self.capacity {
+            events.pop_front();
+        }
+        events.push_back(HistoryEventRecord {
+            source: source.to_owned(),
+            time_ns: unix_nanos(SystemTime::now()),
+            severity,
+            message: message.to_owned(),
+        });
+    }
+
+    /// 读取一个事件源的事件，按记录顺序分页。
+    fn read_event_page(
+        &self,
+        source: &str,
+        start_ns: i128,
+        end_ns: i128,
+        max: usize,
+        offset: usize,
+    ) -> HistoryEventPage {
+        let limit = if max == 0 {
+            MAX_VALUES_PER_READ
+        } else {
+            max.min(MAX_VALUES_PER_READ)
+        };
+        let events = self.events.lock().unwrap_or_else(|err| err.into_inner());
+        let mut matched = events
+            .iter()
+            .filter(|event| {
+                event.source == source && event.time_ns >= start_ns && event.time_ns <= end_ns
+            })
+            .skip(offset);
+        let selected: Vec<_> = matched.by_ref().take(limit).cloned().collect();
+        let next_offset = if matched.next().is_some() {
+            Some(offset + selected.len())
+        } else {
+            None
+        };
+        HistoryEventPage {
+            events: selected,
+            next_offset,
+        }
+    }
+
     pub(crate) fn read_page(
         &self,
         point_id: &str,
@@ -1252,6 +1321,7 @@ pub(crate) fn install(server: &Server, store: &Arc<HistoryStore>, require_auth: 
         clear: Some(clear),
         readRaw: Some(read_raw),
         readModified: Some(read_modified),
+        readEvent: Some(read_event),
         readProcessed: Some(read_processed),
         readAtTime: Some(read_at_time),
         updateData: Some(update_data),
@@ -1778,6 +1848,244 @@ fn point_value_from_variant(variant: &ua::Variant) -> Option<PointValue> {
         ));
     }
     None
+}
+
+unsafe extern "C" fn read_event(
+    _server: *mut UA_Server,
+    context: *mut c_void,
+    _session_id: *const open62541_sys::UA_NodeId,
+    session_context: *mut c_void,
+    _request_header: *const UA_RequestHeader,
+    details: *const UA_ReadEventDetails,
+    _timestamps_to_return: UA_TimestampsToReturn,
+    release_continuation_points: bool,
+    nodes_to_read_size: usize,
+    nodes_to_read: *const UA_HistoryReadValueId,
+    response: *mut UA_HistoryReadResponse,
+    history_data: *const *mut UA_HistoryEvent,
+) {
+    if context.is_null()
+        || details.is_null()
+        || response.is_null()
+        || nodes_to_read.is_null()
+        || history_data.is_null()
+    {
+        return;
+    }
+
+    // SAFETY: 参数由 open62541 在调用期间保证有效；上下文由 `install()` 持有。
+    let context = unsafe { &*context.cast::<HistoryContext>() };
+    let store = &context.store;
+    let details = unsafe { &*details };
+    let start_ns = if details.startTime == 0 {
+        i128::MIN
+    } else {
+        ua::DateTime::raw_ref(&details.startTime).as_unix_timestamp_nanos()
+    };
+    let end_ns = if details.endTime == 0 {
+        i128::MAX
+    } else {
+        ua::DateTime::raw_ref(&details.endTime).as_unix_timestamp_nanos()
+    };
+    let max = usize::try_from(details.numValuesPerNode).unwrap_or(0);
+    let field_names = match event_field_names(&details.filter) {
+        Some(names) => names,
+        None => {
+            for index in 0..nodes_to_read_size {
+                // SAFETY: 结果数组按 `nodes_to_read_size` 分配。
+                let result = unsafe { &mut *(*response).results.add(index) };
+                result.statusCode = open62541_sys::UA_STATUSCODE_BADHISTORYOPERATIONUNSUPPORTED;
+            }
+            return;
+        }
+    };
+
+    for index in 0..nodes_to_read_size {
+        // SAFETY: 两个数组都由 open62541 按 `nodes_to_read_size` 分配。
+        let node = unsafe { &*nodes_to_read.add(index) };
+        let result = unsafe { &mut *(*response).results.add(index) };
+        let data = unsafe { *history_data.add(index) };
+        if data.is_null() {
+            result.statusCode = open62541_sys::UA_STATUSCODE_BADOUTOFMEMORY;
+            continue;
+        }
+
+        if release_continuation_points {
+            result.statusCode = open62541_sys::UA_STATUSCODE_GOOD;
+            continue;
+        }
+
+        if context.require_auth
+            && !Authorization::history_read_allowed(
+                session_context,
+                ua::NodeId::raw_ref(&node.nodeId),
+            )
+        {
+            result.statusCode = open62541_sys::UA_STATUSCODE_BADUSERACCESSDENIED;
+            continue;
+        }
+
+        let Some(source) = node_id_string(&node.nodeId) else {
+            result.statusCode = open62541_sys::UA_STATUSCODE_BADNODEIDUNKNOWN;
+            continue;
+        };
+        let offset = continuation_offset(&node.continuationPoint);
+        let page = store.read_event_page(&source, start_ns, end_ns, max, offset);
+        if page.events.is_empty() {
+            result.statusCode = open62541_sys::UA_STATUSCODE_GOOD;
+            continue;
+        }
+
+        // SAFETY: `data` 是 open62541 预分配的 UA_HistoryEvent；数组由 UA_Array_new
+        // 分配，响应清理时通过 UA_Array_delete 释放。
+        unsafe {
+            let events = UA_Array_new(
+                page.events.len(),
+                &UA_TYPES[UA_TYPES_HISTORYEVENTFIELDLIST as usize],
+            )
+            .cast::<UA_HistoryEventFieldList>();
+            if events.is_null() {
+                result.statusCode = open62541_sys::UA_STATUSCODE_BADOUTOFMEMORY;
+                continue;
+            }
+
+            let mut built = 0;
+            for record in &page.events {
+                let Some(fields) =
+                    build_event_fields(&field_names, record, ua::NodeId::raw_ref(&node.nodeId))
+                else {
+                    break;
+                };
+                let event = &mut *events.add(built);
+                event.eventFieldsSize = field_names.len();
+                event.eventFields = fields;
+                built += 1;
+            }
+
+            if built != page.events.len() {
+                UA_Array_delete(
+                    events.cast::<c_void>(),
+                    page.events.len(),
+                    &UA_TYPES[UA_TYPES_HISTORYEVENTFIELDLIST as usize],
+                );
+                result.statusCode = open62541_sys::UA_STATUSCODE_BADOUTOFMEMORY;
+                continue;
+            }
+
+            (*data).eventsSize = page.events.len();
+            (*data).events = events;
+        }
+        if let Some(next_offset) = page.next_offset {
+            set_continuation(result, next_offset);
+        }
+        result.statusCode = open62541_sys::UA_STATUSCODE_GOOD;
+    }
+}
+
+/// 请求过滤器里的 SimpleAttributeOperand 字段名；只支持标准 BaseEventType 字段。
+fn event_field_names(filter: &UA_EventFilter) -> Option<Vec<String>> {
+    let count = filter.selectClausesSize;
+    if count == 0 || filter.selectClauses.is_null() {
+        return Some(Vec::new());
+    }
+    let clauses = unsafe { std::slice::from_raw_parts(filter.selectClauses, count) };
+    let mut names = Vec::with_capacity(count);
+    for clause in clauses {
+        // SAFETY: `clause` 来自调用期间有效的过滤器 selectClauses。
+        let name = unsafe { event_field_name(clause) }?;
+        if !event_field_supported(name) {
+            return None;
+        }
+        names.push(name.to_owned());
+    }
+    Some(names)
+}
+
+unsafe fn event_field_name(clause: &UA_SimpleAttributeOperand) -> Option<&str> {
+    if clause.browsePathSize != 1 || clause.browsePath.is_null() {
+        return None;
+    }
+    // SAFETY: browsePath 按 browsePathSize 指向有效元素。
+    let qualified_name = unsafe { &*clause.browsePath };
+    ua::String::raw_ref(&qualified_name.name).as_str()
+}
+
+fn event_field_supported(name: &str) -> bool {
+    matches!(
+        name,
+        "EventId"
+            | "EventType"
+            | "SourceNode"
+            | "SourceName"
+            | "Time"
+            | "ReceiveTime"
+            | "Severity"
+            | "Message"
+    )
+}
+
+unsafe fn build_event_fields(
+    names: &[String],
+    record: &HistoryEventRecord,
+    source_node: &ua::NodeId,
+) -> Option<*mut open62541_sys::UA_Variant> {
+    if names.is_empty() {
+        return Some(ptr::null_mut());
+    }
+    let fields = unsafe {
+        UA_Array_new(names.len(), &UA_TYPES[UA_TYPES_VARIANT as usize])
+            .cast::<open62541_sys::UA_Variant>()
+    };
+    if fields.is_null() {
+        return None;
+    }
+
+    for (index, name) in names.iter().enumerate() {
+        let Some(variant) = event_field_variant(name, record, source_node) else {
+            // SAFETY: fields 由 UA_Array_new 分配，已写入的元素会随数组清理释放。
+            unsafe {
+                UA_Array_delete(
+                    fields.cast::<c_void>(),
+                    names.len(),
+                    &UA_TYPES[UA_TYPES_VARIANT as usize],
+                );
+            }
+            return None;
+        };
+        // SAFETY: fields 指向 names.len() 个未初始化 Variant。
+        unsafe {
+            ptr::write(fields.add(index), variant.into_raw());
+        }
+    }
+    Some(fields)
+}
+
+fn event_field_variant(
+    name: &str,
+    record: &HistoryEventRecord,
+    source_node: &ua::NodeId,
+) -> Option<ua::Variant> {
+    match name {
+        "EventId" => {
+            let bytes = record.time_ns.to_be_bytes();
+            Some(ua::Variant::scalar(ua::ByteString::new(&bytes)))
+        }
+        "EventType" => Some(ua::Variant::scalar(ua::NodeId::ns0(
+            open62541_sys::UA_NS0ID_BASEEVENTTYPE,
+        ))),
+        "SourceNode" => Some(ua::Variant::scalar(source_node.clone())),
+        "SourceName" => ua::String::new(&record.source)
+            .ok()
+            .map(ua::Variant::scalar),
+        "Time" | "ReceiveTime" => ua::DateTime::try_from_unix_timestamp_nanos(record.time_ns)
+            .ok()
+            .map(ua::Variant::scalar),
+        "Severity" => Some(ua::Variant::scalar(ua::UInt16::new(record.severity))),
+        "Message" => ua::LocalizedText::new("zh-CN", &record.message)
+            .ok()
+            .map(ua::Variant::scalar),
+        _ => None,
+    }
 }
 
 unsafe extern "C" fn read_processed(

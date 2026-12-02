@@ -70,13 +70,22 @@ fn run_generation(
             })
             .collect();
         let event_running = Arc::new(AtomicBool::new(true));
+        let event_history = runtimes
+            .first()
+            .map(|runtime| Arc::clone(&runtime._history));
         let event_monitor = if event_rules.is_empty() {
             None
         } else {
             let store = context.point_store.clone();
             let running = Arc::clone(&event_running);
             Some(scope.spawn(move || {
-                monitor_events(&event_targets, &event_rules, &store, &running);
+                monitor_events(
+                    &event_targets,
+                    &event_rules,
+                    &store,
+                    event_history.as_deref(),
+                    &running,
+                );
             }))
         };
 
