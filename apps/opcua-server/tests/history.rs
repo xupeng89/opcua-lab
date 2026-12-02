@@ -474,6 +474,88 @@ async fn history_survives_graceful_restart() -> Result<()> {
 }
 
 #[tokio::test]
+async fn history_update_survives_restart() -> Result<()> {
+    let port = free_port()?;
+    let (endpoint, mut server) = TestServer::start(port, POINTS)?;
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, NAMESPACE_URI).await?;
+    let temperature = ua::NodeId::string(ns, "Temperature");
+
+    for value in ["71", "72", "73"] {
+        write_typed_value(&client, &temperature, value).await?;
+    }
+    disconnect(client).await;
+
+    let now = unix_nanos(Duration::ZERO)?;
+    let start = ua::DateTime::try_from_unix_timestamp_nanos(now - 60_000_000_000)
+        .context("构造 HistoryUpdate 起始时间失败")?;
+    let end = ua::DateTime::try_from_unix_timestamp_nanos(now + 60_000_000_000)
+        .context("构造 HistoryUpdate 结束时间失败")?;
+
+    let mut history_client = Client::new(&endpoint)?;
+    let before = read_raw_history(&mut history_client, &temperature, &start, &end, 0)?;
+    let last_timestamp = before
+        .last()
+        .and_then(|value| value.source_timestamp())
+        .cloned()
+        .context("读取待替换样本的源时间失败")?;
+    let replacement = ua::DataValue::new(ua::Variant::scalar(ua::Double::new(88.0)))
+        .with_source_timestamp(&last_timestamp);
+    let statuses = update_history_data(
+        &mut history_client,
+        &temperature,
+        &[replacement],
+        HistoryUpdateMode::Replace,
+    )?;
+    assert!(statuses.iter().all(ua::StatusCode::is_good));
+
+    let inserted_at = ua::DateTime::try_from_unix_timestamp_nanos(now + 1_000_000_000)
+        .context("构造 HistoryUpdate 插入时间失败")?;
+    let inserted = ua::DataValue::new(ua::Variant::scalar(ua::Double::new(99.0)))
+        .with_source_timestamp(&inserted_at);
+    let statuses = update_history_data(
+        &mut history_client,
+        &temperature,
+        &[inserted],
+        HistoryUpdateMode::Insert,
+    )?;
+    assert!(statuses.iter().all(ua::StatusCode::is_good));
+    history_client.disconnect();
+
+    server.stop_gracefully()?;
+    server.restart()?;
+    let probe = wait_connectable(&endpoint).await?;
+    disconnect(probe).await;
+
+    let mut history_client = Client::new(&endpoint)?;
+    let values = read_raw_history(&mut history_client, &temperature, &start, &end, 0)?;
+    let doubles: Vec<f64> = values
+        .iter()
+        .filter_map(|value| value.value())
+        .filter_map(|variant| variant.to_scalar::<ua::Double>())
+        .map(|value| value.value())
+        .collect();
+    assert_eq!(doubles, vec![71.0, 72.0, 88.0, 99.0]);
+
+    let status =
+        delete_raw_modified_history(&mut history_client, &temperature, &start, &end, false)?;
+    assert!(status.is_good());
+    history_client.disconnect();
+
+    server.stop_gracefully()?;
+    server.restart()?;
+    let probe = wait_connectable(&endpoint).await?;
+    disconnect(probe).await;
+
+    let mut history_client = Client::new(&endpoint)?;
+    let values = read_raw_history(&mut history_client, &temperature, &start, &end, 0)?;
+    assert!(values.is_empty(), "删除后的历史不应在重启后恢复");
+    history_client.disconnect();
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn history_deadband_skips_small_changes() -> Result<()> {
     let port = free_port()?;
     let (endpoint, _server) = TestServer::start(port, POINTS_WITH_DEADBAND)?;

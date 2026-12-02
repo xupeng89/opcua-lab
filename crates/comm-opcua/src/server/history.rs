@@ -100,6 +100,18 @@ struct StoredSample {
     quality: PointQuality,
 }
 
+/// SQLite 后台线程要执行的变更；与内存更新保持同一顺序。
+enum HistoryCommand {
+    Sample(StoredSample),
+    /// 先删除同时间戳的旧行再插入，用于 Replace / Update。
+    Upsert(StoredSample),
+    Delete {
+        point_id: String,
+        start_ns: i128,
+        end_ns: i128,
+    },
+}
+
 /// 有界写队列。与 mpsc 的 `try_send` 不同，满时淘汰最旧样本，保留最新趋势。
 struct HistoryQueue {
     capacity: usize,
@@ -108,7 +120,7 @@ struct HistoryQueue {
 }
 
 struct HistoryQueueState {
-    samples: VecDeque<StoredSample>,
+    commands: VecDeque<HistoryCommand>,
     closed: bool,
     dropped: u64,
 }
@@ -118,7 +130,7 @@ impl HistoryQueue {
         Self {
             capacity: capacity.max(1),
             state: Mutex::new(HistoryQueueState {
-                samples: VecDeque::new(),
+                commands: VecDeque::new(),
                 closed: false,
                 dropped: 0,
             }),
@@ -127,29 +139,29 @@ impl HistoryQueue {
     }
 
     /// 返回累计丢弃数（本次发生了淘汰时）；队列已关闭时返回 `None`。
-    fn push(&self, sample: StoredSample) -> Option<u64> {
+    fn push(&self, command: HistoryCommand) -> Option<u64> {
         let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
         if state.closed {
             return None;
         }
-        let dropped = if state.samples.len() >= self.capacity {
-            state.samples.pop_front();
+        let dropped = if state.commands.len() >= self.capacity {
+            state.commands.pop_front();
             state.dropped += 1;
             Some(state.dropped)
         } else {
             None
         };
-        state.samples.push_back(sample);
+        state.commands.push_back(command);
         drop(state);
         self.ready.notify_one();
         dropped
     }
 
-    fn pop(&self) -> Option<StoredSample> {
+    fn pop(&self) -> Option<HistoryCommand> {
         let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
         loop {
-            if let Some(sample) = state.samples.pop_front() {
-                return Some(sample);
+            if let Some(command) = state.commands.pop_front() {
+                return Some(command);
             }
             if state.closed {
                 return None;
@@ -161,11 +173,11 @@ impl HistoryQueue {
         }
     }
 
-    fn try_pop(&self) -> Option<StoredSample> {
+    fn try_pop(&self) -> Option<HistoryCommand> {
         self.state
             .lock()
             .unwrap_or_else(|err| err.into_inner())
-            .samples
+            .commands
             .pop_front()
     }
 
@@ -181,7 +193,7 @@ impl HistoryQueue {
         self.state
             .lock()
             .unwrap_or_else(|err| err.into_inner())
-            .samples
+            .commands
             .len()
     }
 
@@ -223,10 +235,26 @@ impl HistoryWriter {
     }
 
     fn send(&self, sample: StoredSample) {
-        if let Some(dropped) = self.queue.push(sample)
+        self.send_command(HistoryCommand::Sample(sample));
+    }
+
+    fn send_upsert(&self, sample: StoredSample) {
+        self.send_command(HistoryCommand::Upsert(sample));
+    }
+
+    fn send_delete(&self, point_id: &str, start_ns: i128, end_ns: i128) {
+        self.send_command(HistoryCommand::Delete {
+            point_id: point_id.to_owned(),
+            start_ns,
+            end_ns,
+        });
+    }
+
+    fn send_command(&self, command: HistoryCommand) {
+        if let Some(dropped) = self.queue.push(command)
             && (dropped == 1 || dropped.is_multiple_of(1000))
         {
-            comm_core::log_err!("[History] SQLite 队列满，已丢弃最旧样本，累计 {dropped} 条");
+            comm_core::log_err!("[History] SQLite 队列满，已丢弃最旧变更，累计 {dropped} 条");
         }
     }
 }
@@ -452,8 +480,8 @@ impl HistoryStore {
 
     /// 应用一条历史更新。返回 OPC UA 状态码，供 HistoryUpdate 的逐条结果使用。
     ///
-    /// 当前只维护内存；SQLite 持久化不记录 REPLACE / UPDATE / DELETE，重启后会回退为
-    /// 普通 INSERT 历史。
+    /// 样本变更同步投递给 SQLite；修改类型/时间/用户不落盘，重启后 `readModified`
+    /// 会把这些样本回退为普通 INSERT 历史。
     fn apply_update(
         &self,
         point_id: &str,
@@ -471,6 +499,7 @@ impl HistoryStore {
         if cutoff_ns.is_some_and(|cutoff| timestamp_ns < cutoff) {
             return open62541_sys::UA_STATUSCODE_BADINVALIDARGUMENT;
         }
+        let stored_value = value.clone();
 
         let mut points = self.points.lock().unwrap_or_else(|err| err.into_inner());
         let Some(samples) = points.get_mut(point_id) else {
@@ -537,6 +566,26 @@ impl HistoryStore {
                 },
             );
         }
+        drop(modifications);
+        drop(points);
+
+        if let Some(writer) = &self.writer {
+            let stored = StoredSample {
+                point_id: point_id.to_owned(),
+                timestamp_ns,
+                value: stored_value,
+                quality,
+            };
+            match update_type {
+                HistoryUpdateType::Insert => writer.send(stored),
+                HistoryUpdateType::Replace | HistoryUpdateType::Update => {
+                    writer.send_upsert(stored);
+                }
+                HistoryUpdateType::Delete => {
+                    writer.send_delete(point_id, timestamp_ns, timestamp_ns);
+                }
+            }
+        }
         open62541_sys::UA_STATUSCODE_GOOD
     }
 
@@ -564,6 +613,10 @@ impl HistoryStore {
         modifications.retain(|(id, timestamp), _| {
             id != point_id || *timestamp < start_ns || *timestamp > end_ns
         });
+        drop(modifications);
+        if let Some(writer) = &self.writer {
+            writer.send_delete(point_id, start_ns, end_ns);
+        }
         open62541_sys::UA_STATUSCODE_GOOD
     }
 
@@ -936,13 +989,13 @@ fn writer_loop(
     let mut writes = 0usize;
     let mut batch = Vec::with_capacity(HISTORY_BATCH_SIZE);
 
-    while let Some(sample) = queue.pop() {
-        batch.push(sample);
+    while let Some(command) = queue.pop() {
+        batch.push(command);
         while batch.len() < HISTORY_BATCH_SIZE {
-            let Some(sample) = queue.try_pop() else {
+            let Some(command) = queue.try_pop() else {
                 break;
             };
-            batch.push(sample);
+            batch.push(command);
         }
 
         match write_batch(&mut connection, &batch) {
@@ -963,33 +1016,63 @@ fn writer_loop(
     }
 }
 
-fn write_batch(connection: &mut Connection, samples: &[StoredSample]) -> rusqlite::Result<usize> {
+fn write_batch(
+    connection: &mut Connection,
+    commands: &[HistoryCommand],
+) -> rusqlite::Result<usize> {
     let transaction = connection.transaction()?;
-    let mut inserted = 0;
-    {
-        let mut statement = transaction.prepare(
-            "INSERT INTO history_samples (point_id, timestamp_ns, value_json, quality)
-             VALUES (?1, ?2, ?3, ?4)",
-        )?;
-        for sample in samples {
-            let value_json = match serde_json::to_string(&sample.value) {
-                Ok(value) => value,
-                Err(error) => {
-                    comm_core::log_err!("[History] 序列化样本失败: {error}");
-                    continue;
-                }
-            };
-            statement.execute(params![
-                &sample.point_id,
-                to_sqlite_ns(sample.timestamp_ns),
-                value_json,
-                quality_code(sample.quality),
-            ])?;
-            inserted += 1;
+    let mut written = 0;
+    for command in commands {
+        match command {
+            HistoryCommand::Sample(sample) => {
+                insert_sample(&transaction, sample)?;
+                written += 1;
+            }
+            HistoryCommand::Upsert(sample) => {
+                transaction.execute(
+                    "DELETE FROM history_samples
+                     WHERE point_id = ?1 AND timestamp_ns = ?2",
+                    params![&sample.point_id, to_sqlite_ns(sample.timestamp_ns)],
+                )?;
+                insert_sample(&transaction, sample)?;
+                written += 1;
+            }
+            HistoryCommand::Delete {
+                point_id,
+                start_ns,
+                end_ns,
+            } => {
+                transaction.execute(
+                    "DELETE FROM history_samples
+                     WHERE point_id = ?1 AND timestamp_ns >= ?2 AND timestamp_ns <= ?3",
+                    params![point_id, to_sqlite_ns(*start_ns), to_sqlite_ns(*end_ns)],
+                )?;
+            }
         }
     }
     transaction.commit()?;
-    Ok(inserted)
+    Ok(written)
+}
+
+fn insert_sample(connection: &Connection, sample: &StoredSample) -> rusqlite::Result<()> {
+    let value_json = match serde_json::to_string(&sample.value) {
+        Ok(value) => value,
+        Err(error) => {
+            comm_core::log_err!("[History] 序列化样本失败: {error}");
+            return Ok(());
+        }
+    };
+    connection.execute(
+        "INSERT INTO history_samples (point_id, timestamp_ns, value_json, quality)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![
+            &sample.point_id,
+            to_sqlite_ns(sample.timestamp_ns),
+            value_json,
+            quality_code(sample.quality),
+        ],
+    )?;
+    Ok(())
 }
 
 fn prune(
@@ -2178,14 +2261,26 @@ mod tests {
     #[test]
     fn queue_drops_oldest_when_full() {
         let queue = HistoryQueue::new(2);
-        assert!(queue.push(stored(1)).is_none());
-        assert!(queue.push(stored(2)).is_none());
-        assert_eq!(queue.push(stored(3)), Some(1));
+        assert!(queue.push(HistoryCommand::Sample(stored(1))).is_none());
+        assert!(queue.push(HistoryCommand::Sample(stored(2))).is_none());
+        assert_eq!(queue.push(HistoryCommand::Sample(stored(3))), Some(1));
         assert_eq!(queue.len(), 2);
         assert_eq!(queue.dropped(), 1);
 
-        assert_eq!(queue.pop().unwrap().timestamp_ns, 2);
-        assert_eq!(queue.pop().unwrap().timestamp_ns, 3);
+        assert!(matches!(
+            queue.pop(),
+            Some(HistoryCommand::Sample(StoredSample {
+                timestamp_ns: 2,
+                ..
+            }))
+        ));
+        assert!(matches!(
+            queue.pop(),
+            Some(HistoryCommand::Sample(StoredSample {
+                timestamp_ns: 3,
+                ..
+            }))
+        ));
     }
 
     #[test]
