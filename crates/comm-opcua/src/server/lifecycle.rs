@@ -22,7 +22,7 @@ use super::address_space::ServerRuntime;
 use super::builder::build_runtimes;
 use super::diagnostics::write_u64;
 use super::events::{EventTarget, monitor_events};
-use super::history::{DEFAULT_HISTORY_CAPACITY, HistoryStore};
+use super::history::HistoryStore;
 use super::node_registry::{apply_points_store, ensure_compatible_points};
 use super::reload::{Baseline, ReloadKind, wait_for_file_change_or_shutdown};
 use super::simulation::{
@@ -326,7 +326,7 @@ pub fn run_server_with_source(
     spawn_orphan_watchdog(Arc::clone(&shutdown));
 
     let uptime_start = Instant::now();
-    let history = Arc::new(HistoryStore::new(DEFAULT_HISTORY_CAPACITY));
+    let history = Arc::new(HistoryStore::from_config(&points.history));
 
     thread::scope(|scope| -> Result<()> {
         // 3.1 数据源线程：自己控制节奏，通过 sink 推送到 PointStore。

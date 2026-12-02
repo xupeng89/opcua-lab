@@ -95,7 +95,9 @@ pub(crate) fn configure_server(
     let security = SecuritySettings::from_config(opcua)?;
     let authorization = Authorization::from_config(&security, points)?;
     let (server, runner) = build_server(endpoint, &security, authorization.as_ref())?;
-    history::install(&server, history);
+    if history.enabled() {
+        history::install(&server, history);
+    }
 
     // 注册命名空间
     let ns = server.add_namespace(&opcua.namespace_uri);
@@ -311,9 +313,11 @@ pub(crate) fn configure_server(
             .with_context(|| format!("注册点位 {} 的变量节点失败", point.id))?;
 
         // 标记 Historizing，第三方客户端才会认为该节点支持 HistoryRead。
-        server
-            .write_historizing(&point_node_id, true)
-            .with_context(|| format!("设置点位 {} 的 Historizing 失败", point.id))?;
+        if history.enabled() {
+            server
+                .write_historizing(&point_node_id, true)
+                .with_context(|| format!("设置点位 {} 的 Historizing 失败", point.id))?;
+        }
 
         // 元数据：Description / EngineeringUnits / PointKind。
         // 直接按配置写标准 Property 子节点，客户端可读、UaExpert 可见。

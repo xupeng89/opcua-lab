@@ -1,6 +1,6 @@
 //! HistoryRead 最小端到端：外部写入进入内存历史，客户端 raw HistoryRead 能读回。
 //!
-//! 这是 P3 spike 的验收测试，不覆盖持久化、聚合读取和 continuation point。
+//! 这是 P3 spike 的验收测试，不覆盖持久化、聚合读取和权限校验。
 
 mod common;
 

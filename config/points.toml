@@ -1,3 +1,9 @@
+# 服务端历史数据：每个点位保留最近 capacity 条；retention_secs 省略时只按容量淘汰。
+[history]
+enabled = true
+capacity = 1024
+# retention_secs = 86400
+
 [[objects]]
 id = "Process"
 browse_name = "Process"

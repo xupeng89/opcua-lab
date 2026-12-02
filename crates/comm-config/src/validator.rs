@@ -336,6 +336,20 @@ pub fn validate_config(config: &AppConfig) -> Result<()> {
 }
 
 pub fn validate_points(config: &PointsConfig) -> Result<()> {
+    if config.history.capacity == 0 {
+        bail!("history.capacity 必须大于 0");
+    }
+    if config.history.capacity > crate::MAX_HISTORY_CAPACITY {
+        bail!(
+            "history.capacity 不能超过 {}（现为 {}）",
+            crate::MAX_HISTORY_CAPACITY,
+            config.history.capacity
+        );
+    }
+    if config.history.retention_secs == Some(0) {
+        bail!("history.retention_secs 必须大于 0，或省略表示不按时间淘汰");
+    }
+
     let mut ids = HashSet::new();
     let mut object_ids = HashSet::new();
 
@@ -743,6 +757,23 @@ access = "read_only"
     #[test]
     fn nested_objects_are_valid() {
         validate_points(&parse(&nested_points("Plant"))).expect("分层对象应通过校验");
+    }
+
+    #[test]
+    fn history_config_is_bounded() {
+        let valid = format!(
+            "{}\n[history]\nenabled = false\ncapacity = 64\nretention_secs = 3600",
+            nested_points("Plant")
+        );
+        validate_points(&parse(&valid)).expect("合法 history 配置应通过");
+
+        let zero_capacity = format!("{}\n[history]\ncapacity = 0", nested_points("Plant"));
+        let error = validate_points(&parse(&zero_capacity)).expect_err("容量 0 应报错");
+        assert!(error.to_string().contains("history.capacity"));
+
+        let zero_retention = format!("{}\n[history]\nretention_secs = 0", nested_points("Plant"));
+        let error = validate_points(&parse(&zero_retention)).expect_err("保留时长为 0 应报错");
+        assert!(error.to_string().contains("history.retention_secs"));
     }
 
     #[test]

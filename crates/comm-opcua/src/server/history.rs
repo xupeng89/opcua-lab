@@ -20,7 +20,8 @@ use std::{
 };
 
 /// 每个点位保留的样本数；与 TUI 事件队列一样，用固定上限防止长期运行吃满内存。
-pub(crate) const DEFAULT_HISTORY_CAPACITY: usize = 1024;
+#[cfg(test)]
+pub(crate) const DEFAULT_HISTORY_CAPACITY: usize = comm_config::DEFAULT_HISTORY_CAPACITY;
 /// 单次 HistoryRead 最多返回的样本数；客户端传 0 时也按这个上限截断。
 pub(crate) const MAX_VALUES_PER_READ: usize = 1000;
 
@@ -40,23 +41,67 @@ pub(crate) struct HistoryPage {
 /// 所有 Server 实例共享的历史缓冲。键是点位配置里的 `point.id`，与 NodeId 字符串一致。
 #[derive(Debug)]
 pub(crate) struct HistoryStore {
+    enabled: bool,
     capacity: usize,
+    retention_ns: Option<i128>,
     points: Mutex<HashMap<String, VecDeque<HistorySample>>>,
 }
 
 impl HistoryStore {
+    #[cfg(test)]
     pub(crate) fn new(capacity: usize) -> Self {
+        Self::with_retention(capacity, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_retention(capacity: usize, retention: Option<std::time::Duration>) -> Self {
         Self {
+            enabled: true,
             capacity: capacity.max(1),
+            retention_ns: retention
+                .map(|duration| i128::try_from(duration.as_nanos()).unwrap_or(i128::MAX)),
             points: Mutex::new(HashMap::new()),
         }
     }
 
+    pub(crate) fn from_config(config: &comm_config::HistoryConfig) -> Self {
+        Self {
+            enabled: config.enabled,
+            capacity: config.capacity.max(1),
+            retention_ns: config
+                .retention_secs
+                .map(|seconds| i128::from(seconds).saturating_mul(1_000_000_000)),
+            points: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub(crate) fn enabled(&self) -> bool {
+        self.enabled
+    }
+
     pub(crate) fn record(&self, point_id: &str, state: &PointState) {
+        if !self.enabled {
+            return;
+        }
         let timestamp_ns = unix_nanos(state.timestamp);
+        let cutoff_ns = self
+            .retention_ns
+            .map(|retention| unix_nanos(SystemTime::now()).saturating_sub(retention));
+        if cutoff_ns.is_some_and(|cutoff| timestamp_ns < cutoff) {
+            return;
+        }
+
         let mut points = self.points.lock().unwrap_or_else(|err| err.into_inner());
         let samples = points.entry(point_id.to_owned()).or_default();
 
+        if let Some(cutoff) = cutoff_ns {
+            while samples
+                .front()
+                .is_some_and(|sample| sample.timestamp_ns < cutoff)
+            {
+                samples.pop_front();
+            }
+        }
         if samples.len() == self.capacity {
             samples.pop_front();
         }
@@ -93,6 +138,9 @@ impl HistoryStore {
         } else {
             max.min(MAX_VALUES_PER_READ)
         };
+        let cutoff_ns = self
+            .retention_ns
+            .map(|retention| unix_nanos(SystemTime::now()).saturating_sub(retention));
         let points = self.points.lock().unwrap_or_else(|err| err.into_inner());
         let Some(samples) = points.get(point_id) else {
             return HistoryPage::default();
@@ -101,6 +149,7 @@ impl HistoryStore {
         let mut matching = samples
             .iter()
             .filter(|sample| sample.timestamp_ns >= start_ns && sample.timestamp_ns <= end_ns)
+            .filter(|sample| cutoff_ns.is_none_or(|cutoff| sample.timestamp_ns >= cutoff))
             .skip(offset);
         let samples = matching.by_ref().take(limit).cloned().collect::<Vec<_>>();
         let next_offset = matching.next().map(|_| offset + samples.len());
@@ -131,6 +180,9 @@ fn unix_nanos(time: SystemTime) -> i128 {
 /// 把历史数据库挂到 Server 配置上。`store` 同时由 `ServerRuntime` 持有，保证回调上下文
 /// 在 Server 生命周期内有效。
 pub(crate) fn install(server: &Server, store: &Arc<HistoryStore>) {
+    if !store.enabled() {
+        return;
+    }
     let context = Arc::into_raw(Arc::clone(store)).cast_mut().cast::<c_void>();
     let database = UA_HistoryDatabase {
         context,
@@ -379,5 +431,30 @@ mod tests {
         let last = store.read_page("Temperature", 0, i128::MAX, 2, second.next_offset.unwrap());
         assert_eq!(last.samples.len(), 1);
         assert_eq!(last.next_offset, None);
+    }
+
+    #[test]
+    fn retention_excludes_expired_samples() {
+        let store = HistoryStore::with_retention(10, Some(Duration::from_secs(1)));
+        let now = SystemTime::now();
+        store.record("Temperature", &state(0.0, now - Duration::from_secs(2)));
+        store.record("Temperature", &state(1.0, now));
+
+        let samples = store.read("Temperature", 0, i128::MAX, 0);
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].value, PointValue::Double(1.0));
+    }
+
+    #[test]
+    fn disabled_store_records_nothing() {
+        let config = comm_config::HistoryConfig {
+            enabled: false,
+            ..comm_config::HistoryConfig::default()
+        };
+        let store = HistoryStore::from_config(&config);
+        store.record("Temperature", &state(1.0, SystemTime::now()));
+
+        assert!(!store.enabled());
+        assert_eq!(store.len("Temperature"), 0);
     }
 }

@@ -44,6 +44,31 @@ impl PointKind {
     }
 }
 
+pub const DEFAULT_HISTORY_CAPACITY: usize = 1024;
+pub const MAX_HISTORY_CAPACITY: usize = 1_000_000;
+
+/// 服务端历史数据配置；缺省开启，保持原有 HistoryRead 行为。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HistoryConfig {
+    /// 是否记录并暴露历史数据；关闭后不再给节点标记 `Historizing`。
+    pub enabled: bool,
+    /// 每个点位保留的样本数。
+    pub capacity: usize,
+    /// 样本保留时长（秒）；缺省不按时间淘汰，仅受容量限制。
+    pub retention_secs: Option<u64>,
+}
+
+impl Default for HistoryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            capacity: DEFAULT_HISTORY_CAPACITY,
+            retention_secs: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PointsConfig {
@@ -60,6 +85,10 @@ pub struct PointsConfig {
     /// 事件规则：点位阈值越限时由服务端触发 OPC UA Event。
     #[serde(default)]
     pub events: Vec<EventConfig>,
+
+    /// 服务端历史数据；缺省开启，容量 1024，不按时间淘汰。
+    #[serde(default)]
+    pub history: HistoryConfig,
 }
 
 impl PointsConfig {

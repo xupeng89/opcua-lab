@@ -7,7 +7,8 @@
 这是 **spike 实现**，不是最终持久化方案：
 
 - 数据只存在进程内存，重启即丢失；
-- 每个点位固定保留最近 1024 条；
+- 每个点位默认保留最近 1024 条，可通过 `[history].capacity` 调整；
+- 可按 `[history].retention_secs` 按时间淘汰样本；省略时只受容量限制；
 - 每次读取最多返回 1000 条，超过时通过 continuation point 分页；
 - 只实现 `readRaw`，不支持聚合、修改历史、事件历史；
 - History 回调未做会话级权限判断，依赖 Server 端点本身的访问控制。
@@ -26,9 +27,10 @@
   - `point_value_variant` / `quality_status` 供实时读和历史读共用。
 - `crates/comm-opcua/src/server/lifecycle.rs`
   - 模拟源每次成功更新 `PointStore` 后记录历史；
-  - 所有 Server 实例共享同一个 `HistoryStore`。
+  - 所有 Server 实例共享同一个 `HistoryStore`；
+  - 启动时按 `PointsConfig.history` 构造存储。
 - `crates/comm-opcua/src/server/address_space.rs`
-  - 创建变量节点后写 `Historizing = true`。
+  - History 开启时创建变量节点后写 `Historizing = true`；关闭时不注册历史数据库。
 - `crates/comm-opcua/src/client/history.rs`
   - `read_raw_history()`：调用 `UA_Client_HistoryRead_raw`，回调内深拷贝 `UA_DataValue`。
 
@@ -51,13 +53,29 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 - 外部写入 3 个值后，HistoryRead 至少返回 3 条，顺序为 31/32/33；
 - 每条返回 `SourceTimestamp`；
-- `numValuesPerNode = 2` 时只返回 2 条；
+- `numValuesPerNode = 2` 时客户端会自动跟随 continuation point，最终仍读回全部 3 条；
 - 请求未来时间范围返回空；
 - 写入 1005 条、`numValuesPerNode = 500` 时，客户端自动跟随 continuation point 读回全部 1005 条。
+
+## 配置
+
+点位配置新增 `[history]` 段：
+
+```toml
+[history]
+enabled = true
+capacity = 1024
+# retention_secs = 86400
+```
+
+- `enabled` 缺省 `true`，保持旧配置行为；关闭后不注册历史数据库，也不写 `Historizing`。
+- `capacity` 缺省 1024，校验范围 `1..=1_000_000`。
+- `retention_secs` 省略表示不按时间淘汰；设置后不能为 0。
+- 配置在 Server 启动时读取；当前进程内热重载不会改变已创建的历史存储。
 
 ## 后续（若立项）
 
 1. 存储换成 SQLite（`busy_timeout` + 单次查询上限），写路径通过 `std::sync::mpsc` 投递，避免服务线程做磁盘 IO。
-2. 增加 History 配置：启用开关、每点位容量/保留时长、采样策略。
+2. 增加采样策略（按最小间隔/死区）和点位级历史开关。
 3. 按会话/角色校验 HistoryRead 权限。
 4. 压测 p99 回调耗时、并发读写、停服回调，确认后再考虑聚合读取。
