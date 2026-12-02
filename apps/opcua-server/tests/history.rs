@@ -1,6 +1,6 @@
 //! HistoryRead 端到端：外部写入进入历史，客户端 raw HistoryRead 能读回。
 //!
-//! 使用 SQLite 配置验证启动链路；不覆盖重启恢复和聚合读取。
+//! 使用 SQLite 配置验证启动与优雅重启恢复链路；不覆盖聚合读取。
 
 mod common;
 
@@ -33,6 +33,22 @@ access = "read_write"
 
 [history]
 sqlite_path = "history.sqlite3"
+"#;
+
+const POINTS_WITH_DEADBAND: &str = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "DTSP Process"
+
+[[points]]
+id = "Temperature"
+parent = "Process"
+browse_name = "Temperature"
+display_name = "Temperature"
+data_type = "double"
+initial_value = 25.0
+access = "read_write"
+deadband = 1.0
 "#;
 
 const POINTS_WITH_READ_ROLES: &str = r#"[[objects]]
@@ -169,6 +185,87 @@ async fn history_read_requires_point_read_role() -> Result<()> {
         "应返回 BadUserAccessDenied，实际: {error}"
     );
     viewer_history.disconnect();
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn history_survives_graceful_restart() -> Result<()> {
+    let port = free_port()?;
+    let (endpoint, mut server) = TestServer::start(port, POINTS)?;
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, NAMESPACE_URI).await?;
+    let temperature = ua::NodeId::string(ns, "Temperature");
+
+    for value in ["51", "52", "53"] {
+        write_typed_value(&client, &temperature, value).await?;
+    }
+    disconnect(client).await;
+
+    // SIGTERM 走正常收尾：HistoryWriter 排空队列后退出；重启从 SQLite 恢复。
+    server.stop_gracefully()?;
+    server.restart()?;
+    let probe = wait_connectable(&endpoint).await?;
+    disconnect(probe).await;
+
+    let mut history_client = Client::new(&endpoint)?;
+    let now = unix_nanos(Duration::ZERO)?;
+    let start = ua::DateTime::try_from_unix_timestamp_nanos(now - 60_000_000_000)
+        .context("构造 HistoryRead 起始时间失败")?;
+    let end = ua::DateTime::try_from_unix_timestamp_nanos(now + 60_000_000_000)
+        .context("构造 HistoryRead 结束时间失败")?;
+    let values = read_raw_history(&mut history_client, &temperature, &start, &end, 0)?;
+    history_client.disconnect();
+
+    let doubles: Vec<f64> = values
+        .iter()
+        .filter_map(|value| value.value())
+        .filter_map(|variant| variant.to_scalar::<ua::Double>())
+        .map(|value| value.value())
+        .collect();
+    assert!(
+        doubles.ends_with(&[51.0, 52.0, 53.0]),
+        "重启后应从 SQLite 恢复最后写入: {doubles:?}"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn history_deadband_skips_small_changes() -> Result<()> {
+    let port = free_port()?;
+    let (endpoint, _server) = TestServer::start(port, POINTS_WITH_DEADBAND)?;
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, NAMESPACE_URI).await?;
+    let temperature = ua::NodeId::string(ns, "Temperature");
+
+    // 10 -> 10.5 的变化小于 1.0，应被死区跳过；11 - 10 == 1.0，不被跳过。
+    for value in ["10", "10.5", "11"] {
+        write_typed_value(&client, &temperature, value).await?;
+    }
+    disconnect(client).await;
+
+    let mut history_client = Client::new(&endpoint)?;
+    let now = unix_nanos(Duration::ZERO)?;
+    let start = ua::DateTime::try_from_unix_timestamp_nanos(now - 60_000_000_000)
+        .context("构造 HistoryRead 起始时间失败")?;
+    let end = ua::DateTime::try_from_unix_timestamp_nanos(now + 60_000_000_000)
+        .context("构造 HistoryRead 结束时间失败")?;
+    let values = read_raw_history(&mut history_client, &temperature, &start, &end, 0)?;
+    history_client.disconnect();
+
+    let doubles: Vec<f64> = values
+        .iter()
+        .filter_map(|value| value.value())
+        .filter_map(|variant| variant.to_scalar::<ua::Double>())
+        .map(|value| value.value())
+        .collect();
+    assert!(doubles.contains(&10.0), "第一个值应记录: {doubles:?}");
+    assert!(doubles.contains(&11.0), "达到死区的值应记录: {doubles:?}");
+    assert!(
+        !doubles.contains(&10.5),
+        "死区内的 10.5 不应记录: {doubles:?}"
+    );
 
     Ok(())
 }

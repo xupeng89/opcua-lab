@@ -304,9 +304,44 @@ impl TestServer {
 
     /// 主动停机并等待端口释放；Drop 时再次 kill 对已退出进程无副作用。
     pub fn stop(&mut self) -> Result<()> {
+        if self.child.try_wait()?.is_some() {
+            return Ok(());
+        }
         self.child.kill().context("停止 opcua-server 失败")?;
         self.child.wait().context("等待 opcua-server 退出失败")?;
         Ok(())
+    }
+
+    /// 发送 SIGTERM，让服务端走正常收尾流程（HistoryWriter 会排空队列并落盘）。
+    #[cfg(unix)]
+    pub fn stop_gracefully(&mut self) -> Result<()> {
+        if self.child.try_wait()?.is_some() {
+            return Ok(());
+        }
+        let pid = self.child.id().to_string();
+        let sent = Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        if !sent {
+            return self.stop();
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if self.child.try_wait()?.is_some() {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        self.stop()
+    }
+
+    /// 非 Unix 平台没有 SIGTERM，退化为强制停止。
+    #[cfg(not(unix))]
+    pub fn stop_gracefully(&mut self) -> Result<()> {
+        self.stop()
     }
 
     /// 用同一份临时配置在原端口重新拉起进程，模拟 Server 崩溃后恢复。
