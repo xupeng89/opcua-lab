@@ -71,6 +71,7 @@ struct AggregateConfig {
     treat_uncertain_as_bad: bool,
     percent_data_bad: u8,
     percent_data_good: u8,
+    use_sloped_extrapolation: bool,
 }
 
 impl Default for AggregateConfig {
@@ -79,6 +80,7 @@ impl Default for AggregateConfig {
             treat_uncertain_as_bad: false,
             percent_data_bad: 100,
             percent_data_good: 100,
+            use_sloped_extrapolation: false,
         }
     }
 }
@@ -93,6 +95,7 @@ impl AggregateConfig {
                 treat_uncertain_as_bad: config.treatUncertainAsBad,
                 percent_data_bad: config.percentDataBad,
                 percent_data_good: config.percentDataGood,
+                use_sloped_extrapolation: config.useSlopedExtrapolation,
             }
         }
     }
@@ -1012,19 +1015,21 @@ impl HistoryStore {
                 let mut total = 0usize;
                 let mut usable = 0usize;
                 let mut bad = 0usize;
-                // TimeAverage 用上一个桶末尾的样本作为桶起点的保持值。
-                let mut current = if matches!(kind, AggregateKind::TimeAverage) {
-                    samples
+                // TimeAverage 用上一个桶末尾的样本作为桶起点的保持值；同时保留
+                // 再前一个样本，供 useSlopedExtrapolation 计算斜率。
+                let (mut current, mut previous) = if matches!(kind, AggregateKind::TimeAverage) {
+                    let mut iter = samples
                         .iter()
                         .rev()
-                        .find(|sample| {
-                            sample.timestamp_ns <= bucket_start
-                                && config.usable(sample.quality)
-                                && numeric_value(&sample.value).is_some()
+                        .filter(|sample| {
+                            sample.timestamp_ns <= bucket_start && config.usable(sample.quality)
                         })
-                        .and_then(|sample| numeric_value(&sample.value))
+                        .filter_map(|sample| {
+                            numeric_value(&sample.value).map(|value| (value, sample.timestamp_ns))
+                        });
+                    (iter.next(), iter.next())
                 } else {
-                    None
+                    (None, None)
                 };
                 let mut segment_start = bucket_start;
                 let mut weighted_sum = 0.0;
@@ -1042,14 +1047,17 @@ impl HistoryStore {
                     usable += 1;
                     if let Some(value) = numeric_value(&sample.value) {
                         if matches!(kind, AggregateKind::TimeAverage) {
-                            if let Some(previous) = current {
+                            if let Some((previous_value, previous_ns)) = current
+                                && previous_ns < sample.timestamp_ns
+                            {
                                 let width = sample.timestamp_ns - segment_start;
                                 if width > 0 {
-                                    weighted_sum += previous * width as f64;
+                                    weighted_sum += previous_value * width as f64;
                                     weighted_ns += width;
                                 }
+                                previous = Some((previous_value, previous_ns));
                             }
-                            current = Some(value);
+                            current = Some((value, sample.timestamp_ns));
                             segment_start = sample.timestamp_ns;
                         }
                         sum += value;
@@ -1059,12 +1067,25 @@ impl HistoryStore {
                     }
                 }
                 if matches!(kind, AggregateKind::TimeAverage)
-                    && let Some(previous) = current
+                    && let Some((current_value, current_ns)) = current
                 {
                     let segment_end = bucket_end.min(end_ns);
                     let width = segment_end - segment_start;
                     if width > 0 {
-                        weighted_sum += previous * width as f64;
+                        let (start_value, end_value) = if config.use_sloped_extrapolation
+                            && let Some((previous_value, previous_ns)) = previous
+                            && current_ns > previous_ns
+                        {
+                            let slope = (current_value - previous_value)
+                                / (current_ns - previous_ns) as f64;
+                            (
+                                current_value + slope * (segment_start - current_ns) as f64,
+                                current_value + slope * (segment_end - current_ns) as f64,
+                            )
+                        } else {
+                            (current_value, current_value)
+                        };
+                        weighted_sum += (start_value + end_value) / 2.0 * width as f64;
                         weighted_ns += width;
                     }
                 }
@@ -2867,6 +2888,40 @@ mod tests {
     }
 
     #[test]
+    fn aggregate_config_sloped_extrapolation_extends_time_average() {
+        let store = HistoryStore::new(10);
+        let now = SystemTime::now();
+        store.record("Temperature", &state(1.0, now));
+        store.record("Temperature", &state(2.0, now + Duration::from_millis(50)));
+
+        let start = unix_nanos(now);
+        let end = unix_nanos(now + Duration::from_millis(100));
+        let aggregate = |use_sloped_extrapolation| {
+            store.aggregate_page_with_config(
+                "Temperature",
+                start,
+                end,
+                100_000_000,
+                AggregateKind::TimeAverage,
+                AggregateConfig {
+                    use_sloped_extrapolation,
+                    ..AggregateConfig::default()
+                },
+                0,
+                10,
+            )
+        };
+
+        let stepped = aggregate(false);
+        assert_eq!(stepped.samples.len(), 1);
+        assert_eq!(stepped.samples[0].value, PointValue::Double(1.5));
+
+        let sloped = aggregate(true);
+        assert_eq!(sloped.samples.len(), 1);
+        assert_eq!(sloped.samples[0].value, PointValue::Double(1.75));
+    }
+
+    #[test]
     fn aggregate_config_reads_details_and_server_defaults() {
         let details = UA_ReadProcessedDetails {
             aggregateConfiguration: open62541_sys::UA_AggregateConfiguration {
@@ -2874,7 +2929,7 @@ mod tests {
                 treatUncertainAsBad: true,
                 percentDataBad: 30,
                 percentDataGood: 50,
-                useSlopedExtrapolation: false,
+                useSlopedExtrapolation: true,
             },
             ..UA_ReadProcessedDetails::default()
         };
@@ -2882,6 +2937,7 @@ mod tests {
         assert!(config.treat_uncertain_as_bad);
         assert_eq!(config.percent_data_bad, 30);
         assert_eq!(config.percent_data_good, 50);
+        assert!(config.use_sloped_extrapolation);
 
         let defaults = UA_ReadProcessedDetails {
             aggregateConfiguration: open62541_sys::UA_AggregateConfiguration {
@@ -2897,6 +2953,7 @@ mod tests {
         assert!(!config.treat_uncertain_as_bad);
         assert_eq!(config.percent_data_bad, 100);
         assert_eq!(config.percent_data_good, 100);
+        assert!(!config.use_sloped_extrapolation);
     }
 
     #[test]

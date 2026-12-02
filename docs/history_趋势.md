@@ -22,7 +22,7 @@
   - `install()`：把 `UA_HistoryDatabase { readRaw, readModified, readEvent, readProcessed, readAtTime, updateData, deleteRawModified, clear, context }` 写入 `UA_ServerConfig`；
   - `read_raw`：在 open62541 服务线程内同步读取内存，填充 `UA_HistoryData`；
   - `read_page`：按 offset 返回一页，并把下一页 offset 编码进 continuation point；
-  - `read_processed`：按 `processingInterval` 分桶，返回 Average/Minimum/Maximum/TimeAverage/Count 聚合值，空桶跳过；支持 AggregateConfiguration 的 `treatUncertainAsBad`、`percentDataBad`、`percentDataGood`（按样本数计算质量），每页最多 1000 个桶，超过时通过 continuation point 续读；
+  - `read_processed`：按 `processingInterval` 分桶，返回 Average/Minimum/Maximum/TimeAverage/Count 聚合值，空桶跳过；支持 AggregateConfiguration 的 `treatUncertainAsBad`、`percentDataBad`、`percentDataGood`（按样本数计算质量）和 TimeAverage 的 `useSlopedExtrapolation`，每页最多 1000 个桶，超过时通过 continuation point 续读；
   - `read_at_time`：按请求时间返回样本；`useSimpleBounds=true` 时保持前值，`false` 时在前后同类型数值之间线性插值，末尾之后按 stepped 外推；早于首条样本返回 `BadNoData`；每次最多处理 1000 个时间点，超过时通过 continuation point 续读；
   - `read_modified`：把历史样本连同 `UA_ModificationInfo` 返回；普通样本按 INSERT，`updateData` 写入的样本带 REPLACE / UPDATE 类型；修改元信息随样本写入 SQLite，重启后加载回内存；复用 raw 分页；
   - `read_event`：从事件环形缓冲读取事件源的历史事件，按记录顺序分页；按请求过滤器构造标准 BaseEventType 字段，复用 continuation point；
@@ -119,5 +119,5 @@ capacity = 1024
 
 1. 调整 SQLite 批大小/检查点策略，并评估大批量下的写入延迟。
 2. 已覆盖并发读写与停服回调；生产环境仍建议用独立压测工具测 p99 回调耗时；
-3. Average/Minimum/Maximum/TimeAverage 按 `Double` 返回，Count 按规范返回 `UInt32`；AggregateConfiguration 已支持 uncertain 处理和百分比质量阈值（按样本数，非时间加权），`useSlopedExtrapolation` 尚未实现；readAtTime 插值结果暂未设置 `Interpolated` 信息位。
+3. Average/Minimum/Maximum/TimeAverage 按 `Double` 返回，Count 按规范返回 `UInt32`；AggregateConfiguration 已支持 uncertain 处理、百分比质量阈值（按样本数，非时间加权）和 TimeAverage 的斜率外推；readAtTime 插值结果暂未设置 `Interpolated` 信息位。
 4. 事件历史只支持内部阈值事件和标准 BaseEventType 字段，已随 SQLite 持久化；`whereClause` 暂不生效，`deleteEvent` 未实现；`deleteRawModified` 的 `isDeleteModified=true` 返回 `BadHistoryOperationUnsupported`，避免误删 raw 数据。

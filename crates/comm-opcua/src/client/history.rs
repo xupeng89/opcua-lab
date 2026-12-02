@@ -41,6 +41,7 @@ pub struct AggregateOptions {
     pub treat_uncertain_as_bad: bool,
     pub percent_data_bad: u8,
     pub percent_data_good: u8,
+    pub use_sloped_extrapolation: bool,
 }
 
 impl Default for AggregateOptions {
@@ -49,6 +50,7 @@ impl Default for AggregateOptions {
             treat_uncertain_as_bad: false,
             percent_data_bad: 100,
             percent_data_good: 100,
+            use_sloped_extrapolation: false,
         }
     }
 }
@@ -748,7 +750,7 @@ fn request_processed_page(
             treatUncertainAsBad: options.treat_uncertain_as_bad,
             percentDataBad: options.percent_data_bad,
             percentDataGood: options.percent_data_good,
-            useSlopedExtrapolation: false,
+            useSlopedExtrapolation: options.use_sloped_extrapolation,
         },
     };
     let mut node = UA_HistoryReadValueId {

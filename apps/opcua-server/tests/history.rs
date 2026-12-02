@@ -423,6 +423,77 @@ async fn history_read_processed_honors_aggregate_config() -> Result<()> {
 }
 
 #[tokio::test]
+async fn history_read_processed_honors_sloped_extrapolation() -> Result<()> {
+    let port = free_port()?;
+    let (endpoint, _server) = TestServer::start(port, POINTS)?;
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, NAMESPACE_URI).await?;
+    let temperature = ua::NodeId::string(ns, "Temperature");
+    disconnect(client).await;
+    let mut history_client = Client::new(&endpoint)?;
+
+    let now = unix_nanos(Duration::ZERO)?;
+    let at = |offset_secs: i128| {
+        ua::DateTime::try_from_unix_timestamp_nanos(now + offset_secs * 1_000_000_000)
+            .context("构造斜率外推样本时间失败")
+    };
+    let statuses = update_history_data(
+        &mut history_client,
+        &temperature,
+        &[
+            ua::DataValue::new(ua::Variant::scalar(ua::Double::new(1.0)))
+                .with_source_timestamp(&at(-3)?),
+            ua::DataValue::new(ua::Variant::scalar(ua::Double::new(2.0)))
+                .with_source_timestamp(&at(-2)?),
+        ],
+        HistoryUpdateMode::Insert,
+    )?;
+    assert!(
+        statuses.iter().all(|status| status.is_good()),
+        "插入斜率外推样本失败: {statuses:?}"
+    );
+
+    let start = at(-4)?;
+    let end = at(0)?;
+    let mut read = |options| {
+        read_processed_history_with_options(
+            &mut history_client,
+            &temperature,
+            &start,
+            &end,
+            10_000.0,
+            UA_NS0ID_AGGREGATEFUNCTION_TIMEAVERAGE,
+            options,
+        )
+    };
+    let stepped = read(AggregateOptions::default())?;
+    let sloped = read(AggregateOptions {
+        use_sloped_extrapolation: true,
+        ..AggregateOptions::default()
+    })?;
+    history_client.disconnect();
+
+    let value = |values: &[ua::DataValue]| -> Result<f64> {
+        assert_eq!(values.len(), 1, "应返回一个 TimeAverage 桶");
+        values[0]
+            .value()
+            .and_then(|variant| variant.to_scalar::<ua::Double>())
+            .map(|value| value.value())
+            .context("TimeAverage 结果不是 Double")
+    };
+    assert!(
+        (value(&stepped)? - 5.0 / 3.0).abs() < 1e-9,
+        "stepped 外推结果不正确"
+    );
+    assert!(
+        (value(&sloped)? - 7.0 / 3.0).abs() < 1e-9,
+        "sloped 外推结果不正确"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn history_read_processed_follows_continuation_points() -> Result<()> {
     let port = free_port()?;
     let (endpoint, _server) = TestServer::start(port, POINTS)?;
