@@ -330,7 +330,16 @@ pub fn run_server_with_source(
         .and_then(Path::parent)
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let history = Arc::new(HistoryStore::from_config(&points.history, history_base)?);
+    let history_points = points
+        .points
+        .iter()
+        .filter(|point| point.history)
+        .map(|point| point.id.clone());
+    let history = Arc::new(HistoryStore::from_config(
+        &points.history,
+        history_points,
+        history_base,
+    )?);
 
     thread::scope(|scope| -> Result<()> {
         // 3.1 数据源线程：自己控制节奏，通过 sink 推送到 PointStore。

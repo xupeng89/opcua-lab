@@ -57,6 +57,8 @@ pub struct HistoryConfig {
     pub capacity: usize,
     /// 样本保留时长（秒）；缺省不按时间淘汰，仅受容量限制。
     pub retention_secs: Option<u64>,
+    /// 采样最小间隔（毫秒）；缺省记录每次更新。
+    pub sample_interval_ms: Option<u64>,
     /// SQLite 历史文件；省略时只使用进程内内存，重启丢失。
     pub sqlite_path: Option<String>,
 }
@@ -67,6 +69,7 @@ impl Default for HistoryConfig {
             enabled: true,
             capacity: DEFAULT_HISTORY_CAPACITY,
             retention_secs: None,
+            sample_interval_ms: None,
             sqlite_path: None,
         }
     }
@@ -172,6 +175,7 @@ impl PointsConfig {
                     access: field.access.clone(),
                     read_roles: point.read_roles.clone(),
                     write_roles: point.write_roles.clone(),
+                    history: point.history,
                     simulation: None,
                     limits: field.limits,
                     struct_fields: None,
@@ -182,6 +186,10 @@ impl PointsConfig {
         self.points = expanded;
         Ok(self)
     }
+}
+
+fn default_history_enabled() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -225,6 +233,9 @@ pub struct PointConfig {
     /// 允许写入该点位的角色；缺省表示所有已登录用户可写（仍受 access=read_only 限制）。
     #[serde(default)]
     pub write_roles: Option<Vec<String>>,
+    /// 是否记录该点位的历史；缺省 `true`，全局 `[history].enabled` 关闭时仍不记录。
+    #[serde(default = "default_history_enabled")]
+    pub history: bool,
     pub simulation: Option<SimulationConfig>,
     /// 外部写入范围；缺省时回退到 simulation 的 min/max（兼容旧配置）。
     pub limits: Option<LimitsConfig>,

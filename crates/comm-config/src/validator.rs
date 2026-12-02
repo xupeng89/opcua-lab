@@ -349,6 +349,9 @@ pub fn validate_points(config: &PointsConfig) -> Result<()> {
     if config.history.retention_secs == Some(0) {
         bail!("history.retention_secs 必须大于 0，或省略表示不按时间淘汰");
     }
+    if config.history.sample_interval_ms == Some(0) {
+        bail!("history.sample_interval_ms 必须大于 0，或省略表示记录每次更新");
+    }
     if config
         .history
         .sqlite_path
@@ -786,6 +789,13 @@ access = "read_only"
         let blank_path = format!("{}\n[history]\nsqlite_path = \"  \"", nested_points("Plant"));
         let error = validate_points(&parse(&blank_path)).expect_err("空白 SQLite 路径应报错");
         assert!(error.to_string().contains("history.sqlite_path"));
+
+        let zero_interval = format!(
+            "{}\n[history]\nsample_interval_ms = 0",
+            nested_points("Plant")
+        );
+        let error = validate_points(&parse(&zero_interval)).expect_err("采样间隔为 0 应报错");
+        assert!(error.to_string().contains("history.sample_interval_ms"));
     }
 
     #[test]

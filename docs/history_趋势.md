@@ -68,18 +68,21 @@ cargo clippy --workspace --all-targets -- -D warnings
 enabled = true
 capacity = 1024
 # retention_secs = 86400
+# sample_interval_ms = 500
 # sqlite_path = "data/history.sqlite3"
 ```
 
 - `enabled` 缺省 `true`，保持旧配置行为；关闭后不注册历史数据库，也不写 `Historizing`。
 - `capacity` 缺省 1024，校验范围 `1..=1_000_000`。
 - `retention_secs` 省略表示不按时间淘汰；设置后不能为 0。
+- `sample_interval_ms` 是全局最小采样间隔；省略表示记录每次更新，设置后不能为 0。
 - `sqlite_path` 省略时只使用内存；相对路径按 `points.toml` 所在目录解析。
+- 点位可通过 `history = false` 单独关闭历史，缺省 `true`。
 - 配置在 Server 启动时读取；当前进程内热重载不会改变已创建的历史存储。
 
 ## 后续（若立项）
 
 1. SQLite 写路径改为批量事务/批量 INSERT，降低每条样本一次提交的开销。
-2. 增加采样策略（按最小间隔/死区）和点位级历史开关。
+2. 增加死区和点位级采样间隔（当前采样间隔是全局的，点位级开关已支持）。
 3. 按会话/角色校验 HistoryRead 权限。
 4. 压测 p99 回调耗时、并发读写、停服回调，确认后再考虑聚合读取。

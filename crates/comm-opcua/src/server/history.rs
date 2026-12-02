@@ -14,7 +14,7 @@ use open62541_sys::{
 };
 use rusqlite::{Connection, params};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     ffi::c_void,
     fmt, fs,
     path::{Path, PathBuf},
@@ -194,6 +194,8 @@ pub(crate) struct HistoryStore {
     enabled: bool,
     capacity: usize,
     retention_ns: Option<i128>,
+    sample_interval_ns: Option<i128>,
+    enabled_points: Option<HashSet<String>>,
     points: Mutex<HashMap<String, VecDeque<HistorySample>>>,
     writer: Option<HistoryWriter>,
 }
@@ -211,19 +213,29 @@ impl HistoryStore {
             capacity: capacity.max(1),
             retention_ns: retention
                 .map(|duration| i128::try_from(duration.as_nanos()).unwrap_or(i128::MAX)),
+            sample_interval_ns: None,
+            enabled_points: None,
             points: Mutex::new(HashMap::new()),
             writer: None,
         }
     }
 
-    pub(crate) fn from_config(
+    pub(crate) fn from_config<I>(
         config: &comm_config::HistoryConfig,
+        enabled_points: I,
         base_dir: &Path,
-    ) -> Result<Self> {
+    ) -> Result<Self>
+    where
+        I: IntoIterator<Item = String>,
+    {
         let capacity = config.capacity.max(1);
         let retention_ns = config
             .retention_secs
             .map(|seconds| i128::from(seconds).saturating_mul(1_000_000_000));
+        let sample_interval_ns = config
+            .sample_interval_ms
+            .map(|millis| i128::from(millis).saturating_mul(1_000_000));
+        let enabled_points = Some(enabled_points.into_iter().collect::<HashSet<_>>());
         let mut points = HashMap::new();
         let mut writer = None;
 
@@ -247,6 +259,9 @@ impl HistoryStore {
             configure_connection(&connection)?;
             init_schema(&connection)?;
             points = load_samples(&connection, capacity, retention_ns)?;
+            if let Some(enabled_points) = &enabled_points {
+                points.retain(|point_id, _| enabled_points.contains(point_id));
+            }
             writer = Some(HistoryWriter::spawn(connection, capacity, retention_ns)?);
         }
 
@@ -254,6 +269,8 @@ impl HistoryStore {
             enabled: config.enabled,
             capacity,
             retention_ns,
+            sample_interval_ns,
+            enabled_points,
             points: Mutex::new(points),
             writer,
         })
@@ -263,8 +280,16 @@ impl HistoryStore {
         self.enabled
     }
 
+    pub(crate) fn point_enabled(&self, point_id: &str) -> bool {
+        self.enabled
+            && self
+                .enabled_points
+                .as_ref()
+                .is_none_or(|points| points.contains(point_id))
+    }
+
     pub(crate) fn record(&self, point_id: &str, state: &PointState) {
-        if !self.enabled {
+        if !self.point_enabled(point_id) {
             return;
         }
         let timestamp_ns = unix_nanos(state.timestamp);
@@ -277,6 +302,13 @@ impl HistoryStore {
 
         let mut points = self.points.lock().unwrap_or_else(|err| err.into_inner());
         let samples = points.entry(point_id.to_owned()).or_default();
+
+        if let Some(interval) = self.sample_interval_ns
+            && let Some(last) = samples.back().map(|sample| sample.timestamp_ns)
+            && timestamp_ns.saturating_sub(last) < interval
+        {
+            return;
+        }
 
         if let Some(cutoff) = cutoff_ns {
             while samples
@@ -851,12 +883,50 @@ mod tests {
     }
 
     #[test]
+    fn point_filter_skips_disabled_points() {
+        let config = comm_config::HistoryConfig::default();
+        let store =
+            HistoryStore::from_config(&config, vec!["Temperature".to_owned()], Path::new("."))
+                .expect("创建历史");
+        let now = SystemTime::now();
+        store.record("Temperature", &state(1.0, now));
+        store.record("Pressure", &state(2.0, now));
+
+        assert_eq!(store.len("Temperature"), 1);
+        assert_eq!(store.len("Pressure"), 0);
+    }
+
+    #[test]
+    fn sample_interval_limits_records() {
+        let config = comm_config::HistoryConfig {
+            sample_interval_ms: Some(100),
+            ..comm_config::HistoryConfig::default()
+        };
+        let store =
+            HistoryStore::from_config(&config, vec!["Temperature".to_owned()], Path::new("."))
+                .expect("创建历史");
+        let now = SystemTime::now();
+        for millis in [0, 50, 100, 150] {
+            store.record(
+                "Temperature",
+                &state(millis as f64, now + Duration::from_millis(millis)),
+            );
+        }
+
+        let samples = store.read("Temperature", 0, i128::MAX, 0);
+        assert_eq!(samples.len(), 2);
+        assert_eq!(samples[0].value, PointValue::Double(0.0));
+        assert_eq!(samples[1].value, PointValue::Double(100.0));
+    }
+
+    #[test]
     fn disabled_store_records_nothing() {
         let config = comm_config::HistoryConfig {
             enabled: false,
             ..comm_config::HistoryConfig::default()
         };
-        let store = HistoryStore::from_config(&config, Path::new(".")).expect("创建内存历史");
+        let store = HistoryStore::from_config(&config, Vec::<String>::new(), Path::new("."))
+            .expect("创建内存历史");
         store.record("Temperature", &state(1.0, SystemTime::now()));
 
         assert!(!store.enabled());
@@ -879,7 +949,8 @@ mod tests {
         let now = SystemTime::now();
 
         {
-            let store = HistoryStore::from_config(&config, &dir).expect("创建 SQLite 历史");
+            let store = HistoryStore::from_config(&config, vec!["Temperature".to_owned()], &dir)
+                .expect("创建 SQLite 历史");
             for value in 0..3 {
                 store.record(
                     "Temperature",
@@ -888,7 +959,8 @@ mod tests {
             }
         }
 
-        let store = HistoryStore::from_config(&config, &dir).expect("重新打开 SQLite 历史");
+        let store = HistoryStore::from_config(&config, vec!["Temperature".to_owned()], &dir)
+            .expect("重新打开 SQLite 历史");
         let samples = store.read("Temperature", 0, i128::MAX, 0);
         assert_eq!(samples.len(), 2);
         assert_eq!(samples[0].value, PointValue::Double(1.0));

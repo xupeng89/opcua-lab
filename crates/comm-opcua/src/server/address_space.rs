@@ -313,7 +313,7 @@ pub(crate) fn configure_server(
             .with_context(|| format!("注册点位 {} 的变量节点失败", point.id))?;
 
         // 标记 Historizing，第三方客户端才会认为该节点支持 HistoryRead。
-        if history.enabled() {
+        if history.point_enabled(&point.id) {
             server
                 .write_historizing(&point_node_id, true)
                 .with_context(|| format!("设置点位 {} 的 Historizing 失败", point.id))?;
