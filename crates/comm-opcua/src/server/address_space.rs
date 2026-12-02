@@ -96,7 +96,7 @@ pub(crate) fn configure_server(
     let authorization = Authorization::from_config(&security, points)?;
     let (server, runner) = build_server(endpoint, &security, authorization.as_ref())?;
     if history.enabled() {
-        history::install(&server, history);
+        history::install(&server, history, authorization.is_some());
     }
 
     // 注册命名空间

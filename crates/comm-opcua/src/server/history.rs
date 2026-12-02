@@ -4,6 +4,7 @@
 //! 配置 `sqlite_path` 时，写路径通过有界队列交给后台线程批量落盘，启动时从 SQLite
 //! 恢复每个点位最近的样本；未配置时保持纯内存。
 
+use crate::authorization::Authorization;
 use anyhow::{Context, Result};
 use comm_core::{PointQuality, PointState, PointValue};
 use open62541::{DataType as _, Server, ua};
@@ -23,6 +24,12 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+
+/// 历史数据库回调的上下文：存储句柄 + 是否需要会话权限校验。
+struct HistoryContext {
+    store: Arc<HistoryStore>,
+    require_auth: bool,
+}
 
 /// 每个点位保留的样本数；与 TUI 事件队列一样，用固定上限防止长期运行吃满内存。
 #[cfg(test)]
@@ -627,19 +634,22 @@ fn quality_from_code(code: u8) -> PointQuality {
 
 /// 把历史数据库挂到 Server 配置上。`store` 同时由 `ServerRuntime` 持有，保证回调上下文
 /// 在 Server 生命周期内有效。
-pub(crate) fn install(server: &Server, store: &Arc<HistoryStore>) {
+pub(crate) fn install(server: &Server, store: &Arc<HistoryStore>, require_auth: bool) {
     if !store.enabled() {
         return;
     }
-    let context = Arc::into_raw(Arc::clone(store)).cast_mut().cast::<c_void>();
+    let context = Arc::new(HistoryContext {
+        store: Arc::clone(store),
+        require_auth,
+    });
     let database = UA_HistoryDatabase {
-        context,
+        context: Arc::into_raw(context).cast_mut().cast::<c_void>(),
         clear: Some(clear),
         readRaw: Some(read_raw),
         ..UA_HistoryDatabase::default()
     };
 
-    // SAFETY: 回调上下文由 `store` 的强引用保持；Server 删除时通过 `clear` 释放该引用。
+    // SAFETY: 回调上下文由 `HistoryContext` 的强引用保持；Server 删除时通过 `clear` 释放。
     unsafe {
         server.set_history_database(database);
     }
@@ -653,7 +663,7 @@ unsafe extern "C" fn clear(database: *mut UA_HistoryDatabase) {
     // SAFETY: `context` 由 `install()` 通过 `Arc::into_raw` 创建，所有权在这里收回。
     let context = unsafe { (*database).context };
     if !context.is_null() {
-        drop(unsafe { Arc::from_raw(context.cast::<HistoryStore>()) });
+        drop(unsafe { Arc::from_raw(context.cast::<HistoryContext>()) });
         unsafe {
             (*database).context = ptr::null_mut();
         }
@@ -664,7 +674,7 @@ unsafe extern "C" fn read_raw(
     _server: *mut UA_Server,
     context: *mut c_void,
     _session_id: *const open62541_sys::UA_NodeId,
-    _session_context: *mut c_void,
+    session_context: *mut c_void,
     _request_header: *const UA_RequestHeader,
     details: *const UA_ReadRawModifiedDetails,
     _timestamps_to_return: UA_TimestampsToReturn,
@@ -684,7 +694,8 @@ unsafe extern "C" fn read_raw(
     }
 
     // SAFETY: 参数由 open62541 在调用期间保证有效；上下文由 `install()` 持有。
-    let store = unsafe { &*context.cast::<HistoryStore>() };
+    let context = unsafe { &*context.cast::<HistoryContext>() };
+    let store = &context.store;
     let details = unsafe { &*details };
     // OPC UA 用 0 表示未指定时间边界。
     let start_ns = if details.startTime == 0 {
@@ -711,6 +722,17 @@ unsafe extern "C" fn read_raw(
 
         if release_continuation_points {
             result.statusCode = open62541_sys::UA_STATUSCODE_GOOD;
+            continue;
+        }
+
+        // 与普通 Read 一致：配置了 security.users 时，HistoryRead 也按点位 read_roles 校验。
+        if context.require_auth
+            && !Authorization::history_read_allowed(
+                session_context,
+                ua::NodeId::raw_ref(&node.nodeId),
+            )
+        {
+            result.statusCode = open62541_sys::UA_STATUSCODE_BADUSERACCESSDENIED;
             continue;
         }
 

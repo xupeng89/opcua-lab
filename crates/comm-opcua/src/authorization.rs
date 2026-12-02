@@ -144,6 +144,28 @@ impl Authorization {
         }
     }
 
+    /// HistoryRead 的会话级读取校验：与普通 Read 使用同一份点位 read_roles。
+    ///
+    /// `session_context` 由 `login_callback` 写入，未登录/匿名会话为空指针。
+    pub(crate) fn history_read_allowed(session_context: *mut c_void, node_id: &ua::NodeId) -> bool {
+        if session_context.is_null() {
+            return false;
+        }
+
+        // SAFETY: 上下文由 `login_callback` 创建，生命周期由 open62541 会话持有。
+        let identity = unsafe { &*(session_context.cast::<SessionIdentity>()) };
+        if identity.role == ADMIN_ROLE {
+            return true;
+        }
+
+        let Ok(policies) = identity.policies.read() else {
+            return false;
+        };
+        policies
+            .get(node_id)
+            .is_none_or(|policy| policy.read_allowed(&identity.role))
+    }
+
     /// 方法节点创建后登记可调用角色。
     pub fn register_method(&self, node_id: ua::NodeId, method: &MethodConfig) {
         let policy = MethodPolicy {
@@ -818,6 +840,41 @@ mod tests {
             .err()
             .expect("未配置的角色应报错");
         assert!(error.to_string().contains("viewer"));
+    }
+
+    #[test]
+    fn history_read_uses_point_read_roles() {
+        let config = points(vec![point("Temperature", Some(&["operator"]), None)]);
+        let authorization = Authorization::from_config(&security_with_role("operator"), &config)
+            .expect("构建授权")
+            .expect("启用授权");
+        let node = ua::NodeId::string(1, "Temperature");
+        authorization.register_point(node.clone(), &config.points[0]);
+
+        let identity = |role: &str| {
+            Box::into_raw(Box::new(SessionIdentity {
+                username: role.into(),
+                role: role.into(),
+                policies: Arc::clone(&authorization.policies),
+                method_policies: Arc::clone(&authorization.method_policies),
+            }))
+            .cast::<c_void>()
+        };
+
+        let operator = identity("operator");
+        let viewer = identity("viewer");
+        let admin = identity(ADMIN_ROLE);
+        assert!(Authorization::history_read_allowed(operator, &node));
+        assert!(!Authorization::history_read_allowed(viewer, &node));
+        assert!(Authorization::history_read_allowed(admin, &node));
+        assert!(!Authorization::history_read_allowed(
+            std::ptr::null_mut(),
+            &node
+        ));
+
+        for context in [operator, viewer, admin] {
+            drop(unsafe { Box::from_raw(context.cast::<SessionIdentity>()) });
+        }
     }
 
     #[test]
