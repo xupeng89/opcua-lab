@@ -16,3 +16,6 @@ open62541.workspace = true
 comm-core = { path = "../../crates/comm-core" }
 comm-tui = { path = "../../crates/comm-tui" }
 open62541-sys.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"

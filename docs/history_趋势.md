@@ -48,6 +48,8 @@
 - 读路径在锁内完成过滤和克隆，单次上限 1000 条；比写路径重，但 spike 阶段先保证语义正确。
 - SQLite 后台线程每批最多 64 条事务写入，每 128 条清理一次超出容量/保留时长的行；队列满时丢弃最旧样本，保留最新趋势，并累计计数/定期告警。
 - 停服时 open62541 调用 `UA_HistoryDatabase.clear`，通过 `Arc::from_raw` 释放回调上下文强引用；`ServerRuntime` 同时持有 `Arc`，避免回调期间悬空。
+- 服务端注册一个 20 ms 的空心跳回调，把 `UA_Server_run_iterate(waitInternal = true)` 的等待上限压到 20 ms，避免 open62541 内部最长 10 s 的等待拖慢 SIGTERM 停机和配置重载；空闲时仍由回调驱动，不忙等。
+- 测试启动服务端时通过 `pre_exec` 清空继承的信号掩码；否则测试进程被阻塞的 SIGTERM 会让优雅停机退化到 10 s 后强杀。
 
 ## 验证
 
@@ -70,7 +72,9 @@ cargo clippy --workspace --all-targets -- -D warnings
 - 写入 1/2/3/4 后请求 Average，120 秒桶返回平均值 2.5；
 - 同一批数据请求 Minimum/Maximum，分别返回 1.0/4.0；
 - 同一批数据请求 Count 和 TimeAverage，Count 返回 4，TimeAverage 接近最后保持值 4.0；
-- `readAtTime` 请求写入后的时间返回 63，早于首条样本的时间返回 `BadNoData`。
+- `readAtTime` 请求写入后的时间返回 63，早于首条样本的时间返回 `BadNoData`；
+- 3 个并发读取线程与外部写入同时运行，75 次 HistoryRead 全部成功，p99 低于 2 s；
+- 读取线程持续请求时发送 SIGTERM，服务端完成正常收尾，读取线程退出且测试在 10 s 内结束。
 
 ## 配置
 
@@ -97,5 +101,5 @@ capacity = 1024
 ## 后续（若立项）
 
 1. 调整 SQLite 批大小/检查点策略，并评估大批量下的写入延迟。
-2. 压测 p99 回调耗时、并发读写、停服回调；
+2. 已覆盖并发读写与停服回调；生产环境仍建议用独立压测工具测 p99 回调耗时；
 3. 聚合结果统一按 `Double` 返回，Count 尚未使用规范要求的 `UInt32`；聚合配置项和 continuation point 尚未实现。

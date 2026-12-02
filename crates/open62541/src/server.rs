@@ -10,7 +10,7 @@ use std::{
     ops::Deref,
     ptr,
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use derive_more::Debug;
@@ -27,6 +27,7 @@ use open62541_sys::{
     UA_Server_writeHistorizing,
     UA_Server_run_startup, UA_Server_runUntilInterrupt, UA_Server_translateBrowsePathToNodeIds,
     UA_Server_writeDataValue, UA_Server_writeObjectProperty, UA_Server_writeValue, UA_ServerConfig,
+    UA_Server_addRepeatedCallback, UA_Server_removeCallback,
 };
 use parking_lot::{Condvar, Mutex, MutexGuard};
 
@@ -1941,6 +1942,25 @@ impl ServerRunner {
             }
         }
 
+        // `UA_Server_run_iterate(waitInternal = true)` blocks until the next scheduled callback
+        // (up to 10 s when idle). A short no-op repeated callback bounds that wait without polling
+        // in a tight loop, so SIGTERM shutdown and config reload are observed promptly while
+        // normal request throughput is unaffected.
+        let mut heartbeat_id: u64 = 0;
+        let heartbeat_status = unsafe {
+            UA_Server_addRepeatedCallback(
+                server.as_ptr().cast_mut(),
+                Some(heartbeat_callback),
+                ptr::null_mut(),
+                20.0,
+                &mut heartbeat_id,
+            )
+        };
+        let heartbeat = ua::StatusCode::from_raw(heartbeat_status).is_good();
+        if !heartbeat {
+            log::warn!("Failed to add server heartbeat callback: {heartbeat_status}");
+        }
+
         while !is_cancelled() {
             // Track time of iteration start to report iteration times below.
             let start_of_iteration = Instant::now();
@@ -1948,27 +1968,35 @@ impl ServerRunner {
             log::trace!("Running iterate");
 
             unsafe {
-                // Execute a single iteration of the server's main loop.
-                //
-                // We discard the returned value, i.e. how long we can wait until the next scheduled
-                // callback, as `UA_Server_run_iterate()` does the required waiting. See
-                // <https://github.com/open62541/open62541/blob/d4c5aaa2a755d846d8517f96995d318a66742d42/include/open62541/server.h#L474-L483>
-                // for more information.
+                // Execute a single iteration of the server's main loop. With the heartbeat
+                // callback scheduled every 20 ms, this wait is bounded even when idle.
                 let _ = UA_Server_run_iterate(
                     // SAFETY: Cast to `mut` pointer. This is safe despite missing `UA_THREADSAFE`.
                     server.as_ptr().cast_mut(),
-                    true,
+                    heartbeat,
                 );
             }
 
             // Allow accessing `Server::config()` between iterations if necessary.
             state_guard.yield_now();
 
+            if !heartbeat {
+                // Fallback when the heartbeat could not be installed: poll slowly instead of
+                // blocking up to 10 s in `UA_Server_run_iterate`.
+                std::thread::sleep(Duration::from_millis(1));
+            }
+
             let time_taken = start_of_iteration.elapsed();
             log::trace!("Iterate run took {time_taken:?}");
         }
 
         log::info!("Shutting down cancelled server");
+
+        if heartbeat_id != 0 {
+            unsafe {
+                UA_Server_removeCallback(server.as_ptr().cast_mut(), heartbeat_id);
+            }
+        }
 
         let status_code = ua::StatusCode::new(unsafe {
             // The epilogue part of `UA_Server_run()`.
@@ -1992,6 +2020,8 @@ impl ServerRunner {
         Ok(())
     }
 }
+
+unsafe extern "C" fn heartbeat_callback(_server: *mut UA_Server, _data: *mut c_void) {}
 
 impl Drop for ServerRunner {
     fn drop(&mut self) {

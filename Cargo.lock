@@ -919,6 +919,7 @@ dependencies = [
  "comm-modbus",
  "comm-opcua",
  "comm-tui",
+ "libc",
  "open62541",
  "open62541-sys",
  "tokio",

@@ -84,13 +84,28 @@ pub fn spawn_server(cwd: &Path) -> Result<Child> {
 
 /// 带命令行参数启动服务端（如 `--source static`）。
 pub fn spawn_server_with_args(cwd: &Path, args: &[&str]) -> Result<Child> {
-    Command::new(env!("CARGO_BIN_EXE_opcua-server"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_opcua-server"));
+    command
         .current_dir(cwd)
         .args(args)
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .context("启动 opcua-server 失败")
+        .stderr(Stdio::null());
+
+    // 测试进程可能继承了被阻塞的 SIGTERM/SIGINT；exec 会保留信号掩码，
+    // 导致服务端收不到 SIGTERM、只能等 10 s 超时后被强杀。启动前清空掩码，
+    // 让 graceful shutdown 测试走真实信号路径。
+    #[cfg(unix)]
+    unsafe {
+        use std::os::unix::process::CommandExt as _;
+        command.pre_exec(|| {
+            let mut set = std::mem::zeroed::<libc::sigset_t>();
+            libc::sigemptyset(&mut set);
+            libc::pthread_sigmask(libc::SIG_SETMASK, &set, std::ptr::null_mut());
+            Ok(())
+        });
+    }
+
+    command.spawn().context("启动 opcua-server 失败")
 }
 
 pub async fn wait_connectable(endpoint: &str) -> Result<AsyncClient> {

@@ -18,7 +18,7 @@ use open62541_sys::{
     UA_NS0ID_AGGREGATEFUNCTION_COUNT, UA_NS0ID_AGGREGATEFUNCTION_MAXIMUM,
     UA_NS0ID_AGGREGATEFUNCTION_MINIMUM, UA_NS0ID_AGGREGATEFUNCTION_TIMEAVERAGE,
 };
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const NAMESPACE_URI: &str = "urn:dtsp:opcua:lab";
 
@@ -458,6 +458,135 @@ async fn history_read_follows_continuation_points() -> Result<()> {
         .collect();
     assert_eq!(doubles.first().copied(), Some(0.0));
     assert_eq!(doubles.last().copied(), Some(1004.0));
+
+    Ok(())
+}
+
+/// 并发 HistoryRead 与外部写入：验证服务线程回调只做短锁查询，读写不互相饿死。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn history_concurrent_reads_and_writes() -> Result<()> {
+    let port = free_port()?;
+    let (endpoint, _server) = TestServer::start(port, POINTS)?;
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, NAMESPACE_URI).await?;
+    let temperature = ua::NodeId::string(ns, "Temperature");
+
+    for value in 0..50 {
+        write_typed_value(&client, &temperature, &value.to_string()).await?;
+    }
+
+    let now = unix_nanos(Duration::ZERO)?;
+    let start_ns = now - 300_000_000_000;
+    let end_ns = now + 60_000_000_000;
+    let (sender, receiver) = std::sync::mpsc::channel();
+
+    for reader in 0..3 {
+        let endpoint = endpoint.clone();
+        let sender = sender.clone();
+        std::thread::spawn(move || {
+            let result = (|| -> Result<Vec<Duration>> {
+                let mut client = Client::new(&endpoint)?;
+                let node = ua::NodeId::string(ns, "Temperature");
+                let start = ua::DateTime::try_from_unix_timestamp_nanos(start_ns)
+                    .context("构造并发读取起始时间失败")?;
+                let end = ua::DateTime::try_from_unix_timestamp_nanos(end_ns)
+                    .context("构造并发读取结束时间失败")?;
+                let mut durations = Vec::with_capacity(25);
+                for _ in 0..25 {
+                    let begin = Instant::now();
+                    let values = read_raw_history(&mut client, &node, &start, &end, 0)?;
+                    durations.push(begin.elapsed());
+                    anyhow::ensure!(!values.is_empty(), "并发读取返回空结果");
+                }
+                client.disconnect();
+                Ok(durations)
+            })();
+            let _ = sender.send((reader, result));
+        });
+    }
+
+    // 读取线程运行期间持续写入，覆盖服务线程回调与数据源写入的锁竞争。
+    for value in 50..150 {
+        write_typed_value(&client, &temperature, &value.to_string()).await?;
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    disconnect(client).await;
+
+    let mut durations = Vec::new();
+    for _ in 0..3 {
+        let (reader, result) = receiver
+            .recv_timeout(Duration::from_secs(30))
+            .context("并发读取线程超时")?;
+        let mut values = result.with_context(|| format!("读取线程 {reader} 失败"))?;
+        durations.append(&mut values);
+    }
+    assert_eq!(durations.len(), 75);
+    durations.sort();
+    let p99 = durations[durations.len() * 99 / 100];
+    let max = durations[durations.len() - 1];
+    assert!(
+        p99 < Duration::from_secs(2),
+        "并发 HistoryRead p99 过高: {p99:?}"
+    );
+    assert!(
+        max < Duration::from_secs(5),
+        "并发 HistoryRead 最大值过高: {max:?}"
+    );
+
+    Ok(())
+}
+
+/// 停服时仍有 HistoryRead 在途：验证 `clear` 不会被回调持锁拖住。
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn history_graceful_stop_during_reads() -> Result<()> {
+    let port = free_port()?;
+    let (endpoint, mut server) = TestServer::start(port, POINTS)?;
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, NAMESPACE_URI).await?;
+    let temperature = ua::NodeId::string(ns, "Temperature");
+
+    for value in 0..100 {
+        write_typed_value(&client, &temperature, &value.to_string()).await?;
+    }
+    disconnect(client).await;
+
+    let now = unix_nanos(Duration::ZERO)?;
+    let (started_sender, started_receiver) = std::sync::mpsc::channel();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let result = (|| -> Result<usize> {
+            let mut client = Client::new(&endpoint)?;
+            let node = ua::NodeId::string(ns, "Temperature");
+            let start = ua::DateTime::try_from_unix_timestamp_nanos(now - 300_000_000_000)
+                .context("构造停服读取起始时间失败")?;
+            let end = ua::DateTime::try_from_unix_timestamp_nanos(now + 60_000_000_000)
+                .context("构造停服读取结束时间失败")?;
+            let _ = started_sender.send(());
+            let mut reads = 0usize;
+            for _ in 0..500 {
+                match read_raw_history(&mut client, &node, &start, &end, 0) {
+                    Ok(_) => reads += 1,
+                    Err(_) => break,
+                }
+            }
+            client.disconnect();
+            Ok(reads)
+        })();
+        let _ = sender.send(result);
+    });
+
+    started_receiver
+        .recv_timeout(Duration::from_secs(10))
+        .context("读取线程未能启动")?;
+    // 留出在途读取的窗口，再走 SIGTERM 正常收尾。
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    server.stop_gracefully()?;
+
+    let reads = receiver
+        .recv_timeout(Duration::from_secs(10))
+        .context("停服后读取线程未退出")??;
+    assert!(reads > 0, "停服前没有完成任何读取");
 
     Ok(())
 }
