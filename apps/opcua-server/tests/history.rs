@@ -56,7 +56,8 @@ async fn history_read_returns_written_values() -> Result<()> {
 
     let values = read_raw_history(&mut history_client, &temperature, &start, &end, 0)?;
     let limited = read_raw_history(&mut history_client, &temperature, &start, &end, 2)?;
-    assert_eq!(limited.len(), 2, "numValuesPerNode 应限制返回条数");
+    // 高层客户端会自动跟随 continuation point，所以最终仍拿到全部 3 条。
+    assert_eq!(limited.len(), 3, "客户端应跟随 continuation point 读完");
 
     let future_start = ua::DateTime::try_from_unix_timestamp_nanos(now + 3_600_000_000_000)
         .context("构造未来时间失败")?;
@@ -93,6 +94,42 @@ async fn history_read_returns_written_values() -> Result<()> {
             .all(|value| value.source_timestamp().is_some()),
         "HistoryRead 应返回 SourceTimestamp"
     );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn history_read_follows_continuation_points() -> Result<()> {
+    let port = free_port()?;
+    let (endpoint, _server) = TestServer::start(port, POINTS)?;
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, NAMESPACE_URI).await?;
+    let temperature = ua::NodeId::string(ns, "Temperature");
+
+    // 超过单页上限 1000，客户端必须跟随服务端返回的 continuation point 读取下一页。
+    for value in 0..1005 {
+        write_typed_value(&client, &temperature, &value.to_string()).await?;
+    }
+    disconnect(client).await;
+
+    let mut history_client = Client::new(&endpoint)?;
+    let now = unix_nanos(Duration::ZERO)?;
+    let start = ua::DateTime::try_from_unix_timestamp_nanos(now - 60_000_000_000)
+        .context("构造 HistoryRead 起始时间失败")?;
+    let end = ua::DateTime::try_from_unix_timestamp_nanos(now + 60_000_000_000)
+        .context("构造 HistoryRead 结束时间失败")?;
+    let values = read_raw_history(&mut history_client, &temperature, &start, &end, 500)?;
+    history_client.disconnect();
+
+    assert_eq!(values.len(), 1005, "应跟随 continuation point 读回全部样本");
+    let doubles: Vec<f64> = values
+        .iter()
+        .filter_map(|value| value.value())
+        .filter_map(|variant| variant.to_scalar::<ua::Double>())
+        .map(|value| value.value())
+        .collect();
+    assert_eq!(doubles.first().copied(), Some(0.0));
+    assert_eq!(doubles.last().copied(), Some(1004.0));
 
     Ok(())
 }

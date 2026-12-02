@@ -8,8 +8,8 @@ use comm_core::{PointQuality, PointState, PointValue};
 use open62541::{DataType as _, Server, ua};
 use open62541_sys::{
     UA_Array_new, UA_DataValue, UA_HistoryData, UA_HistoryDatabase, UA_HistoryReadResponse,
-    UA_HistoryReadValueId, UA_ReadRawModifiedDetails, UA_RequestHeader, UA_Server,
-    UA_TYPES, UA_TYPES_DATAVALUE, UA_TimestampsToReturn,
+    UA_HistoryReadResult, UA_HistoryReadValueId, UA_ReadRawModifiedDetails, UA_RequestHeader,
+    UA_Server, UA_TYPES, UA_TYPES_DATAVALUE, UA_TimestampsToReturn,
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -29,6 +29,12 @@ pub(crate) struct HistorySample {
     pub(crate) timestamp_ns: i128,
     pub(crate) value: PointValue,
     pub(crate) quality: PointQuality,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct HistoryPage {
+    pub(crate) samples: Vec<HistorySample>,
+    pub(crate) next_offset: Option<usize>,
 }
 
 /// 所有 Server 实例共享的历史缓冲。键是点位配置里的 `point.id`，与 NodeId 字符串一致。
@@ -62,6 +68,7 @@ impl HistoryStore {
     }
 
     /// 按时间范围读取，返回最旧的样本优先；`max == 0` 时使用默认上限。
+    #[cfg(test)]
     pub(crate) fn read(
         &self,
         point_id: &str,
@@ -69,6 +76,18 @@ impl HistoryStore {
         end_ns: i128,
         max: usize,
     ) -> Vec<HistorySample> {
+        self.read_page(point_id, start_ns, end_ns, max, 0).samples
+    }
+
+    /// 分页读取：`offset` 是本页之前已返回的样本数。
+    pub(crate) fn read_page(
+        &self,
+        point_id: &str,
+        start_ns: i128,
+        end_ns: i128,
+        max: usize,
+        offset: usize,
+    ) -> HistoryPage {
         let limit = if max == 0 {
             MAX_VALUES_PER_READ
         } else {
@@ -76,15 +95,20 @@ impl HistoryStore {
         };
         let points = self.points.lock().unwrap_or_else(|err| err.into_inner());
         let Some(samples) = points.get(point_id) else {
-            return Vec::new();
+            return HistoryPage::default();
         };
 
-        samples
+        let mut matching = samples
             .iter()
             .filter(|sample| sample.timestamp_ns >= start_ns && sample.timestamp_ns <= end_ns)
-            .take(limit)
-            .cloned()
-            .collect()
+            .skip(offset);
+        let samples = matching.by_ref().take(limit).cloned().collect::<Vec<_>>();
+        let next_offset = matching.next().map(|_| offset + samples.len());
+
+        HistoryPage {
+            samples,
+            next_offset,
+        }
     }
 
     #[cfg(test)]
@@ -144,7 +168,7 @@ unsafe extern "C" fn read_raw(
     _request_header: *const UA_RequestHeader,
     details: *const UA_ReadRawModifiedDetails,
     _timestamps_to_return: UA_TimestampsToReturn,
-    _release_continuation_points: bool,
+    release_continuation_points: bool,
     nodes_to_read_size: usize,
     nodes_to_read: *const UA_HistoryReadValueId,
     response: *mut UA_HistoryReadResponse,
@@ -185,17 +209,23 @@ unsafe extern "C" fn read_raw(
             continue;
         }
 
-        let Some(point_id) = node_id_string(&node.nodeId) else {
-            result.statusCode = open62541_sys::UA_STATUSCODE_BADNODEIDUNKNOWN;
-            continue;
-        };
-        let samples = store.read(&point_id, start_ns, end_ns, max);
-        if samples.is_empty() {
+        if release_continuation_points {
             result.statusCode = open62541_sys::UA_STATUSCODE_GOOD;
             continue;
         }
 
-        let values = match build_values(&samples) {
+        let Some(point_id) = node_id_string(&node.nodeId) else {
+            result.statusCode = open62541_sys::UA_STATUSCODE_BADNODEIDUNKNOWN;
+            continue;
+        };
+        let offset = continuation_offset(&node.continuationPoint);
+        let page = store.read_page(&point_id, start_ns, end_ns, max, offset);
+        if page.samples.is_empty() {
+            result.statusCode = open62541_sys::UA_STATUSCODE_GOOD;
+            continue;
+        }
+
+        let values = match build_values(&page.samples) {
             Some(values) => values,
             None => {
                 result.statusCode = open62541_sys::UA_STATUSCODE_BADOUTOFMEMORY;
@@ -206,11 +236,29 @@ unsafe extern "C" fn read_raw(
         // SAFETY: `data` 是 open62541 预分配的 UA_HistoryData，数组由 UA_Array_new 分配，
         // 响应清理时会通过 UA_Array_delete 释放。
         unsafe {
-            (*data).dataValuesSize = samples.len();
+            (*data).dataValuesSize = page.samples.len();
             (*data).dataValues = values;
+        }
+        if let Some(next_offset) = page.next_offset {
+            set_continuation(result, next_offset);
         }
         result.statusCode = open62541_sys::UA_STATUSCODE_GOOD;
     }
+}
+
+/// 从历史读取的 continuation point 中取回页偏移；无法解析时按第一页处理。
+fn continuation_offset(raw: &open62541_sys::UA_ByteString) -> usize {
+    let bytes = ua::ByteString::raw_ref(raw).as_bytes().unwrap_or(&[]);
+    match <[u8; 8]>::try_from(bytes) {
+        Ok(bytes) => usize::try_from(u64::from_be_bytes(bytes)).unwrap_or(0),
+        Err(_) => 0,
+    }
+}
+
+/// 把下一页的偏移编码到 continuation point，由响应清理逻辑释放内存。
+fn set_continuation(result: &mut UA_HistoryReadResult, offset: usize) {
+    let offset = u64::try_from(offset).unwrap_or(u64::MAX);
+    result.continuationPoint = ua::ByteString::new(&offset.to_be_bytes()).into_raw();
 }
 
 fn node_id_string(node_id: &open62541_sys::UA_NodeId) -> Option<String> {
@@ -307,5 +355,29 @@ mod tests {
     fn missing_point_returns_empty() {
         let store = HistoryStore::new(10);
         assert!(store.read("Nope", 0, i128::MAX, 0).is_empty());
+    }
+
+    #[test]
+    fn read_page_returns_next_offset() {
+        let store = HistoryStore::new(10);
+        let now = SystemTime::now();
+        for value in 0..5 {
+            store.record(
+                "Temperature",
+                &state(value as f64, now + Duration::from_millis(value)),
+            );
+        }
+
+        let first = store.read_page("Temperature", 0, i128::MAX, 2, 0);
+        assert_eq!(first.samples.len(), 2);
+        assert_eq!(first.next_offset, Some(2));
+
+        let second = store.read_page("Temperature", 0, i128::MAX, 2, first.next_offset.unwrap());
+        assert_eq!(second.samples.len(), 2);
+        assert_eq!(second.next_offset, Some(4));
+
+        let last = store.read_page("Temperature", 0, i128::MAX, 2, second.next_offset.unwrap());
+        assert_eq!(last.samples.len(), 1);
+        assert_eq!(last.next_offset, None);
     }
 }

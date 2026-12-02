@@ -8,7 +8,7 @@
 
 - 数据只存在进程内存，重启即丢失；
 - 每个点位固定保留最近 1024 条；
-- 每次读取最多返回 1000 条，不支持 continuation point；
+- 每次读取最多返回 1000 条，超过时通过 continuation point 分页；
 - 只实现 `readRaw`，不支持聚合、修改历史、事件历史；
 - History 回调未做会话级权限判断，依赖 Server 端点本身的访问控制。
 
@@ -17,7 +17,8 @@
 - `crates/comm-opcua/src/server/history.rs`
   - `HistoryStore`：点位 ID → `VecDeque<HistorySample>`；
   - `install()`：把 `UA_HistoryDatabase { readRaw, clear, context }` 写入 `UA_ServerConfig`；
-  - `read_raw`：在 open62541 服务线程内同步读取内存，填充 `UA_HistoryData`。
+  - `read_raw`：在 open62541 服务线程内同步读取内存，填充 `UA_HistoryData`；
+  - `read_page`：按 offset 返回一页，并把下一页 offset 编码进 continuation point。
 - `crates/comm-opcua/src/data_source.rs`
   - 外部写入成功后记录一条历史；
 - `crates/comm-opcua/src/server/methods.rs`
@@ -51,12 +52,12 @@ cargo clippy --workspace --all-targets -- -D warnings
 - 外部写入 3 个值后，HistoryRead 至少返回 3 条，顺序为 31/32/33；
 - 每条返回 `SourceTimestamp`；
 - `numValuesPerNode = 2` 时只返回 2 条；
-- 请求未来时间范围返回空。
+- 请求未来时间范围返回空；
+- 写入 1005 条、`numValuesPerNode = 500` 时，客户端自动跟随 continuation point 读回全部 1005 条。
 
 ## 后续（若立项）
 
 1. 存储换成 SQLite（`busy_timeout` + 单次查询上限），写路径通过 `std::sync::mpsc` 投递，避免服务线程做磁盘 IO。
-2. 补 continuation point，保证大时间范围分页正确。
-3. 增加 History 配置：启用开关、每点位容量/保留时长、采样策略。
-4. 按会话/角色校验 HistoryRead 权限。
-5. 压测 p99 回调耗时、并发读写、停服回调，确认后再考虑聚合读取。
+2. 增加 History 配置：启用开关、每点位容量/保留时长、采样策略。
+3. 按会话/角色校验 HistoryRead 权限。
+4. 压测 p99 回调耗时、并发读写、停服回调，确认后再考虑聚合读取。
