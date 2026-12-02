@@ -11,6 +11,7 @@ use open62541::{DataType as _, Server, ua};
 use open62541_sys::{
     UA_Array_new, UA_DataValue, UA_HistoryData, UA_HistoryDatabase, UA_HistoryReadResponse,
     UA_HistoryReadResult, UA_HistoryReadValueId, UA_NS0ID_AGGREGATEFUNCTION_AVERAGE,
+    UA_NS0ID_AGGREGATEFUNCTION_MAXIMUM, UA_NS0ID_AGGREGATEFUNCTION_MINIMUM,
     UA_ReadProcessedDetails, UA_ReadRawModifiedDetails, UA_RequestHeader, UA_Server, UA_TYPES,
     UA_TYPES_DATAVALUE, UA_TimestampsToReturn,
 };
@@ -49,6 +50,13 @@ pub(crate) struct HistoryPointConfig {
     pub(crate) id: String,
     pub(crate) sample_interval_ms: Option<u64>,
     pub(crate) deadband: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum AggregateKind {
+    Average,
+    Minimum,
+    Maximum,
 }
 
 #[derive(Debug, Clone)]
@@ -464,13 +472,14 @@ impl HistoryStore {
             .map_or(0, VecDeque::len)
     }
 
-    /// 按固定区间计算算术平均值；空区间跳过，最多返回 `MAX_VALUES_PER_READ` 个桶。
-    pub(crate) fn aggregate_average(
+    /// 按固定区间计算聚合值；空桶跳过，最多返回 `MAX_VALUES_PER_READ` 个桶。
+    pub(crate) fn aggregate(
         &self,
         point_id: &str,
         start_ns: i128,
         end_ns: i128,
         interval_ns: i128,
+        kind: AggregateKind,
     ) -> Vec<HistorySample> {
         if interval_ns <= 0 || start_ns > end_ns {
             return Vec::new();
@@ -508,6 +517,8 @@ impl HistoryStore {
             let bucket_end = bucket_start.saturating_add(interval_ns);
             let is_last = bucket_end > end_ns;
             let mut sum = 0.0;
+            let mut minimum = f64::INFINITY;
+            let mut maximum = f64::NEG_INFINITY;
             let mut count = 0usize;
             let mut quality = PointQuality::Good;
             for sample in samples.iter().filter(|sample| {
@@ -518,13 +529,20 @@ impl HistoryStore {
                 quality = worse_quality(quality, sample.quality);
                 if let Some(value) = numeric_value(&sample.value) {
                     sum += value;
+                    minimum = minimum.min(value);
+                    maximum = maximum.max(value);
                     count += 1;
                 }
             }
             if count > 0 {
+                let value = match kind {
+                    AggregateKind::Average => sum / count as f64,
+                    AggregateKind::Minimum => minimum,
+                    AggregateKind::Maximum => maximum,
+                };
                 result.push(HistorySample {
                     timestamp_ns: bucket_start,
-                    value: PointValue::Double(sum / count as f64),
+                    value: PointValue::Double(value),
                     quality,
                 });
             }
@@ -999,12 +1017,18 @@ unsafe extern "C" fn read_processed(
             result.statusCode = open62541_sys::UA_STATUSCODE_BADAGGREGATENOTSUPPORTED;
             continue;
         };
-        if aggregate_id != UA_NS0ID_AGGREGATEFUNCTION_AVERAGE {
+        let kind = if aggregate_id == UA_NS0ID_AGGREGATEFUNCTION_AVERAGE {
+            AggregateKind::Average
+        } else if aggregate_id == UA_NS0ID_AGGREGATEFUNCTION_MINIMUM {
+            AggregateKind::Minimum
+        } else if aggregate_id == UA_NS0ID_AGGREGATEFUNCTION_MAXIMUM {
+            AggregateKind::Maximum
+        } else {
             result.statusCode = open62541_sys::UA_STATUSCODE_BADAGGREGATENOTSUPPORTED;
             continue;
-        }
+        };
 
-        let samples = store.aggregate_average(&point_id, start_ns, end_ns, interval_ns);
+        let samples = store.aggregate(&point_id, start_ns, end_ns, interval_ns, kind);
         if samples.is_empty() {
             result.statusCode = open62541_sys::UA_STATUSCODE_GOOD;
             continue;
@@ -1195,7 +1219,7 @@ mod tests {
     }
 
     #[test]
-    fn average_aggregates_each_interval() {
+    fn aggregate_average_minimum_maximum() {
         let store = HistoryStore::new(10);
         let now = SystemTime::now();
         for (millis, value) in [(0, 1.0), (10, 2.0), (100, 3.0), (110, 4.0)] {
@@ -1207,13 +1231,45 @@ mod tests {
 
         let start = unix_nanos(now);
         let end = unix_nanos(now + Duration::from_millis(200));
-        let samples = store.aggregate_average("Temperature", start, end, 100_000_000);
+        let samples = store.aggregate(
+            "Temperature",
+            start,
+            end,
+            100_000_000,
+            AggregateKind::Average,
+        );
         assert_eq!(samples.len(), 2);
         assert_eq!(samples[0].value, PointValue::Double(1.5));
         assert_eq!(samples[1].value, PointValue::Double(3.5));
 
-        let unbounded = store.aggregate_average("Temperature", i128::MIN, i128::MAX, 100_000_000);
+        let unbounded = store.aggregate(
+            "Temperature",
+            i128::MIN,
+            i128::MAX,
+            100_000_000,
+            AggregateKind::Average,
+        );
         assert_eq!(unbounded.len(), 2, "无边界请求应使用首尾样本");
+
+        let minimum = store.aggregate(
+            "Temperature",
+            start,
+            end,
+            100_000_000,
+            AggregateKind::Minimum,
+        );
+        assert_eq!(minimum[0].value, PointValue::Double(1.0));
+        assert_eq!(minimum[1].value, PointValue::Double(3.0));
+
+        let maximum = store.aggregate(
+            "Temperature",
+            start,
+            end,
+            100_000_000,
+            AggregateKind::Maximum,
+        );
+        assert_eq!(maximum[0].value, PointValue::Double(2.0));
+        assert_eq!(maximum[1].value, PointValue::Double(4.0));
     }
 
     #[test]

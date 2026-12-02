@@ -2,7 +2,8 @@
 //!
 //! 高层 `open62541-rs` 没有 History API，这里做最小封装：
 //! - `read_raw_history()` 使用 `UA_Client_HistoryRead_raw` 自动跟随 continuation point；
-//! - `read_processed_average_history()` 手工构造 `UA_HistoryReadRequest`，请求 Average 聚合。
+//! - `read_processed_average_history()` / `read_processed_history()` 手工构造
+//!   `UA_HistoryReadRequest`，请求 Average/Minimum/Maximum 聚合。
 //!
 //! 两者都在调用返回前把 `UA_DataValue` 深拷贝到 Rust Vec。
 
@@ -66,7 +67,7 @@ pub fn read_raw_history(
 /// 读取指定节点按固定区间计算的 Average 聚合值。
 ///
 /// `processing_interval_ms` 是 OPC UA `processingInterval`，单位毫秒，必须大于 0。
-/// 当前只支持 Average / TimeAverage，其他 aggregateType 由服务端返回
+/// 当前服务端支持 Average / Minimum / Maximum；其他 aggregateType 返回
 /// `BadAggregateNotSupported`。
 pub fn read_processed_average_history(
     client: &mut Client,
@@ -75,11 +76,30 @@ pub fn read_processed_average_history(
     end: &ua::DateTime,
     processing_interval_ms: f64,
 ) -> Result<Vec<ua::DataValue>> {
+    read_processed_history(
+        client,
+        node_id,
+        start,
+        end,
+        processing_interval_ms,
+        UA_NS0ID_AGGREGATEFUNCTION_AVERAGE,
+    )
+}
+
+/// 读取指定节点按固定区间计算的聚合值；`aggregate_id` 是 OPC UA AggregateFunction 节点 ID。
+pub fn read_processed_history(
+    client: &mut Client,
+    node_id: &ua::NodeId,
+    start: &ua::DateTime,
+    end: &ua::DateTime,
+    processing_interval_ms: f64,
+    aggregate_id: u32,
+) -> Result<Vec<ua::DataValue>> {
     if !processing_interval_ms.is_finite() || processing_interval_ms <= 0.0 {
         bail!("processing_interval_ms 必须是正的有限数");
     }
 
-    let mut aggregate_type = ua::NodeId::numeric(0, UA_NS0ID_AGGREGATEFUNCTION_AVERAGE).into_raw();
+    let mut aggregate_type = ua::NodeId::numeric(0, aggregate_id).into_raw();
     let mut details = UA_ReadProcessedDetails {
         startTime: start.clone().into_raw(),
         endTime: end.clone().into_raw(),

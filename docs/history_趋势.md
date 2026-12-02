@@ -10,7 +10,7 @@
 - 每个点位默认保留最近 1024 条，可通过 `[history].capacity` 调整；
 - 可按 `[history].retention_secs` 按时间淘汰样本；省略时只受容量限制；
 - 每次读取最多返回 1000 条，超过时通过 continuation point 分页；
-- 已实现 `readRaw` 与 `readProcessed` 的 Average 聚合；修改历史、事件历史仍未实现；
+- 已实现 `readRaw` 与 `readProcessed` 的 Average/Minimum/Maximum 聚合；修改历史、事件历史仍未实现；
 - HistoryRead 复用点位 `read_roles`：配置了 `security.users` 时按会话角色校验，未登录会话拒绝读取。
 
 ## 实现位置
@@ -21,7 +21,7 @@
   - `install()`：把 `UA_HistoryDatabase { readRaw, clear, context }` 写入 `UA_ServerConfig`；
   - `read_raw`：在 open62541 服务线程内同步读取内存，填充 `UA_HistoryData`；
   - `read_page`：按 offset 返回一页，并把下一页 offset 编码进 continuation point；
-  - `read_processed`：按 `processingInterval` 分桶，返回 Average 聚合值，空桶跳过；
+  - `read_processed`：按 `processingInterval` 分桶，返回 Average/Minimum/Maximum 聚合值，空桶跳过；
   - `aggregate_average`：在锁内按时间桶计算数值型样本的平均值，最多 1000 个桶。
 - `crates/comm-opcua/src/data_source.rs`
   - 外部写入成功后记录一条历史；
@@ -36,7 +36,8 @@
   - History 开启时创建变量节点后写 `Historizing = true`；关闭时不注册历史数据库。
 - `crates/comm-opcua/src/client/history.rs`
   - `read_raw_history()`：调用 `UA_Client_HistoryRead_raw`，回调内深拷贝 `UA_DataValue`；
-  - `read_processed_average_history()`：手工构造 `UA_ReadProcessedDetails` + `UA_HistoryReadRequest`，请求 Average 聚合。
+  - `read_processed_average_history()`：手工构造 `UA_ReadProcessedDetails` + `UA_HistoryReadRequest`，请求 Average 聚合；
+  - `read_processed_history()`：按 AggregateFunction 节点 ID 请求 Average/Minimum/Maximum。
 
 ## 线程与锁
 
@@ -64,7 +65,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 - 安全模式 + 多用户下，`operator` 可读、`viewer` 因点位 `read_roles` 不含自身返回 `BadUserAccessDenied`；
 - 点位 `deadband = 1.0` 时，10 → 10.5 不记录，11 记录；
 - SIGTERM 优雅退出后重启，从 SQLite 恢复最后写入的 51/52/53；
-- 写入 1/2/3/4 后请求 Average，120 秒桶返回平均值 2.5。
+- 写入 1/2/3/4 后请求 Average，120 秒桶返回平均值 2.5；
+- 同一批数据请求 Minimum/Maximum，分别返回 1.0/4.0。
 
 ## 配置
 
@@ -92,4 +94,4 @@ capacity = 1024
 
 1. 调整 SQLite 批大小/检查点策略，并评估大批量下的写入延迟。
 2. 压测 p99 回调耗时、并发读写、停服回调；
-3. 聚合读取目前只有 Average，后续按需求补 TimeAverage/Min/Max/Count 和聚合配置项。
+3. 聚合读取目前只有 Average/Minimum/Maximum，后续按需求补 TimeAverage/Count 和聚合配置项。

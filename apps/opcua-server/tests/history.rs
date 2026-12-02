@@ -6,14 +6,15 @@ mod common;
 
 use anyhow::{Context, Result};
 use comm_opcua::client_api::{
-    connect_sync, read_processed_average_history, read_raw_history, resolve_namespace,
-    write_typed_value,
+    connect_sync, read_processed_average_history, read_processed_history, read_raw_history,
+    resolve_namespace, write_typed_value,
 };
 use common::{
     TestServer, disconnect, free_port, prepare_secure_config, wait_connectable,
     wait_connectable_with,
 };
 use open62541::{Client, ua};
+use open62541_sys::{UA_NS0ID_AGGREGATEFUNCTION_MAXIMUM, UA_NS0ID_AGGREGATEFUNCTION_MINIMUM};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const NAMESPACE_URI: &str = "urn:dtsp:opcua:lab";
@@ -223,6 +224,57 @@ async fn history_read_processed_average() -> Result<()> {
         (value - 2.5).abs() < f64::EPSILON,
         "平均值应为 2.5，实际 {value}"
     );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn history_read_processed_minimum_maximum() -> Result<()> {
+    let port = free_port()?;
+    let (endpoint, _server) = TestServer::start(port, POINTS)?;
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, NAMESPACE_URI).await?;
+    let temperature = ua::NodeId::string(ns, "Temperature");
+
+    for value in ["1", "2", "3", "4"] {
+        write_typed_value(&client, &temperature, value).await?;
+    }
+    disconnect(client).await;
+
+    let mut history_client = Client::new(&endpoint)?;
+    let now = unix_nanos(Duration::ZERO)?;
+    let start = ua::DateTime::try_from_unix_timestamp_nanos(now - 60_000_000_000)
+        .context("构造 HistoryRead 起始时间失败")?;
+    let end = ua::DateTime::try_from_unix_timestamp_nanos(now + 60_000_000_000)
+        .context("构造 HistoryRead 结束时间失败")?;
+    let minimum = read_processed_history(
+        &mut history_client,
+        &temperature,
+        &start,
+        &end,
+        120_000.0,
+        UA_NS0ID_AGGREGATEFUNCTION_MINIMUM,
+    )?;
+    let maximum = read_processed_history(
+        &mut history_client,
+        &temperature,
+        &start,
+        &end,
+        120_000.0,
+        UA_NS0ID_AGGREGATEFUNCTION_MAXIMUM,
+    )?;
+    history_client.disconnect();
+
+    let scalar = |values: &[ua::DataValue]| -> Result<f64> {
+        assert_eq!(values.len(), 1);
+        values[0]
+            .value()
+            .and_then(|variant| variant.to_scalar::<ua::Double>())
+            .map(|value| value.value())
+            .context("聚合结果不是 Double")
+    };
+    assert!((scalar(&minimum)? - 1.0).abs() < f64::EPSILON);
+    assert!((scalar(&maximum)? - 4.0).abs() < f64::EPSILON);
 
     Ok(())
 }
