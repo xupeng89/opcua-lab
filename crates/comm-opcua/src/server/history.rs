@@ -604,6 +604,8 @@ impl HistoryStore {
     }
 
     /// 将旧存储中仍启用的内存数据合并到新存储，供配置热重载保留尚未落盘的数据。
+    /// 新合并的样本/事件同时投递到新存储写队列，使 SQLite 路径切换后历史窗口
+    /// 落盘到新库、重启不丢失；同路径重载因时间戳去重不会新增，故不产生重复写入。
     pub(crate) fn merge_from(&self, old: &Self) {
         if std::ptr::eq(self, old) || !self.enabled {
             return;
@@ -612,6 +614,26 @@ impl HistoryStore {
             .retention_ns
             .map(|retention| unix_nanos(SystemTime::now()).saturating_sub(retention));
 
+        // 先合并修改元信息，供下面持久化样本时携带修改类型/用户。
+        {
+            let old_modifications = old
+                .modifications
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            let mut modifications = self
+                .modifications
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            for ((point_id, timestamp_ns), modification) in old_modifications.iter() {
+                if self.point_enabled(point_id) {
+                    modifications
+                        .entry((point_id.clone(), *timestamp_ns))
+                        .or_insert_with(|| modification.clone());
+                }
+            }
+        }
+
+        let mut added_samples = Vec::new();
         {
             let old_points = old.points.lock().unwrap_or_else(|err| err.into_inner());
             let mut points = self.points.lock().unwrap_or_else(|err| err.into_inner());
@@ -631,6 +653,7 @@ impl HistoryStore {
                         continue;
                     }
                     target.push_back(sample.clone());
+                    added_samples.push((point_id.clone(), sample.clone()));
                 }
                 target
                     .make_contiguous()
@@ -641,24 +664,7 @@ impl HistoryStore {
             }
         }
 
-        {
-            let old_modifications = old
-                .modifications
-                .lock()
-                .unwrap_or_else(|err| err.into_inner());
-            let mut modifications = self
-                .modifications
-                .lock()
-                .unwrap_or_else(|err| err.into_inner());
-            for ((point_id, timestamp_ns), modification) in old_modifications.iter() {
-                if self.point_enabled(point_id) {
-                    modifications
-                        .entry((point_id.clone(), *timestamp_ns))
-                        .or_insert_with(|| modification.clone());
-                }
-            }
-        }
-
+        let mut added_events = Vec::new();
         {
             let old_events = old.events.lock().unwrap_or_else(|err| err.into_inner());
             let mut events = self.events.lock().unwrap_or_else(|err| err.into_inner());
@@ -675,12 +681,44 @@ impl HistoryStore {
                     continue;
                 }
                 events.push_back(event.clone());
+                added_events.push(event.clone());
             }
             events
                 .make_contiguous()
                 .sort_unstable_by_key(|event| event.time_ns);
             while events.len() > self.capacity {
                 events.pop_front();
+            }
+        }
+
+        // 合并数据落盘到新库。样本统一用 Upsert（先删同时间戳旧行再插入），
+        // 即使新库文件已存在该时间戳（如容量收缩重载）也不会产生重复行。
+        if let Some(writer) = &self.writer {
+            let modifications = self
+                .modifications
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            for (point_id, sample) in added_samples {
+                let modification = modifications
+                    .get(&(point_id.clone(), sample.timestamp_ns))
+                    .cloned();
+                writer.send_upsert(StoredSample {
+                    point_id,
+                    timestamp_ns: sample.timestamp_ns,
+                    value: sample.value,
+                    quality: sample.quality,
+                    modification,
+                });
+            }
+            for event in added_events {
+                writer.send_event(StoredEvent {
+                    source: event.source,
+                    source_name: event.source_name,
+                    timestamp_ns: event.time_ns,
+                    receive_time_ns: event.receive_time_ns,
+                    severity: event.severity,
+                    message: event.message,
+                });
             }
         }
     }
@@ -4235,6 +4273,101 @@ mod tests {
         assert_eq!(samples[1].value, PointValue::Double(2.0));
 
         drop(store);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn path_switch_drains_old_writer_and_persists_merged_history() {
+        let dir = std::env::temp_dir().join(format!(
+            "opcua-history-switch-{}-{}",
+            std::process::id(),
+            unix_nanos(SystemTime::now())
+        ));
+        fs::create_dir_all(&dir).expect("创建临时目录");
+        let points = || vec![history_point("Temperature", None, None)];
+        let config_a = comm_config::HistoryConfig {
+            capacity: 100,
+            sqlite_path: Some("a.sqlite3".into()),
+            ..comm_config::HistoryConfig::default()
+        };
+        let config_b = comm_config::HistoryConfig {
+            capacity: 100,
+            sqlite_path: Some("b.sqlite3".into()),
+            ..comm_config::HistoryConfig::default()
+        };
+        let now = SystemTime::now();
+
+        let store_a = HistoryStore::from_config(&config_a, points(), &dir).expect("创建旧库");
+        for value in 0..5 {
+            store_a.record(
+                "Temperature",
+                &state(value as f64, now + Duration::from_millis(value)),
+            );
+        }
+        store_a.record_event("Process", "DTSP Process", 600, "high", unix_nanos(now));
+        // 对一条样本做 Replace，验证修改类型/用户也随路径切换持久化。
+        let replaced_ts = unix_nanos(now + Duration::from_millis(2));
+        assert_eq!(
+            store_a.apply_update(
+                "Temperature",
+                replaced_ts,
+                PointValue::Double(42.0),
+                PointQuality::Good,
+                HistoryUpdateType::Replace,
+                "operator",
+            ),
+            open62541_sys::UA_STATUSCODE_GOOD
+        );
+
+        // 路径切换：旧库可能尚未落盘，merge_from 负责把内存窗口保留到新库。
+        let store_b = HistoryStore::from_config(&config_b, points(), &dir).expect("创建新库");
+        store_b.merge_from(&store_a);
+        assert_eq!(store_b.read("Temperature", 0, i128::MAX, 0).len(), 5);
+        assert_eq!(store_b.events.lock().unwrap().len(), 1);
+
+        // 旧 writer 在 Drop 时排空队列：紧接 record 之后切换也不丢写入（无竞态）。
+        drop(store_a);
+        let conn_a = Connection::open(dir.join("a.sqlite3")).expect("打开旧库");
+        let samples_a: i64 = conn_a
+            .query_row("SELECT COUNT(*) FROM history_samples", [], |row| row.get(0))
+            .expect("旧库样本计数");
+        let events_a: i64 = conn_a
+            .query_row("SELECT COUNT(*) FROM history_events", [], |row| row.get(0))
+            .expect("旧库事件计数");
+        assert_eq!(samples_a, 5, "旧 writer 应排空全部样本");
+        assert_eq!(events_a, 1, "旧 writer 应排空全部事件");
+        drop(conn_a);
+
+        // 合并进新库内存的历史应同步落盘到新库，重启后不丢失。
+        drop(store_b);
+        let store_b2 = HistoryStore::from_config(&config_b, points(), &dir).expect("重开新库");
+        assert_eq!(
+            store_b2.read("Temperature", 0, i128::MAX, 0).len(),
+            5,
+            "路径切换后合并的样本应持久化到新库"
+        );
+        assert_eq!(
+            store_b2.events.lock().unwrap().len(),
+            1,
+            "路径切换后合并的事件应持久化到新库"
+        );
+        let replaced = store_b2
+            .read("Temperature", 0, i128::MAX, 0)
+            .into_iter()
+            .find(|sample| sample.timestamp_ns == replaced_ts)
+            .expect("Replace 样本应保留");
+        assert_eq!(replaced.value, PointValue::Double(42.0));
+        let modifications = store_b2.modifications.lock().unwrap();
+        let modification = modifications
+            .get(&("Temperature".to_string(), replaced_ts))
+            .expect("修改元信息应随路径切换持久化");
+        assert!(matches!(
+            modification.update_type,
+            HistoryUpdateType::Replace
+        ));
+        assert_eq!(modification.user_name, "operator");
+        drop(modifications);
+        drop(store_b2);
         fs::remove_dir_all(dir).ok();
     }
 }

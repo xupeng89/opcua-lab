@@ -92,6 +92,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 - `updateData(Insert)` 插入 99 后 raw 历史变为 4 条；`deleteRawModified` 删除时间范围后 raw 历史为空；
 - HistoryUpdate Replace/Insert 后优雅重启，SQLite 恢复 71/72/88/99，且 `readModified` 仍把 88 标记为 REPLACE；安全模式下 `operator` 插入的样本，`readModified` 返回 `user_name = "operator"`；再删除并重启，历史保持为空；
 - 阈值事件触发后，`readEvent` 返回 severity=600、SourceName=DTSP Process（对象 display name，与 live 事件一致）、非空 EventId、Time 和 ReceiveTime；Time 落在触发点位的写入时间区间内（而非监控检测时刻），ReceiveTime 不早于 Time；回落再触发产生第二条事件，`numValuesPerNode = 1` 时客户端自动续读返回两条；优雅重启后事件历史仍能读回；SourceName 等值过滤按 display name 命中、按旧 source ID 不再命中；
+- SQLite 路径切换后，合并的样本、事件与 Replace 修改元信息（类型/用户）持久化到新库，重启可读回；旧写队列在 Drop 时排空到旧库，无竞态丢写；
 - 3 个并发读取线程与外部写入同时运行，75 次 HistoryRead 全部成功，p99 低于 2 s；
 - 读取线程持续请求时发送 SIGTERM，服务端完成正常收尾，读取线程退出且测试在 10 s 内结束。
 
@@ -115,7 +116,7 @@ capacity = 1024
 - 点位 `deadband` 是绝对死区，仅数值型标量生效；与上一条已记录样本比较，小于死区且质量未变化时跳过，质量变化始终记录。
 - `sqlite_path` 省略时只使用内存；相对路径按 `points.toml` 所在目录解析。
 - 点位可通过 `history = false` 单独关闭历史，缺省 `true`。
-- `points.toml` 热重载会创建新的 `HistoryStore`，并把旧存储中仍启用点位的内存样本、修改元信息和事件合并过去；同一 SQLite 路径从库恢复。SQLite 路径变更时只迁移旧内存数据，不迁移旧库中尚未进入内存的历史。
+- `points.toml` 热重载会创建新的 `HistoryStore`，并把旧存储中仍启用点位的内存样本、修改元信息和事件合并过去；同一 SQLite 路径从库恢复。SQLite 路径变更时，合并进的内存窗口会经新存储写队列同步落盘到新库（样本统一 Upsert，避免容量收缩等场景重复行），切换后重启不丢历史；旧存储写队列在 Drop 时先排空落盘到旧库再 join，紧接写入之后切换也不丢写入。局限：只迁移旧内存窗口（capacity 内），旧库中已被淘汰出内存的历史不迁移到新库。
 
 ## 后续（若立项）
 
