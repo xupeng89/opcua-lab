@@ -789,6 +789,7 @@ mod tests {
                 .map(|roles| roles.iter().map(|role| role.to_string()).collect()),
             history: true,
             sample_interval_ms: None,
+            deadband: None,
             simulation: None,
             limits: None,
             struct_fields: None,

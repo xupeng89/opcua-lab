@@ -177,6 +177,7 @@ impl PointsConfig {
                     write_roles: point.write_roles.clone(),
                     history: point.history,
                     sample_interval_ms: point.sample_interval_ms,
+                    deadband: point.deadband,
                     simulation: None,
                     limits: field.limits,
                     struct_fields: None,
@@ -240,6 +241,9 @@ pub struct PointConfig {
     /// 该点位的历史采样最小间隔（毫秒）；缺省继承 `[history].sample_interval_ms`。
     #[serde(default)]
     pub sample_interval_ms: Option<u64>,
+    /// 该点位的历史绝对死区；仅数值型标量生效，缺省不启用。
+    #[serde(default)]
+    pub deadband: Option<f64>,
     pub simulation: Option<SimulationConfig>,
     /// 外部写入范围；缺省时回退到 simulation 的 min/max（兼容旧配置）。
     pub limits: Option<LimitsConfig>,

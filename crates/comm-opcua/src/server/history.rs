@@ -44,6 +44,13 @@ const PRUNE_INTERVAL: usize = 128;
 const HISTORY_BATCH_SIZE: usize = 64;
 
 #[derive(Debug, Clone)]
+pub(crate) struct HistoryPointConfig {
+    pub(crate) id: String,
+    pub(crate) sample_interval_ms: Option<u64>,
+    pub(crate) deadband: Option<f64>,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct HistorySample {
     pub(crate) timestamp_ns: i128,
     pub(crate) value: PointValue,
@@ -213,6 +220,7 @@ pub(crate) struct HistoryStore {
     retention_ns: Option<i128>,
     sample_interval_ns: Option<i128>,
     point_sample_intervals: HashMap<String, i128>,
+    point_deadbands: HashMap<String, f64>,
     enabled_points: Option<HashSet<String>>,
     points: Mutex<HashMap<String, VecDeque<HistorySample>>>,
     writer: Option<HistoryWriter>,
@@ -233,6 +241,7 @@ impl HistoryStore {
                 .map(|duration| i128::try_from(duration.as_nanos()).unwrap_or(i128::MAX)),
             sample_interval_ns: None,
             point_sample_intervals: HashMap::new(),
+            point_deadbands: HashMap::new(),
             enabled_points: None,
             points: Mutex::new(HashMap::new()),
             writer: None,
@@ -245,7 +254,7 @@ impl HistoryStore {
         base_dir: &Path,
     ) -> Result<Self>
     where
-        I: IntoIterator<Item = (String, Option<u64>)>,
+        I: IntoIterator<Item = HistoryPointConfig>,
     {
         let capacity = config.capacity.max(1);
         let retention_ns = config
@@ -254,19 +263,28 @@ impl HistoryStore {
         let sample_interval_ns = config
             .sample_interval_ms
             .map(|millis| i128::from(millis).saturating_mul(1_000_000));
-        let point_intervals = enabled_points.into_iter().collect::<HashMap<_, _>>();
-        let point_sample_intervals = point_intervals
+        let point_configs = enabled_points.into_iter().collect::<Vec<_>>();
+        let point_sample_intervals = point_configs
             .iter()
-            .filter_map(|(point_id, interval)| {
-                interval.map(|millis| {
+            .filter_map(|point| {
+                point.sample_interval_ms.map(|millis| {
                     (
-                        point_id.clone(),
+                        point.id.clone(),
                         i128::from(millis).saturating_mul(1_000_000),
                     )
                 })
             })
             .collect();
-        let enabled_points = Some(point_intervals.keys().cloned().collect::<HashSet<_>>());
+        let point_deadbands = point_configs
+            .iter()
+            .filter_map(|point| point.deadband.map(|deadband| (point.id.clone(), deadband)))
+            .collect();
+        let enabled_points = Some(
+            point_configs
+                .iter()
+                .map(|point| point.id.clone())
+                .collect::<HashSet<_>>(),
+        );
         let mut points = HashMap::new();
         let mut writer = None;
 
@@ -302,6 +320,7 @@ impl HistoryStore {
             retention_ns,
             sample_interval_ns,
             point_sample_intervals,
+            point_deadbands,
             enabled_points,
             points: Mutex::new(points),
             writer,
@@ -345,6 +364,16 @@ impl HistoryStore {
         if let Some(interval) = self.effective_sample_interval(point_id)
             && let Some(last) = samples.back().map(|sample| sample.timestamp_ns)
             && timestamp_ns.saturating_sub(last) < interval
+        {
+            return;
+        }
+
+        if let Some(deadband) = self.point_deadbands.get(point_id).copied()
+            && let Some(last) = samples.back()
+            && last.quality == state.quality
+            && let (Some(current), Some(previous)) =
+                (numeric_value(&state.value), numeric_value(&last.value))
+            && (current - previous).abs() < deadband
         {
             return;
         }
@@ -432,6 +461,15 @@ impl HistoryStore {
             .unwrap_or_else(|err| err.into_inner())
             .get(point_id)
             .map_or(0, VecDeque::len)
+    }
+}
+
+fn numeric_value(value: &PointValue) -> Option<f64> {
+    match value {
+        PointValue::Double(value) => Some(*value),
+        PointValue::Int32(value) => Some(f64::from(*value)),
+        PointValue::Int64(value) => Some(*value as f64),
+        _ => None,
     }
 }
 
@@ -937,6 +975,18 @@ mod tests {
         assert_eq!(samples[0].value, PointValue::Double(1.0));
     }
 
+    fn history_point(
+        id: &str,
+        sample_interval_ms: Option<u64>,
+        deadband: Option<f64>,
+    ) -> HistoryPointConfig {
+        HistoryPointConfig {
+            id: id.into(),
+            sample_interval_ms,
+            deadband,
+        }
+    }
+
     fn stored(timestamp_ns: i128) -> StoredSample {
         StoredSample {
             point_id: "Temperature".into(),
@@ -964,7 +1014,7 @@ mod tests {
         let config = comm_config::HistoryConfig::default();
         let store = HistoryStore::from_config(
             &config,
-            vec![("Temperature".to_owned(), None)],
+            vec![history_point("Temperature", None, None)],
             Path::new("."),
         )
         .expect("创建历史");
@@ -984,7 +1034,7 @@ mod tests {
         };
         let store = HistoryStore::from_config(
             &config,
-            vec![("Temperature".to_owned(), None)],
+            vec![history_point("Temperature", None, None)],
             Path::new("."),
         )
         .expect("创建历史");
@@ -1011,8 +1061,8 @@ mod tests {
         let store = HistoryStore::from_config(
             &config,
             vec![
-                ("Temperature".to_owned(), Some(100)),
-                ("Pressure".to_owned(), None),
+                history_point("Temperature", Some(100), None),
+                history_point("Pressure", None, None),
             ],
             Path::new("."),
         )
@@ -1036,13 +1086,63 @@ mod tests {
     }
 
     #[test]
+    fn deadband_suppresses_small_numeric_changes() {
+        let store = HistoryStore::from_config(
+            &comm_config::HistoryConfig::default(),
+            vec![history_point("Temperature", None, Some(1.0))],
+            Path::new("."),
+        )
+        .expect("创建历史");
+        let now = SystemTime::now();
+        for (index, (value, quality)) in [
+            (10.0, PointQuality::Good),
+            (10.5, PointQuality::Good),
+            (11.0, PointQuality::Good),
+            (11.2, PointQuality::Good),
+            (11.2, PointQuality::Bad),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut state = state(value, now + Duration::from_millis(index as u64 * 10));
+            state.quality = quality;
+            store.record("Temperature", &state);
+        }
+
+        let samples = store.read("Temperature", 0, i128::MAX, 0);
+        assert_eq!(samples.len(), 3);
+        assert_eq!(samples[0].value, PointValue::Double(10.0));
+        assert_eq!(samples[1].value, PointValue::Double(11.0));
+        assert_eq!(samples[2].value, PointValue::Double(11.2));
+        assert_eq!(samples[2].quality, PointQuality::Bad);
+    }
+
+    #[test]
+    fn deadband_ignores_non_numeric_values() {
+        let store = HistoryStore::from_config(
+            &comm_config::HistoryConfig::default(),
+            vec![history_point("Temperature", None, Some(100.0))],
+            Path::new("."),
+        )
+        .expect("创建历史");
+        let now = SystemTime::now();
+        for (index, value) in ["a", "b"].into_iter().enumerate() {
+            let mut state = state(0.0, now + Duration::from_millis(index as u64 * 10));
+            state.value = PointValue::String(value.into());
+            store.record("Temperature", &state);
+        }
+
+        assert_eq!(store.len("Temperature"), 2);
+    }
+
+    #[test]
     fn disabled_store_records_nothing() {
         let config = comm_config::HistoryConfig {
             enabled: false,
             ..comm_config::HistoryConfig::default()
         };
         let store =
-            HistoryStore::from_config(&config, Vec::<(String, Option<u64>)>::new(), Path::new("."))
+            HistoryStore::from_config(&config, Vec::<HistoryPointConfig>::new(), Path::new("."))
                 .expect("创建内存历史");
         store.record("Temperature", &state(1.0, SystemTime::now()));
 
@@ -1066,9 +1166,12 @@ mod tests {
         let now = SystemTime::now();
 
         {
-            let store =
-                HistoryStore::from_config(&config, vec![("Temperature".to_owned(), None)], &dir)
-                    .expect("创建 SQLite 历史");
+            let store = HistoryStore::from_config(
+                &config,
+                vec![history_point("Temperature", None, None)],
+                &dir,
+            )
+            .expect("创建 SQLite 历史");
             for value in 0..3 {
                 store.record(
                     "Temperature",
@@ -1077,9 +1180,12 @@ mod tests {
             }
         }
 
-        let store =
-            HistoryStore::from_config(&config, vec![("Temperature".to_owned(), None)], &dir)
-                .expect("重新打开 SQLite 历史");
+        let store = HistoryStore::from_config(
+            &config,
+            vec![history_point("Temperature", None, None)],
+            &dir,
+        )
+        .expect("重新打开 SQLite 历史");
         let samples = store.read("Temperature", 0, i128::MAX, 0);
         assert_eq!(samples.len(), 2);
         assert_eq!(samples[0].value, PointValue::Double(1.0));

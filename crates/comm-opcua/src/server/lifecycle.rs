@@ -22,7 +22,7 @@ use super::address_space::ServerRuntime;
 use super::builder::build_runtimes;
 use super::diagnostics::write_u64;
 use super::events::{EventTarget, monitor_events};
-use super::history::HistoryStore;
+use super::history::{HistoryPointConfig, HistoryStore};
 use super::node_registry::{apply_points_store, ensure_compatible_points};
 use super::reload::{Baseline, ReloadKind, wait_for_file_change_or_shutdown};
 use super::simulation::{
@@ -334,7 +334,11 @@ pub fn run_server_with_source(
         .points
         .iter()
         .filter(|point| point.history)
-        .map(|point| (point.id.clone(), point.sample_interval_ms));
+        .map(|point| HistoryPointConfig {
+            id: point.id.clone(),
+            sample_interval_ms: point.sample_interval_ms,
+            deadband: point.deadband,
+        });
     let history = Arc::new(HistoryStore::from_config(
         &points.history,
         history_points,

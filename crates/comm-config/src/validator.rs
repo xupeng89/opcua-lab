@@ -437,6 +437,11 @@ pub fn validate_points(config: &PointsConfig) -> Result<()> {
                 point.id
             );
         }
+        if let Some(deadband) = point.deadband
+            && (!deadband.is_finite() || deadband < 0.0)
+        {
+            bail!("{}: deadband 必须是非负有限数", point.id);
+        }
         if let Some(unit) = point.engineering_unit.as_deref() {
             let trimmed = unit.trim();
             if trimmed.is_empty() {
@@ -806,6 +811,10 @@ access = "read_only"
         let zero_point_interval = format!("{}\nsample_interval_ms = 0", nested_points("Plant"));
         let error = validate_points(&parse(&zero_point_interval)).expect_err("点位采样间隔为 0 应报错");
         assert!(error.to_string().contains("sample_interval_ms"));
+
+        let negative_deadband = format!("{}\ndeadband = -1.0", nested_points("Plant"));
+        let error = validate_points(&parse(&negative_deadband)).expect_err("负死区应报错");
+        assert!(error.to_string().contains("deadband"));
     }
 
     #[test]
