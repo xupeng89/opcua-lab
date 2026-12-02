@@ -11,7 +11,7 @@ use open62541::{DataType as _, Server, ua};
 use open62541_sys::{
     UA_Array_new, UA_DataValue, UA_HistoryData, UA_HistoryDatabase, UA_HistoryReadResponse,
     UA_HistoryReadResult, UA_HistoryReadValueId, UA_NS0ID_AGGREGATEFUNCTION_AVERAGE,
-    UA_NS0ID_AGGREGATEFUNCTION_MAXIMUM, UA_NS0ID_AGGREGATEFUNCTION_MINIMUM,
+    UA_NS0ID_AGGREGATEFUNCTION_MAXIMUM, UA_NS0ID_AGGREGATEFUNCTION_MINIMUM, UA_ReadAtTimeDetails,
     UA_ReadProcessedDetails, UA_ReadRawModifiedDetails, UA_RequestHeader, UA_Server, UA_TYPES,
     UA_TYPES_DATAVALUE, UA_TimestampsToReturn,
 };
@@ -472,6 +472,27 @@ impl HistoryStore {
             .map_or(0, VecDeque::len)
     }
 
+    /// 返回指定时刻之前最近的样本；没有可用样本时返回 `None`。
+    pub(crate) fn latest_at_or_before(
+        &self,
+        point_id: &str,
+        timestamp_ns: i128,
+    ) -> Option<HistorySample> {
+        let cutoff_ns = self
+            .retention_ns
+            .map(|retention| unix_nanos(SystemTime::now()).saturating_sub(retention));
+        let points = self.points.lock().unwrap_or_else(|err| err.into_inner());
+        points
+            .get(point_id)?
+            .iter()
+            .filter(|sample| {
+                sample.timestamp_ns <= timestamp_ns
+                    && cutoff_ns.is_none_or(|cutoff| sample.timestamp_ns >= cutoff)
+            })
+            .max_by_key(|sample| sample.timestamp_ns)
+            .cloned()
+    }
+
     /// 按固定区间计算聚合值；空桶跳过，最多返回 `MAX_VALUES_PER_READ` 个桶。
     pub(crate) fn aggregate(
         &self,
@@ -806,6 +827,7 @@ pub(crate) fn install(server: &Server, store: &Arc<HistoryStore>, require_auth: 
         clear: Some(clear),
         readRaw: Some(read_raw),
         readProcessed: Some(read_processed),
+        readAtTime: Some(read_at_time),
         ..UA_HistoryDatabase::default()
     };
 
@@ -1083,6 +1105,119 @@ fn aggregate_type_id(details: &UA_ReadProcessedDetails, index: usize) -> Option<
     node.as_numeric().map(|(_, identifier)| identifier)
 }
 
+unsafe extern "C" fn read_at_time(
+    _server: *mut UA_Server,
+    context: *mut c_void,
+    _session_id: *const open62541_sys::UA_NodeId,
+    session_context: *mut c_void,
+    _request_header: *const UA_RequestHeader,
+    details: *const UA_ReadAtTimeDetails,
+    _timestamps_to_return: UA_TimestampsToReturn,
+    release_continuation_points: bool,
+    nodes_to_read_size: usize,
+    nodes_to_read: *const UA_HistoryReadValueId,
+    response: *mut UA_HistoryReadResponse,
+    history_data: *const *mut UA_HistoryData,
+) {
+    if context.is_null()
+        || details.is_null()
+        || nodes_to_read.is_null()
+        || response.is_null()
+        || history_data.is_null()
+    {
+        return;
+    }
+
+    let details = unsafe { &*details };
+    if details.reqTimesSize == 0 || details.reqTimes.is_null() {
+        for index in 0..nodes_to_read_size {
+            // SAFETY: 结果数组由 open62541 按 `nodes_to_read_size` 分配。
+            let result = unsafe { &mut *(*response).results.add(index) };
+            result.statusCode = open62541_sys::UA_STATUSCODE_BADINVALIDARGUMENT;
+        }
+        return;
+    }
+    if details.reqTimesSize > MAX_VALUES_PER_READ {
+        for index in 0..nodes_to_read_size {
+            // SAFETY: 结果数组由 open62541 按 `nodes_to_read_size` 分配。
+            let result = unsafe { &mut *(*response).results.add(index) };
+            result.statusCode = open62541_sys::UA_STATUSCODE_BADTOOMANYOPERATIONS;
+        }
+        return;
+    }
+
+    // SAFETY: 参数由 open62541 在调用期间保证有效；上下文由 `install()` 持有。
+    let context = unsafe { &*context.cast::<HistoryContext>() };
+    let store = &context.store;
+
+    for index in 0..nodes_to_read_size {
+        // SAFETY: 两个数组都由 open62541 按 `nodes_to_read_size` 分配。
+        let node = unsafe { &*nodes_to_read.add(index) };
+        let result = unsafe { &mut *(*response).results.add(index) };
+        let data = unsafe { *history_data.add(index) };
+        if data.is_null() {
+            result.statusCode = open62541_sys::UA_STATUSCODE_BADOUTOFMEMORY;
+            continue;
+        }
+
+        if release_continuation_points {
+            result.statusCode = open62541_sys::UA_STATUSCODE_GOOD;
+            continue;
+        }
+
+        if context.require_auth
+            && !Authorization::history_read_allowed(
+                session_context,
+                ua::NodeId::raw_ref(&node.nodeId),
+            )
+        {
+            result.statusCode = open62541_sys::UA_STATUSCODE_BADUSERACCESSDENIED;
+            continue;
+        }
+
+        let Some(point_id) = node_id_string(&node.nodeId) else {
+            result.statusCode = open62541_sys::UA_STATUSCODE_BADNODEIDUNKNOWN;
+            continue;
+        };
+
+        let mut built = Vec::with_capacity(details.reqTimesSize);
+        let mut failed = false;
+        for time_index in 0..details.reqTimesSize {
+            // SAFETY: `reqTimes` 指向 `reqTimesSize` 个有效时间。
+            let timestamp_ns = unsafe {
+                ua::DateTime::raw_ref(&*details.reqTimes.add(time_index)).as_unix_timestamp_nanos()
+            };
+            match store.latest_at_or_before(&point_id, timestamp_ns) {
+                Some(sample) => match build_data_value(&sample) {
+                    Some(value) => built.push(value),
+                    None => {
+                        failed = true;
+                        break;
+                    }
+                },
+                None => built.push(no_data_value(timestamp_ns)),
+            }
+        }
+        if failed {
+            result.statusCode = open62541_sys::UA_STATUSCODE_BADINTERNALERROR;
+            continue;
+        }
+
+        let Some(values) = data_value_array(built) else {
+            result.statusCode = open62541_sys::UA_STATUSCODE_BADOUTOFMEMORY;
+            continue;
+        };
+
+        // SAFETY: `data` 是 open62541 预分配的 UA_HistoryData，数组由 UA_Array_new 分配，
+        // 响应清理时会通过 UA_Array_delete 释放。
+        unsafe {
+            (*data).dataValuesSize = details.reqTimesSize;
+            (*data).dataValues = values;
+        }
+        result.statusCode = open62541_sys::UA_STATUSCODE_GOOD;
+    }
+}
+
 /// 从历史读取的 continuation point 中取回页偏移；无法解析时按第一页处理。
 fn continuation_offset(raw: &open62541_sys::UA_ByteString) -> usize {
     let bytes = ua::ByteString::raw_ref(raw).as_bytes().unwrap_or(&[]);
@@ -1108,17 +1243,36 @@ fn node_id_string(node_id: &open62541_sys::UA_NodeId) -> Option<String> {
 /// 构造 `UA_DataValue[]`，由响应清理逻辑通过 `UA_Array_delete` 释放。
 fn build_values(samples: &[HistorySample]) -> Option<*mut UA_DataValue> {
     // 先完成所有转换，避免分配 C 数组后因单条失败留下半初始化槽位。
-    let mut built = Vec::with_capacity(samples.len());
-    for sample in samples {
-        let variant = crate::data_source::point_value_variant(&sample.value)?;
-        let status = crate::data_source::PointDataSource::quality_status(sample.quality);
-        let mut value = ua::DataValue::new(variant).with_status(&status);
-        if let Ok(timestamp) = ua::DateTime::try_from_unix_timestamp_nanos(sample.timestamp_ns) {
-            value = value.with_source_timestamp(&timestamp);
-        }
-        built.push(value);
-    }
+    let built = samples
+        .iter()
+        .map(build_data_value)
+        .collect::<Option<Vec<_>>>()?;
+    data_value_array(built)
+}
 
+fn build_data_value(sample: &HistorySample) -> Option<ua::DataValue> {
+    let variant = crate::data_source::point_value_variant(&sample.value)?;
+    let status = crate::data_source::PointDataSource::quality_status(sample.quality);
+    let mut value = ua::DataValue::new(variant).with_status(&status);
+    if let Ok(timestamp) = ua::DateTime::try_from_unix_timestamp_nanos(sample.timestamp_ns) {
+        value = value.with_source_timestamp(&timestamp);
+    }
+    Some(value)
+}
+
+fn no_data_value(timestamp_ns: i128) -> ua::DataValue {
+    let mut value = ua::DataValue::new(ua::Variant::scalar(ua::Double::new(0.0)))
+        .with_status(&ua::StatusCode::BADNODATA);
+    if let Ok(timestamp) = ua::DateTime::try_from_unix_timestamp_nanos(timestamp_ns) {
+        value = value.with_source_timestamp(&timestamp);
+    }
+    value
+}
+
+fn data_value_array(built: Vec<ua::DataValue>) -> Option<*mut UA_DataValue> {
+    if built.is_empty() {
+        return Some(ptr::null_mut());
+    }
     let values = unsafe { UA_Array_new(built.len(), &UA_TYPES[UA_TYPES_DATAVALUE as usize]) }
         .cast::<UA_DataValue>();
     if values.is_null() {
@@ -1126,7 +1280,7 @@ fn build_values(samples: &[HistorySample]) -> Option<*mut UA_DataValue> {
     }
 
     for (index, value) in built.into_iter().enumerate() {
-        // SAFETY: 数组有 `samples.len()` 个槽位，逐个写入拥有所有权的 DataValue。
+        // SAFETY: 数组有 `built.len()` 个槽位，逐个写入拥有所有权的 DataValue。
         unsafe {
             ptr::write(values.add(index), value.into_raw());
         }
@@ -1186,6 +1340,42 @@ mod tests {
         assert_eq!(samples.len(), 2);
         assert_eq!(samples[0].value, PointValue::Double(0.0));
         assert_eq!(samples[1].value, PointValue::Double(1.0));
+    }
+
+    #[test]
+    fn latest_at_or_before_returns_nearest_sample() {
+        let store = HistoryStore::new(10);
+        let now = SystemTime::now();
+        for (millis, value) in [(0, 1.0), (100, 2.0), (200, 3.0)] {
+            store.record(
+                "Temperature",
+                &state(value, now + Duration::from_millis(millis)),
+            );
+        }
+
+        let query = |millis: u64| {
+            store.latest_at_or_before(
+                "Temperature",
+                unix_nanos(now + Duration::from_millis(millis)),
+            )
+        };
+        assert_eq!(
+            query(50).map(|sample| sample.value),
+            Some(PointValue::Double(1.0))
+        );
+        assert_eq!(
+            query(150).map(|sample| sample.value),
+            Some(PointValue::Double(2.0))
+        );
+        assert_eq!(
+            query(250).map(|sample| sample.value),
+            Some(PointValue::Double(3.0))
+        );
+        assert!(
+            store
+                .latest_at_or_before("Temperature", i128::MIN)
+                .is_none()
+        );
     }
 
     #[test]

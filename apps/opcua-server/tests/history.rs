@@ -6,8 +6,8 @@ mod common;
 
 use anyhow::{Context, Result};
 use comm_opcua::client_api::{
-    connect_sync, read_processed_average_history, read_processed_history, read_raw_history,
-    resolve_namespace, write_typed_value,
+    connect_sync, read_at_time_history, read_processed_average_history, read_processed_history,
+    read_raw_history, resolve_namespace, write_typed_value,
 };
 use common::{
     TestServer, disconnect, free_port, prepare_secure_config, wait_connectable,
@@ -275,6 +275,47 @@ async fn history_read_processed_minimum_maximum() -> Result<()> {
     };
     assert!((scalar(&minimum)? - 1.0).abs() < f64::EPSILON);
     assert!((scalar(&maximum)? - 4.0).abs() < f64::EPSILON);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn history_read_at_time_returns_nearest_value() -> Result<()> {
+    let port = free_port()?;
+    let (endpoint, _server) = TestServer::start(port, POINTS)?;
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, NAMESPACE_URI).await?;
+    let temperature = ua::NodeId::string(ns, "Temperature");
+
+    for value in ["61", "62", "63"] {
+        write_typed_value(&client, &temperature, value).await?;
+    }
+    disconnect(client).await;
+
+    let mut history_client = Client::new(&endpoint)?;
+    let now = unix_nanos(Duration::ZERO)?;
+    let after_writes = ua::DateTime::try_from_unix_timestamp_nanos(now + 1_000_000_000)
+        .context("构造 readAtTime 时间失败")?;
+    let before_writes = ua::DateTime::try_from_unix_timestamp_nanos(now - 60_000_000_000)
+        .context("构造 readAtTime 时间失败")?;
+    let values = read_at_time_history(
+        &mut history_client,
+        &temperature,
+        &[after_writes, before_writes],
+    )?;
+    history_client.disconnect();
+
+    assert_eq!(values.len(), 2, "每个请求时间都应有一个结果");
+    let latest = values[0]
+        .value()
+        .and_then(|variant| variant.to_scalar::<ua::Double>())
+        .map(|value| value.value())
+        .context("readAtTime 结果不是 Double")?;
+    assert!((latest - 63.0).abs() < f64::EPSILON, "应返回最近样本 63");
+    assert!(
+        values[1].status().is_some_and(|status| !status.is_good()),
+        "早于首条样本的时间应返回 BadNoData"
+    );
 
     Ok(())
 }

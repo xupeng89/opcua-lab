@@ -3,7 +3,8 @@
 //! 高层 `open62541-rs` 没有 History API，这里做最小封装：
 //! - `read_raw_history()` 使用 `UA_Client_HistoryRead_raw` 自动跟随 continuation point；
 //! - `read_processed_average_history()` / `read_processed_history()` 手工构造
-//!   `UA_HistoryReadRequest`，请求 Average/Minimum/Maximum 聚合。
+//!   `UA_HistoryReadRequest`，请求 Average/Minimum/Maximum 聚合；
+//! - `read_at_time_history()` 请求指定时间点最近的历史值。
 //!
 //! 两者都在调用返回前把 `UA_DataValue` 深拷贝到 Rust Vec。
 
@@ -13,8 +14,9 @@ use open62541_sys::{
     UA_Boolean, UA_Client, UA_Client_HistoryRead_raw, UA_Client_Service_historyRead,
     UA_ExtensionObject, UA_ExtensionObjectEncoding, UA_HistoryData, UA_HistoryReadRequest,
     UA_HistoryReadResponse_clear, UA_HistoryReadValueId, UA_HistoryReadValueId_clear,
-    UA_NS0ID_AGGREGATEFUNCTION_AVERAGE, UA_ReadProcessedDetails, UA_String, UA_TYPES,
-    UA_TYPES_HISTORYDATA, UA_TYPES_READPROCESSEDDETAILS, UA_TimestampsToReturn,
+    UA_NS0ID_AGGREGATEFUNCTION_AVERAGE, UA_ReadAtTimeDetails, UA_ReadProcessedDetails, UA_String,
+    UA_TYPES, UA_TYPES_HISTORYDATA, UA_TYPES_READATTIMEDETAILS, UA_TYPES_READPROCESSEDDETAILS,
+    UA_TimestampsToReturn,
 };
 use std::{ffi::c_void, ptr};
 
@@ -162,6 +164,83 @@ pub fn read_processed_history(
 
     if !result_status.is_good() {
         bail!("HistoryRead Processed 失败: {result_status:?}");
+    }
+    Ok(collector.values)
+}
+
+/// 读取指定时刻的历史值；每个请求时间返回最近一个不晚于该时刻的样本。
+///
+/// 找不到样本的时间点返回 `BadNoData` 的 `DataValue`，结果数组长度与 `times` 一致。
+pub fn read_at_time_history(
+    client: &mut Client,
+    node_id: &ua::NodeId,
+    times: &[ua::DateTime],
+) -> Result<Vec<ua::DataValue>> {
+    if times.is_empty() {
+        bail!("read_at_time_history 至少需要一个时间点");
+    }
+
+    let mut request_times = times
+        .iter()
+        .cloned()
+        .map(ua::DateTime::into_raw)
+        .collect::<Vec<_>>();
+    let mut details = UA_ReadAtTimeDetails {
+        reqTimesSize: request_times.len(),
+        reqTimes: request_times.as_mut_ptr(),
+        ..UA_ReadAtTimeDetails::default()
+    };
+    let mut node = UA_HistoryReadValueId {
+        nodeId: node_id.clone().into_raw(),
+        ..UA_HistoryReadValueId::default()
+    };
+    let mut extension = UA_ExtensionObject {
+        encoding: UA_ExtensionObjectEncoding::UA_EXTENSIONOBJECT_DECODED,
+        ..UA_ExtensionObject::default()
+    };
+    // SAFETY: type/data 指向调用期间存活的栈对象，C 侧只编码请求，不接管所有权。
+    unsafe {
+        let decoded = extension.content.decoded.as_mut();
+        decoded.type_ = &UA_TYPES[UA_TYPES_READATTIMEDETAILS as usize];
+        decoded.data = ptr::from_mut(&mut details).cast::<c_void>();
+    }
+
+    let request = UA_HistoryReadRequest {
+        historyReadDetails: extension,
+        timestampsToReturn: UA_TimestampsToReturn::UA_TIMESTAMPSTORETURN_SOURCE,
+        nodesToReadSize: 1,
+        nodesToRead: ptr::from_mut(&mut node),
+        ..UA_HistoryReadRequest::default()
+    };
+    // SAFETY: request 指向的 details/node 在调用期间存活；response 由本函数清理。
+    let mut response = unsafe { UA_Client_Service_historyRead(client.as_mut_ptr(), request) };
+    let service_status = ua::StatusCode::from_raw(response.responseHeader.serviceResult);
+    let mut collector = Collector::default();
+    let mut result_status = service_status.clone();
+
+    if service_status.is_good() {
+        if response.resultsSize == 0 || response.results.is_null() {
+            result_status = ua::StatusCode::from_raw(open62541_sys::UA_STATUSCODE_BADNODATA);
+        } else {
+            // SAFETY: 响应有 `resultsSize` 个结果，当前只读第一个。
+            let result = unsafe { &*response.results };
+            result_status = ua::StatusCode::from_raw(result.statusCode);
+            if result_status.is_good() {
+                // SAFETY: `historyData` 是响应持有的 ExtensionObject，清理前有效。
+                unsafe { append_history_data(&result.historyData, &mut collector) };
+            }
+        }
+    }
+
+    // SAFETY: response/node 都由本函数拥有，只清理一次。
+    unsafe {
+        UA_HistoryReadResponse_clear(&mut response);
+        UA_HistoryReadValueId_clear(&mut node);
+    }
+    drop(request_times);
+
+    if !result_status.is_good() {
+        bail!("HistoryRead AtTime 失败: {result_status:?}");
     }
     Ok(collector.values)
 }
