@@ -320,7 +320,13 @@ async fn history_read_processed_aggregates() -> Result<()> {
     };
     assert!((scalar(&minimum)? - 1.0).abs() < f64::EPSILON);
     assert!((scalar(&maximum)? - 4.0).abs() < f64::EPSILON);
-    assert!((scalar(&count)? - 4.0).abs() < f64::EPSILON);
+    assert_eq!(count.len(), 1);
+    let count = count[0]
+        .value()
+        .and_then(|variant| variant.to_scalar::<ua::UInt32>())
+        .map(|value| value.value())
+        .context("Count 聚合结果不是 UInt32")?;
+    assert_eq!(count, 4);
     let average = scalar(&time_average)?;
     assert!(
         (3.9..=4.0).contains(&average),
@@ -702,6 +708,15 @@ async fn history_update_insert_and_delete_round_trip() -> Result<()> {
 
     let values = read_raw_history(&mut history_client, &temperature, &start, &end, 0)?;
     assert_eq!(values.len(), 4, "HistoryUpdate 插入后应有 4 条历史");
+
+    let error = delete_raw_modified_history(&mut history_client, &temperature, &start, &end, true)
+        .expect_err("isDeleteModified=true 当前应返回不支持");
+    assert!(
+        error.to_string().contains("BadHistoryOperationUnsupported"),
+        "应返回 BadHistoryOperationUnsupported，实际: {error}"
+    );
+    let values = read_raw_history(&mut history_client, &temperature, &start, &end, 0)?;
+    assert_eq!(values.len(), 4, "删除 modified 失败不应误删 raw 样本");
 
     let status =
         delete_raw_modified_history(&mut history_client, &temperature, &start, &end, false)?;

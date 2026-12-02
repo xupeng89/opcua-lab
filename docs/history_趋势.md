@@ -119,5 +119,5 @@ capacity = 1024
 
 1. 调整 SQLite 批大小/检查点策略，并评估大批量下的写入延迟。
 2. 已覆盖并发读写与停服回调；生产环境仍建议用独立压测工具测 p99 回调耗时；
-3. 聚合结果统一按 `Double` 返回，Count 尚未使用规范要求的 `UInt32`；聚合配置项尚未实现。
-4. 事件历史只支持内部阈值事件和标准 BaseEventType 字段，已随 SQLite 持久化；`whereClause` 暂不生效，`deleteEvent` 未实现。
+3. Average/Minimum/Maximum/TimeAverage 按 `Double` 返回，Count 按规范返回 `UInt32`；聚合配置项尚未实现。
+4. 事件历史只支持内部阈值事件和标准 BaseEventType 字段，已随 SQLite 持久化；`whereClause` 暂不生效，`deleteEvent` 未实现；`deleteRawModified` 的 `isDeleteModified=true` 返回 `BadHistoryOperationUnsupported`，避免误删 raw 数据。

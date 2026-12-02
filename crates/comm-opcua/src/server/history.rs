@@ -1865,6 +1865,12 @@ unsafe extern "C" fn delete_raw_modified(
     } else {
         ua::DateTime::raw_ref(&details.endTime).as_unix_timestamp_nanos()
     };
+    if details.isDeleteModified {
+        // 当前存储只有 raw 样本和修改元信息，删除 modified 历史无法与 raw 分离；
+        // 返回规范的 Unsupported，避免静默把 raw 数据一起删掉。
+        result.statusCode = open62541_sys::UA_STATUSCODE_BADHISTORYOPERATIONUNSUPPORTED;
+        return;
+    }
     result.statusCode = store_delete_range(context.store.as_ref(), &point_id, start_ns, end_ns);
 }
 
@@ -2304,7 +2310,7 @@ unsafe extern "C" fn read_processed(
             result.statusCode = open62541_sys::UA_STATUSCODE_GOOD;
             continue;
         }
-        let values = match build_values(&page.samples) {
+        let values = match build_aggregate_values(&page.samples, kind) {
             Some(values) => values,
             None => {
                 result.statusCode = open62541_sys::UA_STATUSCODE_BADOUTOFMEMORY;
@@ -2502,14 +2508,42 @@ fn build_values(samples: &[HistorySample]) -> Option<*mut UA_DataValue> {
     data_value_array(built)
 }
 
+fn build_aggregate_values(
+    samples: &[HistorySample],
+    kind: AggregateKind,
+) -> Option<*mut UA_DataValue> {
+    if !matches!(kind, AggregateKind::Count) {
+        return build_values(samples);
+    }
+    // Count 聚合按规范返回 UInt32，其他聚合仍是 Double；内部样本统一存 Double，
+    // 只在构造响应时按聚合类型转换。
+    let built = samples
+        .iter()
+        .map(|sample| {
+            let count = match sample.value {
+                PointValue::Double(value) => {
+                    u32::try_from(value.max(0.0) as u64).unwrap_or(u32::MAX)
+                }
+                _ => 0,
+            };
+            build_data_value_variant(sample, ua::Variant::scalar(ua::UInt32::new(count)))
+        })
+        .collect::<Vec<_>>();
+    data_value_array(built)
+}
+
 fn build_data_value(sample: &HistorySample) -> Option<ua::DataValue> {
     let variant = crate::data_source::point_value_variant(&sample.value)?;
+    Some(build_data_value_variant(sample, variant))
+}
+
+fn build_data_value_variant(sample: &HistorySample, variant: ua::Variant) -> ua::DataValue {
     let status = crate::data_source::PointDataSource::quality_status(sample.quality);
     let mut value = ua::DataValue::new(variant).with_status(&status);
     if let Ok(timestamp) = ua::DateTime::try_from_unix_timestamp_nanos(sample.timestamp_ns) {
         value = value.with_source_timestamp(&timestamp);
     }
-    Some(value)
+    value
 }
 
 fn no_data_value(timestamp_ns: i128) -> ua::DataValue {
