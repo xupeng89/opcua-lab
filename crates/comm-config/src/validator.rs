@@ -431,6 +431,12 @@ pub fn validate_points(config: &PointsConfig) -> Result<()> {
                 bail!("{}: description 超过 200 字符", point.id);
             }
         }
+        if point.sample_interval_ms == Some(0) {
+            bail!(
+                "{}: sample_interval_ms 必须大于 0，或省略继承 [history].sample_interval_ms",
+                point.id
+            );
+        }
         if let Some(unit) = point.engineering_unit.as_deref() {
             let trimmed = unit.trim();
             if trimmed.is_empty() {
@@ -796,6 +802,10 @@ access = "read_only"
         );
         let error = validate_points(&parse(&zero_interval)).expect_err("采样间隔为 0 应报错");
         assert!(error.to_string().contains("history.sample_interval_ms"));
+
+        let zero_point_interval = format!("{}\nsample_interval_ms = 0", nested_points("Plant"));
+        let error = validate_points(&parse(&zero_point_interval)).expect_err("点位采样间隔为 0 应报错");
+        assert!(error.to_string().contains("sample_interval_ms"));
     }
 
     #[test]

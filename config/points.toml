@@ -24,6 +24,7 @@ data_type = "double"
 initial_value = 25.0
 access = "read_write"
 # history = true                       # 可选，缺省 true；false 表示该点不记录历史
+# sample_interval_ms = 1000             # 可选，覆盖 [history].sample_interval_ms
 # 节点级角色授权示例（需在 server.toml 配置 security.users；缺省表示所有已登录用户）。
 read_roles = ["operator", "viewer"]
 write_roles = ["operator"]

@@ -176,6 +176,7 @@ impl PointsConfig {
                     read_roles: point.read_roles.clone(),
                     write_roles: point.write_roles.clone(),
                     history: point.history,
+                    sample_interval_ms: point.sample_interval_ms,
                     simulation: None,
                     limits: field.limits,
                     struct_fields: None,
@@ -236,6 +237,9 @@ pub struct PointConfig {
     /// 是否记录该点位的历史；缺省 `true`，全局 `[history].enabled` 关闭时仍不记录。
     #[serde(default = "default_history_enabled")]
     pub history: bool,
+    /// 该点位的历史采样最小间隔（毫秒）；缺省继承 `[history].sample_interval_ms`。
+    #[serde(default)]
+    pub sample_interval_ms: Option<u64>,
     pub simulation: Option<SimulationConfig>,
     /// 外部写入范围；缺省时回退到 simulation 的 min/max（兼容旧配置）。
     pub limits: Option<LimitsConfig>,

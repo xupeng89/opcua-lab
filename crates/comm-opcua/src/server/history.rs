@@ -212,6 +212,7 @@ pub(crate) struct HistoryStore {
     capacity: usize,
     retention_ns: Option<i128>,
     sample_interval_ns: Option<i128>,
+    point_sample_intervals: HashMap<String, i128>,
     enabled_points: Option<HashSet<String>>,
     points: Mutex<HashMap<String, VecDeque<HistorySample>>>,
     writer: Option<HistoryWriter>,
@@ -231,6 +232,7 @@ impl HistoryStore {
             retention_ns: retention
                 .map(|duration| i128::try_from(duration.as_nanos()).unwrap_or(i128::MAX)),
             sample_interval_ns: None,
+            point_sample_intervals: HashMap::new(),
             enabled_points: None,
             points: Mutex::new(HashMap::new()),
             writer: None,
@@ -243,7 +245,7 @@ impl HistoryStore {
         base_dir: &Path,
     ) -> Result<Self>
     where
-        I: IntoIterator<Item = String>,
+        I: IntoIterator<Item = (String, Option<u64>)>,
     {
         let capacity = config.capacity.max(1);
         let retention_ns = config
@@ -252,7 +254,19 @@ impl HistoryStore {
         let sample_interval_ns = config
             .sample_interval_ms
             .map(|millis| i128::from(millis).saturating_mul(1_000_000));
-        let enabled_points = Some(enabled_points.into_iter().collect::<HashSet<_>>());
+        let point_intervals = enabled_points.into_iter().collect::<HashMap<_, _>>();
+        let point_sample_intervals = point_intervals
+            .iter()
+            .filter_map(|(point_id, interval)| {
+                interval.map(|millis| {
+                    (
+                        point_id.clone(),
+                        i128::from(millis).saturating_mul(1_000_000),
+                    )
+                })
+            })
+            .collect();
+        let enabled_points = Some(point_intervals.keys().cloned().collect::<HashSet<_>>());
         let mut points = HashMap::new();
         let mut writer = None;
 
@@ -287,6 +301,7 @@ impl HistoryStore {
             capacity,
             retention_ns,
             sample_interval_ns,
+            point_sample_intervals,
             enabled_points,
             points: Mutex::new(points),
             writer,
@@ -295,6 +310,13 @@ impl HistoryStore {
 
     pub(crate) fn enabled(&self) -> bool {
         self.enabled
+    }
+
+    fn effective_sample_interval(&self, point_id: &str) -> Option<i128> {
+        self.point_sample_intervals
+            .get(point_id)
+            .copied()
+            .or(self.sample_interval_ns)
     }
 
     pub(crate) fn point_enabled(&self, point_id: &str) -> bool {
@@ -320,7 +342,7 @@ impl HistoryStore {
         let mut points = self.points.lock().unwrap_or_else(|err| err.into_inner());
         let samples = points.entry(point_id.to_owned()).or_default();
 
-        if let Some(interval) = self.sample_interval_ns
+        if let Some(interval) = self.effective_sample_interval(point_id)
             && let Some(last) = samples.back().map(|sample| sample.timestamp_ns)
             && timestamp_ns.saturating_sub(last) < interval
         {
@@ -940,9 +962,12 @@ mod tests {
     #[test]
     fn point_filter_skips_disabled_points() {
         let config = comm_config::HistoryConfig::default();
-        let store =
-            HistoryStore::from_config(&config, vec!["Temperature".to_owned()], Path::new("."))
-                .expect("创建历史");
+        let store = HistoryStore::from_config(
+            &config,
+            vec![("Temperature".to_owned(), None)],
+            Path::new("."),
+        )
+        .expect("创建历史");
         let now = SystemTime::now();
         store.record("Temperature", &state(1.0, now));
         store.record("Pressure", &state(2.0, now));
@@ -957,9 +982,12 @@ mod tests {
             sample_interval_ms: Some(100),
             ..comm_config::HistoryConfig::default()
         };
-        let store =
-            HistoryStore::from_config(&config, vec!["Temperature".to_owned()], Path::new("."))
-                .expect("创建历史");
+        let store = HistoryStore::from_config(
+            &config,
+            vec![("Temperature".to_owned(), None)],
+            Path::new("."),
+        )
+        .expect("创建历史");
         let now = SystemTime::now();
         for millis in [0, 50, 100, 150] {
             store.record(
@@ -975,13 +1003,47 @@ mod tests {
     }
 
     #[test]
+    fn point_sample_interval_overrides_global() {
+        let config = comm_config::HistoryConfig {
+            sample_interval_ms: Some(1000),
+            ..comm_config::HistoryConfig::default()
+        };
+        let store = HistoryStore::from_config(
+            &config,
+            vec![
+                ("Temperature".to_owned(), Some(100)),
+                ("Pressure".to_owned(), None),
+            ],
+            Path::new("."),
+        )
+        .expect("创建历史");
+        let now = SystemTime::now();
+        for (point_id, millis) in [
+            ("Temperature", 0),
+            ("Temperature", 50),
+            ("Temperature", 100),
+            ("Pressure", 0),
+            ("Pressure", 500),
+            ("Pressure", 1000),
+        ] {
+            let mut state = state(1.0, now + Duration::from_millis(millis));
+            state.id = point_id.into();
+            store.record(point_id, &state);
+        }
+
+        assert_eq!(store.len("Temperature"), 2, "点位间隔 100ms");
+        assert_eq!(store.len("Pressure"), 2, "继承全局间隔 1000ms");
+    }
+
+    #[test]
     fn disabled_store_records_nothing() {
         let config = comm_config::HistoryConfig {
             enabled: false,
             ..comm_config::HistoryConfig::default()
         };
-        let store = HistoryStore::from_config(&config, Vec::<String>::new(), Path::new("."))
-            .expect("创建内存历史");
+        let store =
+            HistoryStore::from_config(&config, Vec::<(String, Option<u64>)>::new(), Path::new("."))
+                .expect("创建内存历史");
         store.record("Temperature", &state(1.0, SystemTime::now()));
 
         assert!(!store.enabled());
@@ -1004,8 +1066,9 @@ mod tests {
         let now = SystemTime::now();
 
         {
-            let store = HistoryStore::from_config(&config, vec!["Temperature".to_owned()], &dir)
-                .expect("创建 SQLite 历史");
+            let store =
+                HistoryStore::from_config(&config, vec![("Temperature".to_owned(), None)], &dir)
+                    .expect("创建 SQLite 历史");
             for value in 0..3 {
                 store.record(
                     "Temperature",
@@ -1014,8 +1077,9 @@ mod tests {
             }
         }
 
-        let store = HistoryStore::from_config(&config, vec!["Temperature".to_owned()], &dir)
-            .expect("重新打开 SQLite 历史");
+        let store =
+            HistoryStore::from_config(&config, vec![("Temperature".to_owned(), None)], &dir)
+                .expect("重新打开 SQLite 历史");
         let samples = store.read("Temperature", 0, i128::MAX, 0);
         assert_eq!(samples.len(), 2);
         assert_eq!(samples[0].value, PointValue::Double(1.0));

@@ -334,7 +334,7 @@ pub fn run_server_with_source(
         .points
         .iter()
         .filter(|point| point.history)
-        .map(|point| point.id.clone());
+        .map(|point| (point.id.clone(), point.sample_interval_ms));
     let history = Arc::new(HistoryStore::from_config(
         &points.history,
         history_points,

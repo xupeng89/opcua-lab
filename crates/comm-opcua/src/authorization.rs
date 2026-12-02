@@ -788,6 +788,7 @@ mod tests {
             write_roles: write_roles
                 .map(|roles| roles.iter().map(|role| role.to_string()).collect()),
             history: true,
+            sample_interval_ms: None,
             simulation: None,
             limits: None,
             struct_fields: None,
