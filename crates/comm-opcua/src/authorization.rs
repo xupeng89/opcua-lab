@@ -166,6 +166,29 @@ impl Authorization {
             .is_none_or(|policy| policy.read_allowed(&identity.role))
     }
 
+    /// HistoryUpdate 的会话级校验：与普通 Write 使用同一份点位 write_roles。
+    pub(crate) fn history_update_allowed(
+        session_context: *mut c_void,
+        node_id: &ua::NodeId,
+    ) -> bool {
+        if session_context.is_null() {
+            return false;
+        }
+
+        // SAFETY: 上下文由 `login_callback` 创建，生命周期由 open62541 会话持有。
+        let identity = unsafe { &*(session_context.cast::<SessionIdentity>()) };
+        if identity.role == ADMIN_ROLE {
+            return true;
+        }
+
+        let Ok(policies) = identity.policies.read() else {
+            return false;
+        };
+        policies
+            .get(node_id)
+            .is_none_or(|policy| policy.write_allowed(&identity.role))
+    }
+
     /// 方法节点创建后登记可调用角色。
     pub fn register_method(&self, node_id: ua::NodeId, method: &MethodConfig) {
         let policy = MethodPolicy {

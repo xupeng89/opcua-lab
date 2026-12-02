@@ -6,20 +6,25 @@
 //!   `UA_HistoryReadRequest`，请求 Average/Minimum/Maximum/TimeAverage/Count 聚合，
 //!   并自动跟随 continuation point；
 //! - `read_at_time_history()` 请求指定时间点最近的历史值，并自动跟随 continuation point；
-//! - `read_modified_history()` 请求修改历史，当前服务端把所有样本按 INSERT 返回。
+//! - `read_modified_history()` 请求修改历史；
+//! - `update_history_data()` / `delete_raw_modified_history()` 提交 HistoryUpdate。
 //!
 //! 两者都在调用返回前把 `UA_DataValue` 深拷贝到 Rust Vec。
 
 use anyhow::{Result, bail};
 use open62541::{Client, DataType as _, ua};
 use open62541_sys::{
-    UA_Boolean, UA_Client, UA_Client_HistoryRead_raw, UA_Client_Service_historyRead,
-    UA_ExtensionObject, UA_ExtensionObjectEncoding, UA_HistoryData, UA_HistoryModifiedData,
-    UA_HistoryReadRequest, UA_HistoryReadResponse_clear, UA_HistoryReadValueId,
-    UA_HistoryReadValueId_clear, UA_NS0ID_AGGREGATEFUNCTION_AVERAGE, UA_ReadAtTimeDetails,
-    UA_ReadProcessedDetails, UA_ReadRawModifiedDetails, UA_String, UA_TYPES, UA_TYPES_HISTORYDATA,
+    UA_Array_new, UA_Boolean, UA_Client, UA_Client_HistoryRead_raw, UA_Client_Service_historyRead,
+    UA_Client_Service_historyUpdate, UA_DataValue, UA_DeleteRawModifiedDetails,
+    UA_DeleteRawModifiedDetails_clear, UA_ExtensionObject, UA_ExtensionObjectEncoding,
+    UA_HistoryData, UA_HistoryModifiedData, UA_HistoryReadRequest, UA_HistoryReadResponse_clear,
+    UA_HistoryReadValueId, UA_HistoryReadValueId_clear, UA_HistoryUpdateRequest,
+    UA_HistoryUpdateResponse_clear, UA_NS0ID_AGGREGATEFUNCTION_AVERAGE, UA_PerformUpdateType,
+    UA_ReadAtTimeDetails, UA_ReadProcessedDetails, UA_ReadRawModifiedDetails, UA_String, UA_TYPES,
+    UA_TYPES_DATAVALUE, UA_TYPES_DELETERAWMODIFIEDDETAILS, UA_TYPES_HISTORYDATA,
     UA_TYPES_HISTORYMODIFIEDDATA, UA_TYPES_READATTIMEDETAILS, UA_TYPES_READPROCESSEDDETAILS,
-    UA_TYPES_READRAWMODIFIEDDETAILS, UA_TimestampsToReturn,
+    UA_TYPES_READRAWMODIFIEDDETAILS, UA_TYPES_UPDATEDATADETAILS, UA_TimestampsToReturn,
+    UA_UpdateDataDetails, UA_UpdateDataDetails_clear,
 };
 use std::{ffi::c_void, ptr};
 
@@ -211,6 +216,169 @@ unsafe fn append_modified_history_data(data: *const UA_ExtensionObject, collecto
         let value = unsafe { &*history.dataValues.add(index) };
         collector.values.push(ua::DataValue::raw_ref(value).clone());
     }
+}
+
+/// 历史更新模式，对应 OPC UA `PerformUpdateType`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryUpdateMode {
+    Insert,
+    Replace,
+    Update,
+    Remove,
+}
+
+impl HistoryUpdateMode {
+    fn raw(self) -> UA_PerformUpdateType {
+        match self {
+            Self::Insert => UA_PerformUpdateType::UA_PERFORMUPDATETYPE_INSERT,
+            Self::Replace => UA_PerformUpdateType::UA_PERFORMUPDATETYPE_REPLACE,
+            Self::Update => UA_PerformUpdateType::UA_PERFORMUPDATETYPE_UPDATE,
+            Self::Remove => UA_PerformUpdateType::UA_PERFORMUPDATETYPE_REMOVE,
+        }
+    }
+}
+
+/// 写入历史值；返回每个数据值的操作状态。
+///
+/// 当前服务端只维护内存中的修改历史，SQLite 持久化不记录更新类型。
+pub fn update_history_data(
+    client: &mut Client,
+    node_id: &ua::NodeId,
+    values: &[ua::DataValue],
+    mode: HistoryUpdateMode,
+) -> Result<Vec<ua::StatusCode>> {
+    if values.is_empty() {
+        bail!("update_history_data 至少需要一个数据值");
+    }
+    let raw_values = unsafe { UA_Array_new(values.len(), &UA_TYPES[UA_TYPES_DATAVALUE as usize]) }
+        .cast::<UA_DataValue>();
+    if raw_values.is_null() {
+        bail!("分配 HistoryUpdate 数据值失败");
+    }
+    for (index, value) in values.iter().enumerate() {
+        // SAFETY: `raw_values` 有 `values.len()` 个槽位，逐个移交所有权。
+        unsafe {
+            ptr::write(raw_values.add(index), value.clone().into_raw());
+        }
+    }
+
+    let mut details = UA_UpdateDataDetails {
+        nodeId: node_id.clone().into_raw(),
+        performInsertReplace: mode.raw(),
+        updateValuesSize: values.len(),
+        updateValues: raw_values,
+    };
+    let mut extension = UA_ExtensionObject {
+        encoding: UA_ExtensionObjectEncoding::UA_EXTENSIONOBJECT_DECODED,
+        ..UA_ExtensionObject::default()
+    };
+    // SAFETY: type/data 指向调用期间存活的栈对象，C 侧只编码请求，不接管所有权。
+    unsafe {
+        let decoded = extension.content.decoded.as_mut();
+        decoded.type_ = &UA_TYPES[UA_TYPES_UPDATEDATADETAILS as usize];
+        decoded.data = ptr::from_mut(&mut details).cast::<c_void>();
+    }
+    let request = UA_HistoryUpdateRequest {
+        historyUpdateDetailsSize: 1,
+        historyUpdateDetails: ptr::from_mut(&mut extension),
+        ..UA_HistoryUpdateRequest::default()
+    };
+
+    // SAFETY: request 指向的 details/extension 在调用期间存活；response 由本函数清理。
+    let mut response = unsafe { UA_Client_Service_historyUpdate(client.as_mut_ptr(), request) };
+    let service_status = ua::StatusCode::from_raw(response.responseHeader.serviceResult);
+    let mut result_status = service_status.clone();
+    let mut statuses = Vec::new();
+    if service_status.is_good() {
+        if response.resultsSize == 0 || response.results.is_null() {
+            result_status = ua::StatusCode::from_raw(open62541_sys::UA_STATUSCODE_BADNODATA);
+        } else {
+            // SAFETY: 响应有 `resultsSize` 个结果，当前只读第一个。
+            let result = unsafe { &*response.results };
+            result_status = ua::StatusCode::from_raw(result.statusCode);
+            if result.operationResultsSize > 0 && !result.operationResults.is_null() {
+                for index in 0..result.operationResultsSize {
+                    // SAFETY: `operationResults` 指向 `operationResultsSize` 个状态码。
+                    statuses.push(ua::StatusCode::from_raw(unsafe {
+                        *result.operationResults.add(index)
+                    }));
+                }
+            }
+        }
+    }
+
+    // SAFETY: response/details 都由本函数拥有，只清理一次；extension 指向栈上 details。
+    unsafe {
+        UA_HistoryUpdateResponse_clear(&mut response);
+        UA_UpdateDataDetails_clear(&mut details);
+    }
+
+    if !service_status.is_good() {
+        bail!("HistoryUpdate UpdateData 服务失败: {service_status:?}");
+    }
+    if !result_status.is_good() {
+        bail!("HistoryUpdate UpdateData 失败: {result_status:?}");
+    }
+    Ok(statuses)
+}
+
+/// 删除指定时间范围的历史；返回服务端结果状态。
+pub fn delete_raw_modified_history(
+    client: &mut Client,
+    node_id: &ua::NodeId,
+    start: &ua::DateTime,
+    end: &ua::DateTime,
+    is_delete_modified: bool,
+) -> Result<ua::StatusCode> {
+    let mut details = UA_DeleteRawModifiedDetails {
+        nodeId: node_id.clone().into_raw(),
+        isDeleteModified: UA_Boolean::from(is_delete_modified),
+        startTime: start.clone().into_raw(),
+        endTime: end.clone().into_raw(),
+    };
+    let mut extension = UA_ExtensionObject {
+        encoding: UA_ExtensionObjectEncoding::UA_EXTENSIONOBJECT_DECODED,
+        ..UA_ExtensionObject::default()
+    };
+    // SAFETY: type/data 指向调用期间存活的栈对象，C 侧只编码请求，不接管所有权。
+    unsafe {
+        let decoded = extension.content.decoded.as_mut();
+        decoded.type_ = &UA_TYPES[UA_TYPES_DELETERAWMODIFIEDDETAILS as usize];
+        decoded.data = ptr::from_mut(&mut details).cast::<c_void>();
+    }
+    let request = UA_HistoryUpdateRequest {
+        historyUpdateDetailsSize: 1,
+        historyUpdateDetails: ptr::from_mut(&mut extension),
+        ..UA_HistoryUpdateRequest::default()
+    };
+
+    // SAFETY: request 指向的 details/extension 在调用期间存活；response 由本函数清理。
+    let mut response = unsafe { UA_Client_Service_historyUpdate(client.as_mut_ptr(), request) };
+    let service_status = ua::StatusCode::from_raw(response.responseHeader.serviceResult);
+    let mut result_status = service_status.clone();
+    if service_status.is_good() {
+        if response.resultsSize == 0 || response.results.is_null() {
+            result_status = ua::StatusCode::from_raw(open62541_sys::UA_STATUSCODE_BADNODATA);
+        } else {
+            // SAFETY: 响应有 `resultsSize` 个结果，当前只读第一个。
+            let result = unsafe { &*response.results };
+            result_status = ua::StatusCode::from_raw(result.statusCode);
+        }
+    }
+
+    // SAFETY: response/details 都由本函数拥有，只清理一次；extension 指向栈上 details。
+    unsafe {
+        UA_HistoryUpdateResponse_clear(&mut response);
+        UA_DeleteRawModifiedDetails_clear(&mut details);
+    }
+
+    if !service_status.is_good() {
+        bail!("HistoryUpdate DeleteRawModified 服务失败: {service_status:?}");
+    }
+    if !result_status.is_good() {
+        bail!("HistoryUpdate DeleteRawModified 失败: {result_status:?}");
+    }
+    Ok(result_status)
 }
 
 /// 读取指定节点按固定区间计算的 Average 聚合值。

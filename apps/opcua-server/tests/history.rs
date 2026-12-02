@@ -6,8 +6,9 @@ mod common;
 
 use anyhow::{Context, Result};
 use comm_opcua::client_api::{
-    connect_sync, read_at_time_history, read_modified_history, read_processed_average_history,
-    read_processed_history, read_raw_history, resolve_namespace, write_typed_value,
+    HistoryUpdateMode, connect_sync, delete_raw_modified_history, read_at_time_history,
+    read_modified_history, read_processed_average_history, read_processed_history,
+    read_raw_history, resolve_namespace, update_history_data, write_typed_value,
 };
 use common::{
     TestServer, disconnect, free_port, prepare_secure_config, wait_connectable,
@@ -507,6 +508,85 @@ async fn history_deadband_skips_small_changes() -> Result<()> {
         !doubles.contains(&10.5),
         "死区内的 10.5 不应记录: {doubles:?}"
     );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn history_update_insert_and_delete_round_trip() -> Result<()> {
+    let port = free_port()?;
+    let (endpoint, _server) = TestServer::start(port, POINTS)?;
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, NAMESPACE_URI).await?;
+    let temperature = ua::NodeId::string(ns, "Temperature");
+
+    for value in ["61", "62", "63"] {
+        write_typed_value(&client, &temperature, value).await?;
+    }
+    disconnect(client).await;
+
+    let mut history_client = Client::new(&endpoint)?;
+    let now = unix_nanos(Duration::ZERO)?;
+    let start = ua::DateTime::try_from_unix_timestamp_nanos(now - 60_000_000_000)
+        .context("构造 HistoryUpdate 起始时间失败")?;
+    let end = ua::DateTime::try_from_unix_timestamp_nanos(now + 60_000_000_000)
+        .context("构造 HistoryUpdate 结束时间失败")?;
+    let before = read_raw_history(&mut history_client, &temperature, &start, &end, 0)?;
+    assert_eq!(before.len(), 3);
+    let last_timestamp = before
+        .last()
+        .and_then(|value| value.source_timestamp())
+        .cloned()
+        .context("读取待替换样本的源时间失败")?;
+    let replacement = ua::DataValue::new(ua::Variant::scalar(ua::Double::new(88.0)))
+        .with_source_timestamp(&last_timestamp);
+    let statuses = update_history_data(
+        &mut history_client,
+        &temperature,
+        &[replacement],
+        HistoryUpdateMode::Replace,
+    )?;
+    assert_eq!(statuses.len(), 1);
+    assert!(
+        statuses[0].is_good(),
+        "HistoryUpdate Replace 应成功: {:?}",
+        statuses[0]
+    );
+    let replaced = read_raw_history(&mut history_client, &temperature, &start, &end, 0)?;
+    assert_eq!(replaced.len(), 3, "Replace 不应增加样本数");
+    let replaced_value = replaced
+        .last()
+        .and_then(|value| value.value())
+        .and_then(|variant| variant.to_scalar::<ua::Double>())
+        .map(|value| value.value());
+    assert_eq!(replaced_value, Some(88.0));
+
+    let inserted_at = ua::DateTime::try_from_unix_timestamp_nanos(now + 1_000_000_000)
+        .context("构造 HistoryUpdate 插入时间失败")?;
+    let inserted = ua::DataValue::new(ua::Variant::scalar(ua::Double::new(99.0)))
+        .with_source_timestamp(&inserted_at);
+    let statuses = update_history_data(
+        &mut history_client,
+        &temperature,
+        &[inserted],
+        HistoryUpdateMode::Insert,
+    )?;
+    assert_eq!(statuses.len(), 1);
+    assert!(
+        statuses[0].is_good(),
+        "HistoryUpdate Insert 应成功: {:?}",
+        statuses[0]
+    );
+
+    let values = read_raw_history(&mut history_client, &temperature, &start, &end, 0)?;
+    assert_eq!(values.len(), 4, "HistoryUpdate 插入后应有 4 条历史");
+
+    let status =
+        delete_raw_modified_history(&mut history_client, &temperature, &start, &end, false)?;
+    assert!(status.is_good(), "HistoryUpdate 删除应成功: {status:?}");
+    let values = read_raw_history(&mut history_client, &temperature, &start, &end, 0)?;
+    assert!(values.is_empty(), "删除历史后不应再读到样本");
+    history_client.disconnect();
 
     Ok(())
 }

@@ -9,13 +9,14 @@ use anyhow::{Context, Result};
 use comm_core::{PointQuality, PointState, PointValue};
 use open62541::{DataType as _, Server, ua};
 use open62541_sys::{
-    UA_Array_delete, UA_Array_new, UA_DataValue, UA_HistoryData, UA_HistoryDatabase,
-    UA_HistoryModifiedData, UA_HistoryReadResponse, UA_HistoryReadResult, UA_HistoryReadValueId,
-    UA_ModificationInfo, UA_NS0ID_AGGREGATEFUNCTION_AVERAGE, UA_NS0ID_AGGREGATEFUNCTION_COUNT,
+    UA_Array_delete, UA_Array_new, UA_DataValue, UA_DeleteRawModifiedDetails, UA_HistoryData,
+    UA_HistoryDatabase, UA_HistoryModifiedData, UA_HistoryReadResponse, UA_HistoryReadResult,
+    UA_HistoryReadValueId, UA_HistoryUpdateResult, UA_ModificationInfo,
+    UA_NS0ID_AGGREGATEFUNCTION_AVERAGE, UA_NS0ID_AGGREGATEFUNCTION_COUNT,
     UA_NS0ID_AGGREGATEFUNCTION_MAXIMUM, UA_NS0ID_AGGREGATEFUNCTION_MINIMUM,
     UA_NS0ID_AGGREGATEFUNCTION_TIMEAVERAGE, UA_ReadAtTimeDetails, UA_ReadProcessedDetails,
     UA_ReadRawModifiedDetails, UA_RequestHeader, UA_Server, UA_TYPES, UA_TYPES_DATAVALUE,
-    UA_TYPES_MODIFICATIONINFO, UA_TimestampsToReturn,
+    UA_TYPES_MODIFICATIONINFO, UA_TYPES_STATUSCODE, UA_TimestampsToReturn, UA_UpdateDataDetails,
 };
 use rusqlite::{Connection, params};
 use std::{
@@ -68,6 +69,21 @@ pub(crate) struct HistorySample {
     pub(crate) timestamp_ns: i128,
     pub(crate) value: PointValue,
     pub(crate) quality: PointQuality,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HistoryUpdateType {
+    Insert,
+    Replace,
+    Update,
+    Delete,
+}
+
+#[derive(Debug, Clone)]
+struct HistoryModification {
+    time_ns: i128,
+    update_type: HistoryUpdateType,
+    user_name: String,
 }
 
 #[derive(Debug, Default)]
@@ -236,6 +252,7 @@ pub(crate) struct HistoryStore {
     point_deadbands: HashMap<String, f64>,
     enabled_points: Option<HashSet<String>>,
     points: Mutex<HashMap<String, VecDeque<HistorySample>>>,
+    modifications: Mutex<HashMap<(String, i128), HistoryModification>>,
     writer: Option<HistoryWriter>,
 }
 
@@ -257,6 +274,7 @@ impl HistoryStore {
             point_deadbands: HashMap::new(),
             enabled_points: None,
             points: Mutex::new(HashMap::new()),
+            modifications: Mutex::new(HashMap::new()),
             writer: None,
         }
     }
@@ -336,6 +354,7 @@ impl HistoryStore {
             point_deadbands,
             enabled_points,
             points: Mutex::new(points),
+            modifications: Mutex::new(HashMap::new()),
             writer,
         })
     }
@@ -429,6 +448,131 @@ impl HistoryStore {
         max: usize,
     ) -> Vec<HistorySample> {
         self.read_page(point_id, start_ns, end_ns, max, 0).samples
+    }
+
+    /// 应用一条历史更新。返回 OPC UA 状态码，供 HistoryUpdate 的逐条结果使用。
+    ///
+    /// 当前只维护内存；SQLite 持久化不记录 REPLACE / UPDATE / DELETE，重启后会回退为
+    /// 普通 INSERT 历史。
+    fn apply_update(
+        &self,
+        point_id: &str,
+        timestamp_ns: i128,
+        value: PointValue,
+        quality: PointQuality,
+        update_type: HistoryUpdateType,
+    ) -> open62541_sys::UA_StatusCode {
+        if !self.point_enabled(point_id) {
+            return open62541_sys::UA_STATUSCODE_BADNODEIDUNKNOWN;
+        }
+        let cutoff_ns = self
+            .retention_ns
+            .map(|retention| unix_nanos(SystemTime::now()).saturating_sub(retention));
+        if cutoff_ns.is_some_and(|cutoff| timestamp_ns < cutoff) {
+            return open62541_sys::UA_STATUSCODE_BADINVALIDARGUMENT;
+        }
+
+        let mut points = self.points.lock().unwrap_or_else(|err| err.into_inner());
+        let Some(samples) = points.get_mut(point_id) else {
+            return open62541_sys::UA_STATUSCODE_BADNODEIDUNKNOWN;
+        };
+        let existing = samples
+            .iter()
+            .position(|sample| sample.timestamp_ns == timestamp_ns);
+        let mut evicted = None;
+
+        match update_type {
+            HistoryUpdateType::Insert => {
+                if existing.is_some() {
+                    return open62541_sys::UA_STATUSCODE_BADENTRYEXISTS;
+                }
+                if samples.len() == self.capacity {
+                    evicted = samples.pop_front().map(|sample| sample.timestamp_ns);
+                }
+                let index = samples.partition_point(|sample| sample.timestamp_ns < timestamp_ns);
+                samples.insert(
+                    index,
+                    HistorySample {
+                        timestamp_ns,
+                        value,
+                        quality,
+                    },
+                );
+            }
+            HistoryUpdateType::Replace | HistoryUpdateType::Update => {
+                let Some(index) = existing else {
+                    return open62541_sys::UA_STATUSCODE_BADNOENTRYEXISTS;
+                };
+                samples[index] = HistorySample {
+                    timestamp_ns,
+                    value,
+                    quality,
+                };
+            }
+            HistoryUpdateType::Delete => {
+                let Some(index) = existing else {
+                    return open62541_sys::UA_STATUSCODE_BADNOENTRYEXISTS;
+                };
+                samples.remove(index);
+            }
+        }
+
+        let mut modifications = self
+            .modifications
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let key = (point_id.to_owned(), timestamp_ns);
+        if let Some(evicted) = evicted {
+            modifications.remove(&(point_id.to_owned(), evicted));
+        }
+        if matches!(update_type, HistoryUpdateType::Delete) {
+            modifications.remove(&key);
+        } else {
+            modifications.insert(
+                key,
+                HistoryModification {
+                    time_ns: unix_nanos(SystemTime::now()),
+                    update_type,
+                    user_name: String::new(),
+                },
+            );
+        }
+        open62541_sys::UA_STATUSCODE_GOOD
+    }
+
+    /// 删除指定时间范围内的历史；当前不区分 raw 与 modified。
+    fn delete_range(
+        &self,
+        point_id: &str,
+        start_ns: i128,
+        end_ns: i128,
+    ) -> open62541_sys::UA_StatusCode {
+        if !self.point_enabled(point_id) {
+            return open62541_sys::UA_STATUSCODE_BADNODEIDUNKNOWN;
+        }
+        let mut points = self.points.lock().unwrap_or_else(|err| err.into_inner());
+        let Some(samples) = points.get_mut(point_id) else {
+            return open62541_sys::UA_STATUSCODE_BADNODEIDUNKNOWN;
+        };
+        samples.retain(|sample| sample.timestamp_ns < start_ns || sample.timestamp_ns > end_ns);
+        drop(points);
+
+        let mut modifications = self
+            .modifications
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        modifications.retain(|(id, timestamp), _| {
+            id != point_id || *timestamp < start_ns || *timestamp > end_ns
+        });
+        open62541_sys::UA_STATUSCODE_GOOD
+    }
+
+    fn modification(&self, point_id: &str, timestamp_ns: i128) -> Option<HistoryModification> {
+        self.modifications
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(&(point_id.to_owned(), timestamp_ns))
+            .cloned()
     }
 
     /// 分页读取：`offset` 是本页之前已返回的样本数。
@@ -917,6 +1061,8 @@ pub(crate) fn install(server: &Server, store: &Arc<HistoryStore>, require_auth: 
         readModified: Some(read_modified),
         readProcessed: Some(read_processed),
         readAtTime: Some(read_at_time),
+        updateData: Some(update_data),
+        deleteRawModified: Some(delete_raw_modified),
         ..UA_HistoryDatabase::default()
     };
 
@@ -1118,7 +1264,7 @@ unsafe extern "C" fn read_modified(
             continue;
         }
 
-        let infos = match build_modification_infos(&page.samples) {
+        let infos = match build_modification_infos(store, &point_id, &page.samples) {
             Some(infos) => infos,
             None => {
                 result.statusCode = open62541_sys::UA_STATUSCODE_BADOUTOFMEMORY;
@@ -1158,17 +1304,51 @@ unsafe extern "C" fn read_modified(
     }
 }
 
-/// 为每个样本构造 INSERT 修改信息；数组由响应清理逻辑释放。
-fn build_modification_infos(samples: &[HistorySample]) -> Option<*mut UA_ModificationInfo> {
+/// 为每个样本构造修改信息；数组由响应清理逻辑释放。
+fn build_modification_infos(
+    store: &HistoryStore,
+    point_id: &str,
+    samples: &[HistorySample],
+) -> Option<*mut UA_ModificationInfo> {
     if samples.is_empty() {
         return Some(ptr::null_mut());
     }
     let mut built = Vec::with_capacity(samples.len());
     for sample in samples {
-        let modification_time =
-            ua::DateTime::try_from_unix_timestamp_nanos(sample.timestamp_ns).ok()?;
-        let user_name = ua::String::new("").ok()?;
-        built.push((modification_time.into_raw(), user_name.into_raw()));
+        let modification = store.modification(point_id, sample.timestamp_ns);
+        let timestamp_ns = modification
+            .as_ref()
+            .map_or(sample.timestamp_ns, |modification| modification.time_ns);
+        let update_type = match modification
+            .as_ref()
+            .map_or(HistoryUpdateType::Insert, |modification| {
+                modification.update_type
+            }) {
+            HistoryUpdateType::Insert => {
+                open62541_sys::UA_HistoryUpdateType::UA_HISTORYUPDATETYPE_INSERT
+            }
+            HistoryUpdateType::Replace => {
+                open62541_sys::UA_HistoryUpdateType::UA_HISTORYUPDATETYPE_REPLACE
+            }
+            HistoryUpdateType::Update => {
+                open62541_sys::UA_HistoryUpdateType::UA_HISTORYUPDATETYPE_UPDATE
+            }
+            HistoryUpdateType::Delete => {
+                open62541_sys::UA_HistoryUpdateType::UA_HISTORYUPDATETYPE_DELETE
+            }
+        };
+        let modification_time = ua::DateTime::try_from_unix_timestamp_nanos(timestamp_ns).ok()?;
+        let user_name = ua::String::new(
+            modification
+                .as_ref()
+                .map_or("", |modification| modification.user_name.as_str()),
+        )
+        .ok()?;
+        built.push((
+            modification_time.into_raw(),
+            update_type,
+            user_name.into_raw(),
+        ));
     }
 
     let infos =
@@ -1177,20 +1357,223 @@ fn build_modification_infos(samples: &[HistorySample]) -> Option<*mut UA_Modific
     if infos.is_null() {
         return None;
     }
-    for (index, (modification_time, user_name)) in built.into_iter().enumerate() {
+    for (index, (modification_time, update_type, user_name)) in built.into_iter().enumerate() {
         // SAFETY: 数组有 `samples.len()` 个槽位，逐个写入拥有所有权的字符串。
         unsafe {
             ptr::write(
                 infos.add(index),
                 UA_ModificationInfo {
                     modificationTime: modification_time,
-                    updateType: open62541_sys::UA_HistoryUpdateType::UA_HISTORYUPDATETYPE_INSERT,
+                    updateType: update_type,
                     userName: user_name,
                 },
             );
         }
     }
     Some(infos)
+}
+
+unsafe extern "C" fn update_data(
+    _server: *mut UA_Server,
+    context: *mut c_void,
+    _session_id: *const open62541_sys::UA_NodeId,
+    session_context: *mut c_void,
+    _request_header: *const UA_RequestHeader,
+    details: *const UA_UpdateDataDetails,
+    result: *mut UA_HistoryUpdateResult,
+) {
+    if context.is_null() || details.is_null() || result.is_null() {
+        return;
+    }
+    // SAFETY: 参数由 open62541 在调用期间保证有效；上下文由 `install()` 持有。
+    let context = unsafe { &*context.cast::<HistoryContext>() };
+    let details = unsafe { &*details };
+    let result = unsafe { &mut *result };
+
+    if context.require_auth
+        && !Authorization::history_update_allowed(
+            session_context,
+            ua::NodeId::raw_ref(&details.nodeId),
+        )
+    {
+        result.statusCode = open62541_sys::UA_STATUSCODE_BADUSERACCESSDENIED;
+        return;
+    }
+
+    let Some(point_id) = node_id_string(&details.nodeId) else {
+        result.statusCode = open62541_sys::UA_STATUSCODE_BADNODEIDUNKNOWN;
+        return;
+    };
+    let update_type = match details.performInsertReplace {
+        open62541_sys::UA_PerformUpdateType::UA_PERFORMUPDATETYPE_INSERT => {
+            HistoryUpdateType::Insert
+        }
+        open62541_sys::UA_PerformUpdateType::UA_PERFORMUPDATETYPE_REPLACE => {
+            HistoryUpdateType::Replace
+        }
+        open62541_sys::UA_PerformUpdateType::UA_PERFORMUPDATETYPE_UPDATE => {
+            HistoryUpdateType::Update
+        }
+        open62541_sys::UA_PerformUpdateType::UA_PERFORMUPDATETYPE_REMOVE => {
+            HistoryUpdateType::Delete
+        }
+        _ => {
+            result.statusCode = open62541_sys::UA_STATUSCODE_BADINVALIDARGUMENT;
+            return;
+        }
+    };
+    if details.updateValuesSize == 0 || details.updateValues.is_null() {
+        result.statusCode = open62541_sys::UA_STATUSCODE_BADINVALIDARGUMENT;
+        return;
+    }
+
+    let statuses = unsafe {
+        UA_Array_new(
+            details.updateValuesSize,
+            &UA_TYPES[UA_TYPES_STATUSCODE as usize],
+        )
+    }
+    .cast::<open62541_sys::UA_StatusCode>();
+    if statuses.is_null() {
+        result.statusCode = open62541_sys::UA_STATUSCODE_BADOUTOFMEMORY;
+        return;
+    }
+
+    for index in 0..details.updateValuesSize {
+        // SAFETY: `updateValues` 指向 `updateValuesSize` 个有效 DataValue。
+        let status = match update_value_parts(unsafe { &*details.updateValues.add(index) }) {
+            Some((timestamp_ns, value, quality)) => store_apply_update(
+                context.store.as_ref(),
+                &point_id,
+                timestamp_ns,
+                value,
+                quality,
+                update_type,
+            ),
+            None => open62541_sys::UA_STATUSCODE_BADINVALIDARGUMENT,
+        };
+        // SAFETY: `statuses` 有 `updateValuesSize` 个槽位。
+        unsafe { ptr::write(statuses.add(index), status) };
+    }
+
+    result.statusCode = open62541_sys::UA_STATUSCODE_GOOD;
+    result.operationResultsSize = details.updateValuesSize;
+    result.operationResults = statuses;
+}
+
+unsafe extern "C" fn delete_raw_modified(
+    _server: *mut UA_Server,
+    context: *mut c_void,
+    _session_id: *const open62541_sys::UA_NodeId,
+    session_context: *mut c_void,
+    _request_header: *const UA_RequestHeader,
+    details: *const UA_DeleteRawModifiedDetails,
+    result: *mut UA_HistoryUpdateResult,
+) {
+    if context.is_null() || details.is_null() || result.is_null() {
+        return;
+    }
+    // SAFETY: 参数由 open62541 在调用期间保证有效；上下文由 `install()` 持有。
+    let context = unsafe { &*context.cast::<HistoryContext>() };
+    let details = unsafe { &*details };
+    let result = unsafe { &mut *result };
+
+    if context.require_auth
+        && !Authorization::history_update_allowed(
+            session_context,
+            ua::NodeId::raw_ref(&details.nodeId),
+        )
+    {
+        result.statusCode = open62541_sys::UA_STATUSCODE_BADUSERACCESSDENIED;
+        return;
+    }
+
+    let Some(point_id) = node_id_string(&details.nodeId) else {
+        result.statusCode = open62541_sys::UA_STATUSCODE_BADNODEIDUNKNOWN;
+        return;
+    };
+    let start_ns = if details.startTime == 0 {
+        i128::MIN
+    } else {
+        ua::DateTime::raw_ref(&details.startTime).as_unix_timestamp_nanos()
+    };
+    let end_ns = if details.endTime == 0 {
+        i128::MAX
+    } else {
+        ua::DateTime::raw_ref(&details.endTime).as_unix_timestamp_nanos()
+    };
+    result.statusCode = store_delete_range(context.store.as_ref(), &point_id, start_ns, end_ns);
+}
+
+fn store_apply_update(
+    store: &HistoryStore,
+    point_id: &str,
+    timestamp_ns: i128,
+    value: PointValue,
+    quality: PointQuality,
+    update_type: HistoryUpdateType,
+) -> open62541_sys::UA_StatusCode {
+    store.apply_update(point_id, timestamp_ns, value, quality, update_type)
+}
+
+fn store_delete_range(
+    store: &HistoryStore,
+    point_id: &str,
+    start_ns: i128,
+    end_ns: i128,
+) -> open62541_sys::UA_StatusCode {
+    store.delete_range(point_id, start_ns, end_ns)
+}
+
+fn update_value_parts(value: &UA_DataValue) -> Option<(i128, PointValue, PointQuality)> {
+    // SAFETY: 回调参数在调用期间有效。
+    let value = ua::DataValue::raw_ref(value);
+    let timestamp_ns = value.source_timestamp()?.as_unix_timestamp_nanos();
+    let point_value = point_value_from_variant(value.value()?)?;
+    let quality = value.status().map_or(PointQuality::Good, |status| {
+        if status.is_good() {
+            PointQuality::Good
+        } else if status.is_uncertain() {
+            PointQuality::Uncertain
+        } else {
+            PointQuality::Bad
+        }
+    });
+    Some((timestamp_ns, point_value, quality))
+}
+
+fn point_value_from_variant(variant: &ua::Variant) -> Option<PointValue> {
+    if let Some(value) = variant.to_scalar::<ua::Boolean>() {
+        return Some(PointValue::Boolean(value.value()));
+    }
+    if let Some(value) = variant.to_scalar::<ua::Int32>() {
+        return Some(PointValue::Int32(value.value()));
+    }
+    if let Some(value) = variant.to_scalar::<ua::Int64>() {
+        return Some(PointValue::Int64(value.value()));
+    }
+    if let Some(value) = variant.to_scalar::<ua::Double>() {
+        let value = value.value();
+        return value.is_finite().then_some(PointValue::Double(value));
+    }
+    if let Some(value) = variant.to_scalar::<ua::String>() {
+        return value
+            .as_str()
+            .map(|value| PointValue::String(value.to_owned()));
+    }
+    if let Some(values) = variant.to_array::<ua::Double>() {
+        let values = values.iter().map(|value| value.value()).collect::<Vec<_>>();
+        return values
+            .iter()
+            .all(|value| value.is_finite())
+            .then_some(PointValue::DoubleArray(values));
+    }
+    if let Some(values) = variant.to_array::<ua::Int32>() {
+        return Some(PointValue::Int32Array(
+            values.iter().map(|value| value.value()).collect(),
+        ));
+    }
+    None
 }
 
 unsafe extern "C" fn read_processed(

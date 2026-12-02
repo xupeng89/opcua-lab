@@ -6,16 +6,17 @@
 pub use crate::client::{
     BatchReadItem, BatchWriteItem, BrowseNode, DEFAULT_CALL_TIMEOUT, DiscoveredServer,
     EndpointInfo, EndpointPreference, EventNotification, EventOptions, EventSession,
-    MAX_BROWSE_DEPTH, MethodArgument, MethodCallError, MethodCallFailure, PointMetadata,
-    PointUpdate, ResolvedEndpoint, ScanReport, SubscriptionOptions, SubscriptionSession,
-    SubscriptionSnapshot, browse_objects, browse_tree, call_method,
+    HistoryUpdateMode, MAX_BROWSE_DEPTH, MethodArgument, MethodCallError, MethodCallFailure,
+    PointMetadata, PointUpdate, ResolvedEndpoint, ScanReport, SubscriptionOptions,
+    SubscriptionSession, SubscriptionSnapshot, browse_objects, browse_tree, call_method,
     call_method_with_default_timeout, connect_checked, connect_sync, connect_with_discovery,
-    discover_endpoints, discover_event_sources, parse_method_arguments, read_access_level,
+    delete_raw_modified_history, discover_endpoints, discover_event_sources, parse_method_arguments,
+    read_access_level,
     read_at_time_history, read_data_type, read_method_arguments, read_modified_history,
     read_point_metadata, read_processed_average_history, read_processed_history, read_raw_history,
     read_typed_value, read_user_access_level, read_value_rank, read_values, resolve_endpoint,
     resolve_namespace, scan_lan, scan_target_cidr, select_endpoint, unavailable_updates,
-    write_typed_value, write_values,
+    update_history_data, write_typed_value, write_values,
 };
 pub use crate::common::conversion::{
     data_type_name, parse_write_variant, status_to_quality, variant_to_string,
