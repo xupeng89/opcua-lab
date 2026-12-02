@@ -10,6 +10,7 @@
 //!   支持 `useSimpleBounds`，并自动跟随 continuation point；
 //! - `read_modified_history()` 请求修改历史；
 //! - `read_event_history()` 请求事件历史（标准 BaseEventType 字段）；
+//!   `read_event_history_with_filter()` 支持 `whereClause` 过滤；
 //! - `update_history_data()` / `delete_raw_modified_history()` 提交 HistoryUpdate。
 //!
 //! 两者都在调用返回前把 `UA_DataValue` 深拷贝到 Rust Vec。
@@ -33,7 +34,7 @@ use open62541_sys::{
 };
 use std::{ffi::c_void, ptr};
 
-use super::events::{EventNotification, event_filter, parse_event};
+use super::events::{EventNotification, event_filter, event_filter_with_min_severity, parse_event};
 
 /// 聚合读取的质量配置；默认值等价于服务端能力默认值。
 #[derive(Debug, Clone, Copy)]
@@ -497,6 +498,24 @@ pub fn read_event_history(
     end: &ua::DateTime,
     max_values: u32,
 ) -> Result<Vec<EventNotification>> {
+    let filter = event_filter();
+    read_event_history_with_filter(client, node_id, start, end, max_values, &filter)
+}
+
+/// 构造事件历史过滤器：保留 `Severity >= min_severity` 的事件。
+pub fn event_history_filter(min_severity: u16) -> ua::EventFilter {
+    event_filter_with_min_severity(min_severity)
+}
+
+/// 使用调用方提供的 EventFilter 读取事件历史，支持 continuation point。
+pub fn read_event_history_with_filter(
+    client: &mut Client,
+    node_id: &ua::NodeId,
+    start: &ua::DateTime,
+    end: &ua::DateTime,
+    max_values: u32,
+    filter: &ua::EventFilter,
+) -> Result<Vec<EventNotification>> {
     let mut events = Vec::new();
     let mut continuation = None;
     for _ in 0..1024 {
@@ -507,6 +526,7 @@ pub fn read_event_history(
             end,
             max_values,
             continuation.as_deref(),
+            filter,
         )?;
         if !status.is_good() {
             bail!("HistoryRead Event 失败: {status:?}");
@@ -527,8 +547,9 @@ fn request_event_page(
     end: &ua::DateTime,
     max_values: u32,
     continuation: Option<&[u8]>,
+    filter: &ua::EventFilter,
 ) -> Result<(Vec<EventNotification>, ua::StatusCode, Option<Vec<u8>>)> {
-    let filter = event_filter().into_raw();
+    let filter = filter.clone().into_raw();
     let mut details = UA_ReadEventDetails {
         numValuesPerNode: max_values,
         startTime: start.clone().into_raw(),

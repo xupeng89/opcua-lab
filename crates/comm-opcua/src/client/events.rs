@@ -101,12 +101,29 @@ fn event_operand(name: &str) -> ua::SimpleAttributeOperand {
         .with_attribute_id(&ua::AttributeId::VALUE)
 }
 
-pub(crate) fn event_filter() -> ua::EventFilter {
-    let clauses: Vec<_> = EVENT_FIELDS
+pub(crate) fn event_select_clauses() -> Vec<ua::SimpleAttributeOperand> {
+    EVENT_FIELDS
         .iter()
         .map(|name| event_operand(name))
-        .collect();
-    ua::EventFilter::init().with_select_clauses(&clauses)
+        .collect()
+}
+
+pub(crate) fn event_filter() -> ua::EventFilter {
+    ua::EventFilter::init().with_select_clauses(&event_select_clauses())
+}
+
+/// 事件历史过滤器：保留 `Severity >= min_severity` 的事件。
+pub(crate) fn event_filter_with_min_severity(min_severity: u16) -> ua::EventFilter {
+    let field: Box<dyn open62541::FilterOperand> = Box::new(event_operand("Severity"));
+    let threshold: Box<dyn open62541::FilterOperand> = Box::new(ua::LiteralOperand::new(
+        ua::Variant::scalar(ua::UInt16::new(min_severity)),
+    ));
+    let element = ua::ContentFilterElement::init()
+        .with_filter_operator(ua::FilterOperator::GREATERTHANOREQUAL)
+        .with_filter_operands(&[field, threshold]);
+    ua::EventFilter::init()
+        .with_select_clauses(&event_select_clauses())
+        .with_where_clause(ua::ContentFilter::init().with_elements(&[element]))
 }
 
 fn localized_text(value: &ua::Variant) -> Option<String> {

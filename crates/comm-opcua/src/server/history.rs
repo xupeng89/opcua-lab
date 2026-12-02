@@ -9,16 +9,20 @@ use anyhow::{Context, Result};
 use comm_core::{PointQuality, PointState, PointValue};
 use open62541::{DataType as _, Server, ua};
 use open62541_sys::{
-    UA_Array_delete, UA_Array_new, UA_DataValue, UA_DeleteRawModifiedDetails, UA_EventFilter,
-    UA_HistoryData, UA_HistoryDatabase, UA_HistoryEvent, UA_HistoryEventFieldList,
-    UA_HistoryModifiedData, UA_HistoryReadResponse, UA_HistoryReadResult, UA_HistoryReadValueId,
-    UA_HistoryUpdateResult, UA_ModificationInfo, UA_NS0ID_AGGREGATEFUNCTION_AVERAGE,
-    UA_NS0ID_AGGREGATEFUNCTION_COUNT, UA_NS0ID_AGGREGATEFUNCTION_MAXIMUM,
-    UA_NS0ID_AGGREGATEFUNCTION_MINIMUM, UA_NS0ID_AGGREGATEFUNCTION_TIMEAVERAGE,
-    UA_ReadAtTimeDetails, UA_ReadEventDetails, UA_ReadProcessedDetails, UA_ReadRawModifiedDetails,
-    UA_RequestHeader, UA_Server, UA_SimpleAttributeOperand, UA_TYPES, UA_TYPES_DATAVALUE,
-    UA_TYPES_HISTORYEVENTFIELDLIST, UA_TYPES_MODIFICATIONINFO, UA_TYPES_STATUSCODE,
-    UA_TYPES_VARIANT, UA_TimestampsToReturn, UA_UpdateDataDetails,
+    UA_Array_delete, UA_Array_new, UA_ContentFilterElement, UA_DataValue,
+    UA_DeleteRawModifiedDetails, UA_EventFilter, UA_ExtensionObject, UA_ExtensionObjectEncoding,
+    UA_FilterOperator, UA_HistoryData, UA_HistoryDatabase, UA_HistoryEvent,
+    UA_HistoryEventFieldList, UA_HistoryModifiedData, UA_HistoryReadResponse, UA_HistoryReadResult,
+    UA_HistoryReadValueId, UA_HistoryUpdateResult, UA_LiteralOperand, UA_LocalizedText,
+    UA_ModificationInfo, UA_NS0ID_AGGREGATEFUNCTION_AVERAGE, UA_NS0ID_AGGREGATEFUNCTION_COUNT,
+    UA_NS0ID_AGGREGATEFUNCTION_MAXIMUM, UA_NS0ID_AGGREGATEFUNCTION_MINIMUM,
+    UA_NS0ID_AGGREGATEFUNCTION_TIMEAVERAGE, UA_ReadAtTimeDetails, UA_ReadEventDetails,
+    UA_ReadProcessedDetails, UA_ReadRawModifiedDetails, UA_RequestHeader, UA_Server,
+    UA_SimpleAttributeOperand, UA_String, UA_TYPES, UA_TYPES_DATAVALUE, UA_TYPES_DOUBLE,
+    UA_TYPES_FLOAT, UA_TYPES_HISTORYEVENTFIELDLIST, UA_TYPES_INT32, UA_TYPES_INT64,
+    UA_TYPES_LITERALOPERAND, UA_TYPES_LOCALIZEDTEXT, UA_TYPES_MODIFICATIONINFO,
+    UA_TYPES_SIMPLEATTRIBUTEOPERAND, UA_TYPES_STATUSCODE, UA_TYPES_STRING, UA_TYPES_UINT16,
+    UA_TYPES_UINT32, UA_TYPES_VARIANT, UA_TimestampsToReturn, UA_UpdateDataDetails,
 };
 use rusqlite::{Connection, params};
 use std::{
@@ -374,6 +378,67 @@ struct HistoryEventRecord {
 struct HistoryEventPage {
     events: Vec<HistoryEventRecord>,
     next_offset: Option<usize>,
+}
+
+/// `whereClause` 的受支持子集：多个二元比较按 AND 组合。
+#[derive(Debug)]
+struct EventWhereClause {
+    clauses: Vec<EventFilterClause>,
+}
+
+impl EventWhereClause {
+    fn matches(&self, record: &HistoryEventRecord) -> bool {
+        self.clauses.iter().all(|clause| clause.matches(record))
+    }
+}
+
+#[derive(Debug)]
+struct EventFilterClause {
+    field: String,
+    operator: EventFilterOp,
+    value: EventFilterValue,
+}
+
+impl EventFilterClause {
+    fn matches(&self, record: &HistoryEventRecord) -> bool {
+        match (self.field.as_str(), &self.value) {
+            ("Severity", EventFilterValue::Number(expected)) => {
+                compare_numbers(f64::from(record.severity), self.operator, *expected)
+            }
+            ("SourceName", EventFilterValue::Text(expected)) => {
+                self.operator == EventFilterOp::Equal && record.source == *expected
+            }
+            ("Message", EventFilterValue::Text(expected)) => {
+                self.operator == EventFilterOp::Equal && record.message == *expected
+            }
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EventFilterOp {
+    Equal,
+    GreaterThan,
+    GreaterThanOrEqual,
+    LessThan,
+    LessThanOrEqual,
+}
+
+#[derive(Debug)]
+enum EventFilterValue {
+    Number(f64),
+    Text(String),
+}
+
+fn compare_numbers(actual: f64, operator: EventFilterOp, expected: f64) -> bool {
+    match operator {
+        EventFilterOp::Equal => actual == expected,
+        EventFilterOp::GreaterThan => actual > expected,
+        EventFilterOp::GreaterThanOrEqual => actual >= expected,
+        EventFilterOp::LessThan => actual < expected,
+        EventFilterOp::LessThanOrEqual => actual <= expected,
+    }
 }
 
 /// 所有 Server 实例共享的历史缓冲。键是点位配置里的 `point.id`，与 NodeId 字符串一致。
@@ -914,6 +979,7 @@ impl HistoryStore {
         end_ns: i128,
         max: usize,
         offset: usize,
+        where_clause: Option<&EventWhereClause>,
     ) -> HistoryEventPage {
         let limit = if max == 0 {
             MAX_VALUES_PER_READ
@@ -924,7 +990,10 @@ impl HistoryStore {
         let mut matched = events
             .iter()
             .filter(|event| {
-                event.source == source && event.time_ns >= start_ns && event.time_ns <= end_ns
+                event.source == source
+                    && event.time_ns >= start_ns
+                    && event.time_ns <= end_ns
+                    && where_clause.is_none_or(|filter| filter.matches(event))
             })
             .skip(offset);
         let selected: Vec<_> = matched.by_ref().take(limit).cloned().collect();
@@ -2478,6 +2547,17 @@ unsafe extern "C" fn read_event(
             return;
         }
     };
+    let where_clause = match event_where_clause(&details.filter) {
+        Some(filter) => filter,
+        None => {
+            for index in 0..nodes_to_read_size {
+                // SAFETY: 结果数组按 `nodes_to_read_size` 分配。
+                let result = unsafe { &mut *(*response).results.add(index) };
+                result.statusCode = open62541_sys::UA_STATUSCODE_BADHISTORYOPERATIONUNSUPPORTED;
+            }
+            return;
+        }
+    };
 
     for index in 0..nodes_to_read_size {
         // SAFETY: 两个数组都由 open62541 按 `nodes_to_read_size` 分配。
@@ -2509,7 +2589,8 @@ unsafe extern "C" fn read_event(
             continue;
         };
         let offset = continuation_offset(&node.continuationPoint);
-        let page = store.read_event_page(&source, start_ns, end_ns, max, offset);
+        let page =
+            store.read_event_page(&source, start_ns, end_ns, max, offset, Some(&where_clause));
         if page.events.is_empty() {
             result.statusCode = open62541_sys::UA_STATUSCODE_GOOD;
             continue;
@@ -2601,6 +2682,152 @@ fn event_field_supported(name: &str) -> bool {
             | "Severity"
             | "Message"
     )
+}
+
+/// 解析 `whereClause` 的受支持子集；不支持时返回 `None`，由调用方统一报错。
+fn event_where_clause(filter: &UA_EventFilter) -> Option<EventWhereClause> {
+    let where_clause = &filter.whereClause;
+    if where_clause.elementsSize == 0 {
+        return Some(EventWhereClause {
+            clauses: Vec::new(),
+        });
+    }
+    if where_clause.elements.is_null() {
+        return None;
+    }
+
+    // SAFETY: open62541 保证 elements 按 elementsSize 指向有效数组。
+    let elements =
+        unsafe { std::slice::from_raw_parts(where_clause.elements, where_clause.elementsSize) };
+    let mut clauses = Vec::with_capacity(elements.len());
+    for element in elements {
+        clauses.push(event_filter_clause(element)?);
+    }
+    Some(EventWhereClause { clauses })
+}
+
+fn event_filter_clause(element: &UA_ContentFilterElement) -> Option<EventFilterClause> {
+    if element.filterOperandsSize != 2 || element.filterOperands.is_null() {
+        return None;
+    }
+    // SAFETY: open62541 保证 filterOperands 按 filterOperandsSize 指向有效数组。
+    let operands =
+        unsafe { std::slice::from_raw_parts(element.filterOperands, element.filterOperandsSize) };
+    // SAFETY: 两个操作数都由调用期间有效的过滤器持有。
+    let field = unsafe { event_filter_field(&operands[0]) }?;
+    let value = unsafe { event_filter_value(&operands[1]) }?;
+    let operator = match element.filterOperator {
+        UA_FilterOperator::UA_FILTEROPERATOR_EQUALS => EventFilterOp::Equal,
+        UA_FilterOperator::UA_FILTEROPERATOR_GREATERTHAN => EventFilterOp::GreaterThan,
+        UA_FilterOperator::UA_FILTEROPERATOR_GREATERTHANOREQUAL => {
+            EventFilterOp::GreaterThanOrEqual
+        }
+        UA_FilterOperator::UA_FILTEROPERATOR_LESSTHAN => EventFilterOp::LessThan,
+        UA_FilterOperator::UA_FILTEROPERATOR_LESSTHANOREQUAL => EventFilterOp::LessThanOrEqual,
+        _ => return None,
+    };
+
+    let value = match (field.as_str(), value) {
+        ("Severity", EventFilterValue::Number(value)) => EventFilterValue::Number(value),
+        ("SourceName" | "Message", EventFilterValue::Text(value))
+            if operator == EventFilterOp::Equal =>
+        {
+            EventFilterValue::Text(value)
+        }
+        _ => return None,
+    };
+    Some(EventFilterClause {
+        field,
+        operator,
+        value,
+    })
+}
+
+unsafe fn event_filter_field(operand: &UA_ExtensionObject) -> Option<String> {
+    // SAFETY: 调用方保证 operand 在调用期间有效。
+    let clause = unsafe {
+        extension_decoded::<UA_SimpleAttributeOperand>(operand, UA_TYPES_SIMPLEATTRIBUTEOPERAND)
+    }?;
+    // SAFETY: clause 来自有效的过滤器操作数。
+    let name = unsafe { event_field_name(clause) }?;
+    if !event_field_supported(name) {
+        return None;
+    }
+    Some(name.to_owned())
+}
+
+unsafe fn event_filter_value(operand: &UA_ExtensionObject) -> Option<EventFilterValue> {
+    // SAFETY: 调用方保证 operand 在调用期间有效。
+    let literal =
+        unsafe { extension_decoded::<UA_LiteralOperand>(operand, UA_TYPES_LITERALOPERAND) }?;
+    let value = &literal.value;
+    if value.data.is_null() || value.arrayLength != 0 || value.type_.is_null() {
+        return None;
+    }
+
+    // SAFETY: 标量 Variant 的 data 指向对应类型的单值。
+    unsafe {
+        if ptr::eq(value.type_, &UA_TYPES[UA_TYPES_UINT16 as usize]) {
+            return Some(EventFilterValue::Number(f64::from(
+                *value.data.cast::<u16>(),
+            )));
+        }
+        if ptr::eq(value.type_, &UA_TYPES[UA_TYPES_UINT32 as usize]) {
+            return Some(EventFilterValue::Number(f64::from(
+                *value.data.cast::<u32>(),
+            )));
+        }
+        if ptr::eq(value.type_, &UA_TYPES[UA_TYPES_INT32 as usize]) {
+            return Some(EventFilterValue::Number(f64::from(
+                *value.data.cast::<i32>(),
+            )));
+        }
+        if ptr::eq(value.type_, &UA_TYPES[UA_TYPES_INT64 as usize]) {
+            return Some(EventFilterValue::Number(*value.data.cast::<i64>() as f64));
+        }
+        if ptr::eq(value.type_, &UA_TYPES[UA_TYPES_FLOAT as usize]) {
+            return Some(EventFilterValue::Number(f64::from(
+                *value.data.cast::<f32>(),
+            )));
+        }
+        if ptr::eq(value.type_, &UA_TYPES[UA_TYPES_DOUBLE as usize]) {
+            return Some(EventFilterValue::Number(*value.data.cast::<f64>()));
+        }
+        if ptr::eq(value.type_, &UA_TYPES[UA_TYPES_STRING as usize]) {
+            let text = ua::String::raw_ref(&*value.data.cast::<UA_String>());
+            return text
+                .as_str()
+                .map(|text| EventFilterValue::Text(text.to_owned()));
+        }
+        if ptr::eq(value.type_, &UA_TYPES[UA_TYPES_LOCALIZEDTEXT as usize]) {
+            let text = ua::LocalizedText::raw_ref(&*value.data.cast::<UA_LocalizedText>());
+            return text
+                .text()
+                .as_str()
+                .map(|text| EventFilterValue::Text(text.to_owned()));
+        }
+    }
+    None
+}
+
+unsafe fn extension_decoded<T>(
+    operand: &UA_ExtensionObject,
+    type_index: u32,
+) -> Option<&T> {
+    if operand.encoding != UA_ExtensionObjectEncoding::UA_EXTENSIONOBJECT_DECODED
+        && operand.encoding != UA_ExtensionObjectEncoding::UA_EXTENSIONOBJECT_DECODED_NODELETE
+    {
+        return None;
+    }
+    // SAFETY: 编码为 DECODED 时 decoded 字段有效。
+    let decoded = unsafe { operand.content.decoded.as_ref() };
+    // SAFETY: UA_TYPES 是 open62541 的静态类型表，索引由调用方限定为已知类型。
+    let expected_type = unsafe { &UA_TYPES[type_index as usize] };
+    if decoded.type_ != expected_type || decoded.data.is_null() {
+        return None;
+    }
+    // SAFETY: 类型已核对，data 指向对应类型的有效对象。
+    Some(unsafe { &*decoded.data.cast::<T>() })
 }
 
 unsafe fn build_event_fields(

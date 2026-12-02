@@ -5,8 +5,8 @@ mod common;
 use anyhow::{Context, Result};
 use comm_opcua::{
     client_api::{
-        EventOptions, EventSession, connect_sync, discover_event_sources, read_event_history,
-        resolve_namespace, write_typed_value,
+        EventOptions, EventSession, connect_sync, discover_event_sources, event_history_filter,
+        read_event_history, read_event_history_with_filter, resolve_namespace, write_typed_value,
     },
     security::SecuritySettings,
 };
@@ -40,6 +40,16 @@ condition = "above"
 threshold = 30.0
 severity = 600
 message = "Temperature over limit"
+
+[[events]]
+id = "TemperatureCritical"
+display_name = "Temperature Critical"
+source = "Process"
+point = "Temperature"
+condition = "above"
+threshold = 50.0
+severity = 900
+message = "Temperature critical"
 
 [history]
 sqlite_path = "history.sqlite3"
@@ -158,6 +168,71 @@ async fn event_history_returns_triggered_base_events() -> Result<()> {
     assert_eq!(recorded.source_name, "Process");
     assert!(!recorded.event_id.is_empty(), "EventId 应被填充");
     assert!(recorded.time.is_some(), "Time 应被填充");
+    Ok(())
+}
+
+#[tokio::test]
+async fn event_history_honors_severity_where_clause() -> Result<()> {
+    let port = free_port()?;
+    let (endpoint, _server) = TestServer::start(port, POINTS)?;
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, NAMESPACE_URI).await?;
+    let process = ua::NodeId::string(ns, "Process");
+    let temperature = ua::NodeId::string(ns, "Temperature");
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let _events = EventSession::start(&client, &process, tx, EventOptions::default()).await?;
+    write_typed_value(&client, &temperature, "35").await?;
+    assert_eq!(wait_event(&mut rx).await?.severity, 600);
+    // 继续升高只越过 900 阈值；600 规则已处于越限状态，不会重复触发。
+    write_typed_value(&client, &temperature, "55").await?;
+    assert_eq!(wait_event(&mut rx).await?.severity, 900);
+    disconnect(client).await;
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .context("系统时间早于 Unix epoch")?
+        .as_nanos();
+    let start = ua::DateTime::try_from_unix_timestamp_nanos(i128::try_from(now)? - 60_000_000_000)?;
+    let end = ua::DateTime::try_from_unix_timestamp_nanos(i128::try_from(now)? + 60_000_000_000)?;
+    let mut history = connect_sync(&endpoint, &SecuritySettings::default())?;
+
+    // max=1 同时验证过滤后的分页：只有 severity >= 800 的事件。
+    let high = read_event_history_with_filter(
+        &mut history,
+        &process,
+        &start,
+        &end,
+        1,
+        &event_history_filter(800),
+    )?;
+    assert_eq!(high.len(), 1, "severity >= 800 应只返回一条事件");
+    assert_eq!(high[0].severity, 900);
+
+    let all = read_event_history_with_filter(
+        &mut history,
+        &process,
+        &start,
+        &end,
+        1,
+        &event_history_filter(500),
+    )?;
+    assert_eq!(
+        all.iter().map(|event| event.severity).collect::<Vec<_>>(),
+        vec![600, 900],
+        "过滤后的事件应按记录顺序返回"
+    );
+
+    let none = read_event_history_with_filter(
+        &mut history,
+        &process,
+        &start,
+        &end,
+        0,
+        &event_history_filter(950),
+    )?;
+    assert!(none.is_empty(), "severity >= 950 不应返回事件");
+    history.disconnect();
     Ok(())
 }
 
