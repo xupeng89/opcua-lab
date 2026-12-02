@@ -5,7 +5,8 @@
 //! - `read_processed_average_history()` / `read_processed_history()` 手工构造
 //!   `UA_HistoryReadRequest`，请求 Average/Minimum/Maximum/TimeAverage/Count 聚合，
 //!   并自动跟随 continuation point；
-//! - `read_at_time_history()` 请求指定时间点最近的历史值，并自动跟随 continuation point；
+//! - `read_at_time_history()` / `read_at_time_history_with_bounds()` 请求指定时间点的历史值，
+//!   支持 `useSimpleBounds`，并自动跟随 continuation point；
 //! - `read_modified_history()` 请求修改历史；
 //! - `read_event_history()` 请求事件历史（标准 BaseEventType 字段）；
 //! - `update_history_data()` / `delete_raw_modified_history()` 提交 HistoryUpdate。
@@ -775,6 +776,18 @@ pub fn read_at_time_history(
     node_id: &ua::NodeId,
     times: &[ua::DateTime],
 ) -> Result<Vec<ua::DataValue>> {
+    read_at_time_history_with_bounds(client, node_id, times, false)
+}
+
+/// 读取指定时间点的历史值，并显式指定 `useSimpleBounds`。
+///
+/// `use_simple_bounds = false` 时在前后样本之间线性插值；`true` 时保持前值。
+pub fn read_at_time_history_with_bounds(
+    client: &mut Client,
+    node_id: &ua::NodeId,
+    times: &[ua::DateTime],
+    use_simple_bounds: bool,
+) -> Result<Vec<ua::DataValue>> {
     if times.is_empty() {
         bail!("read_at_time_history 至少需要一个时间点");
     }
@@ -783,8 +796,13 @@ pub fn read_at_time_history(
     let mut continuation = None;
     // 服务端每次最多处理 1000 个请求时间；这里跟随 continuation point。
     for _ in 0..1024 {
-        let (page, status, next) =
-            request_at_time_page(client, node_id, times, continuation.as_deref())?;
+        let (page, status, next) = request_at_time_page(
+            client,
+            node_id,
+            times,
+            continuation.as_deref(),
+            use_simple_bounds,
+        )?;
         if !status.is_good() {
             bail!("HistoryRead AtTime 失败: {status:?}");
         }
@@ -803,6 +821,7 @@ fn request_at_time_page(
     node_id: &ua::NodeId,
     times: &[ua::DateTime],
     continuation: Option<&[u8]>,
+    use_simple_bounds: bool,
 ) -> Result<(Vec<ua::DataValue>, ua::StatusCode, Option<Vec<u8>>)> {
     let mut request_times = times
         .iter()
@@ -812,7 +831,7 @@ fn request_at_time_page(
     let mut details = UA_ReadAtTimeDetails {
         reqTimesSize: request_times.len(),
         reqTimes: request_times.as_mut_ptr(),
-        ..UA_ReadAtTimeDetails::default()
+        useSimpleBounds: UA_Boolean::from(use_simple_bounds),
     };
     let mut node = UA_HistoryReadValueId {
         nodeId: node_id.clone().into_raw(),

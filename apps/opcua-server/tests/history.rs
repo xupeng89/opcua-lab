@@ -7,9 +7,9 @@ mod common;
 use anyhow::{Context, Result};
 use comm_opcua::client_api::{
     HistoryUpdateMode, ModifiedHistoryUpdateType, connect_sync, delete_raw_modified_history,
-    read_at_time_history, read_modified_history, read_modified_history_entries,
-    read_processed_average_history, read_processed_history, read_raw_history, resolve_namespace,
-    update_history_data, write_typed_value,
+    read_at_time_history, read_at_time_history_with_bounds, read_modified_history,
+    read_modified_history_entries, read_processed_average_history, read_processed_history,
+    read_raw_history, resolve_namespace, update_history_data, write_typed_value,
 };
 use common::{
     TestServer, disconnect, free_port, prepare_secure_config, wait_connectable,
@@ -458,6 +458,71 @@ async fn history_read_at_time_returns_nearest_value() -> Result<()> {
         values[1].status().is_some_and(|status| !status.is_good()),
         "早于首条样本的时间应返回 BadNoData"
     );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn history_read_at_time_interpolates_and_honors_simple_bounds() -> Result<()> {
+    let port = free_port()?;
+    let (endpoint, _server) = TestServer::start(port, POINTS)?;
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, NAMESPACE_URI).await?;
+    let temperature = ua::NodeId::string(ns, "Temperature");
+    disconnect(client).await;
+    let mut history_client = Client::new(&endpoint)?;
+
+    let now = unix_nanos(Duration::ZERO)?;
+    let first_ns = now - 10_000_000_000;
+    let first_time = ua::DateTime::try_from_unix_timestamp_nanos(first_ns)
+        .context("构造 readAtTime 首样本时间失败")?;
+    let second_time = ua::DateTime::try_from_unix_timestamp_nanos(now)
+        .context("构造 readAtTime 次样本时间失败")?;
+    let first = ua::DataValue::new(ua::Variant::scalar(ua::Double::new(10.0)))
+        .with_source_timestamp(&first_time);
+    let second = ua::DataValue::new(ua::Variant::scalar(ua::Double::new(20.0)))
+        .with_source_timestamp(&second_time);
+    let statuses = update_history_data(
+        &mut history_client,
+        &temperature,
+        &[first, second],
+        HistoryUpdateMode::Insert,
+    )?;
+    assert!(
+        statuses.iter().all(|status| status.is_good()),
+        "插入 readAtTime 样本失败: {statuses:?}"
+    );
+
+    let middle = ua::DateTime::try_from_unix_timestamp_nanos(first_ns + 5_000_000_000)
+        .context("构造 readAtTime 中间时间失败")?;
+    let interpolated = read_at_time_history_with_bounds(
+        &mut history_client,
+        &temperature,
+        std::slice::from_ref(&middle),
+        false,
+    )?;
+    let simple =
+        read_at_time_history_with_bounds(&mut history_client, &temperature, &[middle], true)?;
+    let exact = read_at_time_history(
+        &mut history_client,
+        &temperature,
+        std::slice::from_ref(&second_time),
+    )?;
+    history_client.disconnect();
+
+    let scalar = |value: &ua::DataValue| -> Result<f64> {
+        value
+            .value()
+            .and_then(|variant| variant.to_scalar::<ua::Double>())
+            .map(|value| value.value())
+            .context("readAtTime 结果不是 Double")
+    };
+    assert_eq!(interpolated.len(), 1);
+    assert_eq!(simple.len(), 1);
+    assert_eq!(exact.len(), 1);
+    assert!((scalar(&interpolated[0])? - 15.0).abs() < f64::EPSILON);
+    assert!((scalar(&simple[0])? - 10.0).abs() < f64::EPSILON);
+    assert!((scalar(&exact[0])? - 20.0).abs() < f64::EPSILON);
 
     Ok(())
 }

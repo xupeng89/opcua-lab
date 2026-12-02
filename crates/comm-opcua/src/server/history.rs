@@ -556,9 +556,9 @@ impl HistoryStore {
         let stored_value = value.clone();
 
         let mut points = self.points.lock().unwrap_or_else(|err| err.into_inner());
-        let Some(samples) = points.get_mut(point_id) else {
-            return open62541_sys::UA_STATUSCODE_BADNODEIDUNKNOWN;
-        };
+        // 首次 HistoryUpdate 可能早于任何实时写入；点位已通过 point_enabled 校验，
+        // 此时应创建空的环形缓冲，而不是返回 BadNodeIdUnknown。
+        let samples = points.entry(point_id.to_owned()).or_default();
         let existing = samples
             .iter()
             .position(|sample| sample.timestamp_ns == timestamp_ns);
@@ -788,25 +788,67 @@ impl HistoryStore {
             .map_or(0, VecDeque::len)
     }
 
-    /// 返回指定时刻之前最近的样本；没有可用样本时返回 `None`。
-    pub(crate) fn latest_at_or_before(
+    /// 返回指定时刻的样本；`use_simple_bounds` 为 true 时保持前值，否则线性插值。
+    pub(crate) fn at_time_sample(
         &self,
         point_id: &str,
         timestamp_ns: i128,
+        use_simple_bounds: bool,
     ) -> Option<HistorySample> {
         let cutoff_ns = self
             .retention_ns
             .map(|retention| unix_nanos(SystemTime::now()).saturating_sub(retention));
         let points = self.points.lock().unwrap_or_else(|err| err.into_inner());
-        points
-            .get(point_id)?
+        let samples = points.get(point_id)?;
+        let available =
+            |sample: &&HistorySample| cutoff_ns.is_none_or(|cutoff| sample.timestamp_ns >= cutoff);
+        if let Some(exact) = samples
             .iter()
-            .filter(|sample| {
-                sample.timestamp_ns <= timestamp_ns
-                    && cutoff_ns.is_none_or(|cutoff| sample.timestamp_ns >= cutoff)
-            })
-            .max_by_key(|sample| sample.timestamp_ns)
-            .cloned()
+            .filter(available)
+            .find(|sample| sample.timestamp_ns == timestamp_ns)
+        {
+            return Some(exact.clone());
+        }
+        let before = samples
+            .iter()
+            .filter(available)
+            .filter(|sample| sample.quality != PointQuality::Bad)
+            .filter(|sample| sample.timestamp_ns < timestamp_ns)
+            .max_by_key(|sample| sample.timestamp_ns);
+        let before = before?;
+        if use_simple_bounds {
+            return Some(HistorySample {
+                timestamp_ns,
+                value: before.value.clone(),
+                quality: before.quality,
+            });
+        }
+        let after = samples
+            .iter()
+            .filter(available)
+            .filter(|sample| sample.quality != PointQuality::Bad)
+            .find(|sample| sample.timestamp_ns > timestamp_ns);
+        let Some(after) = after else {
+            // 末尾之后没有可插值样本，按 stepped 外推保持最后一个值。
+            return Some(HistorySample {
+                timestamp_ns,
+                value: before.value.clone(),
+                quality: before.quality,
+            });
+        };
+        let value = interpolate_value(
+            &before.value,
+            &after.value,
+            timestamp_ns,
+            before.timestamp_ns,
+            after.timestamp_ns,
+        )
+        .unwrap_or_else(|| before.value.clone());
+        Some(HistorySample {
+            timestamp_ns,
+            value,
+            quality: worse_quality(before.quality, after.quality),
+        })
     }
 
     /// 按固定区间计算聚合值；空桶跳过，最多返回 `MAX_VALUES_PER_READ` 个桶。
@@ -981,6 +1023,33 @@ fn worse_quality(left: PointQuality, right: PointQuality) -> PointQuality {
         (PointQuality::Bad, _) | (_, PointQuality::Bad) => PointQuality::Bad,
         (PointQuality::Uncertain, _) | (_, PointQuality::Uncertain) => PointQuality::Uncertain,
         _ => PointQuality::Good,
+    }
+}
+
+/// 在两个同类型数值之间做线性插值；非数值或类型不一致时让调用方回退到前值。
+fn interpolate_value(
+    before: &PointValue,
+    after: &PointValue,
+    timestamp_ns: i128,
+    before_ns: i128,
+    after_ns: i128,
+) -> Option<PointValue> {
+    let span = after_ns - before_ns;
+    if span <= 0 {
+        return None;
+    }
+    let ratio = (timestamp_ns - before_ns) as f64 / span as f64;
+    match (before, after) {
+        (PointValue::Double(before), PointValue::Double(after)) => {
+            Some(PointValue::Double(before + (after - before) * ratio))
+        }
+        (PointValue::Int32(before), PointValue::Int32(after)) => Some(PointValue::Int32(
+            (f64::from(*before) + (f64::from(*after) - f64::from(*before)) * ratio).round() as i32,
+        )),
+        (PointValue::Int64(before), PointValue::Int64(after)) => Some(PointValue::Int64(
+            (*before as f64 + (*after as f64 - *before as f64) * ratio).round() as i64,
+        )),
+        _ => None,
     }
 }
 
@@ -2441,7 +2510,7 @@ unsafe extern "C" fn read_at_time(
             let timestamp_ns = unsafe {
                 ua::DateTime::raw_ref(&*details.reqTimes.add(time_index)).as_unix_timestamp_nanos()
             };
-            match store.latest_at_or_before(&point_id, timestamp_ns) {
+            match store.at_time_sample(&point_id, timestamp_ns, details.useSimpleBounds) {
                 Some(sample) => match build_data_value(&sample) {
                     Some(value) => built.push(value),
                     None => {
@@ -2629,7 +2698,7 @@ mod tests {
     }
 
     #[test]
-    fn latest_at_or_before_returns_nearest_sample() {
+    fn at_time_sample_simple_bounds_returns_nearest_sample() {
         let store = HistoryStore::new(10);
         let now = SystemTime::now();
         for (millis, value) in [(0, 1.0), (100, 2.0), (200, 3.0)] {
@@ -2640,9 +2709,10 @@ mod tests {
         }
 
         let query = |millis: u64| {
-            store.latest_at_or_before(
+            store.at_time_sample(
                 "Temperature",
                 unix_nanos(now + Duration::from_millis(millis)),
+                true,
             )
         };
         assert_eq!(
@@ -2659,7 +2729,7 @@ mod tests {
         );
         assert!(
             store
-                .latest_at_or_before("Temperature", i128::MIN)
+                .at_time_sample("Temperature", i128::MIN, true)
                 .is_none()
         );
     }

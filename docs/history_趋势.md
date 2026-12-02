@@ -23,12 +23,12 @@
   - `read_raw`：在 open62541 服务线程内同步读取内存，填充 `UA_HistoryData`；
   - `read_page`：按 offset 返回一页，并把下一页 offset 编码进 continuation point；
   - `read_processed`：按 `processingInterval` 分桶，返回 Average/Minimum/Maximum/TimeAverage/Count 聚合值，空桶跳过；每页最多 1000 个桶，超过时通过 continuation point 续读；
-  - `read_at_time`：按请求时间返回最近一个不晚于该时刻的样本，缺失时间点返回 `BadNoData`；每次最多处理 1000 个时间点，超过时通过 continuation point 续读；
+  - `read_at_time`：按请求时间返回样本；`useSimpleBounds=true` 时保持前值，`false` 时在前后同类型数值之间线性插值，末尾之后按 stepped 外推；早于首条样本返回 `BadNoData`；每次最多处理 1000 个时间点，超过时通过 continuation point 续读；
   - `read_modified`：把历史样本连同 `UA_ModificationInfo` 返回；普通样本按 INSERT，`updateData` 写入的样本带 REPLACE / UPDATE 类型；修改元信息随样本写入 SQLite，重启后加载回内存；复用 raw 分页；
   - `read_event`：从事件环形缓冲读取事件源的历史事件，按记录顺序分页；按请求过滤器构造标准 BaseEventType 字段，复用 continuation point；
   - `record_event`：事件监控线程在 `create_event` 成功后写一条事件记录，事件历史容量与样本容量一致；配置 SQLite 时通过同一写队列批量落盘，启动时恢复最近事件；
   - `update_data` / `delete_raw_modified`：解析 `UA_UpdateDataDetails` / `UA_DeleteRawModifiedDetails`，在内存环形缓冲中插入、替换、更新或删除样本，并维护修改信息；变更通过 `HistoryCommand` 投递给 SQLite 后台线程，Replace/Update 先删同时间戳旧行再插入，同时写入 `update_type` / `modification_time_ns` / `user_name`；
-  - `latest_at_or_before` / `aggregate_page`：在锁内完成按时点查找和分桶计算，`offset`/`max` 控制分页。
+  - `at_time_sample` / `aggregate_page`：在锁内完成按时点查找、插值和分桶计算，`offset`/`max` 控制分页。
 - `crates/comm-opcua/src/data_source.rs`
   - 外部写入成功后记录一条历史；
 - `crates/comm-opcua/src/server/methods.rs`
@@ -119,5 +119,5 @@ capacity = 1024
 
 1. 调整 SQLite 批大小/检查点策略，并评估大批量下的写入延迟。
 2. 已覆盖并发读写与停服回调；生产环境仍建议用独立压测工具测 p99 回调耗时；
-3. Average/Minimum/Maximum/TimeAverage 按 `Double` 返回，Count 按规范返回 `UInt32`；聚合配置项尚未实现。
+3. Average/Minimum/Maximum/TimeAverage 按 `Double` 返回，Count 按规范返回 `UInt32`；聚合配置项尚未实现；readAtTime 插值结果暂未设置 `Interpolated` 信息位。
 4. 事件历史只支持内部阈值事件和标准 BaseEventType 字段，已随 SQLite 持久化；`whereClause` 暂不生效，`deleteEvent` 未实现；`deleteRawModified` 的 `isDeleteModified=true` 返回 `BadHistoryOperationUnsupported`，避免误删 raw 数据。
