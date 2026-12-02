@@ -497,6 +497,7 @@ impl HistoryStore {
     }
 
     /// 按固定区间计算聚合值；空桶跳过，最多返回 `MAX_VALUES_PER_READ` 个桶。
+    #[cfg(test)]
     pub(crate) fn aggregate(
         &self,
         point_id: &str,
@@ -505,18 +506,42 @@ impl HistoryStore {
         interval_ns: i128,
         kind: AggregateKind,
     ) -> Vec<HistorySample> {
+        self.aggregate_page(
+            point_id,
+            start_ns,
+            end_ns,
+            interval_ns,
+            kind,
+            0,
+            MAX_VALUES_PER_READ,
+        )
+        .samples
+    }
+
+    /// 聚合读取的一页；`offset` 是起始桶序号，`next_offset` 用于 continuation point。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn aggregate_page(
+        &self,
+        point_id: &str,
+        start_ns: i128,
+        end_ns: i128,
+        interval_ns: i128,
+        kind: AggregateKind,
+        offset: usize,
+        max: usize,
+    ) -> HistoryPage {
         if interval_ns <= 0 || start_ns > end_ns {
-            return Vec::new();
+            return HistoryPage::default();
         }
         let points = self.points.lock().unwrap_or_else(|err| err.into_inner());
         let Some(samples) = points.get(point_id) else {
-            return Vec::new();
+            return HistoryPage::default();
         };
         let Some(first_ns) = samples.iter().map(|sample| sample.timestamp_ns).min() else {
-            return Vec::new();
+            return HistoryPage::default();
         };
         let Some(last_ns) = samples.iter().map(|sample| sample.timestamp_ns).max() else {
-            return Vec::new();
+            return HistoryPage::default();
         };
         // `0` 时间在 HistoryRead 里表示未指定边界；用首尾样本替换哨兵值，避免按
         // i128::MIN..i128::MAX 分桶。显式边界保留，分桶仍从请求起点对齐。
@@ -527,100 +552,114 @@ impl HistoryStore {
         };
         let end_ns = if end_ns == i128::MAX { last_ns } else { end_ns };
         if start_ns > end_ns {
-            return Vec::new();
+            return HistoryPage::default();
         }
 
+        let max = max.max(1);
         let mut result = Vec::new();
+        let mut next_offset = None;
         let mut bucket_start = start_ns;
-        let mut buckets = 0usize;
-        while bucket_start <= end_ns
-            && result.len() < MAX_VALUES_PER_READ
-            && buckets < MAX_VALUES_PER_READ
-        {
-            buckets += 1;
+        let mut bucket_index = 0usize;
+        while bucket_start <= end_ns {
+            if bucket_index >= offset && result.len() >= max {
+                // TimeAverage 会持续保持上一个样本，空桶后仍可能有结果；其他聚合只在
+                // 还有样本覆盖后续时间时才继续分页。
+                if last_ns >= bucket_start || matches!(kind, AggregateKind::TimeAverage) {
+                    next_offset = Some(bucket_index);
+                }
+                break;
+            }
+
             let bucket_end = bucket_start.saturating_add(interval_ns);
             let is_last = bucket_end > end_ns;
-            let mut sum = 0.0;
-            let mut minimum = f64::INFINITY;
-            let mut maximum = f64::NEG_INFINITY;
-            let mut count = 0usize;
-            let mut total = 0usize;
-            let mut quality = PointQuality::Good;
-            // TimeAverage 用上一个桶末尾的样本作为桶起点的保持值。
-            let mut current = if matches!(kind, AggregateKind::TimeAverage) {
-                samples
-                    .iter()
-                    .rev()
-                    .find(|sample| {
-                        sample.timestamp_ns <= bucket_start
-                            && numeric_value(&sample.value).is_some()
-                    })
-                    .and_then(|sample| numeric_value(&sample.value))
-            } else {
-                None
-            };
-            let mut segment_start = bucket_start;
-            let mut weighted_sum = 0.0;
-            let mut weighted_ns = 0i128;
-            for sample in samples.iter().filter(|sample| {
-                sample.timestamp_ns >= bucket_start
-                    && (sample.timestamp_ns < bucket_end
-                        || (is_last && sample.timestamp_ns <= end_ns))
-            }) {
-                total += 1;
-                quality = worse_quality(quality, sample.quality);
-                if let Some(value) = numeric_value(&sample.value) {
-                    if matches!(kind, AggregateKind::TimeAverage) {
-                        if let Some(previous) = current {
-                            let width = sample.timestamp_ns - segment_start;
-                            if width > 0 {
-                                weighted_sum += previous * width as f64;
-                                weighted_ns += width;
+            if bucket_index >= offset {
+                let mut sum = 0.0;
+                let mut minimum = f64::INFINITY;
+                let mut maximum = f64::NEG_INFINITY;
+                let mut count = 0usize;
+                let mut total = 0usize;
+                let mut quality = PointQuality::Good;
+                // TimeAverage 用上一个桶末尾的样本作为桶起点的保持值。
+                let mut current = if matches!(kind, AggregateKind::TimeAverage) {
+                    samples
+                        .iter()
+                        .rev()
+                        .find(|sample| {
+                            sample.timestamp_ns <= bucket_start
+                                && numeric_value(&sample.value).is_some()
+                        })
+                        .and_then(|sample| numeric_value(&sample.value))
+                } else {
+                    None
+                };
+                let mut segment_start = bucket_start;
+                let mut weighted_sum = 0.0;
+                let mut weighted_ns = 0i128;
+                for sample in samples.iter().filter(|sample| {
+                    sample.timestamp_ns >= bucket_start
+                        && (sample.timestamp_ns < bucket_end
+                            || (is_last && sample.timestamp_ns <= end_ns))
+                }) {
+                    total += 1;
+                    quality = worse_quality(quality, sample.quality);
+                    if let Some(value) = numeric_value(&sample.value) {
+                        if matches!(kind, AggregateKind::TimeAverage) {
+                            if let Some(previous) = current {
+                                let width = sample.timestamp_ns - segment_start;
+                                if width > 0 {
+                                    weighted_sum += previous * width as f64;
+                                    weighted_ns += width;
+                                }
                             }
+                            current = Some(value);
+                            segment_start = sample.timestamp_ns;
                         }
-                        current = Some(value);
-                        segment_start = sample.timestamp_ns;
+                        sum += value;
+                        minimum = minimum.min(value);
+                        maximum = maximum.max(value);
+                        count += 1;
                     }
-                    sum += value;
-                    minimum = minimum.min(value);
-                    maximum = maximum.max(value);
-                    count += 1;
+                }
+                if matches!(kind, AggregateKind::TimeAverage)
+                    && let Some(previous) = current
+                {
+                    let segment_end = bucket_end.min(end_ns);
+                    let width = segment_end - segment_start;
+                    if width > 0 {
+                        weighted_sum += previous * width as f64;
+                        weighted_ns += width;
+                    }
+                }
+                let value = match kind {
+                    AggregateKind::Count if total > 0 => Some(total as f64),
+                    AggregateKind::Average if count > 0 => Some(sum / count as f64),
+                    AggregateKind::Minimum if count > 0 => Some(minimum),
+                    AggregateKind::Maximum if count > 0 => Some(maximum),
+                    AggregateKind::TimeAverage if weighted_ns > 0 => {
+                        Some(weighted_sum / weighted_ns as f64)
+                    }
+                    AggregateKind::TimeAverage if count > 0 => Some(sum / count as f64),
+                    _ => None,
+                };
+                if let Some(value) = value {
+                    result.push(HistorySample {
+                        timestamp_ns: bucket_start,
+                        value: PointValue::Double(value),
+                        quality,
+                    });
                 }
             }
-            if matches!(kind, AggregateKind::TimeAverage)
-                && let Some(previous) = current
-            {
-                let segment_end = bucket_end.min(end_ns);
-                let width = segment_end - segment_start;
-                if width > 0 {
-                    weighted_sum += previous * width as f64;
-                    weighted_ns += width;
-                }
-            }
-            let value = match kind {
-                AggregateKind::Count if total > 0 => Some(total as f64),
-                AggregateKind::Average if count > 0 => Some(sum / count as f64),
-                AggregateKind::Minimum if count > 0 => Some(minimum),
-                AggregateKind::Maximum if count > 0 => Some(maximum),
-                AggregateKind::TimeAverage if weighted_ns > 0 => {
-                    Some(weighted_sum / weighted_ns as f64)
-                }
-                AggregateKind::TimeAverage if count > 0 => Some(sum / count as f64),
-                _ => None,
-            };
-            if let Some(value) = value {
-                result.push(HistorySample {
-                    timestamp_ns: bucket_start,
-                    value: PointValue::Double(value),
-                    quality,
-                });
-            }
+
+            bucket_index += 1;
             if is_last {
                 break;
             }
             bucket_start = bucket_end;
         }
-        result
+        HistoryPage {
+            samples: result,
+            next_offset,
+        }
     }
 }
 
@@ -1102,12 +1141,21 @@ unsafe extern "C" fn read_processed(
             continue;
         };
 
-        let samples = store.aggregate(&point_id, start_ns, end_ns, interval_ns, kind);
-        if samples.is_empty() {
+        let offset = continuation_offset(&node.continuationPoint);
+        let page = store.aggregate_page(
+            &point_id,
+            start_ns,
+            end_ns,
+            interval_ns,
+            kind,
+            offset,
+            MAX_VALUES_PER_READ,
+        );
+        if page.samples.is_empty() {
             result.statusCode = open62541_sys::UA_STATUSCODE_GOOD;
             continue;
         }
-        let values = match build_values(&samples) {
+        let values = match build_values(&page.samples) {
             Some(values) => values,
             None => {
                 result.statusCode = open62541_sys::UA_STATUSCODE_BADOUTOFMEMORY;
@@ -1118,8 +1166,11 @@ unsafe extern "C" fn read_processed(
         // SAFETY: `data` 是 open62541 预分配的 UA_HistoryData，数组由 UA_Array_new 分配，
         // 响应清理时会通过 UA_Array_delete 释放。
         unsafe {
-            (*data).dataValuesSize = samples.len();
+            (*data).dataValuesSize = page.samples.len();
             (*data).dataValues = values;
+        }
+        if let Some(next_offset) = page.next_offset {
+            set_continuation(result, next_offset);
         }
         result.statusCode = open62541_sys::UA_STATUSCODE_GOOD;
     }
@@ -1527,6 +1578,29 @@ mod tests {
         let count = store.aggregate("Temperature", start, end, 100_000_000, AggregateKind::Count);
         assert_eq!(count[0].value, PointValue::Double(2.0));
         assert_eq!(count[1].value, PointValue::Double(2.0));
+
+        let first = store.aggregate_page(
+            "Temperature",
+            start,
+            end,
+            100_000_000,
+            AggregateKind::Average,
+            0,
+            1,
+        );
+        assert_eq!(first.samples.len(), 1);
+        assert_eq!(first.next_offset, Some(1));
+        let second = store.aggregate_page(
+            "Temperature",
+            start,
+            end,
+            100_000_000,
+            AggregateKind::Average,
+            first.next_offset.unwrap(),
+            1,
+        );
+        assert_eq!(second.samples.len(), 1);
+        assert_eq!(second.next_offset, None);
     }
 
     #[test]

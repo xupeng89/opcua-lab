@@ -174,7 +174,7 @@
   - 内存环形缓冲 + `UA_HistoryDatabase.readRaw` 已打通；
   - 外部写入、Methods 写入与模拟源更新都会记录；
   - 客户端 raw `HistoryRead` 可按时间范围读回，`numValuesPerNode` 生效；
-  - 已支持 continuation point 分页、`[history]` 配置（启用开关、容量、保留时长、采样间隔）、点位级开关、采样间隔与绝对死区、可选 SQLite 持久化（含优雅重启恢复）、批量事务写入、基于 `read_roles` 的 HistoryRead 权限校验，Average/Minimum/Maximum/TimeAverage/Count 聚合读取、readAtTime，以及并发读写/停服回调验证；修改历史和事件历史仍未实现。
+  - 已支持 continuation point 分页、`[history]` 配置（启用开关、容量、保留时长、采样间隔）、点位级开关、采样间隔与绝对死区、可选 SQLite 持久化（含优雅重启恢复）、批量事务写入、基于 `read_roles` 的 HistoryRead 权限校验，Average/Minimum/Maximum/TimeAverage/Count 聚合读取（含 continuation point）、readAtTime，以及并发读写/停服回调验证；修改历史和事件历史仍未实现。
 - 原始现状：open62541-rs 没有 `historyDatabase` 高层绑定，`Service_HistoryRead` 在无后端时直接 `BadNotSupported`
 - 方案 A（推荐）：外部时序存储（SQLite 起步，量大换 Timescale）+ 通过 `open62541-sys` 注册原生 `UA_HistoryDatabase` 回调
 - 方案 B：仅客户端本地缓存历史，不实现服务端 History（第三方客户端不可用，不满足“完整”目标）

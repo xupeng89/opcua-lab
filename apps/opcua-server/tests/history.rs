@@ -305,6 +305,51 @@ async fn history_read_processed_aggregates() -> Result<()> {
 }
 
 #[tokio::test]
+async fn history_read_processed_follows_continuation_points() -> Result<()> {
+    let port = free_port()?;
+    let (endpoint, _server) = TestServer::start(port, POINTS)?;
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, NAMESPACE_URI).await?;
+    let temperature = ua::NodeId::string(ns, "Temperature");
+
+    write_typed_value(&client, &temperature, "25").await?;
+    disconnect(client).await;
+
+    let mut history_client = Client::new(&endpoint)?;
+    let now = unix_nanos(Duration::ZERO)?;
+    let start = ua::DateTime::try_from_unix_timestamp_nanos(now - 500_000_000)
+        .context("构造聚合分页起始时间失败")?;
+    let end = ua::DateTime::try_from_unix_timestamp_nanos(now + 2_000_000_000)
+        .context("构造聚合分页结束时间失败")?;
+    // 1 ms 桶从样本时刻一直保持到结束，足以触发两页以上 continuation point。
+    let values = read_processed_history(
+        &mut history_client,
+        &temperature,
+        &start,
+        &end,
+        1.0,
+        UA_NS0ID_AGGREGATEFUNCTION_TIMEAVERAGE,
+    )?;
+    history_client.disconnect();
+
+    assert!(
+        values.len() > 1000,
+        "聚合读取应跟随 continuation point，实际只有 {} 个桶",
+        values.len()
+    );
+    for value in &values {
+        let value = value
+            .value()
+            .and_then(|variant| variant.to_scalar::<ua::Double>())
+            .map(|value| value.value())
+            .context("聚合分页结果不是 Double")?;
+        assert!((value - 25.0).abs() < f64::EPSILON);
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn history_read_at_time_returns_nearest_value() -> Result<()> {
     let port = free_port()?;
     let (endpoint, _server) = TestServer::start(port, POINTS)?;

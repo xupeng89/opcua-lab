@@ -3,7 +3,8 @@
 //! 高层 `open62541-rs` 没有 History API，这里做最小封装：
 //! - `read_raw_history()` 使用 `UA_Client_HistoryRead_raw` 自动跟随 continuation point；
 //! - `read_processed_average_history()` / `read_processed_history()` 手工构造
-//!   `UA_HistoryReadRequest`，请求 Average/Minimum/Maximum/TimeAverage/Count 聚合；
+//!   `UA_HistoryReadRequest`，请求 Average/Minimum/Maximum/TimeAverage/Count 聚合，
+//!   并自动跟随 continuation point；
 //! - `read_at_time_history()` 请求指定时间点最近的历史值。
 //!
 //! 两者都在调用返回前把 `UA_DataValue` 深拷贝到 Rust Vec。
@@ -101,6 +102,41 @@ pub fn read_processed_history(
         bail!("processing_interval_ms 必须是正的有限数");
     }
 
+    let mut values = Vec::new();
+    let mut continuation = None;
+    // 服务端每次最多返回 1000 个桶；这里跟随 continuation point，避免静默截断。
+    for _ in 0..1024 {
+        let (page, status, next) = request_processed_page(
+            client,
+            node_id,
+            start,
+            end,
+            processing_interval_ms,
+            aggregate_id,
+            continuation.as_deref(),
+        )?;
+        if !status.is_good() {
+            bail!("HistoryRead Processed 失败: {status:?}");
+        }
+        values.extend(page);
+        let Some(next) = next else {
+            return Ok(values);
+        };
+        continuation = Some(next);
+    }
+    bail!("HistoryRead Processed 分页次数超过上限")
+}
+
+/// 请求一页聚合结果；返回本页值、节点状态和下一页 continuation point。
+fn request_processed_page(
+    client: &mut Client,
+    node_id: &ua::NodeId,
+    start: &ua::DateTime,
+    end: &ua::DateTime,
+    processing_interval_ms: f64,
+    aggregate_id: u32,
+    continuation: Option<&[u8]>,
+) -> Result<(Vec<ua::DataValue>, ua::StatusCode, Option<Vec<u8>>)> {
     let mut aggregate_type = ua::NodeId::numeric(0, aggregate_id).into_raw();
     let mut details = UA_ReadProcessedDetails {
         startTime: start.clone().into_raw(),
@@ -114,6 +150,9 @@ pub fn read_processed_history(
         nodeId: node_id.clone().into_raw(),
         ..UA_HistoryReadValueId::default()
     };
+    if let Some(bytes) = continuation {
+        node.continuationPoint = ua::ByteString::new(bytes).into_raw();
+    }
 
     let mut extension = UA_ExtensionObject {
         encoding: UA_ExtensionObjectEncoding::UA_EXTENSIONOBJECT_DECODED,
@@ -140,6 +179,7 @@ pub fn read_processed_history(
     let service_status = ua::StatusCode::from_raw(response.responseHeader.serviceResult);
     let mut collector = Collector::default();
     let mut result_status = service_status.clone();
+    let mut next = None;
 
     if service_status.is_good() {
         if response.resultsSize == 0 || response.results.is_null() {
@@ -151,6 +191,11 @@ pub fn read_processed_history(
             if result_status.is_good() {
                 // SAFETY: `historyData` 是响应持有的 ExtensionObject，清理前有效。
                 unsafe { append_history_data(&result.historyData, &mut collector) };
+                if let Some(bytes) = ua::ByteString::raw_ref(&result.continuationPoint).as_bytes()
+                    && !bytes.is_empty()
+                {
+                    next = Some(bytes.to_vec());
+                }
             }
         }
     }
@@ -162,12 +207,11 @@ pub fn read_processed_history(
         open62541_sys::UA_NodeId_clear(&mut aggregate_type);
     }
 
-    if !result_status.is_good() {
-        bail!("HistoryRead Processed 失败: {result_status:?}");
+    if !service_status.is_good() {
+        bail!("HistoryRead Processed 服务失败: {service_status:?}");
     }
-    Ok(collector.values)
+    Ok((collector.values, result_status, next))
 }
-
 /// 读取指定时刻的历史值；每个请求时间返回最近一个不晚于该时刻的样本。
 ///
 /// 找不到样本的时间点返回 `BadNoData` 的 `DataValue`，结果数组长度与 `times` 一致。
