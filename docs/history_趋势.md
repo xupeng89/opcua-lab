@@ -10,7 +10,7 @@
 - 每个点位默认保留最近 1024 条，可通过 `[history].capacity` 调整；
 - 可按 `[history].retention_secs` 按时间淘汰样本；省略时只受容量限制；
 - 每次读取最多返回 1000 条，超过时通过 continuation point 分页；
-- 已实现 `readRaw`、`readProcessed`（Average/Minimum/Maximum）与 `readAtTime`；修改历史、事件历史仍未实现；
+- 已实现 `readRaw`、`readProcessed`（Average/Minimum/Maximum/TimeAverage/Count）与 `readAtTime`；修改历史、事件历史仍未实现；
 - HistoryRead 复用点位 `read_roles`：配置了 `security.users` 时按会话角色校验，未登录会话拒绝读取。
 
 ## 实现位置
@@ -21,7 +21,7 @@
   - `install()`：把 `UA_HistoryDatabase { readRaw, readProcessed, readAtTime, clear, context }` 写入 `UA_ServerConfig`；
   - `read_raw`：在 open62541 服务线程内同步读取内存，填充 `UA_HistoryData`；
   - `read_page`：按 offset 返回一页，并把下一页 offset 编码进 continuation point；
-  - `read_processed`：按 `processingInterval` 分桶，返回 Average/Minimum/Maximum 聚合值，空桶跳过；
+  - `read_processed`：按 `processingInterval` 分桶，返回 Average/Minimum/Maximum/TimeAverage/Count 聚合值，空桶跳过；
   - `read_at_time`：按请求时间返回最近一个不晚于该时刻的样本，缺失时间点返回 `BadNoData`；
   - `latest_at_or_before` / `aggregate`：在锁内完成按时点查找和分桶计算，最多 1000 个结果。
 - `crates/comm-opcua/src/data_source.rs`
@@ -38,7 +38,7 @@
 - `crates/comm-opcua/src/client/history.rs`
   - `read_raw_history()`：调用 `UA_Client_HistoryRead_raw`，回调内深拷贝 `UA_DataValue`；
   - `read_processed_average_history()`：手工构造 `UA_ReadProcessedDetails` + `UA_HistoryReadRequest`，请求 Average 聚合；
-  - `read_processed_history()`：按 AggregateFunction 节点 ID 请求 Average/Minimum/Maximum；
+  - `read_processed_history()`：按 AggregateFunction 节点 ID 请求 Average/Minimum/Maximum/TimeAverage/Count；
   - `read_at_time_history()`：按请求时间列表读取最近样本。
 
 ## 线程与锁
@@ -69,6 +69,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 - SIGTERM 优雅退出后重启，从 SQLite 恢复最后写入的 51/52/53；
 - 写入 1/2/3/4 后请求 Average，120 秒桶返回平均值 2.5；
 - 同一批数据请求 Minimum/Maximum，分别返回 1.0/4.0；
+- 同一批数据请求 Count 和 TimeAverage，Count 返回 4，TimeAverage 接近最后保持值 4.0；
 - `readAtTime` 请求写入后的时间返回 63，早于首条样本的时间返回 `BadNoData`。
 
 ## 配置
@@ -97,4 +98,4 @@ capacity = 1024
 
 1. 调整 SQLite 批大小/检查点策略，并评估大批量下的写入延迟。
 2. 压测 p99 回调耗时、并发读写、停服回调；
-3. 聚合读取目前只有 Average/Minimum/Maximum，后续按需求补 TimeAverage/Count 和聚合配置项。
+3. 聚合结果统一按 `Double` 返回，Count 尚未使用规范要求的 `UInt32`；聚合配置项和 continuation point 尚未实现。

@@ -3,7 +3,7 @@
 //! 高层 `open62541-rs` 没有 History API，这里做最小封装：
 //! - `read_raw_history()` 使用 `UA_Client_HistoryRead_raw` 自动跟随 continuation point；
 //! - `read_processed_average_history()` / `read_processed_history()` 手工构造
-//!   `UA_HistoryReadRequest`，请求 Average/Minimum/Maximum 聚合；
+//!   `UA_HistoryReadRequest`，请求 Average/Minimum/Maximum/TimeAverage/Count 聚合；
 //! - `read_at_time_history()` 请求指定时间点最近的历史值。
 //!
 //! 两者都在调用返回前把 `UA_DataValue` 深拷贝到 Rust Vec。
@@ -69,8 +69,8 @@ pub fn read_raw_history(
 /// 读取指定节点按固定区间计算的 Average 聚合值。
 ///
 /// `processing_interval_ms` 是 OPC UA `processingInterval`，单位毫秒，必须大于 0。
-/// 当前服务端支持 Average / Minimum / Maximum；其他 aggregateType 返回
-/// `BadAggregateNotSupported`。
+/// 当前服务端支持 Average / Minimum / Maximum / TimeAverage / Count；其他
+/// aggregateType 返回 `BadAggregateNotSupported`。
 pub fn read_processed_average_history(
     client: &mut Client,
     node_id: &ua::NodeId,

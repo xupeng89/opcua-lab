@@ -14,7 +14,10 @@ use common::{
     wait_connectable_with,
 };
 use open62541::{Client, ua};
-use open62541_sys::{UA_NS0ID_AGGREGATEFUNCTION_MAXIMUM, UA_NS0ID_AGGREGATEFUNCTION_MINIMUM};
+use open62541_sys::{
+    UA_NS0ID_AGGREGATEFUNCTION_COUNT, UA_NS0ID_AGGREGATEFUNCTION_MAXIMUM,
+    UA_NS0ID_AGGREGATEFUNCTION_MINIMUM, UA_NS0ID_AGGREGATEFUNCTION_TIMEAVERAGE,
+};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const NAMESPACE_URI: &str = "urn:dtsp:opcua:lab";
@@ -229,7 +232,7 @@ async fn history_read_processed_average() -> Result<()> {
 }
 
 #[tokio::test]
-async fn history_read_processed_minimum_maximum() -> Result<()> {
+async fn history_read_processed_aggregates() -> Result<()> {
     let port = free_port()?;
     let (endpoint, _server) = TestServer::start(port, POINTS)?;
     let client = wait_connectable(&endpoint).await?;
@@ -263,6 +266,22 @@ async fn history_read_processed_minimum_maximum() -> Result<()> {
         120_000.0,
         UA_NS0ID_AGGREGATEFUNCTION_MAXIMUM,
     )?;
+    let count = read_processed_history(
+        &mut history_client,
+        &temperature,
+        &start,
+        &end,
+        120_000.0,
+        UA_NS0ID_AGGREGATEFUNCTION_COUNT,
+    )?;
+    let time_average = read_processed_history(
+        &mut history_client,
+        &temperature,
+        &start,
+        &end,
+        120_000.0,
+        UA_NS0ID_AGGREGATEFUNCTION_TIMEAVERAGE,
+    )?;
     history_client.disconnect();
 
     let scalar = |values: &[ua::DataValue]| -> Result<f64> {
@@ -275,6 +294,12 @@ async fn history_read_processed_minimum_maximum() -> Result<()> {
     };
     assert!((scalar(&minimum)? - 1.0).abs() < f64::EPSILON);
     assert!((scalar(&maximum)? - 4.0).abs() < f64::EPSILON);
+    assert!((scalar(&count)? - 4.0).abs() < f64::EPSILON);
+    let average = scalar(&time_average)?;
+    assert!(
+        (3.9..=4.0).contains(&average),
+        "TimeAverage 应接近最后保持值 4.0，实际 {average}"
+    );
 
     Ok(())
 }

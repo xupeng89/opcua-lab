@@ -11,9 +11,10 @@ use open62541::{DataType as _, Server, ua};
 use open62541_sys::{
     UA_Array_new, UA_DataValue, UA_HistoryData, UA_HistoryDatabase, UA_HistoryReadResponse,
     UA_HistoryReadResult, UA_HistoryReadValueId, UA_NS0ID_AGGREGATEFUNCTION_AVERAGE,
-    UA_NS0ID_AGGREGATEFUNCTION_MAXIMUM, UA_NS0ID_AGGREGATEFUNCTION_MINIMUM, UA_ReadAtTimeDetails,
-    UA_ReadProcessedDetails, UA_ReadRawModifiedDetails, UA_RequestHeader, UA_Server, UA_TYPES,
-    UA_TYPES_DATAVALUE, UA_TimestampsToReturn,
+    UA_NS0ID_AGGREGATEFUNCTION_COUNT, UA_NS0ID_AGGREGATEFUNCTION_MAXIMUM,
+    UA_NS0ID_AGGREGATEFUNCTION_MINIMUM, UA_NS0ID_AGGREGATEFUNCTION_TIMEAVERAGE,
+    UA_ReadAtTimeDetails, UA_ReadProcessedDetails, UA_ReadRawModifiedDetails, UA_RequestHeader,
+    UA_Server, UA_TYPES, UA_TYPES_DATAVALUE, UA_TimestampsToReturn,
 };
 use rusqlite::{Connection, params};
 use std::{
@@ -57,6 +58,8 @@ pub(crate) enum AggregateKind {
     Average,
     Minimum,
     Maximum,
+    TimeAverage,
+    Count,
 }
 
 #[derive(Debug, Clone)]
@@ -541,26 +544,71 @@ impl HistoryStore {
             let mut minimum = f64::INFINITY;
             let mut maximum = f64::NEG_INFINITY;
             let mut count = 0usize;
+            let mut total = 0usize;
             let mut quality = PointQuality::Good;
+            // TimeAverage 用上一个桶末尾的样本作为桶起点的保持值。
+            let mut current = if matches!(kind, AggregateKind::TimeAverage) {
+                samples
+                    .iter()
+                    .rev()
+                    .find(|sample| {
+                        sample.timestamp_ns <= bucket_start
+                            && numeric_value(&sample.value).is_some()
+                    })
+                    .and_then(|sample| numeric_value(&sample.value))
+            } else {
+                None
+            };
+            let mut segment_start = bucket_start;
+            let mut weighted_sum = 0.0;
+            let mut weighted_ns = 0i128;
             for sample in samples.iter().filter(|sample| {
                 sample.timestamp_ns >= bucket_start
                     && (sample.timestamp_ns < bucket_end
                         || (is_last && sample.timestamp_ns <= end_ns))
             }) {
+                total += 1;
                 quality = worse_quality(quality, sample.quality);
                 if let Some(value) = numeric_value(&sample.value) {
+                    if matches!(kind, AggregateKind::TimeAverage) {
+                        if let Some(previous) = current {
+                            let width = sample.timestamp_ns - segment_start;
+                            if width > 0 {
+                                weighted_sum += previous * width as f64;
+                                weighted_ns += width;
+                            }
+                        }
+                        current = Some(value);
+                        segment_start = sample.timestamp_ns;
+                    }
                     sum += value;
                     minimum = minimum.min(value);
                     maximum = maximum.max(value);
                     count += 1;
                 }
             }
-            if count > 0 {
-                let value = match kind {
-                    AggregateKind::Average => sum / count as f64,
-                    AggregateKind::Minimum => minimum,
-                    AggregateKind::Maximum => maximum,
-                };
+            if matches!(kind, AggregateKind::TimeAverage)
+                && let Some(previous) = current
+            {
+                let segment_end = bucket_end.min(end_ns);
+                let width = segment_end - segment_start;
+                if width > 0 {
+                    weighted_sum += previous * width as f64;
+                    weighted_ns += width;
+                }
+            }
+            let value = match kind {
+                AggregateKind::Count if total > 0 => Some(total as f64),
+                AggregateKind::Average if count > 0 => Some(sum / count as f64),
+                AggregateKind::Minimum if count > 0 => Some(minimum),
+                AggregateKind::Maximum if count > 0 => Some(maximum),
+                AggregateKind::TimeAverage if weighted_ns > 0 => {
+                    Some(weighted_sum / weighted_ns as f64)
+                }
+                AggregateKind::TimeAverage if count > 0 => Some(sum / count as f64),
+                _ => None,
+            };
+            if let Some(value) = value {
                 result.push(HistorySample {
                     timestamp_ns: bucket_start,
                     value: PointValue::Double(value),
@@ -1045,6 +1093,10 @@ unsafe extern "C" fn read_processed(
             AggregateKind::Minimum
         } else if aggregate_id == UA_NS0ID_AGGREGATEFUNCTION_MAXIMUM {
             AggregateKind::Maximum
+        } else if aggregate_id == UA_NS0ID_AGGREGATEFUNCTION_TIMEAVERAGE {
+            AggregateKind::TimeAverage
+        } else if aggregate_id == UA_NS0ID_AGGREGATEFUNCTION_COUNT {
+            AggregateKind::Count
         } else {
             result.statusCode = open62541_sys::UA_STATUSCODE_BADAGGREGATENOTSUPPORTED;
             continue;
@@ -1460,6 +1512,21 @@ mod tests {
         );
         assert_eq!(maximum[0].value, PointValue::Double(2.0));
         assert_eq!(maximum[1].value, PointValue::Double(4.0));
+
+        let time_average = store.aggregate(
+            "Temperature",
+            start,
+            end,
+            100_000_000,
+            AggregateKind::TimeAverage,
+        );
+        assert_eq!(time_average.len(), 2);
+        assert_eq!(time_average[0].value, PointValue::Double(1.9));
+        assert_eq!(time_average[1].value, PointValue::Double(3.9));
+
+        let count = store.aggregate("Temperature", start, end, 100_000_000, AggregateKind::Count);
+        assert_eq!(count[0].value, PointValue::Double(2.0));
+        assert_eq!(count[1].value, PointValue::Double(2.0));
     }
 
     #[test]
