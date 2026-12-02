@@ -11,6 +11,7 @@
 //! - `read_modified_history()` 请求修改历史；
 //! - `read_event_history()` 请求事件历史（标准 BaseEventType 字段）；
 //!   `read_event_history_with_filter()` 支持 `whereClause` 过滤；
+//! - `delete_event_history()` 按 EventId 删除事件历史；
 //! - `update_history_data()` / `delete_raw_modified_history()` 提交 HistoryUpdate。
 //!
 //! 两者都在调用返回前把 `UA_DataValue` 深拷贝到 Rust Vec。
@@ -18,19 +19,21 @@
 use anyhow::{Result, bail};
 use open62541::{Client, DataType as _, ua};
 use open62541_sys::{
-    UA_Array_new, UA_Boolean, UA_Client, UA_Client_HistoryRead_raw, UA_Client_Service_historyRead,
-    UA_Client_Service_historyUpdate, UA_DataValue, UA_DeleteRawModifiedDetails,
+    UA_Array_new, UA_Boolean, UA_ByteString, UA_Client, UA_Client_HistoryRead_raw,
+    UA_Client_Service_historyRead, UA_Client_Service_historyUpdate, UA_DataValue,
+    UA_DeleteEventDetails, UA_DeleteEventDetails_clear, UA_DeleteRawModifiedDetails,
     UA_DeleteRawModifiedDetails_clear, UA_ExtensionObject, UA_ExtensionObjectEncoding,
     UA_HistoryData, UA_HistoryEvent, UA_HistoryModifiedData, UA_HistoryReadRequest,
     UA_HistoryReadResponse_clear, UA_HistoryReadValueId, UA_HistoryReadValueId_clear,
     UA_HistoryUpdateRequest, UA_HistoryUpdateResponse_clear, UA_HistoryUpdateType,
     UA_NS0ID_AGGREGATEFUNCTION_AVERAGE, UA_PerformUpdateType, UA_ReadAtTimeDetails,
     UA_ReadEventDetails, UA_ReadEventDetails_clear, UA_ReadProcessedDetails,
-    UA_ReadRawModifiedDetails, UA_String, UA_TYPES, UA_TYPES_DATAVALUE,
-    UA_TYPES_DELETERAWMODIFIEDDETAILS, UA_TYPES_HISTORYDATA, UA_TYPES_HISTORYEVENT,
-    UA_TYPES_HISTORYMODIFIEDDATA, UA_TYPES_READATTIMEDETAILS, UA_TYPES_READEVENTDETAILS,
-    UA_TYPES_READPROCESSEDDETAILS, UA_TYPES_READRAWMODIFIEDDETAILS, UA_TYPES_UPDATEDATADETAILS,
-    UA_TimestampsToReturn, UA_UpdateDataDetails, UA_UpdateDataDetails_clear,
+    UA_ReadRawModifiedDetails, UA_String, UA_TYPES, UA_TYPES_BYTESTRING, UA_TYPES_DATAVALUE,
+    UA_TYPES_DELETEEVENTDETAILS, UA_TYPES_DELETERAWMODIFIEDDETAILS, UA_TYPES_HISTORYDATA,
+    UA_TYPES_HISTORYEVENT, UA_TYPES_HISTORYMODIFIEDDATA, UA_TYPES_READATTIMEDETAILS,
+    UA_TYPES_READEVENTDETAILS, UA_TYPES_READPROCESSEDDETAILS, UA_TYPES_READRAWMODIFIEDDETAILS,
+    UA_TYPES_UPDATEDATADETAILS, UA_TimestampsToReturn, UA_UpdateDataDetails,
+    UA_UpdateDataDetails_clear,
 };
 use std::{ffi::c_void, ptr};
 
@@ -485,6 +488,87 @@ pub fn delete_raw_modified_history(
         bail!("HistoryUpdate DeleteRawModified 失败: {result_status:?}");
     }
     Ok(result_status)
+}
+
+/// 按 EventId 删除事件历史；返回每个 EventId 的操作状态。
+///
+/// EventId 使用 [`EventNotification::event_id_bytes`]；未知 ID 返回 `BadEventIdUnknown`。
+pub fn delete_event_history(
+    client: &mut Client,
+    node_id: &ua::NodeId,
+    event_ids: &[&[u8]],
+) -> Result<Vec<ua::StatusCode>> {
+    if event_ids.is_empty() {
+        bail!("delete_event_history 至少需要一个 EventId");
+    }
+    // SAFETY: 数组由 UA_Array_new 分配，随后交给 details，由 clear 统一释放。
+    let raw_ids = unsafe { UA_Array_new(event_ids.len(), &UA_TYPES[UA_TYPES_BYTESTRING as usize]) }
+        .cast::<UA_ByteString>();
+    if raw_ids.is_null() {
+        bail!("分配 DeleteEvents EventId 数组失败");
+    }
+    for (index, id) in event_ids.iter().enumerate() {
+        // SAFETY: `raw_ids` 有 `event_ids.len()` 个槽位，逐个移交所有权。
+        unsafe { ptr::write(raw_ids.add(index), ua::ByteString::new(id).into_raw()) };
+    }
+
+    let mut details = UA_DeleteEventDetails {
+        nodeId: node_id.clone().into_raw(),
+        eventIdsSize: event_ids.len(),
+        eventIds: raw_ids,
+    };
+    let mut extension = UA_ExtensionObject {
+        encoding: UA_ExtensionObjectEncoding::UA_EXTENSIONOBJECT_DECODED,
+        ..UA_ExtensionObject::default()
+    };
+    // SAFETY: type/data 指向调用期间存活的栈对象，C 侧只编码请求，不接管所有权。
+    unsafe {
+        let decoded = extension.content.decoded.as_mut();
+        decoded.type_ = &UA_TYPES[UA_TYPES_DELETEEVENTDETAILS as usize];
+        decoded.data = ptr::from_mut(&mut details).cast::<c_void>();
+    }
+    let request = UA_HistoryUpdateRequest {
+        historyUpdateDetailsSize: 1,
+        historyUpdateDetails: ptr::from_mut(&mut extension),
+        ..UA_HistoryUpdateRequest::default()
+    };
+
+    // SAFETY: request 指向的 details/extension 在调用期间存活；response 由本函数清理。
+    let mut response = unsafe { UA_Client_Service_historyUpdate(client.as_mut_ptr(), request) };
+    let service_status = ua::StatusCode::from_raw(response.responseHeader.serviceResult);
+    let mut result_status = service_status.clone();
+    let mut statuses = Vec::new();
+    if service_status.is_good() {
+        if response.resultsSize == 0 || response.results.is_null() {
+            result_status = ua::StatusCode::from_raw(open62541_sys::UA_STATUSCODE_BADNODATA);
+        } else {
+            // SAFETY: 响应有 `resultsSize` 个结果，当前只读第一个。
+            let result = unsafe { &*response.results };
+            result_status = ua::StatusCode::from_raw(result.statusCode);
+            if result.operationResultsSize > 0 && !result.operationResults.is_null() {
+                for index in 0..result.operationResultsSize {
+                    // SAFETY: `operationResults` 指向 `operationResultsSize` 个状态码。
+                    statuses.push(ua::StatusCode::from_raw(unsafe {
+                        *result.operationResults.add(index)
+                    }));
+                }
+            }
+        }
+    }
+
+    // SAFETY: response/details 都由本函数拥有，只清理一次；extension 指向栈上 details。
+    unsafe {
+        UA_HistoryUpdateResponse_clear(&mut response);
+        UA_DeleteEventDetails_clear(&mut details);
+    }
+
+    if !service_status.is_good() {
+        bail!("HistoryUpdate DeleteEvents 服务失败: {service_status:?}");
+    }
+    if !result_status.is_good() {
+        bail!("HistoryUpdate DeleteEvents 失败: {result_status:?}");
+    }
+    Ok(statuses)
 }
 
 /// 读取事件源的标准 BaseEventType 历史事件。

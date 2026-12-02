@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use comm_core::{PointQuality, PointState, PointValue};
 use open62541::{DataType as _, Server, ua};
 use open62541_sys::{
-    UA_Array_delete, UA_Array_new, UA_ContentFilterElement, UA_DataValue,
+    UA_Array_delete, UA_Array_new, UA_ContentFilterElement, UA_DataValue, UA_DeleteEventDetails,
     UA_DeleteRawModifiedDetails, UA_EventFilter, UA_ExtensionObject, UA_ExtensionObjectEncoding,
     UA_FilterOperator, UA_HistoryData, UA_HistoryDatabase, UA_HistoryEvent,
     UA_HistoryEventFieldList, UA_HistoryModifiedData, UA_HistoryReadResponse, UA_HistoryReadResult,
@@ -195,6 +195,11 @@ enum HistoryCommand {
         start_ns: i128,
         end_ns: i128,
     },
+    /// 按事件时间戳（即 EventId）删除事件。
+    DeleteEvents {
+        source: String,
+        timestamps_ns: Vec<i128>,
+    },
 }
 
 /// 有界写队列。与 mpsc 的 `try_send` 不同，满时淘汰最旧样本，保留最新趋势。
@@ -344,6 +349,13 @@ impl HistoryWriter {
             point_id: point_id.to_owned(),
             start_ns,
             end_ns,
+        });
+    }
+
+    fn send_delete_events(&self, source: &str, timestamps_ns: Vec<i128>) {
+        self.send_command(HistoryCommand::DeleteEvents {
+            source: source.to_owned(),
+            timestamps_ns,
         });
     }
 
@@ -935,6 +947,28 @@ impl HistoryStore {
         open62541_sys::UA_STATUSCODE_GOOD
     }
 
+    /// 按时间戳（EventId）删除事件源的事件；返回实际删除的时间戳集合。
+    fn delete_events(&self, source: &str, timestamps_ns: &[i128]) -> HashSet<i128> {
+        let wanted: HashSet<i128> = timestamps_ns.iter().copied().collect();
+        let mut removed = HashSet::new();
+        let mut events = self.events.lock().unwrap_or_else(|err| err.into_inner());
+        events.retain(|event| {
+            if event.source == source && wanted.contains(&event.time_ns) {
+                removed.insert(event.time_ns);
+                false
+            } else {
+                true
+            }
+        });
+        drop(events);
+        if !removed.is_empty()
+            && let Some(writer) = &self.writer
+        {
+            writer.send_delete_events(source, removed.iter().copied().collect());
+        }
+        removed
+    }
+
     fn modification(&self, point_id: &str, timestamp_ns: i128) -> Option<HistoryModification> {
         self.modifications
             .lock()
@@ -944,7 +978,7 @@ impl HistoryStore {
     }
 
     /// 分页读取：`offset` 是本页之前已返回的样本数。
-    /// 记录一条内部事件；历史关闭时忽略。事件历史只保存在内存，不落 SQLite。
+    /// 记录一条内部事件；历史关闭时忽略。配置 SQLite 时通过写队列落盘。
     pub(crate) fn record_event(&self, source: &str, severity: u16, message: &str) {
         if !self.enabled {
             return;
@@ -1798,6 +1832,18 @@ fn write_batch(
                     params![point_id, to_sqlite_ns(*start_ns), to_sqlite_ns(*end_ns)],
                 )?;
             }
+            HistoryCommand::DeleteEvents {
+                source,
+                timestamps_ns,
+            } => {
+                for timestamp_ns in timestamps_ns {
+                    transaction.execute(
+                        "DELETE FROM history_events
+                         WHERE source = ?1 AND timestamp_ns = ?2",
+                        params![source, to_sqlite_ns(*timestamp_ns)],
+                    )?;
+                }
+            }
         }
     }
     transaction.commit()?;
@@ -1960,6 +2006,7 @@ pub(crate) fn install(server: &Server, store: &Arc<HistoryStore>, require_auth: 
         readAtTime: Some(read_at_time),
         updateData: Some(update_data),
         deleteRawModified: Some(delete_raw_modified),
+        deleteEvent: Some(delete_event),
         ..UA_HistoryDatabase::default()
     };
 
@@ -2409,6 +2456,80 @@ unsafe extern "C" fn delete_raw_modified(
     result.statusCode = store_delete_range(context.store.as_ref(), &point_id, start_ns, end_ns);
 }
 
+/// DeleteEvents：按 EventId（即事件时间戳的 16 字节大端编码）删除事件。
+/// 每个 EventId 单独返回操作状态；未知或格式非法的 ID 返回 `BadEventIdUnknown`。
+unsafe extern "C" fn delete_event(
+    _server: *mut UA_Server,
+    context: *mut c_void,
+    _session_id: *const open62541_sys::UA_NodeId,
+    session_context: *mut c_void,
+    _request_header: *const UA_RequestHeader,
+    details: *const UA_DeleteEventDetails,
+    result: *mut UA_HistoryUpdateResult,
+) {
+    if context.is_null() || details.is_null() || result.is_null() {
+        return;
+    }
+    // SAFETY: 参数由 open62541 在调用期间保证有效；上下文由 `install()` 持有。
+    let context = unsafe { &*context.cast::<HistoryContext>() };
+    let details = unsafe { &*details };
+    let result = unsafe { &mut *result };
+
+    if context.require_auth
+        && !Authorization::history_update_allowed(
+            session_context,
+            ua::NodeId::raw_ref(&details.nodeId),
+        )
+    {
+        result.statusCode = open62541_sys::UA_STATUSCODE_BADUSERACCESSDENIED;
+        return;
+    }
+
+    let Some(source) = node_id_string(&details.nodeId) else {
+        result.statusCode = open62541_sys::UA_STATUSCODE_BADNODEIDUNKNOWN;
+        return;
+    };
+    if details.eventIdsSize == 0 || details.eventIds.is_null() {
+        result.statusCode = open62541_sys::UA_STATUSCODE_BADNOTHINGTODO;
+        return;
+    }
+
+    // SAFETY: eventIds 按 eventIdsSize 指向有效数组。
+    let ids = unsafe { std::slice::from_raw_parts(details.eventIds, details.eventIdsSize) };
+    let timestamps: Vec<Option<i128>> = ids
+        .iter()
+        .map(|id| {
+            // SAFETY: id 来自调用期间有效的请求。
+            let bytes = ua::ByteString::raw_ref(id).as_bytes()?;
+            let bytes: [u8; 16] = bytes.try_into().ok()?;
+            Some(i128::from_be_bytes(bytes))
+        })
+        .collect();
+    let wanted: Vec<i128> = timestamps.iter().flatten().copied().collect();
+    let removed = context.store.delete_events(&source, &wanted);
+
+    // SAFETY: 状态码数组由 UA_Array_new 分配，响应清理时释放。
+    let statuses = unsafe {
+        UA_Array_new(ids.len(), &UA_TYPES[UA_TYPES_STATUSCODE as usize])
+            .cast::<open62541_sys::UA_StatusCode>()
+    };
+    if statuses.is_null() {
+        result.statusCode = open62541_sys::UA_STATUSCODE_BADOUTOFMEMORY;
+        return;
+    }
+    for (index, timestamp) in timestamps.iter().enumerate() {
+        let status = match timestamp {
+            Some(timestamp) if removed.contains(timestamp) => open62541_sys::UA_STATUSCODE_GOOD,
+            _ => open62541_sys::UA_STATUSCODE_BADEVENTIDUNKNOWN,
+        };
+        // SAFETY: statuses 有 ids.len() 个槽位。
+        unsafe { ptr::write(statuses.add(index), status) };
+    }
+    result.operationResultsSize = ids.len();
+    result.operationResults = statuses;
+    result.statusCode = open62541_sys::UA_STATUSCODE_GOOD;
+}
+
 #[allow(clippy::too_many_arguments)]
 fn store_apply_update(
     store: &HistoryStore,
@@ -2810,10 +2931,7 @@ unsafe fn event_filter_value(operand: &UA_ExtensionObject) -> Option<EventFilter
     None
 }
 
-unsafe fn extension_decoded<T>(
-    operand: &UA_ExtensionObject,
-    type_index: u32,
-) -> Option<&T> {
+unsafe fn extension_decoded<T>(operand: &UA_ExtensionObject, type_index: u32) -> Option<&T> {
     if operand.encoding != UA_ExtensionObjectEncoding::UA_EXTENSIONOBJECT_DECODED
         && operand.encoding != UA_ExtensionObjectEncoding::UA_EXTENSIONOBJECT_DECODED_NODELETE
     {

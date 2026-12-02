@@ -19,6 +19,8 @@ use crate::common::conversion::{ua_datetime_to_systemtime, variant_to_string};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventNotification {
     pub event_id: String,
+    /// 原始 EventId 字节；DeleteEvents 等按 ID 操作时使用。
+    pub event_id_bytes: Vec<u8>,
     pub event_type: String,
     pub source_name: String,
     pub severity: u16,
@@ -135,6 +137,10 @@ fn localized_text(value: &ua::Variant) -> Option<String> {
 pub(crate) fn parse_event(fields: &[ua::Variant]) -> EventNotification {
     let field = |index: usize| fields.get(index);
     let event_id = field(0).map(variant_to_string).unwrap_or_default();
+    let event_id_bytes = field(0)
+        .and_then(|value| value.to_scalar::<ua::ByteString>())
+        .map(|bytes| bytes.as_bytes().unwrap_or_default().to_vec())
+        .unwrap_or_default();
     let event_type = field(1).map(variant_to_string).unwrap_or_default();
     let source_name = field(2)
         .and_then(localized_text)
@@ -154,6 +160,7 @@ pub(crate) fn parse_event(fields: &[ua::Variant]) -> EventNotification {
 
     EventNotification {
         event_id,
+        event_id_bytes,
         event_type,
         source_name,
         severity,

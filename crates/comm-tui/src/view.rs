@@ -1357,6 +1357,7 @@ mod tests {
         let mut app = App::new();
         app.push_event(comm_opcua::client_api::EventNotification {
             event_id: "event-1".into(),
+            event_id_bytes: Vec::new(),
             event_type: "BaseEventType".into(),
             source_name: "Process".into(),
             severity: 600,

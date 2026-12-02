@@ -5,8 +5,9 @@ mod common;
 use anyhow::{Context, Result};
 use comm_opcua::{
     client_api::{
-        EventOptions, EventSession, connect_sync, discover_event_sources, event_history_filter,
-        read_event_history, read_event_history_with_filter, resolve_namespace, write_typed_value,
+        EventOptions, EventSession, connect_sync, delete_event_history, discover_event_sources,
+        event_history_filter, read_event_history, read_event_history_with_filter,
+        resolve_namespace, write_typed_value,
     },
     security::SecuritySettings,
 };
@@ -233,6 +234,79 @@ async fn event_history_honors_severity_where_clause() -> Result<()> {
     )?;
     assert!(none.is_empty(), "severity >= 950 不应返回事件");
     history.disconnect();
+    Ok(())
+}
+
+#[tokio::test]
+async fn event_history_delete_event_removes_only_target() -> Result<()> {
+    let port = free_port()?;
+    let (endpoint, mut server) = TestServer::start(port, POINTS)?;
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, NAMESPACE_URI).await?;
+    let process = ua::NodeId::string(ns, "Process");
+    let temperature = ua::NodeId::string(ns, "Temperature");
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let _events = EventSession::start(&client, &process, tx, EventOptions::default()).await?;
+    write_typed_value(&client, &temperature, "35").await?;
+    assert_eq!(wait_event(&mut rx).await?.severity, 600);
+    write_typed_value(&client, &temperature, "55").await?;
+    assert_eq!(wait_event(&mut rx).await?.severity, 900);
+    disconnect(client).await;
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .context("系统时间早于 Unix epoch")?
+        .as_nanos();
+    let start = ua::DateTime::try_from_unix_timestamp_nanos(i128::try_from(now)? - 60_000_000_000)?;
+    let end = ua::DateTime::try_from_unix_timestamp_nanos(i128::try_from(now)? + 60_000_000_000)?;
+    let mut history = connect_sync(&endpoint, &SecuritySettings::default())?;
+    let events = read_event_history(&mut history, &process, &start, &end, 1)?;
+    assert_eq!(events.len(), 2);
+    let critical = events
+        .iter()
+        .find(|event| event.severity == 900)
+        .context("缺少 severity 900 事件")?;
+    assert_eq!(critical.event_id_bytes.len(), 16, "EventId 应为 16 字节");
+
+    // 同时提交一个未知 ID：目标删除成功，未知 ID 返回 BadEventIdUnknown。
+    let unknown = [0u8; 16];
+    let statuses = delete_event_history(
+        &mut history,
+        &process,
+        &[&critical.event_id_bytes, &unknown],
+    )?;
+    assert_eq!(statuses.len(), 2);
+    assert!(statuses[0].is_good(), "目标事件应删除成功: {statuses:?}");
+    assert!(!statuses[1].is_good(), "未知 EventId 应失败: {statuses:?}");
+
+    let remaining = read_event_history(&mut history, &process, &start, &end, 0)?;
+    assert_eq!(
+        remaining
+            .iter()
+            .map(|event| event.severity)
+            .collect::<Vec<_>>(),
+        vec![600],
+        "只应删除目标事件"
+    );
+    history.disconnect();
+
+    // 删除随 SQLite 持久化：优雅重启后 900 事件不恢复。
+    server.stop_gracefully()?;
+    server.restart()?;
+    let probe = wait_connectable(&endpoint).await?;
+    disconnect(probe).await;
+    let mut history = connect_sync(&endpoint, &SecuritySettings::default())?;
+    let persisted = read_event_history(&mut history, &process, &start, &end, 0)?;
+    history.disconnect();
+    assert_eq!(
+        persisted
+            .iter()
+            .map(|event| event.severity)
+            .collect::<Vec<_>>(),
+        vec![600],
+        "重启后已删除事件不应恢复"
+    );
     Ok(())
 }
 

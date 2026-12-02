@@ -762,6 +762,7 @@ mod tests {
     fn event(severity: u16) -> EventNotification {
         EventNotification {
             event_id: "event-1".into(),
+            event_id_bytes: Vec::new(),
             event_type: "BaseEventType".into(),
             source_name: "Process".into(),
             severity,

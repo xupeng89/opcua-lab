@@ -42,7 +42,8 @@ pub use discovery::{
 pub use events::{EventNotification, EventOptions, EventSession, discover_event_sources};
 pub use history::{
     AggregateOptions, HistoryUpdateMode, ModifiedHistoryEntry, ModifiedHistoryUpdateType,
-    delete_raw_modified_history, event_history_filter, read_at_time_history,
+    delete_event_history, delete_raw_modified_history, event_history_filter,
+    read_at_time_history,
     read_at_time_history_with_bounds, read_event_history, read_event_history_with_filter,
     read_modified_history,
     read_modified_history_entries, read_processed_average_history, read_processed_history,
