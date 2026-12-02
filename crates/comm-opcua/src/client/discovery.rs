@@ -18,6 +18,8 @@ use crate::security::{SecurityMode, SecurityPolicy, SecuritySettings};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EndpointInfo {
     pub endpoint_url: String,
+    /// 服务端 `ApplicationDescription.applicationUri`；用于核对证书 SAN。
+    pub server_application_uri: String,
     /// 形如 `http://opcfoundation.org/UA/SecurityPolicy#Basic256Sha256`。
     pub security_policy_uri: String,
     /// `None` / `Sign` / `SignAndEncrypt`。
@@ -29,6 +31,12 @@ impl EndpointInfo {
         Self {
             endpoint_url: description
                 .endpoint_url()
+                .as_str()
+                .unwrap_or("<invalid>")
+                .to_owned(),
+            server_application_uri: description
+                .server()
+                .application_uri()
                 .as_str()
                 .unwrap_or("<invalid>")
                 .to_owned(),
@@ -255,6 +263,7 @@ mod tests {
     fn endpoint(url: &str, policy: &str, mode: &str) -> EndpointInfo {
         EndpointInfo {
             endpoint_url: url.into(),
+            server_application_uri: "urn:test:server".into(),
             security_policy_uri: format!("http://opcfoundation.org/UA/SecurityPolicy#{policy}"),
             security_mode: mode.into(),
         }

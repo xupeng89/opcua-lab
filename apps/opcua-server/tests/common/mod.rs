@@ -245,7 +245,7 @@ pub fn prepare_secure_config(
     std::fs::create_dir_all(&server_trust)?;
 
     let (server_certificate, server_key) =
-        make_certificate(&pki, "server", "urn:open62541.unconfigured.application")?;
+        make_certificate(&pki, "server", "urn:dtsp:opcua:server")?;
     let (client_certificate, client_key) =
         make_certificate(&pki, "client", "urn:dtsp:opcua:client")?;
 

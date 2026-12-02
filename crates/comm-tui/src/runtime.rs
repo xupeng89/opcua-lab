@@ -1156,6 +1156,7 @@ mod tests {
                     } else {
                         vec![EndpointInfo {
                             endpoint_url: (*endpoint).into(),
+                            server_application_uri: "urn:test:server".into(),
                             security_policy_uri: display_name(policy),
                             security_mode: "None".into(),
                         }]
@@ -1239,6 +1240,7 @@ mod tests {
                     port: 8840,
                     endpoints: vec![EndpointInfo {
                         endpoint_url: "opc.tcp://192.168.1.10:8840".into(),
+                        server_application_uri: "urn:lab:a".into(),
                         security_policy_uri:
                             "http://opcfoundation.org/UA/SecurityPolicy#Basic256Sha256".into(),
                         security_mode: "SignAndEncrypt".into(),
@@ -1295,6 +1297,7 @@ mod tests {
                     endpoint: "opc.tcp://192.168.1.10:8840".into(),
                     endpoints: vec![EndpointInfo {
                         endpoint_url: "opc.tcp://192.168.1.10:8840".into(),
+                        server_application_uri: "urn:lab:a".into(),
                         security_policy_uri:
                             "http://opcfoundation.org/UA/SecurityPolicy#Basic256Sha256".into(),
                         security_mode: "SignAndEncrypt".into(),

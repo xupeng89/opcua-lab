@@ -66,6 +66,9 @@ pub(crate) fn build_server(
         ServerBuilder::default().server_urls(&[endpoint])
     };
 
+    // `GetEndpoints` / `FindServers` 使用 ApplicationDescription；证书 SAN 必须包含同一 URI。
+    let builder = builder.application_uri(&security.application_uri);
+
     let none_discovery_only = security.is_secure() && !security.allow_none_sessions;
     let access_control = if authorization.is_some() || trust_list.is_some() || none_discovery_only {
         Some(ServerAccessControl::new(

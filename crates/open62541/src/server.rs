@@ -195,6 +195,22 @@ impl ServerBuilder {
         self
     }
 
+    /// Sets the server application URI advertised by `GetEndpoints` / `FindServers`.
+    ///
+    /// The URI must match the URI in the server certificate's SubjectAltName.
+    ///
+    /// # Panics
+    ///
+    /// The string must not contain any NUL bytes.
+    #[must_use]
+    pub fn application_uri(mut self, application_uri: &str) -> Self {
+        let config = self.config_mut();
+        ua::String::new(application_uri)
+            .unwrap()
+            .move_into_raw(&mut config.applicationDescription.applicationUri);
+        self
+    }
+
     /// Disables client certificate checks.
     ///
     /// Note that this disables all certificate verification of client communications. Use only when

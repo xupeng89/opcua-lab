@@ -1,7 +1,7 @@
 # OPC UA 能力补全计划（v2）
 
 > 状态：执行中（P0、P1、P2 完成；P2 事件流、severity 过滤与重连恢复已验收）
-> 进度：P0-1、P0-2、P0-3、P0-4、P0-5、P0-6 已完成；P1 服务端方法注册、客户端调用与 TUI 入口均已完成；P0-7 被绑定层阻塞，待定；P2 配置校验、服务端事件源、客户端事件订阅与端到端测试已完成，TUI 面板、队列与真实事件回调已验证；severity 下限过滤与重连恢复已覆盖测试
+> 进度：P0-1、P0-2、P0-3、P0-4、P0-5、P0-6、P0-7 已完成；P1 服务端方法注册、客户端调用与 TUI 入口均已完成；P2 配置校验、服务端事件源、客户端事件订阅与端到端测试已完成，TUI 面板、队列与真实事件回调已验证；severity 下限过滤与重连恢复已覆盖测试
 > 验证：`cargo test --workspace` 全绿、clippy 干净；死区集成测试通过（0.5 变化被抑制、1.5 变化上报）；TUI pty 实测 Details 显示 `Source: 8.0s ago`，Methods 调用 `SetValveOpening(75)` 返回 75；事件端到端测试通过（上升沿触发、持续越限不重复、回落再触发）
 > 依据：`docs/成熟度与演进路线.md` + 2026-12-01 对 `crates/comm-opcua`、open62541 源码与绑定 API 的逐项核对
 > v2 修订：按评审意见拆分 P0、补死区语义、安全迁移清单、Methods 契约、事件队列策略、History 线程约束
@@ -78,16 +78,13 @@
 - 改动：返回 0，并补注释说明“匿名会话不应获得任何点位权限”
 - 验收：单测直接调用回调，null 上下文返回 0；现有登录测试不回归
 
-### P0-7 注入 applicationUri（阻塞，待定）
+### P0-7 注入 applicationUri（已完成 2026-12-02）
 
-- 现状：`security.rs:112` 仍是 `urn:open62541.unconfigured.application`，配置项存在但没进 Server 配置，`GetEndpoints`/`FindServers` 返回默认值
-- 阻塞原因：open62541-rs 0.12.1 的 `ServerBuilder` 只暴露 `server_urls` / `access_control`，没有 applicationUri 入口；`Server::config` 是私有方法，`UA_Server_getConfig` 拿不到裸指针
-- 可选方案：
-  1. 给 open62541-rs 提 upstream patch，暴露 `application_uri` builder（推荐，改动小）
-  2. 本地 fork `open62541` crate，加一行 setter（维护成本高）
-  3. 暂不注入，证书 SAN 继续包含默认 URI（现状，仅影响 GetEndpoints 元数据）
-- 迁移（若解阻）：`apps/opcua-server/tests/reconnect.rs` 的测试证书只含默认 URI，需同步改成 `urn:dtsp:opcua:server`；`gen-dev-certs.sh` 已含两个 URI
-- 验收：`GetEndpoints` / `FindServers` 返回配置值；LDS 注册信息随之变化；安全重连测试全绿
+- 现状：`ServerBuilder::application_uri()` 写入 `applicationDescription.applicationUri`；`build_server()` 用连接的 `security.application_uri` 注入，`GetEndpoints` / `FindServers` 不再返回 open62541 缺省值
+- 绑定层：本地 `crates/open62541` 补丁新增 builder 方法，仅操作 `UA_ServerConfig` 的公开 POD 字段，不引入额外 unsafe 生命周期
+- 客户端：`EndpointInfo` 新增 `server_application_uri`，端点发现可直接核对服务端 URI 与证书 SAN
+- 迁移：测试证书 SAN 从 `urn:open62541.unconfigured.application` 改为 `urn:dtsp:opcua:server`；`gen-dev-certs.sh` 仍同时包含两个 URI，旧证书需重签
+- 验收：`secure_server_limits_none_channel_to_discovery` 断言所有端点返回 `urn:dtsp:opcua:server`；`reconnect` 19 个安全/重连测试全绿
 
 ## 4. P0-B：安全默认收紧（约 2–3 天 + 回归）
 

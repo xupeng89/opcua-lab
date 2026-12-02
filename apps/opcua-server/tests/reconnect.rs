@@ -556,7 +556,7 @@ fn prepare_secure_config(
     std::fs::create_dir_all(&server_trust)?;
 
     let (server_certificate, server_key) =
-        make_certificate(&pki, "server", "urn:open62541.unconfigured.application")?;
+        make_certificate(&pki, "server", "urn:dtsp:opcua:server")?;
     let (client_certificate, client_key) =
         make_certificate(&pki, "client", "urn:dtsp:opcua:client")?;
 
@@ -843,6 +843,12 @@ async fn secure_server_limits_none_channel_to_discovery() -> Result<()> {
             .any(|e| e.policy_name() == "basic256sha256"),
         "应保留已配置的加密端点: {endpoints:?}"
     );
+    assert!(
+        endpoints
+            .iter()
+            .all(|e| e.server_application_uri == "urn:dtsp:opcua:server"),
+        "GetEndpoints 应返回配置的 applicationUri: {endpoints:?}"
+    );
 
     // None 端点只允许发现服务：匿名连接可以取端点清单，但建立会话/读取会被拒绝。
     let anonymous = SecuritySettings::default();
@@ -1094,7 +1100,7 @@ async fn cert_change_restarts_server_in_process() -> Result<()> {
     let (rotated_cert, rotated_key) = make_certificate(
         &pki,
         "server-rotated",
-        "urn:open62541.unconfigured.application",
+        "urn:dtsp:opcua:server",
     )?;
     std::fs::copy(&rotated_cert, pki.join("server.der"))?;
     std::fs::copy(&rotated_key, pki.join("server.key"))?;
@@ -1331,7 +1337,7 @@ async fn crl_revoked_client_is_rejected() -> Result<()> {
     let client_trust = dir.join("trust-client");
     std::fs::create_dir_all(&client_trust)?;
     let (server_certificate, server_key) =
-        make_certificate(&pki, "server", "urn:open62541.unconfigured.application")?;
+        make_certificate(&pki, "server", "urn:dtsp:opcua:server")?;
     std::fs::copy(&server_certificate, client_trust.join("server.der"))?;
 
     let ca = CaPki::create(&dir.join("ca"), &dir.join("trust-server"), &dir.join("crl"))?;
