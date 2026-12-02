@@ -5,7 +5,8 @@
 //! - `read_processed_average_history()` / `read_processed_history()` 手工构造
 //!   `UA_HistoryReadRequest`，请求 Average/Minimum/Maximum/TimeAverage/Count 聚合，
 //!   并自动跟随 continuation point；
-//! - `read_at_time_history()` 请求指定时间点最近的历史值，并自动跟随 continuation point。
+//! - `read_at_time_history()` 请求指定时间点最近的历史值，并自动跟随 continuation point；
+//! - `read_modified_history()` 请求修改历史，当前服务端把所有样本按 INSERT 返回。
 //!
 //! 两者都在调用返回前把 `UA_DataValue` 深拷贝到 Rust Vec。
 
@@ -13,11 +14,12 @@ use anyhow::{Result, bail};
 use open62541::{Client, DataType as _, ua};
 use open62541_sys::{
     UA_Boolean, UA_Client, UA_Client_HistoryRead_raw, UA_Client_Service_historyRead,
-    UA_ExtensionObject, UA_ExtensionObjectEncoding, UA_HistoryData, UA_HistoryReadRequest,
-    UA_HistoryReadResponse_clear, UA_HistoryReadValueId, UA_HistoryReadValueId_clear,
-    UA_NS0ID_AGGREGATEFUNCTION_AVERAGE, UA_ReadAtTimeDetails, UA_ReadProcessedDetails, UA_String,
-    UA_TYPES, UA_TYPES_HISTORYDATA, UA_TYPES_READATTIMEDETAILS, UA_TYPES_READPROCESSEDDETAILS,
-    UA_TimestampsToReturn,
+    UA_ExtensionObject, UA_ExtensionObjectEncoding, UA_HistoryData, UA_HistoryModifiedData,
+    UA_HistoryReadRequest, UA_HistoryReadResponse_clear, UA_HistoryReadValueId,
+    UA_HistoryReadValueId_clear, UA_NS0ID_AGGREGATEFUNCTION_AVERAGE, UA_ReadAtTimeDetails,
+    UA_ReadProcessedDetails, UA_ReadRawModifiedDetails, UA_String, UA_TYPES, UA_TYPES_HISTORYDATA,
+    UA_TYPES_HISTORYMODIFIEDDATA, UA_TYPES_READATTIMEDETAILS, UA_TYPES_READPROCESSEDDETAILS,
+    UA_TYPES_READRAWMODIFIEDDETAILS, UA_TimestampsToReturn,
 };
 use std::{ffi::c_void, ptr};
 
@@ -65,6 +67,150 @@ pub fn read_raw_history(
     }
 
     Ok(collector.values)
+}
+
+/// 读取指定节点的修改历史；当前服务端把所有历史样本视为 INSERT 修改。
+///
+/// 返回值只包含数据值，修改信息（时间、类型、用户）暂不暴露；服务端尚未实现
+/// `updateData` / `deleteRawModified`，因此这里不会出现 REPLACE / DELETE 记录。
+pub fn read_modified_history(
+    client: &mut Client,
+    node_id: &ua::NodeId,
+    start: &ua::DateTime,
+    end: &ua::DateTime,
+    max_values: u32,
+) -> Result<Vec<ua::DataValue>> {
+    let mut values = Vec::new();
+    let mut continuation = None;
+    for _ in 0..1024 {
+        let (page, status, next) = request_modified_page(
+            client,
+            node_id,
+            start,
+            end,
+            max_values,
+            continuation.as_deref(),
+        )?;
+        if !status.is_good() {
+            bail!("HistoryRead Modified 失败: {status:?}");
+        }
+        values.extend(page);
+        let Some(next) = next else {
+            return Ok(values);
+        };
+        continuation = Some(next);
+    }
+    bail!("HistoryRead Modified 分页次数超过上限")
+}
+
+/// 请求一页修改历史；返回本页值、节点状态和下一页 continuation point。
+fn request_modified_page(
+    client: &mut Client,
+    node_id: &ua::NodeId,
+    start: &ua::DateTime,
+    end: &ua::DateTime,
+    max_values: u32,
+    continuation: Option<&[u8]>,
+) -> Result<(Vec<ua::DataValue>, ua::StatusCode, Option<Vec<u8>>)> {
+    let mut details = UA_ReadRawModifiedDetails {
+        isReadModified: UA_Boolean::from(true),
+        startTime: start.clone().into_raw(),
+        endTime: end.clone().into_raw(),
+        numValuesPerNode: max_values,
+        returnBounds: UA_Boolean::from(false),
+    };
+    let mut node = UA_HistoryReadValueId {
+        nodeId: node_id.clone().into_raw(),
+        ..UA_HistoryReadValueId::default()
+    };
+    if let Some(bytes) = continuation {
+        node.continuationPoint = ua::ByteString::new(bytes).into_raw();
+    }
+    let mut extension = UA_ExtensionObject {
+        encoding: UA_ExtensionObjectEncoding::UA_EXTENSIONOBJECT_DECODED,
+        ..UA_ExtensionObject::default()
+    };
+    // SAFETY: type/data 指向调用期间存活的栈对象，C 侧只编码请求，不接管所有权。
+    unsafe {
+        let decoded = extension.content.decoded.as_mut();
+        decoded.type_ = &UA_TYPES[UA_TYPES_READRAWMODIFIEDDETAILS as usize];
+        decoded.data = ptr::from_mut(&mut details).cast::<c_void>();
+    }
+
+    let request = UA_HistoryReadRequest {
+        historyReadDetails: extension,
+        timestampsToReturn: UA_TimestampsToReturn::UA_TIMESTAMPSTORETURN_SOURCE,
+        nodesToReadSize: 1,
+        nodesToRead: ptr::from_mut(&mut node),
+        ..UA_HistoryReadRequest::default()
+    };
+    // SAFETY: request 指向的 details/node 在调用期间存活；response 由本函数清理。
+    let mut response = unsafe { UA_Client_Service_historyRead(client.as_mut_ptr(), request) };
+    let service_status = ua::StatusCode::from_raw(response.responseHeader.serviceResult);
+    let mut collector = Collector::default();
+    let mut result_status = service_status.clone();
+    let mut next = None;
+
+    if service_status.is_good() {
+        if response.resultsSize == 0 || response.results.is_null() {
+            result_status = ua::StatusCode::from_raw(open62541_sys::UA_STATUSCODE_BADNODATA);
+        } else {
+            // SAFETY: 响应有 `resultsSize` 个结果，当前只读第一个。
+            let result = unsafe { &*response.results };
+            result_status = ua::StatusCode::from_raw(result.statusCode);
+            if result_status.is_good() {
+                // SAFETY: `historyData` 是响应持有的 ExtensionObject，清理前有效。
+                unsafe { append_modified_history_data(&result.historyData, &mut collector) };
+                if let Some(bytes) = ua::ByteString::raw_ref(&result.continuationPoint).as_bytes()
+                    && !bytes.is_empty()
+                {
+                    next = Some(bytes.to_vec());
+                }
+            }
+        }
+    }
+
+    // SAFETY: response/node 都由本函数拥有，只清理一次。
+    unsafe {
+        UA_HistoryReadResponse_clear(&mut response);
+        UA_HistoryReadValueId_clear(&mut node);
+    }
+
+    if !service_status.is_good() {
+        bail!("HistoryRead Modified 服务失败: {service_status:?}");
+    }
+    Ok((collector.values, result_status, next))
+}
+
+/// 把响应里的 `UA_HistoryModifiedData` 深拷贝到 collector；非预期类型直接忽略。
+unsafe fn append_modified_history_data(data: *const UA_ExtensionObject, collector: &mut Collector) {
+    if data.is_null() {
+        return;
+    }
+    // SAFETY: 回调参数/响应字段在调用期间有效。
+    let extension = unsafe { &*data };
+    if extension.encoding.0 != UA_ExtensionObjectEncoding::UA_EXTENSIONOBJECT_DECODED.0 {
+        return;
+    }
+
+    // SAFETY: decoded 联合字段在 encoding 为 DECODED 时有效。
+    let decoded = unsafe { extension.content.decoded.as_ref() };
+    let modified_type = unsafe { &UA_TYPES[UA_TYPES_HISTORYMODIFIEDDATA as usize] };
+    if decoded.data.is_null() || decoded.type_ != modified_type {
+        return;
+    }
+
+    // SAFETY: 类型已确认是 UA_HistoryModifiedData。
+    let history = unsafe { &*decoded.data.cast::<UA_HistoryModifiedData>() };
+    if history.dataValuesSize == 0 || history.dataValues.is_null() {
+        return;
+    }
+
+    for index in 0..history.dataValuesSize {
+        // SAFETY: `dataValues` 指向 `dataValuesSize` 个有效元素。
+        let value = unsafe { &*history.dataValues.add(index) };
+        collector.values.push(ua::DataValue::raw_ref(value).clone());
+    }
 }
 
 /// 读取指定节点按固定区间计算的 Average 聚合值。

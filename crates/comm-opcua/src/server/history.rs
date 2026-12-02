@@ -9,12 +9,13 @@ use anyhow::{Context, Result};
 use comm_core::{PointQuality, PointState, PointValue};
 use open62541::{DataType as _, Server, ua};
 use open62541_sys::{
-    UA_Array_new, UA_DataValue, UA_HistoryData, UA_HistoryDatabase, UA_HistoryReadResponse,
-    UA_HistoryReadResult, UA_HistoryReadValueId, UA_NS0ID_AGGREGATEFUNCTION_AVERAGE,
-    UA_NS0ID_AGGREGATEFUNCTION_COUNT, UA_NS0ID_AGGREGATEFUNCTION_MAXIMUM,
-    UA_NS0ID_AGGREGATEFUNCTION_MINIMUM, UA_NS0ID_AGGREGATEFUNCTION_TIMEAVERAGE,
-    UA_ReadAtTimeDetails, UA_ReadProcessedDetails, UA_ReadRawModifiedDetails, UA_RequestHeader,
-    UA_Server, UA_TYPES, UA_TYPES_DATAVALUE, UA_TimestampsToReturn,
+    UA_Array_delete, UA_Array_new, UA_DataValue, UA_HistoryData, UA_HistoryDatabase,
+    UA_HistoryModifiedData, UA_HistoryReadResponse, UA_HistoryReadResult, UA_HistoryReadValueId,
+    UA_ModificationInfo, UA_NS0ID_AGGREGATEFUNCTION_AVERAGE, UA_NS0ID_AGGREGATEFUNCTION_COUNT,
+    UA_NS0ID_AGGREGATEFUNCTION_MAXIMUM, UA_NS0ID_AGGREGATEFUNCTION_MINIMUM,
+    UA_NS0ID_AGGREGATEFUNCTION_TIMEAVERAGE, UA_ReadAtTimeDetails, UA_ReadProcessedDetails,
+    UA_ReadRawModifiedDetails, UA_RequestHeader, UA_Server, UA_TYPES, UA_TYPES_DATAVALUE,
+    UA_TYPES_MODIFICATIONINFO, UA_TimestampsToReturn,
 };
 use rusqlite::{Connection, params};
 use std::{
@@ -913,6 +914,7 @@ pub(crate) fn install(server: &Server, store: &Arc<HistoryStore>, require_auth: 
         context: Arc::into_raw(context).cast_mut().cast::<c_void>(),
         clear: Some(clear),
         readRaw: Some(read_raw),
+        readModified: Some(read_modified),
         readProcessed: Some(read_processed),
         readAtTime: Some(read_at_time),
         ..UA_HistoryDatabase::default()
@@ -1035,6 +1037,160 @@ unsafe extern "C" fn read_raw(
         }
         result.statusCode = open62541_sys::UA_STATUSCODE_GOOD;
     }
+}
+
+/// 修改历史读取的最小实现：当前把所有历史样本视为 INSERT 修改返回。
+///
+/// 完整的修改记录（updateData / deleteRawModified 及用户信息）尚未实现；这里先让
+/// 标准客户端的 `HistoryRead(isReadModified = true)` 不再返回服务不支持。
+unsafe extern "C" fn read_modified(
+    _server: *mut UA_Server,
+    context: *mut c_void,
+    _session_id: *const open62541_sys::UA_NodeId,
+    session_context: *mut c_void,
+    _request_header: *const UA_RequestHeader,
+    details: *const UA_ReadRawModifiedDetails,
+    _timestamps_to_return: UA_TimestampsToReturn,
+    release_continuation_points: bool,
+    nodes_to_read_size: usize,
+    nodes_to_read: *const UA_HistoryReadValueId,
+    response: *mut UA_HistoryReadResponse,
+    history_data: *const *mut UA_HistoryModifiedData,
+) {
+    if context.is_null()
+        || details.is_null()
+        || nodes_to_read.is_null()
+        || response.is_null()
+        || history_data.is_null()
+    {
+        return;
+    }
+
+    // SAFETY: 参数由 open62541 在调用期间保证有效；上下文由 `install()` 持有。
+    let context = unsafe { &*context.cast::<HistoryContext>() };
+    let store = &context.store;
+    let details = unsafe { &*details };
+    let start_ns = if details.startTime == 0 {
+        i128::MIN
+    } else {
+        ua::DateTime::raw_ref(&details.startTime).as_unix_timestamp_nanos()
+    };
+    let end_ns = if details.endTime == 0 {
+        i128::MAX
+    } else {
+        ua::DateTime::raw_ref(&details.endTime).as_unix_timestamp_nanos()
+    };
+    let max = usize::try_from(details.numValuesPerNode).unwrap_or(0);
+
+    for index in 0..nodes_to_read_size {
+        // SAFETY: 两个数组都由 open62541 按 `nodes_to_read_size` 分配。
+        let node = unsafe { &*nodes_to_read.add(index) };
+        let result = unsafe { &mut *(*response).results.add(index) };
+        let data = unsafe { *history_data.add(index) };
+        if data.is_null() {
+            result.statusCode = open62541_sys::UA_STATUSCODE_BADOUTOFMEMORY;
+            continue;
+        }
+
+        if release_continuation_points {
+            result.statusCode = open62541_sys::UA_STATUSCODE_GOOD;
+            continue;
+        }
+
+        if context.require_auth
+            && !Authorization::history_read_allowed(
+                session_context,
+                ua::NodeId::raw_ref(&node.nodeId),
+            )
+        {
+            result.statusCode = open62541_sys::UA_STATUSCODE_BADUSERACCESSDENIED;
+            continue;
+        }
+
+        let Some(point_id) = node_id_string(&node.nodeId) else {
+            result.statusCode = open62541_sys::UA_STATUSCODE_BADNODEIDUNKNOWN;
+            continue;
+        };
+        let offset = continuation_offset(&node.continuationPoint);
+        let page = store.read_page(&point_id, start_ns, end_ns, max, offset);
+        if page.samples.is_empty() {
+            result.statusCode = open62541_sys::UA_STATUSCODE_GOOD;
+            continue;
+        }
+
+        let infos = match build_modification_infos(&page.samples) {
+            Some(infos) => infos,
+            None => {
+                result.statusCode = open62541_sys::UA_STATUSCODE_BADOUTOFMEMORY;
+                continue;
+            }
+        };
+        let values = match build_values(&page.samples) {
+            Some(values) => values,
+            None => {
+                if !infos.is_null() {
+                    // SAFETY: `infos` 由 `build_modification_infos` 分配，尚未交给响应。
+                    unsafe {
+                        UA_Array_delete(
+                            infos.cast::<c_void>(),
+                            page.samples.len(),
+                            &UA_TYPES[UA_TYPES_MODIFICATIONINFO as usize],
+                        );
+                    }
+                }
+                result.statusCode = open62541_sys::UA_STATUSCODE_BADOUTOFMEMORY;
+                continue;
+            }
+        };
+
+        // SAFETY: `data` 是 open62541 预分配的 UA_HistoryModifiedData，两个数组均由
+        // UA_Array_new 分配，响应清理时通过 UA_Array_delete 释放。
+        unsafe {
+            (*data).dataValuesSize = page.samples.len();
+            (*data).dataValues = values;
+            (*data).modificationInfosSize = page.samples.len();
+            (*data).modificationInfos = infos;
+        }
+        if let Some(next_offset) = page.next_offset {
+            set_continuation(result, next_offset);
+        }
+        result.statusCode = open62541_sys::UA_STATUSCODE_GOOD;
+    }
+}
+
+/// 为每个样本构造 INSERT 修改信息；数组由响应清理逻辑释放。
+fn build_modification_infos(samples: &[HistorySample]) -> Option<*mut UA_ModificationInfo> {
+    if samples.is_empty() {
+        return Some(ptr::null_mut());
+    }
+    let mut built = Vec::with_capacity(samples.len());
+    for sample in samples {
+        let modification_time =
+            ua::DateTime::try_from_unix_timestamp_nanos(sample.timestamp_ns).ok()?;
+        let user_name = ua::String::new("").ok()?;
+        built.push((modification_time.into_raw(), user_name.into_raw()));
+    }
+
+    let infos =
+        unsafe { UA_Array_new(samples.len(), &UA_TYPES[UA_TYPES_MODIFICATIONINFO as usize]) }
+            .cast::<UA_ModificationInfo>();
+    if infos.is_null() {
+        return None;
+    }
+    for (index, (modification_time, user_name)) in built.into_iter().enumerate() {
+        // SAFETY: 数组有 `samples.len()` 个槽位，逐个写入拥有所有权的字符串。
+        unsafe {
+            ptr::write(
+                infos.add(index),
+                UA_ModificationInfo {
+                    modificationTime: modification_time,
+                    updateType: open62541_sys::UA_HistoryUpdateType::UA_HISTORYUPDATETYPE_INSERT,
+                    userName: user_name,
+                },
+            );
+        }
+    }
+    Some(infos)
 }
 
 unsafe extern "C" fn read_processed(

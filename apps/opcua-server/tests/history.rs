@@ -6,8 +6,8 @@ mod common;
 
 use anyhow::{Context, Result};
 use comm_opcua::client_api::{
-    connect_sync, read_at_time_history, read_processed_average_history, read_processed_history,
-    read_raw_history, resolve_namespace, write_typed_value,
+    connect_sync, read_at_time_history, read_modified_history, read_processed_average_history,
+    read_processed_history, read_raw_history, resolve_namespace, write_typed_value,
 };
 use common::{
     TestServer, disconnect, free_port, prepare_secure_config, wait_connectable,
@@ -507,6 +507,40 @@ async fn history_deadband_skips_small_changes() -> Result<()> {
         !doubles.contains(&10.5),
         "死区内的 10.5 不应记录: {doubles:?}"
     );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn history_read_modified_returns_inserted_samples() -> Result<()> {
+    let port = free_port()?;
+    let (endpoint, _server) = TestServer::start(port, POINTS)?;
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, NAMESPACE_URI).await?;
+    let temperature = ua::NodeId::string(ns, "Temperature");
+
+    for value in ["41", "42", "43"] {
+        write_typed_value(&client, &temperature, value).await?;
+    }
+    disconnect(client).await;
+
+    let mut history_client = Client::new(&endpoint)?;
+    let now = unix_nanos(Duration::ZERO)?;
+    let start = ua::DateTime::try_from_unix_timestamp_nanos(now - 60_000_000_000)
+        .context("构造修改历史起始时间失败")?;
+    let end = ua::DateTime::try_from_unix_timestamp_nanos(now + 60_000_000_000)
+        .context("构造修改历史结束时间失败")?;
+
+    let values = read_modified_history(&mut history_client, &temperature, &start, &end, 2)?;
+    assert_eq!(values.len(), 3, "readModified 应跟随分页返回全部插入样本");
+    let doubles: Vec<f64> = values
+        .iter()
+        .filter_map(|value| value.value())
+        .filter_map(|variant| variant.to_scalar::<ua::Double>())
+        .map(|value| value.value())
+        .collect();
+    assert_eq!(doubles, vec![41.0, 42.0, 43.0]);
+    history_client.disconnect();
 
     Ok(())
 }
