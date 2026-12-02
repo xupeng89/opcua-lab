@@ -10,8 +10,9 @@ use comm_core::{PointQuality, PointState, PointValue};
 use open62541::{DataType as _, Server, ua};
 use open62541_sys::{
     UA_Array_new, UA_DataValue, UA_HistoryData, UA_HistoryDatabase, UA_HistoryReadResponse,
-    UA_HistoryReadResult, UA_HistoryReadValueId, UA_ReadRawModifiedDetails, UA_RequestHeader,
-    UA_Server, UA_TYPES, UA_TYPES_DATAVALUE, UA_TimestampsToReturn,
+    UA_HistoryReadResult, UA_HistoryReadValueId, UA_NS0ID_AGGREGATEFUNCTION_AVERAGE,
+    UA_ReadProcessedDetails, UA_ReadRawModifiedDetails, UA_RequestHeader, UA_Server, UA_TYPES,
+    UA_TYPES_DATAVALUE, UA_TimestampsToReturn,
 };
 use rusqlite::{Connection, params};
 use std::{
@@ -462,6 +463,86 @@ impl HistoryStore {
             .get(point_id)
             .map_or(0, VecDeque::len)
     }
+
+    /// 按固定区间计算算术平均值；空区间跳过，最多返回 `MAX_VALUES_PER_READ` 个桶。
+    pub(crate) fn aggregate_average(
+        &self,
+        point_id: &str,
+        start_ns: i128,
+        end_ns: i128,
+        interval_ns: i128,
+    ) -> Vec<HistorySample> {
+        if interval_ns <= 0 || start_ns > end_ns {
+            return Vec::new();
+        }
+        let points = self.points.lock().unwrap_or_else(|err| err.into_inner());
+        let Some(samples) = points.get(point_id) else {
+            return Vec::new();
+        };
+        let Some(first_ns) = samples.iter().map(|sample| sample.timestamp_ns).min() else {
+            return Vec::new();
+        };
+        let Some(last_ns) = samples.iter().map(|sample| sample.timestamp_ns).max() else {
+            return Vec::new();
+        };
+        // `0` 时间在 HistoryRead 里表示未指定边界；用首尾样本替换哨兵值，避免按
+        // i128::MIN..i128::MAX 分桶。显式边界保留，分桶仍从请求起点对齐。
+        let start_ns = if start_ns == i128::MIN {
+            first_ns
+        } else {
+            start_ns
+        };
+        let end_ns = if end_ns == i128::MAX { last_ns } else { end_ns };
+        if start_ns > end_ns {
+            return Vec::new();
+        }
+
+        let mut result = Vec::new();
+        let mut bucket_start = start_ns;
+        let mut buckets = 0usize;
+        while bucket_start <= end_ns
+            && result.len() < MAX_VALUES_PER_READ
+            && buckets < MAX_VALUES_PER_READ
+        {
+            buckets += 1;
+            let bucket_end = bucket_start.saturating_add(interval_ns);
+            let is_last = bucket_end > end_ns;
+            let mut sum = 0.0;
+            let mut count = 0usize;
+            let mut quality = PointQuality::Good;
+            for sample in samples.iter().filter(|sample| {
+                sample.timestamp_ns >= bucket_start
+                    && (sample.timestamp_ns < bucket_end
+                        || (is_last && sample.timestamp_ns <= end_ns))
+            }) {
+                quality = worse_quality(quality, sample.quality);
+                if let Some(value) = numeric_value(&sample.value) {
+                    sum += value;
+                    count += 1;
+                }
+            }
+            if count > 0 {
+                result.push(HistorySample {
+                    timestamp_ns: bucket_start,
+                    value: PointValue::Double(sum / count as f64),
+                    quality,
+                });
+            }
+            if is_last {
+                break;
+            }
+            bucket_start = bucket_end;
+        }
+        result
+    }
+}
+
+fn worse_quality(left: PointQuality, right: PointQuality) -> PointQuality {
+    match (left, right) {
+        (PointQuality::Bad, _) | (_, PointQuality::Bad) => PointQuality::Bad,
+        (PointQuality::Uncertain, _) | (_, PointQuality::Uncertain) => PointQuality::Uncertain,
+        _ => PointQuality::Good,
+    }
 }
 
 fn numeric_value(value: &PointValue) -> Option<f64> {
@@ -706,6 +787,7 @@ pub(crate) fn install(server: &Server, store: &Arc<HistoryStore>, require_auth: 
         context: Arc::into_raw(context).cast_mut().cast::<c_void>(),
         clear: Some(clear),
         readRaw: Some(read_raw),
+        readProcessed: Some(read_processed),
         ..UA_HistoryDatabase::default()
     };
 
@@ -826,6 +908,155 @@ unsafe extern "C" fn read_raw(
         }
         result.statusCode = open62541_sys::UA_STATUSCODE_GOOD;
     }
+}
+
+unsafe extern "C" fn read_processed(
+    _server: *mut UA_Server,
+    context: *mut c_void,
+    _session_id: *const open62541_sys::UA_NodeId,
+    session_context: *mut c_void,
+    _request_header: *const UA_RequestHeader,
+    details: *const UA_ReadProcessedDetails,
+    _timestamps_to_return: UA_TimestampsToReturn,
+    release_continuation_points: bool,
+    nodes_to_read_size: usize,
+    nodes_to_read: *const UA_HistoryReadValueId,
+    response: *mut UA_HistoryReadResponse,
+    history_data: *const *mut UA_HistoryData,
+) {
+    if context.is_null()
+        || details.is_null()
+        || nodes_to_read.is_null()
+        || response.is_null()
+        || history_data.is_null()
+    {
+        return;
+    }
+
+    // SAFETY: 参数由 open62541 在调用期间保证有效；上下文由 `install()` 持有。
+    let context = unsafe { &*context.cast::<HistoryContext>() };
+    let store = &context.store;
+    let details = unsafe { &*details };
+    let start_ns = if details.startTime == 0 {
+        i128::MIN
+    } else {
+        ua::DateTime::raw_ref(&details.startTime).as_unix_timestamp_nanos()
+    };
+    let end_ns = if details.endTime == 0 {
+        i128::MAX
+    } else {
+        ua::DateTime::raw_ref(&details.endTime).as_unix_timestamp_nanos()
+    };
+    let interval_ns = processing_interval_ns(details);
+
+    if start_ns > end_ns {
+        for index in 0..nodes_to_read_size {
+            // SAFETY: 结果数组由 open62541 按 `nodes_to_read_size` 分配。
+            let result = unsafe { &mut *(*response).results.add(index) };
+            result.statusCode = open62541_sys::UA_STATUSCODE_BADINVALIDARGUMENT;
+        }
+        return;
+    }
+    let Some(interval_ns) = interval_ns else {
+        for index in 0..nodes_to_read_size {
+            // SAFETY: 结果数组由 open62541 按 `nodes_to_read_size` 分配。
+            let result = unsafe { &mut *(*response).results.add(index) };
+            result.statusCode = open62541_sys::UA_STATUSCODE_BADINVALIDARGUMENT;
+        }
+        return;
+    };
+
+    for index in 0..nodes_to_read_size {
+        // SAFETY: 两个数组都由 open62541 按 `nodes_to_read_size` 分配。
+        let node = unsafe { &*nodes_to_read.add(index) };
+        let result = unsafe { &mut *(*response).results.add(index) };
+        let data = unsafe { *history_data.add(index) };
+        if data.is_null() {
+            result.statusCode = open62541_sys::UA_STATUSCODE_BADOUTOFMEMORY;
+            continue;
+        }
+
+        if release_continuation_points {
+            result.statusCode = open62541_sys::UA_STATUSCODE_GOOD;
+            continue;
+        }
+
+        if context.require_auth
+            && !Authorization::history_read_allowed(
+                session_context,
+                ua::NodeId::raw_ref(&node.nodeId),
+            )
+        {
+            result.statusCode = open62541_sys::UA_STATUSCODE_BADUSERACCESSDENIED;
+            continue;
+        }
+
+        let Some(point_id) = node_id_string(&node.nodeId) else {
+            result.statusCode = open62541_sys::UA_STATUSCODE_BADNODEIDUNKNOWN;
+            continue;
+        };
+        let Some(aggregate_id) = aggregate_type_id(details, index) else {
+            result.statusCode = open62541_sys::UA_STATUSCODE_BADAGGREGATENOTSUPPORTED;
+            continue;
+        };
+        if aggregate_id != UA_NS0ID_AGGREGATEFUNCTION_AVERAGE {
+            result.statusCode = open62541_sys::UA_STATUSCODE_BADAGGREGATENOTSUPPORTED;
+            continue;
+        }
+
+        let samples = store.aggregate_average(&point_id, start_ns, end_ns, interval_ns);
+        if samples.is_empty() {
+            result.statusCode = open62541_sys::UA_STATUSCODE_GOOD;
+            continue;
+        }
+        let values = match build_values(&samples) {
+            Some(values) => values,
+            None => {
+                result.statusCode = open62541_sys::UA_STATUSCODE_BADOUTOFMEMORY;
+                continue;
+            }
+        };
+
+        // SAFETY: `data` 是 open62541 预分配的 UA_HistoryData，数组由 UA_Array_new 分配，
+        // 响应清理时会通过 UA_Array_delete 释放。
+        unsafe {
+            (*data).dataValuesSize = samples.len();
+            (*data).dataValues = values;
+        }
+        result.statusCode = open62541_sys::UA_STATUSCODE_GOOD;
+    }
+}
+
+fn processing_interval_ns(details: &UA_ReadProcessedDetails) -> Option<i128> {
+    let millis = details.processingInterval;
+    if !millis.is_finite() || millis <= 0.0 {
+        return None;
+    }
+    let nanos = millis * 1_000_000.0;
+    if nanos >= i128::MAX as f64 {
+        Some(i128::MAX)
+    } else if nanos < 1.0 {
+        Some(1)
+    } else {
+        Some(nanos.round() as i128)
+    }
+}
+
+fn aggregate_type_id(details: &UA_ReadProcessedDetails, index: usize) -> Option<u32> {
+    if details.aggregateType.is_null() || details.aggregateTypeSize == 0 {
+        return None;
+    }
+    let aggregate_index = if details.aggregateTypeSize == 1 {
+        0
+    } else {
+        index
+    };
+    if aggregate_index >= details.aggregateTypeSize {
+        return None;
+    }
+    // SAFETY: 数组至少有 `aggregateTypeSize` 个有效节点。
+    let node = unsafe { ua::NodeId::raw_ref(&*details.aggregateType.add(aggregate_index)) };
+    node.as_numeric().map(|(_, identifier)| identifier)
 }
 
 /// 从历史读取的 continuation point 中取回页偏移；无法解析时按第一页处理。
@@ -961,6 +1192,28 @@ mod tests {
         let last = store.read_page("Temperature", 0, i128::MAX, 2, second.next_offset.unwrap());
         assert_eq!(last.samples.len(), 1);
         assert_eq!(last.next_offset, None);
+    }
+
+    #[test]
+    fn average_aggregates_each_interval() {
+        let store = HistoryStore::new(10);
+        let now = SystemTime::now();
+        for (millis, value) in [(0, 1.0), (10, 2.0), (100, 3.0), (110, 4.0)] {
+            store.record(
+                "Temperature",
+                &state(value, now + Duration::from_millis(millis)),
+            );
+        }
+
+        let start = unix_nanos(now);
+        let end = unix_nanos(now + Duration::from_millis(200));
+        let samples = store.aggregate_average("Temperature", start, end, 100_000_000);
+        assert_eq!(samples.len(), 2);
+        assert_eq!(samples[0].value, PointValue::Double(1.5));
+        assert_eq!(samples[1].value, PointValue::Double(3.5));
+
+        let unbounded = store.aggregate_average("Temperature", i128::MIN, i128::MAX, 100_000_000);
+        assert_eq!(unbounded.len(), 2, "无边界请求应使用首尾样本");
     }
 
     #[test]

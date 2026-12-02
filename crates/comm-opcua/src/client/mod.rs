@@ -40,7 +40,7 @@ pub use discovery::{
     select_endpoint,
 };
 pub use events::{EventNotification, EventOptions, EventSession, discover_event_sources};
-pub use history::read_raw_history;
+pub use history::{read_processed_average_history, read_raw_history};
 pub use read::{BatchReadItem, read_typed_value, read_values};
 pub use run::run_client;
 pub use scan::{DiscoveredServer, ScanReport, scan_lan, scan_target_cidr};

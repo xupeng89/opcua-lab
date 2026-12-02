@@ -1,13 +1,19 @@
-//! 客户端 HistoryRead：直接调用 open62541 的 raw 迭代接口。
+//! 客户端 HistoryRead：直接调用 open62541 的 raw 接口。
 //!
-//! 高层 `open62541-rs` 没有 History API，这里只做最小封装：一次同步读取，回调里把
-//! `UA_DataValue` 深拷贝到 Rust Vec。P3 spike 用它验证服务端 readRaw 是否返回预期样本。
+//! 高层 `open62541-rs` 没有 History API，这里做最小封装：
+//! - `read_raw_history()` 使用 `UA_Client_HistoryRead_raw` 自动跟随 continuation point；
+//! - `read_processed_average_history()` 手工构造 `UA_HistoryReadRequest`，请求 Average 聚合。
+//!
+//! 两者都在调用返回前把 `UA_DataValue` 深拷贝到 Rust Vec。
 
 use anyhow::{Result, bail};
 use open62541::{Client, DataType as _, ua};
 use open62541_sys::{
-    UA_Boolean, UA_Client, UA_Client_HistoryRead_raw, UA_ExtensionObject,
-    UA_ExtensionObjectEncoding, UA_HistoryData, UA_String, UA_TimestampsToReturn,
+    UA_Boolean, UA_Client, UA_Client_HistoryRead_raw, UA_Client_Service_historyRead,
+    UA_ExtensionObject, UA_ExtensionObjectEncoding, UA_HistoryData, UA_HistoryReadRequest,
+    UA_HistoryReadResponse_clear, UA_HistoryReadValueId, UA_HistoryReadValueId_clear,
+    UA_NS0ID_AGGREGATEFUNCTION_AVERAGE, UA_ReadProcessedDetails, UA_String, UA_TYPES,
+    UA_TYPES_HISTORYDATA, UA_TYPES_READPROCESSEDDETAILS, UA_TimestampsToReturn,
 };
 use std::{ffi::c_void, ptr};
 
@@ -57,6 +63,120 @@ pub fn read_raw_history(
     Ok(collector.values)
 }
 
+/// 读取指定节点按固定区间计算的 Average 聚合值。
+///
+/// `processing_interval_ms` 是 OPC UA `processingInterval`，单位毫秒，必须大于 0。
+/// 当前只支持 Average / TimeAverage，其他 aggregateType 由服务端返回
+/// `BadAggregateNotSupported`。
+pub fn read_processed_average_history(
+    client: &mut Client,
+    node_id: &ua::NodeId,
+    start: &ua::DateTime,
+    end: &ua::DateTime,
+    processing_interval_ms: f64,
+) -> Result<Vec<ua::DataValue>> {
+    if !processing_interval_ms.is_finite() || processing_interval_ms <= 0.0 {
+        bail!("processing_interval_ms 必须是正的有限数");
+    }
+
+    let mut aggregate_type = ua::NodeId::numeric(0, UA_NS0ID_AGGREGATEFUNCTION_AVERAGE).into_raw();
+    let mut details = UA_ReadProcessedDetails {
+        startTime: start.clone().into_raw(),
+        endTime: end.clone().into_raw(),
+        processingInterval: processing_interval_ms,
+        aggregateTypeSize: 1,
+        aggregateType: &mut aggregate_type,
+        ..UA_ReadProcessedDetails::default()
+    };
+    let mut node = UA_HistoryReadValueId {
+        nodeId: node_id.clone().into_raw(),
+        ..UA_HistoryReadValueId::default()
+    };
+
+    let mut extension = UA_ExtensionObject {
+        encoding: UA_ExtensionObjectEncoding::UA_EXTENSIONOBJECT_DECODED,
+        ..UA_ExtensionObject::default()
+    };
+    // SAFETY: union 在 encoding 为 DECODED 时使用 decoded 分支；type/data 都指向本次调用
+    // 期间存活的栈对象，C 侧只编码请求，不接管所有权。
+    unsafe {
+        let decoded = extension.content.decoded.as_mut();
+        decoded.type_ = &UA_TYPES[UA_TYPES_READPROCESSEDDETAILS as usize];
+        decoded.data = ptr::from_mut(&mut details).cast::<c_void>();
+    }
+
+    let request = UA_HistoryReadRequest {
+        historyReadDetails: extension,
+        timestampsToReturn: UA_TimestampsToReturn::UA_TIMESTAMPSTORETURN_SOURCE,
+        nodesToReadSize: 1,
+        nodesToRead: ptr::from_mut(&mut node),
+        ..UA_HistoryReadRequest::default()
+    };
+
+    // SAFETY: request 指向的 details/node 在调用期间存活；返回的 response 由本函数清理。
+    let mut response = unsafe { UA_Client_Service_historyRead(client.as_mut_ptr(), request) };
+    let service_status = ua::StatusCode::from_raw(response.responseHeader.serviceResult);
+    let mut collector = Collector::default();
+    let mut result_status = service_status.clone();
+
+    if service_status.is_good() {
+        if response.resultsSize == 0 || response.results.is_null() {
+            result_status = ua::StatusCode::from_raw(open62541_sys::UA_STATUSCODE_BADNODATA);
+        } else {
+            // SAFETY: 响应有 `resultsSize` 个结果，当前只读第一个。
+            let result = unsafe { &*response.results };
+            result_status = ua::StatusCode::from_raw(result.statusCode);
+            if result_status.is_good() {
+                // SAFETY: `historyData` 是响应持有的 ExtensionObject，清理前有效。
+                unsafe { append_history_data(&result.historyData, &mut collector) };
+            }
+        }
+    }
+
+    // SAFETY: response/node/aggregate_type 都由本函数拥有，只清理一次。
+    unsafe {
+        UA_HistoryReadResponse_clear(&mut response);
+        UA_HistoryReadValueId_clear(&mut node);
+        open62541_sys::UA_NodeId_clear(&mut aggregate_type);
+    }
+
+    if !result_status.is_good() {
+        bail!("HistoryRead Processed 失败: {result_status:?}");
+    }
+    Ok(collector.values)
+}
+
+/// 把响应里的 `UA_HistoryData` 深拷贝到 collector；非预期类型直接忽略。
+unsafe fn append_history_data(data: *const UA_ExtensionObject, collector: &mut Collector) {
+    if data.is_null() {
+        return;
+    }
+    // SAFETY: 回调参数/响应字段在调用期间有效。
+    let extension = unsafe { &*data };
+    if extension.encoding.0 != UA_ExtensionObjectEncoding::UA_EXTENSIONOBJECT_DECODED.0 {
+        return;
+    }
+
+    // SAFETY: decoded 联合字段在 encoding 为 DECODED 时有效。
+    let decoded = unsafe { extension.content.decoded.as_ref() };
+    let history_type = unsafe { &UA_TYPES[UA_TYPES_HISTORYDATA as usize] };
+    if decoded.data.is_null() || decoded.type_ != history_type {
+        return;
+    }
+
+    // SAFETY: 类型已确认是 UA_HistoryData。
+    let history = unsafe { &*decoded.data.cast::<UA_HistoryData>() };
+    if history.dataValuesSize == 0 || history.dataValues.is_null() {
+        return;
+    }
+
+    for index in 0..history.dataValuesSize {
+        // SAFETY: `dataValues` 指向 `dataValuesSize` 个有效元素。
+        let value = unsafe { &*history.dataValues.add(index) };
+        collector.values.push(ua::DataValue::raw_ref(value).clone());
+    }
+}
+
 #[derive(Default)]
 struct Collector {
     values: Vec<ua::DataValue>,
@@ -74,29 +194,6 @@ unsafe extern "C" fn collect(
     }
 
     // SAFETY: 回调参数在调用期间有效；上下文由 `read_raw_history` 保证。
-    let extension = unsafe { &*data };
-    if extension.encoding.0 != UA_ExtensionObjectEncoding::UA_EXTENSIONOBJECT_DECODED.0 {
-        return UA_Boolean::from(true);
-    }
-
-    // SAFETY: decoded 联合字段在 encoding 为 DECODED 时有效。
-    let decoded = unsafe { extension.content.decoded.as_ref() };
-    if decoded.data.is_null() {
-        return UA_Boolean::from(true);
-    }
-
-    // SAFETY: 客户端 HistoryRead 的 decoded 内容固定为 UA_HistoryData。
-    let history = unsafe { &*decoded.data.cast::<UA_HistoryData>() };
-    if history.dataValuesSize == 0 || history.dataValues.is_null() {
-        return UA_Boolean::from(true);
-    }
-
-    let collector = unsafe { &mut *context.cast::<Collector>() };
-    for index in 0..history.dataValuesSize {
-        // SAFETY: `dataValues` 指向 `dataValuesSize` 个有效元素。
-        let value = unsafe { &*history.dataValues.add(index) };
-        collector.values.push(ua::DataValue::raw_ref(value).clone());
-    }
-
+    unsafe { append_history_data(data, &mut *context.cast::<Collector>()) };
     UA_Boolean::from(true)
 }
