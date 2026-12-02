@@ -121,3 +121,6 @@ capacity = 1024
 2. 已覆盖并发读写与停服回调；生产环境仍建议用独立压测工具测 p99 回调耗时；
 3. Average/Minimum/Maximum/TimeAverage 按 `Double` 返回，Count 按规范返回 `UInt32`；AggregateConfiguration 已支持 uncertain 处理、百分比质量阈值（按样本数，非时间加权）和 TimeAverage 的斜率外推；HistoryRead 返回值已设置 DataValue/Historian 信息位：raw 为 Raw、readAtTime 精确命中为 Raw、插值/边界保持为 Interpolated、聚合为 Calculated。
 4. 事件历史只支持内部阈值事件和标准 BaseEventType 字段，已随 SQLite 持久化；`whereClause` 暂不生效，`deleteEvent` 未实现；`deleteRawModified` 的 `isDeleteModified=true` 只清除修改记录（内存映射和 SQLite 修改列），保留 raw 样本；`readModified` 只返回仍带修改记录的样本。
+
+
+`readProcessed` 的 continuation point 会携带首次分页的有效起止时间，retention 淘汰首样本后仍按原桶边界继续。

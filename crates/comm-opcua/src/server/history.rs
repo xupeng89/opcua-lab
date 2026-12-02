@@ -151,6 +151,8 @@ struct HistoryModification {
 pub(crate) struct HistoryPage {
     pub(crate) samples: Vec<HistorySample>,
     pub(crate) next_offset: Option<usize>,
+    /// 聚合分页首次计算出的有效起止时间；continuation point 用它固定桶边界。
+    pub(crate) anchor: Option<(i128, i128)>,
 }
 
 #[derive(Debug)]
@@ -967,6 +969,7 @@ impl HistoryStore {
         HistoryPage {
             samples,
             next_offset,
+            anchor: None,
         }
     }
 
@@ -1010,6 +1013,7 @@ impl HistoryStore {
         HistoryPage {
             samples,
             next_offset,
+            anchor: None,
         }
     }
 
@@ -1152,6 +1156,7 @@ impl HistoryStore {
         )
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn aggregate_page_with_config(
         &self,
@@ -1163,6 +1168,32 @@ impl HistoryStore {
         config: AggregateConfig,
         offset: usize,
         max: usize,
+    ) -> HistoryPage {
+        self.aggregate_page_anchored(
+            point_id,
+            start_ns,
+            end_ns,
+            interval_ns,
+            kind,
+            config,
+            offset,
+            max,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn aggregate_page_anchored(
+        &self,
+        point_id: &str,
+        start_ns: i128,
+        end_ns: i128,
+        interval_ns: i128,
+        kind: AggregateKind,
+        config: AggregateConfig,
+        offset: usize,
+        max: usize,
+        anchor: Option<(i128, i128)>,
     ) -> HistoryPage {
         if interval_ns <= 0 || start_ns > end_ns {
             return HistoryPage::default();
@@ -1178,13 +1209,20 @@ impl HistoryStore {
             return HistoryPage::default();
         };
         // `0` 时间在 HistoryRead 里表示未指定边界；用首尾样本替换哨兵值，避免按
-        // i128::MIN..i128::MAX 分桶。显式边界保留，分桶仍从请求起点对齐。
-        let start_ns = if start_ns == i128::MIN {
-            first_ns
+        // i128::MIN..i128::MAX 分桶。显式边界保留，分桶仍从请求起点对齐。后续页
+        // 使用 continuation point 携带的锚点，避免 retention 淘汰首样本后桶边界漂移。
+        let (start_ns, end_ns) = if let Some((anchor_start, anchor_end)) = anchor {
+            (anchor_start, anchor_end)
         } else {
-            start_ns
+            (
+                if start_ns == i128::MIN {
+                    first_ns
+                } else {
+                    start_ns
+                },
+                if end_ns == i128::MAX { last_ns } else { end_ns },
+            )
         };
-        let end_ns = if end_ns == i128::MAX { last_ns } else { end_ns };
         if start_ns > end_ns {
             return HistoryPage::default();
         }
@@ -1318,6 +1356,7 @@ impl HistoryStore {
         HistoryPage {
             samples: result,
             next_offset,
+            anchor: Some((start_ns, end_ns)),
         }
     }
 }
@@ -2689,8 +2728,8 @@ unsafe extern "C" fn read_processed(
             continue;
         };
 
-        let offset = continuation_offset(&node.continuationPoint);
-        let page = store.aggregate_page_with_config(
+        let (offset, anchor) = aggregate_continuation(&node.continuationPoint);
+        let page = store.aggregate_page_anchored(
             &point_id,
             start_ns,
             end_ns,
@@ -2699,6 +2738,7 @@ unsafe extern "C" fn read_processed(
             AggregateConfig::from_details(details),
             offset,
             MAX_VALUES_PER_READ,
+            anchor,
         );
         if page.samples.is_empty() {
             result.statusCode = open62541_sys::UA_STATUSCODE_GOOD;
@@ -2719,7 +2759,8 @@ unsafe extern "C" fn read_processed(
             (*data).dataValues = values;
         }
         if let Some(next_offset) = page.next_offset {
-            set_continuation(result, next_offset);
+            let (anchor_start, anchor_end) = page.anchor.unwrap_or((start_ns, end_ns));
+            set_aggregate_continuation(result, next_offset, anchor_start, anchor_end);
         }
         result.statusCode = open62541_sys::UA_STATUSCODE_GOOD;
     }
@@ -2887,10 +2928,36 @@ fn continuation_offset(raw: &open62541_sys::UA_ByteString) -> usize {
     }
 }
 
+/// 解析聚合分页 continuation point：offset + 首次分页的起止时间锚点。
+fn aggregate_continuation(raw: &open62541_sys::UA_ByteString) -> (usize, Option<(i128, i128)>) {
+    let bytes = ua::ByteString::raw_ref(raw).as_bytes().unwrap_or(&[]);
+    if bytes.len() != 40 {
+        return (continuation_offset(raw), None);
+    }
+    let offset =
+        usize::try_from(u64::from_be_bytes(bytes[0..8].try_into().unwrap_or([0; 8]))).unwrap_or(0);
+    let start_ns = i128::from_be_bytes(bytes[8..24].try_into().unwrap_or([0; 16]));
+    let end_ns = i128::from_be_bytes(bytes[24..40].try_into().unwrap_or([0; 16]));
+    (offset, Some((start_ns, end_ns)))
+}
+
 /// 把下一页的偏移编码到 continuation point，由响应清理逻辑释放内存。
 fn set_continuation(result: &mut UA_HistoryReadResult, offset: usize) {
     let offset = u64::try_from(offset).unwrap_or(u64::MAX);
     result.continuationPoint = ua::ByteString::new(&offset.to_be_bytes()).into_raw();
+}
+
+fn set_aggregate_continuation(
+    result: &mut UA_HistoryReadResult,
+    offset: usize,
+    start_ns: i128,
+    end_ns: i128,
+) {
+    let mut bytes = [0u8; 40];
+    bytes[0..8].copy_from_slice(&u64::try_from(offset).unwrap_or(u64::MAX).to_be_bytes());
+    bytes[8..24].copy_from_slice(&start_ns.to_be_bytes());
+    bytes[24..40].copy_from_slice(&end_ns.to_be_bytes());
+    result.continuationPoint = ua::ByteString::new(&bytes).into_raw();
 }
 
 fn node_id_string(node_id: &open62541_sys::UA_NodeId) -> Option<String> {
@@ -3343,6 +3410,52 @@ mod tests {
         );
         assert_eq!(second.samples.len(), 1);
         assert_eq!(second.next_offset, None);
+    }
+
+    #[test]
+    fn aggregate_page_keeps_anchor_bucket_grid() {
+        let store = HistoryStore::new(10);
+        let anchor_start = unix_nanos(SystemTime::now());
+        let anchor_end = anchor_start + 300_000_000;
+        store.record(
+            "Temperature",
+            &state(
+                5.0,
+                SystemTime::UNIX_EPOCH + Duration::from_nanos(anchor_start as u64 + 150_000_000),
+            ),
+        );
+
+        let anchored = store.aggregate_page_anchored(
+            "Temperature",
+            i128::MIN,
+            i128::MAX,
+            100_000_000,
+            AggregateKind::Average,
+            AggregateConfig::default(),
+            1,
+            1,
+            Some((anchor_start, anchor_end)),
+        );
+        assert_eq!(anchored.samples.len(), 1);
+        assert_eq!(anchored.samples[0].timestamp_ns, anchor_start + 100_000_000);
+        assert_eq!(anchored.samples[0].value, PointValue::Double(5.0));
+        assert_eq!(anchored.anchor, Some((anchor_start, anchor_end)));
+
+        let drifted = store.aggregate_page_anchored(
+            "Temperature",
+            i128::MIN,
+            i128::MAX,
+            100_000_000,
+            AggregateKind::Average,
+            AggregateConfig::default(),
+            1,
+            1,
+            None,
+        );
+        assert!(
+            drifted.samples.is_empty(),
+            "未带锚点时第二页会按当前首样本重新对齐，示例应落在空桶"
+        );
     }
 
     #[test]
