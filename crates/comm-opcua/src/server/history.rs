@@ -173,7 +173,9 @@ struct StoredSample {
 #[derive(Debug, Clone)]
 struct StoredEvent {
     source: String,
+    source_name: String,
     timestamp_ns: i128,
+    receive_time_ns: i128,
     severity: u16,
     message: String,
 }
@@ -195,10 +197,10 @@ enum HistoryCommand {
         start_ns: i128,
         end_ns: i128,
     },
-    /// 按事件时间戳（即 EventId）删除事件。
+    /// 按 ReceiveTime（即 EventId 的编码来源）删除事件。
     DeleteEvents {
         source: String,
-        timestamps_ns: Vec<i128>,
+        receive_times_ns: Vec<i128>,
     },
 }
 
@@ -352,10 +354,10 @@ impl HistoryWriter {
         });
     }
 
-    fn send_delete_events(&self, source: &str, timestamps_ns: Vec<i128>) {
+    fn send_delete_events(&self, source: &str, receive_times_ns: Vec<i128>) {
         self.send_command(HistoryCommand::DeleteEvents {
             source: source.to_owned(),
-            timestamps_ns,
+            receive_times_ns,
         });
     }
 
@@ -381,9 +383,32 @@ impl Drop for HistoryWriter {
 #[derive(Debug, Clone)]
 struct HistoryEventRecord {
     source: String,
+    /// 事件源对象的 display name；旧库为空时回退到 source ID。
+    source_name: String,
+    /// 事件发生时间（触发点位的源时间戳）。
     time_ns: i128,
+    /// 服务端记录事件的时间；旧库为 0 时回退到 time_ns。
+    receive_time_ns: i128,
     severity: u16,
     message: String,
+}
+
+impl HistoryEventRecord {
+    fn effective_source_name(&self) -> &str {
+        if self.source_name.is_empty() {
+            &self.source
+        } else {
+            &self.source_name
+        }
+    }
+
+    fn effective_receive_time_ns(&self) -> i128 {
+        if self.receive_time_ns == 0 {
+            self.time_ns
+        } else {
+            self.receive_time_ns
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -418,7 +443,7 @@ impl EventFilterClause {
                 compare_numbers(f64::from(record.severity), self.operator, *expected)
             }
             ("SourceName", EventFilterValue::Text(expected)) => {
-                self.operator == EventFilterOp::Equal && record.source == *expected
+                self.operator == EventFilterOp::Equal && record.effective_source_name() == *expected
             }
             ("Message", EventFilterValue::Text(expected)) => {
                 self.operator == EventFilterOp::Equal && record.message == *expected
@@ -947,14 +972,15 @@ impl HistoryStore {
         open62541_sys::UA_STATUSCODE_GOOD
     }
 
-    /// 按时间戳（EventId）删除事件源的事件；返回实际删除的时间戳集合。
-    fn delete_events(&self, source: &str, timestamps_ns: &[i128]) -> HashSet<i128> {
-        let wanted: HashSet<i128> = timestamps_ns.iter().copied().collect();
+    /// 按 EventId（记录时间的 16 字节大端编码）删除事件源的事件；返回实际删除的 EventId 集合。
+    fn delete_events(&self, source: &str, receive_times_ns: &[i128]) -> HashSet<i128> {
+        let wanted: HashSet<i128> = receive_times_ns.iter().copied().collect();
         let mut removed = HashSet::new();
         let mut events = self.events.lock().unwrap_or_else(|err| err.into_inner());
         events.retain(|event| {
-            if event.source == source && wanted.contains(&event.time_ns) {
-                removed.insert(event.time_ns);
+            let event_id = event.effective_receive_time_ns();
+            if event.source == source && wanted.contains(&event_id) {
+                removed.insert(event_id);
                 false
             } else {
                 true
@@ -979,7 +1005,14 @@ impl HistoryStore {
 
     /// 分页读取：`offset` 是本页之前已返回的样本数。
     /// 记录一条内部事件；历史关闭时忽略。配置 SQLite 时通过写队列落盘。
-    pub(crate) fn record_event(&self, source: &str, severity: u16, message: &str) {
+    pub(crate) fn record_event(
+        &self,
+        source: &str,
+        source_name: &str,
+        severity: u16,
+        message: &str,
+        time_ns: i128,
+    ) {
         if !self.enabled {
             return;
         }
@@ -989,7 +1022,9 @@ impl HistoryStore {
         }
         let record = HistoryEventRecord {
             source: source.to_owned(),
-            time_ns: unix_nanos(SystemTime::now()),
+            source_name: source_name.to_owned(),
+            time_ns,
+            receive_time_ns: unix_nanos(SystemTime::now()),
             severity,
             message: message.to_owned(),
         };
@@ -998,7 +1033,9 @@ impl HistoryStore {
         if let Some(writer) = &self.writer {
             writer.send_event(StoredEvent {
                 source: record.source,
+                source_name: record.source_name,
                 timestamp_ns: record.time_ns,
+                receive_time_ns: record.receive_time_ns,
                 severity: record.severity,
                 message: record.message,
             });
@@ -1551,7 +1588,7 @@ fn numeric_value(value: &PointValue) -> Option<f64> {
     }
 }
 
-fn unix_nanos(time: SystemTime) -> i128 {
+pub(crate) fn unix_nanos(time: SystemTime) -> i128 {
     match time.duration_since(UNIX_EPOCH) {
         Ok(duration) => duration.as_nanos().cast_signed(),
         Err(error) => -error.duration().as_nanos().cast_signed(),
@@ -1595,7 +1632,9 @@ fn init_schema(connection: &Connection) -> Result<()> {
             CREATE TABLE IF NOT EXISTS history_events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 source TEXT NOT NULL,
+                source_name TEXT NOT NULL DEFAULT '',
                 timestamp_ns INTEGER NOT NULL,
+                receive_time_ns INTEGER NOT NULL DEFAULT 0,
                 severity INTEGER NOT NULL,
                 message TEXT NOT NULL
             );
@@ -1621,6 +1660,24 @@ fn ensure_history_columns(connection: &Connection) -> Result<()> {
             connection
                 .execute(
                     &format!("ALTER TABLE history_samples ADD COLUMN {name} {definition}"),
+                    [],
+                )
+                .with_context(|| format!("补充 History SQLite 列失败: {name}"))?;
+        }
+    }
+
+    let event_columns = connection
+        .prepare("PRAGMA table_info(history_events)")?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (name, definition) in [
+        ("source_name", "TEXT NOT NULL DEFAULT ''"),
+        ("receive_time_ns", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        if !event_columns.iter().any(|column| column == name) {
+            connection
+                .execute(
+                    &format!("ALTER TABLE history_events ADD COLUMN {name} {definition}"),
                     [],
                 )
                 .with_context(|| format!("补充 History SQLite 列失败: {name}"))?;
@@ -1727,7 +1784,7 @@ fn load_events(
         .unwrap_or(i64::MIN);
     let limit = i64::try_from(capacity).unwrap_or(i64::MAX);
     let mut statement = connection.prepare(
-        "SELECT source, timestamp_ns, severity, message
+        "SELECT source, source_name, timestamp_ns, receive_time_ns, severity, message
          FROM history_events
          WHERE timestamp_ns >= ?1
          ORDER BY id DESC
@@ -1736,9 +1793,11 @@ fn load_events(
     let rows = statement.query_map(params![cutoff, limit], |row| {
         Ok(HistoryEventRecord {
             source: row.get(0)?,
-            time_ns: i128::from(row.get::<_, i64>(1)?),
-            severity: row.get(2)?,
-            message: row.get(3)?,
+            source_name: row.get(1)?,
+            time_ns: i128::from(row.get::<_, i64>(2)?),
+            receive_time_ns: i128::from(row.get::<_, i64>(3)?),
+            severity: row.get(4)?,
+            message: row.get(5)?,
         })
     })?;
     let mut events = VecDeque::new();
@@ -1834,13 +1893,13 @@ fn write_batch(
             }
             HistoryCommand::DeleteEvents {
                 source,
-                timestamps_ns,
+                receive_times_ns,
             } => {
-                for timestamp_ns in timestamps_ns {
+                for receive_time_ns in receive_times_ns {
                     transaction.execute(
                         "DELETE FROM history_events
-                         WHERE source = ?1 AND timestamp_ns = ?2",
-                        params![source, to_sqlite_ns(*timestamp_ns)],
+                         WHERE source = ?1 AND receive_time_ns = ?2",
+                        params![source, to_sqlite_ns(*receive_time_ns)],
                     )?;
                 }
             }
@@ -1852,11 +1911,13 @@ fn write_batch(
 
 fn insert_event(connection: &Connection, event: &StoredEvent) -> rusqlite::Result<()> {
     connection.execute(
-        "INSERT INTO history_events (source, timestamp_ns, severity, message)
-         VALUES (?1, ?2, ?3, ?4)",
+        "INSERT INTO history_events (source, source_name, timestamp_ns, receive_time_ns, severity, message)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![
             &event.source,
+            &event.source_name,
             to_sqlite_ns(event.timestamp_ns),
+            to_sqlite_ns(event.receive_time_ns),
             event.severity,
             &event.message,
         ],
@@ -2456,7 +2517,7 @@ unsafe extern "C" fn delete_raw_modified(
     result.statusCode = store_delete_range(context.store.as_ref(), &point_id, start_ns, end_ns);
 }
 
-/// DeleteEvents：按 EventId（即事件时间戳的 16 字节大端编码）删除事件。
+/// DeleteEvents：按 EventId（即记录时间 ReceiveTime 的 16 字节大端编码）删除事件。
 /// 每个 EventId 单独返回操作状态；未知或格式非法的 ID 返回 `BadEventIdUnknown`。
 unsafe extern "C" fn delete_event(
     _server: *mut UA_Server,
@@ -2991,19 +3052,24 @@ fn event_field_variant(
 ) -> Option<ua::Variant> {
     match name {
         "EventId" => {
-            let bytes = record.time_ns.to_be_bytes();
+            let bytes = record.effective_receive_time_ns().to_be_bytes();
             Some(ua::Variant::scalar(ua::ByteString::new(&bytes)))
         }
         "EventType" => Some(ua::Variant::scalar(ua::NodeId::ns0(
             open62541_sys::UA_NS0ID_BASEEVENTTYPE,
         ))),
         "SourceNode" => Some(ua::Variant::scalar(source_node.clone())),
-        "SourceName" => ua::String::new(&record.source)
+        "SourceName" => ua::String::new(record.effective_source_name())
             .ok()
             .map(ua::Variant::scalar),
-        "Time" | "ReceiveTime" => ua::DateTime::try_from_unix_timestamp_nanos(record.time_ns)
+        "Time" => ua::DateTime::try_from_unix_timestamp_nanos(record.time_ns)
             .ok()
             .map(ua::Variant::scalar),
+        "ReceiveTime" => {
+            ua::DateTime::try_from_unix_timestamp_nanos(record.effective_receive_time_ns())
+                .ok()
+                .map(ua::Variant::scalar)
+        }
         "Severity" => Some(ua::Variant::scalar(ua::UInt16::new(record.severity))),
         "Message" => ua::LocalizedText::new("zh-CN", &record.message)
             .ok()

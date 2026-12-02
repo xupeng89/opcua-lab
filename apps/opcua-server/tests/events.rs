@@ -56,6 +56,38 @@ message = "Temperature critical"
 sqlite_path = "history.sqlite3"
 "#;
 
+fn source_name_filter(source_name: &str) -> ua::EventFilter {
+    use open62541::{DataType, FilterOperand};
+    let operand = |name: &str| {
+        ua::SimpleAttributeOperand::init()
+            .with_type_definition_id(ua::NodeId::ns0(open62541_sys::UA_NS0ID_BASEEVENTTYPE))
+            .with_browse_path(&[ua::QualifiedName::new(0, name)])
+            .with_attribute_id(&ua::AttributeId::VALUE)
+    };
+    let select: Vec<_> = [
+        "EventId",
+        "EventType",
+        "SourceName",
+        "Severity",
+        "Time",
+        "Message",
+        "ReceiveTime",
+    ]
+    .iter()
+    .map(|name| operand(name))
+    .collect();
+    let field: Box<dyn FilterOperand> = Box::new(operand("SourceName"));
+    let literal: Box<dyn FilterOperand> = Box::new(ua::LiteralOperand::new(ua::Variant::scalar(
+        ua::String::new(source_name).unwrap(),
+    )));
+    let element = ua::ContentFilterElement::init()
+        .with_filter_operator(ua::FilterOperator::EQUALS)
+        .with_filter_operands(&[field, literal]);
+    ua::EventFilter::init()
+        .with_select_clauses(&select)
+        .with_where_clause(ua::ContentFilter::init().with_elements(&[element]))
+}
+
 async fn wait_event(
     rx: &mut mpsc::UnboundedReceiver<comm_opcua::client_api::EventNotification>,
 ) -> Result<comm_opcua::client_api::EventNotification> {
@@ -166,7 +198,7 @@ async fn event_history_returns_triggered_base_events() -> Result<()> {
         .find(|event| event.message.contains("Temperature over limit"))
         .context("服务端没有记录阈值事件")?;
     assert_eq!(recorded.severity, 600);
-    assert_eq!(recorded.source_name, "Process");
+    assert_eq!(recorded.source_name, "DTSP Process");
     assert!(!recorded.event_id.is_empty(), "EventId 应被填充");
     assert!(recorded.time.is_some(), "Time 应被填充");
     Ok(())
@@ -233,6 +265,73 @@ async fn event_history_honors_severity_where_clause() -> Result<()> {
         &event_history_filter(950),
     )?;
     assert!(none.is_empty(), "severity >= 950 不应返回事件");
+    history.disconnect();
+    Ok(())
+}
+
+#[tokio::test]
+async fn event_history_time_and_source_name_semantics() -> Result<()> {
+    let port = free_port()?;
+    let (endpoint, _server) = TestServer::start(port, POINTS)?;
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, NAMESPACE_URI).await?;
+    let process = ua::NodeId::string(ns, "Process");
+    let temperature = ua::NodeId::string(ns, "Temperature");
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let _events = EventSession::start(&client, &process, tx, EventOptions::default()).await?;
+    let before = SystemTime::now();
+    write_typed_value(&client, &temperature, "35").await?;
+    let after_write = SystemTime::now();
+    let live = wait_event(&mut rx).await?;
+    disconnect(client).await;
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .context("系统时间早于 Unix epoch")?
+        .as_nanos();
+    let start = ua::DateTime::try_from_unix_timestamp_nanos(i128::try_from(now)? - 60_000_000_000)?;
+    let end = ua::DateTime::try_from_unix_timestamp_nanos(i128::try_from(now)? + 60_000_000_000)?;
+    let mut history = connect_sync(&endpoint, &SecuritySettings::default())?;
+    let events = read_event_history(&mut history, &process, &start, &end, 0)?;
+    let recorded = events
+        .iter()
+        .find(|event| event.severity == 600)
+        .context("缺少 severity 600 事件")?;
+
+    // SourceName 用对象 display name，与 live 事件一致。
+    assert_eq!(recorded.source_name, "DTSP Process");
+    assert_eq!(live.source_name, "DTSP Process");
+
+    // Time = 触发点位的源时间戳（落在写入区间内，而非监控检测时刻）；
+    // ReceiveTime = 服务端记录时间，不早于 Time。
+    let time = recorded.time.context("Time 应被填充")?;
+    let receive_time = recorded.receive_time.context("ReceiveTime 应被填充")?;
+    assert!(
+        time >= before && time <= after_write,
+        "Time 应落在写入区间内: {time:?} not in [{before:?}, {after_write:?}]"
+    );
+    assert!(receive_time >= time, "ReceiveTime 不应早于 Time");
+
+    // SourceName 等值过滤按 display name 匹配，旧 source ID 不再命中。
+    let filtered = read_event_history_with_filter(
+        &mut history,
+        &process,
+        &start,
+        &end,
+        0,
+        &source_name_filter("DTSP Process"),
+    )?;
+    assert_eq!(filtered.len(), 1);
+    let none = read_event_history_with_filter(
+        &mut history,
+        &process,
+        &start,
+        &end,
+        0,
+        &source_name_filter("Process"),
+    )?;
+    assert!(none.is_empty(), "按旧 source ID 过滤不应再匹配");
     history.disconnect();
     Ok(())
 }

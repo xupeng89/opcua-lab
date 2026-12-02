@@ -25,6 +25,8 @@ pub struct EventNotification {
     pub source_name: String,
     pub severity: u16,
     pub time: Option<SystemTime>,
+    /// 服务端接收/记录事件的时间；历史读取时与 Time（事件发生时间）区分。
+    pub receive_time: Option<SystemTime>,
     pub message: String,
     /// 原始字段文本，排查自定义事件类型时保留；标准字段已解析到上面的结构体。
     pub raw_fields: Vec<String>,
@@ -87,13 +89,14 @@ impl EventOptions {
 }
 
 /// 标准 BaseEventType 字段；与 [`EventNotification`] 的解析位置一一对应。
-const EVENT_FIELDS: [&str; 6] = [
+const EVENT_FIELDS: [&str; 7] = [
     "EventId",
     "EventType",
     "SourceName",
     "Severity",
     "Time",
     "Message",
+    "ReceiveTime",
 ];
 
 fn event_operand(name: &str) -> ua::SimpleAttributeOperand {
@@ -157,6 +160,9 @@ pub(crate) fn parse_event(fields: &[ua::Variant]) -> EventNotification {
         .and_then(localized_text)
         .or_else(|| field(5).map(variant_to_string))
         .unwrap_or_default();
+    let receive_time = field(6)
+        .and_then(|value| value.to_scalar::<ua::DateTime>())
+        .and_then(|time| ua_datetime_to_systemtime(&time));
 
     EventNotification {
         event_id,
@@ -165,6 +171,7 @@ pub(crate) fn parse_event(fields: &[ua::Variant]) -> EventNotification {
         source_name,
         severity,
         time,
+        receive_time,
         message,
         raw_fields: fields.iter().map(variant_to_string).collect(),
     }
@@ -296,7 +303,8 @@ mod tests {
         let _filter = event_filter();
         assert_eq!(EVENT_FIELDS[0], "EventId");
         assert_eq!(EVENT_FIELDS[5], "Message");
-        assert_eq!(EVENT_FIELDS.len(), 6);
+        assert_eq!(EVENT_FIELDS[6], "ReceiveTime");
+        assert_eq!(EVENT_FIELDS.len(), 7);
     }
 
     #[test]

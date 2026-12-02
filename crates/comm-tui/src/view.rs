@@ -1362,6 +1362,7 @@ mod tests {
             source_name: "Process".into(),
             severity: 600,
             time: None,
+            receive_time: None,
             message: "Temperature over limit".into(),
             raw_fields: vec!["event-1".into()],
         });

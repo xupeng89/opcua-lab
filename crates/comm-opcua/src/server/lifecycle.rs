@@ -75,6 +75,12 @@ fn run_generation(
 
         // 事件监控线程与 Server 同代：配置重载后 rules/source 映射一起重建。
         let event_rules = context.points.events.clone();
+        let event_source_names: std::collections::HashMap<String, String> = context
+            .points
+            .objects
+            .iter()
+            .map(|object| (object.id.clone(), object.display_name.clone()))
+            .collect();
         let event_targets: Vec<EventTarget> = runtimes
             .iter()
             .map(|runtime| EventTarget {
@@ -95,6 +101,7 @@ fn run_generation(
                 monitor_events(
                     &event_targets,
                     &event_rules,
+                    &event_source_names,
                     &store,
                     event_history.as_deref(),
                     &running,

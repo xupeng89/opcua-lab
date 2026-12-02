@@ -767,6 +767,7 @@ mod tests {
             source_name: "Process".into(),
             severity,
             time: None,
+            receive_time: None,
             message: "Temperature high".into(),
             raw_fields: Vec::new(),
         }

@@ -10,7 +10,7 @@
 - 每个点位默认保留最近 1024 条，可通过 `[history].capacity` 调整；
 - 可按 `[history].retention_secs` 按时间淘汰样本；省略时只受容量限制；
 - 每次读取最多返回 1000 条，超过时通过 continuation point 分页；
-- 已实现 `readRaw`、`readProcessed`（Average/Minimum/Maximum/TimeAverage/Count，含 continuation point）、`readAtTime`（含 continuation point）、`readModified`，以及 `updateData` / `deleteRawModified`；SQLite 会持久化样本变更和修改类型/修改时间/修改用户，重启后 `readModified` 仍能返回 REPLACE / UPDATE 及原用户名；`readEvent` 支持内部阈值事件的标准 BaseEventType 字段和 `whereClause` 的 Severity 数值比较、SourceName/Message 等值过滤，`deleteEvent` 按 EventId 删除事件（逐 ID 返回操作状态），事件与样本一样写入 SQLite；
+- 已实现 `readRaw`、`readProcessed`（Average/Minimum/Maximum/TimeAverage/Count，含 continuation point）、`readAtTime`（含 continuation point）、`readModified`，以及 `updateData` / `deleteRawModified`；SQLite 会持久化样本变更和修改类型/修改时间/修改用户，重启后 `readModified` 仍能返回 REPLACE / UPDATE 及原用户名；`readEvent` 支持内部阈值事件的标准 BaseEventType 字段（SourceName=对象 display name、Time=点位源时间戳、ReceiveTime=服务端记录时间）和 `whereClause` 的 Severity 数值比较、SourceName/Message 等值过滤，`deleteEvent` 按 EventId（ReceiveTime 编码）删除事件（逐 ID 返回操作状态），事件与样本一样写入 SQLite；
 - HistoryRead 复用点位 `read_roles`：配置了 `security.users` 时按会话角色校验，未登录会话拒绝读取；
 - HistoryUpdate 复用点位 `write_roles`：配置了 `security.users` 时按会话角色校验，未登录会话拒绝写入。
 
@@ -25,9 +25,9 @@
   - `read_processed`：按 `processingInterval` 分桶，返回 Average/Minimum/Maximum/TimeAverage/Count 聚合值，空桶跳过；支持 AggregateConfiguration 的 `treatUncertainAsBad`、`percentDataBad`、`percentDataGood`（按桶内数据持续时间加权）和 TimeAverage 的 `useSlopedExtrapolation`，每页最多 1000 个桶，超过时通过 continuation point 续读；
   - `read_at_time`：按请求时间返回样本；`useSimpleBounds=true` 时保持前值，`false` 时在前后同类型数值之间线性插值，末尾之后按 stepped 外推；早于首条样本返回 `BadNoData`；每次最多处理 1000 个时间点，超过时通过 continuation point 续读；
   - `read_modified`：把历史样本连同 `UA_ModificationInfo` 返回；普通样本按 INSERT，`updateData` 写入的样本带 REPLACE / UPDATE 类型；修改元信息随样本写入 SQLite，重启后加载回内存；复用 raw 分页；
-  - `read_event`：从事件环形缓冲读取事件源的历史事件，按记录顺序分页；按请求过滤器构造标准 BaseEventType 字段，并支持 `whereClause` 的受限子集（多个二元比较按 AND 组合，Severity 支持 =/>=/>/<=/<，SourceName/Message 支持 =），复用 continuation point；
-  - `record_event`：事件监控线程在 `create_event` 成功后写一条事件记录，事件历史容量与样本容量一致；配置 SQLite 时通过同一写队列批量落盘，启动时恢复最近事件；
-  - `delete_event`：按 EventId（事件时间戳的 16 字节大端编码）删除事件源的事件，每个 ID 单独返回 Good / BadEventIdUnknown，空列表返回 BadNothingToDo；删除通过写队列同步到 SQLite，重启后不恢复；权限复用 HistoryUpdate 的 write_roles 校验；
+  - `read_event`：从事件环形缓冲读取事件源的历史事件，按记录顺序分页；按请求过滤器构造标准 BaseEventType 字段（EventId/EventType/SourceName/Severity/Time/Message/ReceiveTime），并支持 `whereClause` 的受限子集（多个二元比较按 AND 组合，Severity 支持 =/>=/>/<=/<，SourceName/Message 支持 =），复用 continuation point；字段语义与 live 事件对齐：SourceName 返回事件源对象的 display name（而非配置 source ID），Time 为触发点位的源时间戳，ReceiveTime 为服务端记录时间；SourceName 等值过滤按 display name 匹配；
+  - `record_event`：事件监控线程在 `create_event` 成功后写一条事件记录，同时记录 source_name（对象 display name）、time_ns（点位源时间戳）与 receive_time_ns（记录时刻）；事件历史容量与样本容量一致；配置 SQLite 时通过同一写队列批量落盘，启动时恢复最近事件；旧库缺列时 source_name 回退 source ID、receive_time_ns 回退 time_ns；
+  - `delete_event`：按 EventId（ReceiveTime 即服务端记录时间的 16 字节大端编码）删除事件源的事件，每个 ID 单独返回 Good / BadEventIdUnknown，空列表返回 BadNothingToDo；删除按 receive_time_ns 匹配并通过写队列同步到 SQLite，重启后不恢复；权限复用 HistoryUpdate 的 write_roles 校验；
   - `update_data` / `delete_raw_modified`：解析 `UA_UpdateDataDetails` / `UA_DeleteRawModifiedDetails`，在内存环形缓冲中插入、替换、更新或删除样本，并维护修改信息；变更通过 `HistoryCommand` 投递给 SQLite 后台线程，Replace/Update 先删同时间戳旧行再插入，同时写入 `update_type` / `modification_time_ns` / `user_name`；
   - `at_time_sample` / `aggregate_page`：在锁内完成按时点查找、插值和分桶计算，`offset`/`max` 控制分页。
 - `crates/comm-opcua/src/data_source.rs`
@@ -91,7 +91,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 - `readModified` 读取 3 条外部写入，`numValuesPerNode = 2` 时自动续读并返回 41/42/43；
 - `updateData(Insert)` 插入 99 后 raw 历史变为 4 条；`deleteRawModified` 删除时间范围后 raw 历史为空；
 - HistoryUpdate Replace/Insert 后优雅重启，SQLite 恢复 71/72/88/99，且 `readModified` 仍把 88 标记为 REPLACE；安全模式下 `operator` 插入的样本，`readModified` 返回 `user_name = "operator"`；再删除并重启，历史保持为空；
-- 阈值事件触发后，`readEvent` 返回 severity=600、SourceName=Process、非空 EventId 和 Time；回落再触发产生第二条事件，`numValuesPerNode = 1` 时客户端自动续读返回两条；优雅重启后事件历史仍能读回；
+- 阈值事件触发后，`readEvent` 返回 severity=600、SourceName=DTSP Process（对象 display name，与 live 事件一致）、非空 EventId、Time 和 ReceiveTime；Time 落在触发点位的写入时间区间内（而非监控检测时刻），ReceiveTime 不早于 Time；回落再触发产生第二条事件，`numValuesPerNode = 1` 时客户端自动续读返回两条；优雅重启后事件历史仍能读回；SourceName 等值过滤按 display name 命中、按旧 source ID 不再命中；
 - 3 个并发读取线程与外部写入同时运行，75 次 HistoryRead 全部成功，p99 低于 2 s；
 - 读取线程持续请求时发送 SIGTERM，服务端完成正常收尾，读取线程退出且测试在 10 s 内结束。
 
@@ -122,7 +122,7 @@ capacity = 1024
 1. 调整 SQLite 批大小/检查点策略，并评估大批量下的写入延迟。
 2. 已覆盖并发读写与停服回调；生产环境仍建议用独立压测工具测 p99 回调耗时；
 3. Average/Minimum/Maximum/TimeAverage 按 `Double` 返回，Count 按规范返回 `UInt32`；AggregateConfiguration 已支持 uncertain 处理、百分比质量阈值（按桶内数据持续时间加权；分母为桶内有样本覆盖的持续时间，TimeAverage 会计入桶首保持值）和 TimeAverage 的斜率外推；HistoryRead 返回值已设置 DataValue/Historian 信息位：raw 为 Raw、readAtTime 精确命中为 Raw、插值/边界保持为 Interpolated、聚合为 Calculated。
-4. 事件历史只支持内部阈值事件和标准 BaseEventType 字段，已随 SQLite 持久化；`whereClause` 只支持 Severity 数值比较和 SourceName/Message 等值过滤，其他字段、Like/And/Or 等操作符返回 `BadHistoryOperationUnsupported`；`deleteEvent` 已支持按 EventId 删除（EventId 由时间戳生成，非 open62541 原始事件 ID）；`deleteRawModified` 的 `isDeleteModified=true` 只清除修改记录（内存映射和 SQLite 修改列），保留 raw 样本；`readModified` 只返回仍带修改记录的样本。
+4. 事件历史只支持内部阈值事件和标准 BaseEventType 字段，已随 SQLite 持久化；`whereClause` 只支持 Severity 数值比较和 SourceName/Message 等值过滤，其他字段、Like/And/Or 等操作符返回 `BadHistoryOperationUnsupported`；`deleteEvent` 已支持按 EventId 删除（EventId 由 ReceiveTime 即服务端记录时间编码生成，非 open62541 原始事件 ID；用记录时间而非事件时间可避免同一次写入触发多条规则时 EventId 碰撞）；事件字段语义已与 live 对齐：SourceName=对象 display name、Time=点位源时间戳、ReceiveTime=服务端记录时间；`deleteRawModified` 的 `isDeleteModified=true` 只清除修改记录（内存映射和 SQLite 修改列），保留 raw 样本；`readModified` 只返回仍带修改记录的样本。
 
 
 `readProcessed` 的 continuation point 会携带首次分页的有效起止时间，retention 淘汰首样本后仍按原桶边界继续。

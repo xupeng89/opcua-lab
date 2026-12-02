@@ -49,6 +49,7 @@ fn numeric_value(value: &PointValue) -> Option<f64> {
 pub(crate) fn monitor_events(
     targets: &[EventTarget],
     rules: &[EventConfig],
+    source_names: &HashMap<String, String>,
     store: &PointStore,
     history: Option<&super::history::HistoryStore>,
     running: &AtomicBool,
@@ -61,24 +62,28 @@ pub(crate) fn monitor_events(
                 continue;
             }
 
-            let triggered = match store.get(&rule.point) {
-                Ok(state) if state.quality == PointQuality::Good => numeric_value(&state.value)
-                    .map(|value| rule.condition.matches(value, rule.threshold)),
-                Ok(_) | Err(_) => None,
-            };
-
-            let Some(triggered) = triggered else {
+            // 单次读取同时用于边沿检测、消息取值和事件 Time（点位源时间戳）。
+            let Some(state) = store
+                .get(&rule.point)
+                .ok()
+                .filter(|state| state.quality == PointQuality::Good)
+            else {
                 // Bad/缺失时复位边沿，恢复 Good 后仍越限可以重新报一次。
                 active[index] = false;
                 continue;
             };
+            let Some(value) = numeric_value(&state.value) else {
+                active[index] = false;
+                continue;
+            };
+            let triggered = rule.condition.matches(value, rule.threshold);
 
             if triggered && !active[index] {
-                let value = store
-                    .get(&rule.point)
-                    .ok()
-                    .and_then(|state| numeric_value(&state.value))
-                    .unwrap_or(rule.threshold);
+                let time_ns = super::history::unix_nanos(state.timestamp);
+                let source_name = source_names
+                    .get(&rule.source)
+                    .map(String::as_str)
+                    .unwrap_or(&rule.source);
                 let message = rule.message(value).replace('\0', " ");
 
                 let mut recorded = false;
@@ -101,7 +106,13 @@ pub(crate) fn monitor_events(
                     ) {
                         Ok(event_id) => {
                             if !recorded && let Some(history) = history {
-                                history.record_event(&rule.source, rule.severity, &message);
+                                history.record_event(
+                                    &rule.source,
+                                    source_name,
+                                    rule.severity,
+                                    &message,
+                                    time_ns,
+                                );
                                 recorded = true;
                             }
                             comm_core::log_out!(
