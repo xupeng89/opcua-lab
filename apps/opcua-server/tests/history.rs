@@ -350,6 +350,46 @@ async fn history_read_processed_follows_continuation_points() -> Result<()> {
 }
 
 #[tokio::test]
+async fn history_read_at_time_follows_continuation_points() -> Result<()> {
+    let port = free_port()?;
+    let (endpoint, _server) = TestServer::start(port, POINTS)?;
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, NAMESPACE_URI).await?;
+    let temperature = ua::NodeId::string(ns, "Temperature");
+
+    write_typed_value(&client, &temperature, "77").await?;
+    disconnect(client).await;
+
+    let now = unix_nanos(Duration::ZERO)?;
+    let times = (0..1005)
+        .map(|index| {
+            ua::DateTime::try_from_unix_timestamp_nanos(now + i128::from(index as i64) * 1_000_000)
+                .context("构造 readAtTime 请求时间失败")
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let mut history_client = Client::new(&endpoint)?;
+    let values = read_at_time_history(&mut history_client, &temperature, &times)?;
+    history_client.disconnect();
+
+    assert_eq!(
+        values.len(),
+        times.len(),
+        "readAtTime 应跟随分页返回全部时间点"
+    );
+    for value in &values {
+        let value = value
+            .value()
+            .and_then(|variant| variant.to_scalar::<ua::Double>())
+            .map(|value| value.value())
+            .context("readAtTime 分页结果不是 Double")?;
+        assert!((value - 77.0).abs() < f64::EPSILON);
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn history_read_at_time_returns_nearest_value() -> Result<()> {
     let port = free_port()?;
     let (endpoint, _server) = TestServer::start(port, POINTS)?;

@@ -5,7 +5,7 @@
 //! - `read_processed_average_history()` / `read_processed_history()` 手工构造
 //!   `UA_HistoryReadRequest`，请求 Average/Minimum/Maximum/TimeAverage/Count 聚合，
 //!   并自动跟随 continuation point；
-//! - `read_at_time_history()` 请求指定时间点最近的历史值。
+//! - `read_at_time_history()` 请求指定时间点最近的历史值，并自动跟随 continuation point。
 //!
 //! 两者都在调用返回前把 `UA_DataValue` 深拷贝到 Rust Vec。
 
@@ -224,6 +224,31 @@ pub fn read_at_time_history(
         bail!("read_at_time_history 至少需要一个时间点");
     }
 
+    let mut values = Vec::new();
+    let mut continuation = None;
+    // 服务端每次最多处理 1000 个请求时间；这里跟随 continuation point。
+    for _ in 0..1024 {
+        let (page, status, next) =
+            request_at_time_page(client, node_id, times, continuation.as_deref())?;
+        if !status.is_good() {
+            bail!("HistoryRead AtTime 失败: {status:?}");
+        }
+        values.extend(page);
+        let Some(next) = next else {
+            return Ok(values);
+        };
+        continuation = Some(next);
+    }
+    bail!("HistoryRead AtTime 分页次数超过上限")
+}
+
+/// 请求一页按时间点读取结果；返回本页值、节点状态和下一页 continuation point。
+fn request_at_time_page(
+    client: &mut Client,
+    node_id: &ua::NodeId,
+    times: &[ua::DateTime],
+    continuation: Option<&[u8]>,
+) -> Result<(Vec<ua::DataValue>, ua::StatusCode, Option<Vec<u8>>)> {
     let mut request_times = times
         .iter()
         .cloned()
@@ -238,6 +263,9 @@ pub fn read_at_time_history(
         nodeId: node_id.clone().into_raw(),
         ..UA_HistoryReadValueId::default()
     };
+    if let Some(bytes) = continuation {
+        node.continuationPoint = ua::ByteString::new(bytes).into_raw();
+    }
     let mut extension = UA_ExtensionObject {
         encoding: UA_ExtensionObjectEncoding::UA_EXTENSIONOBJECT_DECODED,
         ..UA_ExtensionObject::default()
@@ -261,6 +289,7 @@ pub fn read_at_time_history(
     let service_status = ua::StatusCode::from_raw(response.responseHeader.serviceResult);
     let mut collector = Collector::default();
     let mut result_status = service_status.clone();
+    let mut next = None;
 
     if service_status.is_good() {
         if response.resultsSize == 0 || response.results.is_null() {
@@ -272,6 +301,11 @@ pub fn read_at_time_history(
             if result_status.is_good() {
                 // SAFETY: `historyData` 是响应持有的 ExtensionObject，清理前有效。
                 unsafe { append_history_data(&result.historyData, &mut collector) };
+                if let Some(bytes) = ua::ByteString::raw_ref(&result.continuationPoint).as_bytes()
+                    && !bytes.is_empty()
+                {
+                    next = Some(bytes.to_vec());
+                }
             }
         }
     }
@@ -283,12 +317,11 @@ pub fn read_at_time_history(
     }
     drop(request_times);
 
-    if !result_status.is_good() {
-        bail!("HistoryRead AtTime 失败: {result_status:?}");
+    if !service_status.is_good() {
+        bail!("HistoryRead AtTime 服务失败: {service_status:?}");
     }
-    Ok(collector.values)
+    Ok((collector.values, result_status, next))
 }
-
 /// 把响应里的 `UA_HistoryData` 深拷贝到 collector；非预期类型直接忽略。
 unsafe fn append_history_data(data: *const UA_ExtensionObject, collector: &mut Collector) {
     if data.is_null() {

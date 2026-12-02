@@ -1240,14 +1240,6 @@ unsafe extern "C" fn read_at_time(
         }
         return;
     }
-    if details.reqTimesSize > MAX_VALUES_PER_READ {
-        for index in 0..nodes_to_read_size {
-            // SAFETY: 结果数组由 open62541 按 `nodes_to_read_size` 分配。
-            let result = unsafe { &mut *(*response).results.add(index) };
-            result.statusCode = open62541_sys::UA_STATUSCODE_BADTOOMANYOPERATIONS;
-        }
-        return;
-    }
 
     // SAFETY: 参数由 open62541 在调用期间保证有效；上下文由 `install()` 持有。
     let context = unsafe { &*context.cast::<HistoryContext>() };
@@ -1283,9 +1275,13 @@ unsafe extern "C" fn read_at_time(
             continue;
         };
 
-        let mut built = Vec::with_capacity(details.reqTimesSize);
+        let offset = continuation_offset(&node.continuationPoint).min(details.reqTimesSize);
+        let end_index = offset
+            .saturating_add(MAX_VALUES_PER_READ)
+            .min(details.reqTimesSize);
+        let mut built = Vec::with_capacity(end_index.saturating_sub(offset));
         let mut failed = false;
-        for time_index in 0..details.reqTimesSize {
+        for time_index in offset..end_index {
             // SAFETY: `reqTimes` 指向 `reqTimesSize` 个有效时间。
             let timestamp_ns = unsafe {
                 ua::DateTime::raw_ref(&*details.reqTimes.add(time_index)).as_unix_timestamp_nanos()
@@ -1306,6 +1302,7 @@ unsafe extern "C" fn read_at_time(
             continue;
         }
 
+        let built_len = built.len();
         let Some(values) = data_value_array(built) else {
             result.statusCode = open62541_sys::UA_STATUSCODE_BADOUTOFMEMORY;
             continue;
@@ -1314,8 +1311,11 @@ unsafe extern "C" fn read_at_time(
         // SAFETY: `data` 是 open62541 预分配的 UA_HistoryData，数组由 UA_Array_new 分配，
         // 响应清理时会通过 UA_Array_delete 释放。
         unsafe {
-            (*data).dataValuesSize = details.reqTimesSize;
+            (*data).dataValuesSize = built_len;
             (*data).dataValues = values;
+        }
+        if end_index < details.reqTimesSize {
+            set_continuation(result, end_index);
         }
         result.statusCode = open62541_sys::UA_STATUSCODE_GOOD;
     }

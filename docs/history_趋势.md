@@ -10,7 +10,7 @@
 - 每个点位默认保留最近 1024 条，可通过 `[history].capacity` 调整；
 - 可按 `[history].retention_secs` 按时间淘汰样本；省略时只受容量限制；
 - 每次读取最多返回 1000 条，超过时通过 continuation point 分页；
-- 已实现 `readRaw`、`readProcessed`（Average/Minimum/Maximum/TimeAverage/Count，含 continuation point）与 `readAtTime`；修改历史、事件历史仍未实现；
+- 已实现 `readRaw`、`readProcessed`（Average/Minimum/Maximum/TimeAverage/Count，含 continuation point）与 `readAtTime`（含 continuation point）；修改历史、事件历史仍未实现；
 - HistoryRead 复用点位 `read_roles`：配置了 `security.users` 时按会话角色校验，未登录会话拒绝读取。
 
 ## 实现位置
@@ -22,7 +22,7 @@
   - `read_raw`：在 open62541 服务线程内同步读取内存，填充 `UA_HistoryData`；
   - `read_page`：按 offset 返回一页，并把下一页 offset 编码进 continuation point；
   - `read_processed`：按 `processingInterval` 分桶，返回 Average/Minimum/Maximum/TimeAverage/Count 聚合值，空桶跳过；每页最多 1000 个桶，超过时通过 continuation point 续读；
-  - `read_at_time`：按请求时间返回最近一个不晚于该时刻的样本，缺失时间点返回 `BadNoData`；
+  - `read_at_time`：按请求时间返回最近一个不晚于该时刻的样本，缺失时间点返回 `BadNoData`；每次最多处理 1000 个时间点，超过时通过 continuation point 续读；
   - `latest_at_or_before` / `aggregate_page`：在锁内完成按时点查找和分桶计算，`offset`/`max` 控制分页。
 - `crates/comm-opcua/src/data_source.rs`
   - 外部写入成功后记录一条历史；
@@ -39,7 +39,7 @@
   - `read_raw_history()`：调用 `UA_Client_HistoryRead_raw`，回调内深拷贝 `UA_DataValue`；
   - `read_processed_average_history()`：手工构造 `UA_ReadProcessedDetails` + `UA_HistoryReadRequest`，请求 Average 聚合；
   - `read_processed_history()`：按 AggregateFunction 节点 ID 请求 Average/Minimum/Maximum/TimeAverage/Count，并自动跟随 continuation point；
-  - `read_at_time_history()`：按请求时间列表读取最近样本。
+  - `read_at_time_history()`：按请求时间列表读取最近样本，并自动跟随 continuation point。
 
 ## 线程与锁
 
@@ -74,6 +74,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 - 同一批数据请求 Count 和 TimeAverage，Count 返回 4，TimeAverage 接近最后保持值 4.0；
 - 单样本 + 1 ms 桶请求 TimeAverage，跨 1000 个桶后客户端自动续读，最终返回超过 1000 个结果；
 - `readAtTime` 请求写入后的时间返回 63，早于首条样本的时间返回 `BadNoData`；
+- `readAtTime` 一次请求 1005 个时间点，客户端自动续读并返回全部 1005 个结果；
 - 3 个并发读取线程与外部写入同时运行，75 次 HistoryRead 全部成功，p99 低于 2 s；
 - 读取线程持续请求时发送 SIGTERM，服务端完成正常收尾，读取线程退出且测试在 10 s 内结束。
 
