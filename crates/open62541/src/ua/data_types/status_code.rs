@@ -79,6 +79,12 @@ impl StatusCode {
     pub(crate) const fn code(&self) -> UA_StatusCode {
         self.0
     }
+
+    /// Gets the raw status code bits, including severity and info bits.
+    #[must_use]
+    pub const fn raw_code(&self) -> UA_StatusCode {
+        self.0
+    }
 }
 
 impl fmt::Display for StatusCode {

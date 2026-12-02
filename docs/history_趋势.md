@@ -113,11 +113,11 @@ capacity = 1024
 - 点位 `deadband` 是绝对死区，仅数值型标量生效；与上一条已记录样本比较，小于死区且质量未变化时跳过，质量变化始终记录。
 - `sqlite_path` 省略时只使用内存；相对路径按 `points.toml` 所在目录解析。
 - 点位可通过 `history = false` 单独关闭历史，缺省 `true`。
-- 配置在 Server 启动时读取；当前进程内热重载不会改变已创建的历史存储。
+- `points.toml` 热重载会创建新的 `HistoryStore`，并把旧存储中仍启用点位的内存样本、修改元信息和事件合并过去；同一 SQLite 路径从库恢复。SQLite 路径变更时只迁移旧内存数据，不迁移旧库中尚未进入内存的历史。
 
 ## 后续（若立项）
 
 1. 调整 SQLite 批大小/检查点策略，并评估大批量下的写入延迟。
 2. 已覆盖并发读写与停服回调；生产环境仍建议用独立压测工具测 p99 回调耗时；
-3. Average/Minimum/Maximum/TimeAverage 按 `Double` 返回，Count 按规范返回 `UInt32`；AggregateConfiguration 已支持 uncertain 处理、百分比质量阈值（按样本数，非时间加权）和 TimeAverage 的斜率外推；readAtTime 插值结果暂未设置 `Interpolated` 信息位。
-4. 事件历史只支持内部阈值事件和标准 BaseEventType 字段，已随 SQLite 持久化；`whereClause` 暂不生效，`deleteEvent` 未实现；`deleteRawModified` 的 `isDeleteModified=true` 返回 `BadHistoryOperationUnsupported`，避免误删 raw 数据。
+3. Average/Minimum/Maximum/TimeAverage 按 `Double` 返回，Count 按规范返回 `UInt32`；AggregateConfiguration 已支持 uncertain 处理、百分比质量阈值（按样本数，非时间加权）和 TimeAverage 的斜率外推；HistoryRead 返回值已设置 DataValue/Historian 信息位：raw 为 Raw、readAtTime 精确命中为 Raw、插值/边界保持为 Interpolated、聚合为 Calculated。
+4. 事件历史只支持内部阈值事件和标准 BaseEventType 字段，已随 SQLite 持久化；`whereClause` 暂不生效，`deleteEvent` 未实现；`deleteRawModified` 的 `isDeleteModified=true` 只清除修改记录（内存映射和 SQLite 修改列），保留 raw 样本；`readModified` 只返回仍带修改记录的样本。

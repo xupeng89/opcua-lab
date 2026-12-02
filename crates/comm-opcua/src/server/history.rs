@@ -66,6 +66,10 @@ pub(crate) enum AggregateKind {
     Count,
 }
 
+const INFO_TYPE_DATAVALUE: u32 = 0x0000_0400;
+const HISTORIAN_CALCULATED: u32 = 0x0000_0001;
+const HISTORIAN_INTERPOLATED: u32 = 0x0000_0002;
+
 #[derive(Debug, Clone, Copy)]
 struct AggregateConfig {
     treat_uncertain_as_bad: bool,
@@ -173,6 +177,12 @@ enum HistoryCommand {
     Upsert(StoredSample),
     Event(StoredEvent),
     Delete {
+        point_id: String,
+        start_ns: i128,
+        end_ns: i128,
+    },
+    /// 只清除修改元信息，保留 raw 样本。
+    DeleteModifications {
         point_id: String,
         start_ns: i128,
         end_ns: i128,
@@ -315,6 +325,14 @@ impl HistoryWriter {
 
     fn send_delete(&self, point_id: &str, start_ns: i128, end_ns: i128) {
         self.send_command(HistoryCommand::Delete {
+            point_id: point_id.to_owned(),
+            start_ns,
+            end_ns,
+        });
+    }
+
+    fn send_delete_modifications(&self, point_id: &str, start_ns: i128, end_ns: i128) {
+        self.send_command(HistoryCommand::DeleteModifications {
             point_id: point_id.to_owned(),
             start_ns,
             end_ns,
@@ -479,6 +497,88 @@ impl HistoryStore {
         })
     }
 
+    /// 将旧存储中仍启用的内存数据合并到新存储，供配置热重载保留尚未落盘的数据。
+    pub(crate) fn merge_from(&self, old: &Self) {
+        if std::ptr::eq(self, old) || !self.enabled {
+            return;
+        }
+        let cutoff_ns = self
+            .retention_ns
+            .map(|retention| unix_nanos(SystemTime::now()).saturating_sub(retention));
+
+        {
+            let old_points = old.points.lock().unwrap_or_else(|err| err.into_inner());
+            let mut points = self.points.lock().unwrap_or_else(|err| err.into_inner());
+            for (point_id, old_samples) in old_points.iter() {
+                if !self.point_enabled(point_id) {
+                    continue;
+                }
+                let target = points.entry(point_id.clone()).or_default();
+                for sample in old_samples {
+                    if cutoff_ns.is_some_and(|cutoff| sample.timestamp_ns < cutoff) {
+                        continue;
+                    }
+                    if target
+                        .iter()
+                        .any(|existing| existing.timestamp_ns == sample.timestamp_ns)
+                    {
+                        continue;
+                    }
+                    target.push_back(sample.clone());
+                }
+                target
+                    .make_contiguous()
+                    .sort_unstable_by_key(|sample| sample.timestamp_ns);
+                while target.len() > self.capacity {
+                    target.pop_front();
+                }
+            }
+        }
+
+        {
+            let old_modifications = old
+                .modifications
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            let mut modifications = self
+                .modifications
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            for ((point_id, timestamp_ns), modification) in old_modifications.iter() {
+                if self.point_enabled(point_id) {
+                    modifications
+                        .entry((point_id.clone(), *timestamp_ns))
+                        .or_insert_with(|| modification.clone());
+                }
+            }
+        }
+
+        {
+            let old_events = old.events.lock().unwrap_or_else(|err| err.into_inner());
+            let mut events = self.events.lock().unwrap_or_else(|err| err.into_inner());
+            for event in old_events.iter() {
+                if cutoff_ns.is_some_and(|cutoff| event.time_ns < cutoff) {
+                    continue;
+                }
+                if events.iter().any(|existing| {
+                    existing.source == event.source
+                        && existing.time_ns == event.time_ns
+                        && existing.severity == event.severity
+                        && existing.message == event.message
+                }) {
+                    continue;
+                }
+                events.push_back(event.clone());
+            }
+            events
+                .make_contiguous()
+                .sort_unstable_by_key(|event| event.time_ns);
+            while events.len() > self.capacity {
+                events.pop_front();
+            }
+        }
+    }
+
     pub(crate) fn enabled(&self) -> bool {
         self.enabled
     }
@@ -553,7 +653,12 @@ impl HistoryStore {
         });
         drop(points);
 
-        if !evicted.is_empty() {
+        let modification = HistoryModification {
+            time_ns: unix_nanos(SystemTime::now()),
+            update_type: HistoryUpdateType::Insert,
+            user_name: String::new(),
+        };
+        {
             let mut modifications = self
                 .modifications
                 .lock()
@@ -561,6 +666,7 @@ impl HistoryStore {
             for timestamp in evicted {
                 modifications.remove(&(point_id.to_owned(), timestamp));
             }
+            modifications.insert((point_id.to_owned(), timestamp_ns), modification.clone());
         }
 
         if let Some(writer) = &self.writer {
@@ -569,7 +675,7 @@ impl HistoryStore {
                 timestamp_ns,
                 value: state.value.clone(),
                 quality: state.quality,
-                modification: None,
+                modification: Some(modification),
             });
         }
     }
@@ -699,7 +805,7 @@ impl HistoryStore {
         open62541_sys::UA_STATUSCODE_GOOD
     }
 
-    /// 删除指定时间范围内的历史；当前不区分 raw 与 modified。
+    /// 删除指定时间范围内的 raw 样本及其修改记录（isDeleteModified=false）。
     fn delete_range(
         &self,
         point_id: &str,
@@ -726,6 +832,36 @@ impl HistoryStore {
         drop(modifications);
         if let Some(writer) = &self.writer {
             writer.send_delete(point_id, start_ns, end_ns);
+        }
+        open62541_sys::UA_STATUSCODE_GOOD
+    }
+
+    /// 删除修改历史：只清除修改元信息，raw 样本保持不变。
+    fn delete_modified_range(
+        &self,
+        point_id: &str,
+        start_ns: i128,
+        end_ns: i128,
+    ) -> open62541_sys::UA_StatusCode {
+        if !self.point_enabled(point_id) {
+            return open62541_sys::UA_STATUSCODE_BADNODEIDUNKNOWN;
+        }
+        let points = self.points.lock().unwrap_or_else(|err| err.into_inner());
+        if !points.contains_key(point_id) {
+            return open62541_sys::UA_STATUSCODE_BADNODEIDUNKNOWN;
+        }
+        drop(points);
+
+        let mut modifications = self
+            .modifications
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        modifications.retain(|(id, timestamp), _| {
+            id != point_id || *timestamp < start_ns || *timestamp > end_ns
+        });
+        drop(modifications);
+        if let Some(writer) = &self.writer {
+            writer.send_delete_modifications(point_id, start_ns, end_ns);
         }
         open62541_sys::UA_STATUSCODE_GOOD
     }
@@ -834,6 +970,49 @@ impl HistoryStore {
         }
     }
 
+    /// 只分页返回带修改元信息的样本，供 readModified 使用。
+    fn read_modified_page(
+        &self,
+        point_id: &str,
+        start_ns: i128,
+        end_ns: i128,
+        max: usize,
+        offset: usize,
+    ) -> HistoryPage {
+        let limit = if max == 0 {
+            MAX_VALUES_PER_READ
+        } else {
+            max.min(MAX_VALUES_PER_READ)
+        };
+        let cutoff_ns = self
+            .retention_ns
+            .map(|retention| unix_nanos(SystemTime::now()).saturating_sub(retention));
+        let points = self.points.lock().unwrap_or_else(|err| err.into_inner());
+        let Some(samples) = points.get(point_id) else {
+            return HistoryPage::default();
+        };
+        let modifications = self
+            .modifications
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+
+        let mut matching = samples
+            .iter()
+            .filter(|sample| sample.timestamp_ns >= start_ns && sample.timestamp_ns <= end_ns)
+            .filter(|sample| cutoff_ns.is_none_or(|cutoff| sample.timestamp_ns >= cutoff))
+            .filter(|sample| {
+                modifications.contains_key(&(point_id.to_owned(), sample.timestamp_ns))
+            })
+            .skip(offset);
+        let samples = matching.by_ref().take(limit).cloned().collect::<Vec<_>>();
+        let next_offset = matching.next().map(|_| offset + samples.len());
+
+        HistoryPage {
+            samples,
+            next_offset,
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn len(&self, point_id: &str) -> usize {
         self.points
@@ -844,12 +1023,23 @@ impl HistoryStore {
     }
 
     /// 返回指定时刻的样本；`use_simple_bounds` 为 true 时保持前值，否则线性插值。
+    #[cfg(test)]
     pub(crate) fn at_time_sample(
         &self,
         point_id: &str,
         timestamp_ns: i128,
         use_simple_bounds: bool,
     ) -> Option<HistorySample> {
+        self.at_time_sample_with_origin(point_id, timestamp_ns, use_simple_bounds)
+            .map(|(sample, _)| sample)
+    }
+
+    fn at_time_sample_with_origin(
+        &self,
+        point_id: &str,
+        timestamp_ns: i128,
+        use_simple_bounds: bool,
+    ) -> Option<(HistorySample, bool)> {
         let cutoff_ns = self
             .retention_ns
             .map(|retention| unix_nanos(SystemTime::now()).saturating_sub(retention));
@@ -862,7 +1052,7 @@ impl HistoryStore {
             .filter(available)
             .find(|sample| sample.timestamp_ns == timestamp_ns)
         {
-            return Some(exact.clone());
+            return Some((exact.clone(), false));
         }
         let before = samples
             .iter()
@@ -872,11 +1062,14 @@ impl HistoryStore {
             .max_by_key(|sample| sample.timestamp_ns);
         let before = before?;
         if use_simple_bounds {
-            return Some(HistorySample {
-                timestamp_ns,
-                value: before.value.clone(),
-                quality: before.quality,
-            });
+            return Some((
+                HistorySample {
+                    timestamp_ns,
+                    value: before.value.clone(),
+                    quality: before.quality,
+                },
+                true,
+            ));
         }
         let after = samples
             .iter()
@@ -885,11 +1078,14 @@ impl HistoryStore {
             .find(|sample| sample.timestamp_ns > timestamp_ns);
         let Some(after) = after else {
             // 末尾之后没有可插值样本，按 stepped 外推保持最后一个值。
-            return Some(HistorySample {
-                timestamp_ns,
-                value: before.value.clone(),
-                quality: before.quality,
-            });
+            return Some((
+                HistorySample {
+                    timestamp_ns,
+                    value: before.value.clone(),
+                    quality: before.quality,
+                },
+                true,
+            ));
         };
         let value = interpolate_value(
             &before.value,
@@ -899,11 +1095,14 @@ impl HistoryStore {
             after.timestamp_ns,
         )
         .unwrap_or_else(|| before.value.clone());
-        Some(HistorySample {
-            timestamp_ns,
-            value,
-            quality: worse_quality(before.quality, after.quality),
-        })
+        Some((
+            HistorySample {
+                timestamp_ns,
+                value,
+                quality: worse_quality(before.quality, after.quality),
+            },
+            true,
+        ))
     }
 
     /// 按固定区间计算聚合值；空桶跳过，最多返回 `MAX_VALUES_PER_READ` 个桶。
@@ -1436,6 +1635,18 @@ fn write_batch(
                     params![point_id, to_sqlite_ns(*start_ns), to_sqlite_ns(*end_ns)],
                 )?;
             }
+            HistoryCommand::DeleteModifications {
+                point_id,
+                start_ns,
+                end_ns,
+            } => {
+                transaction.execute(
+                    "UPDATE history_samples
+                     SET update_type = 1, modification_time_ns = 0, user_name = ''
+                     WHERE point_id = ?1 AND timestamp_ns >= ?2 AND timestamp_ns <= ?3",
+                    params![point_id, to_sqlite_ns(*start_ns), to_sqlite_ns(*end_ns)],
+                )?;
+            }
         }
     }
     transaction.commit()?;
@@ -1793,7 +2004,7 @@ unsafe extern "C" fn read_modified(
             continue;
         };
         let offset = continuation_offset(&node.continuationPoint);
-        let page = store.read_page(&point_id, start_ns, end_ns, max, offset);
+        let page = store.read_modified_page(&point_id, start_ns, end_ns, max, offset);
         if page.samples.is_empty() {
             result.statusCode = open62541_sys::UA_STATUSCODE_GOOD;
             continue;
@@ -2040,9 +2251,8 @@ unsafe extern "C" fn delete_raw_modified(
         ua::DateTime::raw_ref(&details.endTime).as_unix_timestamp_nanos()
     };
     if details.isDeleteModified {
-        // 当前存储只有 raw 样本和修改元信息，删除 modified 历史无法与 raw 分离；
-        // 返回规范的 Unsupported，避免静默把 raw 数据一起删掉。
-        result.statusCode = open62541_sys::UA_STATUSCODE_BADHISTORYOPERATIONUNSUPPORTED;
+        result.statusCode =
+            store_delete_modified_range(context.store.as_ref(), &point_id, start_ns, end_ns);
         return;
     }
     result.statusCode = store_delete_range(context.store.as_ref(), &point_id, start_ns, end_ns);
@@ -2075,6 +2285,15 @@ fn store_delete_range(
     end_ns: i128,
 ) -> open62541_sys::UA_StatusCode {
     store.delete_range(point_id, start_ns, end_ns)
+}
+
+fn store_delete_modified_range(
+    store: &HistoryStore,
+    point_id: &str,
+    start_ns: i128,
+    end_ns: i128,
+) -> open62541_sys::UA_StatusCode {
+    store.delete_modified_range(point_id, start_ns, end_ns)
 }
 
 fn update_value_parts(value: &UA_DataValue) -> Option<(i128, PointValue, PointQuality)> {
@@ -2616,14 +2835,22 @@ unsafe extern "C" fn read_at_time(
             let timestamp_ns = unsafe {
                 ua::DateTime::raw_ref(&*details.reqTimes.add(time_index)).as_unix_timestamp_nanos()
             };
-            match store.at_time_sample(&point_id, timestamp_ns, details.useSimpleBounds) {
-                Some(sample) => match build_data_value(&sample) {
-                    Some(value) => built.push(value),
-                    None => {
-                        failed = true;
-                        break;
+            match store.at_time_sample_with_origin(&point_id, timestamp_ns, details.useSimpleBounds)
+            {
+                Some((sample, interpolated)) => {
+                    let bits = if interpolated {
+                        HISTORIAN_INTERPOLATED
+                    } else {
+                        0
+                    };
+                    match build_data_value_with_bits(&sample, bits) {
+                        Some(value) => built.push(value),
+                        None => {
+                            failed = true;
+                            break;
+                        }
                     }
-                },
+                }
                 None => built.push(no_data_value(timestamp_ns)),
             }
         }
@@ -2675,10 +2902,14 @@ fn node_id_string(node_id: &open62541_sys::UA_NodeId) -> Option<String> {
 
 /// 构造 `UA_DataValue[]`，由响应清理逻辑通过 `UA_Array_delete` 释放。
 fn build_values(samples: &[HistorySample]) -> Option<*mut UA_DataValue> {
+    build_values_with_bits(samples, 0)
+}
+
+fn build_values_with_bits(samples: &[HistorySample], bits: u32) -> Option<*mut UA_DataValue> {
     // 先完成所有转换，避免分配 C 数组后因单条失败留下半初始化槽位。
     let built = samples
         .iter()
-        .map(build_data_value)
+        .map(|sample| build_data_value_with_bits(sample, bits))
         .collect::<Option<Vec<_>>>()?;
     data_value_array(built)
 }
@@ -2688,7 +2919,7 @@ fn build_aggregate_values(
     kind: AggregateKind,
 ) -> Option<*mut UA_DataValue> {
     if !matches!(kind, AggregateKind::Count) {
-        return build_values(samples);
+        return build_values_with_bits(samples, HISTORIAN_CALCULATED);
     }
     // Count 聚合按规范返回 UInt32，其他聚合仍是 Double；内部样本统一存 Double，
     // 只在构造响应时按聚合类型转换。
@@ -2701,19 +2932,28 @@ fn build_aggregate_values(
                 }
                 _ => 0,
             };
-            build_data_value_variant(sample, ua::Variant::scalar(ua::UInt32::new(count)))
+            build_data_value_variant(
+                sample,
+                ua::Variant::scalar(ua::UInt32::new(count)),
+                HISTORIAN_CALCULATED,
+            )
         })
         .collect::<Vec<_>>();
     data_value_array(built)
 }
 
-fn build_data_value(sample: &HistorySample) -> Option<ua::DataValue> {
+fn build_data_value_with_bits(sample: &HistorySample, bits: u32) -> Option<ua::DataValue> {
     let variant = crate::data_source::point_value_variant(&sample.value)?;
-    Some(build_data_value_variant(sample, variant))
+    Some(build_data_value_variant(sample, variant, bits))
 }
 
-fn build_data_value_variant(sample: &HistorySample, variant: ua::Variant) -> ua::DataValue {
+fn build_data_value_variant(
+    sample: &HistorySample,
+    variant: ua::Variant,
+    bits: u32,
+) -> ua::DataValue {
     let status = crate::data_source::PointDataSource::quality_status(sample.quality);
+    let status = ua::StatusCode::from_raw(status.raw_code() | INFO_TYPE_DATAVALUE | bits);
     let mut value = ua::DataValue::new(variant).with_status(&status);
     if let Ok(timestamp) = ua::DateTime::try_from_unix_timestamp_nanos(sample.timestamp_ns) {
         value = value.with_source_timestamp(&timestamp);
@@ -2984,6 +3224,33 @@ mod tests {
         let last = store.read_page("Temperature", 0, i128::MAX, 2, second.next_offset.unwrap());
         assert_eq!(last.samples.len(), 1);
         assert_eq!(last.next_offset, None);
+    }
+
+    #[test]
+    fn merge_from_preserves_in_memory_samples() {
+        let old = HistoryStore::new(10);
+        let now = SystemTime::now();
+        old.record("Temperature", &state(1.0, now));
+        old.record(
+            "Pressure",
+            &PointState {
+                id: "Pressure".into(),
+                value: PointValue::Double(2.0),
+                quality: PointQuality::Good,
+                timestamp: now,
+                revision: 0,
+            },
+        );
+
+        let new = HistoryStore::new(10);
+        new.merge_from(&old);
+
+        assert_eq!(new.read("Temperature", 0, i128::MAX, 0).len(), 1);
+        assert_eq!(new.read("Pressure", 0, i128::MAX, 0).len(), 1);
+        assert_eq!(
+            new.read("Temperature", 0, i128::MAX, 0)[0].value,
+            PointValue::Double(1.0)
+        );
     }
 
     #[test]

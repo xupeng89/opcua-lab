@@ -6,8 +6,9 @@
 use anyhow::{Context, Result, bail};
 use comm_opcua::{
     client_api::{
-        SubscriptionOptions, browse_objects, connect_checked, discover_endpoints, read_typed_value,
-        read_values, resolve_namespace, write_typed_value, write_values,
+        SubscriptionOptions, browse_objects, connect_checked, connect_sync, discover_endpoints,
+        read_raw_history, read_typed_value, read_values, resolve_namespace, write_typed_value,
+        write_values,
     },
     managed::{ConnectionEvent, ManagedConnection, run_managed_connection},
     reliability::ReliabilitySettings,
@@ -20,7 +21,7 @@ use std::{
     net::TcpListener,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{sync::mpsc, task::LocalSet, time::timeout};
 
@@ -109,6 +110,58 @@ display_name = "Pressure"
 data_type = "double"
 initial_value = 10.5
 access = "read_only"
+"#;
+
+/// 历史热重载：初始只启用 Temperature 历史，无 SQLite。
+const HISTORY_HOT_POINTS_INITIAL: &str = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "DTSP Process"
+
+[[points]]
+id = "Temperature"
+parent = "Process"
+browse_name = "Temperature"
+display_name = "Temperature"
+data_type = "double"
+initial_value = 25.0
+access = "read_write"
+history = true
+
+[history]
+enabled = true
+capacity = 16
+"#;
+
+/// 历史热重载后：新增 Pressure 点位，触发 Server 与 HistoryStore 重建。
+const HISTORY_HOT_POINTS_UPDATED: &str = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "DTSP Process"
+
+[[points]]
+id = "Temperature"
+parent = "Process"
+browse_name = "Temperature"
+display_name = "Temperature"
+data_type = "double"
+initial_value = 25.0
+access = "read_write"
+history = true
+
+[[points]]
+id = "Pressure"
+parent = "Process"
+browse_name = "Pressure"
+display_name = "Pressure"
+data_type = "double"
+initial_value = 10.5
+access = "read_only"
+history = true
+
+[history]
+enabled = true
+capacity = 16
 "#;
 
 /// 批量读写测试点位：Temperature 可写，Pressure 只读。
@@ -1097,11 +1150,8 @@ async fn cert_change_restarts_server_in_process() -> Result<()> {
     let client = wait_connectable(&endpoint, &security).await?;
     assert!(probe_read(&client).await, "初始连接应可读");
 
-    let (rotated_cert, rotated_key) = make_certificate(
-        &pki,
-        "server-rotated",
-        "urn:dtsp:opcua:server",
-    )?;
+    let (rotated_cert, rotated_key) =
+        make_certificate(&pki, "server-rotated", "urn:dtsp:opcua:server")?;
     std::fs::copy(&rotated_cert, pki.join("server.der"))?;
     std::fs::copy(&rotated_key, pki.join("server.key"))?;
 
@@ -1218,6 +1268,73 @@ async fn points_change_restarts_server_and_keeps_values() -> Result<()> {
     assert!(
         value.parse::<f64>().is_ok(),
         "旧配置应继续提供 Temperature，实际: {value}"
+    );
+
+    let _ = server.kill();
+    let _ = server.wait();
+    Ok(())
+}
+
+/// 点位热重载：无 SQLite 时，内存历史也应迁移到新的 HistoryStore。
+#[tokio::test]
+async fn history_survives_points_reload_without_sqlite() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let config = TempConfig::write(
+        port,
+        &server_config(port, "None", "None", ""),
+        HISTORY_HOT_POINTS_INITIAL,
+    )?;
+    let points_file = config.0.join("config").join("points.toml");
+
+    let (mut server, mut logs) = spawn_server_capture(&config.0)?;
+    let client = wait_connectable(&endpoint, &SecuritySettings::default()).await?;
+    let ns = resolve_namespace(&client, "urn:dtsp:opcua:lab").await?;
+    let temperature = ua::NodeId::string(ns, "Temperature");
+    write_typed_value(&client, &temperature, "30.0").await?;
+    disconnect(client).await;
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .context("系统时间早于 UNIX_EPOCH")?
+        .as_nanos()
+        .cast_signed();
+    let start = ua::DateTime::try_from_unix_timestamp_nanos(now - 60_000_000_000)
+        .context("构造历史读取起点失败")?;
+    let end = ua::DateTime::try_from_unix_timestamp_nanos(now + 60_000_000_000)
+        .context("构造历史读取终点失败")?;
+
+    let mut history = connect_sync(&endpoint, &SecuritySettings::default())?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut samples = read_raw_history(&mut history, &temperature, &start, &end, 0)?;
+    while samples.is_empty() {
+        if Instant::now() >= deadline {
+            bail!("热重载前未产生历史样本");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        samples = read_raw_history(&mut history, &temperature, &start, &end, 0)?;
+    }
+    history.disconnect();
+
+    std::fs::write(&points_file, HISTORY_HOT_POINTS_UPDATED)?;
+    wait_for_audit_line(&mut logs, "[ConfigReload]", "检测到 points.toml 变更").await?;
+    wait_for_audit_line(&mut logs, "[ConfigReload]", "点位配置已重载").await?;
+
+    let client = wait_connectable(&endpoint, &SecuritySettings::default()).await?;
+    let pressure = ua::NodeId::string(ns, "Pressure");
+    assert_eq!(
+        read_typed_value(&client, &pressure).await?,
+        "10.500",
+        "热重载后应能读取新增点位"
+    );
+    disconnect(client).await;
+
+    let mut history = connect_sync(&endpoint, &SecuritySettings::default())?;
+    let persisted = read_raw_history(&mut history, &temperature, &start, &end, 0)?;
+    history.disconnect();
+    assert!(
+        !persisted.is_empty(),
+        "无 SQLite 时点位热重载后历史样本不应丢失"
     );
 
     let _ = server.kill();

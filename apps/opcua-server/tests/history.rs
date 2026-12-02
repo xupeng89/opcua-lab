@@ -130,6 +130,15 @@ async fn history_read_returns_written_values() -> Result<()> {
         "应至少读回 3 条外部写入，实际 {} 条",
         values.len()
     );
+    assert!(
+        values.iter().all(|value| {
+            value
+                .status()
+                .is_some_and(|status| status.raw_code() & 0x0000_0403 == 0x0000_0400)
+        }),
+        "raw HistoryRead 应设置 DataValue/Raw 信息位"
+    );
+
     let doubles: Vec<f64> = values
         .iter()
         .filter_map(|value| value.value())
@@ -322,6 +331,13 @@ async fn history_read_processed_aggregates() -> Result<()> {
     };
     assert!((scalar(&minimum)? - 1.0).abs() < f64::EPSILON);
     assert!((scalar(&maximum)? - 4.0).abs() < f64::EPSILON);
+    assert_eq!(
+        minimum[0]
+            .status()
+            .map(|status| status.raw_code() & 0x0000_0403),
+        Some(0x0000_0401),
+        "聚合结果应设置 Calculated 信息位"
+    );
     assert_eq!(count.len(), 1);
     let count = count[0]
         .value()
@@ -611,6 +627,13 @@ async fn history_read_at_time_returns_nearest_value() -> Result<()> {
         .map(|value| value.value())
         .context("readAtTime 结果不是 Double")?;
     assert!((latest - 63.0).abs() < f64::EPSILON, "应返回最近样本 63");
+    assert_eq!(
+        values[0]
+            .status()
+            .map(|status| status.raw_code() & 0x0000_0403),
+        Some(0x0000_0402),
+        "非精确时刻应设置 Interpolated 信息位"
+    );
     assert!(
         values[1].status().is_some_and(|status| !status.is_good()),
         "早于首条样本的时间应返回 BadNoData"
@@ -680,6 +703,24 @@ async fn history_read_at_time_interpolates_and_honors_simple_bounds() -> Result<
     assert!((scalar(&interpolated[0])? - 15.0).abs() < f64::EPSILON);
     assert!((scalar(&simple[0])? - 10.0).abs() < f64::EPSILON);
     assert!((scalar(&exact[0])? - 20.0).abs() < f64::EPSILON);
+    assert_eq!(
+        interpolated[0]
+            .status()
+            .map(|status| status.raw_code() & 0x0000_0403),
+        Some(0x0000_0402)
+    );
+    assert_eq!(
+        simple[0]
+            .status()
+            .map(|status| status.raw_code() & 0x0000_0403),
+        Some(0x0000_0402)
+    );
+    assert_eq!(
+        exact[0]
+            .status()
+            .map(|status| status.raw_code() & 0x0000_0403),
+        Some(0x0000_0400)
+    );
 
     Ok(())
 }
@@ -804,6 +845,24 @@ async fn history_update_survives_restart() -> Result<()> {
         .map(|value| value.value())
         .collect();
     assert_eq!(doubles, vec![71.0, 72.0, 88.0, 99.0]);
+
+    let status =
+        delete_raw_modified_history(&mut history_client, &temperature, &start, &end, true)?;
+    assert!(status.is_good(), "删除 modified 历史应成功: {status:?}");
+    let modified = read_modified_history(&mut history_client, &temperature, &start, &end, 0)?;
+    assert!(modified.is_empty(), "删除 modified 后不应再读到修改记录");
+    history_client.disconnect();
+
+    server.stop_gracefully()?;
+    server.restart()?;
+    let probe = wait_connectable(&endpoint).await?;
+    disconnect(probe).await;
+
+    let mut history_client = Client::new(&endpoint)?;
+    let values = read_raw_history(&mut history_client, &temperature, &start, &end, 0)?;
+    assert_eq!(values.len(), 4, "删除 modified 后 raw 样本应保留");
+    let modified = read_modified_history(&mut history_client, &temperature, &start, &end, 0)?;
+    assert!(modified.is_empty(), "删除 modified 后重启不应恢复修改记录");
 
     let status =
         delete_raw_modified_history(&mut history_client, &temperature, &start, &end, false)?;
@@ -931,14 +990,13 @@ async fn history_update_insert_and_delete_round_trip() -> Result<()> {
     let values = read_raw_history(&mut history_client, &temperature, &start, &end, 0)?;
     assert_eq!(values.len(), 4, "HistoryUpdate 插入后应有 4 条历史");
 
-    let error = delete_raw_modified_history(&mut history_client, &temperature, &start, &end, true)
-        .expect_err("isDeleteModified=true 当前应返回不支持");
-    assert!(
-        error.to_string().contains("BadHistoryOperationUnsupported"),
-        "应返回 BadHistoryOperationUnsupported，实际: {error}"
-    );
+    let status =
+        delete_raw_modified_history(&mut history_client, &temperature, &start, &end, true)?;
+    assert!(status.is_good(), "删除 modified 历史应成功: {status:?}");
     let values = read_raw_history(&mut history_client, &temperature, &start, &end, 0)?;
-    assert_eq!(values.len(), 4, "删除 modified 失败不应误删 raw 样本");
+    assert_eq!(values.len(), 4, "删除 modified 不应误删 raw 样本");
+    let modified = read_modified_history(&mut history_client, &temperature, &start, &end, 0)?;
+    assert!(modified.is_empty(), "删除 modified 后不应再读到修改记录");
 
     let status =
         delete_raw_modified_history(&mut history_client, &temperature, &start, &end, false)?;

@@ -47,6 +47,19 @@ struct ServerContext<'a> {
     point_store: &'a PointStore,
 }
 
+fn history_point_configs(points: &PointsConfig) -> Vec<HistoryPointConfig> {
+    points
+        .points
+        .iter()
+        .filter(|point| point.history)
+        .map(|point| HistoryPointConfig {
+            id: point.id.clone(),
+            sample_interval_ms: point.sample_interval_ms,
+            deadband: point.deadband,
+        })
+        .collect()
+}
+
 /// 运行一代 Server 实例，直到收到停止信号或配置文件发生变化。
 fn run_generation(
     runtimes: Vec<ServerRuntime>,
@@ -339,20 +352,12 @@ pub fn run_server_with_source(
         .and_then(Path::parent)
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let history_points = points
-        .points
-        .iter()
-        .filter(|point| point.history)
-        .map(|point| HistoryPointConfig {
-            id: point.id.clone(),
-            sample_interval_ms: point.sample_interval_ms,
-            deadband: point.deadband,
-        });
     let history = Arc::new(HistoryStore::from_config(
         &points.history,
-        history_points,
+        history_point_configs(points),
         history_base,
     )?);
+    let history_slot = Arc::new(RwLock::new(history));
 
     thread::scope(|scope| -> Result<()> {
         // 3.1 数据源线程：自己控制节奏，通过 sink 推送到 PointStore。
@@ -361,7 +366,7 @@ pub fn run_server_with_source(
         let sink_store = point_store.clone();
         let sink_counter = Arc::clone(&simulation_updates);
         let sink_shutdown = Arc::clone(&shutdown);
-        let sink_history = Arc::clone(&history);
+        let sink_history = Arc::clone(&history_slot);
         let mut sink = PointUpdateSink::new(move |update: PointValueUpdate| {
             if sink_shutdown.load(Ordering::Relaxed) {
                 return false;
@@ -370,7 +375,11 @@ pub fn run_server_with_source(
             let quality = update.quality;
             match sink_store.update_with_quality(&update.point_id, update.value, quality) {
                 Ok(state) => {
-                    sink_history.record(&update.point_id, &state);
+                    let history = sink_history
+                        .read()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .clone();
+                    history.record(&update.point_id, &state);
                     sink_counter.fetch_add(1, Ordering::Relaxed);
                     comm_core::log_out!(
                         "[Source:{source_name}] {} = {}, quality={:?}, revision={}",
@@ -421,6 +430,10 @@ pub fn run_server_with_source(
                     (*guard).clone()
                 };
 
+                let history = history_slot
+                    .read()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .clone();
                 let runtimes = match build_runtimes(
                     &current_connections,
                     &current_points,
@@ -499,12 +512,26 @@ pub fn run_server_with_source(
                                     let next = load_points(path)?;
                                     validate_points(&next)?;
                                     ensure_compatible_points(&current_points, &next)?;
+                                    let next_history = Arc::new(HistoryStore::from_config(
+                                        &next.history,
+                                        history_point_configs(&next),
+                                        history_base,
+                                    )?);
+                                    {
+                                        let current_history = history_slot
+                                            .read()
+                                            .unwrap_or_else(|err| err.into_inner())
+                                            .clone();
+                                        next_history.merge_from(&current_history);
+                                    }
                                     apply_points_store(&point_store, &next)?;
 
                                     let mut config = points_config
                                         .write()
                                         .unwrap_or_else(|err| err.into_inner());
                                     *config = next;
+                                    *history_slot.write().unwrap_or_else(|err| err.into_inner()) =
+                                        next_history;
                                     points_generation.fetch_add(1, Ordering::Relaxed);
 
                                     Ok(())
