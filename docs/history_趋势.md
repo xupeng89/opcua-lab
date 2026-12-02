@@ -17,7 +17,7 @@
 
 - `crates/comm-opcua/src/server/history.rs`
   - `HistoryStore`：点位 ID → `VecDeque<HistorySample>`；
-  - `HistoryWriter`：有界 mpsc + 后台线程，把样本写入 SQLite；启动时按容量/保留时长恢复；
+  - `HistoryWriter`：有界队列 + 后台线程，按批事务写入 SQLite；启动时按容量/保留时长恢复；
   - `install()`：把 `UA_HistoryDatabase { readRaw, clear, context }` 写入 `UA_ServerConfig`；
   - `read_raw`：在 open62541 服务线程内同步读取内存，填充 `UA_HistoryData`；
   - `read_page`：按 offset 返回一页，并把下一页 offset 编码进 continuation point。
@@ -40,7 +40,7 @@
 - `readRaw` 运行在 open62541 服务线程，只做 `Mutex<HashMap>` 的短查询和值拷贝，不跨 await、不访问网络。
 - 写路径在数据源线程/外部写入回调中加锁追加，单次操作是 `VecDeque` 的 `pop_front` + `push_back`；SQLite 写入只投递到有界队列，不阻塞回调。
 - 读路径在锁内完成过滤和克隆，单次上限 1000 条；比写路径重，但 spike 阶段先保证语义正确。
-- SQLite 后台线程每 128 条清理一次超出容量/保留时长的行；队列满时丢弃最旧样本，保留最新趋势，并累计计数/定期告警。
+- SQLite 后台线程每批最多 64 条事务写入，每 128 条清理一次超出容量/保留时长的行；队列满时丢弃最旧样本，保留最新趋势，并累计计数/定期告警。
 - 停服时 open62541 调用 `UA_HistoryDatabase.clear`，通过 `Arc::from_raw` 释放回调上下文强引用；`ServerRuntime` 同时持有 `Arc`，避免回调期间悬空。
 
 ## 验证
@@ -82,7 +82,7 @@ capacity = 1024
 
 ## 后续（若立项）
 
-1. SQLite 写路径改为批量事务/批量 INSERT，降低每条样本一次提交的开销。
+1. 调整 SQLite 批大小/检查点策略，并评估大批量下的写入延迟。
 2. 增加死区和点位级采样间隔（当前采样间隔是全局的，点位级开关已支持）。
 3. 按会话/角色校验 HistoryRead 权限。
 4. 压测 p99 回调耗时、并发读写、停服回调，确认后再考虑聚合读取。

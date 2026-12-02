@@ -1,7 +1,7 @@
 //! 服务端历史数据：内存环形缓冲 + 可选 SQLite 持久化 + 原生 `UA_HistoryDatabase` 回调。
 //!
 //! 回调运行在 open62541 服务线程，只做内存读写，不跨线程 await，也不访问网络或磁盘。
-//! 配置 `sqlite_path` 时，写路径通过有界 mpsc 交给后台线程落盘，启动时从 SQLite
+//! 配置 `sqlite_path` 时，写路径通过有界队列交给后台线程批量落盘，启动时从 SQLite
 //! 恢复每个点位最近的样本；未配置时保持纯内存。
 
 use anyhow::{Context, Result};
@@ -33,6 +33,8 @@ pub(crate) const MAX_VALUES_PER_READ: usize = 1000;
 const HISTORY_QUEUE_CAPACITY: usize = 4096;
 /// 每写入这么多条，清理一次超出容量/保留时长的行。
 const PRUNE_INTERVAL: usize = 128;
+/// 单次 SQLite 事务最多写入的样本数。
+const HISTORY_BATCH_SIZE: usize = 64;
 
 #[derive(Debug, Clone)]
 pub(crate) struct HistorySample {
@@ -114,6 +116,14 @@ impl HistoryQueue {
                 .wait(state)
                 .unwrap_or_else(|err| err.into_inner());
         }
+    }
+
+    fn try_pop(&self) -> Option<StoredSample> {
+        self.state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .samples
+            .pop_front()
     }
 
     fn close(&self) {
@@ -500,34 +510,28 @@ fn load_samples(
 
 fn writer_loop(
     queue: Arc<HistoryQueue>,
-    connection: Connection,
+    mut connection: Connection,
     capacity: usize,
     retention_ns: Option<i128>,
 ) {
     let mut writes = 0usize;
+    let mut batch = Vec::with_capacity(HISTORY_BATCH_SIZE);
+
     while let Some(sample) = queue.pop() {
-        let value_json = match serde_json::to_string(&sample.value) {
-            Ok(value) => value,
-            Err(error) => {
-                comm_core::log_err!("[History] 序列化样本失败: {error}");
-                continue;
-            }
-        };
-        if let Err(error) = connection.execute(
-            "INSERT INTO history_samples (point_id, timestamp_ns, value_json, quality)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![
-                sample.point_id,
-                to_sqlite_ns(sample.timestamp_ns),
-                value_json,
-                quality_code(sample.quality),
-            ],
-        ) {
-            comm_core::log_err!("[History] 写入 SQLite 失败: {error}");
-            continue;
+        batch.push(sample);
+        while batch.len() < HISTORY_BATCH_SIZE {
+            let Some(sample) = queue.try_pop() else {
+                break;
+            };
+            batch.push(sample);
         }
 
-        writes += 1;
+        match write_batch(&mut connection, &batch) {
+            Ok(inserted) => writes += inserted,
+            Err(error) => comm_core::log_err!("[History] 批量写入 SQLite 失败: {error}"),
+        }
+        batch.clear();
+
         if writes.is_multiple_of(PRUNE_INTERVAL)
             && let Err(error) = prune(&connection, capacity, retention_ns)
         {
@@ -538,6 +542,35 @@ fn writer_loop(
     if let Err(error) = prune(&connection, capacity, retention_ns) {
         comm_core::log_err!("[History] 退出前清理 SQLite 失败: {error}");
     }
+}
+
+fn write_batch(connection: &mut Connection, samples: &[StoredSample]) -> rusqlite::Result<usize> {
+    let transaction = connection.transaction()?;
+    let mut inserted = 0;
+    {
+        let mut statement = transaction.prepare(
+            "INSERT INTO history_samples (point_id, timestamp_ns, value_json, quality)
+             VALUES (?1, ?2, ?3, ?4)",
+        )?;
+        for sample in samples {
+            let value_json = match serde_json::to_string(&sample.value) {
+                Ok(value) => value,
+                Err(error) => {
+                    comm_core::log_err!("[History] 序列化样本失败: {error}");
+                    continue;
+                }
+            };
+            statement.execute(params![
+                &sample.point_id,
+                to_sqlite_ns(sample.timestamp_ns),
+                value_json,
+                quality_code(sample.quality),
+            ])?;
+            inserted += 1;
+        }
+    }
+    transaction.commit()?;
+    Ok(inserted)
 }
 
 fn prune(
