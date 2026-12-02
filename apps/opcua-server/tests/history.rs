@@ -371,7 +371,7 @@ async fn history_read_processed_honors_aggregate_config() -> Result<()> {
     };
     let good_one = ua::DataValue::new(ua::Variant::scalar(ua::Double::new(1.0)))
         .with_source_timestamp(&at(-3)?);
-    let bad = ua::DataValue::new(ua::Variant::scalar(ua::Double::new(2.0)))
+    let bad = ua::DataValue::new(ua::Variant::scalar(ua::Double::new(10.0)))
         .with_source_timestamp(&at(-2)?)
         .with_status(&ua::StatusCode::BAD);
     let good_three = ua::DataValue::new(ua::Variant::scalar(ua::Double::new(3.0)))
@@ -402,7 +402,12 @@ async fn history_read_processed_honors_aggregate_config() -> Result<()> {
     };
     let default = read(AggregateOptions::default())?;
     let bad = read(AggregateOptions {
+        percent_data_bad: 20,
+        ..AggregateOptions::default()
+    })?;
+    let not_bad = read(AggregateOptions {
         percent_data_bad: 30,
+        percent_data_good: 50,
         ..AggregateOptions::default()
     })?;
     let good = read(AggregateOptions {
@@ -428,7 +433,11 @@ async fn history_read_processed_honors_aggregate_config() -> Result<()> {
     );
     assert!(
         bad[0].status().is_some_and(|status| status.is_bad()),
-        "PercentDataBad=30 时应为 Bad"
+        "Bad 时长占 1s/4s=25%，PercentDataBad=20 时应为 Bad"
+    );
+    assert!(
+        not_bad[0].status().is_some_and(|status| status.is_good()),
+        "Bad 样本数为 1/3，但时长仅 25%；PercentDataBad=30 时应按时间判为 Good"
     );
     assert!(
         good[0].status().is_some_and(|status| status.is_good()),

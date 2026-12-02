@@ -109,15 +109,17 @@ impl AggregateConfig {
             || (!self.treat_uncertain_as_bad && quality == PointQuality::Uncertain)
     }
 
-    fn quality(self, usable: usize, bad: usize) -> PointQuality {
-        let total = usable + bad;
-        if total == 0 {
+    /// 按桶内数据持续时间计算质量百分比。
+    fn quality(self, usable_ns: i128, bad_ns: i128, total_ns: i128) -> PointQuality {
+        if total_ns <= 0 {
             return PointQuality::Good;
         }
-        if bad * 100 / total >= usize::from(self.percent_data_bad) {
+        let bad_percent = bad_ns.saturating_mul(100) / total_ns;
+        let good_percent = usable_ns.saturating_mul(100) / total_ns;
+        if bad_percent >= i128::from(self.percent_data_bad) {
             return PointQuality::Bad;
         }
-        if usable * 100 / total >= usize::from(self.percent_data_good) {
+        if good_percent >= i128::from(self.percent_data_good) {
             PointQuality::Good
         } else {
             PointQuality::Uncertain
@@ -1250,8 +1252,9 @@ impl HistoryStore {
                 let mut maximum = f64::NEG_INFINITY;
                 let mut count = 0usize;
                 let mut total = 0usize;
-                let mut usable = 0usize;
-                let mut bad = 0usize;
+                let mut total_ns = 0i128;
+                let mut usable_ns = 0i128;
+                let mut bad_ns = 0i128;
                 // TimeAverage 用上一个桶末尾的样本作为桶起点的保持值；同时保留
                 // 再前一个样本，供 useSlopedExtrapolation 计算斜率。
                 let (mut current, mut previous) = if matches!(kind, AggregateKind::TimeAverage) {
@@ -1262,7 +1265,8 @@ impl HistoryStore {
                             sample.timestamp_ns <= bucket_start && config.usable(sample.quality)
                         })
                         .filter_map(|sample| {
-                            numeric_value(&sample.value).map(|value| (value, sample.timestamp_ns))
+                            numeric_value(&sample.value)
+                                .map(|value| (value, sample.timestamp_ns, sample.quality))
                         });
                     (iter.next(), iter.next())
                 } else {
@@ -1271,46 +1275,85 @@ impl HistoryStore {
                 let mut segment_start = bucket_start;
                 let mut weighted_sum = 0.0;
                 let mut weighted_ns = 0i128;
-                for sample in samples.iter().filter(|sample| {
-                    sample.timestamp_ns >= bucket_start
-                        && (sample.timestamp_ns < bucket_end
-                            || (is_last && sample.timestamp_ns <= end_ns))
-                }) {
-                    total += 1;
-                    if !config.usable(sample.quality) {
-                        bad += 1;
-                        continue;
-                    }
-                    usable += 1;
-                    if let Some(value) = numeric_value(&sample.value) {
-                        if matches!(kind, AggregateKind::TimeAverage) {
-                            if let Some((previous_value, previous_ns)) = current
-                                && previous_ns < sample.timestamp_ns
-                            {
-                                let width = sample.timestamp_ns - segment_start;
-                                if width > 0 {
-                                    weighted_sum += previous_value * width as f64;
-                                    weighted_ns += width;
-                                }
-                                previous = Some((previous_value, previous_ns));
-                            }
-                            current = Some((value, sample.timestamp_ns));
-                            segment_start = sample.timestamp_ns;
+                let bucket_limit = bucket_end.min(end_ns);
+                // TimeAverage 的桶首保持值也属于本桶数据，先把它的质量时长计入。
+                if matches!(kind, AggregateKind::TimeAverage)
+                    && let Some((_, _, quality)) = current
+                {
+                    let first_ns = samples
+                        .iter()
+                        .find(|sample| {
+                            sample.timestamp_ns >= bucket_start
+                                && (sample.timestamp_ns < bucket_end
+                                    || (is_last && sample.timestamp_ns <= end_ns))
+                        })
+                        .map(|sample| sample.timestamp_ns)
+                        .unwrap_or(bucket_limit);
+                    let width = first_ns - bucket_start;
+                    if width > 0 {
+                        total_ns += width;
+                        if config.usable(quality) {
+                            usable_ns += width;
+                        } else {
+                            bad_ns += width;
                         }
-                        sum += value;
-                        minimum = minimum.min(value);
-                        maximum = maximum.max(value);
-                        count += 1;
                     }
                 }
+                let mut bucket_samples = samples
+                    .iter()
+                    .filter(|sample| {
+                        sample.timestamp_ns >= bucket_start
+                            && (sample.timestamp_ns < bucket_end
+                                || (is_last && sample.timestamp_ns <= end_ns))
+                    })
+                    .peekable();
+                while let Some(sample) = bucket_samples.next() {
+                    total += 1;
+                    let sample_end = bucket_samples
+                        .peek()
+                        .map_or(bucket_limit, |next| next.timestamp_ns.min(bucket_limit));
+                    let width = sample_end - sample.timestamp_ns;
+                    if width > 0 {
+                        total_ns += width;
+                        if config.usable(sample.quality) {
+                            usable_ns += width;
+                        } else {
+                            bad_ns += width;
+                        }
+                    }
+                    if !config.usable(sample.quality) {
+                        continue;
+                    }
+                    let Some(value) = numeric_value(&sample.value) else {
+                        continue;
+                    };
+                    if matches!(kind, AggregateKind::TimeAverage) {
+                        if let Some((previous_value, previous_ns, previous_quality)) = current
+                            && previous_ns < sample.timestamp_ns
+                        {
+                            let width = sample.timestamp_ns - segment_start;
+                            if width > 0 {
+                                weighted_sum += previous_value * width as f64;
+                                weighted_ns += width;
+                            }
+                            previous = Some((previous_value, previous_ns, previous_quality));
+                        }
+                        current = Some((value, sample.timestamp_ns, sample.quality));
+                        segment_start = sample.timestamp_ns;
+                    }
+                    sum += value;
+                    minimum = minimum.min(value);
+                    maximum = maximum.max(value);
+                    count += 1;
+                }
                 if matches!(kind, AggregateKind::TimeAverage)
-                    && let Some((current_value, current_ns)) = current
+                    && let Some((current_value, current_ns, _)) = current
                 {
                     let segment_end = bucket_end.min(end_ns);
                     let width = segment_end - segment_start;
                     if width > 0 {
                         let (start_value, end_value) = if config.use_sloped_extrapolation
-                            && let Some((previous_value, previous_ns)) = previous
+                            && let Some((previous_value, previous_ns, _)) = previous
                             && current_ns > previous_ns
                         {
                             let slope = (current_value - previous_value)
@@ -1326,7 +1369,7 @@ impl HistoryStore {
                         weighted_ns += width;
                     }
                 }
-                let quality = config.quality(usable, bad);
+                let quality = config.quality(usable_ns, bad_ns, total_ns);
                 let value = match kind {
                     AggregateKind::Count if total > 0 => Some(total as f64),
                     AggregateKind::Average if count > 0 => Some(sum / count as f64),
@@ -3158,7 +3201,7 @@ mod tests {
         store.record("Temperature", &state(1.0, now));
         store.record(
             "Temperature",
-            &state_with_quality(2.0, now + Duration::from_millis(10), PointQuality::Bad),
+            &state_with_quality(10.0, now + Duration::from_millis(10), PointQuality::Bad),
         );
         store.record("Temperature", &state(3.0, now + Duration::from_millis(20)));
 
@@ -3181,8 +3224,9 @@ mod tests {
         assert_eq!(uncertain.samples[0].value, PointValue::Double(2.0));
         assert_eq!(uncertain.samples[0].quality, PointQuality::Uncertain);
 
+        // 三段时长分别为 10ms/10ms/80ms，Bad 占 10%；按旧样本数 1/3 会误判。
         let bad = aggregate(AggregateConfig {
-            percent_data_bad: 30,
+            percent_data_bad: 10,
             ..AggregateConfig::default()
         });
         assert_eq!(bad.samples[0].quality, PointQuality::Bad);
@@ -3410,6 +3454,24 @@ mod tests {
         );
         assert_eq!(second.samples.len(), 1);
         assert_eq!(second.next_offset, None);
+    }
+
+    #[test]
+    fn aggregate_quality_uses_time_duration() {
+        let config = AggregateConfig {
+            percent_data_bad: 30,
+            percent_data_good: 50,
+            ..AggregateConfig::default()
+        };
+        assert_eq!(
+            config.quality(3_000_000_000, 1_000_000_000, 4_000_000_000),
+            PointQuality::Good,
+            "Bad 时长 25% 未达到 30%，应按时间判为 Good"
+        );
+        assert_eq!(
+            config.quality(2_000_000_000, 2_000_000_000, 4_000_000_000),
+            PointQuality::Bad
+        );
     }
 
     #[test]
