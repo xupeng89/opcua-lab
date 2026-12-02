@@ -17,7 +17,7 @@
 | `common::conversion` 统一 | ✅ 已完成 | `common/conversion.rs`（112 行） |
 | `client::discovery`（GetEndpoints） | ✅ 已完成 | `crates/comm-opcua/src/client/discovery.rs` |
 | LDS 发现（`FindServers` / `FindServersOnNetwork` / `RegisterServer`） | ✅ 已完成（直调 `open62541-sys`） | `crates/comm-opcua/src/lds.rs` |
-| 订阅恢复（`TransferSubscriptions`） | ❌ 未做（仅重建） | `client/run.rs` 重连后重建订阅 |
+| 订阅恢复（`TransferSubscriptions`） | ⚠️ 协议层已通，自动接管未做 | `authorization.rs::allow_transfer_subscription` + `client/subscription.rs::transfer_subscriptions`；`client/run.rs` 重连仍重建订阅 |
 | `comm-mqtt` 接入 workspace | ✅ 已完成 | `crates/comm-mqtt/`：topic/payload/config/bridge + 4 个端到端测试，见 `docs/MQTT-桥接.md` |
 | 跨协议 Point Registry / Router | ❌ 未做 | — |
 | 删除 `client_api` 兼容层 | ⏸ 暂留 | 14 行纯 re-export |
@@ -106,7 +106,7 @@
 | 缺口 | 现状 | 影响 | 优先级 |
 | --- | --- | --- | --- |
 | LDS 依赖现成 DiscoveryServer | `lds.rs` 已实现 `FindServers` / `FindServersOnNetwork` 查询与 `RegisterServer` 周期注册，但没有内置 LDS 服务端 | 现场需要一台 LDS 才能走目录发现；可用局域网扫描 / mDNS 兜底 | P2 |
-| 订阅恢复 | 重连后重建订阅，未用 `TransferSubscriptions` | 断线期间的通知丢失无法续传 | P1 |
+| 订阅恢复（本端挂载） | 服务端已允许同用户转移、客户端已能发 `TransferSubscriptions` 并拿回 `availableSequenceNumbers`；但 open62541 的 `UA_Client_Subscription` 只在内部头文件，安全封装没有「按已有 id 挂载本地订阅」入口 | 协议层可转移，本端仍收不到该订阅的通知，重连路径只能重建 | P1（需扩展 vendored fork） |
 | `comm-modbus` 写回 PLC | 仅采集，UA 写入不下发到从站 | 设定值下发需要区分采集值与外部写入 | P1 |
 | `comm-mqtt` 鉴权与 TLS | 只有 broker/port/client_id 等基础字段，无 username/password、无 TLS | 接真实产线 broker 前必须补 | P1 |
 | 跨协议 Point Registry | 只有 OPC UA 侧的 `NodeMapping` | 多协议统一映射无公共层 | P2 |

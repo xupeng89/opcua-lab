@@ -401,6 +401,8 @@ unsafe impl AccessControl for RoleBasedAccessControl {
         config.accessControl.allowBrowseNode = Some(allow_browse_node);
         // Method 节点按 role 控制可执行性；服务端在 Call 前同步调用此回调。
         config.accessControl.getUserExecutableOnObject = Some(get_user_executable_on_object);
+        // TransferSubscriptions：不装此回调时 open62541 一律回 BadUserAccessDenied。
+        config.accessControl.allowTransferSubscription = Some(allow_transfer_subscription);
 
         Ok(state)
     }
@@ -682,6 +684,27 @@ unsafe extern "C" fn get_user_access_level(
 ///
 /// 注意：open62541 不提供过滤 Browse 结果的回调，父对象 Browse 仍会列出受限节点的
 /// NodeId/BrowseName；这里能阻止的是直接浏览、属性读取与 TranslateBrowsePaths 泄露。
+/// 是否允许把订阅从旧会话转移到新会话（`TransferSubscriptions`）。
+///
+/// 规范要求新旧会话属于同一用户，否则一个用户能接管别人的订阅、读到无权限的数据。
+/// 因此这里只比较登录用户名，admin 也不例外；任一侧是匿名会话即拒绝。
+/// 旧会话已被清理时同样拒绝——此时订阅本身也已随会话删除，转移无从谈起。
+unsafe extern "C" fn allow_transfer_subscription(
+    _server: *mut UA_Server,
+    _access_control: *mut UA_AccessControl,
+    _old_session_id: *const UA_NodeId,
+    old_session_context: *mut c_void,
+    _new_session_id: *const UA_NodeId,
+    new_session_context: *mut c_void,
+) -> UA_Boolean {
+    if old_session_context.is_null() || new_session_context.is_null() {
+        return false;
+    }
+    let old_identity = unsafe { &*(old_session_context.cast::<SessionIdentity>()) };
+    let new_identity = unsafe { &*(new_session_context.cast::<SessionIdentity>()) };
+    old_identity.username == new_identity.username
+}
+
 unsafe extern "C" fn allow_browse_node(
     _server: *mut UA_Server,
     _access_control: *mut UA_AccessControl,

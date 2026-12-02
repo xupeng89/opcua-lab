@@ -54,7 +54,7 @@ pub use read::{BatchReadItem, read_typed_value, read_values};
 pub use run::run_client;
 pub use scan::{DiscoveredServer, ScanReport, scan_lan, scan_target_cidr};
 pub use subscription::{
-    PointUpdate, SubscriptionOptions, SubscriptionSession, SubscriptionSnapshot,
-    unavailable_updates,
+    PointUpdate, SubscriptionOptions, SubscriptionSession, SubscriptionSnapshot, TransferResult,
+    transfer_subscriptions, unavailable_updates,
 };
 pub use write::{BatchWriteItem, write_typed_value, write_values};

@@ -406,3 +406,150 @@ mod tests {
         assert_eq!(raw.deadbandValue, 0.75);
     }
 }
+
+// ---------------------------------------------------------------------------
+// TransferSubscriptions：安全封装未导出，直调 open62541-sys
+// ---------------------------------------------------------------------------
+
+/// 一个订阅的转移结果。
+#[derive(Debug, Clone)]
+pub struct TransferResult {
+    pub subscription_id: u32,
+    /// `UA_StatusCode` 原值；`Good` 表示订阅已归属当前会话。
+    pub status: u32,
+    pub status_name: String,
+    /// 服务端仍可重发的通知序号；调用方据此判断断线期间是否丢了通知。
+    pub available_sequence_numbers: Vec<u32>,
+}
+
+impl TransferResult {
+    pub fn is_good(&self) -> bool {
+        self.status == open62541_sys::UA_STATUSCODE_GOOD
+    }
+}
+
+struct TransferContext {
+    done: bool,
+    status: open62541_sys::UA_StatusCode,
+    results: Vec<TransferResult>,
+}
+
+unsafe extern "C" fn transfer_callback(
+    _client: *mut open62541_sys::UA_Client,
+    userdata: *mut std::ffi::c_void,
+    _request_id: open62541_sys::UA_UInt32,
+    response: *mut std::ffi::c_void,
+) {
+    use open62541_sys as sys;
+    let context = unsafe { &mut *userdata.cast::<TransferContext>() };
+    let response = unsafe { &*response.cast::<sys::UA_TransferSubscriptionsResponse>() };
+    context.status = response.responseHeader.serviceResult;
+    // 响应内存由 open62541 在回调返回后释放，序号必须在这里拷走。
+    if !response.results.is_null() {
+        for index in 0..response.resultsSize {
+            let result = unsafe { &*response.results.add(index) };
+            // 空数组时 open62541 用 sentinel 指针（非 null 但未对齐），必须先看长度。
+            let sequence_numbers = if result.availableSequenceNumbersSize == 0
+                || result.availableSequenceNumbers.is_null()
+            {
+                Vec::new()
+            } else {
+                unsafe {
+                    std::slice::from_raw_parts(
+                        result.availableSequenceNumbers,
+                        result.availableSequenceNumbersSize,
+                    )
+                }
+                .to_vec()
+            };
+            context.results.push(TransferResult {
+                // results 与请求的 subscriptionIds 一一对应，由调用方回填 id。
+                subscription_id: 0,
+                status: result.statusCode,
+                status_name: unsafe {
+                    std::ffi::CStr::from_ptr(sys::UA_StatusCode_name(result.statusCode))
+                }
+                .to_string_lossy()
+                .into_owned(),
+                available_sequence_numbers: sequence_numbers,
+            });
+        }
+    }
+    context.done = true;
+}
+
+/// 把服务端仍保留的订阅转移到当前会话（`TransferSubscriptions`）。
+///
+/// 用途是重连后接管原订阅、拿回 `availableSequenceNumbers`，而不是重建订阅。
+/// 服务端只允许同一登录用户的新旧会话之间转移。
+///
+/// 注意：本函数只完成协议层转移。open62541 的客户端订阅结构
+/// （`UA_Client_Subscription`）只在内部头文件里，安全封装没有导出「按已有 id
+/// 挂载本地订阅」的入口，因此转移成功后本端仍无法自动收发该订阅的通知；
+/// `client/run.rs` 的重连路径目前仍是重建订阅。
+pub fn transfer_subscriptions(
+    client: &mut open62541::Client,
+    subscription_ids: &[u32],
+    send_initial_values: bool,
+    timeout: Duration,
+) -> Result<Vec<TransferResult>> {
+    use open62541_sys as sys;
+
+    anyhow::ensure!(
+        !subscription_ids.is_empty(),
+        "TransferSubscriptions 至少需要一个订阅 id"
+    );
+
+    let mut request: sys::UA_TransferSubscriptionsRequest = unsafe { std::mem::zeroed() };
+    unsafe { sys::UA_TransferSubscriptionsRequest_init(&mut request) };
+    request.requestHeader.timeoutHint = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
+    request.sendInitialValues = send_initial_values;
+    let mut ids = subscription_ids.to_vec();
+    request.subscriptionIds = ids.as_mut_ptr();
+    request.subscriptionIdsSize = ids.len();
+
+    let mut context = TransferContext {
+        done: false,
+        status: sys::UA_STATUSCODE_GOOD,
+        results: Vec::new(),
+    };
+    let mut request_id: sys::UA_UInt32 = 0;
+    // SAFETY: client 在整个调用期间存活；request 的 ids 缓冲同步编码后即可释放。
+    let status = unsafe {
+        sys::__UA_Client_AsyncService(
+            client.as_mut_ptr(),
+            (&raw const request).cast(),
+            &sys::UA_TYPES[sys::UA_TYPES_TRANSFERSUBSCRIPTIONSREQUEST as usize],
+            Some(transfer_callback),
+            &sys::UA_TYPES[sys::UA_TYPES_TRANSFERSUBSCRIPTIONSRESPONSE as usize],
+            (&raw mut context).cast(),
+            &mut request_id,
+        )
+    };
+    anyhow::ensure!(
+        status == sys::UA_STATUSCODE_GOOD,
+        "发送 TransferSubscriptions 失败: {}",
+        unsafe { std::ffi::CStr::from_ptr(sys::UA_StatusCode_name(status)) }.to_string_lossy()
+    );
+
+    let deadline = std::time::Instant::now() + timeout + Duration::from_secs(1);
+    while !context.done && std::time::Instant::now() < deadline {
+        // SAFETY: 同一线程驱动该客户端；回调只写 context。
+        if unsafe { sys::UA_Client_run_iterate(client.as_mut_ptr(), 50) } != sys::UA_STATUSCODE_GOOD
+        {
+            break;
+        }
+    }
+    anyhow::ensure!(context.done, "等待 TransferSubscriptions 响应超时");
+    anyhow::ensure!(
+        context.status == sys::UA_STATUSCODE_GOOD,
+        "TransferSubscriptions 被拒绝: {}",
+        unsafe { std::ffi::CStr::from_ptr(sys::UA_StatusCode_name(context.status)) }
+            .to_string_lossy()
+    );
+
+    for (result, id) in context.results.iter_mut().zip(subscription_ids.iter()) {
+        result.subscription_id = *id;
+    }
+    Ok(context.results)
+}

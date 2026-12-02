@@ -7,7 +7,8 @@
 //! - 单点/多点订阅的初始值与外部写入变化通知、point_id 映射；
 //! - 取消订阅后通道关闭且不再收到通知；
 //! - Server 停机后 ManagedConnection 的 Connected → Disconnected 转换与任务干净退出；
-//! - Server 重启后自动重连，并通过重连后的真实写入证明 MonitoredItem 已重建。
+//! - Server 重启后自动重连，并通过重连后的真实写入证明 MonitoredItem 已重建；
+//! - TransferSubscriptions：同一用户的新会话可接管订阅并拿到可重发序号，换用户被拒。
 
 mod common;
 
@@ -15,14 +16,18 @@ use anyhow::{Context, Result};
 use comm_core::PointQuality;
 use comm_opcua::{
     client_api::{
-        SubscriptionOptions, SubscriptionSession, browse_objects, resolve_namespace,
-        write_typed_value,
+        SubscriptionOptions, SubscriptionSession, browse_objects, connect_sync, resolve_namespace,
+        transfer_subscriptions, write_typed_value,
     },
     managed::{ConnectionEvent, ManagedConnection, run_managed_connection},
     reliability::ReliabilitySettings,
     security::SecuritySettings,
 };
-use common::{BASIC_POINTS, TestServer, disconnect, free_port, wait_connectable};
+use common::{
+    BASIC_POINTS, TestServer, disconnect, free_port, prepare_secure_config, wait_connectable,
+    wait_connectable_with,
+};
+use open62541::SubscriptionBuilder;
 use std::time::Duration;
 use tokio::{
     sync::mpsc,
@@ -510,5 +515,86 @@ async fn reconnect_rebuilds_subscription_and_delivers_new_changes() -> Result<()
         })
         .await?;
 
+    Ok(())
+}
+
+/// TransferSubscriptions 的授权边界：同一登录用户的新会话可以接管订阅，
+/// 换成另一个用户必须被拒（否则能接管别人的订阅读到无权限数据）。
+#[tokio::test]
+async fn transfer_subscriptions_requires_same_user() -> Result<()> {
+    let port = free_port()?;
+    let (config, settings) = prepare_secure_config(
+        port,
+        &[
+            ("operator", "secret", "operator"),
+            ("viewer", "secret", "viewer"),
+        ],
+        BASIC_POINTS,
+    )?;
+    let (endpoint, _server) = TestServer::start_from_config(port, config)?;
+
+    // 旧会话：operator 建一个真实订阅，保持连接不关闭。
+    let old_client = wait_connectable_with(&endpoint, &settings[0]).await?;
+    let (_client, subscription) = SubscriptionBuilder::default()
+        .requested_publishing_interval(Some(Duration::from_millis(200)))
+        .create(&old_client)
+        .await?;
+    // SubscriptionId 只公开 Display，测试里按十进制取回数值。
+    let subscription_id: u32 = subscription
+        .subscription_id()
+        .to_string()
+        .parse()
+        .context("订阅 id 应为数值")?;
+    assert_ne!(subscription_id, 0, "订阅 id 应由服务端分配");
+
+    // 先验证拒绝路径：viewer 与订阅所属的 operator 不是同一用户。
+    // 必须放在成功转移之前——成功后断开会话会连带删掉订阅，拒绝理由就变成 id 无效了。
+    let endpoint_other = endpoint.clone();
+    let other_user = settings[1].clone();
+    let denied = tokio::task::spawn_blocking(move || -> Result<_> {
+        let mut client = connect_sync(&endpoint_other, &other_user)?;
+        let results = transfer_subscriptions(
+            &mut client,
+            &[subscription_id],
+            false,
+            Duration::from_secs(5),
+        )?;
+        client.disconnect();
+        Ok(results)
+    })
+    .await
+    .context("TransferSubscriptions 任务异常退出")??;
+    assert_eq!(denied.len(), 1);
+    assert_eq!(
+        denied[0].status_name, "BadUserAccessDenied",
+        "不同用户不应接管订阅"
+    );
+
+    // 再验证放行路径：同一用户 operator 的新会话可以接管。
+    let endpoint_sync = endpoint.clone();
+    let same_user = settings[0].clone();
+    let transferred = tokio::task::spawn_blocking(move || -> Result<_> {
+        let mut client = connect_sync(&endpoint_sync, &same_user)?;
+        let results = transfer_subscriptions(
+            &mut client,
+            &[subscription_id],
+            false,
+            Duration::from_secs(5),
+        )?;
+        client.disconnect();
+        Ok(results)
+    })
+    .await
+    .context("TransferSubscriptions 任务异常退出")??;
+    assert_eq!(transferred.len(), 1);
+    assert!(
+        transferred[0].is_good(),
+        "同一用户应允许转移: {}",
+        transferred[0].status_name
+    );
+    assert_eq!(transferred[0].subscription_id, subscription_id);
+
+    drop(subscription);
+    disconnect(old_client).await;
     Ok(())
 }
