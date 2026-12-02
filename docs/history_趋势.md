@@ -57,7 +57,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 - 每条返回 `SourceTimestamp`；
 - `numValuesPerNode = 2` 时客户端会自动跟随 continuation point，最终仍读回全部 3 条；
 - 请求未来时间范围返回空；
-- 写入 1005 条、`numValuesPerNode = 500` 时，客户端自动跟随 continuation point 读回全部 1005 条。
+- 写入 1005 条、`numValuesPerNode = 500` 时，客户端自动跟随 continuation point 读回全部 1005 条；
+- 安全模式 + 多用户下，`operator` 可读、`viewer` 因点位 `read_roles` 不含自身返回 `BadUserAccessDenied`。
 
 ## 配置
 

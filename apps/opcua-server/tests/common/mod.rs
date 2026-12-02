@@ -94,9 +94,17 @@ pub fn spawn_server_with_args(cwd: &Path, args: &[&str]) -> Result<Child> {
 }
 
 pub async fn wait_connectable(endpoint: &str) -> Result<AsyncClient> {
+    wait_connectable_with(endpoint, &SecuritySettings::default()).await
+}
+
+/// 带登录凭据等待 Server 可连接（用于 None 安全策略下的用户名/密码会话）。
+pub async fn wait_connectable_with(
+    endpoint: &str,
+    security: &SecuritySettings,
+) -> Result<AsyncClient> {
     let deadline = Instant::now() + WAIT_TIMEOUT;
     loop {
-        match connect_checked(endpoint, PROBE_TIMEOUT, &SecuritySettings::default()).await {
+        match connect_checked(endpoint, PROBE_TIMEOUT, security).await {
             Ok(client) => return Ok(client),
             Err(_) if Instant::now() < deadline => {
                 tokio::time::sleep(Duration::from_millis(300)).await;
@@ -277,6 +285,11 @@ impl TestServer {
     /// 用独立临时端口与临时配置启动真实 opcua-server 二进制，返回 endpoint 与守卫。
     pub fn start(port: u16, points_toml: &str) -> Result<(String, Self)> {
         let config = TempConfig::write(port, &server_toml(port), points_toml)?;
+        Self::start_from_config(port, config)
+    }
+
+    /// 用已生成的临时配置启动，便于复用安全证书/多用户配置。
+    pub fn start_from_config(port: u16, config: TempConfig) -> Result<(String, Self)> {
         let child = spawn_server(config.dir())?;
         Ok((
             format!("opc.tcp://127.0.0.1:{port}"),

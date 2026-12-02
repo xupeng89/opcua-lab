@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result};
 use comm_config::DiscoveryConfig;
-use open62541::{AsyncClient, ClientBuilder, DataType as _, ua};
+use open62541::{AsyncClient, Client, ClientBuilder, DataType as _, ua};
 
 use crate::client::discovery::{EndpointInfo, resolve_endpoint};
 use crate::security::SecuritySettings;
@@ -13,8 +13,8 @@ pub async fn connect_checked(
     timeout: std::time::Duration,
     security: &SecuritySettings,
 ) -> Result<AsyncClient> {
-    let client = if security.is_secure() {
-        build_secure_client(endpoint, security)?
+    let client = if security.is_secure() || has_credentials(security) {
+        connect_sync(endpoint, security)?.into_async()
     } else {
         AsyncClient::new(endpoint)?
     };
@@ -42,9 +42,23 @@ pub async fn connect_with_discovery(
     Ok((client, Some(resolved.info)))
 }
 
-fn build_secure_client(endpoint: &str, security: &SecuritySettings) -> Result<AsyncClient> {
-    let (certificate, private_key) = security.load_certificate()?;
+/// 创建同步客户端；用户名/密码由 `ClientBuilder` 设置，是否允许明文由服务端安全策略决定。
+pub fn connect_sync(endpoint: &str, security: &SecuritySettings) -> Result<Client> {
+    Ok(build_client_builder(security)?.connect(endpoint)?)
+}
 
+fn build_client_builder(security: &SecuritySettings) -> Result<ClientBuilder> {
+    if !security.is_secure() {
+        let mut builder = <ClientBuilder as Default>::default();
+        if let (Some(username), Some(password)) = (&security.username, &security.password) {
+            builder = builder.user_identity_token(&ua::UserIdentityToken::from(
+                ua::UserNameIdentityToken::new(username, password),
+            ));
+        }
+        return Ok(builder);
+    }
+
+    let (certificate, private_key) = security.load_certificate()?;
     let mut builder = ClientBuilder::default_encryption(&certificate, &private_key)
         .context("创建加密客户端失败")?
         .security_policy_uri(ua::String::new(security.policy.uri())?)
@@ -67,7 +81,11 @@ fn build_secure_client(endpoint: &str, security: &SecuritySettings) -> Result<As
         ));
     }
 
-    Ok(builder.connect(endpoint)?.into_async())
+    Ok(builder)
+}
+
+fn has_credentials(security: &SecuritySettings) -> bool {
+    matches!((&security.username, &security.password), (Some(_), Some(_)))
 }
 
 /// 读 Server 的 NamespaceArray，把命名空间 URI 解析成当前会话的运行时索引。

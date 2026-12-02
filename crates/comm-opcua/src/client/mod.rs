@@ -34,7 +34,7 @@ pub use call::{
     DEFAULT_CALL_TIMEOUT, MethodArgument, MethodCallError, MethodCallFailure, call_method,
     call_method_with_default_timeout, parse_method_arguments, read_method_arguments,
 };
-pub use connection::{connect_checked, connect_with_discovery, resolve_namespace};
+pub use connection::{connect_checked, connect_sync, connect_with_discovery, resolve_namespace};
 pub use discovery::{
     EndpointInfo, EndpointPreference, ResolvedEndpoint, discover_endpoints, resolve_endpoint,
     select_endpoint,
