@@ -10,6 +10,7 @@ use std::{
     collections::HashSet,
     fs,
     path::{Path, PathBuf},
+    time::UNIX_EPOCH,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -301,6 +302,85 @@ impl SecuritySettings {
     }
 }
 
+type FileStamp = (u128, u64);
+
+/// 客户端安全文件指纹监听器。
+///
+/// 客户端只在建连时读取证书/私钥/信任目录；运行中检测到文件变化后，需要主动
+/// 断开重连，下一轮 `connect_checked` 才会重新读盘。本类型只记录指纹，不做 IO 重试。
+#[derive(Debug, Clone, Default)]
+pub struct SecurityFileWatcher {
+    baseline: Vec<(PathBuf, Option<FileStamp>)>,
+    active: bool,
+}
+
+impl SecurityFileWatcher {
+    #[must_use]
+    pub fn new(security: &SecuritySettings) -> Self {
+        let baseline = security_file_stamps(security);
+        Self {
+            active: !baseline.is_empty(),
+            baseline,
+        }
+    }
+
+    /// 返回 `true` 表示安全文件发生变化；指纹同步更新，避免重复触发。
+    pub fn changed(&mut self, security: &SecuritySettings) -> bool {
+        if !self.active {
+            return false;
+        }
+        let current = security_file_stamps(security);
+        if current == self.baseline {
+            return false;
+        }
+        self.baseline = current;
+        true
+    }
+}
+
+fn security_file_stamps(security: &SecuritySettings) -> Vec<(PathBuf, Option<FileStamp>)> {
+    let mut stamps = Vec::new();
+    for path in [
+        security.certificate.as_deref(),
+        security.private_key.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        stamps.push((path.to_path_buf(), file_stamp(path)));
+    }
+    if let Some(dir) = &security.trust_list {
+        // 目录本身也入表：目录不存在→创建、空目录→有文件都能触发。
+        stamps.push((dir.clone(), None));
+        if let Ok(entries) = fs::read_dir(dir) {
+            let mut files = entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.is_file())
+                .map(|path| {
+                    let stamp = file_stamp(&path);
+                    (path, stamp)
+                })
+                .collect::<Vec<_>>();
+            files.sort_by(|left, right| left.0.cmp(&right.0));
+            stamps.extend(files);
+        }
+    }
+    stamps.sort_by(|left, right| left.0.cmp(&right.0));
+    stamps
+}
+
+pub(crate) fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let metadata = fs::metadata(path).ok()?;
+    let modified = metadata
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some((modified, metadata.len()))
+}
+
 /// DER 可能包含 NUL 字节，不能走 ua::String::new（它按 C 字符串语义构造）。
 fn der_string(der: &[u8]) -> ua::String {
     // SAFETY: ByteString 与 String 底层都是 UA_String，转换只改变语义。
@@ -449,6 +529,44 @@ mod tests {
         assert!(settings.trust_certificates().is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn security_file_watcher_detects_trust_changes() {
+        let dir = std::env::temp_dir().join(format!(
+            "opcua-lab-trust-watch-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let ca = dir.join("ca.der");
+        fs::write(&ca, b"ca-v1").unwrap();
+
+        let settings = SecuritySettings {
+            trust_list: Some(dir.clone()),
+            ..SecuritySettings::default()
+        };
+        let mut watcher = SecurityFileWatcher::new(&settings);
+        assert!(!watcher.changed(&settings), "未变化不应触发");
+
+        fs::write(&ca, b"ca-v2-longer").unwrap();
+        assert!(watcher.changed(&settings), "证书内容变化应触发");
+        assert!(!watcher.changed(&settings), "同一变化只触发一次");
+
+        fs::write(dir.join("new-root.der"), b"new-root").unwrap();
+        assert!(watcher.changed(&settings), "新增证书应触发");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn security_file_watcher_ignores_insecure_settings() {
+        let settings = SecuritySettings::default();
+        let mut watcher = SecurityFileWatcher::new(&settings);
+        assert!(!watcher.changed(&settings));
     }
 
     #[test]

@@ -18,7 +18,7 @@ use comm_opcua::{
     },
     common::conversion::variant_to_string,
     reliability::{ConnectionStateMachine, ReliabilitySettings, RetryPolicy},
-    security::SecuritySettings,
+    security::{SecurityFileWatcher, SecuritySettings},
 };
 use crossterm::event;
 use open62541::{AsyncClient, ua};
@@ -151,6 +151,7 @@ async fn session(
     subscription_options: SubscriptionOptions,
     event_options: EventOptions,
     settings: ReliabilitySettings,
+    security: &SecuritySettings,
     server_logs: &mut Option<&mut mpsc::UnboundedReceiver<String>>,
     quit: &mut mpsc::UnboundedReceiver<()>,
     scan: Option<&DiscoveryScanConfig>,
@@ -163,6 +164,7 @@ async fn session(
     app.connected = true;
     app.status = "Connected".into();
 
+    let mut security_watcher = SecurityFileWatcher::new(security);
     let session_count_node = ua::NodeId::string(ns, comm_opcua::SESSION_COUNT_NODE_ID);
     app.client_sessions =
         read_session_count(client, &session_count_node, settings.heartbeat_timeout).await;
@@ -565,7 +567,12 @@ async fn session(
                 // 订阅统计随心跳刷新即可；再高的刷新率对排障没有增益。
                 app.subscription = Some(subscription.snapshot());
             }
-            _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+            _ = tokio::time::sleep(Duration::from_millis(500)) => {
+                if security_watcher.changed(security) {
+                    app.log("Security files changed; reconnecting");
+                    anyhow::bail!("客户端安全文件已变更，重连以重新加载证书与信任目录");
+                }
+            }
         }
     }
 }
@@ -989,6 +996,7 @@ pub async fn run(
                     subscription_options,
                     event_options,
                     settings,
+                    &security,
                     &mut server_logs,
                     &mut quit,
                     scan.as_ref(),

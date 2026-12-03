@@ -3,25 +3,12 @@
 //! open62541 没有运行中换证书或重建地址空间的 API，安全文件或点位配置变化后
 //! 只能重建 UA_Server；本模块只负责"何时需要重建"，不负责重建本身。
 
-use crate::security::SecuritySettings;
+use crate::security::{SecuritySettings, file_stamp};
 use comm_config::OpcuaConnections;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::{Duration, UNIX_EPOCH};
-
-/// 证书/私钥文件的轻量指纹：修改时间（纳秒）与文件大小。
-fn file_stamp(path: &Path) -> Option<(u128, u64)> {
-    let metadata = fs::metadata(path).ok()?;
-    let modified = metadata
-        .modified()
-        .ok()?
-        .duration_since(UNIX_EPOCH)
-        .ok()?
-        .as_nanos();
-    Some((modified, metadata.len()))
-}
+use std::time::Duration;
 
 /// 收集需要监听变更的安全文件：服务端证书、私钥，以及信任/CRL 目录中的文件。
 /// open62541 没有运行中换证书或信任列表的 API，变更后只能重建 UA_Server。

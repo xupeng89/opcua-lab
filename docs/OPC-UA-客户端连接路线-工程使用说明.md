@@ -186,10 +186,10 @@ config/pki/
 
 **所以首次连接不需要任何人工迁移证书**：两端信任的是同一个根 CA，脚本跑完就能直接连上。只有在接入**第三方 Server / 真实 PLC**时，才需要把对方的根 CA 用 `openssl x509 -outform der` 转成 DER，放进对应的信任目录：
 
-- 让本工程 Client 信任外部 Server → 放进 `config/pki/trust-client/`，**客户端需重启**（客户端没有信任目录热重载）；
+- 让本工程 Client 信任外部 Server → 放进 `config/pki/trust-client/`，客户端会自动重连（TUI 约 1 秒内，CLI 下一个心跳周期），无需重启；
 - 让本工程 Server 信任外部 Client → 放进 `config/pki/trust-server/`，服务端约 1 秒内热重载生效（`reload.rs` 监听该目录）。
 
-客户端用 mbedtls 的内存信任存储：启动时读 `trust_list` 目录里的 DER 到内存，运行期间不读写磁盘，也不产生 `rejected/` 之类的落盘行为。
+客户端用 mbedtls 的内存信任存储：建连时读 `trust_list` 目录里的 DER 到内存，不产生 `rejected/` 之类的落盘行为；会话运行中每 500ms 检查证书、私钥与信任目录的文件指纹，变化后主动断开重连，下一轮建连重新读盘。
 
 **配置项对照**（`[connections.opcua.security]`）
 
@@ -404,7 +404,7 @@ sequenceDiagram
 
 | 现象 / 状态码 | 最可能的原因 | 处理 |
 | --- | --- | --- |
-| `BadCertificateUntrusted` | 对端证书链不被本端信任目录里的根 CA 认可 | 把对方根 CA 的 DER 放进 `config/pki/trust-client/`（客户端信任服务端，需重启）或 `config/pki/trust-server/`（服务端信任客户端，热重载），双向都要配 |
+| `BadCertificateUntrusted` | 对端证书链不被本端信任目录里的根 CA 认可 | 把对方根 CA 的 DER 放进 `config/pki/trust-client/`（客户端信任服务端，自动重连生效）或 `config/pki/trust-server/`（服务端信任客户端，热重载），双向都要配 |
 | `BadSecurityPolicyRejected` | 客户端策略与服务端 Endpoint 不匹配 | 对齐 `security_policy` 与 `mode` |
 | `BadCertificateTimeInvalid` / `BadCertificateExpired` | 证书过期或设备时间不准 | 校时 + 重签 |
 | `BadIdentityTokenRejected` | 用户名密码错 / 服务端未启用该用户 | 核对 `security.users` 与 `role` |

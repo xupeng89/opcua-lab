@@ -12,7 +12,7 @@ use crate::client::connection::{connect_checked, resolve_namespace};
 use crate::client::subscription::{PointUpdate, SubscriptionOptions, SubscriptionSession};
 use crate::node_mapping::NodeMapper;
 use crate::reliability::{ConnectionStateMachine, ReliabilitySettings, RetryPolicy};
-use crate::security::SecuritySettings;
+use crate::security::{SecurityFileWatcher, SecuritySettings};
 use comm_core::PointRegistry;
 
 /// CLI 客户端生命周期：连接 → 初始化会话 → 心跳/订阅保活 → 异常退避重连。
@@ -61,8 +61,15 @@ pub async fn run_client(connections: &OpcuaConnections, points: &PointsConfig) -
             }
         };
 
-        let outcome =
-            run_connected_session(&client, opcua, points, subscription_options, settings).await;
+        let outcome = run_connected_session(
+            &client,
+            opcua,
+            points,
+            subscription_options,
+            settings,
+            &security,
+        )
+        .await;
 
         // 会话内的订阅/监控项在此之前已随 run_connected_session 返回而 drop。
         client.disconnect().await;
@@ -116,7 +123,9 @@ async fn run_connected_session(
     points: &PointsConfig,
     options: SubscriptionOptions,
     settings: ReliabilitySettings,
+    security: &SecuritySettings,
 ) -> Result<SessionOutcome> {
+    let mut security_watcher = SecurityFileWatcher::new(security);
     let local = LocalSet::new();
 
     local
@@ -164,6 +173,11 @@ async fn run_connected_session(
                         anyhow::bail!("订阅事件通道已关闭");
                     }
                     _ = heartbeat.tick() => {
+                        if security_watcher.changed(security) {
+                            anyhow::bail!(
+                                "客户端安全文件已变更，重连以重新加载证书与信任目录"
+                            );
+                        }
                         let probe = tokio::time::timeout(
                             settings.heartbeat_timeout,
                             client.read_value(&ua::NodeId::numeric(0, 2255)),

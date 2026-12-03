@@ -21,6 +21,7 @@
 | 订阅恢复 | ✅ 已完成（会话重激活） | 心跳失败先进入 `session_recovery_ms` 恢复窗口，客户端对象不销毁，open62541 重连后 `ActivateSession` 复用原会话，订阅不重建；`TransferSubscriptions` 协议层保留但不需要用于本端恢复 |
 | `comm-mqtt` 接入 workspace | ✅ 已完成 | `crates/comm-mqtt/`：topic/payload/config/bridge + 4 个端到端测试，见 `docs/MQTT-桥接.md` |
 | 诊断指标读取聚合 | ✅ 已完成 | `comm-opcua/src/client/diagnostics.rs`：`ServerMetrics` + `read_server_metrics` |
+| 客户端安全文件热重载 | ✅ 已完成 | `security::SecurityFileWatcher`；CLI/TUI 会话检出变化后重连并重新读盘 |
 | 跨协议 Point Registry | ⏳ 基座已完成 | `comm-core/src/identity/registry.rs`；元数据、当前值、持久化未纳入 |
 | 跨协议 Communication Router | ❌ 未做 | — |
 | 删除 `client_api` 兼容层 | ✅ 已完成 | 调用方统一走 `comm_opcua::client` |
