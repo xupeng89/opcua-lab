@@ -10,7 +10,7 @@ mod common;
 
 use anyhow::{Context, Result};
 use comm_opcua::{
-    client_api::{
+    client::{
         browse_objects, browse_tree, connect_checked, read_typed_value, read_values,
         resolve_namespace, write_typed_value, write_values,
     },

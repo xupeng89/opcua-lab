@@ -10,7 +10,7 @@
 //! - [`subscription`]：订阅与监控项
 //! - [`run`]：`run_client` 完整生命周期
 //!
-//! 对外统一从本模块取子模块或 re-export 的类型/函数；`crate::client_api` 是兼容薄壳。
+//! 对外统一从本模块取子模块或 re-export 的类型/函数。
 
 pub mod attributes;
 pub mod browse;
@@ -25,6 +25,9 @@ pub mod scan;
 pub mod subscription;
 pub mod write;
 
+pub use crate::common::conversion::{
+    data_type_name, parse_write_variant, status_to_quality, variant_to_string,
+};
 pub use attributes::{
     PointMetadata, read_access_level, read_data_type, read_point_metadata, read_user_access_level,
     read_value_rank,
@@ -42,13 +45,11 @@ pub use discovery::{
 pub use events::{EventNotification, EventOptions, EventSession, discover_event_sources};
 pub use history::{
     AggregateOptions, HistoryUpdateMode, ModifiedHistoryEntry, ModifiedHistoryUpdateType,
-    delete_event_history, delete_raw_modified_history, event_history_filter,
-    read_at_time_history,
+    delete_event_history, delete_raw_modified_history, event_history_filter, read_at_time_history,
     read_at_time_history_with_bounds, read_event_history, read_event_history_with_filter,
-    read_modified_history,
-    read_modified_history_entries, read_processed_average_history, read_processed_history,
-    read_processed_history_with_options,
-    read_raw_history, update_history_data,
+    read_modified_history, read_modified_history_entries, read_processed_average_history,
+    read_processed_history, read_processed_history_with_options, read_raw_history,
+    update_history_data,
 };
 pub use read::{BatchReadItem, read_typed_value, read_values};
 pub use run::run_client;

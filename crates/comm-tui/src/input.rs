@@ -1,5 +1,5 @@
 use crate::state::{App, BrowseRoot, Device, DeviceSource, InputMode, PendingWrite};
-use comm_opcua::client_api::parse_method_arguments;
+use comm_opcua::client::parse_method_arguments;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use open62541::ua;
 use std::time::Duration;
@@ -609,7 +609,7 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
 mod tests {
     use super::*;
     use crate::state::{Entry, PendingCall};
-    use comm_opcua::client_api::MethodArgument;
+    use comm_opcua::client::MethodArgument;
 
     fn key(code: KeyCode) -> event::KeyEvent {
         event::KeyEvent::new(code, KeyModifiers::NONE)

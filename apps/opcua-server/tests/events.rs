@@ -4,7 +4,7 @@ mod common;
 
 use anyhow::{Context, Result};
 use comm_opcua::{
-    client_api::{
+    client::{
         EventOptions, EventSession, connect_sync, delete_event_history, discover_event_sources,
         event_history_filter, read_event_history, read_event_history_with_filter,
         resolve_namespace, write_typed_value,
@@ -89,8 +89,8 @@ fn source_name_filter(source_name: &str) -> ua::EventFilter {
 }
 
 async fn wait_event(
-    rx: &mut mpsc::UnboundedReceiver<comm_opcua::client_api::EventNotification>,
-) -> Result<comm_opcua::client_api::EventNotification> {
+    rx: &mut mpsc::UnboundedReceiver<comm_opcua::client::EventNotification>,
+) -> Result<comm_opcua::client::EventNotification> {
     timeout(Duration::from_secs(5), rx.recv())
         .await
         .context("等待事件超时")?

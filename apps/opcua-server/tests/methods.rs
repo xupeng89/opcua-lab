@@ -8,7 +8,7 @@ mod common;
 use anyhow::{Context, Result, bail};
 use comm_opcua::{
     client::{MethodCallError, MethodCallFailure, browse_tree, call_method, read_method_arguments},
-    client_api::{connect_checked, resolve_namespace},
+    client::{connect_checked, resolve_namespace},
     security::SecuritySettings,
 };
 use common::{TempConfig, free_port, prepare_secure_config};

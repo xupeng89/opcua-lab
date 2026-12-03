@@ -1,5 +1,5 @@
 use comm_core::{DataFreshness, FreshnessPolicy, PointQuality};
-use comm_opcua::client_api::{EventNotification, MethodArgument, SubscriptionSnapshot};
+use comm_opcua::client::{EventNotification, MethodArgument, SubscriptionSnapshot};
 use open62541::ua;
 use std::{
     collections::{BTreeSet, HashMap, HashSet, VecDeque},
@@ -25,7 +25,7 @@ pub struct Entry {
     pub data_type: String,
     pub writable: bool,
     /// 由 Browse 读到的点位元数据；缺省表示服务端没有暴露。
-    pub metadata: comm_opcua::client_api::PointMetadata,
+    pub metadata: comm_opcua::client::PointMetadata,
 }
 
 /// 节点树的浏览根：默认 Objects 文件夹，可切到 Views 文件夹或任意已浏览节点（含 View）。
@@ -786,7 +786,10 @@ mod tests {
         assert_eq!(app.events.len(), EVENT_QUEUE_CAPACITY);
         assert_eq!(app.events_dropped, 1);
         assert_eq!(app.unread_events, EVENT_QUEUE_CAPACITY + 1);
-        assert_eq!(app.selected_event().map(|item| item.notification.severity), Some(900));
+        assert_eq!(
+            app.selected_event().map(|item| item.notification.severity),
+            Some(900)
+        );
 
         app.toggle_event_focus();
         assert_eq!(app.unread_events, 0);

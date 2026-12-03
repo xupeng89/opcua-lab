@@ -9,7 +9,7 @@
 mod common;
 
 use anyhow::{Context, Result};
-use comm_opcua::client_api::{
+use comm_opcua::client::{
     PointUpdate, SubscriptionOptions, SubscriptionSession, browse_objects, resolve_namespace,
 };
 use comm_tui::{runtime::points_for_subscription, state::App};

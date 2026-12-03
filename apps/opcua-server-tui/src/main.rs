@@ -3,7 +3,7 @@ mod portcheck;
 use anyhow::{Context, Result};
 use comm_config::{OpcuaConfig, OpcuaRole, load_config};
 use comm_opcua::{
-    client_api::{EventOptions, SubscriptionOptions},
+    client::{EventOptions, SubscriptionOptions},
     managed::{ConnectionEvent, ManagedConnection, run_managed_connection},
     reliability::ReliabilitySettings,
     security::{ADMIN_ROLE, SecuritySettings},

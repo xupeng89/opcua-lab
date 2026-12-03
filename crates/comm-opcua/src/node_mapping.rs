@@ -1,6 +1,8 @@
 //! 远程节点 ↔ 内部点位的映射层。
 //!
-//! 职责边界：本模块只做**身份换算与查表**，不发起网络请求、不写 `PointStore`。
+//! 职责边界：本模块只做 **`ua::NodeId` → [`ExternalIdentity`] 的身份换算**，
+//! 不发起网络请求、不写 `PointStore`；双向映射表由
+//! [`comm_core::PointRegistry`] 提供，可与其它协议共用。
 //! 连接建立后先解析出目标命名空间的运行时索引，再用它构造 [`NodeMapper`]；
 //! 发现/订阅回调据此把 `ua::NodeId` 转成 [`ExternalIdentity`]，再反查本地点位。
 //!
@@ -19,7 +21,6 @@
 use anyhow::{Context, Result};
 use comm_core::{ExternalIdentity, RemotePointMapping};
 use open62541::ua;
-use std::collections::HashMap;
 
 /// 把 `ua::NodeId` 的标识符部分规范化为字符串（不含 `ns=N;` 前缀）。
 pub fn identifier_of(node_id: &ua::NodeId) -> Result<String> {
@@ -117,72 +118,10 @@ impl NodeMapper {
     }
 }
 
-/// 映射表：双向索引，插入时拒绝冲突。
-///
-/// - 同一个外部节点不能映射到两个本地点位（订阅回调会不知该写哪个）；
-/// - 同一个本地点位也不能映射到两个外部节点（读值来源不唯一）。
-#[derive(Debug, Default)]
-pub struct NodeMapping {
-    by_local: HashMap<String, RemotePointMapping>,
-    by_external: HashMap<ExternalIdentity, String>,
-}
-
-impl NodeMapping {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// 插入映射；`local_id` 或外部身份重复时返回错误且不修改已有内容。
-    pub fn insert(&mut self, mapping: RemotePointMapping) -> Result<()> {
-        if let Some(existing) = self.by_local.get(mapping.local_id()) {
-            anyhow::bail!(
-                "本地点位 {} 已映射到 {}，不能重复映射到 {}",
-                mapping.local_id(),
-                existing.external(),
-                mapping.external(),
-            );
-        }
-
-        if let Some(existing) = self.by_external.get(mapping.external()) {
-            anyhow::bail!(
-                "外部节点 {} 已映射到本地点位 {}，不能重复映射到 {}",
-                mapping.external(),
-                existing,
-                mapping.local_id(),
-            );
-        }
-
-        self.by_external
-            .insert(mapping.external().clone(), mapping.local_id().to_owned());
-        self.by_local.insert(mapping.local_id().to_owned(), mapping);
-
-        Ok(())
-    }
-
-    /// 订阅回调使用：按远端身份反查本地点位 ID。
-    pub fn local_for(&self, external: &ExternalIdentity) -> Option<&str> {
-        self.by_external.get(external).map(String::as_str)
-    }
-
-    /// 按本地点位 ID 取远端身份（写入/发布时定位目标节点）。
-    pub fn external_for(&self, local_id: &str) -> Option<&ExternalIdentity> {
-        self.by_local
-            .get(local_id)
-            .map(RemotePointMapping::external)
-    }
-
-    pub fn len(&self) -> usize {
-        self.by_local.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.by_local.is_empty()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use comm_core::PointRegistry;
 
     fn mapper() -> NodeMapper {
         NodeMapper::new("opc.tcp://127.0.0.1:4840", "urn:dtsp:opcua:lab", 2)
@@ -247,7 +186,7 @@ mod tests {
     #[test]
     fn reverse_lookup_by_external_identity() {
         let mapper = mapper();
-        let mut mapping = NodeMapping::new();
+        let mut mapping = PointRegistry::new();
         mapping
             .insert(
                 mapper
@@ -275,9 +214,9 @@ mod tests {
     }
 
     #[test]
-    fn rejects_conflicting_mappings() {
+    fn rejects_duplicate_local_mapping() {
         let mapper = mapper();
-        let mut mapping = NodeMapping::new();
+        let mut mapping = PointRegistry::new();
         let temperature = mapper
             .mapping("temperature", &ua::NodeId::string(2, "Temperature"))
             .unwrap();

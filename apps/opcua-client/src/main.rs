@@ -1,7 +1,7 @@
 use anyhow::Result;
 use comm_config::{OpcuaRole, load_config, validate_config};
 use comm_opcua::{
-    client_api::SubscriptionOptions,
+    client::SubscriptionOptions,
     managed::{ManagedConnection, run_managed_connection},
     reliability::ReliabilitySettings,
     security::SecuritySettings,

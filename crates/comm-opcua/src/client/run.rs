@@ -10,9 +10,10 @@ use tokio::task::LocalSet;
 use crate::client::browse::browse_objects;
 use crate::client::connection::{connect_checked, resolve_namespace};
 use crate::client::subscription::{PointUpdate, SubscriptionOptions, SubscriptionSession};
-use crate::node_mapping::{NodeMapper, NodeMapping};
+use crate::node_mapping::NodeMapper;
 use crate::reliability::{ConnectionStateMachine, ReliabilitySettings, RetryPolicy};
 use crate::security::SecuritySettings;
+use comm_core::PointRegistry;
 
 /// CLI 客户端生命周期：连接 → 初始化会话 → 心跳/订阅保活 → 异常退避重连。
 ///
@@ -204,7 +205,7 @@ async fn run_connected_session(
 /// 一次会话初始化产出的映射状态。
 struct SessionInit {
     mapper: NodeMapper,
-    mapping: NodeMapping,
+    mapping: PointRegistry,
     node_ids: Vec<ua::NodeId>,
 }
 
@@ -228,7 +229,7 @@ async fn initialize_session(
     let discovered_nodes = browse_objects(client, ns).await?;
 
     let mapper = NodeMapper::new(&opcua.endpoint, &opcua.namespace_uri, ns);
-    let mut mapping = NodeMapping::new();
+    let mut mapping = PointRegistry::new();
     let mut node_ids = Vec::with_capacity(points.points.len());
 
     for point in &points.points {

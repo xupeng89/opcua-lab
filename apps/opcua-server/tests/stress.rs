@@ -14,7 +14,7 @@
 mod common;
 
 use anyhow::{Context, Result, ensure};
-use comm_opcua::client_api::{
+use comm_opcua::client::{
     SubscriptionOptions, SubscriptionSession, browse_objects, read_values, resolve_namespace,
     write_values,
 };

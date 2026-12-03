@@ -8,6 +8,9 @@ pub enum PointError {
     #[error("点位已经存在: {0}")]
     AlreadyExists(String),
 
+    #[error("点位映射冲突: {0}")]
+    MappingConflict(String),
+
     #[error("点位类型不匹配: {0}")]
     TypeMismatch(String),
 

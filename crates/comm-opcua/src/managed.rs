@@ -4,7 +4,7 @@
 
 use crate::{
     DiscoveryConfig, SESSION_COUNT_NODE_ID,
-    client_api::{
+    client::{
         PointUpdate, SubscriptionOptions, SubscriptionSession, browse_objects,
         connect_with_discovery, read_typed_value, resolve_namespace, unavailable_updates,
     },

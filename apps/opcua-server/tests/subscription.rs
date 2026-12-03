@@ -15,7 +15,7 @@ mod common;
 use anyhow::{Context, Result};
 use comm_core::PointQuality;
 use comm_opcua::{
-    client_api::{
+    client::{
         SubscriptionOptions, SubscriptionSession, browse_objects, connect_sync, resolve_namespace,
         transfer_subscriptions, write_typed_value,
     },

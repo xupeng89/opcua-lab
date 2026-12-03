@@ -6,7 +6,7 @@ use anyhow::{Context, Result, ensure};
 use comm_opcua::{
     EXTERNAL_WRITES_NODE_ID, POINT_COUNT_NODE_ID, SIMULATION_UPDATES_NODE_ID, UPTIME_NODE_ID,
     WRITE_REJECTS_NODE_ID,
-    client_api::{browse_objects, read_typed_value, resolve_namespace, write_typed_value},
+    client::{browse_objects, read_typed_value, resolve_namespace, write_typed_value},
 };
 use common::{TempConfig, free_port, server_toml, spawn_server, wait_connectable};
 use open62541::{AsyncClient, ua};

@@ -1,5 +1,5 @@
 use crate::state::Entry;
-use comm_opcua::client_api::{BrowseNode, data_type_name};
+use comm_opcua::client::{BrowseNode, data_type_name};
 use open62541::ua;
 /// 扁平化节点树；`name` 使用层级路径，与订阅发现标签保持一致。
 pub fn flatten(

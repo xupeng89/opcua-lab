@@ -5,7 +5,7 @@
 mod common;
 
 use anyhow::{Context, Result};
-use comm_opcua::client_api::{
+use comm_opcua::client::{
     AggregateOptions, HistoryUpdateMode, ModifiedHistoryUpdateType, connect_sync,
     delete_raw_modified_history, read_at_time_history, read_at_time_history_with_bounds,
     read_modified_history, read_modified_history_entries, read_processed_average_history,

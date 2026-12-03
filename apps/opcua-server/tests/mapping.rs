@@ -7,9 +7,10 @@
 mod common;
 
 use anyhow::{Context, Result, ensure};
+use comm_core::PointRegistry;
 use comm_opcua::{
     client::{SubscriptionOptions, SubscriptionSession, browse_objects, resolve_namespace},
-    node_mapping::{NodeMapper, NodeMapping},
+    node_mapping::NodeMapper,
 };
 use common::{TempConfig, free_port, server_toml, spawn_server, wait_connectable};
 use std::time::Duration;
@@ -49,7 +50,7 @@ async fn subscription_resolves_local_id_from_mapping() -> Result<()> {
 
     // local_id 故意与浏览路径不同，确保断言只可能来自映射表。
     let mapper = NodeMapper::new(&endpoint, NAMESPACE_URI, ns);
-    let mut mapping = NodeMapping::new();
+    let mut mapping = PointRegistry::new();
     mapping.insert(mapper.mapping("temperature_alias", &node_id)?)?;
 
     let local = LocalSet::new();
@@ -98,7 +99,7 @@ async fn unmapped_node_is_rejected_before_subscribing() -> Result<()> {
 
     let ns = resolve_namespace(&client, NAMESPACE_URI).await?;
     let mapper = NodeMapper::new(&endpoint, NAMESPACE_URI, ns);
-    let mapping = NodeMapping::new();
+    let mapping = PointRegistry::new();
 
     // 诊断对象在命名空间内，但没有任何本地点位映射到它。
     let unmapped = open62541::ua::NodeId::string(ns, comm_opcua::DIAGNOSTICS_OBJECT_ID);

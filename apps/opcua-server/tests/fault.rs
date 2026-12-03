@@ -6,7 +6,7 @@ mod common;
 
 use anyhow::{Context, Result};
 use comm_opcua::{
-    client_api::{read_typed_value, resolve_namespace, write_typed_value},
+    client::{read_typed_value, resolve_namespace, write_typed_value},
     managed::{ConnectionEvent, ManagedConnection, run_managed_connection},
     reliability::ReliabilitySettings,
     security::SecuritySettings,
@@ -351,19 +351,19 @@ async fn concurrent_clients_share_point_store() -> Result<()> {
     write_typed_value(&client_a, &temperature_a, "11.5").await?;
     write_typed_value(&client_b, &pressure_b, "22.5").await?;
     assert_eq!(
-        comm_opcua::client_api::read_typed_value(&client_a, &temperature_a).await?,
+        comm_opcua::client::read_typed_value(&client_a, &temperature_a).await?,
         "11.500"
     );
     assert_eq!(
-        comm_opcua::client_api::read_typed_value(&client_a, &pressure_a).await?,
+        comm_opcua::client::read_typed_value(&client_a, &pressure_a).await?,
         "22.500"
     );
     assert_eq!(
-        comm_opcua::client_api::read_typed_value(&client_b, &temperature_b).await?,
+        comm_opcua::client::read_typed_value(&client_b, &temperature_b).await?,
         "11.500"
     );
     assert_eq!(
-        comm_opcua::client_api::read_typed_value(&client_b, &pressure_b).await?,
+        comm_opcua::client::read_typed_value(&client_b, &pressure_b).await?,
         "22.500"
     );
 

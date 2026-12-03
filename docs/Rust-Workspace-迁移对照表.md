@@ -9,9 +9,9 @@
 | `comm-core` 纯目录拆分 | ✅ 已完成 | `point/` `store/` `event/` `identity/` |
 | 协议层入口脱离 `AppConfig` | ✅ 已完成 | `run_server(opcua, points)` / `run_client(connections, points)` |
 | `comm-core::identity::external` | ✅ 已完成 | `identity/external.rs`（177 行） |
-| `comm-opcua::node_mapping` | ✅ 已完成 | `node_mapping.rs`（`NodeMapper` + `NodeMapping`） |
+| `comm-opcua::node_mapping` | ✅ 已完成 | `node_mapping.rs`（`NodeMapper`）；映射表已下沉为 `comm_core::PointRegistry` |
 | `client_api.rs` 拆分 | ✅ 已完成 | `client/` 7 个文件 |
-| `NodeMapping` 接入订阅 | ✅ 已完成 | `client/subscription.rs::start_mapped` |
+| `PointRegistry` 接入订阅 | ✅ 已完成 | `client/subscription.rs::start_mapped` |
 | `server.rs` 拆分收口 | ✅ 已完成 | `server/` 9 个模块文件 + `integration_test.rs`（原 1068 行） |
 | 诊断节点模块化 | ✅ 已完成 | `server/diagnostics.rs` |
 | `common::conversion` 统一 | ✅ 已完成 | `common/conversion.rs`（112 行） |
@@ -20,8 +20,9 @@
 | 内置 LDS 服务端 | ✅ 已完成（`applicationType = DiscoveryServer` 的独立实例，可自动注册） | `crates/comm-opcua/src/server/lds_server.rs` |
 | 订阅恢复 | ✅ 已完成（会话重激活） | 心跳失败先进入 `session_recovery_ms` 恢复窗口，客户端对象不销毁，open62541 重连后 `ActivateSession` 复用原会话，订阅不重建；`TransferSubscriptions` 协议层保留但不需要用于本端恢复 |
 | `comm-mqtt` 接入 workspace | ✅ 已完成 | `crates/comm-mqtt/`：topic/payload/config/bridge + 4 个端到端测试，见 `docs/MQTT-桥接.md` |
-| 跨协议 Point Registry / Router | ❌ 未做 | — |
-| 删除 `client_api` 兼容层 | ⏸ 暂留 | 14 行纯 re-export |
+| 跨协议 Point Registry | ⏳ 基座已完成 | `comm-core/src/identity/registry.rs`；元数据、当前值、持久化未纳入 |
+| 跨协议 Communication Router | ❌ 未做 | — |
+| 删除 `client_api` 兼容层 | ✅ 已完成 | 调用方统一走 `comm_opcua::client` |
 
 ## 二、已完成
 
@@ -52,7 +53,7 @@
 
 - `identifier_of`：把 `NodeId` 规范化为 `i=` / `s=` / `g=` / `b=` 形式，不含 `ns=N;` 前缀；
 - `NodeMapper`：会话级转换器，绑定 endpoint + URI + 运行时索引，不跨会话复用；
-- `NodeMapping`：双向索引，插入时拒绝“外部节点映射到两个点位”与“点位映射到两个外部节点”。
+- `PointRegistry`：双向索引（已下沉到 `comm-core`），插入时拒绝“外部节点映射到两个点位”与“点位映射到两个外部节点”。
 
 验证：`mapping.rs` 中 `subscription_resolves_local_id_from_mapping`。
 
@@ -70,9 +71,9 @@
 | `client/subscription.rs` | 239 | `SubscriptionSession`、`start` / `start_mapped`、`PointUpdate` |
 | `client/run.rs` | 257 | 多连接编排、状态机与重连 |
 
-`client_api.rs` 缩成 14 行 re-export 兼容层，既有 `comm_opcua::client_api::...` 调用路径不变。
+兼容层已删除：所有调用方统一从 `comm_opcua::client` 取类型/函数，转换函数也从 `client` 统一 re-export，不再保留第二套入口。
 
-### 6. `NodeMapping` 接入订阅
+### 6. `PointRegistry` 接入订阅
 
 `SubscriptionSession::start_mapped(client, node_ids, mapper, mapping, tx, options)`：只给 NodeId，`point_id` 由映射表反查；未映射或本地点位重复订阅直接报错，不静默退回 NodeId 字符串。
 
@@ -100,14 +101,12 @@
 
 ### 8. `common::conversion` 统一
 
-`variant_to_string`、`parse_write_variant`、`data_type_name`、`status_to_quality` 从 `client_api` 与 server 侧的双份实现收敛到一处，两端语义不再漂移。
+`variant_to_string`、`parse_write_variant`、`data_type_name`、`status_to_quality` 从原 `client_api` 与 server 侧的双份实现收敛到 `common::conversion`，两端语义不再漂移。
 
 ## 三、剩余缺口
 
 | 缺口 | 现状 | 影响 | 优先级 |
 | --- | --- | --- | --- |
-| 跨协议 Point Registry | 只有 OPC UA 侧的 `NodeMapping` | 多协议统一映射无公共层 | P2 |
-| 删除 `client_api` 兼容层 | 仍保留 re-export | 两套入口并存，新人易用旧路径 | P3 |
 | 诊断聚合 | `diagnostics.rs` 已模块化，指标口径与审计日志仍在各处 | 诊断口径分散 | P3 |
 
 ## 四、保留的几处设计决策
@@ -119,9 +118,9 @@
 5. **内置 LDS 必须是独立 `UA_Server` 实例**：open62541 的 `RegisterServer` / `FindServersOnNetwork` 只对 `applicationType = DiscoveryServer` 生效，普通数据 Server 会回 `BadServiceUnsupported`；因此不能把 LDS 能力挂到主 Server 上，只能另起实例、另占端口。应用层启动 LDS 后，对未显式配置 `discovery.lds` 的 Server 连接注入自动注册，现场不配也能被发现。
 6. **外部写入 → 设备回写走 `comm-core::WriteBackQueue`**：UA/MQTT 只负责把写入落到 `PointStore`，成功后再入队；由设备侧数据源（目前是 `ModbusSource`）自己 drain、编码、下发。这样协议层不反向依赖 `comm-modbus`，也避免「采集值与外部写入分不清、自己写自己」。队列有界（256，满丢最旧）且只在 `run_server_with_source` 创建一次，热重载不打断。
 
-6. **订阅恢复走会话重激活，不依赖 `TransferSubscriptions` 本端挂载**：open62541 的 `UA_Client_Subscription` 只在 C 内部头文件，Rust 封装无法「按已有 id 挂载本地订阅」；但通道断开时 open62541 会把会话状态退回 `CREATED`，重连后发 `ActivateSession` 复用原会话，服务端订阅与本地监控项都保留。因此心跳失败只进入 `session_recovery_ms` 恢复窗口、不销毁客户端；窗口失败才重建。回归测试 `subscription_survives_transport_cut_without_resubscribe` 用 TCP 中继断链 1.5s 验证通知继续到达。`TransferSubscriptions` 保留为协议能力，不再作为恢复路径。
+7. **订阅恢复走会话重激活，不依赖 `TransferSubscriptions` 本端挂载**：open62541 的 `UA_Client_Subscription` 只在 C 内部头文件，Rust 封装无法「按已有 id 挂载本地订阅」；但通道断开时 open62541 会把会话状态退回 `CREATED`，重连后发 `ActivateSession` 复用原会话，服务端订阅与本地监控项都保留。因此心跳失败只进入 `session_recovery_ms` 恢复窗口、不销毁客户端；窗口失败才重建。回归测试 `subscription_survives_transport_cut_without_resubscribe` 用 TCP 中继断链 1.5s 验证通知继续到达。`TransferSubscriptions` 保留为协议能力，不再作为恢复路径。
 
-7. **`crates/open62541`（vendored fork）不作为 workspace 成员**：它只通过根 `Cargo.toml` 的 `[patch.crates-io]` 进入依赖图，用来修正 0.12.1 的事件回调签名（open62541 1.4 传 `UA_KeyValueMap`，旧版按 `UA_Variant` 数组解析会崩）。不纳入成员的原因是：它的 `Cargo.toml` 由上游发布流程生成（`autotests/autoexamples=false`），纳入后 `cargo fmt --all` 与 `clippy -D warnings` 会去检查上游代码，而它的测试也不属于本项目。根清单已用 `exclude = ["crates/open62541"]` 固化这一决定；它的编译仍被任何 workspace 构建覆盖，需要单独类型检查时用 `cargo check --manifest-path crates/open62541/Cargo.toml`（会生成自己的 `Cargo.lock`，不要提交）。
+8. **`crates/open62541`（vendored fork）不作为 workspace 成员**：它只通过根 `Cargo.toml` 的 `[patch.crates-io]` 进入依赖图，用来修正 0.12.1 的事件回调签名（open62541 1.4 传 `UA_KeyValueMap`，旧版按 `UA_Variant` 数组解析会崩）。不纳入成员的原因是：它的 `Cargo.toml` 由上游发布流程生成（`autotests/autoexamples=false`），纳入后 `cargo fmt --all` 与 `clippy -D warnings` 会去检查上游代码，而它的测试也不属于本项目。根清单已用 `exclude = ["crates/open62541"]` 固化这一决定；它的编译仍被任何 workspace 构建覆盖，需要单独类型检查时用 `cargo check --manifest-path crates/open62541/Cargo.toml`（会生成自己的 `Cargo.lock`，不要提交）。
 
 ## 五、明确不做
 

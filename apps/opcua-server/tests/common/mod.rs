@@ -6,7 +6,7 @@
 
 use anyhow::{Context, Result};
 use comm_opcua::{
-    client_api::connect_checked,
+    client::connect_checked,
     security::{SecurityMode, SecurityPolicy, SecuritySettings},
 };
 use open62541::{AsyncClient, ua};

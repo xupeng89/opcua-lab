@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use comm_config::{OpcuaRole, load_config, validate_config};
 use comm_opcua::{
-    client_api::{EventOptions, SubscriptionOptions},
+    client::{EventOptions, SubscriptionOptions},
     reliability::ReliabilitySettings,
     security::SecuritySettings,
 };
@@ -60,10 +60,12 @@ fn main() -> Result<()> {
             .context("未找到启用的 OPC UA Client 配置")?,
     };
     let subscription_options = SubscriptionOptions::from_config(opcua.subscription.as_ref())?;
-    let event_options = opcua.events.map_or_else(EventOptions::default, |events| EventOptions {
-        min_severity: events.min_severity,
-        ..EventOptions::default()
-    });
+    let event_options = opcua
+        .events
+        .map_or_else(EventOptions::default, |events| EventOptions {
+            min_severity: events.min_severity,
+            ..EventOptions::default()
+        });
     let reliability = ReliabilitySettings::from_config(opcua.reliability.as_ref())?;
     let security = SecuritySettings::from_config(opcua)?;
 

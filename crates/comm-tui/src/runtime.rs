@@ -13,9 +13,9 @@ use comm_core::PointQuality;
 use comm_opcua::{
     DiscoveryConfig, DiscoveryScanConfig, EXTERNAL_WRITES_NODE_ID, POINT_COUNT_NODE_ID,
     SIMULATION_UPDATES_NODE_ID, UPTIME_NODE_ID, WRITE_REJECTS_NODE_ID,
-    client_api::{
-        DEFAULT_CALL_TIMEOUT, MAX_BROWSE_DEPTH, MethodCallError, PointUpdate, ScanReport,
-        EventOptions, EventSession, SubscriptionOptions, SubscriptionSession, browse_objects,
+    client::{
+        DEFAULT_CALL_TIMEOUT, EventOptions, EventSession, MAX_BROWSE_DEPTH, MethodCallError,
+        PointUpdate, ScanReport, SubscriptionOptions, SubscriptionSession, browse_objects,
         browse_tree, call_method, connect_with_discovery, data_type_name, discover_event_sources,
         read_method_arguments, read_typed_value, read_values, resolve_namespace, scan_lan,
         scan_target_cidr, unavailable_updates, write_typed_value,
@@ -249,7 +249,9 @@ async fn session(
     for source in &event_sources {
         match EventSession::start(client, source, event_tx.clone(), event_options).await {
             Ok(session) => event_sessions.push(session),
-            Err(error) => app.log(format!("Event subscription for {source:?} failed: {error:#}")),
+            Err(error) => app.log(format!(
+                "Event subscription for {source:?} failed: {error:#}"
+            )),
         }
     }
     if event_sessions.is_empty() {
@@ -1130,7 +1132,7 @@ mod tests {
         points_for_subscription,
     };
     use crate::state::{App, Device, DeviceSource};
-    use comm_opcua::client_api::{DiscoveredServer, EndpointInfo, ScanReport};
+    use comm_opcua::client::{DiscoveredServer, EndpointInfo, ScanReport};
     use std::net::SocketAddr;
     use std::time::Duration;
 

@@ -536,7 +536,7 @@ flowchart TB
 | Subscription | `SubscriptionOptions` 全参数暴露、`start_mapped` | `TransferSubscriptions` 续传、运行中订阅统计 |
 | reliability | 状态机、心跳、退避重连（`managed.rs` + `client/run.rs`） | 重连期间的写入队列策略 |
 | Communication Router | **未实现** | 多协议统一数据路由 |
-| Point Registry | 已有 OPC UA 侧映射（`NodeMapping`） | 跨协议统一注册表 |
+| Point Registry | 映射表基座已下沉到 `comm-core::PointRegistry` | 元数据/当前值/持久化、跨协议接线 |
 | Diagnostics | `server/diagnostics.rs`（6 个指标节点） | 口径聚合、与审计日志统一 |
 
 **四个概念不能混为一谈**
@@ -577,10 +577,10 @@ DTSP 本地点位
 
 - `ExternalIdentity`：`endpoint` + 可选 `namespace_uri` + 规范化 `identifier`；
 - `RemotePointMapping`：`local_id` ↔ `ExternalIdentity`；
-- `NodeMapping`：双向索引，插入时拒绝“一个外部节点映射到两个点位”和“一个点位映射到两个外部节点”；
+- `PointRegistry`：双向索引（已下沉到 `comm-core`），插入时拒绝“一个外部节点映射到两个点位”和“一个点位映射到两个外部节点”；
 - `SubscriptionSession::start_mapped`：只传 NodeId，由映射表反查本地点位，未映射直接报错。
 
-**仍未做的是跨协议的 Point Registry**：把数据类型、当前值、质量码、时间戳、更新时间这些元数据一并纳入统一注册表，并支持跨 MQTT / Modbus 复用，以及映射表的持久化。当前映射表只活在进程内存里，随会话重建。
+**跨协议 Point Registry 只完成了基座**：映射表已下沉到 `comm-core::PointRegistry`，可供各协议复用；数据类型、当前值、质量码、时间戳等元数据、跨 MQTT / Modbus 的实际接线、以及映射表持久化仍未做。当前映射表只活在进程内存里，随会话重建。
 
 ---
 
@@ -621,5 +621,5 @@ DTSP 本地点位
 现在这套设计真正缺的是：
 
 1. **L3 通信管理层**：`Connection Manager` / `Communication Router` 还没有独立模块，目前由 `client/run.rs`、`managed.rs` 各自承担一部分编排；
-2. **跨协议 Point Registry**：映射表只覆盖 OPC UA，且不持久化；
+2. **跨协议 Point Registry**：映射表基座已在 `comm-core`，但只覆盖映射关系，元数据/当前值与持久化未做；
 3. **服务器发现**：`GetEndpoints`、局域网探测、mDNS 与 LDS（`FindServers` / `FindServersOnNetwork` 查询、`RegisterServer` 周期注册/注销，`lds.rs` 直调 open62541-sys）均已实现；LDS 路需要一台现成的 DiscoveryServer。

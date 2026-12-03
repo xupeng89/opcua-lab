@@ -789,10 +789,7 @@ fn event_panel_lines(app: &App, rows: usize) -> Vec<Line<'static>> {
             let age = now.duration_since(item.received_at).as_secs_f32();
             let text = format!("{:>5.1}s  {}", age, item.notification.summary());
             if index == selected {
-                Line::styled(
-                    text,
-                    Style::default().fg(Color::Black).bg(Color::Cyan),
-                )
+                Line::styled(text, Style::default().fg(Color::Black).bg(Color::Cyan))
             } else {
                 Line::styled(text, event_severity_style(item.notification.severity))
             }
@@ -1355,7 +1352,7 @@ mod tests {
     #[test]
     fn event_panel_renders_queued_event() {
         let mut app = App::new();
-        app.push_event(comm_opcua::client_api::EventNotification {
+        app.push_event(comm_opcua::client::EventNotification {
             event_id: "event-1".into(),
             event_id_bytes: Vec::new(),
             event_type: "BaseEventType".into(),
@@ -1383,5 +1380,4 @@ mod tests {
             "面板标题应标记聚焦: {compact}"
         );
     }
-
 }

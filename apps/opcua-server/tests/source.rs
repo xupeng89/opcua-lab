@@ -5,7 +5,7 @@ mod common;
 use anyhow::Result;
 use comm_opcua::{
     SIMULATION_UPDATES_NODE_ID,
-    client_api::{browse_objects, read_typed_value, resolve_namespace, write_typed_value},
+    client::{browse_objects, read_typed_value, resolve_namespace, write_typed_value},
 };
 use common::{TempConfig, free_port, server_toml, spawn_server_with_args, wait_connectable};
 use open62541::ua;

@@ -20,7 +20,8 @@ use tokio::task::JoinSet;
 
 use crate::client::attributes::{read_data_type, read_value_rank};
 use crate::common::conversion::{status_to_quality, ua_datetime_to_systemtime, variant_to_string};
-use crate::node_mapping::{NodeMapper, NodeMapping};
+use crate::node_mapping::NodeMapper;
+use comm_core::PointRegistry;
 
 /// 一条点位更新：由监控项任务产出，经通道交给上层。
 #[derive(Debug, Clone)]
@@ -232,7 +233,7 @@ impl SubscriptionSession {
         Self::create(client, points, tx, options).await
     }
 
-    /// 按远程节点身份订阅：只给 NodeId，`point_id` 由 [`NodeMapping`] 反查。
+    /// 按远程节点身份订阅：只给 NodeId，`point_id` 由 [`PointRegistry`] 反查。
     ///
     /// 这是 DTSP 目标架构的主路径——订阅不再依赖调用方提前配对名字，
     /// 而由 [`ExternalIdentity`](comm_core::ExternalIdentity) 作为唯一真相源：
@@ -242,7 +243,7 @@ impl SubscriptionSession {
         client: &AsyncClient,
         node_ids: &[open62541::ua::NodeId],
         mapper: &NodeMapper,
-        mapping: &NodeMapping,
+        mapping: &PointRegistry,
         tx: mpsc::UnboundedSender<PointUpdate>,
         options: SubscriptionOptions,
     ) -> Result<Self> {

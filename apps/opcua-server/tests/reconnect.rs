@@ -5,7 +5,7 @@
 
 use anyhow::{Context, Result, bail};
 use comm_opcua::{
-    client_api::{
+    client::{
         SubscriptionOptions, browse_objects, connect_checked, connect_sync, discover_endpoints,
         read_raw_history, read_typed_value, read_values, resolve_namespace, write_typed_value,
         write_values,
