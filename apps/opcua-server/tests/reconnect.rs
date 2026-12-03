@@ -580,6 +580,15 @@ impl TempConfig {
         std::fs::create_dir_all(&config_dir).context("创建临时配置目录失败")?;
         std::fs::write(config_dir.join("server.toml"), server_toml)?;
         std::fs::write(config_dir.join("points.toml"), points_toml)?;
+        std::fs::write(
+            config_dir.join("active.toml"),
+            r#"profile = "default"
+
+[profiles.default]
+server = "server.toml"
+points = "points.toml"
+"#,
+        )?;
 
         Ok(Self(dir))
     }

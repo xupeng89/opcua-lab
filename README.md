@@ -89,7 +89,25 @@ cargo build -p opcua-server -p opcua-client-tui -p opcua-server-tui
 cargo run -p opcua-server-tui
 ```
 
-默认同时提供 `config/server.toml` 里所有启用的 Server：`opcua-main` → `opc.tcp://127.0.0.1:8840`，`opcua-secondary` → `opc.tcp://127.0.0.1:8841`。`--server` 只决定主面板监控哪一个：
+启动入口是 `config/active.toml`：里面的 `profile` 决定用哪套 `server` + `points`，路径相对 `config/`。当前仓库里是 `profile = "no_security"`（UaExpert 联调用）；要切回带安全，把它改成 `"secure"`，或启动时传 `--profile secure`。
+
+- `secure` 配置档：`config/server.toml` + `config/points.toml`，`Basic256Sha256 / SignAndEncrypt`，用户名 `operator` / `operator-secret`、`viewer` / `viewer-secret`。
+- `no_security` 配置档：`config/server-no-security.toml` + `config/points-no-security.toml`，`None/None` + 匿名。endpoint 以文件为准（当前是 `172.17.2.162:4840`），内置 LDS 在 `4850`；点表去掉了 `read_roles/write_roles` 和 `[[methods]]`，因为无用户时点表不能带角色，否则启动会报“点位配置了 read_roles/write_roles，但未配置 security.users”。
+
+不改文件，临时切换配置档：
+
+```sh
+cargo run -p opcua-server-tui -- --profile no_security
+cargo run -p opcua-server-tui -- --profile secure
+```
+
+若 `4840` 仍被本机 `opcua-python/server.py` 占用，`opcua-server` 会在绑定阶段报端口不可用；此时把 `config/server-no-security.toml` 的 endpoint 改回 `8840`，或先停掉 Python 模拟服务。
+
+`--config` / `--points` 仍保留为直接指定文件的逃生口，但不要和 `--profile` 混用；两个都给出时不会读取 `active.toml`。TUI 会把解析后的实际路径同时用于自身和它拉起的 `opcua-server` 子进程。UaExpert 直连 endpoint 中写的地址（当前是 `opc.tcp://172.17.2.162:4840`；如果改回 `8840` 就用 8840），安全策略选 `None / None`、认证选 `Anonymous`；要让 UaExpert 通过 LDS 发现，在自定义发现地址里填 `opc.tcp://172.17.2.162:4850`。
+
+安全配置跨机使用时，除改 `endpoint` 外，还必须把局域网 IP 加进 `scripts/gen-dev-certs.sh` 的 server SAN 并重新生成证书，否则 UaExpert 会报证书主机名不匹配。
+
+`secure` 配置档的 `config/server.toml` 同时提供所有启用的 Server：`opcua-main` → `opc.tcp://127.0.0.1:8840`，`opcua-secondary` → `opc.tcp://127.0.0.1:8841`。`--server` 只决定主面板监控哪一个：
 
 ```sh
 cargo run -p opcua-server-tui -- --server opcua-secondary
@@ -122,6 +140,8 @@ cargo run -p opcua-client-tui -- --root views
 ```
 
 节点树根可以在运行中切换：`o` 把选中的对象/View 设为浏览根，`Backspace` 回到上一个根（详见 `docs/TUI-使用与测试.md`）。
+
+服务端自定义 View 写在点表的 `[[views]]` 中，启动后出现在标准 `Views` 文件夹下（UaExpert：`Address Space -> Root -> Views -> DataAccess`）。View 只是地址空间组织，不是订阅：UaExpert 的 `Data Access View` 面板需要把变量拖进去才会持续刷新；只在 `Attributes` 面板选中点位时，值只读一次，不会自动变化。点表示例和字段说明见 `docs/点位配置说明.md`。
 
 如果不想用 Server TUI，也可以直接跑无界面的 Server：
 

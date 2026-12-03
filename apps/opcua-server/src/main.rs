@@ -1,12 +1,13 @@
 use anyhow::{Result, bail};
 use comm_config::{
-    OpcuaConnections, OpcuaRole, load_config, load_points, validate_config, validate_points,
+    DEFAULT_STARTUP_CONFIG, OpcuaConnections, OpcuaRole, load_config, load_points,
+    resolve_startup_paths, validate_config, validate_points,
 };
 use comm_modbus::{ModbusConnections, ModbusSource};
 use comm_opcua::{
     LdsServer, PointValueSource, SimulationSource, StaticSource, run_server_with_source,
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// 数据源选择；具体实例要等配置加载后才能构造（Modbus 需要连接参数）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,11 +17,37 @@ enum SourceKind {
     Modbus,
 }
 
-/// 解析 `--source <simulation|static|modbus>`；缺省 simulation，保持既有启动行为。
-fn parse_source_kind(args: impl Iterator<Item = String>) -> Result<SourceKind> {
+/// 启动参数。默认读 `config/active.toml`，由它选择 server/points；
+/// `--config/--points` 保留为直接指定文件的逃生口。
+#[derive(Debug)]
+struct Args {
+    source: SourceKind,
+    profile: Option<String>,
+    config: Option<PathBuf>,
+    points: Option<PathBuf>,
+}
+
+/// 解析 `--source <simulation|static|modbus>`、`--profile <name>`、
+/// `--config <path>`、`--points <path>`。
+fn parse_args(args: impl Iterator<Item = String>) -> Result<Args> {
     let mut kind = SourceKind::Simulation;
+    let mut profile = None;
+    let mut config = None;
+    let mut points = None;
     let mut args = args.peekable();
     while let Some(arg) = args.next() {
+        if let Some(value) = arg.strip_prefix("--profile=") {
+            profile = Some(value.to_owned());
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--config=") {
+            config = Some(PathBuf::from(value));
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--points=") {
+            points = Some(PathBuf::from(value));
+            continue;
+        }
         match arg.as_str() {
             "--source" => {
                 let Some(value) = args.next() else {
@@ -33,12 +60,39 @@ fn parse_source_kind(args: impl Iterator<Item = String>) -> Result<SourceKind> {
                     other => bail!("未知数据源 {other}；可选 simulation / static / modbus"),
                 };
             }
+            "--profile" => {
+                let Some(value) = args.next() else {
+                    bail!("--profile 需要一个配置档名：secure / no_security");
+                };
+                profile = Some(value);
+            }
+            "--config" => {
+                let Some(value) = args.next() else {
+                    bail!("--config 需要一个配置文件路径");
+                };
+                config = Some(PathBuf::from(value));
+            }
+            "--points" => {
+                let Some(value) = args.next() else {
+                    bail!("--points 需要一个点表文件路径");
+                };
+                points = Some(PathBuf::from(value));
+            }
             other => {
-                bail!("未知参数 {other}；用法：opcua-server [--source simulation|static|modbus]")
+                bail!(
+                    "未知参数 {other}；用法：opcua-server [--source simulation|static|modbus] \
+                     [--profile secure|no_security] [--config <server.toml>] \
+                     [--points <points.toml>]"
+                )
             }
         }
     }
-    Ok(kind)
+    Ok(Args {
+        source: kind,
+        profile,
+        config,
+        points,
+    })
 }
 
 fn build_source(
@@ -69,17 +123,23 @@ fn build_source(
 }
 
 fn main() -> Result<()> {
-    let kind = parse_source_kind(std::env::args().skip(1))?;
+    let args = parse_args(std::env::args().skip(1))?;
+    let startup = resolve_startup_paths(
+        Path::new(DEFAULT_STARTUP_CONFIG),
+        args.profile.as_deref(),
+        args.config.as_deref(),
+        args.points.as_deref(),
+    )?;
+    let server_path = startup.server.as_path();
+    let points_path = startup.points.as_path();
 
-    let server_path = Path::new("config/server.toml");
     let app = load_config(server_path)?;
-    let points_path = Path::new("config/points.toml");
     let points = load_points(points_path)?;
 
     validate_config(&app)?;
     validate_points(&points)?;
 
-    let source = build_source(kind, &app)?;
+    let source = build_source(args.source, &app)?;
     comm_core::log_out!("[Source] 数据源: {}", source.name());
 
     // 应用层负责从整份配置里提取 OPC UA 角色配置，协议层只看到 UA 连接。
@@ -124,8 +184,14 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{SourceKind, build_source, parse_source_kind};
+    use super::{SourceKind, build_source, parse_args};
+    use anyhow::Result;
     use comm_config::{AppConfig, ApplicationConfig};
+    use std::path::PathBuf;
+
+    fn source_kind(args: &[&str]) -> Result<SourceKind> {
+        parse_args(args.iter().map(|value| (*value).to_owned())).map(|args| args.source)
+    }
 
     fn empty_app() -> AppConfig {
         AppConfig {
@@ -139,7 +205,7 @@ mod tests {
 
     #[test]
     fn default_source_is_simulation() {
-        let kind = parse_source_kind(std::iter::empty()).unwrap();
+        let kind = source_kind(&[]).unwrap();
         assert_eq!(kind, SourceKind::Simulation);
         let source = build_source(kind, &empty_app()).unwrap();
         assert_eq!(source.name(), "Simulation");
@@ -147,14 +213,14 @@ mod tests {
 
     #[test]
     fn static_source_is_selectable() {
-        let kind = parse_source_kind(["--source", "static"].into_iter().map(String::from)).unwrap();
+        let kind = source_kind(&["--source", "static"]).unwrap();
         assert_eq!(kind, SourceKind::Static);
         assert_eq!(build_source(kind, &empty_app()).unwrap().name(), "Static");
     }
 
     #[test]
     fn modbus_without_connection_fails_with_actionable_message() {
-        let kind = parse_source_kind(["--source", "modbus"].into_iter().map(String::from)).unwrap();
+        let kind = source_kind(&["--source", "modbus"]).unwrap();
         assert_eq!(kind, SourceKind::Modbus);
         let result = build_source(kind, &empty_app());
         let Err(error) = result else {
@@ -165,9 +231,40 @@ mod tests {
     }
 
     #[test]
+    fn config_and_points_paths_are_selectable() {
+        let args = parse_args(
+            [
+                "--config",
+                "config/server-no-security.toml",
+                "--points=config/points-no-security.toml",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(
+            args.config,
+            Some(PathBuf::from("config/server-no-security.toml"))
+        );
+        assert_eq!(
+            args.points,
+            Some(PathBuf::from("config/points-no-security.toml"))
+        );
+        assert_eq!(args.source, SourceKind::Simulation);
+    }
+
+    #[test]
+    fn profile_is_selectable() {
+        let args = parse_args(["--profile", "no_security"].into_iter().map(String::from)).unwrap();
+        assert_eq!(args.profile.as_deref(), Some("no_security"));
+        assert_eq!(args.config, None);
+        assert_eq!(args.points, None);
+    }
+
+    #[test]
     fn unknown_source_and_args_are_rejected() {
-        assert!(parse_source_kind(["--source", "plc"].into_iter().map(String::from)).is_err());
-        assert!(parse_source_kind(["--source"].into_iter().map(String::from)).is_err());
-        assert!(parse_source_kind(["--foo"].into_iter().map(String::from)).is_err());
+        assert!(source_kind(&["--source", "plc"]).is_err());
+        assert!(source_kind(&["--source"]).is_err());
+        assert!(source_kind(&["--foo"]).is_err());
     }
 }

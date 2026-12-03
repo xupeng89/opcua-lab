@@ -1,0 +1,246 @@
+# 服务端历史数据：每个点位保留最近 capacity 条；retention_secs 省略时只按容量淘汰。
+[history]
+enabled = true
+capacity = 1024
+# retention_secs = 86400
+# sample_interval_ms = 500
+# sqlite_path = "data/history.sqlite3"
+
+[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "DTSP Process"
+description = "DTSP 工艺演示对象"
+
+[[points]]
+id = "Temperature"
+parent = "Process"
+browse_name = "Temperature"
+display_name = "Temperature"
+description = "转炉出口温度（示例工况）"
+point_kind = "telemetry"
+engineering_unit = "°C"
+data_type = "double"
+initial_value = 25.0
+access = "read_write"
+# history = true                       # 可选，缺省 true；false 表示该点不记录历史
+# sample_interval_ms = 1000             # 可选，覆盖 [history].sample_interval_ms
+# deadband = 1.0                        # 可选，仅数值型历史，绝对死区
+# 节点级角色授权示例（需在 server.toml 配置 security.users；缺省表示所有已登录用户）。
+
+[points.simulation]
+enabled = false
+interval_ms = 1000
+mode = "increment"
+step = 0.5
+min = 25.0
+max = 40.0
+
+# 工艺写入限值，与仿真区间独立。
+[points.limits]
+min = 25.0
+max = 100.0
+
+[[points]]
+id = "Pressure"
+parent = "Process"
+browse_name = "Pressure"
+display_name = "Pressure"
+description = "转炉炉膛压力"
+point_kind = "telemetry"
+engineering_unit = "bar"
+data_type = "double"
+initial_value = 1.2
+access = "read_only"
+
+[points.simulation]
+enabled = true
+interval_ms = 1000
+mode = "increment"
+step = 0.01
+min = 1.2
+max = 2.0
+
+[[points]]
+id = "FlowRate"
+parent = "Process"
+browse_name = "FlowRate"
+display_name = "FlowRate"
+description = "主氧流量"
+point_kind = "telemetry"
+engineering_unit = "m³/h"
+data_type = "double"
+initial_value = 100.0
+access = "read_only"
+
+[points.simulation]
+enabled = false
+interval_ms = 1000
+mode = "increment"
+step = 2.0
+min = 100.0
+max = 150.0
+
+
+[[points]]
+id = "ValveOpening"
+parent = "Process"
+browse_name = "ValveOpening"
+display_name = "ValveOpening"
+description = "阀门开度设定"
+point_kind = "setpoint"
+engineering_unit = "%"
+data_type = "double"
+initial_value = 50.0
+access = "read_write"
+
+[points.simulation]
+enabled = false
+interval_ms = 1000
+mode = "increment"
+step = 1.0
+min = 0.0
+max = 100.0
+
+[points.limits]
+min = 0.0
+max = 100.0
+
+[[points]]
+id = "PumpRunning"
+parent = "Process"
+browse_name = "PumpRunning"
+display_name = "泵运行状态"
+description = "循环泵运行反馈"
+point_kind = "status"
+data_type = "boolean"
+initial_value = false
+access = "read_write"
+
+[[points]]
+id = "BatchCount"
+parent = "Process"
+browse_name = "BatchCount"
+display_name = "批次数量"
+description = "本班已完成批次计数"
+point_kind = "telemetry"
+engineering_unit = "批"
+data_type = "int32"
+initial_value = 0
+access = "read_write"
+
+[[points]]
+id = "ProductName"
+parent = "Process"
+browse_name = "ProductName"
+display_name = "产品名称"
+data_type = "string"
+initial_value = "DTSP"
+access = "read_write"
+
+# === 数组点位 ===
+# ValueRank = 1；DataType 仍是 Double/Int32，读回形如 "[1.000, 2.500]"，
+# 写入按逗号分隔解析，"[1, 2]" 与 "1, 2" 等价。
+[[points]]
+id = "TemperatureTrend"
+parent = "Process"
+browse_name = "TemperatureTrend"
+display_name = "温度趋势"
+description = "最近 4 个采样周期的温度"
+point_kind = "telemetry"
+engineering_unit = "°C"
+data_type = "double_array"
+initial_value = [25.0, 26.5, 28.0, 27.2]
+access = "read_only"
+
+[[points]]
+id = "BatchSetpoints"
+parent = "Process"
+browse_name = "BatchSetpoints"
+display_name = "批次设定值"
+description = "三组批次设定值"
+point_kind = "setpoint"
+data_type = "int32_array"
+initial_value = [10, 20, 30]
+access = "read_write"
+
+# === 结构体点位（配置语法糖） ===
+# 加载时展开为 Object("Motor") + 子点位 "Motor.Speed"/"Motor.Current"/"Motor.Running"，
+# 因此结构体不能整体 Read/Write，只能按字段访问。
+[[points]]
+id = "Motor"
+parent = "Process"
+browse_name = "Motor"
+display_name = "电机"
+description = "主传动电机（结构体展开）"
+data_type = "struct"
+access = "read_only"
+
+[[points.struct.fields]]
+id = "Speed"
+display_name = "转速"
+description = "电机转速"
+point_kind = "telemetry"
+engineering_unit = "rpm"
+data_type = "double"
+initial_value = 1500.0
+access = "read_write"
+
+[points.struct.fields.limits]
+min = 0.0
+max = 3000.0
+
+[[points.struct.fields]]
+id = "Current"
+display_name = "电流"
+description = "电机电流"
+point_kind = "telemetry"
+engineering_unit = "A"
+data_type = "double"
+initial_value = 12.5
+access = "read_only"
+
+[[points.struct.fields]]
+id = "Running"
+display_name = "运行"
+description = "电机运行反馈"
+point_kind = "status"
+data_type = "boolean"
+initial_value = true
+access = "read_write"
+
+# === Events 事件与报警（P2） ===
+# 阈值规则：点位值越过 threshold 的上升沿触发一次 BaseEventType；回落后可再次触发。
+# source 必须是已存在的对象 ID，服务端只对该对象打开 EventNotifier。
+[[events]]
+id = "TemperatureHigh"
+display_name = "Temperature High"
+source = "Process"
+point = "Temperature"
+condition = "above"
+threshold = 38.0
+severity = 600
+message = "Temperature above 38 °C"
+
+# === 自定义 Views ===
+# View 只组织地址空间，不复制节点；UaExpert 的 Data Access View 面板仍需手动拖变量。
+# 客户端可以浏览 Root -> Views -> DataAccess，或 TUI 用 --root s=DataAccess。
+[[views]]
+id = "DataAccess"
+browse_name = "DataAccess"
+display_name = "Data Access"
+description = "Process 下的数据点集合"
+nodes = [
+  "Temperature",
+  "Pressure",
+  "FlowRate",
+  "ValveOpening",
+  "PumpRunning",
+  "BatchCount",
+  "ProductName",
+  "TemperatureTrend",
+  "BatchSetpoints",
+  "Motor.Speed",
+  "Motor.Current",
+  "Motor.Running",
+]

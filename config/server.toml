@@ -8,6 +8,9 @@ protocol = "opcua"
 role = "server"
 enabled = true
 
+# 带安全配置：由 config/active.toml 的 secure 配置档引用，默认只监听回环。
+# 跨机 UaExpert 需要把 endpoint 改成局域网 IP，并把该 IP 加进
+# scripts/gen-dev-certs.sh 的 server SAN 后重新生成证书。
 [connections.opcua]
 endpoint = "opc.tcp://127.0.0.1:8840"
 application_uri = "urn:dtsp:opcua:server"

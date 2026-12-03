@@ -1,0 +1,19 @@
+# 启动入口配置：opcua-server / opcua-server-tui 默认读这个文件。
+# profile 指向下面某一组 server + points；server/points 路径相对本文件所在目录。
+#
+# 可用配置档：
+#   secure      带安全，Basic256Sha256 / SignAndEncrypt
+#   no_security 无安全，None / None + 匿名
+#
+# 临时切换也可以不改文件：
+#   cargo run -p opcua-server-tui -- --profile no_security
+
+profile = "no_security"
+
+[profiles.secure]
+server = "server.toml"
+points = "points.toml"
+
+[profiles.no_security]
+server = "server-no-security.toml"
+points = "points-no-security.toml"

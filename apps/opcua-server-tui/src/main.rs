@@ -1,7 +1,9 @@
 mod portcheck;
 
 use anyhow::{Context, Result};
-use comm_config::{OpcuaConfig, OpcuaRole, load_config};
+use comm_config::{
+    DEFAULT_STARTUP_CONFIG, OpcuaConfig, OpcuaRole, load_config, resolve_startup_paths,
+};
 use comm_opcua::{
     client::{EventOptions, SubscriptionOptions},
     managed::{ConnectionEvent, ManagedConnection, run_managed_connection},
@@ -16,6 +18,7 @@ use comm_tui::{
 };
 use std::{
     io::{BufRead, BufReader, Read},
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::Mutex,
     thread,
@@ -74,6 +77,8 @@ fn forward_server_logs<R: Read + Send + 'static>(reader: R, tx: mpsc::UnboundedS
 
 fn launch_server(
     source_args: &[String],
+    config_path: &Path,
+    points_path: &Path,
 ) -> Result<(ServerProcess, mpsc::UnboundedReceiver<String>)> {
     // Prefer the compiled binary; avoids launching Cargo from inside a Cargo-run binary.
     let exe = std::env::current_exe()?;
@@ -87,8 +92,14 @@ fn launch_server(
         .parent()
         .context("No executable directory")?
         .join(server_binary);
-    let mut child = Command::new(&path)
-        .args(source_args)
+    let mut command = Command::new(&path);
+    command
+        .arg("--config")
+        .arg(config_path)
+        .arg("--points")
+        .arg(points_path)
+        .args(source_args);
+    let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -113,30 +124,55 @@ fn launch_server(
         log_rx,
     ))
 }
-/// 解析 `--server <id>` / `--server=<id>`、`--root <取值>` 与 `--source <simulation|static>`。
-/// `--server` 只决定监控目标；`--source` 原样透传给 opcua-server 子进程；
-/// `--root` 决定节点树的浏览根（默认 objects，可设 views 或某个 View 节点）。
-fn parse_args() -> Result<(Option<String>, Option<BrowseRoot>, Vec<String>)> {
-    let mut server_id = None;
-    let mut root = None;
+/// Server TUI 的启动参数：监控目标、浏览根、数据源，以及可切换的配置/点表。
+struct Args {
+    requested: Option<String>,
+    browse_root: Option<BrowseRoot>,
+    source_args: Vec<String>,
+    profile: Option<String>,
+    config: Option<PathBuf>,
+    points: Option<PathBuf>,
+}
+
+/// 解析 `--server <id>`、`--root <取值>`、`--source <...>`、`--profile <name>`、
+/// `--config <path>`、`--points <path>`。
+/// `--server` 只决定监控目标；配置解析结果和 `--source` 原样透传给 opcua-server 子进程。
+fn parse_args() -> Result<Args> {
+    let mut requested = None;
+    let mut browse_root = None;
     let mut source_args = Vec::new();
+    let mut profile = None;
+    let mut config = None;
+    let mut points = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         if let Some(id) = arg.strip_prefix("--server=") {
-            server_id = Some(id.to_owned());
+            requested = Some(id.to_owned());
             continue;
         }
         if let Some(value) = arg.strip_prefix("--root=") {
-            root = Some(parse_browse_root(value).map_err(anyhow::Error::msg)?);
+            browse_root = Some(parse_browse_root(value).map_err(anyhow::Error::msg)?);
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--profile=") {
+            profile = Some(value.to_owned());
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--config=") {
+            config = Some(PathBuf::from(value));
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--points=") {
+            points = Some(PathBuf::from(value));
             continue;
         }
         match arg.as_str() {
             "--server" => {
-                server_id = Some(args.next().context("--server 缺少连接 ID")?);
+                requested = Some(args.next().context("--server 缺少连接 ID")?);
             }
             "--root" => {
                 let value = args.next().context("--root 缺选取值")?;
-                root = Some(parse_browse_root(&value).map_err(anyhow::Error::msg)?);
+                browse_root = Some(parse_browse_root(&value).map_err(anyhow::Error::msg)?);
             }
             "--source" => {
                 let kind = args
@@ -144,12 +180,34 @@ fn parse_args() -> Result<(Option<String>, Option<BrowseRoot>, Vec<String>)> {
                     .context("--source 缺少取值（simulation|static）")?;
                 source_args = vec!["--source".to_owned(), kind];
             }
+            "--profile" => {
+                profile = Some(args.next().context("--profile 缺少配置档名")?);
+            }
+            "--config" => {
+                config = Some(PathBuf::from(
+                    args.next().context("--config 缺少配置文件路径")?,
+                ));
+            }
+            "--points" => {
+                points = Some(PathBuf::from(
+                    args.next().context("--points 缺少点表文件路径")?,
+                ));
+            }
             other => anyhow::bail!(
-                "未知参数: {other}（可用: --server <id> / --root <objects|views|i=<n>|s=<名称>> / --source <simulation|static>）"
+                "未知参数: {other}（可用: --server <id> / --root <objects|views|i=<n>|s=<名称>> / \
+                 --source <simulation|static> / --profile secure|no_security / \
+                 --config <server.toml> / --points <points.toml>）"
             ),
         }
     }
-    Ok((server_id, root, source_args))
+    Ok(Args {
+        requested,
+        browse_root,
+        source_args,
+        profile,
+        config,
+        points,
+    })
 }
 
 /// 监控客户端复用服务端配置：多用户模式下取 admin（优先）或第一个用户登录，
@@ -232,8 +290,23 @@ fn apply_peer_event(summaries: &Mutex<Vec<ServerSummary>>, event: ConnectionEven
 
 fn main() -> Result<()> {
     // 监控连接目标与 Server 配置同源，避免两处常量漂移。
-    let config = load_config("config/server.toml")?;
-    let (requested, browse_root, source_args) = parse_args()?;
+    let Args {
+        requested,
+        browse_root,
+        source_args,
+        profile,
+        config,
+        points,
+    } = parse_args()?;
+    let startup = resolve_startup_paths(
+        Path::new(DEFAULT_STARTUP_CONFIG),
+        profile.as_deref(),
+        config.as_deref(),
+        points.as_deref(),
+    )?;
+    let config_path = startup.server;
+    let points_path = startup.points;
+    let config = load_config(&config_path)?;
     let (connection_id, opcua) = match requested.as_deref() {
         Some(id) => (
             id,
@@ -279,7 +352,7 @@ fn main() -> Result<()> {
     // 省掉「Server process exited → 自己 lsof」这一圈。
     portcheck::ensure_ports_free(&config)?;
 
-    let (mut server, mut server_logs) = launch_server(&source_args)?;
+    let (mut server, mut server_logs) = launch_server(&source_args, &config_path, &points_path)?;
     let mut terminal = TerminalGuard::new()?;
     let (tx, mut keys) = mpsc::unbounded_channel();
     spawn_keyboard(tx);
