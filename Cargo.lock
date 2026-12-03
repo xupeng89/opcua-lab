@@ -271,6 +271,7 @@ dependencies = [
  "comm-core",
  "comm-opcua",
  "crossterm",
+ "libc",
  "open62541",
  "ratatui",
  "tokio",

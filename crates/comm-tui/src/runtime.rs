@@ -191,6 +191,7 @@ async fn session(
     let (points, ns) = connect(namespace, client, app).await?;
     app.connected = true;
     app.status = "Connected".into();
+    app.sample_process();
 
     let mut security_watcher = SecurityFileWatcher::new(security);
     app.write_queue_blocked = false;
@@ -262,6 +263,8 @@ async fn session(
     // 固定节拍补发队列；用 interval 而不是每轮新建 sleep，避免高频订阅刷新饿死补发。
     let mut write_flush = tokio::time::interval(Duration::from_secs(1));
     write_flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut process_sample = tokio::time::interval(Duration::from_secs(1));
+    process_sample.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // interval ticks immediately on its first poll; skip that synthetic first tick.
     heartbeat.tick().await;
     let mut failures = 0u32;
@@ -665,6 +668,9 @@ async fn session(
             }
             _ = write_flush.tick() => {
                 flush_queued_write(client, app, settings.heartbeat_timeout).await;
+            }
+            _ = process_sample.tick() => {
+                app.sample_process();
             }
         }
     }

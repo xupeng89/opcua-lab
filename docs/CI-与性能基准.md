@@ -76,6 +76,17 @@ cargo bench -p comm-core --bench store -- --sample-size 10 --measurement-time 2 
 | `config_cidr/expand/192.168.1.0/24` | 393 ns | — |
 | `config_cidr/expand/10.0.0.0/20` | 2.23 µs | — |
 
+### 长时资源曲线
+
+- **TUI 自身**：顶部 `Process` 行每秒采样当前进程的 CPU 与 RSS，CPU 历史保留 60 个点画成迷你曲线；采样在会话内进行，断线等待时不刷新。
+- **外部 Server**：`./scripts/monitor-process.sh <pid> [间隔秒] [总时长秒]` 输出 `timestamp,cpu_percent,rss_kb` CSV，适合配合 `soak`/`stress` 长时间跑：
+
+```sh
+# 采 1 小时，1s 一个点；结束后可用 awk 看峰值/均值
+./scripts/monitor-process.sh "$(pgrep -n opcua-server)" 1 3600 > soak.csv
+awk -F, 'NR>1 {cpu+=$2; rss+=$3; if($2>maxcpu)maxcpu=$2; if($3>maxrss)maxrss=$3; n++} END {printf "avg cpu %.1f%%, peak %.1f%%, avg rss %.0f MB, peak %.0f MB\n", cpu/n, maxcpu, rss/n/1024, maxrss/1024}' soak.csv
+```
+
 ### 怎么读这些数字
 
 - **写入热点与点位数基本无关**（65–68 ns）：`update` 走 `RwLock` 写锁 + 单点克隆，`HashMap` 查找在 1k 与 100k 下差异被锁开销盖住。轮转写入慢约 15%，是缓存不命中导致的，符合预期。

@@ -1,3 +1,4 @@
+use crate::process::ProcessSampler;
 use comm_core::{DataFreshness, FreshnessPolicy, PointQuality};
 use comm_opcua::client::{
     EventNotification, MethodArgument, ServerMetrics, SubscriptionSnapshot, WriteQueue,
@@ -281,6 +282,12 @@ pub struct App {
     pub write_queue: WriteQueue,
     /// 队首写入连续被阻塞时只记一次日志，成功或换会话后复位。
     pub write_queue_blocked: bool,
+    /// 当前 TUI 进程的 CPU/RSS 采样器与最近值。
+    process_sampler: ProcessSampler,
+    pub process_cpu: Option<f32>,
+    pub process_rss: Option<u64>,
+    /// 最近 60 个 CPU 采样，用于顶部一行的迷你曲线。
+    pub process_cpu_history: VecDeque<f32>,
     /// 等待 y 确认的方法调用；`c` 后在无输入模式生效。
     pub pending_call: Option<PendingCall>,
     /// 最近一次发现摘要（局域网扫描或 mDNS 浏览）；按 `d`/`m` 触发，结果回填后展示。
@@ -358,6 +365,10 @@ impl App {
             pending_write: None,
             write_queue: WriteQueue::default(),
             write_queue_blocked: false,
+            process_sampler: ProcessSampler::default(),
+            process_cpu: None,
+            process_rss: None,
+            process_cpu_history: VecDeque::new(),
             pending_call: None,
             discovery_summary: None,
             discovery_dismissed: false,
@@ -441,6 +452,19 @@ impl App {
         if self.logs.len() > 120 {
             self.logs.remove(0);
         }
+    }
+
+    /// 采样当前进程的 CPU/RSS；保留最近 60 个 CPU 点用于顶部迷你曲线。
+    pub fn sample_process(&mut self) {
+        let Some(sample) = self.process_sampler.sample() else {
+            return;
+        };
+        self.process_cpu = Some(sample.cpu_percent);
+        self.process_rss = Some(sample.rss_bytes);
+        if self.process_cpu_history.len() >= 60 {
+            self.process_cpu_history.pop_front();
+        }
+        self.process_cpu_history.push_back(sample.cpu_percent);
     }
     /// 是否有任一发现任务在跑（面板高度/状态行共用）。
     pub fn discovery_running(&self) -> bool {

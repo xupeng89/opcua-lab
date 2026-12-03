@@ -163,6 +163,42 @@ fn subscription_line(app: &App) -> String {
     )
 }
 
+/// 顶部一行的 CPU 迷你曲线；历史为空时不显示。
+const SPARK_BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+
+fn cpu_sparkline(history: &std::collections::VecDeque<f32>) -> String {
+    history
+        .iter()
+        .map(|percent| {
+            let idx = ((percent.clamp(0.0, 100.0) / 100.0) * 7.0).round() as usize;
+            SPARK_BARS[idx.min(SPARK_BARS.len() - 1)]
+        })
+        .collect()
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * MIB;
+    let bytes = bytes as f64;
+    if bytes >= GIB {
+        format!("{:.1}G", bytes / GIB)
+    } else {
+        format!("{:.0}M", bytes / MIB)
+    }
+}
+
+fn process_line(app: &App) -> Option<String> {
+    let cpu = app.process_cpu?;
+    let rss = app
+        .process_rss
+        .map(format_bytes)
+        .unwrap_or_else(|| "-".into());
+    Some(format!(
+        "Process  |  CPU {cpu:.1}%  {}  |  RSS {rss}",
+        cpu_sparkline(&app.process_cpu_history)
+    ))
+}
+
 fn server_metrics_line(metrics: &ServerMetrics) -> String {
     format!(
         "Server  |  Uptime {}s  |  Points {}  |  Sim updates {}  |  Writes {}  |  Rejects {}",
@@ -349,7 +385,10 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
     } else {
         0
     };
-    let header_height = 4 + peers.len() as u16 + u16::from(app.server_metrics.is_some());
+    let header_height = 4
+        + peers.len() as u16
+        + u16::from(app.server_metrics.is_some())
+        + u16::from(app.process_cpu.is_some());
     // 分组面板：面板焦点时显示分组列表；勾选模式下常驻显示当前分组与操作提示。
     let group_height: u16 = if app.group_panel {
         (app.groups.len() as u16 + 3).clamp(6, 12)
@@ -409,6 +448,9 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
             server_metrics_line(metrics),
             Style::default().fg(Color::DarkGray),
         ));
+    }
+    if let Some(line) = process_line(app) {
+        lines.push(Line::styled(line, Style::default().fg(Color::DarkGray)));
     }
 
     let header = Paragraph::new(lines).block(
@@ -861,7 +903,8 @@ fn group_panel_lines(app: &App, start: usize, end: usize) -> Vec<Line<'static>> 
 #[cfg(test)]
 mod tests {
     use super::{
-        draw, live_point_indices, metrics, server_metrics_line, summary_style, visible_window,
+        cpu_sparkline, draw, format_bytes, live_point_indices, metrics, process_line,
+        server_metrics_line, summary_style, visible_window,
     };
     use crate::state::{App, Entry, InputMode, LiveValue, STALE_AFTER};
     use comm_core::PointQuality;
@@ -1381,5 +1424,19 @@ mod tests {
             compact.contains("Events[focus]"),
             "面板标题应标记聚焦: {compact}"
         );
+    }
+
+    #[test]
+    fn process_line_formats_cpu_and_memory() {
+        let mut app = App::new();
+        app.process_cpu = Some(12.3);
+        app.process_rss = Some(64 * 1024 * 1024);
+        app.process_cpu_history.extend([0.0, 50.0, 100.0]);
+        let line = process_line(&app).expect("有 CPU 采样时应显示进程行");
+        assert!(line.contains("CPU 12.3%"), "{line}");
+        assert!(line.contains("64M"), "{line}");
+        assert!(line.contains('▁') && line.contains('█'), "{line}");
+        assert_eq!(format_bytes(2 * 1024 * 1024 * 1024), "2.0G");
+        assert_eq!(cpu_sparkline(&std::collections::VecDeque::new()), "");
     }
 }

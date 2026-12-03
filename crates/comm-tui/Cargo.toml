@@ -12,3 +12,6 @@ comm-core = { path = "../comm-core" }
 
 ratatui = "0.29"
 crossterm = "0.28"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
