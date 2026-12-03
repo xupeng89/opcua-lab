@@ -236,6 +236,8 @@ dependencies = [
  "comm-config",
  "comm-core",
  "rumqttc",
+ "rustls-native-certs",
+ "rustls-pemfile",
  "serde",
  "serde_json",
  "tokio",

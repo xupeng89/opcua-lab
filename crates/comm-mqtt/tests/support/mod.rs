@@ -2,17 +2,25 @@
 //!
 //! 只实现桥接需要的报文：CONNECT/CONNACK、SUBSCRIBE/SUBACK、
 //! PUBLISH（QoS 0/1 入站 + QoS 0 出站）、PINGREQ/PINGRESP、DISCONNECT。
-//! 不支持 retain、遗嘱、QoS 2 和鉴权——测试要验证的是桥接行为，不是 broker 兼容性。
+//! 不支持 retain、遗嘱、QoS 2；CONNECT 只解析用户名/密码用于断言鉴权字段，
+//! 不做真正的准入控制——测试要验证的是桥接行为，不是 broker 兼容性。
 //!
 //! 为什么不引 `rumqttd`：它会把 CI 的编译时间和依赖面显著拉大，而这里只需要
 //! 「能收发一条消息」。这个实现约 200 行，行为可控。
 
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, mpsc};
+
+/// 客户端 CONNECT 里带的鉴权字段。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConnectCredentials {
+    pub username: Option<String>,
+    pub password: Option<String>,
+}
 
 /// 测试侧持有的 broker 句柄。
 pub struct BrokerHandle {
@@ -23,6 +31,8 @@ pub struct BrokerHandle {
     pub inject: broadcast::Sender<(String, Vec<u8>)>,
     /// 已建立的连接数，用于确认客户端真的连上了。
     pub connections: Arc<AtomicUsize>,
+    /// 最近一次 CONNECT 的鉴权字段。
+    pub credentials: Arc<Mutex<Option<ConnectCredentials>>>,
 }
 
 impl BrokerHandle {
@@ -45,9 +55,11 @@ pub async fn spawn_broker() -> BrokerHandle {
     let (received_tx, received) = mpsc::unbounded_channel();
     let (inject, _) = broadcast::channel(64);
     let connections = Arc::new(AtomicUsize::new(0));
+    let credentials = Arc::new(Mutex::new(None));
 
     let task_inject = inject.clone();
     let task_connections = Arc::clone(&connections);
+    let task_credentials = Arc::clone(&credentials);
     tokio::spawn(async move {
         loop {
             let Ok((stream, _)) = listener.accept().await else {
@@ -56,7 +68,13 @@ pub async fn spawn_broker() -> BrokerHandle {
             task_connections.fetch_add(1, Ordering::Relaxed);
             let received = received_tx.clone();
             let inject = task_inject.subscribe();
-            tokio::spawn(session(stream, received, inject, task_inject.clone()));
+            tokio::spawn(session(
+                stream,
+                received,
+                inject,
+                task_inject.clone(),
+                Arc::clone(&task_credentials),
+            ));
         }
     });
 
@@ -65,6 +83,7 @@ pub async fn spawn_broker() -> BrokerHandle {
         received,
         inject,
         connections,
+        credentials,
     }
 }
 
@@ -72,6 +91,7 @@ struct Session {
     stream: TcpStream,
     subscriptions: Vec<String>,
     echo: broadcast::Sender<(String, Vec<u8>)>,
+    credentials: Arc<Mutex<Option<ConnectCredentials>>>,
 }
 
 async fn session(
@@ -79,11 +99,13 @@ async fn session(
     received: mpsc::UnboundedSender<(String, Vec<u8>)>,
     mut inject: broadcast::Receiver<(String, Vec<u8>)>,
     echo: broadcast::Sender<(String, Vec<u8>)>,
+    credentials: Arc<Mutex<Option<ConnectCredentials>>>,
 ) {
     let mut session = Session {
         stream,
         subscriptions: Vec::new(),
         echo,
+        credentials,
     };
 
     loop {
@@ -96,6 +118,9 @@ async fn session(
                 match packet.kind() {
                     0x10 => {
                         // CONNECT → CONNACK（session present = false，返回码 0）
+                        if let Some(found) = parse_connect_credentials(&packet.body) {
+                            *session.credentials.lock().unwrap() = Some(found);
+                        }
                         if session.write(&[0x20, 0x02, 0x00, 0x00]).await.is_err() {
                             return;
                         }
@@ -284,4 +309,49 @@ async fn read_packet(stream: &mut TcpStream, packet: &mut PacketReader) -> std::
     packet.body.resize(length, 0);
     stream.read_exact(&mut packet.body).await?;
     Ok(())
+}
+
+/// 从 CONNECT 可变头 + 载荷里取用户名/密码。
+///
+/// 布局：协议名(len+str)、level(1)、flags(1)、keepalive(2)、
+/// client_id(len+str)、[遗嘱 topic+payload]、[username]、[password]。
+fn parse_connect_credentials(body: &[u8]) -> Option<ConnectCredentials> {
+    let mut offset = 0;
+    let protocol_len = usize::from(u16::from_be_bytes([
+        *body.get(offset)?,
+        *body.get(offset + 1)?,
+    ]));
+    offset += 2 + protocol_len;
+    offset += 1; // protocol level
+    let flags = *body.get(offset)?;
+    offset += 2; // flags + keepalive 高字节
+    offset += 1; // keepalive 低字节
+
+    let read_string = |body: &[u8], offset: &mut usize| -> Option<String> {
+        let len = usize::from(u16::from_be_bytes([
+            *body.get(*offset)?,
+            *body.get(*offset + 1)?,
+        ]));
+        *offset += 2;
+        let bytes = body.get(*offset..*offset + len)?;
+        *offset += len;
+        Some(String::from_utf8_lossy(bytes).into_owned())
+    };
+
+    let _client_id = read_string(body, &mut offset)?;
+    if flags & 0x04 != 0 {
+        let _will_topic = read_string(body, &mut offset)?;
+        let _will_payload = read_string(body, &mut offset)?;
+    }
+    let username = if flags & 0x80 != 0 {
+        Some(read_string(body, &mut offset)?)
+    } else {
+        None
+    };
+    let password = if flags & 0x40 != 0 {
+        Some(read_string(body, &mut offset)?)
+    } else {
+        None
+    };
+    Some(ConnectCredentials { username, password })
 }

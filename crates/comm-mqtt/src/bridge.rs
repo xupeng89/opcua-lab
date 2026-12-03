@@ -139,6 +139,20 @@ async fn run(
         MqttOptions::new(config.client_id.clone(), config.broker.clone(), config.port);
     options.set_keep_alive(Duration::from_secs(config.keep_alive_secs));
 
+    // 用户名/密码走 CONNECT；validator 已保证「有密码必有用户名」。
+    if let Some(username) = &config.username {
+        options.set_credentials(
+            username.clone(),
+            config.password.clone().unwrap_or_default(),
+        );
+    }
+    if let Some(tls) = &config.tls {
+        options.set_transport(
+            crate::tls::transport(tls)
+                .with_context(|| format!("MQTT 连接 {} 的 TLS 配置无效", connection.id))?,
+        );
+    }
+
     let (client, mut eventloop) = AsyncClient::new(options, 64);
 
     if connection.subscribes() {

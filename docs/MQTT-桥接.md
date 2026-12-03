@@ -22,6 +22,17 @@ topic_prefix = "dtsp/process"
 qos = 1
 retain = false
 flush_interval_ms = 200    # 可选，缺省 200；1..=60000
+
+# 可选：CONNECT 鉴权（password 必须与 username 同时出现）
+username = "dtsp"
+password = "secret"
+
+# 可选：TLS；不写这段就是明文 TCP
+[connections.mqtt.tls]
+ca_file = "certs/broker-ca.pem"          # 缺省用系统根证书
+# client_cert_file = "certs/client.pem"  # 双向认证时与私钥成对出现
+# client_key_file = "certs/client.key"
+insecure_skip_verify = false             # 仅自签调试；生产不要开
 ```
 
 角色语义：
@@ -32,7 +43,9 @@ flush_interval_ms = 200    # 可选，缺省 200；1..=60000
 | `subscriber` | 只下行（MQTT → 写入 PointStore） |
 | `both` | 双向，写入后会立刻把新值发回去形成闭环 |
 
-`flush_interval_ms` 之外的必填字段由 `comm-config` 校验（broker 非空、端口非 0、QoS ≤ 2、KeepAlive > 0、client_id 非空、前缀无通配符）。
+`flush_interval_ms` 之外的必填字段由 `comm-config` 校验（broker 非空、端口非 0、QoS ≤ 2、KeepAlive > 0、client_id 非空、前缀无通配符）。鉴权与 TLS 还有两条硬约束：`password` 不能单独出现；`client_cert_file` 与 `client_key_file` 必须成对。
+
+TLS 三种组合：只配 `ca_file`（单向认证，校验 broker）、再配客户端证书/私钥（双向认证）、`insecure_skip_verify = true`（跳过证书与握手签名校验，仅用于自签调试）。证书路径按进程工作目录解析，相对路径与 `cargo run` 的 cwd 一致。
 
 ## Topic 与 payload
 
@@ -95,6 +108,8 @@ mosquitto_pub -h 127.0.0.1 -t dtsp/demo/set/Process.Pressure -m '{"value":2.5}'
 - 下行 + 闭环：`<prefix>/set/<id>` 的消息写进 `PointStore` 并回灌到 points topic
 - 拒绝：类型不匹配、未知点位不写库，只计 `rejected`
 - 退出：`shutdown()` 后不再上行
+- 鉴权：CONNECT 报文里确实带出 `username` / `password`（测试 broker 解析 CONNECT 字段断言）
+- TLS：证书文件缺失、客户端证书/私钥不成对时启动即报错（`tls.rs` 单测；真实 TLS 握手需外部 broker 验证）
 
 ```sh
 cargo test -p comm-mqtt
@@ -102,7 +117,7 @@ cargo test -p comm-mqtt
 
 ## 已知边界
 
-- **没有鉴权字段**：`MqttConfig` 只有 `broker` / `port` / `client_id` 等基础项，不支持 username/password、TLS。生产 broker 通常两者都需要，这是接入真实环境前必须先补的。
+- **TLS 只验证到配置构造**：`tls.rs` 用 rumqttc 的 rustls transport（含双向认证与 `insecure_skip_verify`），但测试里没有 TLS broker，握手链路需要接真实 broker 验证；不支持 WebSocket / 代理传输。
 - **没有遗嘱消息（LWT）和 retain 语义细化**：`retain` 是全局开关，不能按 topic 分别设置；桥接掉线时不会主动宣告离线。
 - **QoS 2 走到 broker 但未端到端验证**：测试 broker 只覆盖 QoS 0/1。
 - **不做点位增删的在线同步**：点位集合在启动时固定，运行期新增的点位不会自动获得 metadata / 不会自动出现在上下行。

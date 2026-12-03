@@ -181,7 +181,6 @@ pub fn validate_config(config: &AppConfig) -> Result<()> {
                     }
                 }
 
-
                 let policy_supported = matches!(
                     opcua.security_policy.as_str(),
                     "None" | "Basic256Sha256" | "Aes128_Sha256_RsaOaep" | "Aes256_Sha256_RsaPss"
@@ -309,6 +308,23 @@ pub fn validate_config(config: &AppConfig) -> Result<()> {
                     && !(1..=60_000).contains(&raw)
                 {
                     bail!("{id}: MQTT flush_interval_ms 需在 1..=60000 之间（现为 {raw}）");
+                }
+
+                if mqtt.password.is_some() && mqtt.username.is_none() {
+                    bail!("{id}: MQTT 配置了 password 但缺少 username");
+                }
+
+                if let Some(tls) = &mqtt.tls {
+                    let cert = tls.client_cert_file.is_some();
+                    let key = tls.client_key_file.is_some();
+                    if cert != key {
+                        bail!("{id}: MQTT TLS client_cert_file 与 client_key_file 必须同时配置");
+                    }
+                    if let Some(path) = &tls.ca_file
+                        && path.trim().is_empty()
+                    {
+                        bail!("{id}: MQTT TLS ca_file 不能为空字符串");
+                    }
                 }
             }
 
@@ -515,7 +531,11 @@ pub fn validate_points(config: &PointsConfig) -> Result<()> {
 
 /// 事件规则校验：事件源对象、数值点位与阈值必须在启动前闭合。
 fn validate_events(config: &PointsConfig) -> Result<()> {
-    let object_ids: HashSet<&str> = config.objects.iter().map(|object| object.id.as_str()).collect();
+    let object_ids: HashSet<&str> = config
+        .objects
+        .iter()
+        .map(|object| object.id.as_str())
+        .collect();
     let points: std::collections::HashMap<&str, &PointConfig> = config
         .points
         .iter()
@@ -776,6 +796,60 @@ access = "read_only"
         )
     }
 
+    fn mqtt_app_toml(extra: &str) -> String {
+        format!(
+            r#"[application]
+name = "test"
+config_version = 1
+
+[[connections]]
+id = "edge"
+protocol = "mqtt"
+role = "both"
+enabled = true
+
+[connections.mqtt]
+broker = "127.0.0.1"
+port = 8883
+client_id = "edge-1"
+keep_alive_secs = 30
+topic_prefix = "dtsp/process"
+qos = 1
+retain = false
+{extra}
+"#
+        )
+    }
+
+    fn validate_mqtt(extra: &str) -> anyhow::Result<()> {
+        let app: crate::AppConfig =
+            toml::from_str(&mqtt_app_toml(extra)).expect("MQTT 测试 TOML 解析失败");
+        validate_config(&app)
+    }
+
+    #[test]
+    fn mqtt_credentials_and_tls_are_validated() {
+        validate_mqtt("username = \"edge\"\npassword = \"secret\"").expect("用户名密码应合法");
+
+        let error = validate_mqtt("password = \"secret\"").expect_err("缺用户名应被拒");
+        assert!(error.to_string().contains("缺少 username"), "{error}");
+
+        let cert_only = r#"username = "edge"
+[connections.mqtt.tls]
+client_cert_file = "/tmp/client.pem"
+"#;
+        let error = validate_mqtt(cert_only).expect_err("证书缺私钥应被拒");
+        assert!(error.to_string().contains("必须同时配置"), "{error}");
+
+        let both = r#"username = "edge"
+[connections.mqtt.tls]
+ca_file = "/tmp/ca.pem"
+client_cert_file = "/tmp/client.pem"
+client_key_file = "/tmp/client.key"
+"#;
+        validate_mqtt(both).expect("CA + 双向证书应合法");
+    }
+
     #[test]
     fn nested_objects_are_valid() {
         validate_points(&parse(&nested_points("Plant"))).expect("分层对象应通过校验");
@@ -797,7 +871,10 @@ access = "read_only"
         let error = validate_points(&parse(&zero_retention)).expect_err("保留时长为 0 应报错");
         assert!(error.to_string().contains("history.retention_secs"));
 
-        let blank_path = format!("{}\n[history]\nsqlite_path = \"  \"", nested_points("Plant"));
+        let blank_path = format!(
+            "{}\n[history]\nsqlite_path = \"  \"",
+            nested_points("Plant")
+        );
         let error = validate_points(&parse(&blank_path)).expect_err("空白 SQLite 路径应报错");
         assert!(error.to_string().contains("history.sqlite_path"));
 
@@ -809,7 +886,8 @@ access = "read_only"
         assert!(error.to_string().contains("history.sample_interval_ms"));
 
         let zero_point_interval = format!("{}\nsample_interval_ms = 0", nested_points("Plant"));
-        let error = validate_points(&parse(&zero_point_interval)).expect_err("点位采样间隔为 0 应报错");
+        let error =
+            validate_points(&parse(&zero_point_interval)).expect_err("点位采样间隔为 0 应报错");
         assert!(error.to_string().contains("sample_interval_ms"));
 
         let negative_deadband = format!("{}\ndeadband = -1.0", nested_points("Plant"));
@@ -1243,8 +1321,8 @@ min_severity = {min_severity}
             .expect_err("severity 超过 1000 应报错");
         assert!(error.to_string().contains("events.min_severity"));
 
-        let error =
-            validate_config(&config_with_events("server", 500)).expect_err("Server 不应配置 events");
+        let error = validate_config(&config_with_events("server", 500))
+            .expect_err("Server 不应配置 events");
         assert!(error.to_string().contains("events 只用于 Client"));
     }
 
@@ -1588,9 +1666,9 @@ severity = 500
 
     #[test]
     fn events_reject_missing_source_and_bad_severity() {
-        let missing_source = event_points("").replace("source = \"Process\"", "source = \"Missing\"");
-        let error =
-            validate_points(&parse(&missing_source)).expect_err("不存在的事件源应报错");
+        let missing_source =
+            event_points("").replace("source = \"Process\"", "source = \"Missing\"");
+        let error = validate_points(&parse(&missing_source)).expect_err("不存在的事件源应报错");
         assert!(error.to_string().contains("事件源对象不存在"));
 
         let bad_severity = event_points("").replace("severity = 600", "severity = 0");
@@ -1600,7 +1678,8 @@ severity = 500
 
     #[test]
     fn events_reject_non_numeric_point() {
-        let toml = event_points("").replace("data_type = \"double\"", "data_type = \"string\"")
+        let toml = event_points("")
+            .replace("data_type = \"double\"", "data_type = \"string\"")
             .replace("initial_value = 25.0", "initial_value = \"ok\"");
         let error = validate_points(&parse(&toml)).expect_err("字符串点位不能作为阈值事件源");
         assert!(error.to_string().contains("标量数值类型"));

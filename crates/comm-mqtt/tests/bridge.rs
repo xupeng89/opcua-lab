@@ -12,7 +12,7 @@ use comm_core::{PointMetadata, PointStore, PointValue};
 use comm_mqtt::{MqttConnection, spawn};
 use std::sync::Arc;
 use std::time::Duration;
-use support::spawn_broker;
+use support::{ConnectCredentials, spawn_broker};
 
 const PREFIX: &str = "dtsp/process";
 const POINT: &str = "Process.Pressure";
@@ -31,6 +31,9 @@ fn connection(port: u16, role: MqttRole) -> MqttConnection {
             retain: false,
             // 测试里把合并窗口压到 50ms，缩短等待。
             flush_interval_ms: Some(50),
+            username: None,
+            password: None,
+            tls: None,
         },
     }
 }
@@ -247,4 +250,35 @@ async fn shutdown_stops_publishing() {
     // 退出后继续写库不应再有上行（broker 已无连接可数，这里只验证不 panic、能干净收尾）。
     store.update(POINT, PointValue::Double(9.0)).unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;
+}
+
+/// 鉴权字段必须真的出现在 CONNECT 报文里（不是只在配置里躺着的字段）。
+#[tokio::test]
+async fn connect_carries_username_and_password() {
+    let broker = spawn_broker().await;
+    let store = Arc::new(PointStore::new(16));
+    store.register(POINT, PointValue::Double(1.0)).unwrap();
+
+    let mut config = connection(broker.addr.port(), MqttRole::Publisher);
+    config.config.username = Some("edge".into());
+    config.config.password = Some("secret".into());
+
+    let handle = spawn(Arc::clone(&store), config).expect("启动桥接");
+    let expected = ConnectCredentials {
+        username: Some("edge".into()),
+        password: Some("secret".into()),
+    };
+
+    let seen = wait_until(
+        || broker.credentials.lock().unwrap().as_ref() == Some(&expected),
+        Duration::from_secs(5),
+    )
+    .await;
+    assert!(
+        seen,
+        "CONNECT 未带出用户名/密码：{:?}",
+        broker.credentials.lock().unwrap()
+    );
+
+    handle.shutdown().await;
 }

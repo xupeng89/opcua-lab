@@ -77,6 +77,9 @@ async fn main() -> anyhow::Result<()> {
             qos: 1,
             retain: false,
             flush_interval_ms: Some(200),
+            username: None,
+            password: None,
+            tls: None,
         },
     };
 

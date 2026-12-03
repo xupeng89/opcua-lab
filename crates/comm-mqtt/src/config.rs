@@ -115,6 +115,9 @@ mod tests {
                     qos: 0,
                     retain: false,
                     flush_interval_ms: None,
+                    username: None,
+                    password: None,
+                    tls: None,
                 },
             }],
         }

@@ -107,7 +107,6 @@
 | --- | --- | --- | --- |
 | LDS 依赖现成 DiscoveryServer | `lds.rs` 已实现 `FindServers` / `FindServersOnNetwork` 查询与 `RegisterServer` 周期注册，但没有内置 LDS 服务端 | 现场需要一台 LDS 才能走目录发现；可用局域网扫描 / mDNS 兜底 | P2 |
 | 订阅恢复（本端挂载） | 服务端已允许同用户转移、客户端已能发 `TransferSubscriptions` 并拿回 `availableSequenceNumbers`；但 open62541 的 `UA_Client_Subscription` 只在内部头文件，安全封装没有「按已有 id 挂载本地订阅」入口 | 协议层可转移，本端仍收不到该订阅的通知，重连路径只能重建 | P1（需扩展 vendored fork） |
-| `comm-mqtt` 鉴权与 TLS | 只有 broker/port/client_id 等基础字段，无 username/password、无 TLS | 接真实产线 broker 前必须补 | P1 |
 | 跨协议 Point Registry | 只有 OPC UA 侧的 `NodeMapping` | 多协议统一映射无公共层 | P2 |
 | 删除 `client_api` 兼容层 | 仍保留 re-export | 两套入口并存，新人易用旧路径 | P3 |
 | 诊断聚合 | `diagnostics.rs` 已模块化，指标口径与审计日志仍在各处 | 诊断口径分散 | P3 |

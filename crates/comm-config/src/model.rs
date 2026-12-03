@@ -530,6 +530,34 @@ pub struct MqttConfig {
     /// 上行合并间隔（毫秒）；缺省 200ms。同一间隔内每个点位只发最新值。
     #[serde(default)]
     pub flush_interval_ms: Option<u64>,
+    /// CONNECT 用户名；不配则匿名连接。
+    #[serde(default)]
+    pub username: Option<String>,
+    /// CONNECT 密码；必须与 `username` 同时出现。
+    #[serde(default)]
+    pub password: Option<String>,
+    /// TLS 配置；缺省明文 TCP。
+    #[serde(default)]
+    pub tls: Option<MqttTlsConfig>,
+}
+
+/// MQTT over TLS。只填 `ca_file` 表示单向认证（校验 broker），
+/// 再填客户端证书/私钥即双向认证。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MqttTlsConfig {
+    /// CA 证书（PEM）；缺省用系统根证书。
+    #[serde(default)]
+    pub ca_file: Option<String>,
+    /// 客户端证书（PEM，可含链）。
+    #[serde(default)]
+    pub client_cert_file: Option<String>,
+    /// 客户端私钥（PEM，PKCS#8 或 RSA）。
+    #[serde(default)]
+    pub client_key_file: Option<String>,
+    /// 跳过 broker 证书校验；仅调试/自签环境，缺省 false。
+    #[serde(default)]
+    pub insecure_skip_verify: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]

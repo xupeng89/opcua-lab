@@ -31,6 +31,7 @@
 pub mod bridge;
 pub mod config;
 pub mod payload;
+pub mod tls;
 pub mod topic;
 
 pub use bridge::{BridgeHandle, BridgeStats, StatsSnapshot, spawn};

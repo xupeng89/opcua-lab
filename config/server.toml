@@ -105,6 +105,14 @@ keep_alive_secs = 30
 topic_prefix = "dtsp/process"
 qos = 1
 retain = false
+# 鉴权与 TLS（示例，按需取消注释）：
+# username = "dtsp"
+# password = "change-me"
+# [connections.mqtt.tls]
+# ca_file = "certs/broker-ca.pem"
+# client_cert_file = "certs/client.pem"
+# client_key_file = "certs/client.key"
+# insecure_skip_verify = false
 
 # Modbus TCP 采集示例：role = "client" 时 bind 是从站地址（host:port）。
 # 启用后可用 `cargo run -p opcua-server -- --source modbus` 以 Modbus 为数据源。
