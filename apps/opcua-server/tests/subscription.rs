@@ -46,6 +46,7 @@ const FAST_RELIABILITY: ReliabilitySettings = ReliabilitySettings {
     heartbeat_timeout: Duration::from_millis(100),
     max_heartbeat_failures: 2,
     stale_after: comm_core::FreshnessPolicy::DEFAULT,
+    session_recovery: std::time::Duration::from_secs(5),
 };
 
 fn managed_connection(port: u16) -> ManagedConnection {

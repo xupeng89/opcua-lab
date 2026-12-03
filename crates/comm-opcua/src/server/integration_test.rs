@@ -690,3 +690,135 @@ async fn accepted_write_enqueues_device_write_back() {
 
     server.shutdown();
 }
+
+/// 传输层抖动不应丢订阅：客户端对象不销毁时，open62541 重连后会用
+/// `ActivateSession` 复用原会话，服务端订阅与本地监控项都不重建。
+///
+/// 用 TCP 中继模拟「链路断 1.5s 后恢复」：断开期间不销毁 server，客户端也不重建；
+/// 恢复后继续收到同一订阅的通知（20、30），证明订阅衔接而不是重新订阅后的新值。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subscription_survives_transport_cut_without_resubscribe() {
+    use open62541::SubscriptionBuilder;
+    use std::sync::Mutex;
+    use tokio::net::{TcpListener, TcpStream};
+
+    /// 双向 TCP 中继；`cut` 掐掉当前连接，监听器保留以便客户端重连。
+    struct Relay {
+        addr: std::net::SocketAddr,
+        tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+        _accept: tokio::task::JoinHandle<()>,
+    }
+
+    impl Relay {
+        async fn start(target: std::net::SocketAddr) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>> =
+                Arc::new(Mutex::new(Vec::new()));
+            let accept_tasks = Arc::clone(&tasks);
+            let accept = tokio::spawn(async move {
+                loop {
+                    let Ok((mut inbound, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let Ok(mut outbound) = TcpStream::connect(target).await else {
+                        continue;
+                    };
+                    let handle = tokio::spawn(async move {
+                        let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                    });
+                    accept_tasks.lock().unwrap().push(handle);
+                }
+            });
+            Self {
+                addr,
+                tasks,
+                _accept: accept,
+            }
+        }
+
+        fn cut(&self) {
+            for task in self.tasks.lock().unwrap().drain(..) {
+                task.abort();
+            }
+        }
+    }
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let store = PointStore::new(64);
+            let points: PointsConfig = toml::from_str(POINTS_TOML).expect("点位配置解析失败");
+            apply_points_store(&store, &points).expect("初始化 PointStore 失败");
+            let server = start_server(&store);
+            let relay = Relay::start(format!("127.0.0.1:{}", server.port).parse().unwrap()).await;
+
+            let client = wait_connectable(&format!("opc.tcp://{}", relay.addr)).await;
+            let ns = resolve_namespace(&client, NAMESPACE_URI).await.unwrap();
+            let temperature = ua::NodeId::string(ns, "Temperature");
+
+            let (_, subscription) = SubscriptionBuilder::default()
+                .requested_publishing_interval(Some(Duration::from_millis(100)))
+                .create(&client)
+                .await
+                .unwrap();
+            let mut item = subscription
+                .create_monitored_item(&temperature)
+                .await
+                .unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let reader = tokio::task::spawn_local(async move {
+                while let Some(value) = item.next().await {
+                    let _ = tx.send(value.value().map(|value| format!("{value:?}")));
+                }
+            });
+
+            let writer = wait_connectable(&server.endpoint()).await;
+            write_typed_value(&writer, &temperature, "10")
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("首次通知超时")
+                .expect("订阅通道关闭");
+
+            relay.cut();
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+
+            // 断链期间写入；重连后应当收到这个值，说明会话与订阅被复用。
+            write_typed_value(&writer, &temperature, "20")
+                .await
+                .unwrap();
+            let received = tokio::time::timeout(Duration::from_secs(15), async {
+                while let Some(value) = rx.recv().await {
+                    if value.as_deref().is_some_and(|value| value.contains("20")) {
+                        return true;
+                    }
+                }
+                false
+            })
+            .await;
+            assert_eq!(received, Ok(true), "断链恢复后未收到 20");
+
+            write_typed_value(&writer, &temperature, "30")
+                .await
+                .unwrap();
+            let received = tokio::time::timeout(Duration::from_secs(10), async {
+                while let Some(value) = rx.recv().await {
+                    if value.as_deref().is_some_and(|value| value.contains("30")) {
+                        return true;
+                    }
+                }
+                false
+            })
+            .await;
+            assert_eq!(received, Ok(true), "恢复后订阅已不再推送");
+
+            reader.abort();
+            drop(subscription);
+            client.disconnect().await;
+            writer.disconnect().await;
+            server.shutdown();
+        })
+        .await;
+}

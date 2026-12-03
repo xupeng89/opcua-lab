@@ -74,6 +74,8 @@ pub struct ReliabilitySettings {
     pub max_heartbeat_failures: u32,
     /// 陈旧判定时效；上层展示与降级共用同一份策略，避免两处阈值不同步。
     pub stale_after: FreshnessPolicy,
+    /// 心跳判定断线后等待底层自动重连 + 会话重激活的宽限。
+    pub session_recovery: Duration,
 }
 
 impl Default for ReliabilitySettings {
@@ -85,6 +87,7 @@ impl Default for ReliabilitySettings {
             heartbeat_timeout: Duration::from_secs(2),
             max_heartbeat_failures: 2,
             stale_after: FreshnessPolicy::DEFAULT,
+            session_recovery: Duration::from_secs(5),
         }
     }
 }
@@ -118,6 +121,10 @@ impl ReliabilitySettings {
         );
         let stale_after = FreshnessPolicy::from_millis(config.stale_after_ms)
             .context("reliability.stale_after_ms 必须大于 0")?;
+        anyhow::ensure!(
+            config.session_recovery_ms > 0,
+            "reliability.session_recovery_ms 必须大于 0"
+        );
 
         Ok(Self {
             connect_timeout: Duration::from_millis(config.connect_timeout_ms),
@@ -126,6 +133,7 @@ impl ReliabilitySettings {
             heartbeat_timeout: Duration::from_millis(config.heartbeat_timeout_ms),
             max_heartbeat_failures: config.max_heartbeat_failures,
             stale_after,
+            session_recovery: Duration::from_millis(config.session_recovery_ms),
         })
     }
 }
@@ -238,6 +246,52 @@ impl ConnectionStateMachine {
     }
 }
 
+/// 心跳判定断线后，等 open62541 自己重连并重激活会话。
+///
+/// 成立的前提是客户端对象不销毁：通道断开时 open62541 把会话状态退回
+/// `CREATED`，重连后发 `ActivateSession` 复用原会话，服务端订阅与本地监控项
+/// 都不需要重建。服务端重启则会话无法重激活，调用方会在订阅任务结束时重建。
+///
+/// `expected_token` 是断线前的会话认证 token：服务端重启会新建会话、token 变化，
+/// 此时立即返回 `false` 让调用方重建订阅，而不是把旧订阅挂在死会话上等超时。
+///
+/// 返回 `true` 表示原会话已 `ACTIVATED`、一次探测读成功，且 token 未变。
+pub async fn wait_for_reconnection(
+    client: &open62541::AsyncClient,
+    settings: ReliabilitySettings,
+    expected_token: Option<&str>,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + settings.session_recovery;
+    let probe_interval = settings
+        .heartbeat_interval
+        .min(std::time::Duration::from_secs(1));
+
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(probe_interval).await;
+
+        if !client.state().session_state.is_activated() {
+            continue;
+        }
+        let probe = tokio::time::timeout(
+            settings.heartbeat_timeout,
+            client.read_value(&open62541::ua::NodeId::numeric(0, 2255)),
+        )
+        .await;
+        if probe.is_ok_and(|result| result.is_ok()) {
+            return match (
+                client.session_token_fingerprint().as_deref(),
+                expected_token,
+            ) {
+                (Some(current), Some(expected)) => current == expected,
+                _ => false,
+            };
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -320,6 +374,7 @@ mod tests {
             heartbeat_timeout_ms: 800,
             max_heartbeat_failures: 3,
             stale_after_ms: 15_000,
+            session_recovery_ms: 20_000,
         };
         let settings = ReliabilitySettings::from_config(Some(&config)).unwrap();
         assert_eq!(settings.connect_timeout, Duration::from_millis(1_000));

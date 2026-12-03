@@ -1,8 +1,10 @@
 use std::ptr::NonNull;
 
 use open62541_sys::{
-    UA_Client, UA_Client_delete, UA_Client_disconnect, UA_Client_getConfig, UA_Client_getState,
-    UA_Client_new, UA_Client_newWithConfig,
+    UA_ByteString, UA_ByteString_clear, UA_Client, UA_Client_delete, UA_Client_disconnect,
+    UA_Client_getConfig, UA_Client_getSessionAuthenticationToken, UA_Client_getState,
+    UA_Client_new, UA_Client_newWithConfig, UA_NodeId, UA_NodeId_clear, UA_NodeId_print, UA_String,
+    UA_String_clear,
 };
 
 use crate::{ClientContext, DataType as _, Error, ua};
@@ -95,6 +97,43 @@ impl Client {
             channel_state,
             session_state,
             connect_status,
+        }
+    }
+
+    /// 会话认证 token 的指纹（服务端每次 CreateSession 生成新 token）。
+    ///
+    /// 通道断开后会话可能被 open62541 自动重激活（token 不变），也可能因服务端
+    /// 重启而新建会话（token 变化）。调用方据此区分「复用原会话」和「换会话」。
+    pub(crate) fn session_token_fingerprint(&self) -> Option<String> {
+        unsafe {
+            let mut token = std::mem::MaybeUninit::<UA_NodeId>::zeroed();
+            let mut nonce = std::mem::MaybeUninit::<UA_ByteString>::zeroed();
+            let status = UA_Client_getSessionAuthenticationToken(
+                // SAFETY: `UA_Client_getSessionAuthenticationToken` locks internally.
+                self.as_ptr().cast_mut(),
+                token.as_mut_ptr(),
+                nonce.as_mut_ptr(),
+            );
+            if !crate::ua::StatusCode::from_raw(status).is_good() {
+                return None;
+            }
+            let mut token = token.assume_init();
+            let mut nonce = nonce.assume_init();
+
+            let printed = std::mem::MaybeUninit::<UA_String>::zeroed();
+            let mut printed = printed.assume_init();
+            let printed_status = UA_NodeId_print(&token, &mut printed);
+            let fingerprint = if crate::ua::StatusCode::from_raw(printed_status).is_good() {
+                let bytes = std::slice::from_raw_parts(printed.data, printed.length);
+                Some(String::from_utf8_lossy(bytes).into_owned())
+            } else {
+                None
+            };
+
+            UA_String_clear(&mut printed);
+            UA_ByteString_clear(&mut nonce);
+            UA_NodeId_clear(&mut token);
+            fingerprint
         }
     }
 

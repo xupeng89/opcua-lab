@@ -98,6 +98,7 @@ const FAST_RELIABILITY: ReliabilitySettings = ReliabilitySettings {
     heartbeat_timeout: Duration::from_millis(100),
     max_heartbeat_failures: 2,
     stale_after: comm_core::FreshnessPolicy::DEFAULT,
+    session_recovery: std::time::Duration::from_secs(5),
 };
 
 /// 只监听不回应：TCP 能连上，但 OPC UA 请求永远等不到响应。
@@ -609,6 +610,14 @@ async fn long_disconnection_backs_off_then_recovers() -> Result<()> {
 
             first.kill().context("停止 opcua-server 失败")?;
             first.wait().context("等待 opcua-server 退出失败")?;
+
+            // 心跳判死后先进入原地恢复窗口（Recovering），窗口失败才走退避重连。
+            wait_event(
+                &mut rx,
+                |event| matches!(event, ConnectionEvent::Recovering { .. }),
+                "进入恢复窗口",
+            )
+            .await?;
 
             let mut delays = Vec::new();
             for attempt in 1..=3 {

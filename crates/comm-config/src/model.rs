@@ -445,10 +445,18 @@ pub struct ReliabilityConfig {
     /// 陈旧判定时效：超过该时长没有新值即降级为 Uncertain；缺省 10s。
     #[serde(default = "default_stale_after_ms")]
     pub stale_after_ms: u64,
+    /// 心跳判定断线后，给底层自动重连与会话重激活的宽限；超时才重建会话。
+    /// 缺省 30s：宽限期内订阅与监控项保持不动，避免重新订阅造成的数据空窗。
+    #[serde(default = "default_session_recovery_ms")]
+    pub session_recovery_ms: u64,
 }
 
 fn default_stale_after_ms() -> u64 {
     10_000
+}
+
+fn default_session_recovery_ms() -> u64 {
+    5_000
 }
 
 fn default_connect_timeout_ms() -> u64 {

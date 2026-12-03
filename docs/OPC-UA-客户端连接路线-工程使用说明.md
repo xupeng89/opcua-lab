@@ -225,7 +225,7 @@ let client = connect_checked(endpoint, settings.connect_timeout, &security).awai
 
 - 建连超时：`[connections.opcua.reliability] connect_timeout_ms`（缺省 5000）。
 - 身份：`security.username` / `password`（单用户）或 `security.users`（服务端多用户 + 角色）。
-- **保活是自己做的**：`client/run.rs` 的 `heartbeat_loop` 周期读 Server 标准节点 **`i=2255`（NamespaceArray）**，连续失败达到 `max_heartbeat_failures`（缺省 2）就判定会话丢失。
+- **保活是自己做的**：`client/run.rs` 周期读 Server 标准节点 **`i=2255`（NamespaceArray）**，连续失败达到 `max_heartbeat_failures`（缺省 2）先降级并进入恢复窗口，超过 `session_recovery_ms`（缺省 5s）仍未恢复才判定会话丢失。
 
 为什么用心跳而不是等订阅报错：订阅在链路半开（TCP 还在、对端已死）时**不会报错**，只会停止推送。只靠"没数据"判断断线，延迟不可控。这也是步骤七的伏笔。
 
@@ -332,8 +332,9 @@ stateDiagram-v2
     Backoff --> Stopped: Ctrl-C
 ```
 
-- 活性判据：`heartbeat_loop` 读 `i=2255`，连续 `max_heartbeat_failures` 次失败 → 判定会话丢失。**不依赖业务数据到达**。
+- 活性判据：心跳读 `i=2255`，连续 `max_heartbeat_failures` 次失败 → 进入恢复窗口。**不依赖业务数据到达**。
 - 退避：`RetryPolicy` 指数退避，`initial_delay` 1 s、`multiplier` 2、`max_delay` 30 s，封顶避免雪崩式重连。
+- 状态事件：进入恢复窗口发 `Recovering`（数据仍标 Bad）；窗口失败发 `Disconnected` 并退避；恢复成功补发 `Connected`。
 - 事件：`run_managed_connection` 对外发 `ConnectionEvent`，TUI 与上层据此更新状态显示。
 - **配置错误不重连**：配置里的点位在服务端找不到时返回 `SessionOutcome::Fatal`，直接结束而不是无限重试——重连解决不了"点表配错"。
 
@@ -345,11 +346,12 @@ stateDiagram-v2
 | `probe_timeout_ms` | 4000 | 连接后探测（读 2255）的超时 |
 | `heartbeat_interval_ms` | 3000 | 心跳周期 |
 | `heartbeat_timeout_ms` | 2000 | 单次心跳的超时 |
-| `max_heartbeat_failures` | 2 | 连续失败多少次判定会话丢失 |
+| `max_heartbeat_failures` | 2 | 连续失败多少次进入恢复窗口 |
+| `session_recovery_ms` | 5000 | 恢复窗口：等底层重连并重激活原会话 |
 
-按默认值算，从链路坏掉到判定断线最多约 3 s × 2 次 + 2 s 超时 ≈ 8 s，之后才进入退避重连。
+按默认值算，从链路坏掉到进入恢复窗口最多约 3 s × 2 次 + 2 s 超时 ≈ 8 s。窗口内客户端对象不销毁：open62541 自己重连后发 `ActivateSession` 复用原会话，服务端订阅与本地监控项都保留，链路恢复后不会出现重新订阅的数据空窗。窗口到期仍未恢复才退避重建。
 
-一个容易忽略的细节：**重连成功后必须重新建订阅、重新建映射**，因为 `SessionId` 和 `SubscriptionId` 都已作废。`run_connected_session` 每轮重连都完整执行一次 `initialize_session`（解析命名空间 → 浏览 → 建映射 → 建订阅），就是为了避免旧 ID 泄漏到新会话。
+一个容易忽略的细节：**会话真的失效后必须重新建订阅、重新建映射**，因为 `SessionId`、`SubscriptionId` 和命名空间索引都可能作废。`run_connected_session` 只在恢复窗口失败后才完整执行一次 `initialize_session`（解析命名空间 → 浏览 → 建映射 → 建订阅），避免旧 ID 泄漏到新会话；窗口内恢复则沿用原会话，不重建。
 
 ---
 
@@ -375,7 +377,7 @@ sequenceDiagram
     C->>S: CreateSubscription
     C->>S: CreateMonitoredItems（NodeId 数组）
     S-->>C: Publish（按 publishing_interval 持续推送）
-    Note over C: 步骤七：心跳读 2255，连续失败 → 退避重连
+    Note over C: 步骤七：心跳读 2255，连续失败 → 恢复窗口（会话重激活）→ 失败再退避重连
 ```
 
 ---

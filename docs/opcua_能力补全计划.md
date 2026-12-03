@@ -187,7 +187,7 @@
 
 | 项 | 说明 | 触发条件 |
 | --- | --- | --- |
-| TransferSubscriptions | 客户端重连不丢订阅，需会话恢复 | 有长稳/无中断要求时 |
+| TransferSubscriptions | 协议层已通（同用户转移 + `availableSequenceNumbers`）；本端恢复已改用会话重激活，不再依赖本端挂载 | 有跨会话转移需求时 |
 | GDS | 证书颁发、信任列表更新 | 对外多客户交付时 |
 | ECC 安全策略 | 需换 OpenSSL 后端，影响打包 | 客户强制 ECC 时 |
 | 运行时 NodeManagement | 在线增删点位，替代重建式热重载 | 点位频繁变更场景 |

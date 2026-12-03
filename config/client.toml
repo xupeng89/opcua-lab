@@ -40,6 +40,8 @@ probe_timeout_ms = 4000
 heartbeat_interval_ms = 3000
 heartbeat_timeout_ms = 2000
 max_heartbeat_failures = 2
+# 心跳判死后保留客户端等它重连+重激活原会话的宽限；超时才重建订阅。
+session_recovery_ms = 5000
 
 # 端点发现与选择（可选；缺省关闭）：连接前先 GetEndpoints，按安全策略/模式挑端点。
 # 这里的安全覆盖项与下面的 security 段一致时，选中的就是本机实际使用的端点。

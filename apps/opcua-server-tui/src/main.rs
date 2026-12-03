@@ -216,6 +216,16 @@ fn apply_peer_event(summaries: &Mutex<Vec<ServerSummary>>, event: ConnectionEven
                 summary.status = format!("Disconnected: {reason} (retry in {retry_in:?})");
             }
         }
+        ConnectionEvent::Recovering { connection_id } => {
+            if let Some(summary) = summaries
+                .iter_mut()
+                .find(|summary| summary.id == connection_id)
+            {
+                summary.connected = false;
+                summary.sessions = None;
+                summary.status = "Recovering…".into();
+            }
+        }
         ConnectionEvent::PointUpdate { .. } => {}
     }
 }

@@ -44,6 +44,10 @@ pub enum ConnectionEvent {
         reason: String,
         retry_in: Duration,
     },
+    /// 心跳判死但客户端保留，正在原地等待重连与会话重激活。
+    Recovering {
+        connection_id: String,
+    },
     PointUpdate {
         connection_id: String,
         update: PointUpdate,
@@ -185,6 +189,8 @@ async fn session(
 ) -> Result<()> {
     let settings = connection.reliability;
     let ns = resolve_namespace(client, &connection.namespace_uri).await?;
+    // 断线前记下会话 token；恢复时 token 变了就是服务端新建了会话，旧订阅作废。
+    let session_token = client.session_token_fingerprint();
     let discovered = browse_objects(client, ns).await?;
     let mut points: Vec<(String, ua::NodeId)> = discovered.into_iter().collect();
     points.sort_by(|a, b| a.0.cmp(&b.0));
@@ -265,8 +271,42 @@ async fn session(
                 }
 
                 if failures >= settings.max_heartbeat_failures {
+                    // 通道抖动很常见：先不销毁客户端，给 open62541 重连 + 会话重激活
+                    // 留一个宽限窗口。成功的话订阅和监控项原样继续，不产生重新订阅空窗。
                     emit_unavailable(tx, &connection.id, &points);
-                    return Err(anyhow::anyhow!("心跳连续失败 {failures} 次"));
+                    // 立即告知上层「不再可信」，但保留客户端等它自己重连；
+                    // 恢复成功会补发 Connected，失败则由外层重连再发 Disconnected。
+                    if !emit(
+                        tx,
+                        ConnectionEvent::Recovering {
+                            connection_id: connection.id.clone(),
+                        },
+                    ) {
+                        return Ok(());
+                    }
+                    if crate::reliability::wait_for_reconnection(
+                        client,
+                        settings,
+                        session_token.as_deref(),
+                    )
+                    .await
+                    {
+                        failures = 0;
+                        state.probe_succeeded();
+                        if !emit(
+                            tx,
+                            ConnectionEvent::Connected {
+                                connection_id: connection.id.clone(),
+                            },
+                        ) {
+                            return Ok(());
+                        }
+                        continue;
+                    }
+                    return Err(anyhow::anyhow!(
+                        "心跳连续失败 {failures} 次，会话在 {:?} 内未恢复",
+                        settings.session_recovery
+                    ));
                 }
 
                 emit_session_count(client, &session_node, &connection.id, settings, tx).await;

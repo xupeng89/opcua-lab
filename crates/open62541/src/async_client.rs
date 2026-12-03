@@ -96,6 +96,12 @@ impl AsyncClient {
         self.client.state()
     }
 
+    /// 会话认证 token 指纹；用于区分「重激活原会话」和「服务端重启后新建会话」。
+    #[must_use]
+    pub fn session_token_fingerprint(&self) -> Option<String> {
+        self.client.session_token_fingerprint()
+    }
+
     /// Disconnects from endpoint.
     ///
     /// This consumes the client and handles the graceful shutdown of the connection. This should be

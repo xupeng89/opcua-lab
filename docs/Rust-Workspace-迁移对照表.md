@@ -17,7 +17,7 @@
 | `common::conversion` 统一 | ✅ 已完成 | `common/conversion.rs`（112 行） |
 | `client::discovery`（GetEndpoints） | ✅ 已完成 | `crates/comm-opcua/src/client/discovery.rs` |
 | LDS 发现（`FindServers` / `FindServersOnNetwork` / `RegisterServer`） | ✅ 已完成（直调 `open62541-sys`） | `crates/comm-opcua/src/lds.rs` |
-| 订阅恢复（`TransferSubscriptions`） | ⚠️ 协议层已通，自动接管未做 | `authorization.rs::allow_transfer_subscription` + `client/subscription.rs::transfer_subscriptions`；`client/run.rs` 重连仍重建订阅 |
+| 订阅恢复 | ✅ 已完成（会话重激活） | 心跳失败先进入 `session_recovery_ms` 恢复窗口，客户端对象不销毁，open62541 重连后 `ActivateSession` 复用原会话，订阅不重建；`TransferSubscriptions` 协议层保留但不需要用于本端恢复 |
 | `comm-mqtt` 接入 workspace | ✅ 已完成 | `crates/comm-mqtt/`：topic/payload/config/bridge + 4 个端到端测试，见 `docs/MQTT-桥接.md` |
 | 跨协议 Point Registry / Router | ❌ 未做 | — |
 | 删除 `client_api` 兼容层 | ⏸ 暂留 | 14 行纯 re-export |
@@ -106,7 +106,6 @@
 | 缺口 | 现状 | 影响 | 优先级 |
 | --- | --- | --- | --- |
 | LDS 依赖现成 DiscoveryServer | `lds.rs` 已实现 `FindServers` / `FindServersOnNetwork` 查询与 `RegisterServer` 周期注册，但没有内置 LDS 服务端 | 现场需要一台 LDS 才能走目录发现；可用局域网扫描 / mDNS 兜底 | P2 |
-| 订阅恢复（本端挂载） | 服务端已允许同用户转移、客户端已能发 `TransferSubscriptions` 并拿回 `availableSequenceNumbers`；但 open62541 的 `UA_Client_Subscription` 只在内部头文件，安全封装没有「按已有 id 挂载本地订阅」入口 | 协议层可转移，本端仍收不到该订阅的通知，重连路径只能重建 | P1（需扩展 vendored fork） |
 | 跨协议 Point Registry | 只有 OPC UA 侧的 `NodeMapping` | 多协议统一映射无公共层 | P2 |
 | 删除 `client_api` 兼容层 | 仍保留 re-export | 两套入口并存，新人易用旧路径 | P3 |
 | 诊断聚合 | `diagnostics.rs` 已模块化，指标口径与审计日志仍在各处 | 诊断口径分散 | P3 |
@@ -119,7 +118,9 @@
 4. **`comm-tui::runtime`（461 行）不下沉到 `comm-opcua`**：它是 UI 编排（连接/订阅/重连/读写的界面状态），不属于协议层。
 5. **外部写入 → 设备回写走 `comm-core::WriteBackQueue`**：UA/MQTT 只负责把写入落到 `PointStore`，成功后再入队；由设备侧数据源（目前是 `ModbusSource`）自己 drain、编码、下发。这样协议层不反向依赖 `comm-modbus`，也避免「采集值与外部写入分不清、自己写自己」。队列有界（256，满丢最旧）且只在 `run_server_with_source` 创建一次，热重载不打断。
 
-6. **`crates/open62541`（vendored fork）不作为 workspace 成员**：它只通过根 `Cargo.toml` 的 `[patch.crates-io]` 进入依赖图，用来修正 0.12.1 的事件回调签名（open62541 1.4 传 `UA_KeyValueMap`，旧版按 `UA_Variant` 数组解析会崩）。不纳入成员的原因是：它的 `Cargo.toml` 由上游发布流程生成（`autotests/autoexamples=false`），纳入后 `cargo fmt --all` 与 `clippy -D warnings` 会去检查上游代码，而它的测试也不属于本项目。根清单已用 `exclude = ["crates/open62541"]` 固化这一决定；它的编译仍被任何 workspace 构建覆盖，需要单独类型检查时用 `cargo check --manifest-path crates/open62541/Cargo.toml`（会生成自己的 `Cargo.lock`，不要提交）。
+6. **订阅恢复走会话重激活，不依赖 `TransferSubscriptions` 本端挂载**：open62541 的 `UA_Client_Subscription` 只在 C 内部头文件，Rust 封装无法「按已有 id 挂载本地订阅」；但通道断开时 open62541 会把会话状态退回 `CREATED`，重连后发 `ActivateSession` 复用原会话，服务端订阅与本地监控项都保留。因此心跳失败只进入 `session_recovery_ms` 恢复窗口、不销毁客户端；窗口失败才重建。回归测试 `subscription_survives_transport_cut_without_resubscribe` 用 TCP 中继断链 1.5s 验证通知继续到达。`TransferSubscriptions` 保留为协议能力，不再作为恢复路径。
+
+7. **`crates/open62541`（vendored fork）不作为 workspace 成员**：它只通过根 `Cargo.toml` 的 `[patch.crates-io]` 进入依赖图，用来修正 0.12.1 的事件回调签名（open62541 1.4 传 `UA_KeyValueMap`，旧版按 `UA_Variant` 数组解析会崩）。不纳入成员的原因是：它的 `Cargo.toml` 由上游发布流程生成（`autotests/autoexamples=false`），纳入后 `cargo fmt --all` 与 `clippy -D warnings` 会去检查上游代码，而它的测试也不属于本项目。根清单已用 `exclude = ["crates/open62541"]` 固化这一决定；它的编译仍被任何 workspace 构建覆盖，需要单独类型检查时用 `cargo check --manifest-path crates/open62541/Cargo.toml`（会生成自己的 `Cargo.lock`，不要提交）。
 
 ## 五、明确不做
 

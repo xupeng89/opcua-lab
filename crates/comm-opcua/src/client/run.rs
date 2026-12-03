@@ -134,6 +134,9 @@ async fn run_connected_session(
                 }
             };
 
+            // 断线前记下会话 token；恢复时 token 变了就是服务端新建了会话，旧订阅作废。
+            let session_token = client.session_token_fingerprint();
+
             let (tx, mut rx) = mpsc::unbounded_channel::<PointUpdate>();
             let mut session = SubscriptionSession::start_mapped(
                 client, &node_ids, &mapper, &mapping, tx, options,
@@ -144,24 +147,54 @@ async fn run_connected_session(
             let drain_updates = async move { while rx.recv().await.is_some() {} };
             tokio::pin!(drain_updates);
 
-            let heartbeat = heartbeat_loop(client, settings);
-            tokio::pin!(heartbeat);
+            let mut heartbeat = tokio::time::interval(settings.heartbeat_interval);
+            // interval 首次 tick 立即就绪，跳过这个合成 tick。
+            heartbeat.tick().await;
+            let mut failures = 0u32;
 
-            // select 的每个分支都是会话终态，无需循环：
-            // 监控项异常结束、通道关闭、心跳失败 → 返回 Err 触发重连；Ctrl-C → 停止。
-            tokio::select! {
-                ended = session.join_next() => {
-                    anyhow::bail!("监控项任务提前结束: {ended:?}");
-                }
-                _ = &mut drain_updates => {
-                    anyhow::bail!("订阅事件通道已关闭");
-                }
-                _ = &mut heartbeat => {
-                    anyhow::bail!("心跳连续失败，会话结束");
-                }
-                result = tokio::signal::ctrl_c() => {
-                    result?;
-                    Ok(SessionOutcome::Stopped)
+            // 心跳失败不立刻销毁客户端：open62541 会自己重连并重激活原会话，
+            // 订阅与监控项保持不动。只有宽限期内恢复失败才返回 Err 走重建。
+            loop {
+                tokio::select! {
+                    ended = session.join_next() => {
+                        anyhow::bail!("监控项任务提前结束: {ended:?}");
+                    }
+                    _ = &mut drain_updates => {
+                        anyhow::bail!("订阅事件通道已关闭");
+                    }
+                    _ = heartbeat.tick() => {
+                        let probe = tokio::time::timeout(
+                            settings.heartbeat_timeout,
+                            client.read_value(&ua::NodeId::numeric(0, 2255)),
+                        )
+                        .await;
+                        if probe.is_ok_and(|result| result.is_ok()) {
+                            failures = 0;
+                            continue;
+                        }
+
+                        failures = failures.saturating_add(1);
+                        if failures >= settings.max_heartbeat_failures {
+                            if crate::reliability::wait_for_reconnection(
+                                client,
+                                settings,
+                                session_token.as_deref(),
+                            )
+                            .await
+                            {
+                                failures = 0;
+                                continue;
+                            }
+                            anyhow::bail!(
+                                "心跳连续失败，会话在 {:?} 内未恢复",
+                                settings.session_recovery
+                            );
+                        }
+                    }
+                    result = tokio::signal::ctrl_c() => {
+                        result?;
+                        return Ok(SessionOutcome::Stopped);
+                    }
                 }
             }
         })
@@ -224,34 +257,4 @@ async fn initialize_session(
         mapping,
         node_ids,
     }))
-}
-
-/// 周期读取 Server 标准节点 NamespaceArray（ns=0;i=2255）探测连接。
-/// 连续失败达到阈值后返回，由调用方判定会话丢失。
-async fn heartbeat_loop(client: &AsyncClient, settings: ReliabilitySettings) {
-    let heartbeat_node = ua::NodeId::numeric(0, 2255);
-    let mut interval = tokio::time::interval(settings.heartbeat_interval);
-    // interval 首次 tick 立即就绪，跳过这个合成 tick。
-    interval.tick().await;
-
-    let mut failures = 0u32;
-
-    loop {
-        interval.tick().await;
-
-        let probe = tokio::time::timeout(
-            settings.heartbeat_timeout,
-            client.read_value(&heartbeat_node),
-        )
-        .await;
-
-        if probe.is_ok_and(|result| result.is_ok()) {
-            failures = 0;
-        } else {
-            failures = failures.saturating_add(1);
-            if failures >= settings.max_heartbeat_failures {
-                return;
-            }
-        }
-    }
 }
