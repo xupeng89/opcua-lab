@@ -16,6 +16,7 @@ pub mod attributes;
 pub mod browse;
 pub mod call;
 pub mod connection;
+pub mod diagnostics;
 pub mod discovery;
 pub mod events;
 pub mod history;
@@ -38,6 +39,7 @@ pub use call::{
     call_method_with_default_timeout, parse_method_arguments, read_method_arguments,
 };
 pub use connection::{connect_checked, connect_sync, connect_with_discovery, resolve_namespace};
+pub use diagnostics::{ServerMetrics, read_server_metrics};
 pub use discovery::{
     EndpointInfo, EndpointPreference, ResolvedEndpoint, discover_endpoints, resolve_endpoint,
     select_endpoint,

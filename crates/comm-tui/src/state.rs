@@ -1,5 +1,5 @@
 use comm_core::{DataFreshness, FreshnessPolicy, PointQuality};
-use comm_opcua::client::{EventNotification, MethodArgument, SubscriptionSnapshot};
+use comm_opcua::client::{EventNotification, MethodArgument, ServerMetrics, SubscriptionSnapshot};
 use open62541::ua;
 use std::{
     collections::{BTreeSet, HashMap, HashSet, VecDeque},
@@ -198,16 +198,6 @@ pub struct LiveValue {
     pub updated_at: Instant,
     /// 服务端数据源时间戳（采集侧写入时刻）；读取/本地更新缺失时为 None。
     pub source_time: Option<SystemTime>,
-}
-
-/// 服务端通过诊断对象暴露的内部指标；外部 Server 未暴露时为 None。
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ServerMetrics {
-    pub uptime_seconds: u64,
-    pub points: u64,
-    pub simulation_updates: u64,
-    pub external_writes: u64,
-    pub write_rejects: u64,
 }
 
 /// 超过该时长没有新数据即视为 Stale（订阅周期 1s、心跳 6–8s 判断线，10s 覆盖两者）。

@@ -1,5 +1,6 @@
-use crate::state::{App, Entry, EventPaneTab, InputMode, ServerMetrics};
+use crate::state::{App, Entry, EventPaneTab, InputMode};
 use comm_core::PointQuality;
+use comm_opcua::client::ServerMetrics;
 use ratatui::{
     prelude::*,
     widgets::{
@@ -862,8 +863,9 @@ mod tests {
     use super::{
         draw, live_point_indices, metrics, server_metrics_line, summary_style, visible_window,
     };
-    use crate::state::{App, Entry, InputMode, LiveValue, STALE_AFTER, ServerMetrics};
+    use crate::state::{App, Entry, InputMode, LiveValue, STALE_AFTER};
     use comm_core::PointQuality;
+    use comm_opcua::client::ServerMetrics;
     use open62541::ua;
     use ratatui::{Terminal, backend::TestBackend, style::Color};
     use std::time::Instant;

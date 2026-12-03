@@ -1,9 +1,6 @@
 use crate::{
     input::{Command, handle_key},
-    state::{
-        App, BrowseRoot, Device, DeviceSource, Entry, InputMode, LiveValue, PendingCall,
-        ServerMetrics,
-    },
+    state::{App, BrowseRoot, Device, DeviceSource, Entry, InputMode, LiveValue, PendingCall},
     terminal::TerminalGuard,
     tree::flatten,
     view::draw,
@@ -11,13 +8,12 @@ use crate::{
 use anyhow::Result;
 use comm_core::PointQuality;
 use comm_opcua::{
-    DiscoveryConfig, DiscoveryScanConfig, EXTERNAL_WRITES_NODE_ID, POINT_COUNT_NODE_ID,
-    SIMULATION_UPDATES_NODE_ID, UPTIME_NODE_ID, WRITE_REJECTS_NODE_ID,
+    DiscoveryConfig, DiscoveryScanConfig,
     client::{
         DEFAULT_CALL_TIMEOUT, EventOptions, EventSession, MAX_BROWSE_DEPTH, MethodCallError,
         PointUpdate, ScanReport, SubscriptionOptions, SubscriptionSession, browse_objects,
         browse_tree, call_method, connect_with_discovery, data_type_name, discover_event_sources,
-        read_method_arguments, read_typed_value, read_values, resolve_namespace, scan_lan,
+        read_method_arguments, read_server_metrics, read_typed_value, resolve_namespace, scan_lan,
         scan_target_cidr, unavailable_updates, write_typed_value,
     },
     common::conversion::variant_to_string,
@@ -125,44 +121,6 @@ async fn connect(
         .map(|(name, node_id)| (node_id.clone(), name.clone()))
         .collect();
     Ok((points, ns))
-}
-
-/// 读取本仓库 Server 暴露的诊断指标；外部 Server 缺少任一节点时返回 None。
-async fn read_server_metrics(
-    client: &AsyncClient,
-    ns: u16,
-    timeout_duration: Duration,
-) -> Option<ServerMetrics> {
-    let nodes = [
-        UPTIME_NODE_ID,
-        POINT_COUNT_NODE_ID,
-        SIMULATION_UPDATES_NODE_ID,
-        EXTERNAL_WRITES_NODE_ID,
-        WRITE_REJECTS_NODE_ID,
-    ]
-    .map(|id| ua::NodeId::string(ns, id));
-    let values = tokio::time::timeout(timeout_duration, read_values(client, &nodes))
-        .await
-        .ok()?
-        .ok()?
-        .iter()
-        .map(|item| item.value.as_deref()?.parse().ok())
-        .collect::<Option<Vec<u64>>>()?;
-    let [
-        uptime_seconds,
-        points,
-        simulation_updates,
-        external_writes,
-        write_rejects,
-    ] = <[u64; 5]>::try_from(values).ok()?;
-
-    Some(ServerMetrics {
-        uptime_seconds,
-        points,
-        simulation_updates,
-        external_writes,
-        write_rejects,
-    })
 }
 
 /// 读取本仓库 Server 暴露的会话数节点；外部 Server 没有该节点时返回 None。

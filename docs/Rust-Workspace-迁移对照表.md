@@ -20,6 +20,7 @@
 | 内置 LDS 服务端 | ✅ 已完成（`applicationType = DiscoveryServer` 的独立实例，可自动注册） | `crates/comm-opcua/src/server/lds_server.rs` |
 | 订阅恢复 | ✅ 已完成（会话重激活） | 心跳失败先进入 `session_recovery_ms` 恢复窗口，客户端对象不销毁，open62541 重连后 `ActivateSession` 复用原会话，订阅不重建；`TransferSubscriptions` 协议层保留但不需要用于本端恢复 |
 | `comm-mqtt` 接入 workspace | ✅ 已完成 | `crates/comm-mqtt/`：topic/payload/config/bridge + 4 个端到端测试，见 `docs/MQTT-桥接.md` |
+| 诊断指标读取聚合 | ✅ 已完成 | `comm-opcua/src/client/diagnostics.rs`：`ServerMetrics` + `read_server_metrics` |
 | 跨协议 Point Registry | ⏳ 基座已完成 | `comm-core/src/identity/registry.rs`；元数据、当前值、持久化未纳入 |
 | 跨协议 Communication Router | ❌ 未做 | — |
 | 删除 `client_api` 兼容层 | ✅ 已完成 | 调用方统一走 `comm_opcua::client` |
@@ -103,11 +104,13 @@
 
 `variant_to_string`、`parse_write_variant`、`data_type_name`、`status_to_quality` 从原 `client_api` 与 server 侧的双份实现收敛到 `common::conversion`，两端语义不再漂移。
 
+### 9. 诊断指标读取聚合
+
+五项内部指标（uptime / 点位数量 / 仿真更新 / 外部写入 / 写入拒绝）的 NodeId、批量读取与类型解析统一收口到 `client/diagnostics.rs`。TUI 不再维护第二套字段定义与解析逻辑；`metrics.rs` 端到端测试额外用 `read_server_metrics` 校验五项口径。审计日志仍是独立文本输出，未并入指标快照。
+
 ## 三、剩余缺口
 
-| 缺口 | 现状 | 影响 | 优先级 |
-| --- | --- | --- | --- |
-| 诊断聚合 | `diagnostics.rs` 已模块化，指标口径与审计日志仍在各处 | 诊断口径分散 | P3 |
+迁移层面的已知缺口已清零。跨协议 `Communication Router` 与 Point Registry 的元数据/持久化属于后续架构演进，单独在总览中标记，不再计入迁移缺口。
 
 ## 四、保留的几处设计决策
 

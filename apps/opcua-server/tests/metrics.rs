@@ -6,7 +6,9 @@ use anyhow::{Context, Result, ensure};
 use comm_opcua::{
     EXTERNAL_WRITES_NODE_ID, POINT_COUNT_NODE_ID, SIMULATION_UPDATES_NODE_ID, UPTIME_NODE_ID,
     WRITE_REJECTS_NODE_ID,
-    client::{browse_objects, read_typed_value, resolve_namespace, write_typed_value},
+    client::{
+        browse_objects, read_server_metrics, read_typed_value, resolve_namespace, write_typed_value,
+    },
 };
 use common::{TempConfig, free_port, server_toml, spawn_server, wait_connectable};
 use open62541::{AsyncClient, ua};
@@ -92,6 +94,20 @@ async fn diagnostics_expose_internal_metrics_without_polluting_points() -> Resul
     let rejects = ua::NodeId::string(ns, WRITE_REJECTS_NODE_ID);
     wait_until(&client, &writes, |value| value >= 1).await?;
     wait_until(&client, &rejects, |value| value >= 1).await?;
+
+    // 统一口径一次读全五项：外部调用方不再自己拼 NodeId 与解析。
+    let metrics = read_server_metrics(&client, ns, Duration::from_secs(2))
+        .await
+        .context("诊断指标聚合读取失败")?;
+    ensure!(
+        metrics.points == 1,
+        "点位数量应为 1，实际 {}",
+        metrics.points
+    );
+    ensure!(metrics.uptime_seconds >= 1, "uptime 应至少 1s");
+    ensure!(metrics.simulation_updates > 0, "仿真更新数应大于 0");
+    ensure!(metrics.external_writes >= 1, "外部写入数应至少 1");
+    ensure!(metrics.write_rejects >= 1, "写入拒绝数应至少 1");
 
     let _ = server.kill();
     Ok(())

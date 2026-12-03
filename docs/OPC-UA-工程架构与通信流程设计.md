@@ -537,7 +537,7 @@ flowchart TB
 | reliability | 状态机、心跳、退避重连（`managed.rs` + `client/run.rs`） | 重连期间的写入队列策略 |
 | Communication Router | **未实现** | 多协议统一数据路由 |
 | Point Registry | 映射表基座已下沉到 `comm-core::PointRegistry` | 元数据/当前值/持久化、跨协议接线 |
-| Diagnostics | `server/diagnostics.rs`（6 个指标节点） | 口径聚合、与审计日志统一 |
+| Diagnostics | `server/diagnostics.rs`（5 个指标节点）+ `client/diagnostics.rs` 统一读取口径 | 审计日志仍为文本，未并入指标快照 |
 
 **四个概念不能混为一谈**
 
