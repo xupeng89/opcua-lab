@@ -1,7 +1,7 @@
 # OPC UA 能力补全计划（v2）
 
-> 状态：执行中（P0、P1、P2 完成；P2 事件流、severity 过滤与重连恢复已验收）
-> 进度：P0-1、P0-2、P0-3、P0-4、P0-5、P0-6、P0-7 已完成；P1 服务端方法注册、客户端调用与 TUI 入口均已完成；P2 配置校验、服务端事件源、客户端事件订阅与端到端测试已完成，TUI 面板、队列与真实事件回调已验证；severity 下限过滤与重连恢复已覆盖测试
+> 状态：执行中（P0、P1、P2 完成；P2 事件流、severity 过滤、重连恢复与内置 LDS 服务端已验收）
+> 进度：P0-1、P0-2、P0-3、P0-4、P0-5、P0-6、P0-7 已完成；P1 服务端方法注册、客户端调用与 TUI 入口均已完成；P2 配置校验、服务端事件源、客户端事件订阅与端到端测试已完成，TUI 面板、队列与真实事件回调已验证；severity 下限过滤、重连恢复与内置 LDS 服务端（自注册）已覆盖测试
 > 验证：`cargo test --workspace` 全绿、clippy 干净；死区集成测试通过（0.5 变化被抑制、1.5 变化上报）；TUI pty 实测 Details 显示 `Source: 8.0s ago`，Methods 调用 `SetValveOpening(75)` 返回 75；事件端到端测试通过（上升沿触发、持续越限不重复、回落再触发）
 > 依据：`docs/成熟度与演进路线.md` + 2026-12-01 对 `crates/comm-opcua`、open62541 源码与绑定 API 的逐项核对
 > v2 修订：按评审意见拆分 P0、补死区语义、安全迁移清单、Methods 契约、事件队列策略、History 线程约束
@@ -10,7 +10,7 @@
 
 当前项目是 **“OPC UA 数据访问（DA）子集”的完整实现**，不是全服务集实现：
 
-- 已通：SecureChannel / Session / Read / Write / Browse / Subscription / GetEndpoints / LDS / mDNS / 重连 / 点位 ACL / 审计
+- 已通：SecureChannel / Session / Read / Write / Browse / Subscription / GetEndpoints / LDS（客户端发现 + 内置 DiscoveryServer 服务端）/ mDNS / 重连 / 点位 ACL / 审计
 - 未通：Methods、Events、History、PubSub、运行时 NodeManagement、复杂类型、TransferSubscriptions、GDS
 - 半通：类型系统（Struct 摊平为 Object）、订阅过滤（无 deadband）、View（open62541 不支持 viewId 过滤）、安全（无 ECC / X509 用户令牌）
 

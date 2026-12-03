@@ -135,6 +135,7 @@ fn start_server_inner(
         security: None,
         discovery: None,
         events: None,
+        lds_server: None,
     };
     let write_stats = Arc::new(WriteStats::default());
     let history = Arc::new(HistoryStore::new(DEFAULT_HISTORY_CAPACITY));

@@ -35,7 +35,7 @@ impl OpcuaConnections {
         for warning in crate::validator::config_warnings(app, role) {
             eprintln!("[config] 警告: {warning}");
         }
-        Self {
+        let mut view = Self {
             role,
             connections: app
                 .enabled_opcua_connections(role)
@@ -44,6 +44,45 @@ impl OpcuaConnections {
                     opcua: opcua.clone(),
                 })
                 .collect(),
+        };
+
+        // 服务端启用内置 LDS 时，自动注册必须跟着每一代配置重建，
+        // 否则 server.toml 热重载后注册线程会悄悄消失。
+        if role == OpcuaRole::Server {
+            let builtin = view.connections.iter().find_map(|connection| {
+                connection
+                    .opcua
+                    .lds_server
+                    .as_ref()
+                    .filter(|lds| lds.enabled)
+                    .map(|lds| format!("opc.tcp://127.0.0.1:{}", lds.port()))
+            });
+            if let Some(url) = builtin {
+                view.use_builtin_lds(&url);
+            }
+        }
+        view
+    }
+
+    /// 内置 LDS 启动后，为没有显式配置 LDS 的 Server 连接补上自动注册。
+    ///
+    /// 显式配置了 `discovery.lds`（含禁用）的连接保持原样，避免覆盖现场指定
+    /// 的外部 LDS；只补齐「完全没配」的连接，让单机启动即有发现能力。
+    pub fn use_builtin_lds(&mut self, url: &str) {
+        for connection in &mut self.connections {
+            let discovery = connection
+                .opcua
+                .discovery
+                .get_or_insert_with(Default::default);
+            // 只要显式写了 discovery.lds（即使 enabled = false），就视为现场选择，不再注入。
+            let configured = discovery.lds.is_some();
+            if !configured {
+                discovery.lds = Some(crate::LdsConfig {
+                    enabled: true,
+                    url: Some(url.to_owned()),
+                    ..crate::LdsConfig::default()
+                });
+            }
         }
     }
 
@@ -105,6 +144,7 @@ mod tests {
             security: Some(SecurityConfig::default()),
             discovery: None,
             events: None,
+            lds_server: None,
         }
     }
 
@@ -154,5 +194,45 @@ mod tests {
             "opc.tcp://127.0.0.1:4840"
         );
         assert!(clients.by_id("srv-a").is_none(), "跨角色不应出现");
+    }
+
+    #[test]
+    fn builtin_lds_fills_only_unconfigured_connections() {
+        let mut connections = OpcuaConnections::from_config(&app(), OpcuaRole::Server);
+        connections.use_builtin_lds("opc.tcp://127.0.0.1:4840");
+
+        let lds = connections
+            .first()
+            .and_then(|connection| connection.opcua.discovery.as_ref())
+            .and_then(|discovery| discovery.lds.as_ref())
+            .expect("未配置的连接应自动注入 LDS");
+        assert!(lds.enabled);
+        assert_eq!(lds.url.as_deref(), Some("opc.tcp://127.0.0.1:4840"));
+
+        // 显式指定外部 LDS 的连接不被覆盖。
+        let mut app = app();
+        if let ConnectionConfig::Opcua { opcua, .. } = &mut app.connections[0] {
+            opcua.discovery = Some(crate::DiscoveryConfig {
+                lds: Some(crate::LdsConfig {
+                    enabled: true,
+                    url: Some("opc.tcp://10.0.0.9:4840".into()),
+                    ..crate::LdsConfig::default()
+                }),
+                ..crate::DiscoveryConfig::default()
+            });
+        }
+        let mut connections = OpcuaConnections::from_config(&app, OpcuaRole::Server);
+        connections.use_builtin_lds("opc.tcp://127.0.0.1:4840");
+        let lds = connections
+            .first()
+            .unwrap()
+            .opcua
+            .discovery
+            .as_ref()
+            .unwrap()
+            .lds
+            .as_ref()
+            .unwrap();
+        assert_eq!(lds.url.as_deref(), Some("opc.tcp://10.0.0.9:4840"));
     }
 }

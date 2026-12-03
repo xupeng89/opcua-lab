@@ -159,6 +159,53 @@ pub struct OpcuaConfig {
     /// 事件订阅参数；缺省时接收全部 severity。
     #[serde(default)]
     pub events: Option<EventSubscriptionConfig>,
+    /// 内置 LDS 服务端（仅 Server 角色）；缺省不启动。
+    #[serde(default)]
+    pub lds_server: Option<LdsServerConfig>,
+}
+
+/// 进程内 LDS：让实验室/单机部署不需要外部 DiscoveryServer。
+///
+/// 启用后本进程额外监听一个 OPC UA 端口，`applicationType` 设为
+/// `DiscoveryServer`，接受其它 Server 的 RegisterServer，并回答
+/// FindServers / FindServersOnNetwork。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LdsServerConfig {
+    pub enabled: bool,
+    /// 监听端口；缺省 4840。
+    pub port: Option<u16>,
+    /// ApplicationUri；缺省 `urn:dtsp:opcua:lds`。
+    pub application_uri: Option<String>,
+    /// 注册记录清理 TTL（秒）；缺省 3600，0 表示不自动清理。
+    pub cleanup_timeout_secs: Option<u64>,
+}
+
+impl LdsServerConfig {
+    pub const DEFAULT_PORT: u16 = 4840;
+    pub const DEFAULT_APPLICATION_URI: &'static str = "urn:dtsp:opcua:lds";
+
+    /// 监听端口；0 视为未配置。
+    pub fn port(&self) -> u16 {
+        self.port
+            .filter(|port| *port != 0)
+            .unwrap_or(Self::DEFAULT_PORT)
+    }
+
+    /// ApplicationUri（去空白），缺省 `urn:dtsp:opcua:lds`。
+    pub fn application_uri(&self) -> &str {
+        self.application_uri
+            .as_deref()
+            .map(str::trim)
+            .filter(|uri| !uri.is_empty())
+            .unwrap_or(Self::DEFAULT_APPLICATION_URI)
+    }
+
+    /// 注册记录清理 TTL（秒），缺省 3600（1 小时）。
+    pub fn cleanup_timeout_secs(&self) -> u32 {
+        let secs = self.cleanup_timeout_secs.unwrap_or(3_600);
+        u32::try_from(secs).unwrap_or(u32::MAX)
+    }
 }
 
 /// 客户端事件订阅参数。
@@ -598,6 +645,7 @@ mod tests {
             security: None,
             discovery: None,
             events: None,
+            lds_server: None,
         }
     }
 

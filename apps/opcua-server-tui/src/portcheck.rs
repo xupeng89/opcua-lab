@@ -125,6 +125,7 @@ mod tests {
                     security: None,
                     discovery: None,
                     events: None,
+                    lds_server: None,
                 },
             }],
         }

@@ -102,6 +102,8 @@ endpoint = "opc.tcp://127.0.0.1:8840"
 
 这是刻意的：DTSP 的拓扑是确定的（上位系统连已知的现场 Server），自动发现会引入"连到了不该连的服务器"的风险，且发现结果不可审计。
 
+服务端可选开启**内置 LDS**（`[connections.opcua.lds_server] enabled = true`）：进程内额外起一台 `DiscoveryServer`，并把未显式配置 `discovery.lds` 的 Server 连接自动注册进去，UaExpert 等客户端可以通过它发现本机 Server。本工程的 Client 仍然按配置直连，不走目录发现。
+
 **判据**：`opc.tcp://` 前缀必填，端口缺省 4840（本工程开发环境用 8840/8841 避开标准端口冲突）。这项校验在 `comm-config/src/validator.rs` 的 `validate_config()` 里，不合法直接 `bail`，启动阶段就会失败。
 
 ---
@@ -394,6 +396,7 @@ sequenceDiagram
 | 频繁误判断线 | 放宽 `max_heartbeat_failures` / 拉长 `heartbeat_timeout_ms` | 先确认网络抖动，不要靠重连掩盖 |
 | 写入被拒 | 查 `points.toml` 的 `access`、`limits`、`write_roles` | 业务拒绝是设计而非故障 |
 | 新增点位 | `points.toml` 加 `[[points]]` | 改后热重载，无需重启进程 |
+| 让其他客户端发现本机 Server | `server.toml` 的 `[connections.opcua.lds_server]` | 独立端口，不能与 `endpoint` 相同；配了 `discovery.lds` 则不再自动注入 |
 
 ---
 

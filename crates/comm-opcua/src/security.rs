@@ -368,6 +368,7 @@ mod tests {
             security,
             discovery: None,
             events: None,
+            lds_server: None,
         }
     }
 

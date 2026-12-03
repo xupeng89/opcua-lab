@@ -169,6 +169,34 @@ pub fn validate_config(config: &AppConfig) -> Result<()> {
                     bail!("{id}: Application URI 和 Namespace URI 不能为空");
                 }
 
+                if let Some(lds) = &opcua.lds_server
+                    && lds.enabled
+                {
+                    if *role != OpcuaRole::Server {
+                        bail!("{id}: lds_server 只用于 Server 角色");
+                    }
+                    if lds.port == Some(0) {
+                        bail!("{id}: lds_server.port 不能为 0");
+                    }
+                    if lds
+                        .application_uri
+                        .as_deref()
+                        .is_some_and(|uri| uri.trim().is_empty())
+                    {
+                        bail!("{id}: lds_server.application_uri 不能为空字符串");
+                    }
+                    // open62541 用 SO_REUSEPORT，同端口不报错但两个 Server 抢连接，必须提前拦。
+                    let endpoint_port = opcua
+                        .endpoint
+                        .trim()
+                        .rsplit_once(':')
+                        .and_then(|(_, port)| port.parse::<u16>().ok())
+                        .unwrap_or(4840);
+                    if lds.port() == endpoint_port {
+                        bail!("{id}: lds_server.port 不能与 endpoint 端口相同（{endpoint_port}）");
+                    }
+                }
+
                 if let Some(events) = &opcua.events {
                     if *role == OpcuaRole::Server {
                         bail!("{id}: events 只用于 Client 角色");
@@ -1395,6 +1423,43 @@ security_mode = "None"
             "[connections.opcua.discovery]\nenabled = true\nsecurity_policy = \"Basic256Sha256\"\nsecurity_mode = \"SignAndEncrypt\"",
         ))
         .expect("合法发现配置应通过校验");
+    }
+
+    #[test]
+    fn lds_server_is_server_only_and_validated() {
+        validate_config(&config_with_discovery(
+            "server",
+            "[connections.opcua.lds_server]\nenabled = true\nport = 4841",
+        ))
+        .expect("合法 LDS 配置应通过");
+
+        let error = validate_config(&config_with_discovery(
+            "client",
+            "[connections.opcua.lds_server]\nenabled = true",
+        ))
+        .expect_err("Client 角色不应启动 LDS");
+        assert!(error.to_string().contains("只用于 Server"));
+
+        let error = validate_config(&config_with_discovery(
+            "server",
+            "[connections.opcua.lds_server]\nenabled = true\nport = 0",
+        ))
+        .expect_err("显式端口 0 应报错");
+        assert!(error.to_string().contains("port 不能为 0"));
+
+        let error = validate_config(&config_with_discovery(
+            "server",
+            "[connections.opcua.lds_server]\nenabled = true\napplication_uri = \"  \"",
+        ))
+        .expect_err("空白 URI 应报错");
+        assert!(error.to_string().contains("application_uri"));
+
+        let error = validate_config(&config_with_discovery(
+            "server",
+            "[connections.opcua.lds_server]\nenabled = true\nport = 4840",
+        ))
+        .expect_err("LDS 端口不能与 endpoint 相同");
+        assert!(error.to_string().contains("不能与 endpoint 端口相同"));
     }
 
     #[test]

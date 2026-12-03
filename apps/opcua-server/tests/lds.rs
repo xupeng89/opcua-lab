@@ -181,3 +181,64 @@ async fn periodic_registration_handle_registers_and_deregisters() -> Result<()> 
     );
     Ok(())
 }
+
+/// 内置 LDS：服务端进程自己起 LDS，并把主 Server 自动注册进去。
+///
+/// 只配 `lds_server.enabled`（不配 `discovery.lds`），验证应用层自动注入注册配置，
+/// 外部客户端通过 FindServers 能发现这台主 Server。
+#[tokio::test]
+async fn builtin_lds_registers_the_server_itself() -> Result<()> {
+    let server_port = free_port()?;
+    let lds_port = free_port()?;
+    let config = common::TempConfig::write(
+        server_port,
+        &format!(
+            r#"[application]
+name = "OPC UA test server"
+config_version = 1
+
+[[connections]]
+id = "opcua-main"
+protocol = "opcua"
+role = "server"
+enabled = true
+
+[connections.opcua]
+endpoint = "opc.tcp://127.0.0.1:{server_port}"
+application_uri = "urn:dtsp:opcua:server"
+namespace_uri = "urn:dtsp:opcua:lab"
+security_policy = "None"
+security_mode = "None"
+
+[connections.opcua.lds_server]
+enabled = true
+port = {lds_port}
+cleanup_timeout_secs = 60
+"#
+        ),
+        BASIC_POINTS,
+    )?;
+    let (endpoint, _server) = TestServer::start_from_config(server_port, config)?;
+    common::wait_connectable(&endpoint).await?;
+
+    let lds_endpoint = format!("opc.tcp://127.0.0.1:{lds_port}");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        match query(lds_endpoint.clone()).await {
+            Ok(found)
+                if found
+                    .iter()
+                    .any(|server| server.server_uri == "urn:dtsp:opcua:server") =>
+            {
+                break;
+            }
+            _ if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            other => {
+                anyhow::bail!("内置 LDS 未在 15s 内出现主 Server 注册记录: {other:?}");
+            }
+        }
+    }
+    Ok(())
+}

@@ -26,6 +26,16 @@ enabled = true
 # instance = "dtsp-opcua-8840"              # 缺省 <连接ID>-<端口>
 # host_name = "dtsp-dev.local."             # 缺省 <本机主机名>.local.
 
+# 内置 LDS（可选）：进程内额外起一台 DiscoveryServer，省掉外部 LDS 依赖。
+# 启用后，未显式配置 discovery.lds 的 Server 连接会自动注册到它；
+# 上面的 discovery.lds 一旦出现（即使 enabled = false）就视为显式选择，不再自动注入。
+# 内置 LDS 是进程级实例：改本段需重启进程，server.toml 热重载只重建注册、不重启 LDS。
+[connections.opcua.lds_server]
+enabled = false
+# port = 4840                           # 缺省 4840，不能与 endpoint 端口相同
+# application_uri = "urn:dtsp:opcua:lds"
+# cleanup_timeout_secs = 3600           # 注册记录 TTL，0 表示不清理
+
 # 标准 LDS 注册（可选）：周期性向 LDS 发 RegisterServer 把自己登记进去，
 # 停机时自动注销（is_online = false）。LDS 必须是一台 DiscoveryServer
 # （普通 OPC UA Server 会拒绝注册，报 BadServiceUnsupported，只打日志不影响运行）。

@@ -17,6 +17,7 @@
 | `common::conversion` 统一 | ✅ 已完成 | `common/conversion.rs`（112 行） |
 | `client::discovery`（GetEndpoints） | ✅ 已完成 | `crates/comm-opcua/src/client/discovery.rs` |
 | LDS 发现（`FindServers` / `FindServersOnNetwork` / `RegisterServer`） | ✅ 已完成（直调 `open62541-sys`） | `crates/comm-opcua/src/lds.rs` |
+| 内置 LDS 服务端 | ✅ 已完成（`applicationType = DiscoveryServer` 的独立实例，可自动注册） | `crates/comm-opcua/src/server/lds_server.rs` |
 | 订阅恢复 | ✅ 已完成（会话重激活） | 心跳失败先进入 `session_recovery_ms` 恢复窗口，客户端对象不销毁，open62541 重连后 `ActivateSession` 复用原会话，订阅不重建；`TransferSubscriptions` 协议层保留但不需要用于本端恢复 |
 | `comm-mqtt` 接入 workspace | ✅ 已完成 | `crates/comm-mqtt/`：topic/payload/config/bridge + 4 个端到端测试，见 `docs/MQTT-桥接.md` |
 | 跨协议 Point Registry / Router | ❌ 未做 | — |
@@ -105,7 +106,6 @@
 
 | 缺口 | 现状 | 影响 | 优先级 |
 | --- | --- | --- | --- |
-| LDS 依赖现成 DiscoveryServer | `lds.rs` 已实现 `FindServers` / `FindServersOnNetwork` 查询与 `RegisterServer` 周期注册，但没有内置 LDS 服务端 | 现场需要一台 LDS 才能走目录发现；可用局域网扫描 / mDNS 兜底 | P2 |
 | 跨协议 Point Registry | 只有 OPC UA 侧的 `NodeMapping` | 多协议统一映射无公共层 | P2 |
 | 删除 `client_api` 兼容层 | 仍保留 re-export | 两套入口并存，新人易用旧路径 | P3 |
 | 诊断聚合 | `diagnostics.rs` 已模块化，指标口径与审计日志仍在各处 | 诊断口径分散 | P3 |
@@ -116,7 +116,8 @@
 2. **`PointStore` 不改成 Trait**：具体结构体已满足 Server / Client 共享，抽象成 Trait 只引入 `dyn` 分发与 mock 维护成本。
 3. **`comm-core` 保留 tokio 依赖**：目前只有 `subscribe()` 一处暴露 `broadcast::Receiver`；等真正需要“core 可被非 tokio 宿主使用”时再包 `EventStream`。
 4. **`comm-tui::runtime`（461 行）不下沉到 `comm-opcua`**：它是 UI 编排（连接/订阅/重连/读写的界面状态），不属于协议层。
-5. **外部写入 → 设备回写走 `comm-core::WriteBackQueue`**：UA/MQTT 只负责把写入落到 `PointStore`，成功后再入队；由设备侧数据源（目前是 `ModbusSource`）自己 drain、编码、下发。这样协议层不反向依赖 `comm-modbus`，也避免「采集值与外部写入分不清、自己写自己」。队列有界（256，满丢最旧）且只在 `run_server_with_source` 创建一次，热重载不打断。
+5. **内置 LDS 必须是独立 `UA_Server` 实例**：open62541 的 `RegisterServer` / `FindServersOnNetwork` 只对 `applicationType = DiscoveryServer` 生效，普通数据 Server 会回 `BadServiceUnsupported`；因此不能把 LDS 能力挂到主 Server 上，只能另起实例、另占端口。应用层启动 LDS 后，对未显式配置 `discovery.lds` 的 Server 连接注入自动注册，现场不配也能被发现。
+6. **外部写入 → 设备回写走 `comm-core::WriteBackQueue`**：UA/MQTT 只负责把写入落到 `PointStore`，成功后再入队；由设备侧数据源（目前是 `ModbusSource`）自己 drain、编码、下发。这样协议层不反向依赖 `comm-modbus`，也避免「采集值与外部写入分不清、自己写自己」。队列有界（256，满丢最旧）且只在 `run_server_with_source` 创建一次，热重载不打断。
 
 6. **订阅恢复走会话重激活，不依赖 `TransferSubscriptions` 本端挂载**：open62541 的 `UA_Client_Subscription` 只在 C 内部头文件，Rust 封装无法「按已有 id 挂载本地订阅」；但通道断开时 open62541 会把会话状态退回 `CREATED`，重连后发 `ActivateSession` 复用原会话，服务端订阅与本地监控项都保留。因此心跳失败只进入 `session_recovery_ms` 恢复窗口、不销毁客户端；窗口失败才重建。回归测试 `subscription_survives_transport_cut_without_resubscribe` 用 TCP 中继断链 1.5s 验证通知继续到达。`TransferSubscriptions` 保留为协议能力，不再作为恢复路径。
 

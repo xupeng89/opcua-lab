@@ -3,7 +3,9 @@ use comm_config::{
     OpcuaConnections, OpcuaRole, load_config, load_points, validate_config, validate_points,
 };
 use comm_modbus::{ModbusConnections, ModbusSource};
-use comm_opcua::{PointValueSource, SimulationSource, StaticSource, run_server_with_source};
+use comm_opcua::{
+    LdsServer, PointValueSource, SimulationSource, StaticSource, run_server_with_source,
+};
 use std::path::Path;
 
 /// 数据源选择；具体实例要等配置加载后才能构造（Modbus 需要连接参数）。
@@ -82,6 +84,33 @@ fn main() -> Result<()> {
 
     // 应用层负责从整份配置里提取 OPC UA 角色配置，协议层只看到 UA 连接。
     let opcua = OpcuaConnections::from_config(&app, OpcuaRole::Server);
+
+    // 内置 LDS：进程内额外起一台 DiscoveryServer，省掉外部 LDS 依赖。
+    // 没有显式配置 discovery.lds 的 Server 连接自动注册到它。
+    let lds_config = {
+        let mut configs = opcua
+            .iter()
+            .filter_map(|connection| connection.opcua.lds_server.clone())
+            .filter(|lds| lds.enabled);
+        let first = configs.next();
+        if configs.next().is_some() {
+            bail!("只支持一个内置 LDS：多个连接都配了 lds_server，请只保留一个");
+        }
+        first
+    };
+    let _lds = match lds_config {
+        Some(config) => {
+            let server = LdsServer::start(&config)?;
+            comm_core::log_out!(
+                "[LDS] 内置发现服务已启动: {}（TTL {}s）",
+                server.endpoint(),
+                config.cleanup_timeout_secs()
+            );
+            Some(server)
+        }
+        None => None,
+    };
+
     run_server_with_source(
         &opcua,
         &points,

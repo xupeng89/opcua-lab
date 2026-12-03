@@ -14,6 +14,7 @@ mod builder;
 mod diagnostics;
 mod events;
 pub(crate) mod history;
+mod lds_server;
 mod lifecycle;
 mod methods;
 mod node_registry;
@@ -25,6 +26,7 @@ mod values;
 mod integration_test;
 
 pub use comm_core::source::{CollectorHandle, CollectorSource, CollectorStats};
+pub use lds_server::LdsServer;
 pub use lifecycle::{run_server, run_server_with_source};
 pub use simulation::{
     PointUpdateSink, PointValueSource, PointValueUpdate, SimulationSource, SourceRuntimeContext,
