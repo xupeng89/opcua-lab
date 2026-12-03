@@ -6,7 +6,8 @@
 //! - [`attributes`]：节点属性读取
 //! - [`browse`]：地址空间浏览与点位发现
 //! - [`call`]：Methods 调用、超时与错误码归类
-//! - [`read`] / [`write`]：单点与批量读写
+//! - [`read`] / [`write`]：单点与批量读写、写入失败分类
+//! - [`write_queue`]：可安全重放的写入队列（重连后补发）
 //! - [`subscription`]：订阅与监控项
 //! - [`run`]：`run_client` 完整生命周期
 //!
@@ -25,6 +26,7 @@ pub mod run;
 pub mod scan;
 pub mod subscription;
 pub mod write;
+pub mod write_queue;
 
 pub use crate::common::conversion::{
     data_type_name, parse_write_variant, status_to_quality, variant_to_string,
@@ -60,4 +62,10 @@ pub use subscription::{
     PointUpdate, SubscriptionOptions, SubscriptionSession, SubscriptionSnapshot, TransferResult,
     transfer_subscriptions, unavailable_updates,
 };
-pub use write::{BatchWriteItem, write_typed_value, write_values};
+pub use write::{
+    BatchWriteItem, PreparedWrite, WriteFailureKind, classify_write_error, prepare_typed_write,
+    write_failure_kind, write_prepared, write_typed_value, write_values,
+};
+pub use write_queue::{
+    DEFAULT_WRITE_QUEUE_CAPACITY, QueuedWrite, WriteQueue, WriteQueueOutcome, flush_one,
+};

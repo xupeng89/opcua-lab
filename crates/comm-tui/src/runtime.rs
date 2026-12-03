@@ -11,10 +11,12 @@ use comm_opcua::{
     DiscoveryConfig, DiscoveryScanConfig,
     client::{
         DEFAULT_CALL_TIMEOUT, EventOptions, EventSession, MAX_BROWSE_DEPTH, MethodCallError,
-        PointUpdate, ScanReport, SubscriptionOptions, SubscriptionSession, browse_objects,
-        browse_tree, call_method, connect_with_discovery, data_type_name, discover_event_sources,
-        read_method_arguments, read_server_metrics, read_typed_value, resolve_namespace, scan_lan,
-        scan_target_cidr, unavailable_updates, write_typed_value,
+        PointUpdate, QueuedWrite, ScanReport, SubscriptionOptions, SubscriptionSession,
+        WriteFailureKind, WriteQueueOutcome, browse_objects, browse_tree, call_method,
+        classify_write_error, connect_with_discovery, data_type_name, discover_event_sources,
+        flush_one, prepare_typed_write, read_method_arguments, read_server_metrics,
+        read_typed_value, resolve_namespace, scan_lan, scan_target_cidr, unavailable_updates,
+        write_prepared,
     },
     common::conversion::variant_to_string,
     reliability::{ConnectionStateMachine, ReliabilitySettings, RetryPolicy},
@@ -136,6 +138,32 @@ async fn read_session_count(
     value.parse().ok()
 }
 
+/// 尝试补发队首的待写项；每个会话周期最多补一条，避免积压时长时间占用心跳循环。
+async fn flush_queued_write(client: &AsyncClient, app: &mut App, timeout: Duration) {
+    if app.write_queue.is_empty() {
+        return;
+    }
+    let Some(outcome) = flush_one(client, &mut app.write_queue, timeout).await else {
+        return;
+    };
+    match outcome {
+        WriteQueueOutcome::Wrote { label } => {
+            app.write_queue_blocked = false;
+            app.log(format!("Queued write applied: {label}"));
+        }
+        WriteQueueOutcome::Dropped { label, reason } => {
+            app.write_queue_blocked = false;
+            app.log(format!("Queued write dropped: {label}: {reason}"));
+        }
+        WriteQueueOutcome::Blocked { label, reason } => {
+            if !app.write_queue_blocked {
+                app.write_queue_blocked = true;
+                app.log(format!("Queued write waiting: {label}: {reason}"));
+            }
+        }
+    }
+}
+
 // 参数虽多，但每个都直接参与单次会话循环（连接描述 / UI 状态 / 输入 / 状态机），
 // 只有一个调用点，再拆参数结构体会是无收益的间接层。
 #[allow(clippy::too_many_arguments)]
@@ -165,6 +193,13 @@ async fn session(
     app.status = "Connected".into();
 
     let mut security_watcher = SecurityFileWatcher::new(security);
+    app.write_queue_blocked = false;
+    if !app.write_queue.is_empty() {
+        app.log(format!(
+            "{} queued write(s) pending; will retry after subscription",
+            app.write_queue.len()
+        ));
+    }
     let session_count_node = ua::NodeId::string(ns, comm_opcua::SESSION_COUNT_NODE_ID);
     app.client_sessions =
         read_session_count(client, &session_count_node, settings.heartbeat_timeout).await;
@@ -224,6 +259,9 @@ async fn session(
     }
 
     let mut heartbeat = tokio::time::interval(settings.heartbeat_interval);
+    // 固定节拍补发队列；用 interval 而不是每轮新建 sleep，避免高频订阅刷新饿死补发。
+    let mut write_flush = tokio::time::interval(Duration::from_secs(1));
+    write_flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // interval ticks immediately on its first poll; skip that synthetic first tick.
     heartbeat.tick().await;
     let mut failures = 0u32;
@@ -417,10 +455,62 @@ async fn session(
                             }
                         }
                         Command::Write(name, id, value) => {
-                            match tokio::time::timeout(settings.heartbeat_timeout, write_typed_value(client, &id, &value)).await {
+                            // 先解析并预检；解析失败说明节点/类型/权限有问题，不能进重连队列。
+                            let prepared = match tokio::time::timeout(
+                                settings.heartbeat_timeout,
+                                prepare_typed_write(client, &id, &value),
+                            )
+                            .await
+                            {
+                                Ok(Ok(prepared)) => Some(prepared),
+                                Ok(Err(error)) => {
+                                    app.log(format!("Write {name} rejected/failed: {error:#}"));
+                                    None
+                                }
+                                Err(_) => {
+                                    app.log(format!(
+                                        "Write {name} preparation timed out; not queued"
+                                    ));
+                                    None
+                                }
+                            };
+
+                            let Some(prepared) = prepared else {
+                                continue;
+                            };
+                            match tokio::time::timeout(
+                                settings.heartbeat_timeout,
+                                write_prepared(client, &prepared),
+                            )
+                            .await
+                            {
                                 Ok(Ok(())) => app.log(format!("Write requested: {name} = {value}")),
-                                Ok(Err(error)) => app.log(format!("Write {name} rejected/failed: {error:#}")),
-                                Err(_) => app.log(format!("Write {name} timed out; result may be unknown")),
+                                Ok(Err(error)) => match classify_write_error(&error) {
+                                    WriteFailureKind::Retryable => {
+                                        let label = format!("{name} = {value}");
+                                        if app.write_queue.push(QueuedWrite {
+                                            label,
+                                            write: prepared,
+                                        }) {
+                                            app.log(format!(
+                                                "Write {name} queued for retry after reconnect: {error:#}"
+                                            ));
+                                        } else {
+                                            app.log(format!(
+                                                "Write {name} failed and queue is full; dropped: {error:#}"
+                                            ));
+                                        }
+                                    }
+                                    WriteFailureKind::Unknown => app.log(format!(
+                                        "Write {name} result unknown; not retried: {error:#}"
+                                    )),
+                                    WriteFailureKind::Rejected => app.log(format!(
+                                        "Write {name} rejected/failed: {error:#}"
+                                    )),
+                                },
+                                Err(_) => app.log(format!(
+                                    "Write {name} timed out; result may be unknown, not retried"
+                                )),
                             }
                         }
                         Command::BrowseRoot(root) => {
@@ -572,6 +662,9 @@ async fn session(
                     app.log("Security files changed; reconnecting");
                     anyhow::bail!("客户端安全文件已变更，重连以重新加载证书与信任目录");
                 }
+            }
+            _ = write_flush.tick() => {
+                flush_queued_write(client, app, settings.heartbeat_timeout).await;
             }
         }
     }
@@ -938,6 +1031,13 @@ pub async fn run(
     while !app.quit {
         if let Some(target) = app.switch_endpoint.take() {
             app.log(format!("Switch endpoint: {active_endpoint} → {target}"));
+            if !app.write_queue.is_empty() {
+                app.log(format!(
+                    "Dropping {} queued write(s): target endpoint changed",
+                    app.write_queue.len()
+                ));
+                app.write_queue.clear();
+            }
             active_endpoint = target;
         }
         connection.begin_connect();

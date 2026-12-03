@@ -1,5 +1,7 @@
 use comm_core::{DataFreshness, FreshnessPolicy, PointQuality};
-use comm_opcua::client::{EventNotification, MethodArgument, ServerMetrics, SubscriptionSnapshot};
+use comm_opcua::client::{
+    EventNotification, MethodArgument, ServerMetrics, SubscriptionSnapshot, WriteQueue,
+};
 use open62541::ua;
 use std::{
     collections::{BTreeSet, HashMap, HashSet, VecDeque},
@@ -275,6 +277,10 @@ pub struct App {
     /// 已确认的过滤条件；输入过程中以 `InputMode::Filter` 的文本为准。
     pub filter: Option<String>,
     pub pending_write: Option<PendingWrite>,
+    /// 连接/会话类错误导致未送达的写入；跨会话保留，重连后补发。
+    pub write_queue: WriteQueue,
+    /// 队首写入连续被阻塞时只记一次日志，成功或换会话后复位。
+    pub write_queue_blocked: bool,
     /// 等待 y 确认的方法调用；`c` 后在无输入模式生效。
     pub pending_call: Option<PendingCall>,
     /// 最近一次发现摘要（局域网扫描或 mDNS 浏览）；按 `d`/`m` 触发，结果回填后展示。
@@ -350,6 +356,8 @@ impl App {
             input: None,
             filter: None,
             pending_write: None,
+            write_queue: WriteQueue::default(),
+            write_queue_blocked: false,
             pending_call: None,
             discovery_summary: None,
             discovery_dismissed: false,

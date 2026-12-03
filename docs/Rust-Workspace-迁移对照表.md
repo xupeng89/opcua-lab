@@ -22,6 +22,8 @@
 | `comm-mqtt` 接入 workspace | ✅ 已完成 | `crates/comm-mqtt/`：topic/payload/config/bridge + 4 个端到端测试，见 `docs/MQTT-桥接.md` |
 | 诊断指标读取聚合 | ✅ 已完成 | `comm-opcua/src/client/diagnostics.rs`：`ServerMetrics` + `read_server_metrics` |
 | 客户端安全文件热重载 | ✅ 已完成 | `security::SecurityFileWatcher`；CLI/TUI 会话检出变化后重连并重新读盘 |
+| 客户端写入队列 | ✅ 已完成 | `client/write_queue.rs` 有界 FIFO；仅重放未送达错误，TUI 跨会话补发 |
+| SecureChannel 续期验证 | ✅ 已完成 | open62541 自动 OPN renew；2s 短寿命测试验证续期后会话/读值正常 |
 | 跨协议 Point Registry | ⏳ 基座已完成 | `comm-core/src/identity/registry.rs`；元数据、当前值、持久化未纳入 |
 | 跨协议 Communication Router | ❌ 未做 | — |
 | 删除 `client_api` 兼容层 | ✅ 已完成 | 调用方统一走 `comm_opcua::client` |
