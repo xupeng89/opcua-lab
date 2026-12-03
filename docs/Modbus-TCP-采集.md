@@ -102,6 +102,29 @@ cargo run -p opcua-server -- --source modbus
 [Modbus:plc-line-1] 采集计划: 4 个点位 / 2 个读块（跳过 12 个未配 modbus 的点位）
 ```
 
+## 写回 PLC（设定值下发）
+
+UA 客户端写入落到 `PointStore` 之后，由一条进程内队列交给 Modbus 采集线程下发：
+
+```
+UA Server（PointDataSource.write）
+   │ 落库成功
+   ▼
+comm_core::WriteBackQueue（有界 256，满了丢最旧）
+   │ 每轮采集前 drain
+   ▼
+comm-modbus（点位 → 绑定 → 寄存器编码 → FC06/FC16）
+   ▼
+PLC
+```
+
+- 队列由 `run_server_with_source` 创建，Server 与数据源共享同一个实例，热重载不重建；没有接入队列的数据源（simulation / static）不受影响。
+- 只有 `write_external` 成功才入队：权限、量程、类型被拒的写入不会碰到 PLC。
+- 下发顺序是「先写后读」：同轮采集读到的是 PLC 接受后的值，写失败则保留旧值并在日志里记 `回写 <point> 失败`。
+- 编码是 `decode_binding` 的逆变换：`工程值 = 原始值 × scale + offset` 反算，`u16`/`i16`/`u32`/`i32`/`f32` 按 `word_order` 拆分；1 个字走 FC06，2 个字走 FC16。
+- 回写目标必须位于 holding 寄存器区：coil 需要 FC05/FC15（未实现），discrete/input 是只读区，都会记错误并丢弃该次写入。
+- 不做量程裁剪：UA 侧的 `limits` 在 `PointStore` 已经拦过；Modbus 配置侧没有额外 min/max，越界值会原样下发。
+
 ## 测试
 
 不依赖真实 PLC：测试内起一个假从站（真 TCP + 真 MBAP 报文），覆盖
@@ -111,6 +134,7 @@ cargo run -p opcua-server -- --source modbus
 - 异常码（0x02 非法数据地址）→ 质量降 `Bad`、值不变；异常解除后回到 `Good`
 - 从站彻底消失 → 仍降 `Bad` 且采集线程不退出
 - 客户端写单寄存器 / 写多寄存器并读回校验
+- UA 风格写入 → 回写队列 → 从站寄存器变化 → 下一轮采集读回（`ua_style_write_is_forwarded_to_the_slave`）
 
 ```sh
 cargo test -p comm-modbus
@@ -118,7 +142,7 @@ cargo test -p comm-modbus
 
 ## 已知边界
 
-- **只做采集，还没做写回 PLC**：UA 侧写入走 `PointStore`，目前不会下发到 Modbus 从站（`ModbusClient` 已有写能力，缺的是「外部写入 → 回写 PLC」的旁路，需要区分采集值与外部写入，否则会自己写自己）。
-- **不支持 Modbus 串口（RTU）**、不支持 FC05/FC15（写线圈）、FC23（读写复合）。
+- **写回只覆盖 holding 寄存器**：FC05/FC15 写线圈未实现，线圈点位写入会被拒绝并记日志。
+- **不支持 Modbus 串口（RTU）**、不支持 FC23（读写复合）。
 - **单从站单连接**：一条连接对应一个 `unit_id` 缺省值；多点位可用 `[points.modbus].unit_id` 覆盖，但同一 TCP 连接上串行请求，不并发。
-- **不做写值反算**：`scale`/`offset` 只用于读取方向，将来做写回时必须同时实现反向换算并处理量程裁剪。
+- **写回不做 Modbus 侧量程裁剪**：UA 的 `limits` 已在 `PointStore` 拦截，但 Modbus 绑定没有独立 min/max；需要时依赖 PLC 自身限幅。

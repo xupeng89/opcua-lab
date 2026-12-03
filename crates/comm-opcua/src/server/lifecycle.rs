@@ -406,12 +406,16 @@ pub fn run_server_with_source(
             true
         });
 
+        // 上层写入（UA 客户端）落库后经这条队列交给设备侧数据源下发。
+        // 只在这里创建一次：Server 与数据源共享同一个队列，热重载不会打断。
+        let write_back = comm_core::WriteBackQueue::new();
         let source_context = SourceRuntimeContext::new(
             Arc::clone(&points_config),
             Arc::clone(&points_generation),
             Arc::clone(&shutdown),
             point_store.clone(),
-        );
+        )
+        .with_write_back(write_back.clone());
         let mut source = source;
         let source_thread = scope.spawn(move || {
             source.run(&source_context, &mut sink);
@@ -447,6 +451,7 @@ pub fn run_server_with_source(
                     &point_store,
                     &write_stats,
                     &history,
+                    Some(&write_back),
                 ) {
                     Ok(runtimes) => runtimes,
                     Err(err) if !started => return Err(err),

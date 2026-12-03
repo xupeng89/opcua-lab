@@ -1,6 +1,8 @@
 use crate::authorization::{take_access_context, unix_millis};
 use crate::common::conversion::systemtime_to_ua_datetime;
-use comm_core::{PointError, PointQuality, PointState, PointStore, PointValue};
+use comm_core::{
+    PointError, PointQuality, PointState, PointStore, PointValue, PointWriteRequest, WriteBackQueue,
+};
 use open62541::{
     DataSource, DataSourceError, DataSourceReadContext, DataSourceResult, DataSourceWriteContext,
     ua,
@@ -23,6 +25,8 @@ pub struct PointDataSource {
     pub store: PointStore,
     pub writable: bool,
     pub write_stats: Arc<WriteStats>,
+    /// 非空时，成功写入会在落库后进入回写队列，由现场设备侧下发。
+    pub write_back: Option<WriteBackQueue>,
     pub(crate) history: Arc<crate::server::history::HistoryStore>,
 }
 
@@ -259,9 +263,17 @@ impl PointDataSource {
 
         let state = self
             .store
-            .write_external(&self.point_id, value)
+            .write_external(&self.point_id, value.clone())
             .map_err(Self::map_point_error)?;
         self.history.record(&self.point_id, &state);
+
+        // 落库成功才下发：设备写失败时上层至少还能看到「写入已被接受」的审计与历史。
+        if let Some(queue) = &self.write_back {
+            queue.push(PointWriteRequest {
+                point_id: self.point_id.clone(),
+                value,
+            });
+        }
 
         Ok(())
     }

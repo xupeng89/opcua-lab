@@ -15,7 +15,7 @@ use crate::server::address_space::configure_server;
 use crate::server::history::{DEFAULT_HISTORY_CAPACITY, HistoryStore};
 use crate::server::node_registry::apply_points_store;
 use comm_config::{OpcuaConfig, PointsConfig};
-use comm_core::{PointQuality, PointStore, PointValue};
+use comm_core::{PointQuality, PointStore, PointValue, WriteBackQueue};
 use open62541::{AsyncClient, ua};
 use std::{
     net::TcpListener,
@@ -105,6 +105,23 @@ fn start_server(store: &PointStore) -> InProcessServer {
 }
 
 fn start_server_with(store: &PointStore, points_toml: &str) -> InProcessServer {
+    start_server_inner(store, points_toml, None)
+}
+
+/// 带回写队列的进程内 Server：用来验证「UA 写入被接受后是否下发给设备侧」。
+fn start_server_with_write_back(
+    store: &PointStore,
+    points_toml: &str,
+    write_back: &WriteBackQueue,
+) -> InProcessServer {
+    start_server_inner(store, points_toml, Some(write_back))
+}
+
+fn start_server_inner(
+    store: &PointStore,
+    points_toml: &str,
+    write_back: Option<&WriteBackQueue>,
+) -> InProcessServer {
     let port = free_port();
     let points: PointsConfig = toml::from_str(points_toml).expect("测试点位配置解析失败");
     let opcua = OpcuaConfig {
@@ -121,8 +138,8 @@ fn start_server_with(store: &PointStore, points_toml: &str) -> InProcessServer {
     };
     let write_stats = Arc::new(WriteStats::default());
     let history = Arc::new(HistoryStore::new(DEFAULT_HISTORY_CAPACITY));
-    let runtime =
-        configure_server(&opcua, &points, store, &write_stats, &history).expect("创建 Server 失败");
+    let runtime = configure_server(&opcua, &points, store, &write_stats, &history, write_back)
+        .expect("创建 Server 失败");
 
     let stop = Arc::new(AtomicBool::new(false));
     let runner_stop = Arc::clone(&stop);
@@ -639,5 +656,37 @@ async fn point_quality_is_reported_as_ua_status() {
     assert_eq!(uncertain.status(), Some(ua::StatusCode::UNCERTAIN));
 
     let _ = tokio::time::timeout(Duration::from_secs(5), client.disconnect()).await;
+    server.shutdown();
+}
+
+/// UA 写入 → 回写队列：只有真正落库的写入才下发，被拒的写入不能碰设备。
+#[tokio::test]
+async fn accepted_write_enqueues_device_write_back() {
+    let store = PointStore::new(64);
+    let points: PointsConfig = toml::from_str(POINTS_TOML).expect("测试点位配置解析失败");
+    apply_points_store(&store, &points).expect("初始化 PointStore 失败");
+
+    let queue = WriteBackQueue::new();
+    let server = start_server_with_write_back(&store, POINTS_TOML, &queue);
+    let client = wait_connectable(&server.endpoint()).await;
+    let ns = resolve_namespace(&client, NAMESPACE_URI)
+        .await
+        .expect("解析命名空间失败");
+
+    let temperature = ua::NodeId::string(ns, "Temperature");
+    write_typed_value(&client, &temperature, "35")
+        .await
+        .expect("写入 Temperature 失败");
+
+    let requests = queue.drain();
+    assert_eq!(requests.len(), 1, "一次接受写入应产生一条回写请求");
+    assert_eq!(requests[0].point_id, "Temperature");
+    assert_eq!(requests[0].value, PointValue::Double(35.0));
+
+    // 只读点位（Pressure）写入被拒，不能产生回写请求。
+    let pressure = ua::NodeId::string(ns, "Pressure");
+    assert!(write_typed_value(&client, &pressure, "9.9").await.is_err());
+    assert!(queue.drain().is_empty(), "被拒的写入不能下发到设备");
+
     server.shutdown();
 }

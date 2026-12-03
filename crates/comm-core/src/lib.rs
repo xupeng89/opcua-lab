@@ -24,6 +24,8 @@ pub use point::{
     DataFreshness, FreshnessPolicy, PointMetadata, PointQuality, PointState, PointValue,
 };
 pub mod source;
+pub mod write_back;
+pub use write_back::{PointWriteRequest, WriteBackQueue};
 pub use source::{
     CollectorHandle, CollectorSource, CollectorStats, PointUpdateSink, PointValueSource,
     PointValueUpdate, SourceRuntimeContext,

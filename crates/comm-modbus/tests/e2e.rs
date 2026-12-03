@@ -4,7 +4,9 @@ mod support;
 
 use comm_config::{PointDataType, PointsConfig};
 use comm_core::source::{PointUpdateSink, PointValueSource, SourceRuntimeContext};
-use comm_core::{PointQuality, PointStore, PointValue};
+use comm_core::{
+    PointMetadata, PointQuality, PointStore, PointValue, PointWriteRequest, WriteBackQueue,
+};
 use comm_modbus::{ModbusClient, ModbusSource};
 use std::{
     sync::{
@@ -24,11 +26,25 @@ fn points_config(toml_text: &str) -> PointsConfig {
 struct Harness {
     shutdown: Arc<AtomicBool>,
     store: PointStore,
+    write_back: Option<WriteBackQueue>,
     worker: Option<thread::JoinHandle<()>>,
 }
 
 impl Harness {
     fn start(points: PointsConfig, slave: &FakeSlave) -> Self {
+        Self::start_inner(points, slave, None)
+    }
+
+    /// 带回写队列的采集：测试里往队列塞请求，验证真正下发给从站。
+    fn start_with_write_back(points: PointsConfig, slave: &FakeSlave) -> Self {
+        Self::start_inner(points, slave, Some(WriteBackQueue::new()))
+    }
+
+    fn start_inner(
+        points: PointsConfig,
+        slave: &FakeSlave,
+        write_back: Option<WriteBackQueue>,
+    ) -> Self {
         let shutdown = Arc::new(AtomicBool::new(false));
         let store = PointStore::new(64);
         for point in &points.points {
@@ -41,12 +57,15 @@ impl Harness {
             store.register(point.id.clone(), initial).unwrap();
         }
 
-        let context = SourceRuntimeContext::new(
+        let mut context = SourceRuntimeContext::new(
             Arc::new(RwLock::new(points)),
             Arc::new(AtomicU64::new(0)),
             Arc::clone(&shutdown),
             store.clone(),
         );
+        if let Some(queue) = &write_back {
+            context = context.with_write_back(queue.clone());
+        }
 
         let mut source = ModbusSource::new(
             "test",
@@ -69,6 +88,7 @@ impl Harness {
         Self {
             shutdown,
             store,
+            write_back,
             worker: Some(worker),
         }
     }
@@ -345,6 +365,91 @@ raw = "u16"
         ),
         "断链后应降 Bad"
     );
+
+    harness.stop();
+}
+
+#[test]
+fn ua_style_write_is_forwarded_to_the_slave() {
+    let slave = spawn_fake_slave();
+    // 初始 0.0（0x0000/0x0000），f32 高字在前
+    slave.set_register(102, 0x0000);
+    slave.set_register(103, 0x0000);
+
+    let points = points_config(&format!(
+        r#"{OBJECT}
+[[points]]
+id = "Temperature"
+parent = "Process"
+browse_name = "Temperature"
+display_name = "Temperature"
+data_type = "double"
+access = "read_write"
+[points.modbus]
+address = 102
+raw = "f32"
+"#
+    ));
+
+    let mut harness = Harness::start_with_write_back(points, &slave);
+    let result = wait_until(
+        || harness.store.get("Temperature").is_ok(),
+        Duration::from_secs(2),
+    );
+    assert!(result, "采集未建立");
+
+    // write_external 要求业务显式声明可写；UA 侧的点位配置在注册时会带上这条元信息。
+    harness
+        .store
+        .register_metadata(
+            "Temperature".into(),
+            PointMetadata {
+                writable: true,
+                min: None,
+                max: None,
+            },
+        )
+        .expect("注册元信息失败");
+
+    // 模拟 UA 侧写入成功：值已落 PointStore，回写队列收到同一次写入。
+    harness
+        .store
+        .write_external("Temperature", PointValue::Double(60.0))
+        .expect("写入失败");
+    harness
+        .write_back
+        .as_ref()
+        .expect("缺少回写队列")
+        .push(PointWriteRequest {
+            point_id: "Temperature".into(),
+            value: PointValue::Double(60.0),
+        });
+
+    let expected = 60.0f32.to_bits();
+    let written = wait_until(
+        || {
+            slave.register(102) == Some((expected >> 16) as u16)
+                && slave.register(103) == Some(expected as u16)
+        },
+        Duration::from_secs(2),
+    );
+    assert!(
+        written,
+        "从站寄存器未收到 f32 60.0：{:?}/{:?}",
+        slave.register(102),
+        slave.register(103)
+    );
+
+    // 下一轮采集把从站的 60.0 读回来（证明写入与采集闭环）。
+    let read_back = wait_until(
+        || {
+            harness.store.get("Temperature").is_ok_and(|state| {
+                matches!(state.value, PointValue::Double(value) if (value - 60.0).abs() < 1e-6)
+            })
+        },
+        Duration::from_secs(2),
+    );
+    assert!(read_back, "回读值与回写值不一致");
 
     harness.stop();
 }

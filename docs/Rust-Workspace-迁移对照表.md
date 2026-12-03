@@ -107,7 +107,6 @@
 | --- | --- | --- | --- |
 | LDS 依赖现成 DiscoveryServer | `lds.rs` 已实现 `FindServers` / `FindServersOnNetwork` 查询与 `RegisterServer` 周期注册，但没有内置 LDS 服务端 | 现场需要一台 LDS 才能走目录发现；可用局域网扫描 / mDNS 兜底 | P2 |
 | 订阅恢复（本端挂载） | 服务端已允许同用户转移、客户端已能发 `TransferSubscriptions` 并拿回 `availableSequenceNumbers`；但 open62541 的 `UA_Client_Subscription` 只在内部头文件，安全封装没有「按已有 id 挂载本地订阅」入口 | 协议层可转移，本端仍收不到该订阅的通知，重连路径只能重建 | P1（需扩展 vendored fork） |
-| `comm-modbus` 写回 PLC | 仅采集，UA 写入不下发到从站 | 设定值下发需要区分采集值与外部写入 | P1 |
 | `comm-mqtt` 鉴权与 TLS | 只有 broker/port/client_id 等基础字段，无 username/password、无 TLS | 接真实产线 broker 前必须补 | P1 |
 | 跨协议 Point Registry | 只有 OPC UA 侧的 `NodeMapping` | 多协议统一映射无公共层 | P2 |
 | 删除 `client_api` 兼容层 | 仍保留 re-export | 两套入口并存，新人易用旧路径 | P3 |
@@ -119,7 +118,9 @@
 2. **`PointStore` 不改成 Trait**：具体结构体已满足 Server / Client 共享，抽象成 Trait 只引入 `dyn` 分发与 mock 维护成本。
 3. **`comm-core` 保留 tokio 依赖**：目前只有 `subscribe()` 一处暴露 `broadcast::Receiver`；等真正需要“core 可被非 tokio 宿主使用”时再包 `EventStream`。
 4. **`comm-tui::runtime`（461 行）不下沉到 `comm-opcua`**：它是 UI 编排（连接/订阅/重连/读写的界面状态），不属于协议层。
-5. **`crates/open62541`（vendored fork）不作为 workspace 成员**：它只通过根 `Cargo.toml` 的 `[patch.crates-io]` 进入依赖图，用来修正 0.12.1 的事件回调签名（open62541 1.4 传 `UA_KeyValueMap`，旧版按 `UA_Variant` 数组解析会崩）。不纳入成员的原因是：它的 `Cargo.toml` 由上游发布流程生成（`autotests/autoexamples=false`），纳入后 `cargo fmt --all` 与 `clippy -D warnings` 会去检查上游代码，而它的测试也不属于本项目。根清单已用 `exclude = ["crates/open62541"]` 固化这一决定；它的编译仍被任何 workspace 构建覆盖，需要单独类型检查时用 `cargo check --manifest-path crates/open62541/Cargo.toml`（会生成自己的 `Cargo.lock`，不要提交）。
+5. **外部写入 → 设备回写走 `comm-core::WriteBackQueue`**：UA/MQTT 只负责把写入落到 `PointStore`，成功后再入队；由设备侧数据源（目前是 `ModbusSource`）自己 drain、编码、下发。这样协议层不反向依赖 `comm-modbus`，也避免「采集值与外部写入分不清、自己写自己」。队列有界（256，满丢最旧）且只在 `run_server_with_source` 创建一次，热重载不打断。
+
+6. **`crates/open62541`（vendored fork）不作为 workspace 成员**：它只通过根 `Cargo.toml` 的 `[patch.crates-io]` 进入依赖图，用来修正 0.12.1 的事件回调签名（open62541 1.4 传 `UA_KeyValueMap`，旧版按 `UA_Variant` 数组解析会崩）。不纳入成员的原因是：它的 `Cargo.toml` 由上游发布流程生成（`autotests/autoexamples=false`），纳入后 `cargo fmt --all` 与 `clippy -D warnings` 会去检查上游代码，而它的测试也不属于本项目。根清单已用 `exclude = ["crates/open62541"]` 固化这一决定；它的编译仍被任何 workspace 构建覆盖，需要单独类型检查时用 `cargo check --manifest-path crates/open62541/Cargo.toml`（会生成自己的 `Cargo.lock`，不要提交）。
 
 ## 五、明确不做
 

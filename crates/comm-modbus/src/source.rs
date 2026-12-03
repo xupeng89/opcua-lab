@@ -16,7 +16,7 @@ use comm_core::source::{
     PointUpdateSink, PointValueSource, PointValueUpdate, SourceRuntimeContext,
 };
 use comm_core::{PointQuality, PointValue};
-use std::{thread, time::Duration};
+use std::{collections::HashMap, thread, time::Duration};
 
 /// Modbus 采集数据源。
 pub struct ModbusSource {
@@ -63,6 +63,8 @@ impl PointValueSource for ModbusSource {
     fn run(&mut self, context: &SourceRuntimeContext, sink: &mut PointUpdateSink) {
         let mut client = ModbusClient::new(self.endpoint.clone(), self.timeout);
         let mut plan = ModbusPlan::default();
+        // 点位 → 绑定：UA 写入只带 point_id，这里按 id 找寄存器地址与编码方式。
+        let mut bindings: HashMap<String, PointBinding> = HashMap::new();
         let mut plan_generation = None;
         let mut rounds = 0u64;
 
@@ -82,12 +84,19 @@ impl PointValueSource for ModbusSource {
                             next.blocks.len(),
                             next.skipped
                         );
+                        bindings = next
+                            .blocks
+                            .iter()
+                            .flat_map(|block| block.bindings.iter())
+                            .map(|binding| (binding.point_id.clone(), binding.clone()))
+                            .collect();
                         plan = next;
                         plan_generation = Some(generation);
                     }
                     Err(error) => {
                         comm_core::log_err!("[{}] 采集计划构建失败: {error:#}", self.name);
                         plan = ModbusPlan::default();
+                        bindings.clear();
                         plan_generation = Some(generation);
                     }
                 }
@@ -97,6 +106,9 @@ impl PointValueSource for ModbusSource {
                 thread::sleep(self.poll_interval);
                 continue;
             }
+
+            // 先下发回写、再读：同轮读到的是 PLC 接受后的值，写入失败则保留旧值。
+            apply_writes(&mut client, context, &bindings, &self.name);
 
             rounds += 1;
             for block in &plan.blocks {
@@ -128,6 +140,112 @@ impl PointValueSource for ModbusSource {
 
             thread::sleep(self.poll_interval);
         }
+    }
+}
+
+/// 把 UA 侧已落库的写入下发到从站。
+///
+/// 只处理 holding 寄存器：线圈写协议上要 FC05/FC15（当前 codec 未实现），
+/// discrete/input 是只读区，遇到都记一条错误并丢弃，不静默改写别的点位。
+fn apply_writes(
+    client: &mut ModbusClient,
+    context: &SourceRuntimeContext,
+    bindings: &HashMap<String, PointBinding>,
+    source_name: &str,
+) {
+    let Some(queue) = context.write_back() else {
+        return;
+    };
+
+    for request in queue.drain() {
+        if context.is_shutdown() {
+            return;
+        }
+        let Some(binding) = bindings.get(&request.point_id) else {
+            comm_core::log_err!(
+                "[{source_name}] 回写失败: 点位 {} 没有 Modbus 绑定",
+                request.point_id
+            );
+            continue;
+        };
+        if binding.kind != crate::codec::RegisterKind::Holding {
+            comm_core::log_err!(
+                "[{source_name}] 回写失败: {} 位于 {} 区，只支持 holding 寄存器",
+                binding.point_id,
+                binding.kind.as_str()
+            );
+            continue;
+        }
+        // 同一个从站地址可能被多个点位映射；写入按绑定地址走，读回由下一轮采集校验。
+        let words = match encode_binding(binding, &request.value) {
+            Ok(words) => words,
+            Err(error) => {
+                comm_core::log_err!(
+                    "[{source_name}] 回写编码失败 {}: {error:#}",
+                    binding.point_id
+                );
+                continue;
+            }
+        };
+        let result = if words.len() == 1 {
+            client.write_single_register(binding.unit_id, binding.address, words[0])
+        } else {
+            client.write_multiple_registers(binding.unit_id, binding.address, &words)
+        };
+        match result {
+            Ok(()) => comm_core::log_out!(
+                "[{source_name}] 回写 {} = {:?} → {} 地址 {}（{} 个字）",
+                binding.point_id,
+                request.value,
+                binding.kind.as_str(),
+                binding.address,
+                words.len()
+            ),
+            Err(error) => {
+                comm_core::log_err!("[{source_name}] 回写 {} 失败: {error:#}", binding.point_id)
+            }
+        }
+    }
+}
+
+/// 工程值 → 寄存器原始字（`decode_binding` 的逆变换）。
+fn encode_binding(binding: &PointBinding, value: &PointValue) -> Result<Vec<u16>> {
+    let numeric = match (binding.data_type, value) {
+        (PointDataType::Double, PointValue::Double(value)) => *value,
+        (PointDataType::Int32, PointValue::Int32(value)) => f64::from(*value),
+        // 现场偶有「double 点位配 int32 编码」的混用，跨类型只做一次宽化，不拒绝。
+        (PointDataType::Double, PointValue::Int32(value)) => f64::from(*value),
+        (PointDataType::Int32, PointValue::Double(value)) => *value,
+        _ => bail!(
+            "{} 的写入类型 {:?} 与点位类型 {:?} 不匹配",
+            binding.point_id,
+            value,
+            binding.data_type
+        ),
+    };
+    if binding.scale == 0.0 {
+        bail!("{} 的 scale 为 0，无法反算原始值", binding.point_id);
+    }
+
+    let raw = (numeric - binding.offset) / binding.scale;
+    let words = match binding.raw {
+        ModbusRawType::U16 => vec![raw.round() as u16],
+        ModbusRawType::I16 => vec![(raw.round() as i16) as u16],
+        ModbusRawType::U32 => split_32(raw.round() as u32, binding.word_order),
+        ModbusRawType::I32 => split_32((raw.round() as i32) as u32, binding.word_order),
+        ModbusRawType::F32 => split_32((raw as f32).to_bits(), binding.word_order),
+        ModbusRawType::Bool => bail!("{} 用 bool 编码却落在寄存器区", binding.point_id),
+    };
+    Ok(words)
+}
+
+/// 32 位值拆成两个寄存器，顺序与 `combine_32` 相反。
+fn split_32(value: u32, order: WordOrder) -> Vec<u16> {
+    let high = (value >> 16) as u16;
+    let low = value as u16;
+    match order {
+        WordOrder::Big => vec![high, low],
+        WordOrder::Little => vec![low, high],
     }
 }
 
@@ -287,7 +405,7 @@ fn combine_32(words: &[u16], order: WordOrder) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{BlockValues, combine_32, decode_binding};
+    use super::{BlockValues, combine_32, decode_binding, encode_binding, split_32};
     use crate::codec::RegisterKind;
     use crate::config::PointBinding;
     use comm_config::{ModbusRawType, PointDataType, WordOrder};
@@ -363,6 +481,48 @@ mod tests {
         assert_eq!(
             decode_binding(&b, 0, &BlockValues::Words(vec![1500])).unwrap(),
             PointValue::Double(145.0)
+        );
+    }
+
+    #[test]
+    fn encode_is_inverse_of_decode() {
+        // 同一份绑定：工程值 → 原始字 → 解码回来必须还是原值。
+        let mut scaled = binding(ModbusRawType::F32, PointDataType::Double, WordOrder::Little);
+        scaled.scale = 0.5;
+        scaled.offset = 10.0;
+        let words = encode_binding(&scaled, &PointValue::Double(35.0)).unwrap();
+        assert_eq!(
+            decode_binding(&scaled, 0, &BlockValues::Words(words)).unwrap(),
+            PointValue::Double(35.0)
+        );
+
+        let i32 = binding(ModbusRawType::I32, PointDataType::Int32, WordOrder::Big);
+        let words = encode_binding(&i32, &PointValue::Int32(-70_000)).unwrap();
+        assert_eq!(
+            decode_binding(&i32, 0, &BlockValues::Words(words)).unwrap(),
+            PointValue::Int32(-70_000)
+        );
+
+        let u16 = binding(ModbusRawType::U16, PointDataType::Double, WordOrder::Big);
+        assert_eq!(
+            encode_binding(&u16, &PointValue::Double(42.4)).unwrap(),
+            vec![42],
+            "u16 按四舍五入落寄存器"
+        );
+    }
+
+    #[test]
+    fn encode_rejects_mismatch_and_zero_scale() {
+        let mut b = binding(ModbusRawType::U16, PointDataType::Double, WordOrder::Big);
+        assert!(encode_binding(&b, &PointValue::String("x".into())).is_err());
+
+        b.scale = 0.0;
+        assert!(encode_binding(&b, &PointValue::Double(1.0)).is_err());
+
+        assert_eq!(split_32(0x1234_5678, WordOrder::Big), vec![0x1234, 0x5678]);
+        assert_eq!(
+            split_32(0x1234_5678, WordOrder::Little),
+            vec![0x5678, 0x1234]
         );
     }
 

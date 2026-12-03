@@ -85,6 +85,7 @@ pub(crate) fn configure_server(
     point_store: &PointStore,
     write_stats: &Arc<WriteStats>,
     history: &Arc<HistoryStore>,
+    write_back: Option<&comm_core::WriteBackQueue>,
 ) -> Result<ServerRuntime> {
     let endpoint = opcua.endpoint.trim();
 
@@ -307,6 +308,7 @@ pub(crate) fn configure_server(
                     store: point_store.clone(),
                     writable: matches!(point.access, PointAccess::ReadWrite),
                     write_stats: write_stats.clone(),
+                    write_back: write_back.cloned(),
                     history: Arc::clone(history),
                 },
             )

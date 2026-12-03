@@ -165,6 +165,7 @@ pub(crate) fn build_runtimes(
     point_store: &PointStore,
     write_stats: &Arc<WriteStats>,
     history: &Arc<HistoryStore>,
+    write_back: Option<&comm_core::WriteBackQueue>,
 ) -> Result<Vec<ServerRuntime>> {
     let mut runtimes = Vec::new();
 
@@ -180,8 +181,15 @@ pub(crate) fn build_runtimes(
         ensure_endpoint_free(&connection.opcua.endpoint)
             .with_context(|| format!("Server 连接 {} 端口不可用", connection.id))?;
         runtimes.push(
-            configure_server(&connection.opcua, points, point_store, write_stats, history)
-                .with_context(|| format!("Server 连接 {} 初始化失败", connection.id))?,
+            configure_server(
+                &connection.opcua,
+                points,
+                point_store,
+                write_stats,
+                history,
+                write_back,
+            )
+            .with_context(|| format!("Server 连接 {} 初始化失败", connection.id))?,
         );
     }
 

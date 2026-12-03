@@ -66,6 +66,7 @@ pub struct SourceRuntimeContext {
     generation: Arc<AtomicU64>,
     shutdown: Arc<AtomicBool>,
     store: PointStore,
+    write_back: Option<crate::WriteBackQueue>,
 }
 
 impl SourceRuntimeContext {
@@ -80,7 +81,20 @@ impl SourceRuntimeContext {
             generation,
             shutdown,
             store,
+            write_back: None,
         }
+    }
+
+    /// 挂上回写通道：上层写入落到 PointStore 后，会在这里排队等设备侧下发。
+    #[must_use]
+    pub fn with_write_back(mut self, queue: crate::WriteBackQueue) -> Self {
+        self.write_back = Some(queue);
+        self
+    }
+
+    /// 回写通道；设备侧（Modbus 等）每轮取走并下发。
+    pub fn write_back(&self) -> Option<&crate::WriteBackQueue> {
+        self.write_back.as_ref()
     }
 
     /// 当前点位配置快照；热重载后读到的就是新配置。
