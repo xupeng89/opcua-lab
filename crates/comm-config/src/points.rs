@@ -92,6 +92,10 @@ pub struct PointsConfig {
     #[serde(default)]
     pub events: Vec<EventConfig>,
 
+    /// 自定义 OPC UA View：在标准 Views 文件夹下暴露节点子集。
+    #[serde(default)]
+    pub views: Vec<ViewConfig>,
+
     /// 服务端历史数据；缺省开启，容量 1024，不按时间淘汰。
     #[serde(default)]
     pub history: HistoryConfig,
@@ -187,6 +191,33 @@ impl PointsConfig {
 
         self.points = expanded;
         Ok(self)
+    }
+}
+
+/// 一个自定义 OPC UA View。
+///
+/// View 只负责组织地址空间，不是数据源；客户端仍然读取它引用的普通节点。
+/// `nodes` 里填对象或点位的配置 ID（如 `Process`、`Pressure`、`Motor.Speed`），
+/// 服务端会在 View 节点下添加 `Organizes` 引用。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewConfig {
+    pub id: String,
+    /// View 的 BrowseName；缺省回退 `id`。
+    #[serde(default)]
+    pub browse_name: Option<String>,
+    pub display_name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    /// View 包含的对象/点位配置 ID；至少一个。
+    #[serde(default)]
+    pub nodes: Vec<String>,
+}
+
+impl ViewConfig {
+    /// BrowseName 缺省回退 ID。
+    pub fn browse_name(&self) -> &str {
+        self.browse_name.as_deref().unwrap_or(&self.id)
     }
 }
 

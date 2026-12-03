@@ -10,11 +10,11 @@ use crate::security::SecuritySettings;
 use anyhow::{Context, Result};
 use comm_config::{OpcuaConfig, PointAccess, PointsConfig};
 use comm_core::PointStore;
-use open62541::{Attributes, ObjectNode, Server, ServerRunner, VariableNode, ua};
+use open62541::{Attributes, Node, ObjectNode, Server, ServerRunner, VariableNode, ua};
 use open62541_sys::{
     UA_NS0ID_BASEDATAVARIABLETYPE, UA_NS0ID_BASEOBJECTTYPE, UA_NS0ID_HASCOMPONENT,
     UA_NS0ID_HASPROPERTY, UA_NS0ID_OBJECTSFOLDER, UA_NS0ID_ORGANIZES, UA_NS0ID_PROPERTYTYPE,
-    UA_NS0ID_STRING, UA_NS0ID_UINT32, UA_NS0ID_UINT64,
+    UA_NS0ID_STRING, UA_NS0ID_UINT32, UA_NS0ID_UINT64, UA_NS0ID_VIEWSFOLDER,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -246,6 +246,10 @@ pub(crate) fn configure_server(
         pending = unresolved;
     }
 
+    // View 的引用目标：对象和点位都在这里按配置 ID 登记。
+    // 自定义 View 不改变节点原有父子关系，只额外加一条 Organizes 引用。
+    let mut view_nodes = objects.clone();
+
     // Methods 挂在对象下，先于点位变量注册；回调直接写 PointStore。
     super::methods::register_methods(
         &server,
@@ -314,6 +318,8 @@ pub(crate) fn configure_server(
             )
             .with_context(|| format!("注册点位 {} 的变量节点失败", point.id))?;
 
+        view_nodes.insert(point.id.clone(), point_node_id.clone());
+
         // 标记 Historizing，第三方客户端才会认为该节点支持 HistoryRead。
         if history.point_enabled(&point.id) {
             server
@@ -352,6 +358,50 @@ pub(crate) fn configure_server(
 
         if let Some(authorization) = &authorization {
             authorization.register_point(point_node_id, point);
+        }
+    }
+
+    // 自定义 View：节点挂在标准 Views 文件夹下，子节点通过 Organizes 引用暴露。
+    // open62541 的 Browse 不支持 viewId 过滤，客户端要按 View 节点本身浏览。
+    for view in &points.views {
+        let view_node_id = ua::NodeId::string(ns, &view.id);
+        let display_name = ua::LocalizedText::new("zh-CN", &view.display_name)?;
+        let attributes = ua::ViewAttributes::default().with_display_name(&display_name);
+        let node = Node::new(
+            ua::NodeId::ns0(UA_NS0ID_VIEWSFOLDER),
+            ua::NodeId::ns0(UA_NS0ID_ORGANIZES),
+            ua::QualifiedName::new(ns, view.browse_name()),
+            attributes,
+        )
+        .with_requested_new_node_id(view_node_id.clone());
+
+        let added = server
+            .add_node(node)
+            .with_context(|| format!("注册 View {} 失败", view.id))?;
+
+        for target in &view.nodes {
+            let target_node = view_nodes
+                .get(target)
+                .with_context(|| format!("View {} 找不到节点 {}", view.id, target))?;
+            server
+                .add_reference(
+                    &added,
+                    &ua::NodeId::ns0(UA_NS0ID_ORGANIZES),
+                    &target_node.clone().into(),
+                    true,
+                )
+                .with_context(|| format!("View {} 添加引用 {} 失败", view.id, target))?;
+        }
+
+        if let Some(description) = view.description.as_deref() {
+            add_text_property(
+                &server,
+                ns,
+                &view_node_id,
+                &view.id,
+                "Description",
+                description,
+            )?;
         }
     }
 

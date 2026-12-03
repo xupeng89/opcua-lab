@@ -63,13 +63,15 @@ cargo run -p opcua-client-tui -- --connection opcua-client-secondary
 cargo run -p opcua-client-tui -- --root views
 
 # 直接以某个 View 为根
-cargo run -p opcua-client-tui -- --root s=ProcessView
+cargo run -p opcua-client-tui -- --root s=DataAccess
 
 # 服务端监控端同样支持；--root 只影响节点树，不影响点位发现与订阅
 cargo run -p opcua-server-tui -- --root views
 ```
 
-注意：open62541 服务端不支持 Browse 请求里的 `viewId` 过滤（带 viewId 一律返回 `BadViewIdUnknown`），所以「选中 View」的做法是把这个 View 节点本身当浏览根，而不是发带 view 的 Browse 请求。
+注意：open62541 服务端不支持 Browse 请求里的 `viewId` 过滤（带 viewId 一律返回 `BadViewIdUnknown`），所以「选中 View」的做法是把这个 View 节点本身当浏览根，而不是发带 view 的 Browse 请求。服务端 View 由 `points.toml` 的 `[[views]]` 定义，示例见 `docs/点位配置说明.md`；UaExpert 在 `Address Space -> Root -> Views` 下查看。
+
+`v` 是 TUI 的“分组视图 / 完整 Browse 树”开关，只在已经应用分组范围（`g` 建组并 `Enter` 应用）后才有意义；没有分组时按 `v` 不会产生服务端 View，也不会切换节点树。
 
 注意：启动服务端监控端之前，不要再手动跑一个占用 8840/8841 的 `opcua-server`，否则子进程会因端口被占而启动失败。
 

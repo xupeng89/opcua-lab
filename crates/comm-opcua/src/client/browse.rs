@@ -200,7 +200,8 @@ pub async fn browse_tree(
                 metadata,
             });
 
-            if node_class == ua::NodeClass::OBJECT {
+            // View 也是浏览根：它的子节点由 Organizes 引用给出，必须继续下钻。
+            if node_class == ua::NodeClass::OBJECT || node_class == ua::NodeClass::VIEW {
                 let mut path = parent_path.clone();
                 path.push(index);
 

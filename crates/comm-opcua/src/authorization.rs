@@ -865,6 +865,7 @@ mod tests {
             points,
             methods: Vec::new(),
             events: Vec::new(),
+            views: Vec::new(),
             history: comm_config::HistoryConfig::default(),
         }
     }

@@ -552,7 +552,83 @@ pub fn validate_points(config: &PointsConfig) -> Result<()> {
     }
 
     crate::methods::validate_methods(config)?;
+    validate_views(config)?;
     validate_events(config)?;
+
+    Ok(())
+}
+
+/// 自定义 View 校验：View ID 与对象/点位/方法共用命名空间，引用目标必须存在。
+fn validate_views(config: &PointsConfig) -> Result<()> {
+    let object_ids: HashSet<&str> = config
+        .objects
+        .iter()
+        .map(|object| object.id.as_str())
+        .collect();
+    let point_ids: HashSet<&str> = config
+        .points
+        .iter()
+        .map(|point| point.id.as_str())
+        .collect();
+    let method_ids: HashSet<&str> = config
+        .methods
+        .iter()
+        .map(|method| method.id.as_str())
+        .collect();
+
+    let mut used_ids: HashSet<&str> = object_ids
+        .iter()
+        .chain(point_ids.iter())
+        .chain(method_ids.iter())
+        .copied()
+        .collect();
+    let mut view_ids = HashSet::new();
+
+    for view in &config.views {
+        if view.id.trim().is_empty() || view.browse_name().trim().is_empty() {
+            bail!("View ID 和 BrowseName 不能为空");
+        }
+        if view.display_name.trim().is_empty() {
+            bail!("{}: View display_name 不能为空", view.id);
+        }
+        if view.display_name.chars().count() > 100 {
+            bail!("{}: View display_name 超过 100 字符", view.id);
+        }
+        if let Some(description) = view.description.as_deref() {
+            let trimmed = description.trim();
+            if trimmed.is_empty() {
+                bail!("{}: View description 不能为空白", view.id);
+            }
+            if trimmed.chars().count() > 200 {
+                bail!("{}: View description 超过 200 字符", view.id);
+            }
+        }
+
+        if !view_ids.insert(view.id.as_str()) {
+            bail!("View ID 重复: {}", view.id);
+        }
+        if !used_ids.insert(view.id.as_str()) {
+            bail!("节点 ID 重复: {}", view.id);
+        }
+
+        if view.nodes.is_empty() {
+            bail!("{}: View nodes 不能为空", view.id);
+        }
+
+        let mut seen = HashSet::new();
+        for target in &view.nodes {
+            if !object_ids.contains(target.as_str()) && !point_ids.contains(target.as_str()) {
+                bail!(
+                    "{}: View 引用了不存在的节点 {}（只支持 objects/points）",
+                    view.id,
+                    target
+                );
+            }
+            if !seen.insert(target.as_str()) {
+                bail!("{}: View 节点重复引用 {}", view.id, target);
+            }
+        }
+    }
 
     Ok(())
 }
@@ -876,6 +952,36 @@ client_cert_file = "/tmp/client.pem"
 client_key_file = "/tmp/client.key"
 "#;
         validate_mqtt(both).expect("CA + 双向证书应合法");
+    }
+
+    #[test]
+    fn views_require_existing_unique_targets() {
+        let valid = format!(
+            "{}\n[[views]]\nid = \"DataAccess\"\nbrowse_name = \"DataAccess\"\ndisplay_name = \"Data Access\"\ndescription = \"常用点位\"\nnodes = [\"Temperature\"]",
+            nested_points("Plant")
+        );
+        validate_points(&parse(&valid)).expect("合法 View 应通过");
+
+        let missing = format!(
+            "{}\n[[views]]\nid = \"DataAccess\"\ndisplay_name = \"Data Access\"\nnodes = [\"Missing\"]",
+            nested_points("Plant")
+        );
+        let error = validate_points(&parse(&missing)).expect_err("不存在的引用应报错");
+        assert!(error.to_string().contains("不存在的节点"), "{error}");
+
+        let duplicate = format!(
+            "{}\n[[views]]\nid = \"DataAccess\"\ndisplay_name = \"Data Access\"\nnodes = [\"Temperature\", \"Temperature\"]",
+            nested_points("Plant")
+        );
+        let error = validate_points(&parse(&duplicate)).expect_err("重复引用应报错");
+        assert!(error.to_string().contains("重复引用"), "{error}");
+
+        let collision = format!(
+            "{}\n[[views]]\nid = \"Temperature\"\ndisplay_name = \"Data Access\"\nnodes = [\"Temperature\"]",
+            nested_points("Plant")
+        );
+        let error = validate_points(&parse(&collision)).expect_err("View ID 与点位重名应报错");
+        assert!(error.to_string().contains("节点 ID 重复"), "{error}");
     }
 
     #[test]

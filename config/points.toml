@@ -250,3 +250,26 @@ condition = "above"
 threshold = 38.0
 severity = 600
 message = "Temperature above 38 °C"
+
+# === 自定义 Views ===
+# View 只组织地址空间，不复制节点；UaExpert 的 Data Access View 面板仍需手动拖变量。
+# 客户端可以浏览 Root -> Views -> DataAccess，或 TUI 用 --root s=DataAccess。
+[[views]]
+id = "DataAccess"
+browse_name = "DataAccess"
+display_name = "Data Access"
+description = "Process 下的数据点集合"
+nodes = [
+  "Temperature",
+  "Pressure",
+  "FlowRate",
+  "ValveOpening",
+  "PumpRunning",
+  "BatchCount",
+  "ProductName",
+  "TemperatureTrend",
+  "BatchSetpoints",
+  "Motor.Speed",
+  "Motor.Current",
+  "Motor.Running",
+]
