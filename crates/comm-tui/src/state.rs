@@ -105,6 +105,7 @@ pub fn parse_browse_root(text: &str) -> Result<BrowseRoot, String> {
 }
 
 /// 底部输入行当前模式：过滤输入、写入值输入、方法参数、手动加设备或新建分组。
+#[derive(Clone)]
 pub enum InputMode {
     Filter(String),
     Write(String),
@@ -117,6 +118,7 @@ pub enum InputMode {
 }
 
 /// 一次等待确认的方法调用；参数已解析成 UA Variant。
+#[derive(Clone)]
 pub struct PendingCall {
     pub name: String,
     pub object_id: ua::NodeId,
@@ -130,6 +132,8 @@ pub struct PendingCall {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScopeSnapshot {
     pub subscribe_all: bool,
+    /// 用户主动清空监听集合；回滚时也要恢复这个状态。
+    pub watch_empty: bool,
     /// 按分组下标记录启用状态；快照之后新建的分组回滚时视为停用。
     pub group_enabled: Vec<bool>,
 }
@@ -170,6 +174,7 @@ pub enum DeviceSource {
 }
 
 /// 写入确认：按 `w` 输入后先暂存，用户按 `y` 才真正提交。
+#[derive(Clone)]
 pub struct PendingWrite {
     pub name: String,
     pub node_id: ua::NodeId,
@@ -239,9 +244,12 @@ impl LiveValue {
     }
 }
 
+#[derive(Clone)]
 pub struct App {
     pub connected: bool,
     pub status: String,
+    /// Client Workspace 的 Server 标签行；单连接 TUI 为空。
+    pub tabs_line: Option<String>,
     /// 服务端当前会话数原始值（含本 TUI 自身连接，显示时扣除自身）；
     /// 非本仓库 Server 或未读到时为 None。
     pub client_sessions: Option<usize>,
@@ -312,6 +320,8 @@ pub struct App {
     pub switch_endpoint: Option<String>,
     /// 订阅范围：`true` 表示全量点位，`false` 表示只订阅启用的分组。
     pub subscribe_all: bool,
+    /// 用户已清空当前 Server 的监听集合；优先级高于 subscribe_all/groups。
+    pub watch_empty: bool,
     /// 会话内手工分组。
     pub groups: Vec<PointGroup>,
     /// 分组面板焦点：方向键/Enter 归面板使用。
@@ -343,6 +353,7 @@ impl App {
         Self {
             connected: false,
             status: "Connecting".into(),
+            tabs_line: None,
             client_sessions: None,
             attempt: 0,
             server_monitor: false,
@@ -381,12 +392,14 @@ impl App {
             devices: Vec::new(),
             switch_endpoint: None,
             subscribe_all: true,
+            watch_empty: false,
             groups: Vec::new(),
             group_panel: false,
             group_selected: 0,
             active_group: None,
             applied_scope: ScopeSnapshot {
                 subscribe_all: true,
+                watch_empty: false,
                 group_enabled: Vec::new(),
             },
             scope_actual: None,
@@ -540,7 +553,8 @@ impl App {
 
     /// 订阅范围应用成功后切换节点树：分组范围按组显示，全量范围恢复 Browse 树。
     pub fn show_scope_view(&mut self) {
-        self.group_view = !self.subscribe_all;
+        // Empty 仍保留完整 Browse 树，只是不订阅任何点位；不能把树也清空。
+        self.group_view = !self.subscribe_all && !self.watch_empty;
         self.rebuild_view();
     }
 
@@ -548,6 +562,7 @@ impl App {
     pub fn capture_scope(&mut self) {
         self.applied_scope = ScopeSnapshot {
             subscribe_all: self.subscribe_all,
+            watch_empty: self.watch_empty,
             group_enabled: self.groups.iter().map(|group| group.enabled).collect(),
         };
     }
@@ -555,6 +570,7 @@ impl App {
     /// 应用失败时回滚到最近一次成功应用的范围；快照后新建的分组视为停用。
     pub fn restore_applied_scope(&mut self) {
         self.subscribe_all = self.applied_scope.subscribe_all;
+        self.watch_empty = self.applied_scope.watch_empty;
         for (index, group) in self.groups.iter_mut().enumerate() {
             group.enabled = self
                 .applied_scope
@@ -567,6 +583,9 @@ impl App {
 
     /// 当前订阅范围：`None` 表示全量，`Some` 为启用分组的点位并集。
     pub fn subscription_filter(&self) -> Option<Vec<String>> {
+        if self.watch_empty {
+            return Some(Vec::new());
+        }
         if self.subscribe_all {
             return None;
         }
@@ -579,6 +598,9 @@ impl App {
 
     /// 头部摘要：`All points` 或 `Groups: 2/3 (5 pts)`。
     pub fn group_summary(&self) -> String {
+        if self.watch_empty {
+            return "Empty (0 pts)".into();
+        }
         if self.subscribe_all {
             return "All points".into();
         }
@@ -613,9 +635,32 @@ impl App {
         });
         let index = self.groups.len() - 1;
         self.subscribe_all = false;
+        self.watch_empty = false;
         self.active_group = Some(index);
         self.group_selected = index + 1;
         Some(index)
+    }
+
+    /// 清空当前 Server 的监听集合；保留 Browse 树与连接，只停止监控项。
+    pub fn clear_watch(&mut self) {
+        self.subscribe_all = false;
+        self.watch_empty = true;
+        self.groups.clear();
+        self.active_group = None;
+        self.group_panel = false;
+        self.group_selected = 0;
+        self.group_view = false;
+        self.rebuild_view();
+    }
+
+    /// 恢复 All points 虚拟视图。
+    pub fn restore_all_points(&mut self) {
+        self.subscribe_all = true;
+        self.watch_empty = false;
+        self.active_group = None;
+        self.group_panel = false;
+        self.group_view = false;
+        self.rebuild_view();
     }
 
     /// 把选中节点加入/移出当前编辑分组；对象节点连同其全部后代点位一起处理。
@@ -960,6 +1005,43 @@ mod tests {
         // 重名与空名拒绝。
         assert!(app.create_group("drive").is_none());
         assert!(app.create_group("  ").is_none());
+    }
+
+    #[test]
+    fn clear_watch_keeps_browse_tree_and_restore_returns_all_points() {
+        let mut app = App::new();
+        app.browse_entries = vec![
+            entry("Process", 0, "Object"),
+            entry("Process.Temperature", 1, "Double"),
+            entry("Process.Pressure", 1, "Double"),
+        ];
+        app.entries = app.browse_entries.clone();
+        app.refresh_visible();
+
+        // 默认 All points。
+        assert!(app.subscription_filter().is_none());
+        assert_eq!(app.group_summary(), "All points");
+
+        app.clear_watch();
+        assert!(app.watch_empty);
+        assert_eq!(app.subscription_filter(), Some(Vec::new()));
+        assert_eq!(app.group_summary(), "Empty (0 pts)");
+        assert!(!app.group_view, "清空监听不应清空 Browse 树");
+        assert_eq!(app.entries.len(), 3, "树仍可继续浏览和选点");
+
+        // 新建命名视图会退出 Empty，回到按组订阅。
+        let index = app.create_group("drive").unwrap();
+        assert!(!app.watch_empty);
+        assert!(!app.subscribe_all);
+        assert_eq!(app.active_group, Some(index));
+        app.toggle_group_subtree(0).unwrap();
+
+        // A 恢复 All points。
+        app.restore_all_points();
+        assert!(!app.watch_empty);
+        assert!(app.subscribe_all);
+        assert!(app.subscription_filter().is_none());
+        assert_eq!(app.group_summary(), "All points");
     }
 
     #[test]

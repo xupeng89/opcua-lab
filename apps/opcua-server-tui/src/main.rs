@@ -12,7 +12,7 @@ use comm_opcua::{
 };
 use comm_tui::{
     input::spawn_keyboard,
-    runtime::{is_noisy_server_log, run},
+    runtime::{TerminalUi, is_noisy_server_log, run},
     state::{App, BrowseRoot, ServerSummary, parse_browse_root},
     terminal::TerminalGuard,
 };
@@ -397,8 +397,9 @@ fn main() -> Result<()> {
             }
         });
 
+        let mut ui = TerminalUi { terminal: &mut terminal };
         tokio::select! {
-            result = run(&opcua.endpoint,&opcua.namespace_uri,&role,&mut app,&mut keys,&mut terminal, SubscriptionOptions::default(), EventOptions::default(), ReliabilitySettings::default(), Some(&mut server_logs), security, opcua.discovery.clone(), None, None, None) => result,
+            result = run(&opcua.endpoint, &opcua.namespace_uri, &role, &mut app, &mut keys, &mut ui, SubscriptionOptions::default(), EventOptions::default(), ReliabilitySettings::default(), Some(&mut server_logs), security, opcua.discovery.clone(), None, None, None) => result,
             _ = async { loop { tokio::time::sleep(Duration::from_secs(1)).await; if let Ok(Some(status))=server.child.try_wait() { return status; } } } => Err(anyhow::anyhow!("Server process exited; 若提示端口被占用，先用 lsof 找到旧实例并停止")),
         }
     })

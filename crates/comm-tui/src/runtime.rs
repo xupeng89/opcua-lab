@@ -27,6 +27,25 @@ use open62541::{AsyncClient, ua};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
+/// 会话绘制出口：单连接 TUI 直接画终端，多 Server Workspace 把快照发回主循环。
+pub trait SessionUi {
+    fn draw(&mut self, app: &App, endpoint: &str, role: &str) -> Result<()>;
+}
+
+/// 单连接 TUI 的终端实现。
+pub struct TerminalUi<'a> {
+    pub terminal: &'a mut TerminalGuard,
+}
+
+impl SessionUi for TerminalUi<'_> {
+    fn draw(&mut self, app: &App, endpoint: &str, role: &str) -> Result<()> {
+        self.terminal
+            .terminal
+            .draw(|frame| draw(frame, app, endpoint, role))?;
+        Ok(())
+    }
+}
+
 /// 周期性的模拟更新会刷屏 Events，只保留错误行和写入等有效日志。
 pub fn is_noisy_server_log(line: &str) -> bool {
     // 数据源（模拟或正式采集）的周期更新会刷屏，只保留错误行和写入日志。
@@ -167,14 +186,14 @@ async fn flush_queued_write(client: &AsyncClient, app: &mut App, timeout: Durati
 // 参数虽多，但每个都直接参与单次会话循环（连接描述 / UI 状态 / 输入 / 状态机），
 // 只有一个调用点，再拆参数结构体会是无收益的间接层。
 #[allow(clippy::too_many_arguments)]
-async fn session(
+async fn session<U: SessionUi>(
     endpoint: &str,
     namespace: &str,
     role: &str,
     client: &AsyncClient,
     app: &mut App,
     keys: &mut mpsc::UnboundedReceiver<event::KeyEvent>,
-    terminal: &mut TerminalGuard,
+    ui: &mut U,
     connection: &mut ConnectionStateMachine,
     subscription_options: SubscriptionOptions,
     event_options: EventOptions,
@@ -270,9 +289,7 @@ async fn session(
     let mut failures = 0u32;
 
     loop {
-        terminal
-            .terminal
-            .draw(|frame| draw(frame, app, endpoint, role))?;
+        ui.draw(app, endpoint, role)?;
         tokio::select! {
             discovery = discovery_rx.recv() => apply_discovery(app, discovery),
             _ = quit.recv() => {
@@ -983,13 +1000,13 @@ fn log_missing_points(app: &mut App, missing: &[String]) {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn run(
+pub async fn run<U: SessionUi>(
     endpoint: &str,
     namespace: &str,
     role: &str,
     app: &mut App,
     keys: &mut mpsc::UnboundedReceiver<event::KeyEvent>,
-    terminal: &mut TerminalGuard,
+    ui: &mut U,
     subscription_options: SubscriptionOptions,
     event_options: EventOptions,
     settings: ReliabilitySettings,
@@ -1054,9 +1071,7 @@ pub async fn run(
         app.server_metrics = None;
         app.subscription = None;
         app.status = format!("Connecting (attempt {attempt})");
-        terminal
-            .terminal
-            .draw(|frame| draw(frame, app, &active_endpoint, role))?;
+        ui.draw(app, &active_endpoint, role)?;
         app.log(format!("Connection attempt {attempt}: {active_endpoint}"));
 
         let connected = tokio::time::timeout(
@@ -1087,9 +1102,7 @@ pub async fn run(
                 // 发现与订阅可能耗时数秒；传输层已连通，先更新连接状态与颜色。
                 app.connected = true;
                 app.status = "Connected (discovering)".into();
-                terminal
-                    .terminal
-                    .draw(|frame| draw(frame, app, &active_endpoint, role))?;
+                ui.draw(app, &active_endpoint, role)?;
                 let result = session(
                     &active_endpoint,
                     namespace,
@@ -1097,7 +1110,7 @@ pub async fn run(
                     &client,
                     app,
                     keys,
-                    terminal,
+                    ui,
                     &mut connection,
                     subscription_options,
                     event_options,
@@ -1166,9 +1179,7 @@ pub async fn run(
         let retry = tokio::time::sleep(retry_delay);
         tokio::pin!(retry);
         loop {
-            terminal
-                .terminal
-                .draw(|frame| draw(frame, app, &active_endpoint, role))?;
+            ui.draw(app, &active_endpoint, role)?;
             tokio::select! {
                 _ = &mut retry => break,
                 discovery = discovery_rx.recv() => apply_discovery(app, discovery),

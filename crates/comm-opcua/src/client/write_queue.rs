@@ -22,7 +22,7 @@ pub struct QueuedWrite {
 }
 
 /// 有界 FIFO 写入队列。
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct WriteQueue {
     items: VecDeque<QueuedWrite>,
     capacity: usize,

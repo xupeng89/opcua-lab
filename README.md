@@ -129,10 +129,11 @@ cargo run -p opcua-server -- --source static
 终端 B：启动客户端调试端：
 
 ```sh
-# 默认第一个启用的 Client：opcua-client-main → 8840
+# 同时启动 client.toml 里所有启用的 Client 连接（默认 8840 + 8841）
 cargo run -p opcua-client-tui
 
-# 连接 8841
+# 只启动指定连接，便于单 Server 调试
+cargo run -p opcua-client-tui -- --connection opcua-client-main
 cargo run -p opcua-client-tui -- --connection opcua-client-secondary
 
 # 节点树从 Views 文件夹（i=87）起浏览，用来选某个 View；--root 也支持 i=<n> / s=<名称>
@@ -155,6 +156,7 @@ cargo run -p opcua-server
 
 | 按键                                  | 作用                                                                |
 | ------------------------------------- | ------------------------------------------------------------------- |
+| `[` / `]`                             | 在多 Server 标签间切换（输入模式下不拦截）                          |
 | `↑↓` / `j k`、`Home/End`、`PgUp/PgDn` | 在节点树/列表中选择、跳转                                           |
 | `Enter` / 空格                        | 展开/折叠节点；分组组名 `[组名]` 也可折叠                           |
 | `/`                                   | 过滤节点，`Enter` 应用，`Esc` 清除                                  |
@@ -171,7 +173,8 @@ cargo run -p opcua-server
 | `n` / `x`（分组面板）                 | 新建 / 删除分组                                                     |
 | `Enter`（分组面板）                   | 应用订阅范围（不重连）                                              |
 | `v`                                   | 切换“按组视图 / 完整 Browse 树”（先应用分组范围）                   |
-| `q` / `Ctrl-C`                        | 退出                                                                |
+| `X` / `A`                             | 清空当前监听集合 / 恢复 All points                                  |
+| `q` / `Ctrl-C`                        | 退出全部 Server 会话                                                |
 
 点位分组流程：
 
@@ -180,6 +183,9 @@ cargo run -p opcua-server
 3. 在节点树选中点位或对象，按 `Space` 加入当前组；对象会连同整棵子树变量一起加入。
 4. 再按 `g` 回到面板：`Space` 启用/停用组，`Enter` 应用；首行 `All points` 与分组互斥，多个启用组取并集。
 5. 应用成功后节点树自动切到 `[组名]` + 组内点位，指标行显示 `Scope Groups: n/m (k pts)`（服务器缺部分点位时显示 `实际/配置 pts`）；`v` 可切回完整树，Live values 始终只显示订阅范围内的点位。应用失败会回滚到上次成功范围。分组只在当前 TUI 会话有效，不写回配置。
+6. 按 `X` 清空当前 Server 的监听集合，进入 `Scope Empty (0 pts)`；连接和 Browse 树保留，可继续按 `g` 选点，或按 `A` 恢复 All points。
+
+不指定 `--connection` 时，Client TUI 会同时启动 `client.toml` 中所有启用的 Client 连接；每个 Server 有独立的会话、订阅和重连状态，顶部标签用 `[` / `]` 切换，后台 Server 继续收值。
 
 ### 6. 打包可执行文件（release）
 

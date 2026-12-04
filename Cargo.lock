@@ -909,6 +909,7 @@ dependencies = [
  "comm-config",
  "comm-opcua",
  "comm-tui",
+ "crossterm",
  "tokio",
 ]
 

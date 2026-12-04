@@ -9,6 +9,15 @@ pub struct TerminalGuard {
     pub(crate) terminal: Terminal<CrosstermBackend<Stdout>>,
 }
 impl TerminalGuard {
+    /// 由调用方提供完整帧绘制闭包；Workspace 用它叠加 Server 标签行。
+    pub fn draw<F>(&mut self, draw: F) -> Result<()>
+    where
+        F: FnOnce(&mut ratatui::Frame),
+    {
+        self.terminal.draw(draw)?;
+        Ok(())
+    }
+
     pub fn new() -> Result<Self> {
         enable_raw_mode()?;
         let mut out = io::stdout();

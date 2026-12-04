@@ -8,3 +8,4 @@ tokio = { workspace = true }
 comm-tui = { path = "../../crates/comm-tui" }
 comm-config = { path = "../../crates/comm-config" }
 comm-opcua = { path = "../../crates/comm-opcua" }
+crossterm = "0.28"

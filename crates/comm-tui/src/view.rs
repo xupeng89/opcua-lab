@@ -386,6 +386,7 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
         0
     };
     let header_height = 4
+        + u16::from(app.tabs_line.is_some())
         + peers.len() as u16
         + u16::from(app.server_metrics.is_some())
         + u16::from(app.process_cpu.is_some());
@@ -414,7 +415,14 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
     let vertical = Layout::vertical(constraints).split(area);
     let event_index = 4 + usize::from(event_hint);
     let controls_index = event_index + 1;
-    let mut lines = vec![Line::styled(
+    let mut lines = Vec::new();
+    if let Some(tabs) = &app.tabs_line {
+        lines.push(Line::styled(
+            tabs.clone(),
+            Style::default().fg(Color::Cyan).bold(),
+        ));
+    }
+    lines.push(Line::styled(
         format!(
             "{}  |  {}  |  {}{}",
             role,
@@ -423,7 +431,7 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
             other_sessions(app.client_sessions)
         ),
         summary_style(app.connected, app.client_sessions, app.server_monitor),
-    )];
+    ));
 
     // 同进程其他 Server 的汇总；选中实例的实时状态仍显示在首行。
     for peer in &peers {
@@ -453,11 +461,13 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
         lines.push(Line::styled(line, Style::default().fg(Color::DarkGray)));
     }
 
-    let header = Paragraph::new(lines).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title(" Connections "),
-    );
+    let header = Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(
+        if app.tabs_line.is_some() {
+            " Servers "
+        } else {
+            " Connections "
+        },
+    ));
     frame.render_widget(header, vertical[0]);
 
     // 发现面板：独立边框，扫描中/有结果/有错误时才出现（d 触发）。
@@ -771,11 +781,11 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
             "↑↓/jk select | Tab events/logs | x clear | Esc close | q quit".into()
         }
         (None, None, None) if app.group_panel => {
-            "↑↓/jk select | Space toggle | Enter apply | n new group | x delete | g/Esc close | q quit"
+            "↑↓/jk select | Space toggle | Enter apply | n new group | x delete | X clear | A all | g/Esc close | q quit"
                 .into()
         }
         (None, None, None) if app.active_group.is_some() => {
-            "Space add/remove selected subtree | ↑↓ navigate | g apply groups | Esc finish".into()
+            "Space add/remove selected subtree | ↑↓ navigate | g apply groups | X clear | A all | Esc finish".into()
         }
         (None, None, None) => {
             if app.discovery_focus {
@@ -785,7 +795,7 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
                 "Grouped view | v browse tree | g groups | ↑↓/jk select | Enter fold | Tab discovery | q quit"
                     .into()
             } else {
-                "↑↓/jk select | Enter fold | c call | o root | Bksp back | g groups | v view | e events | Tab discovery | d scan | m mDNS | l LDS | a add | / filter | q quit"
+                "↑↓/jk select | Enter fold | c call | o root | Bksp back | g groups | v view | X clear | A all | e events | Tab discovery | d scan | m mDNS | l LDS | a add | / filter | q quit"
                     .into()
             }
         }

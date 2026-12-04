@@ -13,7 +13,7 @@ pub struct ProcessSample {
 }
 
 /// 有状态的采样器：第一次采样只建立 CPU 时间基线，之后按墙钟增量计算百分比。
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct ProcessSampler {
     last: Option<(Instant, f64)>,
 }

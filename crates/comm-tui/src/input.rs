@@ -396,6 +396,14 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
                     ));
                 }
             }
+            KeyCode::Char('X') => {
+                app.clear_watch();
+                return Some(Command::ApplyGroups);
+            }
+            KeyCode::Char('A') => {
+                app.restore_all_points();
+                return Some(Command::ApplyGroups);
+            }
             KeyCode::Char('x') if app.group_selected > 0 => {
                 let index = app.group_selected - 1;
                 let removed = app.groups.remove(index);
@@ -541,6 +549,15 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
                     "View: browse tree"
                 });
             }
+        }
+        KeyCode::Char('X') => {
+            // 清空当前监听集合，但保留连接与 Browse 树；A 恢复 All points。
+            app.clear_watch();
+            return Some(Command::ApplyGroups);
+        }
+        KeyCode::Char('A') => {
+            app.restore_all_points();
+            return Some(Command::ApplyGroups);
         }
         KeyCode::Char('g') => {
             if app.active_group.is_some() {
@@ -697,6 +714,29 @@ mod tests {
                 .iter()
                 .all(|entry| entry.depth == 0 || entry.depth == 1)
         );
+    }
+
+    #[test]
+    fn clear_and_restore_all_points_keys_request_scope_apply() {
+        let mut app = app_with(&[("Temperature", true), ("Pressure", false)]);
+        assert!(app.subscription_filter().is_none());
+
+        assert!(matches!(
+            handle_key(&mut app, key(KeyCode::Char('X'))),
+            Some(Command::ApplyGroups)
+        ));
+        assert!(app.watch_empty);
+        assert_eq!(app.subscription_filter(), Some(Vec::new()));
+        assert_eq!(app.group_summary(), "Empty (0 pts)");
+        assert_eq!(app.entries.len(), 2, "清空后仍保留 Browse 树");
+
+        assert!(matches!(
+            handle_key(&mut app, key(KeyCode::Char('A'))),
+            Some(Command::ApplyGroups)
+        ));
+        assert!(!app.watch_empty);
+        assert!(app.subscription_filter().is_none());
+        assert_eq!(app.group_summary(), "All points");
     }
 
     #[test]

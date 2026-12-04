@@ -93,7 +93,8 @@ username = "operator"
 password = "operator-secret"
 
 # 第二个客户端连接：指向 server.toml 里的第二个 Server 实例。
-# opcua-client CLI 会同时运行两个连接；Client TUI 目前只显示第一个启用的连接。
+# opcua-client CLI 和 Client TUI 都会同时运行所有启用的 Client 连接；
+# Client TUI 用顶部 [ / ] 切换 Server，--connection 可只启动其中一个。
 [[connections]]
 id = "opcua-client-secondary"
 protocol = "opcua"
