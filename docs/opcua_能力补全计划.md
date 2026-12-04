@@ -186,12 +186,23 @@
 - `App` 增加 `browse_mode`，`1` / `2` / `3` 切换 Objects / Views / Watch；`g` 打开 Watch Views 面板。
 - `watch_empty` 优先级高于 `subscribe_all` 和命名视图：`X` 清空监听（保留连接、Browse 树和命名视图定义），`A` 恢复 `All points`；空集合重建订阅仍保留通道。
 - Watch Views 面板首行是 `All points`，命名视图由会话内 `PointGroup` 承载；每个 Server 标签的状态相互独立。
-- 新增 `config/client_project.toml` 项目状态：保存激活标签、每个连接的浏览方式/浏览根、Watch View 及点位/启停状态；启动时恢复，`S` 手动保存，`q` / `Ctrl-C` 退出前自动保存，`--project <path>` 可切换项目文件。项目文件只引用 `client.toml` 的连接 ID，不复制凭据。
+- 新增 `config/client_project.toml` 项目状态：保存激活标签、每个连接的浏览方式/浏览根、Watch View 及点位/启停状态；启动时恢复，`S` 手动保存，`q` / `Ctrl-C` 退出前自动保存，`--project <path>` 可切换项目文件。项目文件只引用 `client.toml` 的连接 ID，不复制凭据；运行中关闭的连接状态也会保留。
+- 运行中按 `N` 从未启动连接列表添加下一个 Server，按 `C` 关闭当前标签并放回待启动列表；`--connection` 只启动一个连接，其余连接自动进入 standby。
 
 尚未完成：
 
-- 运行中添加/关闭 Server、把发现结果保存为服务器列表。
+- 把发现结果/手动添加的设备保存为可复用的服务器列表（当前 `a` 仍只作用于会话内设备列表）。
 - 多 Server 快照节流、长时间运行内存/刷新频率验证，以及最终全局键位收敛。
+
+## 6.3 服务端 TUI 监控面板（已完成，2026-12-04）
+
+服务端 TUI 不再复用客户端的三列调试布局，而是以服务端身份和运行状态为主：
+
+- `App.server_monitor` / `App.server_id` 作为模式开关；顶部 `Server overview` 显示实例/端点、连接状态、Sessions、Points、Browse 方式与质量统计，宽屏追加 Uptime、Sim updates、Writes、Rejects 和进程 CPU/RSS，终端高度不足 30 行时进入 compact。
+- 右侧上半 `Server instances` 显示 `--server` 主实例和其他启用实例（`St` / `Cli` 列，`Cli` 扣除监控连接自身），下半 `Point details` 复用原有节点详情。
+- 底部默认 `Server log`，接入子进程 stdout/stderr；`e` 聚焦当前页签，`Tab` 在 `Server log` / `UA events` 间切换。日志面板高度随终端高度伸缩。
+- Controls 固定两行，窄屏也能完整显示 `e log`、`Tab disc`、`X clear`、`A all` 等动作；列宽在 80 列下仍能显示 `opcua-secondary`。
+- 已通过 `cargo test -p comm-tui -p opcua-server-tui`，并在真实 PTY 的 120x40 与 80x24 下冒烟；服务端实例表、日志、Point details 与 compact header 均正常。
 
 ## 7. P3：History 趋势（先 2 人日 spike）
 

@@ -13,7 +13,7 @@ use comm_opcua::{
 use comm_tui::{
     input::spawn_keyboard,
     runtime::{TerminalUi, is_noisy_server_log, run},
-    state::{App, BrowseMode, BrowseRoot, ServerSummary, parse_browse_root},
+    state::{App, BrowseMode, BrowseRoot, EventPaneTab, ServerSummary, parse_browse_root},
     terminal::TerminalGuard,
 };
 use std::{
@@ -363,6 +363,9 @@ fn main() -> Result<()> {
     let mut app = App::new();
     // 绿色只在出现外部客户端时显示；仅自身监控连接时为黄色。
     app.server_monitor = true;
+    app.server_id = Some(connection_id.to_owned());
+    // 服务端监控端默认展示子进程日志；按 e 聚焦，Tab 再切到 UA Events。
+    app.event_tab = EventPaneTab::Logs;
     if let Some(root) = browse_root {
         app.log(format!("Browse root: {}", root.label()));
         app.browse_mode = match &root {

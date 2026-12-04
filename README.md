@@ -113,6 +113,8 @@ cargo run -p opcua-server-tui -- --profile secure
 cargo run -p opcua-server-tui -- --server opcua-secondary
 ```
 
+Server TUI 顶部 `Server overview` 汇总实例/端点、连接状态、会话数、点位数与质量统计；宽屏追加 uptime 与进程 CPU/RSS，终端高度不足 30 行时自动进入 compact。右侧 `Server instances` 列出本进程拉起的其他启用实例，底部默认 `Server log`（`e` 聚焦，`Tab` 切换 `UA events`）。
+
 数据源可选（`--source` 会透传给 `opcua-server` 子进程）：
 
 ```sh
@@ -132,7 +134,7 @@ cargo run -p opcua-server -- --source static
 # 同时启动 client.toml 里所有启用的 Client 连接（默认 8840 + 8841）
 cargo run -p opcua-client-tui
 
-# 只启动指定连接，便于单 Server 调试
+# 只启动指定连接，便于单 Server 调试；其余配置连接进入 standby
 cargo run -p opcua-client-tui -- --connection opcua-client-main
 cargo run -p opcua-client-tui -- --connection opcua-client-secondary
 
@@ -157,6 +159,8 @@ cargo run -p opcua-server
 | 按键                                  | 作用                                                                |
 | ------------------------------------- | ------------------------------------------------------------------- |
 | `[` / `]`                             | 在多 Server 标签间切换（输入模式下不拦截）                          |
+| `N`                                   | 从 standby 添加下一个配置连接并切换（`--connection` 时尤其有用）  |
+| `C`                                   | 关闭当前 Server 标签，连接回到 standby；状态保留在项目文件中       |
 | `↑↓` / `j k`、`Home/End`、`PgUp/PgDn` | 在节点树/列表中选择、跳转                                           |
 | `Enter` / 空格                        | 展开/折叠节点；Watch View 组名 `[组名]` 也可折叠                    |
 | `/`                                   | 过滤节点，`Enter` 应用，`Esc` 清除                                  |

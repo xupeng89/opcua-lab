@@ -293,6 +293,8 @@ pub struct App {
     pub tabs_line: Option<String>,
     /// 当前浏览方式；`1/2/3` 切换，Watch 会打开监听视图面板。
     pub browse_mode: BrowseMode,
+    /// Server TUI 当前监控的连接 ID；Client TUI 为 None。
+    pub server_id: Option<String>,
     /// 服务端当前会话数原始值（含本 TUI 自身连接，显示时扣除自身）；
     /// 非本仓库 Server 或未读到时为 None。
     pub client_sessions: Option<usize>,
@@ -398,6 +400,7 @@ impl App {
             status: "Connecting".into(),
             tabs_line: None,
             browse_mode: BrowseMode::Objects,
+            server_id: None,
             client_sessions: None,
             attempt: 0,
             server_monitor: false,
@@ -483,7 +486,10 @@ impl App {
         self.event_focus = !self.event_focus;
         if self.event_focus {
             self.unread_events = 0;
-            self.event_tab = EventPaneTab::Events;
+            // Server TUI 默认停在运行日志；e 只聚焦当前页签，Tab 再切到 UA 事件。
+            if !self.server_monitor || self.event_tab == EventPaneTab::Events {
+                self.event_tab = EventPaneTab::Events;
+            }
             self.event_selected = 0;
         }
     }
@@ -928,6 +934,22 @@ mod tests {
         assert!(app.events.is_empty());
         assert_eq!(app.events_dropped, 0);
         assert_eq!(app.event_selected, 0);
+    }
+
+    #[test]
+    fn server_event_focus_keeps_default_log_tab() {
+        let mut app = App::new();
+        app.server_monitor = true;
+        app.event_tab = EventPaneTab::Logs;
+        app.toggle_event_focus();
+        assert!(app.event_focus);
+        assert_eq!(app.event_tab, EventPaneTab::Logs);
+
+        app.cycle_event_tab();
+        assert_eq!(app.event_tab, EventPaneTab::Events);
+        app.toggle_event_focus();
+        app.toggle_event_focus();
+        assert_eq!(app.event_tab, EventPaneTab::Events);
     }
 
     #[test]

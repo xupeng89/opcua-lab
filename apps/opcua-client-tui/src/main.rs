@@ -1,7 +1,7 @@
 mod workspace;
 
 use anyhow::{Context, Result};
-use comm_config::{OpcuaConfig, OpcuaRole, load_config, validate_config};
+use comm_config::{ConnectionConfig, OpcuaConfig, OpcuaRole, load_config, validate_config};
 use comm_opcua::{
     client::{EventOptions, SubscriptionOptions},
     reliability::ReliabilitySettings,
@@ -98,30 +98,133 @@ fn client_spec(
     })
 }
 
+/// 把 `client.toml` 拆成立即启动与待启动两组 Client 连接。
+///
+/// 默认启动所有启用的连接；`--connection` 只让指定连接立即启动，
+/// 其余连接保留在 standby，运行中可按 `N` 加入。
+fn split_specs(
+    config: &comm_config::AppConfig,
+    requested: Option<&str>,
+) -> Result<(Vec<ClientSpec>, Vec<ClientSpec>)> {
+    let mut active = Vec::new();
+    let mut standby = Vec::new();
+    for connection in &config.connections {
+        let ConnectionConfig::Opcua {
+            id,
+            role: OpcuaRole::Client,
+            enabled,
+            opcua,
+            ..
+        } = connection
+        else {
+            continue;
+        };
+        if requested == Some(id.as_str()) {
+            anyhow::ensure!(*enabled, "未找到启用的 OPC UA Client 连接: {id}");
+            active.push(client_spec(config, id, opcua)?);
+        } else if requested.is_none() && *enabled {
+            active.push(client_spec(config, id, opcua)?);
+        } else {
+            standby.push(client_spec(config, id, opcua)?);
+        }
+    }
+    if let Some(id) = requested
+        && !active.iter().any(|spec| spec.id == id)
+    {
+        anyhow::bail!("未找到启用的 OPC UA Client 连接: {id}");
+    }
+    Ok((active, standby))
+}
+
 fn main() -> Result<()> {
     let config = load_config("config/client.toml")?;
     validate_config(&config)?;
     let (requested, browse_root, project_path) = parse_args()?;
 
-    let mut specs = Vec::new();
-    match requested.as_deref() {
-        Some(id) => {
-            let opcua = config
-                .enabled_opcua_by_id(OpcuaRole::Client, id)
-                .with_context(|| format!("未找到启用的 OPC UA Client 连接: {id}"))?;
-            specs.push(client_spec(&config, id, opcua)?);
-        }
-        None => {
-            for (id, opcua) in config.enabled_opcua_connections(OpcuaRole::Client) {
-                specs.push(client_spec(&config, id, opcua)?);
-            }
-        }
-    }
+    let (specs, standby) = split_specs(&config, requested.as_deref())?;
     anyhow::ensure!(!specs.is_empty(), "未找到启用的 OPC UA Client 配置");
 
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     let local = LocalSet::new();
-    local.block_on(&runtime, run_workspace(specs, browse_root, project_path))
+    local.block_on(
+        &runtime,
+        run_workspace(specs, standby, browse_root, project_path),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_specs;
+    use comm_config::AppConfig;
+
+    fn config() -> AppConfig {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "opcua-client-main-test-{}-{}.toml",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let content = r#"
+[application]
+name = "test"
+config_version = 1
+
+[[connections]]
+id = "main"
+protocol = "opcua"
+role = "client"
+enabled = true
+
+[connections.opcua]
+endpoint = "opc.tcp://127.0.0.1:8840"
+application_uri = "urn:test:client"
+namespace_uri = "urn:test:lab"
+security_policy = "None"
+security_mode = "None"
+
+[[connections]]
+id = "standby"
+protocol = "opcua"
+role = "client"
+enabled = false
+
+[connections.opcua]
+endpoint = "opc.tcp://127.0.0.1:8841"
+application_uri = "urn:test:client"
+namespace_uri = "urn:test:lab"
+security_policy = "None"
+security_mode = "None"
+"#;
+        std::fs::write(&path, content).expect("write test config");
+        let config = comm_config::load_config(&path).expect("test config");
+        let _ = std::fs::remove_file(&path);
+        config
+    }
+
+    #[test]
+    fn default_starts_enabled_and_keeps_disabled_in_standby() {
+        let (active, standby) = split_specs(&config(), None).unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].id, "main");
+        assert_eq!(standby.len(), 1);
+        assert_eq!(standby[0].id, "standby");
+    }
+
+    #[test]
+    fn connection_filter_leaves_other_configured_servers_in_standby() {
+        let (active, standby) = split_specs(&config(), Some("main")).unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(standby.len(), 1);
+        assert_eq!(standby[0].id, "standby");
+    }
+
+    #[test]
+    fn missing_or_disabled_connection_filter_is_an_error() {
+        assert!(split_specs(&config(), Some("missing")).is_err());
+        assert!(split_specs(&config(), Some("standby")).is_err());
+    }
 }

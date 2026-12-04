@@ -1,4 +1,4 @@
-use crate::state::{App, BrowseMode, Entry, EventPaneTab, InputMode};
+use crate::state::{App, BrowseMode, Entry, EventPaneTab, InputMode, ServerSummary};
 use comm_core::PointQuality;
 use comm_opcua::client::ServerMetrics;
 use ratatui::{
@@ -210,6 +210,210 @@ fn server_metrics_line(metrics: &ServerMetrics) -> String {
     )
 }
 
+fn format_uptime(seconds: u64) -> String {
+    let hours = seconds / 3600;
+    let minutes = (seconds % 3600) / 60;
+    let secs = seconds % 60;
+    if hours > 0 {
+        format!("{hours:02}:{minutes:02}:{secs:02}")
+    } else {
+        format!("{minutes:02}:{secs:02}")
+    }
+}
+
+/// Server TUI 顶部概览：身份、连接状态、质量与服务端内部计数。
+fn server_header_lines(
+    app: &App,
+    endpoint: &str,
+    now: Instant,
+    compact: bool,
+) -> Vec<Line<'static>> {
+    let metrics = metrics(app, now);
+    let id = app.server_id.as_deref().unwrap_or("server");
+    let sessions = app
+        .client_sessions
+        .map(|count| count.saturating_sub(1).to_string())
+        .unwrap_or_else(|| "-".into());
+    let last_update = metrics
+        .last_update
+        .map(|updated| format!("{:.1}s ago", now.duration_since(updated).as_secs_f32()))
+        .unwrap_or_else(|| "-".into());
+
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled("⬢ ", Style::default().fg(Color::Cyan).bold()),
+            Span::styled("OPC UA SERVER", Style::default().fg(Color::Cyan).bold()),
+            Span::styled(format!("  {id}"), Style::default().fg(Color::White).bold()),
+            Span::styled(
+                format!("  {endpoint}"),
+                Style::default().fg(Color::DarkGray),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled(
+                if app.connected { "● " } else { "○ " },
+                summary_style(app.connected, app.client_sessions, true).bold(),
+            ),
+            Span::styled(
+                app.status.clone(),
+                summary_style(app.connected, app.client_sessions, true),
+            ),
+            Span::styled(
+                format!(
+                    "  |  Sessions {sessions}  |  Points {}  |  Browse {}",
+                    metrics.points,
+                    app.browse_mode.label()
+                ),
+                Style::default().fg(Color::DarkGray),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled(
+                format!("Good {}", metrics.good),
+                Style::default().fg(Color::Green),
+            ),
+            Span::raw("  "),
+            Span::styled(
+                format!("Uncertain {}", metrics.uncertain),
+                Style::default().fg(Color::Yellow),
+            ),
+            Span::raw("  "),
+            Span::styled(
+                format!("Bad {}", metrics.bad),
+                Style::default().fg(Color::Red),
+            ),
+            Span::styled(
+                format!("  |  Stale {}  |  Last update {last_update}", metrics.stale),
+                Style::default().fg(Color::DarkGray),
+            ),
+        ]),
+    ];
+
+    if !compact {
+        if let Some(server) = &app.server_metrics {
+            lines.push(Line::styled(
+                format!(
+                    "Uptime {}  |  Sim updates {}  |  Writes {}  |  Rejects {}",
+                    format_uptime(server.uptime_seconds),
+                    server.simulation_updates,
+                    server.external_writes,
+                    server.write_rejects
+                ),
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+        if let Some(line) = process_line(app) {
+            lines.push(Line::styled(line, Style::default().fg(Color::DarkGray)));
+        }
+    }
+    lines
+}
+
+fn server_header_height(app: &App, compact: bool) -> u16 {
+    let mut lines = 3_u16;
+    if !compact {
+        lines += u16::from(app.server_metrics.is_some());
+        lines += u16::from(app.process_cpu.is_some());
+    }
+    lines + 2
+}
+
+fn server_state_cell(connected: bool, status: &str) -> Cell<'static> {
+    let (label, color) = if connected {
+        ("● on", Color::Green)
+    } else if status.starts_with("Connecting") || status.starts_with("Recovering") {
+        ("◐", Color::Yellow)
+    } else {
+        ("○ off", Color::Red)
+    };
+    Cell::from(Span::styled(label, Style::default().fg(color)))
+}
+
+/// Server TUI 的实例列表：首行是当前监控实例，后面是其他启用的 Server。
+fn server_instances_table(app: &App, peers: &[ServerSummary]) -> Table<'static> {
+    let sessions = |count: Option<usize>| {
+        count
+            .map(|count| count.saturating_sub(1).to_string())
+            .unwrap_or_else(|| "-".into())
+    };
+    let selected_id = app.server_id.as_deref().unwrap_or("selected");
+    let mut rows = vec![
+        Row::new(vec![
+            Cell::from(format!("▶ {selected_id}")),
+            server_state_cell(app.connected, &app.status),
+            Cell::from(sessions(app.client_sessions)),
+        ])
+        .style(Style::default().fg(Color::Cyan).bold()),
+    ];
+    for peer in peers {
+        rows.push(Row::new(vec![
+            Cell::from(format!(" {}", peer.id)),
+            server_state_cell(peer.connected, &peer.status),
+            Cell::from(sessions(peer.sessions)),
+        ]));
+    }
+
+    Table::new(
+        rows,
+        [
+            Constraint::Percentage(65),
+            Constraint::Percentage(15),
+            Constraint::Percentage(20),
+        ],
+    )
+    .header(Row::new(["Server", "St", "Cli"]).style(Style::default().fg(Color::Cyan)))
+    .block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title(" Server instances "),
+    )
+    .column_spacing(1)
+}
+
+fn point_detail(app: &App, now: Instant) -> String {
+    let Some(e) = app.selected_entry() else {
+        return "No node selected".into();
+    };
+    let live = app.values.get(app.point_name(e));
+    let value = live
+        .and_then(|v| v.value.clone())
+        .unwrap_or_else(|| "--".into());
+    let quality = live
+        .map(|v| format!("{:?}", v.quality))
+        .unwrap_or_else(|| "-".into());
+    let updated = live
+        .map(|v| format!("{:.1}s ago", now.duration_since(v.updated_at).as_secs_f32()))
+        .unwrap_or_else(|| "-".into());
+    // 源时间相对本地时钟的滞后，能直接看出数据在链路上停了多久。
+    let source = live
+        .and_then(|v| v.source_time)
+        .map(
+            |time| match std::time::SystemTime::now().duration_since(time) {
+                Ok(elapsed) => format!("{:.1}s ago", elapsed.as_secs_f32()),
+                Err(_) => "clock skew".into(),
+            },
+        )
+        .unwrap_or_else(|| "-".into());
+    let description = e.metadata.description.as_deref().unwrap_or("-");
+    let point_kind = e.metadata.point_kind.as_deref().unwrap_or("-");
+    let engineering_unit = e.metadata.engineering_unit.as_deref().unwrap_or("-");
+    format!(
+        "Name: {}\nType: {}\nKind: {}\nUnit: {}\nDescription: {}\nAccess: {}\nNamespace: {}\nNode: {:?}\nValue: {}\nQuality: {}\nUpdated: {}\nSource: {}",
+        e.name,
+        e.data_type,
+        point_kind,
+        engineering_unit,
+        description,
+        if e.writable { "RW" } else { "R" },
+        e.metadata.namespace_index,
+        e.node_id,
+        value,
+        quality,
+        updated,
+        source,
+    )
+}
+
 fn point_row(app: &App, entry: &Entry, now: Instant) -> Row<'static> {
     let live = app.values.get(app.point_name(entry));
     let quality = live.map(|v| v.reported_quality(now, app.freshness));
@@ -341,6 +545,7 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
         .unwrap_or_default();
     let now = Instant::now();
     let area = frame.area();
+    let compact = area.height < 30;
     // 发现面板只在扫描中/有设备/有错误时出现：空闲时高度 0，不占常驻空间。
     // 设备行按分组排好，最多展示 DISCOVERY_ROWS 行，多出来的用 ↑/↓ 滚动。
     let device_view = build_device_rows(app);
@@ -385,11 +590,16 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
     } else {
         0
     };
-    let header_height = 5
-        + u16::from(app.tabs_line.is_some())
-        + peers.len() as u16
-        + u16::from(app.server_metrics.is_some())
-        + u16::from(app.process_cpu.is_some());
+    let header_height = if app.server_monitor {
+        server_header_height(app, compact)
+    } else {
+        5 + u16::from(app.tabs_line.is_some())
+            + peers.len() as u16
+            + u16::from(app.server_metrics.is_some())
+            + u16::from(app.process_cpu.is_some())
+    };
+    let event_height = if app.server_monitor && compact { 5 } else { 8 };
+    let controls_height = if app.server_monitor { 4 } else { 3 };
     // 分组面板：面板焦点时显示分组列表；勾选模式下常驻显示当前分组与操作提示。
     let group_height: u16 = if app.group_panel {
         (app.groups.len() as u16 + 3).clamp(6, 12)
@@ -410,60 +620,67 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
     if event_hint {
         constraints.push(Constraint::Length(1));
     }
-    constraints.push(Constraint::Length(8));
-    constraints.push(Constraint::Length(3));
+    constraints.push(Constraint::Length(event_height));
+    constraints.push(Constraint::Length(controls_height));
     let vertical = Layout::vertical(constraints).split(area);
     let event_index = 4 + usize::from(event_hint);
     let controls_index = event_index + 1;
-    let mut lines = Vec::new();
-    if let Some(tabs) = &app.tabs_line {
-        lines.push(Line::styled(
-            tabs.clone(),
-            Style::default().fg(Color::Cyan).bold(),
-        ));
-    }
-    lines.push(browse_mode_line(app.browse_mode));
-    lines.push(Line::styled(
-        format!(
-            "{}  |  {}  |  {}{}",
-            role,
-            endpoint,
-            app.status,
-            other_sessions(app.client_sessions)
-        ),
-        summary_style(app.connected, app.client_sessions, app.server_monitor),
-    ));
-
-    // 同进程其他 Server 的汇总；选中实例的实时状态仍显示在首行。
-    for peer in &peers {
+    let lines = if app.server_monitor {
+        server_header_lines(app, endpoint, now, compact)
+    } else {
+        let mut lines = Vec::new();
+        if let Some(tabs) = &app.tabs_line {
+            lines.push(Line::styled(
+                tabs.clone(),
+                Style::default().fg(Color::Cyan).bold(),
+            ));
+        }
+        lines.push(browse_mode_line(app.browse_mode));
         lines.push(Line::styled(
             format!(
                 "{}  |  {}  |  {}{}",
-                peer.id,
-                peer.endpoint,
-                peer.status,
-                other_sessions(peer.sessions)
+                role,
+                endpoint,
+                app.status,
+                other_sessions(app.client_sessions)
             ),
-            summary_style(peer.connected, peer.sessions, true),
+            summary_style(app.connected, app.client_sessions, app.server_monitor),
         ));
-    }
 
-    lines.push(Line::styled(
-        metrics_line(app, now),
-        Style::default().fg(Color::DarkGray),
-    ));
-    if let Some(metrics) = &app.server_metrics {
+        // 同进程其他 Server 的汇总；选中实例的实时状态仍显示在首行。
+        for peer in &peers {
+            lines.push(Line::styled(
+                format!(
+                    "{}  |  {}  |  {}{}",
+                    peer.id,
+                    peer.endpoint,
+                    peer.status,
+                    other_sessions(peer.sessions)
+                ),
+                summary_style(peer.connected, peer.sessions, true),
+            ));
+        }
+
         lines.push(Line::styled(
-            server_metrics_line(metrics),
+            metrics_line(app, now),
             Style::default().fg(Color::DarkGray),
         ));
-    }
-    if let Some(line) = process_line(app) {
-        lines.push(Line::styled(line, Style::default().fg(Color::DarkGray)));
-    }
+        if let Some(metrics) = &app.server_metrics {
+            lines.push(Line::styled(
+                server_metrics_line(metrics),
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+        if let Some(line) = process_line(app) {
+            lines.push(Line::styled(line, Style::default().fg(Color::DarkGray)));
+        }
+        lines
+    };
 
     let header = Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(
-        if app.tabs_line.is_some() {
+        if app.server_monitor {
+            " Server overview "
+        } else if app.tabs_line.is_some() {
             " Servers "
         } else {
             " Connections "
@@ -539,12 +756,21 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
         );
     }
 
-    let columns = Layout::horizontal([
-        Constraint::Percentage(32),
-        Constraint::Percentage(36),
-        Constraint::Percentage(32),
-    ])
-    .split(vertical[2]);
+    let columns = if app.server_monitor {
+        Layout::horizontal([
+            Constraint::Percentage(28),
+            Constraint::Percentage(34),
+            Constraint::Percentage(38),
+        ])
+        .split(vertical[2])
+    } else {
+        Layout::horizontal([
+            Constraint::Percentage(32),
+            Constraint::Percentage(36),
+            Constraint::Percentage(32),
+        ])
+        .split(vertical[2])
+    };
     let list_height = usize::from(columns[0].height.saturating_sub(2));
     let (list_start, list_end) = visible_window(app.visible.len(), app.selected, list_height);
     let items: Vec<ListItem> = app.visible[list_start..list_end]
@@ -627,53 +853,27 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
     .column_spacing(1)
     .row_highlight_style(Style::default().fg(Color::Black).bg(Color::Cyan));
     frame.render_stateful_widget(table, columns[1], &mut table_state);
-    let detail = if let Some(e) = app.selected_entry() {
-        let live = app.values.get(app.point_name(e));
-        let value = live
-            .and_then(|v| v.value.clone())
-            .unwrap_or_else(|| "--".into());
-        let quality = live
-            .map(|v| format!("{:?}", v.quality))
-            .unwrap_or_else(|| "-".into());
-        let updated = live
-            .map(|v| format!("{:.1}s ago", now.duration_since(v.updated_at).as_secs_f32()))
-            .unwrap_or_else(|| "-".into());
-        // 源时间相对本地时钟的滞后，能直接看出数据在链路上停了多久。
-        let source = live
-            .and_then(|v| v.source_time)
-            .map(
-                |time| match std::time::SystemTime::now().duration_since(time) {
-                    Ok(elapsed) => format!("{:.1}s ago", elapsed.as_secs_f32()),
-                    Err(_) => "clock skew".into(),
-                },
-            )
-            .unwrap_or_else(|| "-".into());
-        let description = e.metadata.description.as_deref().unwrap_or("-");
-        let point_kind = e.metadata.point_kind.as_deref().unwrap_or("-");
-        let engineering_unit = e.metadata.engineering_unit.as_deref().unwrap_or("-");
-        format!(
-            "Name: {}\nType: {}\nKind: {}\nUnit: {}\nDescription: {}\nAccess: {}\nNamespace: {}\nNode: {:?}\nValue: {}\nQuality: {}\nUpdated: {}\nSource: {}",
-            e.name,
-            e.data_type,
-            point_kind,
-            engineering_unit,
-            description,
-            if e.writable { "RW" } else { "R" },
-            e.metadata.namespace_index,
-            e.node_id,
-            value,
-            quality,
-            updated,
-            source,
-        )
+    let detail = point_detail(app, now);
+    let detail_area = if app.server_monitor && columns[2].height >= 6 {
+        let desired = (peers.len() as u16 + 4).clamp(5, 9);
+        let max = columns[2].height.saturating_sub(3);
+        let instances_height = desired.min(max).max(3);
+        let right = Layout::vertical([Constraint::Length(instances_height), Constraint::Min(3)])
+            .split(columns[2]);
+        frame.render_widget(server_instances_table(app, &peers), right[0]);
+        right[1]
     } else {
-        "No node selected".into()
+        columns[2]
     };
     frame.render_widget(
         Paragraph::new(detail)
-            .block(Block::default().borders(Borders::ALL).title(" Details "))
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(" Point details "),
+            )
             .wrap(Wrap { trim: false }),
-        columns[2],
+        detail_area,
     );
     if event_hint {
         let dropped = if app.events_dropped > 0 {
@@ -710,8 +910,11 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
             vertical[3],
         );
     }
+    let event_rows = usize::from(vertical[event_index].height.saturating_sub(2)).max(1);
     let event_title = match (app.event_tab, app.event_focus) {
+        (EventPaneTab::Events, true) if app.server_monitor => " UA events [focus] ".to_owned(),
         (EventPaneTab::Events, true) => " Events [focus] ".to_owned(),
+        (EventPaneTab::Logs, true) if app.server_monitor => " Server log [focus] ".to_owned(),
         (EventPaneTab::Logs, true) => " Logs [focus] ".to_owned(),
         (EventPaneTab::Events, false) => {
             let mut title = " Events ".to_owned();
@@ -723,6 +926,7 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
             }
             title
         }
+        (EventPaneTab::Logs, false) if app.server_monitor => " Server log ".to_owned(),
         (EventPaneTab::Logs, false) => " Logs ".to_owned(),
     };
     let event_style = if app.event_focus {
@@ -731,12 +935,12 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
         Style::default()
     };
     let event_body = match app.event_tab {
-        EventPaneTab::Events => event_panel_lines(app, 6),
+        EventPaneTab::Events => event_panel_lines(app, event_rows),
         EventPaneTab::Logs => app
             .logs
             .iter()
             .rev()
-            .take(6)
+            .take(event_rows)
             .rev()
             .map(|line| Line::raw(line.clone()))
             .collect(),
@@ -779,7 +983,11 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
             format!("New watch view: {text}█   [Enter] create [Esc] cancel")
         }
         (None, None, None) if app.event_focus => {
-            "↑↓/jk select | Tab events/logs | x clear | Esc close | q quit".into()
+            if app.server_monitor {
+                "Nav ↑↓/jk select · Tab log/events · x clear · Esc close\nAct q quit".into()
+            } else {
+                "↑↓/jk select | Tab events/logs | x clear | Esc close | q quit".into()
+            }
         }
         (None, None, None) if app.group_panel => {
             "↑↓/jk select | Space toggle | Enter apply | n new view | x delete | X clear | A all | g/Esc close | q quit"
@@ -798,16 +1006,23 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
             } else if app.tabs_line.is_some() {
                 "↑↓/jk select | Enter fold | c call | o root | Bksp back | 1/2/3 browse | g views | v view | S save | X clear | A all | e events | Tab discovery | d scan | m mDNS | l LDS | a add | / filter | q quit"
                     .into()
+            } else if app.server_monitor {
+                "Nav ↑↓/jk · Enter fold · / filter · 1/2/3 browse · e log · Tab disc\nAct r read · w write · c call · X clear · A all · q quit"
+                    .into()
             } else {
                 "↑↓/jk select | Enter fold | c call | o root | Bksp back | 1/2/3 browse | g views | v view | X clear | A all | e events | Tab discovery | d scan | m mDNS | l LDS | a add | / filter | q quit"
                     .into()
             }
         }
     };
-    frame.render_widget(
-        Paragraph::new(help).block(Block::default().borders(Borders::ALL).title(" Controls ")),
-        vertical[controls_index],
-    );
+    let controls =
+        Paragraph::new(help).block(Block::default().borders(Borders::ALL).title(" Controls "));
+    let controls = if app.server_monitor {
+        controls.wrap(Wrap { trim: true })
+    } else {
+        controls
+    };
+    frame.render_widget(controls, vertical[controls_index]);
 }
 
 /// 事件严重度着色：>=700 红、>=500 黄，其余默认。
@@ -940,10 +1155,13 @@ fn group_panel_lines(app: &App, start: usize, end: usize) -> Vec<Line<'static>> 
 #[cfg(test)]
 mod tests {
     use super::{
-        cpu_sparkline, draw, format_bytes, live_point_indices, metrics, process_line,
-        server_metrics_line, summary_style, visible_window,
+        cpu_sparkline, draw, format_bytes, format_uptime, live_point_indices, metrics,
+        process_line, server_header_height, server_header_lines, server_metrics_line,
+        summary_style, visible_window,
     };
-    use crate::state::{App, Entry, InputMode, LiveValue, STALE_AFTER};
+    use crate::state::{
+        App, Entry, EventPaneTab, InputMode, LiveValue, STALE_AFTER, ServerSummary,
+    };
     use comm_core::PointQuality;
     use comm_opcua::client::ServerMetrics;
     use open62541::ua;
@@ -1040,6 +1258,33 @@ mod tests {
         assert_eq!(metrics.bad, 1);
         assert_eq!(metrics.stale, 1);
         assert!(metrics.last_update.is_some_and(|last| last > now));
+    }
+
+    #[test]
+    fn server_header_grows_with_internal_metrics_and_compact_mode() {
+        let mut app = App::new();
+        app.server_monitor = true;
+        app.server_id = Some("opcua-main".into());
+        app.connected = true;
+        app.client_sessions = Some(2);
+        app.server_metrics = Some(ServerMetrics {
+            uptime_seconds: 3661,
+            points: 12,
+            simulation_updates: 345,
+            external_writes: 7,
+            write_rejects: 2,
+        });
+        app.process_cpu = Some(1.5);
+
+        let compact = server_header_lines(&app, "opc.tcp://127.0.0.1:8840", Instant::now(), true);
+        assert_eq!(compact.len(), 3);
+        assert_eq!(server_header_height(&app, true), 5);
+
+        let full = server_header_lines(&app, "opc.tcp://127.0.0.1:8840", Instant::now(), false);
+        assert_eq!(full.len(), 5);
+        assert_eq!(server_header_height(&app, false), 7);
+        assert_eq!(format_uptime(3661), "01:01:01");
+        assert_eq!(format_uptime(42), "00:42");
     }
 
     #[test]
@@ -1476,6 +1721,53 @@ mod tests {
             compact.contains("Events[focus]"),
             "面板标题应标记聚焦: {compact}"
         );
+    }
+
+    #[test]
+    fn server_dashboard_renders_overview_instances_and_log() {
+        let mut app = App::new();
+        app.server_monitor = true;
+        app.server_id = Some("opcua-main".into());
+        app.connected = true;
+        app.client_sessions = Some(1);
+        app.server_metrics = Some(ServerMetrics {
+            uptime_seconds: 42,
+            points: 12,
+            simulation_updates: 345,
+            external_writes: 7,
+            write_rejects: 2,
+        });
+        app.process_cpu = Some(1.5);
+        app.process_rss = Some(64 * 1024 * 1024);
+        app.event_tab = EventPaneTab::Logs;
+        app.logs.push("[server] session audit".into());
+        app.peer_servers.lock().unwrap().push(ServerSummary {
+            id: "opcua-secondary".into(),
+            endpoint: "opc.tcp://127.0.0.1:8841".into(),
+            connected: true,
+            sessions: Some(1),
+            status: "Connected".into(),
+        });
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal
+            .draw(|frame| {
+                draw(
+                    frame,
+                    &app,
+                    "opc.tcp://127.0.0.1:8840",
+                    "OPC UA SERVER MONITOR [opcua-main]",
+                )
+            })
+            .unwrap();
+        let compact: String = buffer_text(&terminal).split_whitespace().collect();
+
+        assert!(compact.contains("Serveroverview"), "{compact}");
+        assert!(compact.contains("Serverinstances"), "{compact}");
+        assert!(compact.contains("opcua-secondary"), "{compact}");
+        assert!(compact.contains("Serverlog"), "{compact}");
+        assert!(compact.contains("Uptime00:42"), "{compact}");
+        assert!(compact.contains("Controls"), "{compact}");
     }
 
     #[test]
