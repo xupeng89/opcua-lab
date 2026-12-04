@@ -1,4 +1,4 @@
-use crate::state::{App, Entry, EventPaneTab, InputMode};
+use crate::state::{App, BrowseMode, Entry, EventPaneTab, InputMode};
 use comm_core::PointQuality;
 use comm_opcua::client::ServerMetrics;
 use ratatui::{
@@ -385,7 +385,7 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
     } else {
         0
     };
-    let header_height = 4
+    let header_height = 5
         + u16::from(app.tabs_line.is_some())
         + peers.len() as u16
         + u16::from(app.server_metrics.is_some())
@@ -422,6 +422,7 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
             Style::default().fg(Color::Cyan).bold(),
         ));
     }
+    lines.push(browse_mode_line(app.browse_mode));
     lines.push(Line::styled(
         format!(
             "{}  |  {}  |  {}{}",
@@ -696,12 +697,12 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
             visible_window(app.groups.len() + 1, app.group_selected, inner_rows);
         let title = if app.group_panel {
             format!(
-                " Groups {}/{} ",
+                " Watch Views {}/{} ",
                 app.group_selected + 1,
                 app.groups.len() + 1
             )
         } else {
-            " Groups ".into()
+            " Watch Views ".into()
         };
         frame.render_widget(
             Paragraph::new(group_panel_lines(app, group_start, group_end))
@@ -775,27 +776,30 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
             format!("Add device: {text}█   [Enter] add host:port [Esc] cancel")
         }
         (_, _, Some(InputMode::GroupName(text))) => {
-            format!("New group: {text}█   [Enter] create [Esc] cancel")
+            format!("New watch view: {text}█   [Enter] create [Esc] cancel")
         }
         (None, None, None) if app.event_focus => {
             "↑↓/jk select | Tab events/logs | x clear | Esc close | q quit".into()
         }
         (None, None, None) if app.group_panel => {
-            "↑↓/jk select | Space toggle | Enter apply | n new group | x delete | X clear | A all | g/Esc close | q quit"
+            "↑↓/jk select | Space toggle | Enter apply | n new view | x delete | X clear | A all | g/Esc close | q quit"
                 .into()
         }
         (None, None, None) if app.active_group.is_some() => {
-            "Space add/remove selected subtree | ↑↓ navigate | g apply groups | X clear | A all | Esc finish".into()
+            "Space add/remove selected subtree | ↑↓ navigate | g apply watch views | X clear | A all | Esc finish".into()
         }
         (None, None, None) => {
             if app.discovery_focus {
                 "↑↓/jk select | Enter connect | Esc/Tab back to tree | d scan | m mDNS | l LDS | a add device | q quit"
                     .into()
             } else if app.group_view {
-                "Grouped view | v browse tree | g groups | ↑↓/jk select | Enter fold | Tab discovery | q quit"
+                "Watch view | v browse tree | g watch views | ↑↓/jk select | Enter fold | Tab discovery | q quit"
+                    .into()
+            } else if app.tabs_line.is_some() {
+                "↑↓/jk select | Enter fold | c call | o root | Bksp back | 1/2/3 browse | g views | v view | S save | X clear | A all | e events | Tab discovery | d scan | m mDNS | l LDS | a add | / filter | q quit"
                     .into()
             } else {
-                "↑↓/jk select | Enter fold | c call | o root | Bksp back | g groups | v view | X clear | A all | e events | Tab discovery | d scan | m mDNS | l LDS | a add | / filter | q quit"
+                "↑↓/jk select | Enter fold | c call | o root | Bksp back | 1/2/3 browse | g views | v view | X clear | A all | e events | Tab discovery | d scan | m mDNS | l LDS | a add | / filter | q quit"
                     .into()
             }
         }
@@ -850,7 +854,30 @@ fn event_panel_lines(app: &App, rows: usize) -> Vec<Line<'static>> {
         .collect()
 }
 
-/// 分组面板内容：首行固定为 `All points`，其后是会话内手工分组。
+fn browse_mode_line(active: BrowseMode) -> Line<'static> {
+    let mut spans = vec![Span::styled(
+        "Browse  ",
+        Style::default().fg(Color::DarkGray),
+    )];
+    for (index, mode) in [BrowseMode::Objects, BrowseMode::Views, BrowseMode::Watch]
+        .into_iter()
+        .enumerate()
+    {
+        let style = if mode == active {
+            Style::default().fg(Color::Cyan).bold()
+        } else {
+            Style::default().fg(Color::DarkGray)
+        };
+        spans.push(Span::styled(
+            format!("{} {}", index + 1, mode.label()),
+            style,
+        ));
+        spans.push(Span::raw("  "));
+    }
+    Line::from(spans)
+}
+
+/// 监听视图面板：首行固定为 `All points`，其后是会话内命名 Watch View。
 fn group_panel_lines(app: &App, start: usize, end: usize) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     if app.group_panel {
@@ -1102,7 +1129,10 @@ mod tests {
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
-        assert!(compact.contains("Groups"), "勾选模式下应显示分组面板");
+        assert!(
+            compact.contains("Watch Views"),
+            "勾选模式下应显示监听视图面板"
+        );
         assert!(compact.contains("Editing 'drive'"));
         assert!(compact.contains("Scope"));
 
@@ -1116,6 +1146,18 @@ mod tests {
             .join(" ");
         assert!(compact.contains("[x] All points") || compact.contains("[ ] All points"));
         assert!(compact.contains("drive (1 pts)"));
+    }
+
+    #[test]
+    fn browse_mode_line_marks_objects_views_watch() {
+        let mut app = App::new();
+        app.browse_mode = crate::state::BrowseMode::Views;
+        let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &app, "opc.tcp://127.0.0.1:0", "CLIENT"))
+            .unwrap();
+        let compact: String = buffer_text(&terminal).split_whitespace().collect();
+        assert!(compact.contains("Browse1Objects2Views3Watch"), "{compact}");
     }
 
     #[test]
@@ -1139,7 +1181,7 @@ mod tests {
         let compact: String = buffer_text(&terminal).split_whitespace().collect();
         assert!(compact.contains("group19"), "选中项应滚动到可见区域");
         assert!(!compact.contains("group00"), "窗口外首行不应渲染");
-        assert!(compact.contains("Groups21/21"), "标题应显示选中位置");
+        assert!(compact.contains("WatchViews21/21"), "标题应显示选中位置");
     }
 
     #[test]

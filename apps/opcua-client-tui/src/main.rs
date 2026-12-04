@@ -8,15 +8,17 @@ use comm_opcua::{
     security::SecuritySettings,
 };
 use comm_tui::state::{BrowseRoot, parse_browse_root};
+use std::path::PathBuf;
 use tokio::task::LocalSet;
 use workspace::{ClientSpec, run_workspace};
 
-/// 解析 `--connection <id>`、`--root <objects|views|i=<n>|s=<名称>>`。
+/// 解析 `--connection`、`--root`、`--project`。
 ///
 /// 不指定 `--connection` 时同时启动 client.toml 里所有启用的 Client 连接。
-fn parse_args() -> Result<(Option<String>, Option<BrowseRoot>)> {
+fn parse_args() -> Result<(Option<String>, Option<BrowseRoot>, PathBuf)> {
     let mut connection = None;
     let mut root = None;
+    let mut project = PathBuf::from("config/client_project.toml");
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         if let Some(id) = arg.strip_prefix("--connection=") {
@@ -27,6 +29,10 @@ fn parse_args() -> Result<(Option<String>, Option<BrowseRoot>)> {
             root = Some(parse_browse_root(value).map_err(anyhow::Error::msg)?);
             continue;
         }
+        if let Some(value) = arg.strip_prefix("--project=") {
+            project = PathBuf::from(value);
+            continue;
+        }
         match arg.as_str() {
             "--connection" => {
                 connection = Some(args.next().context("--connection 缺少连接 ID")?);
@@ -35,12 +41,15 @@ fn parse_args() -> Result<(Option<String>, Option<BrowseRoot>)> {
                 let value = args.next().context("--root 缺选取值")?;
                 root = Some(parse_browse_root(&value).map_err(anyhow::Error::msg)?);
             }
+            "--project" => {
+                project = PathBuf::from(args.next().context("--project 缺选取值")?);
+            }
             other => anyhow::bail!(
-                "未知参数: {other}（可用: --connection <id> / --root <objects|views|i=<n>|s=<名称>>）"
+                "未知参数: {other}（可用: --connection <id> / --root <objects|views|i=<n>|s=<名称>> / --project <path>）"
             ),
         }
     }
-    Ok((connection, root))
+    Ok((connection, root, project))
 }
 
 fn client_spec(
@@ -92,7 +101,7 @@ fn client_spec(
 fn main() -> Result<()> {
     let config = load_config("config/client.toml")?;
     validate_config(&config)?;
-    let (requested, browse_root) = parse_args()?;
+    let (requested, browse_root, project_path) = parse_args()?;
 
     let mut specs = Vec::new();
     match requested.as_deref() {
@@ -114,5 +123,5 @@ fn main() -> Result<()> {
         .enable_all()
         .build()?;
     let local = LocalSet::new();
-    local.block_on(&runtime, run_workspace(specs, browse_root))
+    local.block_on(&runtime, run_workspace(specs, browse_root, project_path))
 }

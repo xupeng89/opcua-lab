@@ -158,7 +158,7 @@ cargo run -p opcua-server
 | ------------------------------------- | ------------------------------------------------------------------- |
 | `[` / `]`                             | 在多 Server 标签间切换（输入模式下不拦截）                          |
 | `↑↓` / `j k`、`Home/End`、`PgUp/PgDn` | 在节点树/列表中选择、跳转                                           |
-| `Enter` / 空格                        | 展开/折叠节点；分组组名 `[组名]` 也可折叠                           |
+| `Enter` / 空格                        | 展开/折叠节点；Watch View 组名 `[组名]` 也可折叠                    |
 | `/`                                   | 过滤节点，`Enter` 应用，`Esc` 清除                                  |
 | `r`                                   | 读取选中点位                                                        |
 | `w`                                   | 输入写入值，`Enter` 后按 `y` 确认提交，其他键取消                   |
@@ -168,24 +168,38 @@ cargo run -p opcua-server
 | `a`                                   | 会话内手动添加 `host:port`，落到 `Manual` 组，不写回配置            |
 | `m`                                   | mDNS 浏览 `_opcua-tcp._tcp.local.` 并做 `GetEndpoints`              |
 | `l`                                   | LDS 查询：向 `discovery.lds.url` 发 FindServers 并做 `GetEndpoints` |
-| `g`                                   | 创建/打开点位分组面板                                               |
-| `Space`（分组勾选模式）               | 把当前点位或整棵子树加入/移出当前组                                 |
-| `n` / `x`（分组面板）                 | 新建 / 删除分组                                                     |
-| `Enter`（分组面板）                   | 应用订阅范围（不重连）                                              |
-| `v`                                   | 切换“按组视图 / 完整 Browse 树”（先应用分组范围）                   |
+| `1` / `2` / `3`                       | 浏览方式：Objects / Views / Watch（Watch 打开监听视图面板）        |
+| `g`                                   | 打开 Watch Views 面板；没有命名视图时先新建                          |
+| `Space`（Watch 面板）                 | 把当前点位或整棵子树加入/移出当前 Watch View                        |
+| `n` / `x`（Watch 面板）               | 新建 / 删除 Watch View                                              |
+| `Enter`（Watch 面板）                 | 应用订阅范围（不重连）                                              |
+| `v`                                   | 切换“Watch 视图 / 完整 Browse 树”（先应用 Watch 范围）              |
 | `X` / `A`                             | 清空当前监听集合 / 恢复 All points                                  |
-| `q` / `Ctrl-C`                        | 退出全部 Server 会话                                                |
+| `S`                                   | 保存当前项目到 `config/client_project.toml`                         |
+| `q` / `Ctrl-C`                        | 退出全部 Server 会话；退出前自动保存当前项目                        |
 
-点位分组流程：
+点位监听视图（Watch View）流程：
 
 1. 连接后默认订阅**全部点位**，指标行显示 `Scope All points`。
-2. 按 `g` → 输入组名 → 回车，进入勾选模式。
-3. 在节点树选中点位或对象，按 `Space` 加入当前组；对象会连同整棵子树变量一起加入。
-4. 再按 `g` 回到面板：`Space` 启用/停用组，`Enter` 应用；首行 `All points` 与分组互斥，多个启用组取并集。
-5. 应用成功后节点树自动切到 `[组名]` + 组内点位，指标行显示 `Scope Groups: n/m (k pts)`（服务器缺部分点位时显示 `实际/配置 pts`）；`v` 可切回完整树，Live values 始终只显示订阅范围内的点位。应用失败会回滚到上次成功范围。分组只在当前 TUI 会话有效，不写回配置。
-6. 按 `X` 清空当前 Server 的监听集合，进入 `Scope Empty (0 pts)`；连接和 Browse 树保留，可继续按 `g` 选点，或按 `A` 恢复 All points。
+2. 按 `g` 打开 Watch Views 面板；没有命名视图时先输入视图名，进入勾选模式。
+3. 在节点树选中点位或对象，按 `Space` 加入当前 Watch View；对象会连同整棵子树变量一起加入。
+4. 再按 `g` 回到面板：`Space` 启用/停用视图，`Enter` 应用；首行 `All points` 与命名视图互斥，多个启用视图取并集。
+5. 应用成功后节点树自动切到 `[视图名]` + 视图内点位，指标行显示 `Scope Watch: n/m (k pts)`（服务器缺部分点位时显示 `实际/配置 pts`）；`v` 可切回完整树，Live values 始终只显示订阅范围内的点位。应用失败会回滚到上次成功范围。命名 Watch View、启停状态和当前选择会保存到项目文件，重启后恢复。
+6. 按 `X` 清空当前 Server 的监听集合，进入 `Scope Empty (0 pts)`；连接、Browse 树和命名 Watch View 定义都保留，可继续按 `g` 选点，或按 `A` 恢复 All points。按 `3` 可重新打开 Watch 面板。
+7. `1` / `2` / `3` 分别切到 Objects、服务端 Views、客户端 Watch 三种浏览方式；每个 Server 标签各自维护自己的 Watch 状态。
 
-不指定 `--connection` 时，Client TUI 会同时启动 `client.toml` 中所有启用的 Client 连接；每个 Server 有独立的会话、订阅和重连状态，顶部标签用 `[` / `]` 切换，后台 Server 继续收值。
+不指定 `--connection` 时，Client TUI 会同时启动 `client.toml` 中所有启用的 Client 连接；每个 Server 有独立的会话、订阅、Watch View 和重连状态，顶部标签用 `[` / `]` 切换，后台 Server 继续收值。
+
+### 5.1 当前项目保存
+
+Client TUI 默认读写 `config/client_project.toml`，按 `S` 保存，`q` / `Ctrl-C` 退出前也会保存。项目文件只保存工作区状态：激活的 Server 标签、每个连接的方式/浏览根、Watch View 及点位/启停状态；连接端点、安全策略、证书和密码仍以 `client.toml` 为准，不会复制到项目文件。
+
+```sh
+# 使用另一个项目文件
+cargo run -p opcua-client-tui -- --project config/lab-a.toml
+```
+
+项目文件不存在时使用默认工作区；文件解析失败会显示在顶部状态行并继续启动，不会覆盖坏文件。
 
 ### 6. 打包可执行文件（release）
 
@@ -283,7 +297,7 @@ cargo run -p comm-opcua --example mdns_check
 - **局域网探测发现**：`discovery.scan` 配网段后，`client/scan.rs` 并发探端口（默认 4840/4841）+ 对命中主机 `GetEndpoints`，Client TUI 按 `d` 触发并显示 `Discovery: ... → N server(s)`；不需要对方广播，因此能发现任意厂商 Server（标准 LDS 仍受 open62541 0.12 绑定限制，见 `docs/成熟度与演进路线.md`）；
 - **发现结果直接切换 + 分组**：客户端 TUI 里按 `d` 才扫描（示例配置 `cidr = "127.0.0.1/32"` 本机演示、`ports = [4840, 4841, 8840, 8841]`、超时 200ms），扫描中/有设备时才出现独立 Discovery 面板；设备按**安全策略（设备类型）**分组，组标题带台数，多设备时窗口滚动且选中项居中。`↑/↓` 选、`Enter` 断开当前会话并按该端点重连（只收起面板，设备列表保留，再按 `Tab` 可重新打开）、`Esc`/`Tab` 回到节点树、`d` 重扫、`a` 会话内手动添加 `host:port`（固定落 `Manual` 组，重扫不覆盖，不写回配置；TUI 文案统一英文）。切换只改端点 URL，安全设置仍取 `security` 段——若目标服务器只公布 `None` 策略，需要先把 `security_policy/security_mode` 改成 `None`；
 - **订阅可观测性**：`SubscriptionSnapshot`（监控项数、通知数、Bad 通知数、最后通知时间），TUI 单行展示；
-- **会话内点位分组**：连上后默认订阅全部点位；按 `g` 创建手工分组（组名 ≤32 字符，输入组名 → 节点树 `Space` 把当前节点/整棵子树勾进组 → 再按 `g` 回到面板 `Enter` 应用）。面板首行 `All points` 与分组互斥，多个启用分组取并集；应用时只重建订阅范围（不重连），节点树自动切到按组视图（`[组名]` 顶层 + 组内点位），`v` 可在分组视图/完整 Browse 树之间切换；Live values 只显示订阅范围内的点位（组头不占行，切回完整树时未订阅点位也不出现）；应用失败自动回滚到上次成功范围，界面与订阅保持一致；切换 Server 后组内缺失的点位会打日志（`Group points not on this server`），`Scope` 显示实际/配置数（如 `1/2 pts`）；取消订阅的点位值会被清掉。分组不写回配置，重启 TUI 即消失；
+- **当前项目与 Watch View**：连上后默认订阅全部点位；按 `g` 打开 Watch Views 面板（没有视图时先输入视图名，节点树 `Space` 把当前节点/整棵子树勾进视图 → 再按 `g` 回到面板 `Enter` 应用）。面板首行 `All points` 与命名视图互斥，多个启用视图取并集；应用时只重建订阅范围（不重连），节点树自动切到 Watch 视图（`[视图名]` 顶层 + 视图内点位），`v` 可在 Watch 视图/完整 Browse 树之间切换；Live values 只显示订阅范围内的点位（视图头不占行，切回完整树时未订阅点位也不出现）；应用失败自动回滚到上次成功范围，界面与订阅保持一致；切换 Server 后视图内缺失的点位会打日志（`Watch view points not on this server`），`Scope` 显示实际/配置数（如 `1/2 pts`）；取消订阅的点位值会被清掉。`S` 或退出时保存当前项目到 `config/client_project.toml`，下次启动恢复激活标签、浏览方式和各连接的 Watch View；连接凭据仍只在 `client.toml`；
 - **点位元数据**：`description` / `point_kind`（telemetry/setpoint/status/command）/ `engineering_unit` 写进地址空间——open62541 0.12 的封装不能直接写 `Description` 属性，因此统一用标准 `HasProperty` 子节点承载（`Description`、`PointKind`、`EngineeringUnits`，NodeId 约定 `<点位id>.__meta.<属性名>`），UaExpert 可见；客户端 `read_point_metadata()` 按 `HasProperty` 浏览发现并读值，TUI `Details` 面板展示 `Kind` / `Unit` / `Description` / `Namespace`（`ns` 索引来自运行时按 URI 解析，配置里不存）；
 - **类型体系**：标量 5 种 + `DoubleArray`/`Int32Array`（ValueRank=1）+ `Struct`（配置语法糖，加载期展开为 Object + 子点位，只能按字段读写）。
 

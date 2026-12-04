@@ -990,7 +990,7 @@ fn log_missing_points(app: &mut App, missing: &[String]) {
         .join(", ");
     let more = missing.len().saturating_sub(5);
     app.log(format!(
-        "Group points not on this server (skipped): {shown}{}",
+        "Watch view points not on this server (skipped): {shown}{}",
         if more > 0 {
             format!(" (+{more} more)")
         } else {

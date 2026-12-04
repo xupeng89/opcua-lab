@@ -1,4 +1,4 @@
-use crate::state::{App, BrowseRoot, Device, DeviceSource, InputMode, PendingWrite};
+use crate::state::{App, BrowseMode, BrowseRoot, Device, DeviceSource, InputMode, PendingWrite};
 use comm_opcua::client::parse_method_arguments;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use open62541::ua;
@@ -226,7 +226,7 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
             },
             InputMode::GroupName(mut text) => match key.code {
                 KeyCode::Esc => {
-                    app.log("Group creation cancelled");
+                    app.log("Watch view creation cancelled");
                     app.group_panel = true;
                 }
                 KeyCode::Enter => match app.create_group(&text) {
@@ -236,12 +236,12 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
                         app.group_view = false;
                         app.rebuild_view();
                         app.log(format!(
-                            "Group '{}' created; Space on nodes to add/remove, g to apply",
+                            "Watch view '{}' created; Space on nodes to add/remove, g to apply",
                             app.groups[index].name
                         ));
                     }
                     None => {
-                        app.log("Group name empty, duplicated or too long (max 32 chars)");
+                        app.log("Watch view name empty, duplicated or too long (max 32 chars)");
                         app.input = Some(InputMode::GroupName(text));
                     }
                 },
@@ -380,6 +380,7 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
             KeyCode::Char(' ') => {
                 if app.group_selected == 0 {
                     app.subscribe_all = true;
+                    app.watch_empty = false;
                     // 「全量」与分组勾选互斥：清掉分组勾选，避免面板同时显示两组对勾。
                     for group in &mut app.groups {
                         group.enabled = false;
@@ -390,8 +391,9 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
                     let name = group.name.clone();
                     let enabled = group.enabled;
                     app.subscribe_all = false;
+                    app.watch_empty = false;
                     app.log(format!(
-                        "Group '{name}' {}",
+                        "Watch view '{name}' {}",
                         if enabled { "enabled" } else { "disabled" }
                     ));
                 }
@@ -404,6 +406,18 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
                 app.restore_all_points();
                 return Some(Command::ApplyGroups);
             }
+            KeyCode::Char('1') => {
+                app.set_browse_mode(BrowseMode::Objects);
+                return Some(Command::BrowseRoot(BrowseRoot::Standard(85)));
+            }
+            KeyCode::Char('2') => {
+                app.set_browse_mode(BrowseMode::Views);
+                return Some(Command::BrowseRoot(BrowseRoot::Standard(87)));
+            }
+            KeyCode::Char('3') => {
+                app.set_browse_mode(BrowseMode::Watch);
+                return None;
+            }
             KeyCode::Char('x') if app.group_selected > 0 => {
                 let index = app.group_selected - 1;
                 let removed = app.groups.remove(index);
@@ -415,7 +429,7 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
                     app.group_view = false;
                     app.rebuild_view();
                 }
-                app.log(format!("Group '{}' removed", removed.name));
+                app.log(format!("Watch view '{}' removed", removed.name));
             }
             KeyCode::Char('d') => return Some(Command::Scan),
             _ => {}
@@ -501,7 +515,7 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
                     Some((added, count)) => {
                         let name = app.groups[index].name.clone();
                         app.log(format!(
-                            "{} {count} point(s) {} group '{name}'",
+                            "{} {count} point(s) {} watch view '{name}'",
                             if added { "Added" } else { "Removed" },
                             if added { "to" } else { "from" }
                         ));
@@ -514,7 +528,7 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
         }
         KeyCode::Esc if app.active_group.is_some() => {
             app.active_group = None;
-            app.log("Group selection finished; press g to apply");
+            app.log("Watch view selection finished; press g to apply");
         }
         KeyCode::Char('/') => {
             app.input = Some(InputMode::Filter(app.filter.clone().unwrap_or_default()));
@@ -537,6 +551,17 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
         }
         KeyCode::Char('m') => return Some(Command::Mdns),
         KeyCode::Char('l') => return Some(Command::Lds),
+        KeyCode::Char('1') => {
+            app.set_browse_mode(BrowseMode::Objects);
+            return Some(Command::BrowseRoot(BrowseRoot::Standard(85)));
+        }
+        KeyCode::Char('2') => {
+            app.set_browse_mode(BrowseMode::Views);
+            return Some(Command::BrowseRoot(BrowseRoot::Standard(87)));
+        }
+        KeyCode::Char('3') => {
+            app.set_browse_mode(BrowseMode::Watch);
+        }
         KeyCode::Char('v') if !app.groups.is_empty() => {
             if app.subscribe_all {
                 app.log("Select a group scope (g) before grouped view");
@@ -560,6 +585,7 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
             return Some(Command::ApplyGroups);
         }
         KeyCode::Char('g') => {
+            app.set_browse_mode(BrowseMode::Watch);
             if app.active_group.is_some() {
                 app.active_group = None;
                 app.group_panel = true;
@@ -737,6 +763,40 @@ mod tests {
         assert!(!app.watch_empty);
         assert!(app.subscription_filter().is_none());
         assert_eq!(app.group_summary(), "All points");
+    }
+
+    #[test]
+    fn number_keys_request_objects_views_and_watch() {
+        let mut app = app_with(&[("Temperature", true)]);
+
+        assert!(matches!(
+            handle_key(&mut app, key(KeyCode::Char('2'))),
+            Some(Command::BrowseRoot(BrowseRoot::Standard(87)))
+        ));
+        assert_eq!(app.browse_mode, BrowseMode::Views);
+
+        assert!(matches!(
+            handle_key(&mut app, key(KeyCode::Char('1'))),
+            Some(Command::BrowseRoot(BrowseRoot::Standard(85)))
+        ));
+        assert_eq!(app.browse_mode, BrowseMode::Objects);
+
+        assert!(handle_key(&mut app, key(KeyCode::Char('3'))).is_none());
+        assert_eq!(app.browse_mode, BrowseMode::Watch);
+        assert!(app.group_panel);
+    }
+
+    #[test]
+    fn watch_panel_all_points_exits_empty() {
+        let mut app = app_with(&[("Temperature", true)]);
+        app.clear_watch();
+        app.group_panel = true;
+        app.group_selected = 0;
+
+        assert!(handle_key(&mut app, key(KeyCode::Char(' '))).is_none());
+        assert!(!app.watch_empty);
+        assert!(app.subscribe_all);
+        assert!(app.subscription_filter().is_none());
     }
 
     #[test]

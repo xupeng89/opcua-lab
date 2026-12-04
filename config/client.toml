@@ -1,3 +1,5 @@
+# 当前工作区状态（激活标签、浏览方式和 Watch View）默认保存在 client_project.toml；
+# 可用 `--project <path>` 指定其他项目文件。
 [application]
 name = "DTSP Communication Client"
 config_version = 1

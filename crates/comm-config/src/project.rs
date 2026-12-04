@@ -1,0 +1,212 @@
+//! Client TUI 的当前项目状态文件。
+//!
+//! 项目文件只保存“工作区状态”：当前标签、每个连接选择的浏览方式/浏览根、
+//! 命名 Watch View 及其点位。连接端点、安全策略和证书仍以 `client.toml` 为准，
+//! 项目文件只按连接 ID 引用，不复制密码或证书路径。
+
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::{fs, path::Path};
+
+/// 当前项目文件版本；结构变化时递增并做迁移。
+pub const CLIENT_PROJECT_VERSION: u32 = 1;
+
+/// 客户端当前项目。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientProject {
+    #[serde(default = "default_version")]
+    pub version: u32,
+    /// 退出/保存时激活的 Server 标签。
+    #[serde(default)]
+    pub active_connection: Option<String>,
+    /// 按连接保存的状态；`id` 对应 `client.toml` 中的 Client 连接 ID。
+    #[serde(default)]
+    pub connections: Vec<ProjectConnection>,
+}
+
+impl Default for ClientProject {
+    fn default() -> Self {
+        Self {
+            version: CLIENT_PROJECT_VERSION,
+            active_connection: None,
+            connections: Vec::new(),
+        }
+    }
+}
+
+impl ClientProject {
+    pub fn connection(&self, id: &str) -> Option<&ProjectConnection> {
+        self.connections
+            .iter()
+            .find(|connection| connection.id == id)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectConnection {
+    pub id: String,
+    #[serde(default)]
+    pub browse_mode: ProjectBrowseMode,
+    /// 浏览根：`objects` / `views` / `i=<n>` / `s=<名称>` / `n=<NodeId>`。
+    #[serde(default = "default_browse_root")]
+    pub browse_root: String,
+    #[serde(default)]
+    pub watch_selection: ProjectWatchSelection,
+    #[serde(default)]
+    pub views: Vec<ProjectWatchView>,
+}
+
+impl ProjectConnection {
+    pub fn new(id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            browse_mode: ProjectBrowseMode::Objects,
+            browse_root: default_browse_root(),
+            watch_selection: ProjectWatchSelection::All,
+            views: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectBrowseMode {
+    #[default]
+    Objects,
+    Views,
+    Watch,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectWatchSelection {
+    #[default]
+    All,
+    Views,
+    Empty,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectWatchView {
+    pub name: String,
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub points: Vec<String>,
+}
+
+impl ProjectWatchView {
+    pub fn new(
+        name: impl Into<String>,
+        points: impl IntoIterator<Item = String>,
+        enabled: bool,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            enabled,
+            points: points.into_iter().collect(),
+        }
+    }
+}
+
+fn default_version() -> u32 {
+    CLIENT_PROJECT_VERSION
+}
+
+fn default_browse_root() -> String {
+    "objects".into()
+}
+
+fn default_enabled() -> bool {
+    true
+}
+
+/// 读取项目文件；文件不存在时返回 `Ok(None)`，让上层用默认工作区启动。
+pub fn load_client_project(path: impl AsRef<Path>) -> Result<Option<ClientProject>> {
+    let path = path.as_ref();
+    if !path.exists() {
+        return Ok(None);
+    }
+    let content = fs::read_to_string(path)
+        .with_context(|| format!("无法读取客户端项目文件: {}", path.display()))?;
+    let project: ClientProject = toml::from_str(&content)
+        .with_context(|| format!("客户端项目 TOML 解析失败: {}", path.display()))?;
+    ensure!(
+        project.version == CLIENT_PROJECT_VERSION,
+        "客户端项目版本不支持: {}（期望 {}）",
+        project.version,
+        CLIENT_PROJECT_VERSION
+    );
+    Ok(Some(project))
+}
+
+/// 保存项目文件；父目录不存在时自动创建。
+pub fn save_client_project(path: impl AsRef<Path>, project: &ClientProject) -> Result<()> {
+    let path = path.as_ref();
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("无法创建项目目录: {}", parent.display()))?;
+    }
+    let content = toml::to_string_pretty(project)
+        .with_context(|| format!("客户端项目序列化失败: {}", path.display()))?;
+    fs::write(path, content)
+        .with_context(|| format!("无法写入客户端项目文件: {}", path.display()))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_round_trips_through_toml() {
+        let mut project = ClientProject {
+            active_connection: Some("main".into()),
+            ..ClientProject::default()
+        };
+        let mut connection = ProjectConnection::new("main");
+        connection.browse_mode = ProjectBrowseMode::Views;
+        connection.browse_root = "views".into();
+        connection.watch_selection = ProjectWatchSelection::Views;
+        connection.views.push(ProjectWatchView::new(
+            "drive",
+            vec!["Process.A".into(), "Process.B".into()],
+            true,
+        ));
+        project.connections.push(connection);
+
+        let encoded = toml::to_string_pretty(&project).unwrap();
+        let decoded: ClientProject = toml::from_str(&encoded).unwrap();
+        assert_eq!(decoded.version, CLIENT_PROJECT_VERSION);
+        assert_eq!(decoded.active_connection.as_deref(), Some("main"));
+        let main = decoded.connection("main").unwrap();
+        assert_eq!(main.browse_mode, ProjectBrowseMode::Views);
+        assert_eq!(main.watch_selection, ProjectWatchSelection::Views);
+        assert_eq!(main.views[0].points, vec!["Process.A", "Process.B"]);
+    }
+
+    #[test]
+    fn repository_default_project_is_valid() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/client_project.toml");
+        let project = load_client_project(&path)
+            .expect("默认项目文件可读")
+            .expect("默认项目文件存在");
+        assert_eq!(project.version, CLIENT_PROJECT_VERSION);
+        assert!(project.connection("opcua-client-main").is_some());
+    }
+
+    #[test]
+    fn missing_project_is_not_an_error() {
+        let path = std::env::temp_dir().join(format!(
+            "opcua-lab-project-missing-{}.toml",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&path);
+        assert!(load_client_project(&path).unwrap().is_none());
+    }
+}

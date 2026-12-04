@@ -59,6 +59,20 @@ impl BrowseRoot {
         }
     }
 
+    /// 可写回项目文件的浏览根字符串，能被 `parse_browse_root` 还原。
+    #[must_use]
+    pub fn config_value(&self) -> String {
+        match self {
+            Self::Standard(84) => "root".into(),
+            Self::Standard(85) => "objects".into(),
+            Self::Standard(86) => "types".into(),
+            Self::Standard(87) => "views".into(),
+            Self::Standard(id) => format!("i={id}"),
+            Self::Local(name) => format!("s={name}"),
+            Self::Node { node_id, .. } => format!("n={node_id}"),
+        }
+    }
+
     /// 解析成当前连接可用的 NodeId；`Local` 需要连接后才知道 ns 索引。
     #[must_use]
     pub fn node_id(&self, ns: u16) -> ua::NodeId {
@@ -99,9 +113,36 @@ pub fn parse_browse_root(text: &str) -> Result<BrowseRoot, String> {
         }
         return Ok(BrowseRoot::Local(name.to_owned()));
     }
+    if let Some(raw) = text.strip_prefix("n=") {
+        let node_id = raw
+            .parse::<ua::NodeId>()
+            .map_err(|error| format!("无法解析 NodeId: {raw} ({error})"))?;
+        return Ok(BrowseRoot::Node {
+            node_id,
+            label: raw.to_owned(),
+        });
+    }
     Err(format!(
         "无法识别 --root 取值: {text}（可用 objects / views / types / root / i=<n> / s=<名称>）"
     ))
+}
+
+/// 客户端浏览方式：对象树、服务端 Views、客户端监听视图。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BrowseMode {
+    Objects,
+    Views,
+    Watch,
+}
+
+impl BrowseMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Objects => "Objects",
+            Self::Views => "Views",
+            Self::Watch => "Watch",
+        }
+    }
 }
 
 /// 底部输入行当前模式：过滤输入、写入值输入、方法参数、手动加设备或新建分组。
@@ -250,6 +291,8 @@ pub struct App {
     pub status: String,
     /// Client Workspace 的 Server 标签行；单连接 TUI 为空。
     pub tabs_line: Option<String>,
+    /// 当前浏览方式；`1/2/3` 切换，Watch 会打开监听视图面板。
+    pub browse_mode: BrowseMode,
     /// 服务端当前会话数原始值（含本 TUI 自身连接，显示时扣除自身）；
     /// 非本仓库 Server 或未读到时为 None。
     pub client_sessions: Option<usize>,
@@ -354,6 +397,7 @@ impl App {
             connected: false,
             status: "Connecting".into(),
             tabs_line: None,
+            browse_mode: BrowseMode::Objects,
             client_sessions: None,
             attempt: 0,
             server_monitor: false,
@@ -551,6 +595,22 @@ impl App {
         self.refresh_visible();
     }
 
+    /// 切换浏览方式；Objects/Views 只改浏览根，Watch 打开监听视图面板。
+    pub fn set_browse_mode(&mut self, mode: BrowseMode) {
+        self.browse_mode = mode;
+        match mode {
+            BrowseMode::Watch => {
+                self.group_panel = true;
+                self.active_group = None;
+            }
+            BrowseMode::Objects | BrowseMode::Views => {
+                self.group_panel = false;
+                self.group_view = false;
+                self.active_group = None;
+            }
+        }
+    }
+
     /// 订阅范围应用成功后切换节点树：分组范围按组显示，全量范围恢复 Browse 树。
     pub fn show_scope_view(&mut self) {
         // Empty 仍保留完整 Browse 树，只是不订阅任何点位；不能把树也清空。
@@ -596,7 +656,7 @@ impl App {
         Some(points.into_iter().collect())
     }
 
-    /// 头部摘要：`All points` 或 `Groups: 2/3 (5 pts)`。
+    /// 头部摘要：`All points`、`Empty (0 pts)` 或 `Watch: 2/3 (5 pts)`。
     pub fn group_summary(&self) -> String {
         if self.watch_empty {
             return "Empty (0 pts)".into();
@@ -612,10 +672,10 @@ impl App {
         match self.scope_actual {
             // 实际订阅数与配置数不一致时（服务器缺部分点位）两者都显示。
             Some(actual) if actual != configured => format!(
-                "Groups: {enabled}/{} ({actual}/{configured} pts)",
+                "Watch: {enabled}/{} ({actual}/{configured} pts)",
                 self.groups.len()
             ),
-            _ => format!("Groups: {enabled}/{} ({configured} pts)", self.groups.len()),
+            _ => format!("Watch: {enabled}/{} ({configured} pts)", self.groups.len()),
         }
     }
 
@@ -641,11 +701,13 @@ impl App {
         Some(index)
     }
 
-    /// 清空当前 Server 的监听集合；保留 Browse 树与连接，只停止监控项。
+    /// 清空当前 Server 的监听集合；保留 Browse 树、连接和命名 Watch View 定义。
     pub fn clear_watch(&mut self) {
         self.subscribe_all = false;
         self.watch_empty = true;
-        self.groups.clear();
+        for group in &mut self.groups {
+            group.enabled = false;
+        }
         self.active_group = None;
         self.group_panel = false;
         self.group_selected = 0;
@@ -1029,8 +1091,15 @@ mod tests {
         assert!(!app.group_view, "清空监听不应清空 Browse 树");
         assert_eq!(app.entries.len(), 3, "树仍可继续浏览和选点");
 
+        // 清空监听只停用命名视图，不删除视图定义。
+        let drive = app.create_group("drive").unwrap();
+        app.clear_watch();
+        assert_eq!(app.groups.len(), 1, "清空监听不应删除命名视图定义");
+        assert!(!app.groups[drive].enabled);
+        app.restore_all_points();
+
         // 新建命名视图会退出 Empty，回到按组订阅。
-        let index = app.create_group("drive").unwrap();
+        let index = app.create_group("drive2").unwrap();
         assert!(!app.watch_empty);
         assert!(!app.subscribe_all);
         assert_eq!(app.active_group, Some(index));
@@ -1042,6 +1111,24 @@ mod tests {
         assert!(app.subscribe_all);
         assert!(app.subscription_filter().is_none());
         assert_eq!(app.group_summary(), "All points");
+    }
+
+    #[test]
+    fn browse_modes_switch_panel_and_tree_intent() {
+        let mut app = App::new();
+        assert_eq!(app.browse_mode, BrowseMode::Objects);
+
+        app.set_browse_mode(BrowseMode::Views);
+        assert_eq!(app.browse_mode, BrowseMode::Views);
+        assert!(!app.group_panel);
+
+        app.set_browse_mode(BrowseMode::Watch);
+        assert_eq!(app.browse_mode, BrowseMode::Watch);
+        assert!(app.group_panel);
+
+        app.set_browse_mode(BrowseMode::Objects);
+        assert!(!app.group_panel);
+        assert!(!app.group_view);
     }
 
     #[test]
@@ -1115,9 +1202,9 @@ mod tests {
         app.groups[0].points.insert("A".into());
         app.groups[0].points.insert("B".into());
         app.scope_actual = Some(1);
-        assert_eq!(app.group_summary(), "Groups: 1/1 (1/2 pts)");
+        assert_eq!(app.group_summary(), "Watch: 1/1 (1/2 pts)");
         app.scope_actual = Some(2);
-        assert_eq!(app.group_summary(), "Groups: 1/1 (2 pts)");
+        assert_eq!(app.group_summary(), "Watch: 1/1 (2 pts)");
     }
 
     #[test]
@@ -1149,6 +1236,8 @@ mod tests {
             parse_browse_root("s=ProcessView"),
             Ok(BrowseRoot::Local("ProcessView".into()))
         );
+        let node = parse_browse_root("n=ns=1;i=1234").expect("NodeId 根");
+        assert_eq!(node.config_value(), "n=ns=1;i=1234");
         assert!(parse_browse_root("s=").is_err());
         assert!(parse_browse_root("not-a-root").is_err());
     }

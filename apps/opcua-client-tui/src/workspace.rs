@@ -4,6 +4,10 @@
 //! 主循环只渲染当前选中的 Server，避免多终端互相覆盖。
 
 use anyhow::{Context, Result};
+use comm_config::{
+    ClientProject, ProjectBrowseMode, ProjectConnection, ProjectWatchSelection, ProjectWatchView,
+    load_client_project, save_client_project,
+};
 use comm_opcua::{
     DiscoveryConfig, DiscoveryScanConfig,
     client::{EventOptions, SubscriptionOptions},
@@ -15,12 +19,15 @@ use comm_opcua::{
 use comm_tui::{
     input::spawn_keyboard,
     runtime::{SessionUi, run},
-    state::{App, BrowseRoot},
+    state::{App, BrowseMode, BrowseRoot, PointGroup, parse_browse_root},
     terminal::TerminalGuard,
     view,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use std::time::Duration;
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use tokio::sync::mpsc;
 
 /// 一个 Client 会话的静态配置。
@@ -95,8 +102,16 @@ fn tab_line(tabs: &[Tab], active: usize) -> String {
     line
 }
 
-fn draw_active(terminal: &mut TerminalGuard, tabs: &mut [Tab], active: usize) -> Result<()> {
-    let line = tab_line(tabs, active);
+fn draw_active(
+    terminal: &mut TerminalGuard,
+    tabs: &mut [Tab],
+    active: usize,
+    status: Option<&str>,
+) -> Result<()> {
+    let mut line = tab_line(tabs, active);
+    if let Some(status) = status {
+        line.push_str(&format!("  |  {status}"));
+    }
     let tab = tabs
         .get_mut(active)
         .context("active server tab does not exist")?;
@@ -104,10 +119,117 @@ fn draw_active(terminal: &mut TerminalGuard, tabs: &mut [Tab], active: usize) ->
     terminal.draw(|frame| view::draw(frame, &tab.app, &tab.endpoint, &tab.role))
 }
 
+fn mode_for_root(root: &BrowseRoot) -> BrowseMode {
+    match root {
+        BrowseRoot::Standard(87) | BrowseRoot::Local(_) => BrowseMode::Views,
+        _ => BrowseMode::Objects,
+    }
+}
+
+/// 把项目文件中的连接状态合并到新建的 App；命令行 `--root` 优先级最高。
+fn apply_project_connection(
+    app: &mut App,
+    saved: Option<&ProjectConnection>,
+    cli_root: Option<&BrowseRoot>,
+) {
+    if let Some(root) = cli_root {
+        app.browse_mode = mode_for_root(root);
+        app.browse_root = root.clone();
+    } else if let Some(saved) = saved {
+        if let Ok(root) = parse_browse_root(&saved.browse_root) {
+            app.browse_root = root;
+        }
+        app.browse_mode = match saved.browse_mode {
+            ProjectBrowseMode::Objects => BrowseMode::Objects,
+            ProjectBrowseMode::Views => BrowseMode::Views,
+            ProjectBrowseMode::Watch => BrowseMode::Watch,
+        };
+    }
+
+    let Some(saved) = saved else {
+        return;
+    };
+    app.groups = saved
+        .views
+        .iter()
+        .map(|view| PointGroup {
+            name: view.name.clone(),
+            enabled: view.enabled,
+            points: view.points.iter().cloned().collect(),
+        })
+        .collect();
+    app.active_group = None;
+    app.group_panel = false;
+    app.group_selected = 0;
+    match saved.watch_selection {
+        ProjectWatchSelection::All => {
+            app.subscribe_all = true;
+            app.watch_empty = false;
+        }
+        ProjectWatchSelection::Views => {
+            app.subscribe_all = false;
+            app.watch_empty = false;
+        }
+        ProjectWatchSelection::Empty => {
+            app.subscribe_all = false;
+            app.watch_empty = true;
+        }
+    }
+    app.show_scope_view();
+}
+
+fn project_connection(tab: &Tab) -> ProjectConnection {
+    let selection = if tab.app.watch_empty {
+        ProjectWatchSelection::Empty
+    } else if tab.app.subscribe_all {
+        ProjectWatchSelection::All
+    } else {
+        ProjectWatchSelection::Views
+    };
+    ProjectConnection {
+        id: tab.id.clone(),
+        browse_mode: match tab.app.browse_mode {
+            BrowseMode::Objects => ProjectBrowseMode::Objects,
+            BrowseMode::Views => ProjectBrowseMode::Views,
+            BrowseMode::Watch => ProjectBrowseMode::Watch,
+        },
+        browse_root: tab.app.browse_root.config_value(),
+        watch_selection: selection,
+        views: tab
+            .app
+            .groups
+            .iter()
+            .map(|view| {
+                ProjectWatchView::new(view.name.clone(), view.points.iter().cloned(), view.enabled)
+            })
+            .collect(),
+    }
+}
+
+fn project_from_tabs(tabs: &[Tab], active: usize) -> ClientProject {
+    ClientProject {
+        version: comm_config::CLIENT_PROJECT_VERSION,
+        active_connection: tabs.get(active).map(|tab| tab.id.clone()),
+        connections: tabs.iter().map(project_connection).collect(),
+    }
+}
+
+fn save_workspace(path: &Path, tabs: &[Tab], active: usize) -> Result<()> {
+    save_client_project(path, &project_from_tabs(tabs, active))
+}
+
 /// 启动并运行所有 Client 会话；返回时所有后台任务随 LocalSet 结束。
-pub async fn run_workspace(specs: Vec<ClientSpec>, root: Option<BrowseRoot>) -> Result<()> {
+pub async fn run_workspace(
+    specs: Vec<ClientSpec>,
+    root: Option<BrowseRoot>,
+    project_path: PathBuf,
+) -> Result<()> {
     anyhow::ensure!(!specs.is_empty(), "没有启用的 OPC UA Client 连接");
 
+    let (project, mut project_status) = match load_client_project(&project_path) {
+        Ok(project) => (project, None),
+        Err(error) => (None, Some(format!("Project load failed: {error:#}"))),
+    };
     let mut terminal = TerminalGuard::new()?;
     let (snapshot_tx, mut snapshots) = mpsc::unbounded_channel::<Snapshot>();
     let (key_tx, mut keys) = mpsc::unbounded_channel();
@@ -117,9 +239,13 @@ pub async fn run_workspace(specs: Vec<ClientSpec>, root: Option<BrowseRoot>) -> 
     for (index, spec) in specs.into_iter().enumerate() {
         let (tab_key_tx, mut tab_key_rx) = mpsc::unbounded_channel();
         let mut app = App::new();
-        if let Some(root) = root.clone() {
-            app.browse_root = root;
-        }
+        apply_project_connection(
+            &mut app,
+            project
+                .as_ref()
+                .and_then(|project| project.connection(&spec.id)),
+            root.as_ref(),
+        );
         tabs.push(Tab {
             id: spec.id.clone(),
             endpoint: spec.endpoint.clone(),
@@ -163,11 +289,15 @@ pub async fn run_workspace(specs: Vec<ClientSpec>, root: Option<BrowseRoot>) -> 
         });
     }
 
-    let mut active = 0usize;
+    let mut active = project
+        .as_ref()
+        .and_then(|project| project.active_connection.as_deref())
+        .and_then(|id| tabs.iter().position(|tab| tab.id == id))
+        .unwrap_or(0);
     let mut dirty = true;
     loop {
         if dirty {
-            draw_active(&mut terminal, &mut tabs, active)?;
+            draw_active(&mut terminal, &mut tabs, active, project_status.as_deref())?;
             dirty = false;
         }
 
@@ -183,6 +313,7 @@ pub async fn run_workspace(specs: Vec<ClientSpec>, root: Option<BrowseRoot>) -> 
                     .get(active)
                     .is_some_and(|tab| tab.app.input.is_none());
                 if global && key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+                    let _ = save_workspace(&project_path, &tabs, active);
                     break;
                 }
                 if global {
@@ -197,7 +328,24 @@ pub async fn run_workspace(specs: Vec<ClientSpec>, root: Option<BrowseRoot>) -> 
                             dirty = true;
                             continue;
                         }
+                        KeyCode::Char('S') => {
+                            match save_workspace(&project_path, &tabs, active) {
+                                Ok(()) => {
+                                    project_status = Some(format!(
+                                        "Project saved: {}",
+                                        project_path.display()
+                                    ));
+                                }
+                                Err(error) => {
+                                    project_status = Some(format!("Project save failed: {error:#}"));
+                                }
+                            }
+                            dirty = true;
+                            continue;
+                        }
                         KeyCode::Char('q') => {
+                            // 未处于输入模式时 q 退出整个 Workspace；退出前保存当前项目。
+                            let _ = save_workspace(&project_path, &tabs, active);
                             // 未处于输入模式时 q 退出整个 Workspace；输入字符 q 仍交给当前会话。
                             for tab in &tabs {
                                 let _ = tab.keys.send(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
@@ -222,8 +370,9 @@ pub async fn run_workspace(specs: Vec<ClientSpec>, root: Option<BrowseRoot>) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::{Tab, tab_line};
-    use comm_tui::state::App;
+    use super::{Tab, apply_project_connection, project_from_tabs, save_workspace, tab_line};
+    use comm_config::{ProjectBrowseMode, ProjectWatchSelection, load_client_project};
+    use comm_tui::state::{App, BrowseMode, BrowseRoot};
     use tokio::sync::mpsc;
 
     fn tab(id: &str, connected: bool) -> Tab {
@@ -248,5 +397,103 @@ mod tests {
         assert!(line.contains(" [1] ● plant-a"), "{line}");
         let empty = tab_line(&[], 0);
         assert!(empty.is_empty());
+    }
+    fn tab_with_project_state() -> Tab {
+        let mut tab = tab("opcua-client-main", true);
+        tab.app.browse_mode = BrowseMode::Views;
+        tab.app.browse_root = BrowseRoot::Standard(87);
+        tab.app.subscribe_all = false;
+        tab.app.watch_empty = false;
+        let view = tab.app.create_group("drive").unwrap();
+        tab.app.groups[view].points.insert("Process.A".into());
+        tab.app.groups[view].points.insert("Process.B".into());
+        tab
+    }
+
+    #[test]
+    fn project_captures_per_connection_watch_state() {
+        let tabs = vec![tab_with_project_state(), tab("secondary", false)];
+        let project = project_from_tabs(&tabs, 0);
+        assert_eq!(
+            project.active_connection.as_deref(),
+            Some("opcua-client-main")
+        );
+        assert_eq!(project.connections.len(), 2);
+        let main = project.connection("opcua-client-main").unwrap();
+        assert_eq!(main.browse_mode, ProjectBrowseMode::Views);
+        assert_eq!(main.browse_root, "views");
+        assert_eq!(main.watch_selection, ProjectWatchSelection::Views);
+        assert_eq!(main.views.len(), 1);
+        assert_eq!(main.views[0].name, "drive");
+        assert!(main.views[0].enabled);
+        assert_eq!(main.views[0].points, vec!["Process.A", "Process.B"]);
+    }
+
+    #[test]
+    fn project_round_trips_into_new_app() {
+        let tabs = vec![tab_with_project_state()];
+        let project = project_from_tabs(&tabs, 0);
+        let mut app = App::new();
+        apply_project_connection(&mut app, project.connection("opcua-client-main"), None);
+        assert_eq!(app.browse_mode, BrowseMode::Views);
+        assert_eq!(app.browse_root, BrowseRoot::Standard(87));
+        assert!(!app.subscribe_all);
+        assert!(!app.watch_empty);
+        assert_eq!(app.groups.len(), 1);
+        assert_eq!(app.groups[0].name, "drive");
+        assert!(app.groups[0].points.contains("Process.A"));
+    }
+
+    #[test]
+    fn command_line_root_wins_over_project_root() {
+        let tabs = vec![tab_with_project_state()];
+        let project = project_from_tabs(&tabs, 0);
+        let mut app = App::new();
+        apply_project_connection(
+            &mut app,
+            project.connection("opcua-client-main"),
+            Some(&BrowseRoot::Standard(85)),
+        );
+        assert_eq!(app.browse_mode, BrowseMode::Objects);
+        assert_eq!(app.browse_root, BrowseRoot::Standard(85));
+        // 项目里的 Watch View 仍然保留。
+        assert_eq!(app.groups.len(), 1);
+    }
+
+    #[test]
+    fn empty_selection_is_restored_with_view_definitions() {
+        let mut tab = tab_with_project_state();
+        tab.app.clear_watch();
+        let project = project_from_tabs(&[tab], 0);
+        let saved = project.connection("opcua-client-main").unwrap();
+        assert_eq!(saved.watch_selection, ProjectWatchSelection::Empty);
+        assert_eq!(saved.views.len(), 1);
+
+        let mut app = App::new();
+        apply_project_connection(&mut app, Some(saved), None);
+        assert!(app.watch_empty);
+        assert_eq!(app.groups.len(), 1);
+    }
+
+    #[test]
+    fn save_workspace_writes_and_reloads_project_file() {
+        let tabs = vec![tab_with_project_state()];
+        let path =
+            std::env::temp_dir().join(format!("opcua-client-project-{}.toml", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        save_workspace(&path, &tabs, 0).unwrap();
+        let loaded = load_client_project(&path).unwrap().unwrap();
+        assert_eq!(
+            loaded.active_connection.as_deref(),
+            Some("opcua-client-main")
+        );
+        assert_eq!(
+            loaded
+                .connection("opcua-client-main")
+                .unwrap()
+                .watch_selection,
+            ProjectWatchSelection::Views
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }

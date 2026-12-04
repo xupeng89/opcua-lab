@@ -1,11 +1,13 @@
 pub mod loader;
 pub mod model;
 pub mod opcua;
+pub mod project;
 pub mod startup;
 pub mod validator;
 
 pub use model::*;
 pub use opcua::{OpcuaConnection, OpcuaConnections};
+pub use project::*;
 
 pub use loader::{load_config, load_points};
 pub use startup::{

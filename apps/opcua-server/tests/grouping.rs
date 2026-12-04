@@ -262,3 +262,41 @@ async fn failed_rebuild_keeps_old_subscription_and_rolls_back_scope() -> Result<
     disconnect(client).await;
     Ok(())
 }
+
+/// 清空监听：空监控集合也能建立订阅，连接和通道保留，只是没有点位更新。
+#[tokio::test]
+async fn clearing_watch_keeps_empty_subscription_alive() -> Result<()> {
+    let port = free_port()?;
+    let (endpoint, _server) = TestServer::start(port, GROUP_POINTS)?;
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, NAMESPACE_URI).await?;
+    let mut points: Vec<_> = browse_objects(&client, ns).await?.into_iter().collect();
+    points.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let local = LocalSet::new();
+    local
+        .run_until(async {
+            let mut app = App::new();
+            app.clear_watch();
+            assert!(app.watch_empty);
+            let (target, missing) = points_for_subscription(&app, &points);
+            assert!(target.is_empty());
+            assert!(missing.is_empty());
+
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let subscription =
+                SubscriptionSession::start(&client, &target, tx, fast_options()).await?;
+            assert_eq!(subscription.snapshot().monitored_items, 0);
+            let updates = collect_updates(&mut rx, Duration::from_millis(400)).await;
+            assert!(updates.is_empty(), "空监控集合不应有点位通知: {updates:?}");
+
+            app.restore_all_points();
+            assert!(app.subscription_filter().is_none());
+            drop(subscription);
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?;
+
+    disconnect(client).await;
+    Ok(())
+}

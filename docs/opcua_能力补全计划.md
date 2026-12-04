@@ -175,6 +175,24 @@
 - 边界：open62541 服务端不支持 Browse 请求的 `viewId` 过滤，带 viewId 会返回 `BadViewIdUnknown`，因此只能把 View 节点本身当浏览根；不要把它和 UaExpert 的 `Data Access View` 面板混淆，后者是客户端订阅面板。
 - 验收：`apps/opcua-server/tests/views.rs` 验证 View 出现在 Views 文件夹、只暴露配置引用、原 Objects 层级不受影响；`comm-config` 单测覆盖不存在引用、重复引用与 ID 冲突。
 
+## 6.2 客户端 Workspace 与 Watch View（进行中，2026-12-04）
+
+目标是把 Client TUI 从单连接调试器推进成通用客户端：同一进程连接多个 Server，每个 Server 独立 Session、Subscription 和重连；监听集合有 `All points` / 命名 Watch View / `Empty` 三种状态；浏览方式分为 Objects / Views / Watch。
+
+已完成：
+
+- `workspace.rs` 为每个启用连接启动独立 `App` 任务，通过 `SnapshotUi` 把状态快照回主循环；主循环只渲染当前标签，顶部 Server 标签行支持 `[` / `]` 切换，后台连接继续更新。
+- 默认读取 `client.toml` 的全部启用 Client 连接，`--connection` 只启动指定一个；`--root` 对所有标签生效。
+- `App` 增加 `browse_mode`，`1` / `2` / `3` 切换 Objects / Views / Watch；`g` 打开 Watch Views 面板。
+- `watch_empty` 优先级高于 `subscribe_all` 和命名视图：`X` 清空监听（保留连接、Browse 树和命名视图定义），`A` 恢复 `All points`；空集合重建订阅仍保留通道。
+- Watch Views 面板首行是 `All points`，命名视图由会话内 `PointGroup` 承载；每个 Server 标签的状态相互独立。
+- 新增 `config/client_project.toml` 项目状态：保存激活标签、每个连接的浏览方式/浏览根、Watch View 及点位/启停状态；启动时恢复，`S` 手动保存，`q` / `Ctrl-C` 退出前自动保存，`--project <path>` 可切换项目文件。项目文件只引用 `client.toml` 的连接 ID，不复制凭据。
+
+尚未完成：
+
+- 运行中添加/关闭 Server、把发现结果保存为服务器列表。
+- 多 Server 快照节流、长时间运行内存/刷新频率验证，以及最终全局键位收敛。
+
 ## 7. P3：History 趋势（先 2 人日 spike）
 
 - 当前状态：spike 最小闭环已完成，详见 [`history_趋势.md`](history_趋势.md)

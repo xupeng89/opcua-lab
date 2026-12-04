@@ -13,7 +13,7 @@ use comm_opcua::{
 use comm_tui::{
     input::spawn_keyboard,
     runtime::{TerminalUi, is_noisy_server_log, run},
-    state::{App, BrowseRoot, ServerSummary, parse_browse_root},
+    state::{App, BrowseMode, BrowseRoot, ServerSummary, parse_browse_root},
     terminal::TerminalGuard,
 };
 use std::{
@@ -365,6 +365,10 @@ fn main() -> Result<()> {
     app.server_monitor = true;
     if let Some(root) = browse_root {
         app.log(format!("Browse root: {}", root.label()));
+        app.browse_mode = match &root {
+            BrowseRoot::Standard(87) | BrowseRoot::Local(_) => BrowseMode::Views,
+            _ => BrowseMode::Objects,
+        };
         app.browse_root = root;
     }
     if let Ok(mut peers) = app.peer_servers.lock() {
