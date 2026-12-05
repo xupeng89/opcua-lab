@@ -89,10 +89,10 @@ cargo build -p opcua-server -p opcua-client-tui -p opcua-server-tui
 cargo run -p opcua-server-tui
 ```
 
-启动入口是 `config/active.toml`：里面的 `profile` 决定用哪套 `server` + `points`，路径相对 `config/`。当前仓库里是 `profile = "no_security"`（UaExpert 联调用）；要切回带安全，把它改成 `"secure"`，或启动时传 `--profile secure`。
+启动入口是 `config/active.toml`：里面的 `profile` 决定用哪套 `server` + `points`，路径相对 `config/`。仓库默认是 `profile = "secure"`（首次运行先执行 `./scripts/gen-dev-certs.sh`）；本机无安全联调时传 `--profile no_security`。
 
 - `secure` 配置档：`config/server.toml` + `config/points.toml`，`Basic256Sha256 / SignAndEncrypt`，用户名 `operator` / `operator-secret`、`viewer` / `viewer-secret`。
-- `no_security` 配置档：`config/server-no-security.toml` + `config/points-no-security.toml`，`None/None` + 匿名。endpoint 以文件为准（当前是 `172.17.2.162:4840`），内置 LDS 在 `4850`；点表去掉了 `read_roles/write_roles` 和 `[[methods]]`，因为无用户时点表不能带角色，否则启动会报“点位配置了 read_roles/write_roles，但未配置 security.users”。
+- `no_security` 配置档：`config/server-no-security.toml` + `config/points-no-security.toml`，`None/None` + 匿名。endpoint 默认 `opc.tcp://127.0.0.1:8840`，内置 LDS 在 `4850`；点表去掉了 `read_roles/write_roles` 和 `[[methods]]`，因为无用户时点表不能带角色，否则启动会报“点位配置了 read_roles/write_roles，但未配置 security.users”。
 
 不改文件，临时切换配置档：
 
@@ -101,9 +101,9 @@ cargo run -p opcua-server-tui -- --profile no_security
 cargo run -p opcua-server-tui -- --profile secure
 ```
 
-若 `4840` 仍被本机 `opcua-python/server.py` 占用，`opcua-server` 会在绑定阶段报端口不可用；此时把 `config/server-no-security.toml` 的 endpoint 改回 `8840`，或先停掉 Python 模拟服务。
+若 `4840` 仍被本机 `opcua-python/server.py` 占用，`no_security` 默认走 `8840`，不受影响；只有 `8840` 也被占用时，才需要停掉占用进程或改 endpoint。
 
-`--config` / `--points` 仍保留为直接指定文件的逃生口，但不要和 `--profile` 混用；两个都给出时不会读取 `active.toml`。TUI 会把解析后的实际路径同时用于自身和它拉起的 `opcua-server` 子进程。UaExpert 直连 endpoint 中写的地址（当前是 `opc.tcp://172.17.2.162:4840`；如果改回 `8840` 就用 8840），安全策略选 `None / None`、认证选 `Anonymous`；要让 UaExpert 通过 LDS 发现，在自定义发现地址里填 `opc.tcp://172.17.2.162:4850`。
+`--config` / `--points` 仍保留为直接指定文件的逃生口，但不要和 `--profile` 混用；两个都给出时不会读取 `active.toml`。TUI 会把解析后的实际路径同时用于自身和它拉起的 `opcua-server` 子进程。UaExpert 直连 `no_security` 端点时，Endpoint 写 `opc.tcp://127.0.0.1:8840`（跨机改成 Server 的局域网 IP），安全策略选 `None / None`、认证选 `Anonymous`；要让 UaExpert 通过 LDS 发现，在自定义发现地址里填 `opc.tcp://127.0.0.1:4850`。
 
 安全配置跨机使用时，除改 `endpoint` 外，还必须把局域网 IP 加进 `scripts/gen-dev-certs.sh` 的 server SAN 并重新生成证书，否则 UaExpert 会报证书主机名不匹配。
 

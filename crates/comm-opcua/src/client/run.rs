@@ -7,6 +7,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::task::LocalSet;
 
+use crate::SERVER_STATUS_STATE_NODE_ID;
 use crate::client::browse::browse_objects;
 use crate::client::connection::{connect_checked, resolve_namespace};
 use crate::client::subscription::{PointUpdate, SubscriptionOptions, SubscriptionSession};
@@ -180,7 +181,7 @@ async fn run_connected_session(
                         }
                         let probe = tokio::time::timeout(
                             settings.heartbeat_timeout,
-                            client.read_value(&ua::NodeId::numeric(0, 2255)),
+                            client.read_value(&ua::NodeId::numeric(0, SERVER_STATUS_STATE_NODE_ID)),
                         )
                         .await;
                         if probe.is_ok_and(|result| result.is_ok()) {

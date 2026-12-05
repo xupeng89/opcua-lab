@@ -227,7 +227,7 @@ let client = connect_checked(endpoint, settings.connect_timeout, &security).awai
 
 - 建连超时：`[connections.opcua.reliability] connect_timeout_ms`（缺省 5000）。
 - 身份：`security.username` / `password`（单用户）或 `security.users`（服务端多用户 + 角色）。
-- **保活是自己做的**：`client/run.rs` 周期读 Server 标准节点 **`i=2255`（NamespaceArray）**，连续失败达到 `max_heartbeat_failures`（缺省 2）先降级并进入恢复窗口，超过 `session_recovery_ms`（缺省 5s）仍未恢复才判定会话丢失。
+- **保活是自己做的**：`client/run.rs` 周期读 Server 标准节点 **`i=2259`（ServerState）**，连续失败达到 `max_heartbeat_failures`（缺省 2）先降级并进入恢复窗口，超过 `session_recovery_ms`（缺省 5s）仍未恢复才判定会话丢失。`i=2255`（NamespaceArray）只用于解析命名空间索引，不再承担心跳。
 
 为什么用心跳而不是等订阅报错：订阅在链路半开（TCP 还在、对端已死）时**不会报错**，只会停止推送。只靠"没数据"判断断线，延迟不可控。这也是步骤七的伏笔。
 
@@ -334,7 +334,7 @@ stateDiagram-v2
     Backoff --> Stopped: Ctrl-C
 ```
 
-- 活性判据：心跳读 `i=2255`，连续 `max_heartbeat_failures` 次失败 → 进入恢复窗口。**不依赖业务数据到达**。
+- 活性判据：心跳读 `i=2259`（ServerState），连续 `max_heartbeat_failures` 次失败 → 进入恢复窗口。**不依赖业务数据到达**。
 - 退避：`RetryPolicy` 指数退避，`initial_delay` 1 s、`multiplier` 2、`max_delay` 30 s，封顶避免雪崩式重连。
 - 状态事件：进入恢复窗口发 `Recovering`（数据仍标 Bad）；窗口失败发 `Disconnected` 并退避；恢复成功补发 `Connected`。
 - 事件：`run_managed_connection` 对外发 `ConnectionEvent`，TUI 与上层据此更新状态显示。
@@ -345,7 +345,7 @@ stateDiagram-v2
 | 参数 | 缺省 | 作用 |
 | --- | --- | --- |
 | `connect_timeout_ms` | 5000 | 单次建连的超时 |
-| `probe_timeout_ms` | 4000 | 连接后探测（读 2255）的超时 |
+| `probe_timeout_ms` | 4000 | 连接后探测（读 2259 ServerState）的超时 |
 | `heartbeat_interval_ms` | 3000 | 心跳周期 |
 | `heartbeat_timeout_ms` | 2000 | 单次心跳的超时 |
 | `max_heartbeat_failures` | 2 | 连续失败多少次进入恢复窗口 |
@@ -379,7 +379,7 @@ sequenceDiagram
     C->>S: CreateSubscription
     C->>S: CreateMonitoredItems（NodeId 数组）
     S-->>C: Publish（按 publishing_interval 持续推送）
-    Note over C: 步骤七：心跳读 2255，连续失败 → 恢复窗口（会话重激活）→ 失败再退避重连
+    Note over C: 步骤七：心跳读 2259（ServerState），连续失败 → 恢复窗口（会话重激活）→ 失败再退避重连
 ```
 
 ---
@@ -426,7 +426,7 @@ sequenceDiagram
 | 一 发现 | `FindServers`（`lds.rs`，直调 sys）/ `GetEndpoints` / 局域网扫描 / mDNS | `lds.rs`、`client/discovery.rs`、`client/scan.rs`、`mdns.rs`；静态地址仍可直接配置 |
 | 二 选 Endpoint | `GetEndpoints` + 安全策略/模式筛选 | `client/discovery.rs`、`SecuritySettings::from_config` |
 | 三 证书 | SecureChannel 双向信任 | `security.rs`、`scripts/gen-dev-certs.sh`、`server/reload.rs::security_stamp` |
-| 四 建连 | `CreateSession` / `ActivateSession` | `client/connection.rs::connect_checked`（建连后读 `i=2255` 探测一次）、`client/run.rs::heartbeat_loop`（持续判活） |
+| 四 建连 | `CreateSession` / `ActivateSession` | `client/connection.rs::connect_checked`（建连后读 `i=2259` ServerState 探测一次）、`client/run.rs::heartbeat_loop`（持续判活） |
 | 五 找 Node | `GetNamespaceArray` / `Browse` | `resolve_namespace`、`browse_objects`、`browse_tree`、`node_mapping.rs` |
 | 六 通讯 | `Read` / `Write` / `Subscribe` / `Call` | `client/read.rs`、`client/write.rs`、`client/subscription.rs::start_mapped`；`Call` 未接入 |
 | 七 重连 | 自建状态机 | `reliability.rs`、`managed.rs`、`client/run.rs` |

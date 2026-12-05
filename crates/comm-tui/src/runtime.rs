@@ -8,7 +8,7 @@ use crate::{
 use anyhow::Result;
 use comm_core::PointQuality;
 use comm_opcua::{
-    DiscoveryConfig, DiscoveryScanConfig,
+    DiscoveryConfig, DiscoveryScanConfig, SERVER_STATUS_STATE_NODE_ID,
     client::{
         DEFAULT_CALL_TIMEOUT, EventOptions, EventSession, MAX_BROWSE_DEPTH, MethodCallError,
         PointUpdate, QueuedWrite, ScanReport, SubscriptionOptions, SubscriptionSession,
@@ -619,7 +619,7 @@ async fn session<U: SessionUi>(
             _ = heartbeat.tick() => {
                 let probe = tokio::time::timeout(
                     settings.heartbeat_timeout,
-                    client.read_value(&ua::NodeId::numeric(0, 2255)),
+                    client.read_value(&ua::NodeId::numeric(0, SERVER_STATUS_STATE_NODE_ID)),
                 ).await;
 
                 match probe {

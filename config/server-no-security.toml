@@ -18,9 +18,8 @@ role = "server"
 enabled = true
 
 [connections.opcua]
-# 若本机 Python 模拟服务仍占用 4840，把这里改回 8840；
-# 改完后 UaExpert 的 Endpoint 也要跟着用 8840。
-endpoint = "opc.tcp://172.17.2.162:4840"
+# 默认回环地址，保证本机开箱可连；跨机 UaExpert 联调时改成局域网 IP。
+endpoint = "opc.tcp://127.0.0.1:8840"
 application_uri = "urn:dtsp:opcua:server"
 namespace_uri = "urn:dtsp:opcua:lab"
 security_policy = "None"

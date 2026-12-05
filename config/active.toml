@@ -5,10 +5,11 @@
 #   secure      带安全，Basic256Sha256 / SignAndEncrypt
 #   no_security 无安全，None / None + 匿名
 #
-# 临时切换也可以不改文件：
+# 默认使用安全档；首次运行先执行 ./scripts/gen-dev-certs.sh。
+# 本机无安全联调可临时切档，不必改文件：
 #   cargo run -p opcua-server-tui -- --profile no_security
 
-profile = "no_security"
+profile = "secure"
 
 [profiles.secure]
 server = "server.toml"

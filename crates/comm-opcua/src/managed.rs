@@ -3,7 +3,7 @@
 //! 必须在 `LocalSet` 内运行：订阅与监控项依赖 `spawn_local`。
 
 use crate::{
-    DiscoveryConfig, SESSION_COUNT_NODE_ID,
+    DiscoveryConfig, SERVER_STATUS_STATE_NODE_ID, SESSION_COUNT_NODE_ID,
     client::{
         PointUpdate, SubscriptionOptions, SubscriptionSession, browse_objects,
         connect_with_discovery, read_typed_value, resolve_namespace, unavailable_updates,
@@ -251,7 +251,7 @@ async fn session(
             _ = heartbeat.tick() => {
                 let probe = timeout(
                     settings.heartbeat_timeout,
-                    client.read_value(&ua::NodeId::numeric(0, 2255)),
+                    client.read_value(&ua::NodeId::numeric(0, SERVER_STATUS_STATE_NODE_ID)),
                 )
                 .await;
 

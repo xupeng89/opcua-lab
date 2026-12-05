@@ -6,8 +6,9 @@ use open62541::{AsyncClient, Client, ClientBuilder, DataType as _, ua};
 
 use crate::client::discovery::{EndpointInfo, resolve_endpoint};
 use crate::security::SecuritySettings;
+use crate::{NAMESPACE_ARRAY_NODE_ID, SERVER_STATUS_STATE_NODE_ID};
 
-/// 连接及可用性检查：创建 Client 后读取标准 NamespaceArray 节点。
+/// 连接及可用性检查：创建 Client 后读取标准 ServerState 节点。
 pub async fn connect_checked(
     endpoint: &str,
     timeout: std::time::Duration,
@@ -18,7 +19,7 @@ pub async fn connect_checked(
     } else {
         AsyncClient::new(endpoint)?
     };
-    let node = ua::NodeId::numeric(0, 2255);
+    let node = ua::NodeId::numeric(0, SERVER_STATUS_STATE_NODE_ID);
     tokio::time::timeout(timeout, client.read_value(&node)).await??;
     Ok(client)
 }
@@ -92,7 +93,9 @@ fn has_credentials(security: &SecuritySettings) -> bool {
 ///
 /// 索引只是本次会话的下标，Server 重启后可能变化；不要持久化。
 pub async fn resolve_namespace(client: &AsyncClient, uri: &str) -> Result<u16> {
-    let value = client.read_value(&ua::NodeId::numeric(0, 2255)).await?;
+    let value = client
+        .read_value(&ua::NodeId::numeric(0, NAMESPACE_ARRAY_NODE_ID))
+        .await?;
     let variant = value.value().context("NamespaceArray 没有 Value")?;
     let names = variant
         .to_array::<ua::String>()

@@ -16,6 +16,15 @@ pub const PROPERTY_POINT_KIND: &str = "PointKind";
 pub mod node_mapping;
 pub mod server;
 pub use client::run_client;
+
+/// OPC UA 标准地址空间：`Server/NamespaceArray`（`ns=0;i=2255`）。
+/// 仅用于把命名空间 URI 解析为命名空间索引。
+pub const NAMESPACE_ARRAY_NODE_ID: u32 = 2255;
+
+/// OPC UA 标准地址空间：`Server/ServerStatus/State`（`ns=0;i=2259`）。
+/// 用作连接与心跳的活性探测；`NamespaceArray` 仍按标准用于命名空间解析。
+pub const SERVER_STATUS_STATE_NODE_ID: u32 = 2259;
+
 /// 端点发现配置随协议层导出，上层不必直接依赖 `comm-config`。
 pub use comm_config::{DiscoveryConfig, DiscoveryScanConfig, MdnsConfig};
 pub use server::{

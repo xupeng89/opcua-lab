@@ -277,7 +277,10 @@ pub async fn wait_for_reconnection(
         }
         let probe = tokio::time::timeout(
             settings.heartbeat_timeout,
-            client.read_value(&open62541::ua::NodeId::numeric(0, 2255)),
+            client.read_value(&open62541::ua::NodeId::numeric(
+                0,
+                crate::SERVER_STATUS_STATE_NODE_ID,
+            )),
         )
         .await;
         if probe.is_ok_and(|result| result.is_ok()) {

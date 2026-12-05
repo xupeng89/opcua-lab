@@ -1,6 +1,3 @@
-# Client TUI 当前项目状态。
-# 连接端点、安全策略、证书和密码仍以 client.toml 为准；本文件只按连接 ID
-# 保存激活标签、浏览方式/根和命名 Watch View。可用 --project <path> 指定其他项目。
 version = 1
 active_connection = "opcua-client-main"
 
@@ -9,9 +6,11 @@ id = "opcua-client-main"
 browse_mode = "objects"
 browse_root = "objects"
 watch_selection = "all"
+views = []
 
 [[connections]]
 id = "opcua-client-secondary"
 browse_mode = "objects"
 browse_root = "objects"
 watch_selection = "all"
+views = []
