@@ -186,12 +186,12 @@
 - `App` 增加 `browse_mode`，`1` / `2` / `3` 切换 Objects / Views / Watch；`g` 打开 Watch Views 面板。
 - `watch_empty` 优先级高于 `subscribe_all` 和命名视图：`X` 清空监听（保留连接、Browse 树和命名视图定义），`A` 恢复 `All points`；空集合重建订阅仍保留通道。
 - Watch Views 面板首行是 `All points`，命名视图由会话内 `PointGroup` 承载；每个 Server 标签的状态相互独立。
-- 新增 `config/client_project.toml` 项目状态：保存激活标签、每个连接的浏览方式/浏览根、Watch View 及点位/启停状态；启动时恢复，`S` 手动保存，`q` / `Ctrl-C` 退出前自动保存，`--project <path>` 可切换项目文件。项目文件只引用 `client.toml` 的连接 ID，不复制凭据；运行中关闭的连接状态也会保留。
+- 新增 `config/client_project.toml` 项目状态：保存激活标签、每个连接的浏览方式/浏览根、Watch View、点位/启停状态及已发现的服务器列表；启动时恢复，`S` 手动保存，`q` / `Ctrl-C` 退出前自动保存，`--project <path>` 可切换项目文件。项目文件只引用 `client.toml` 的连接 ID，不复制凭据；运行中关闭的连接状态也会保留。
 - 运行中按 `N` 从未启动连接列表添加下一个 Server，按 `C` 关闭当前标签并放回待启动列表；`--connection` 只启动一个连接，其余连接自动进入 standby。
+- 已保存服务器随项目恢复到发现面板（含来源分组，手动添加的设备不会被 `d` / `m` / `l` 重扫清掉）；项目文件里没有记录时首次会话自动做一次 LAN 探测，有记录则不再自动扫描。
 
 尚未完成：
 
-- 把发现结果/手动添加的设备保存为可复用的服务器列表（当前 `a` 仍只作用于会话内设备列表）。
 - 多 Server 快照节流、长时间运行内存/刷新频率验证，以及最终全局键位收敛。
 
 ## 6.3 服务端 TUI 监控面板（已完成，2026-12-04）

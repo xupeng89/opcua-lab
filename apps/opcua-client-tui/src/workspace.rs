@@ -5,8 +5,8 @@
 
 use anyhow::Result;
 use comm_config::{
-    ClientProject, ProjectBrowseMode, ProjectConnection, ProjectWatchSelection, ProjectWatchView,
-    load_client_project, save_client_project,
+    ClientProject, ProjectBrowseMode, ProjectConnection, ProjectDevice, ProjectDeviceSource,
+    ProjectWatchSelection, ProjectWatchView, load_client_project, save_client_project,
 };
 use comm_opcua::{
     DiscoveryConfig, DiscoveryScanConfig,
@@ -19,7 +19,7 @@ use comm_opcua::{
 use comm_tui::{
     input::spawn_keyboard,
     runtime::{SessionUi, run},
-    state::{App, BrowseMode, BrowseRoot, PointGroup, parse_browse_root},
+    state::{App, BrowseMode, BrowseRoot, Device, DeviceSource, PointGroup, parse_browse_root},
     terminal::TerminalGuard,
     view,
 };
@@ -157,6 +157,23 @@ fn apply_project_connection(
     let Some(saved) = saved else {
         return;
     };
+    // 已保存的服务器先回到发现面板：用户不必每次启动都重扫。
+    // 来源保留，后续 `d` / `m` / `l` 只替换同源条目，不会清掉手动添加的设备。
+    app.devices = saved
+        .devices
+        .iter()
+        .map(|device| Device {
+            group: device.group.clone(),
+            endpoint: device.endpoint.clone(),
+            detail: device.detail.clone(),
+            source: match device.source {
+                ProjectDeviceSource::Scan => DeviceSource::Scan,
+                ProjectDeviceSource::Mdns => DeviceSource::Mdns,
+                ProjectDeviceSource::Lds => DeviceSource::Lds,
+                ProjectDeviceSource::Manual => DeviceSource::Manual,
+            },
+        })
+        .collect();
     app.groups = saved
         .views
         .iter()
@@ -209,6 +226,22 @@ fn project_connection(tab: &Tab) -> ProjectConnection {
             .iter()
             .map(|view| {
                 ProjectWatchView::new(view.name.clone(), view.points.iter().cloned(), view.enabled)
+            })
+            .collect(),
+        devices: tab
+            .app
+            .devices
+            .iter()
+            .map(|device| ProjectDevice {
+                group: device.group.clone(),
+                endpoint: device.endpoint.clone(),
+                detail: device.detail.clone(),
+                source: match device.source {
+                    DeviceSource::Scan => ProjectDeviceSource::Scan,
+                    DeviceSource::Mdns => ProjectDeviceSource::Mdns,
+                    DeviceSource::Lds => ProjectDeviceSource::Lds,
+                    DeviceSource::Manual => ProjectDeviceSource::Manual,
+                },
             })
             .collect(),
     }
@@ -481,8 +514,10 @@ mod tests {
         Tab, apply_project_connection, project_connection, project_from_tabs, save_workspace,
         tab_line,
     };
-    use comm_config::{ProjectBrowseMode, ProjectWatchSelection, load_client_project};
-    use comm_tui::state::{App, BrowseMode, BrowseRoot};
+    use comm_config::{
+        ProjectBrowseMode, ProjectDeviceSource, ProjectWatchSelection, load_client_project,
+    };
+    use comm_tui::state::{App, BrowseMode, BrowseRoot, Device, DeviceSource};
     use tokio::sync::mpsc;
 
     fn tab(id: &str, connected: bool) -> Tab {
@@ -634,6 +669,60 @@ mod tests {
                 .watch_selection,
             ProjectWatchSelection::Views
         );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn discovered_devices_survive_save_and_restore() {
+        let mut tab = tab("opcua-client-main", true);
+        tab.app.devices = vec![
+            Device {
+                group: "Manual".into(),
+                endpoint: "opc.tcp://10.0.0.5:4840".into(),
+                detail: "manual add".into(),
+                source: DeviceSource::Manual,
+            },
+            Device {
+                group: "Basic256Sha256".into(),
+                endpoint: "opc.tcp://10.0.0.6:4840".into(),
+                detail: "1 endpoint(s) · 3ms".into(),
+                source: DeviceSource::Scan,
+            },
+        ];
+        let project = project_from_tabs(&[tab], 0, &[]);
+        let saved = &project.connection("opcua-client-main").unwrap().devices;
+        assert_eq!(saved.len(), 2);
+        assert_eq!(saved[0].source, ProjectDeviceSource::Manual);
+        assert_eq!(saved[1].source, ProjectDeviceSource::Scan);
+
+        let mut restored = App::new();
+        apply_project_connection(&mut restored, project.connection("opcua-client-main"), None);
+        assert_eq!(restored.devices.len(), 2);
+        // 来源必须原样恢复：`d` 重扫只替换 Scan 条目，手动设备不能被清掉。
+        assert_eq!(restored.devices[0].source, DeviceSource::Manual);
+        assert_eq!(restored.devices[1].source, DeviceSource::Scan);
+        assert_eq!(restored.devices[1].group, "Basic256Sha256");
+    }
+
+    #[test]
+    fn devices_round_trip_through_the_project_file() {
+        let mut tab = tab("opcua-client-main", true);
+        tab.app.devices.push(Device {
+            group: "Manual".into(),
+            endpoint: "opc.tcp://10.0.0.5:4840".into(),
+            detail: "manual add".into(),
+            source: DeviceSource::Manual,
+        });
+        let tabs = vec![tab];
+        let path =
+            std::env::temp_dir().join(format!("opcua-client-devices-{}.toml", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        save_workspace(&path, &tabs, 0, &[]).unwrap();
+        let loaded = load_client_project(&path).unwrap().unwrap();
+        let devices = &loaded.connection("opcua-client-main").unwrap().devices;
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].endpoint, "opc.tcp://10.0.0.5:4840");
+        assert_eq!(devices[0].source, ProjectDeviceSource::Manual);
         let _ = std::fs::remove_file(&path);
     }
 }

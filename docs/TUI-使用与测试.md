@@ -59,7 +59,7 @@ cargo run -p opcua-client-tui -- --connection opcua-client-secondary
 
 多 Server 模式下，每个 Server 独立连接、发现点位、建立订阅并重连；切换标签不会断开后台连接。Workspace 用每个标签的 `App` 快照渲染当前 Server，后台会话继续更新。
 
-Client TUI 默认从 `config/client_project.toml` 恢复当前项目，按 `S` 保存，`q` / `Ctrl-C` 退出前也会保存。项目文件保存激活标签、每个连接的浏览方式/浏览根、命名 Watch View 及点位/启停状态；运行中关闭的 Server 也会保留状态，重新按 `N` 添加时恢复。连接端点、安全、证书和密码仍来自 `client.toml`，不写入项目文件。用 `--project <path>` 可以切换项目文件：
+Client TUI 默认从 `config/client_project.toml` 恢复当前项目，按 `S` 保存，`q` / `Ctrl-C` 退出前也会保存。项目文件保存激活标签、每个连接的浏览方式/浏览根、命名 Watch View 及点位/启停状态、已发现的服务器列表（含 `a` 手动添加的设备）；运行中关闭的 Server 也会保留状态，重新按 `N` 添加时恢复。连接端点、安全、证书和密码仍来自 `client.toml`，不写入项目文件。用 `--project <path>` 可以切换项目文件：
 
 ```sh
 cargo run -p opcua-client-tui -- --project config/lab-a.toml

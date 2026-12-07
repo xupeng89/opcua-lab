@@ -190,7 +190,8 @@ pub struct PointGroup {
 
 /// 发现面板里的一台设备：按 `group` 分组展示，选中即连。
 ///
-/// 会话内数据：退出 TUI 即丢，不写回 `config/client.toml`。
+/// 由 Client TUI Workspace 随项目文件保存与恢复（`client_project.toml`）；
+/// 单连接模式下仅为会话内数据。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Device {
     /// 分组名：扫描/mDNS 结果按安全策略归类，手动添加固定为「手动」。

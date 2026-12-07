@@ -286,6 +286,14 @@ async fn session<U: SessionUi>(
     process_sample.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // interval ticks immediately on its first poll; skip that synthetic first tick.
     heartbeat.tick().await;
+
+    // 项目文件里没有已保存服务器时自动探测一次，避免每次启动都要手按 `d`；
+    // 已恢复列表则交给用户按需刷新，避免对局域网反复发扫描流量。
+    if app.devices.is_empty()
+        && let Some(config) = scan
+    {
+        start_scan(app, config, discovery_tx);
+    }
     let mut failures = 0u32;
 
     loop {

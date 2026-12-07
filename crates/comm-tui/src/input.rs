@@ -207,9 +207,7 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
                             app.discovery_focus = true;
                             app.discovery_dismissed = false;
                             app.discovery_selected = app.devices.len() - 1;
-                            app.log(format!(
-                                "Device added: {endpoint} (session only, not persisted)"
-                            ));
+                            app.log(format!("Device added: {endpoint} (saved with project)"));
                         }
                     }
                     None => app.log("Invalid endpoint: expected host or host:port"),

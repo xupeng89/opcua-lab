@@ -56,6 +56,10 @@ pub struct ProjectConnection {
     pub watch_selection: ProjectWatchSelection,
     #[serde(default)]
     pub views: Vec<ProjectWatchView>,
+    /// 已保存的服务器列表：`a` 手动添加或发现后确认保留的端点。
+    /// 只存端点与展示信息，不存凭据；安全策略仍取 `client.toml` 的连接配置。
+    #[serde(default)]
+    pub devices: Vec<ProjectDevice>,
 }
 
 impl ProjectConnection {
@@ -66,8 +70,57 @@ impl ProjectConnection {
             browse_root: default_browse_root(),
             watch_selection: ProjectWatchSelection::All,
             views: Vec::new(),
+            devices: Vec::new(),
         }
     }
+}
+
+/// 项目文件里的一台已保存服务器。
+///
+/// `source` 记录它最初是怎么进入列表的，恢复时原样回填到发现面板的对应分组。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectDevice {
+    /// 分组名：按安全策略归类，手动添加固定为 `Manual`。
+    pub group: String,
+    /// 规范化端点，形如 `opc.tcp://host:port`。
+    pub endpoint: String,
+    /// 一行摘要；旧项目文件可能没有，恢复时显示为 `saved`。
+    #[serde(default = "default_device_detail")]
+    pub detail: String,
+    /// 来源：`scan` / `mdns` / `lds` / `manual`。
+    #[serde(default)]
+    pub source: ProjectDeviceSource,
+}
+
+impl ProjectDevice {
+    pub fn new(
+        group: impl Into<String>,
+        endpoint: impl Into<String>,
+        detail: impl Into<String>,
+        source: ProjectDeviceSource,
+    ) -> Self {
+        Self {
+            group: group.into(),
+            endpoint: endpoint.into(),
+            detail: detail.into(),
+            source,
+        }
+    }
+}
+
+fn default_device_detail() -> String {
+    "saved".into()
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectDeviceSource {
+    Scan,
+    Mdns,
+    Lds,
+    #[default]
+    Manual,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -178,6 +231,12 @@ mod tests {
             vec!["Process.A".into(), "Process.B".into()],
             true,
         ));
+        connection.devices.push(ProjectDevice::new(
+            "Basic256Sha256",
+            "opc.tcp://192.168.1.10:4840",
+            "1 endpoint(s) · 3ms",
+            ProjectDeviceSource::Manual,
+        ));
         project.connections.push(connection);
 
         let encoded = toml::to_string_pretty(&project).unwrap();
@@ -188,6 +247,10 @@ mod tests {
         assert_eq!(main.browse_mode, ProjectBrowseMode::Views);
         assert_eq!(main.watch_selection, ProjectWatchSelection::Views);
         assert_eq!(main.views[0].points, vec!["Process.A", "Process.B"]);
+        let device = &main.devices[0];
+        assert_eq!(device.endpoint, "opc.tcp://192.168.1.10:4840");
+        assert_eq!(device.detail, "1 endpoint(s) · 3ms");
+        assert_eq!(device.source, ProjectDeviceSource::Manual);
     }
 
     #[test]
@@ -208,5 +271,48 @@ mod tests {
         ));
         let _ = fs::remove_file(&path);
         assert!(load_client_project(&path).unwrap().is_none());
+    }
+
+    #[test]
+    fn project_without_devices_still_loads() {
+        // v1 早期文件没有 devices 段；必须按空列表读取而不是解析失败。
+        let content = r#"
+version = 1
+active_connection = "main"
+
+[[connections]]
+id = "main"
+browse_mode = "objects"
+browse_root = "objects"
+watch_selection = "all"
+views = []
+"#;
+        let project: ClientProject = toml::from_str(content).unwrap();
+        assert!(project.connection("main").unwrap().devices.is_empty());
+    }
+
+    #[test]
+    fn saved_devices_are_grouped_for_the_discovery_panel() {
+        let device = |endpoint: &str, source: ProjectDeviceSource| {
+            ProjectDevice::new("Basic256Sha256", endpoint, "saved", source)
+        };
+        let saved = vec![
+            device("opc.tcp://10.0.0.5:4840", ProjectDeviceSource::Manual),
+            device("opc.tcp://10.0.0.6:4840", ProjectDeviceSource::Scan),
+            device("opc.tcp://10.0.0.5:4840", ProjectDeviceSource::Mdns),
+        ];
+        let project = ClientProject {
+            active_connection: None,
+            connections: vec![ProjectConnection {
+                id: "main".into(),
+                devices: saved.clone(),
+                ..ProjectConnection::new("main")
+            }],
+            ..ClientProject::default()
+        };
+        let encoded = toml::to_string_pretty(&project).unwrap();
+        let decoded: ClientProject = toml::from_str(&encoded).unwrap();
+        let restored = &decoded.connection("main").unwrap().devices;
+        assert_eq!(restored, &saved);
     }
 }
