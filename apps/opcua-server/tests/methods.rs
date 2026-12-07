@@ -315,3 +315,91 @@ async fn methods_reject_bad_arguments_and_viewer_role() -> Result<()> {
 
     Ok(())
 }
+
+async fn wait_log(logs: &mut mpsc::UnboundedReceiver<String>, expected: &str) -> Result<String> {
+    let mut seen = Vec::new();
+    let result = timeout(Duration::from_secs(10), async {
+        while let Some(line) = logs.recv().await {
+            seen.push(line.clone());
+            if line.contains(expected) {
+                return Ok(line);
+            }
+        }
+        bail!("服务端日志通道关闭")
+    })
+    .await;
+
+    match result {
+        Ok(result) => result,
+        Err(_) => bail!("等待日志超时，已看到: {}", seen.join(" | ")),
+    }
+}
+
+/// Methods 配置变更随点位热重载生效：新增方法无需重启进程即可浏览并调用。
+#[tokio::test]
+async fn methods_change_hot_reloads_without_process_restart() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let (config, settings) =
+        prepare_secure_config(port, &[("operator", "secret", "operator")], POINTS)?;
+    let points_file = config.dir().join("config").join("points.toml");
+    let (child, mut logs) = spawn_capture(config.dir())?;
+    let mut server = TestServer {
+        child,
+        _config: config,
+    };
+
+    let client = wait_connectable(&endpoint, &settings[0]).await?;
+    let _ = resolve_namespace(&client, NAMESPACE_URI).await?;
+
+    let reloaded_points = format!(
+        r#"{POINTS}
+
+[[methods]]
+id = "ResetAll"
+display_name = "Reset All"
+parent = "Process"
+role = "operator"
+target = "Counter"
+value = 7
+output_args = [{{ name = "Current", type = "int64" }}]
+idempotent = true
+"#
+    );
+    std::fs::write(&points_file, reloaded_points)?;
+
+    let reloaded = wait_log(&mut logs, "点位配置已重载").await?;
+    assert!(reloaded.contains("Server 已重启"), "{reloaded}");
+    assert!(
+        server.child.try_wait()?.is_none(),
+        "热重载不应退出 Server 进程"
+    );
+
+    let client = wait_connectable(&endpoint, &settings[0]).await?;
+    let ns = resolve_namespace(&client, NAMESPACE_URI).await?;
+    let process = ua::NodeId::string(ns, "Process");
+    let reset_all = ua::NodeId::string(ns, "ResetAll");
+
+    let outputs = call_method(&client, &process, &reset_all, &[], CALL_TIMEOUT)
+        .await
+        .context("重载后新增的 ResetAll 应可调用")?;
+    assert_eq!(
+        outputs[0]
+            .to_scalar::<ua::Int64>()
+            .map(|value| value.value()),
+        Some(7)
+    );
+
+    let counter = ua::NodeId::string(ns, "Counter");
+    let value = client.read_value(&counter).await?;
+    assert_eq!(
+        value
+            .value()
+            .and_then(|value| value.to_scalar::<ua::Int64>())
+            .map(|value| value.value()),
+        Some(7),
+        "新方法写入应落到 PointStore"
+    );
+
+    Ok(())
+}

@@ -113,11 +113,11 @@ cargo test -p comm-tui
 
 TUI pty 冒烟：`/` 过滤 `SetValve` → `c` → 输入 `75` → `Enter` → `y`，Events 输出 `Method Process.SetValveOpening(75.000) accepted -> 75.000`。
 
-集成测试覆盖：方法节点浏览、`InputArguments` 读取、固定值调用、带参数调用、输出参数、PointStore 落库、缺参/类型错误、viewer 角色拒绝、审计行。TUI 单测覆盖方法节点标记、父对象解析、参数解析与 `y` 确认。
+集成测试覆盖：方法节点浏览、`InputArguments` 读取、固定值调用、带参数调用、输出参数、PointStore 落库、缺参/类型错误、viewer 角色拒绝、审计行，以及修改 `points.toml` 新增方法后的热重载调用（`methods_change_hot_reloads_without_process_restart`）。TUI 单测覆盖方法节点标记、父对象解析、参数解析与 `y` 确认。
 
 ## 7. 已知边界
 
-- 方法节点启动时一次性注册，**Methods 配置变更不支持热重载**，需要重启进程；
+- Methods 配置变更随 `points.toml` 热重载生效：整代 Server 重建，方法和点位一起刷新，会话与订阅会短暂中断后自动重连；不需要重启进程；
 - 回调运行在 open62541 服务线程，禁止 await、持有 tokio 锁或长阻塞；超过 100ms 会输出 slow 审计行；
 - open62541-rs 的 `MethodCallbackContext::input_arguments()` 在“0 个参数且底层指针不是空数组哨兵”时会触发内部断言，当前无参数方法不调用该访问器；有参数方法的类型/个数由 open62541 在回调前预检；
 - 不支持方法级自定义属性、数组参数、结构体参数与异步任务编排。
