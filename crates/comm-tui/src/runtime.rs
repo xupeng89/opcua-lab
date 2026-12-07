@@ -62,6 +62,33 @@ async fn next_server_log(
     }
 }
 
+/// 落一条点位更新；没有值的更新只降质量并记日志。
+fn apply_point_update(app: &mut App, update: PointUpdate) {
+    let no_value = update.value.is_none();
+    let quality = update.quality;
+    let point = update.point_id.clone();
+    app.values.insert(
+        update.point_id.clone(),
+        crate::state::LiveValue::new(update.value, quality).with_source_time(update.source_time),
+    );
+    if no_value {
+        app.log(format!("{point} has no value; quality={quality:?}"));
+    }
+}
+
+/// 把本轮已到达的点位更新一次取完再回到绘制：循环每转一圈画一帧，
+/// 万级点位下一次发布就是上万帧（多 Server 时每帧还要克隆整份 App）。
+fn drain_point_updates(
+    updates: &mut mpsc::UnboundedReceiver<PointUpdate>,
+    app: &mut App,
+    first: PointUpdate,
+) {
+    apply_point_update(app, first);
+    while let Ok(update) = updates.try_recv() {
+        apply_point_update(app, update);
+    }
+}
+
 /// 链路中断时的统一降级：已订阅点位全部置 Bad，并清空订阅统计。
 ///
 /// 断线后服务端不再推送，不主动降级就会把断线前的 Good 值当实时值继续展示。
@@ -601,18 +628,7 @@ async fn session<U: SessionUi>(
             }
             update = updates.recv() => {
                 match update {
-                    Some(update) => {
-                        let no_value = update.value.is_none();
-                        let quality = update.quality;
-                        app.values.insert(
-                            update.point_id.clone(),
-                            crate::state::LiveValue::new(update.value, quality)
-                                .with_source_time(update.source_time),
-                        );
-                        if no_value {
-                            app.log(format!("{point} has no value; quality={quality:?}", point = update.point_id));
-                        }
-                    }
+                    Some(update) => drain_point_updates(&mut updates, app, update),
                     None => {
                         handle_disconnect(app, &points, "subscription event channel closed");
                         return Err(anyhow::anyhow!("Subscription event channel closed"));
@@ -622,6 +638,10 @@ async fn session<U: SessionUi>(
             event = events.recv() => {
                 if let Some(event) = event {
                     app.push_event(event);
+                    // 同一轮发布里的事件一次取完，避免事件风暴下"一条事件画一帧"。
+                    while let Ok(event) = events.try_recv() {
+                        app.push_event(event);
+                    }
                 }
             }
             _ = heartbeat.tick() => {
@@ -1219,13 +1239,35 @@ pub async fn run<U: SessionUi>(
 #[cfg(test)]
 mod tests {
     use super::{
-        DiscoveryOutcome, apply_discovery, devices_from_report, is_noisy_server_log,
-        points_for_subscription,
+        DiscoveryOutcome, apply_discovery, devices_from_report, drain_point_updates,
+        is_noisy_server_log, points_for_subscription,
     };
     use crate::state::{App, Device, DeviceSource};
-    use comm_opcua::client::{DiscoveredServer, EndpointInfo, ScanReport};
+    use comm_core::PointQuality;
+    use comm_opcua::client::{DiscoveredServer, EndpointInfo, PointUpdate, ScanReport};
     use std::net::SocketAddr;
     use std::time::Duration;
+
+    #[test]
+    fn queued_updates_are_applied_in_one_round() {
+        let (tx, mut updates) = tokio::sync::mpsc::unbounded_channel::<PointUpdate>();
+        for index in 0..500 {
+            tx.send(PointUpdate {
+                point_id: format!("Point.{index}"),
+                value: Some(index.to_string()),
+                quality: PointQuality::Good,
+                source_time: None,
+            })
+            .unwrap();
+        }
+        let mut app = App::new();
+        let first = updates.blocking_recv().unwrap();
+        drain_point_updates(&mut updates, &mut app, first);
+        // 一次发布里的 500 条更新全部落库，通道清空：循环只需为这一轮画一帧。
+        assert_eq!(app.values.len(), 500);
+        assert_eq!(app.values["Point.499"].value.as_deref(), Some("499"));
+        assert!(updates.try_recv().is_err());
+    }
 
     /// 造一条扫描结果：按安全策略名分组，策略为空表示对端未返回端点清单。
     fn report_with(endpoints: &[(&str, &str)]) -> ScanReport {

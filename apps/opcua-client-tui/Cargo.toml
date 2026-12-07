@@ -9,3 +9,6 @@ comm-tui = { path = "../../crates/comm-tui" }
 comm-config = { path = "../../crates/comm-config" }
 comm-opcua = { path = "../../crates/comm-opcua" }
 crossterm = "0.28"
+
+[dev-dependencies]
+comm-core = { path = "../../crates/comm-core" }

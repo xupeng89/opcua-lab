@@ -429,7 +429,6 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
                 }
                 app.log(format!("Watch view '{}' removed", removed.name));
             }
-            KeyCode::Char('d') => return Some(Command::Scan),
             _ => {}
         }
         return None;
@@ -738,6 +737,15 @@ mod tests {
                 .iter()
                 .all(|entry| entry.depth == 0 || entry.depth == 1)
         );
+    }
+
+    #[test]
+    fn group_panel_does_not_start_lan_scan() {
+        // 面板是模态的：d 在节点树上才触发扫描，面板里按 d 不应发起网络探测。
+        let mut app = App::new();
+        app.group_panel = true;
+        assert!(handle_key(&mut app, key(KeyCode::Char('d'))).is_none());
+        assert!(!app.scan_running);
     }
 
     #[test]

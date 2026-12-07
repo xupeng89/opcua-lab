@@ -907,6 +907,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "comm-config",
+ "comm-core",
  "comm-opcua",
  "comm-tui",
  "crossterm",

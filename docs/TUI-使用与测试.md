@@ -57,7 +57,7 @@ cargo run -p opcua-client-tui -- --connection opcua-client-main
 cargo run -p opcua-client-tui -- --connection opcua-client-secondary
 ```
 
-多 Server 模式下，每个 Server 独立连接、发现点位、建立订阅并重连；切换标签不会断开后台连接。Workspace 用每个标签的 `App` 快照渲染当前 Server，后台会话继续更新。
+多 Server 模式下，每个 Server 独立连接、发现点位、建立订阅并重连；切换标签不会断开后台连接。Workspace 用每个标签的 `App` 快照渲染当前 Server，后台会话继续更新。绘制开销有四道限制：一次发布内的点位更新和事件先合并再画一帧；每个后台标签每 250ms 最多回传一份快照（连接状态变化时立即回传，保证标签行的状态标记及时）；快照通道有界（8 份），主循环处理按键或重绘期间到达的旧快照直接丢弃，不随运行时长堆积；主循环把排队中的快照一次取完，每个标签只按最新一份重绘。10,000 点位时克隆一份 `App` 约 0.8ms（debug 构建），折合每个标签每秒约 3ms；日志（120 条）与事件队列（1024 条）同样有上限。基线可用 `cargo test -p opcua-client-tui app_clone_cost -- --ignored --nocapture` 复测。
 
 Client TUI 默认从 `config/client_project.toml` 恢复当前项目，按 `S` 保存，`q` / `Ctrl-C` 退出前也会保存。项目文件保存激活标签、每个连接的浏览方式/浏览根、命名 Watch View 及点位/启停状态、已发现的服务器列表（含 `a` 手动添加的设备）；运行中关闭的 Server 也会保留状态，重新按 `N` 添加时恢复。连接端点、安全、证书和密码仍来自 `client.toml`，不写入项目文件。用 `--project <path>` 可以切换项目文件：
 
@@ -65,7 +65,7 @@ Client TUI 默认从 `config/client_project.toml` 恢复当前项目，按 `S` �
 cargo run -p opcua-client-tui -- --project config/lab-a.toml
 ```
 
-项目文件不存在时使用默认工作区；解析失败会在顶部状态行显示错误并继续启动，不会覆盖原文件。
+项目文件不存在时使用默认工作区；解析失败会在顶部状态行显示错误并继续启动，不会覆盖原文件。项目里没有已保存的服务器时，第一个会话建立后自动做一次 LAN 探测（`d` 的那次扫描），结果随项目落盘；已有记录则不再自动扫描，交给 `d` / `m` / `l` 按需刷新，避免每次启动都对局域网发流量。
 
 两个 TUI 都支持 `--root` 指定节点树的浏览根（默认 `objects`）：`views` 从标准 Views 文件夹（`i=87`）起浏览，`i=<n>` 指定任意 ns=0 数字 NodeId，`s=<名称>` 指定本命名空间里的字符串 NodeId（例如某个 View 节点）：
 
@@ -88,7 +88,36 @@ cargo run -p opcua-server-tui -- --root views
 
 ## 快捷键
 
-`↑↓` / `j k` 选中节点；`Enter` 或空格折叠/展开选中的对象节点（`▾` 展开、`▸` 折叠）；`Home/End`、`PgUp/PgDn` 跳转；`/` 输入过滤条件（`Enter` 应用、`Esc` 清除）；`r` 读取；`w` 输入写入值，`Enter` 后按 `y` 确认提交，其他键取消；`o` 把选中的对象/View 设为浏览根，`Backspace` 回到上一个根（标题里的 `Nodes · <根名>` 显示当前根）；`1` / `2` / `3` 切换 Objects / Views / Watch；`g` 打开 Watch Views 面板；`X` 清空当前 Server 的监听集合（保留命名 Watch View 定义），`A` 恢复 All points；`S` 保存当前项目；`N` 从 standby 添加下一个配置连接，`C` 关闭当前 Server 标签并放回 standby；`[` / `]` 切换 Server 标签；`Esc` 取消输入；`q` 或 `Ctrl-C` 退出全部 Server 会话，退出前自动保存当前项目。
+按键分两层，按大小写区分：**大写字母作用于整个工作区或当前 Server 的监听范围，小写字母只作用于当前会话**。正在输入文字时（过滤、写入值、方法参数、设备地址、视图名）所有按键都进入输入框，只有 `Enter` / `Esc` / `Backspace` 例外；`Ctrl-C` 任何时候都退出整个 Workspace（先放弃未完成的输入与待确认操作）。`q` 是唯一的小写全局键。
+
+工作区级（所有 Server 标签共用，输入状态下不生效）：
+
+| 按键 | 作用 |
+| --- | --- |
+| `[` / `]` | 切换 Server 标签 |
+| `N` | 从 standby 添加下一个配置连接 |
+| `C` | 关闭当前 Server 标签并放回 standby |
+| `S` | 保存当前项目 |
+| `q` / `Ctrl-C` | 退出全部 Server 会话，退出前自动保存当前项目 |
+
+当前 Server 的监听范围（大写，不跨标签）：
+
+| 按键 | 作用 |
+| --- | --- |
+| `X` | 清空监听集合，保留命名 Watch View 定义 |
+| `A` | 恢复 `All points` |
+
+会话内：
+
+| 区域 | 按键与作用 |
+| --- | --- |
+| 节点树 | `↑↓` / `j k` 选中；`Home/End`、`PgUp/PgDn` 跳转；`Enter` 或空格折叠/展开对象节点（`▾` 展开、`▸` 折叠），勾选 Watch View 时空格把当前节点或整棵子树加入/移出该视图，`Esc` 结束勾选；`/` 输入过滤条件（`Enter` 应用、`Esc` 清除）；`o` 把选中的对象/View 设为浏览根，`Backspace` 回到上一个根（标题里的 `Nodes · <根名>` 显示当前根）；`1` / `2` / `3` 切换 Objects / Views / Watch；`v` 在 Watch 视图与完整 Browse 树之间切换 |
+| 读写 | `r` 读取；`w` 输入写入值，`Enter` 后按 `y` 确认提交，其他键取消；`c` 调用选中的方法，输入参数后 `Enter`，再按 `y` 下发，其他键取消 |
+| 监听范围 | `g` 打开 Watch Views 面板；面板内 `↑↓` 选择、空格切换 All points 或某个视图、`Enter` 应用（只重建订阅范围，不重连）、`n` 新建视图并输入名称、`x` 删除选中的视图、`Esc` 或 `g` 关闭面板 |
+| 服务器发现 | `d` 局域网探测、`m` mDNS 浏览、`l` LDS 查询、`a` 手动添加 `host[:port]`；节点树里按 `Tab`（已有设备时）进入设备列表，`↑↓` 选择、`Enter` 连接选中的服务器（只换端点，安全配置不变）、`Esc` 或 `Tab` 回到节点树 |
+| 底部面板 | `e` 聚焦/离开事件区；聚焦时 `Tab` 或 `t` 在 UA 事件与本地日志间切换、`↑↓`/`Home/End`/`PgUp/PgDn` 滚动、`x` 清空事件队列、`Esc` 离开 |
+
+`1` / `2` / `3` 切换浏览方式：Objects、服务端 Views、客户端 Watch。`v` 是 TUI 的“Watch 视图 / 完整 Browse 树”开关，只在已经应用 Watch 范围（`g` 建视图并 `Enter` 应用）后才有意义；没有 Watch View 时按 `v` 不会产生服务端 View，也不会切换节点树。
 
 节点列表与实时值表只渲染选中项附近的一屏（右表跟随选中行滚动），10k 点位下每帧成本与屏幕高度相关，而不是与点位总数相关；过滤生效时标题显示 `匹配数/总数`，并临时忽略折叠以显示全部匹配节点。折叠状态在重连后清空，避免节点下标变化后错位。空闲重绘周期为 500ms，键盘和数据更新仍即时刷新。Client TUI 的连接区汇总监控客户端可观测指标：点位数、有值数、Good/Uncertain/Bad 分布、陈旧值、最近更新时间和重连次数。Server TUI 的同类指标在 `Server overview`；服务端暴露诊断节点时，宽屏额外显示运行秒数、业务点位数、仿真更新次数、外部写入成功/拒绝次数与进程 CPU/RSS。
 

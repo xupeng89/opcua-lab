@@ -26,7 +26,7 @@ use comm_tui::{
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::{
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
 
@@ -64,15 +64,42 @@ struct Snapshot {
     app: App,
 }
 
+/// 后台快照的最小间隔：每个 Server 标签每秒最多回传 4 份 App 快照。
+///
+/// 会话循环每转一圈画一帧，多 Server 时每帧都要克隆整份 App（点位值、Browse 树、事件队列）；
+/// 不限速的话，点位越多、标签越多，克隆与主循环重绘的开销按乘积增长。
+/// 标签行依赖的连接状态一变化就立即发送，不受间隔限制。
+const SNAPSHOT_MIN_INTERVAL: Duration = Duration::from_millis(250);
+
+/// 快照通道容量：主循环重绘或处理按键时到达的快照只留最新几份，其余丢弃。
+/// 用有界通道而不是无界队列，卡顿再久也不会攒出与运行时长成正比的内存。
+const SNAPSHOT_QUEUE: usize = 8;
+
 /// 后台会话的绘制出口：不发终端，只把最新 App 快照送回 Workspace。
 struct SnapshotUi {
     session: u64,
-    tx: mpsc::UnboundedSender<Snapshot>,
+    tx: mpsc::Sender<Snapshot>,
+    /// 上一次发送快照的时刻；间隔内的帧直接丢弃，由后续帧补上。
+    last_sent: Option<Instant>,
+    /// 上一次发送时的连接状态；变化时不节流，保证标签行的 ●/◐/○ 及时刷新。
+    last_status: Option<(bool, String)>,
 }
 
 impl SessionUi for SnapshotUi {
     fn draw(&mut self, app: &App, _endpoint: &str, _role: &str) -> Result<()> {
-        let _ = self.tx.send(Snapshot {
+        let status = (app.connected, app.status.clone());
+        let status_changed = self.last_status.as_ref() != Some(&status);
+        if !status_changed
+            && self
+                .last_sent
+                .is_some_and(|last| last.elapsed() < SNAPSHOT_MIN_INTERVAL)
+        {
+            return Ok(());
+        }
+        self.last_sent = Some(Instant::now());
+        self.last_status = Some(status);
+        // 通道满说明主循环还没来得及消费；丢掉这一帧，下一帧（≤250ms 后）会带最新状态。
+        let _ = self.tx.try_send(Snapshot {
             session: self.session,
             app: app.clone(),
         });
@@ -307,7 +334,7 @@ pub async fn run_workspace(
         .unwrap_or_default();
 
     let mut terminal = TerminalGuard::new()?;
-    let (snapshot_tx, mut snapshots) = mpsc::unbounded_channel::<Snapshot>();
+    let (snapshot_tx, mut snapshots) = mpsc::channel::<Snapshot>(SNAPSHOT_QUEUE);
     let (key_tx, mut keys) = mpsc::unbounded_channel();
     spawn_keyboard(key_tx);
 
@@ -336,17 +363,26 @@ pub async fn run_workspace(
 
         tokio::select! {
             Some(snapshot) = snapshots.recv() => {
-                if let Some(tab) = tabs.iter_mut().find(|tab| tab.session == snapshot.session) {
-                    tab.app = snapshot.app;
-                    dirty = true;
+                // 把排队中的快照一次取完：每个标签只留下最新一份，主循环只重绘一帧。
+                let mut latest = vec![snapshot];
+                while let Ok(snapshot) = snapshots.try_recv() {
+                    latest.push(snapshot);
+                }
+                for snapshot in latest {
+                    if let Some(tab) = tabs.iter_mut().find(|tab| tab.session == snapshot.session) {
+                        tab.app = snapshot.app;
+                        dirty = true;
+                    }
                 }
             }
             Some(key) = keys.recv() => {
-                let global = tabs.get(active).is_none_or(|tab| tab.app.input.is_none());
-                if global && key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+                // Ctrl-C 是工作区级出口：不区分是否在输入，先保存项目再整体退出。
+                // 若交给会话处理，只会结束当前标签、留下一个 Stopped 的标签继续占屏幕。
+                if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
                     let _ = save_workspace(&project_path, &tabs, active, &parked);
                     break;
                 }
+                let global = tabs.get(active).is_none_or(|tab| tab.app.input.is_none());
                 if global {
                     match key.code {
                         KeyCode::Char('[') => {
@@ -456,7 +492,7 @@ fn start_session(
     saved: Option<&ProjectConnection>,
     root: Option<&BrowseRoot>,
     session: u64,
-    snapshot_tx: &mpsc::UnboundedSender<Snapshot>,
+    snapshot_tx: &mpsc::Sender<Snapshot>,
 ) -> Tab {
     let (tab_key_tx, mut tab_key_rx) = mpsc::unbounded_channel();
     let mut app = App::new();
@@ -476,6 +512,8 @@ fn start_session(
         let mut ui = SnapshotUi {
             session,
             tx: snapshot_tx.clone(),
+            last_sent: None,
+            last_status: None,
         };
         let result = run(
             &spec.endpoint,
@@ -502,7 +540,9 @@ fn start_session(
             Ok(()) => "Stopped".into(),
             Err(error) => format!("Stopped: {error:#}"),
         };
-        let _ = snapshot_tx.send(Snapshot { session, app });
+        // 最终快照用 await 发：主循环还在消费，容量满也只是等它腾出一格，
+        // 保证标签一定落到 Stopped，而不是停在最后一张 Running 快照。
+        let _ = snapshot_tx.send(Snapshot { session, app }).await;
     });
 
     tab
@@ -511,13 +551,15 @@ fn start_session(
 #[cfg(test)]
 mod tests {
     use super::{
-        Tab, apply_project_connection, project_connection, project_from_tabs, save_workspace,
-        tab_line,
+        SNAPSHOT_MIN_INTERVAL, SNAPSHOT_QUEUE, SnapshotUi, Tab, apply_project_connection,
+        project_connection, project_from_tabs, save_workspace, tab_line,
     };
     use comm_config::{
         ProjectBrowseMode, ProjectDeviceSource, ProjectWatchSelection, load_client_project,
     };
+    use comm_tui::runtime::SessionUi;
     use comm_tui::state::{App, BrowseMode, BrowseRoot, Device, DeviceSource};
+    use std::time::Instant;
     use tokio::sync::mpsc;
 
     fn tab(id: &str, connected: bool) -> Tab {
@@ -670,6 +712,64 @@ mod tests {
             ProjectWatchSelection::Views
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// 手动基线：10,000 点位时克隆一份 App 的耗时，乘以每标签每秒 4 次即快照开销上限。
+    #[test]
+    #[ignore = "手动执行：10,000 点位 App 克隆开销基线"]
+    fn app_clone_cost_at_ten_thousand_points() {
+        let mut app = App::new();
+        for index in 0..10_000 {
+            app.values.insert(
+                format!("Plant.Area.Unit.Line.Point.{index}"),
+                comm_tui::state::LiveValue::new(Some("1.25".into()), comm_core::PointQuality::Good),
+            );
+        }
+        const ROUNDS: usize = 100;
+        let start = Instant::now();
+        for _ in 0..ROUNDS {
+            std::hint::black_box(app.clone());
+        }
+        let per_clone = start.elapsed() / ROUNDS as u32;
+        println!(
+            "App(10k points) clone: {:.3} ms/次；每标签每秒上限 {} 次 ≈ {:.2} ms/s",
+            per_clone.as_secs_f64() * 1000.0,
+            (1.0 / SNAPSHOT_MIN_INTERVAL.as_secs_f64()).round(),
+            per_clone.as_secs_f64() * 1000.0 / SNAPSHOT_MIN_INTERVAL.as_secs_f64()
+        );
+    }
+
+    #[test]
+    fn background_snapshots_are_rate_limited() {
+        let (tx, mut rx) = mpsc::channel(SNAPSHOT_QUEUE);
+        let mut ui = SnapshotUi {
+            session: 1,
+            tx,
+            last_sent: None,
+            last_status: None,
+        };
+        let mut app = App::new();
+        app.connected = true;
+        app.status = "Connected".into();
+
+        // 一次发布里的多帧只回传一份快照。
+        for _ in 0..50 {
+            ui.draw(&app, "", "").unwrap();
+        }
+        assert_eq!(rx.try_recv().unwrap().session, 1);
+        assert!(rx.try_recv().is_err(), "间隔内不应再发快照");
+
+        // 间隔过后恢复发送。
+        ui.last_sent = None;
+        ui.draw(&app, "", "").unwrap();
+        assert!(rx.try_recv().is_ok());
+
+        // 连接状态变化不受间隔限制：标签行的状态标记必须及时刷新。
+        app.connected = false;
+        app.status = "Reconnecting".into();
+        ui.draw(&app, "", "").unwrap();
+        let snapshot = rx.try_recv().expect("状态变化应立即发送");
+        assert!(!snapshot.app.connected);
     }
 
     #[test]

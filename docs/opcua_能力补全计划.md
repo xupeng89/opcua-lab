@@ -1,8 +1,8 @@
 # OPC UA 能力补全计划（v2）
 
-> 状态：执行中（P0、P1、P2 与自定义 View 完成；P2 事件流、severity 过滤、重连恢复与内置 LDS 服务端已验收）
-> 进度：P0-1、P0-2、P0-3、P0-4、P0-5、P0-6、P0-7 已完成；P1 服务端方法注册、客户端调用与 TUI 入口均已完成；P2 配置校验、服务端事件源、客户端事件订阅与端到端测试已完成，TUI 面板、队列与真实事件回调已验证；severity 下限过滤、重连恢复、内置 LDS 服务端（自注册）与自定义 View（服务端注册 + 浏览测试）均已覆盖
-> 验证：`cargo test --workspace` 全绿、clippy 干净；死区集成测试通过（0.5 变化被抑制、1.5 变化上报）；TUI pty 实测 Details 显示 `Source: 8.0s ago`，Methods 调用 `SetValveOpening(75)` 返回 75；事件端到端测试通过（上升沿触发、持续越限不重复、回落再触发）
+> 状态：执行中（P0、P1、P2、P3 spike 与客户端 Workspace 完成；P2 事件流、severity 过滤、重连恢复与内置 LDS 服务端已验收）
+> 进度：P0-1、P0-2、P0-3、P0-4、P0-5、P0-6、P0-7 已完成；P1 服务端方法注册、客户端调用与 TUI 入口均已完成；P2 配置校验、服务端事件源、客户端事件订阅与端到端测试已完成，TUI 面板、队列与真实事件回调已验证；severity 下限过滤、重连恢复、内置 LDS 服务端（自注册）与自定义 View（服务端注册 + 浏览测试）均已覆盖；6.2 多 Server Workspace、项目文件（含服务器列表）、快照节流与键位收敛已完成
+> 验证：`cargo test --workspace` 全绿、clippy 干净；死区集成测试通过（0.5 变化被抑制、1.5 变化上报）；TUI pty 实测 Details 显示 `Source: 8.0s ago`，Methods 调用 `SetValveOpening(75)` 返回 75；事件端到端测试通过（上升沿触发、持续越限不重复、回落再触发）；客户端 pty 冒烟验证首次会话自动扫描、服务器列表落盘 `client_project.toml` 并在重启后恢复
 > 依据：`docs/成熟度与演进路线.md` + 2026-12-01 对 `crates/comm-opcua`、open62541 源码与绑定 API 的逐项核对
 > v2 修订：按评审意见拆分 P0、补死区语义、安全迁移清单、Methods 契约、事件队列策略、History 线程约束
 
@@ -175,7 +175,7 @@
 - 边界：open62541 服务端不支持 Browse 请求的 `viewId` 过滤，带 viewId 会返回 `BadViewIdUnknown`，因此只能把 View 节点本身当浏览根；不要把它和 UaExpert 的 `Data Access View` 面板混淆，后者是客户端订阅面板。
 - 验收：`apps/opcua-server/tests/views.rs` 验证 View 出现在 Views 文件夹、只暴露配置引用、原 Objects 层级不受影响；`comm-config` 单测覆盖不存在引用、重复引用与 ID 冲突。
 
-## 6.2 客户端 Workspace 与 Watch View（进行中，2026-12-04）
+## 6.2 客户端 Workspace 与 Watch View（已完成，2026-12-07）
 
 目标是把 Client TUI 从单连接调试器推进成通用客户端：同一进程连接多个 Server，每个 Server 独立 Session、Subscription 和重连；监听集合有 `All points` / 命名 Watch View / `Empty` 三种状态；浏览方式分为 Objects / Views / Watch。
 
@@ -189,10 +189,8 @@
 - 新增 `config/client_project.toml` 项目状态：保存激活标签、每个连接的浏览方式/浏览根、Watch View、点位/启停状态及已发现的服务器列表；启动时恢复，`S` 手动保存，`q` / `Ctrl-C` 退出前自动保存，`--project <path>` 可切换项目文件。项目文件只引用 `client.toml` 的连接 ID，不复制凭据；运行中关闭的连接状态也会保留。
 - 运行中按 `N` 从未启动连接列表添加下一个 Server，按 `C` 关闭当前标签并放回待启动列表；`--connection` 只启动一个连接，其余连接自动进入 standby。
 - 已保存服务器随项目恢复到发现面板（含来源分组，手动添加的设备不会被 `d` / `m` / `l` 重扫清掉）；项目文件里没有记录时首次会话自动做一次 LAN 探测，有记录则不再自动扫描。
-
-尚未完成：
-
-- 多 Server 快照节流、长时间运行内存/刷新频率验证，以及最终全局键位收敛。
+- 多 Server 绘制开销收口：一次发布内的点位更新/事件先合并再画一帧；快照按标签 250ms 节流、通道有界（8 份）、主循环每轮只取最新一份；10,000 点位克隆基线约 0.8ms/次（debug），日志 120 条与事件队列 1024 条均有上限。基线用例 `app_clone_cost_at_ten_thousand_points`（`--ignored` 手动跑）。
+- 键位收敛：大写作用于工作区/当前 Server 的监听范围，小写只作用于会话；`Ctrl-C` 一律整体退出（不再只结束当前标签），分组面板不再响应 `d` 扫描；完整分层表见 `docs/TUI-使用与测试.md` 的「快捷键」。
 
 ## 6.3 服务端 TUI 监控面板（已完成，2026-12-04）
 

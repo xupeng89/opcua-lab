@@ -702,11 +702,11 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
             // 任务在跑或有错误：只显示状态，等结束再切回摘要/设备列表。
             lines.append(&mut status_lines);
         } else {
-            // 摘要行：有扫描结果就用它，纯手动添加时给出会话内说明。
+            // 摘要行：有扫描结果就用它，否则说明列表来自项目文件。
             let summary = app
                 .discovery_summary
                 .clone()
-                .unwrap_or_else(|| "session devices (not persisted)".into());
+                .unwrap_or_else(|| "saved servers (restored from project)".into());
             lines.push(Line::styled(summary, Style::default().fg(Color::DarkGray)));
 
             if device_view.total == 0 {
