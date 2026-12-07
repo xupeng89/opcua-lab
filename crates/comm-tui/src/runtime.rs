@@ -222,7 +222,7 @@ async fn session<U: SessionUi>(
     keys: &mut mpsc::UnboundedReceiver<event::KeyEvent>,
     ui: &mut U,
     connection: &mut ConnectionStateMachine,
-    subscription_options: SubscriptionOptions,
+    subscription_options: &mut SubscriptionOptions,
     event_options: EventOptions,
     settings: ReliabilitySettings,
     security: &SecuritySettings,
@@ -261,7 +261,7 @@ async fn session<U: SessionUi>(
     let (subscribed_points, missing) = points_for_subscription(app, &points);
     log_missing_points(app, &missing);
     let mut subscription =
-        SubscriptionSession::start(client, &subscribed_points, tx, subscription_options).await?;
+        SubscriptionSession::start(client, &subscribed_points, tx, *subscription_options).await?;
     app.subscription = Some(subscription.snapshot());
     app.scope_actual = (!app.subscribe_all).then_some(subscribed_points.len());
     app.capture_scope();
@@ -387,6 +387,43 @@ async fn session<U: SessionUi>(
                                 Err(_) => app.log("Batch read timed out"),
                             }
                         }
+                        Command::CyclePublishInterval => {
+                            let previous = *subscription_options;
+                            let next = next_publish_interval(previous.publishing_interval);
+                            let (target, missing) = points_for_subscription(app, &points);
+                            log_missing_points(app, &missing);
+                            if target.is_empty() {
+                                app.log("Publishing interval unchanged: no points in current scope");
+                            } else {
+                                subscription_options.publishing_interval = next;
+                                let (new_tx, new_rx) = mpsc::unbounded_channel::<PointUpdate>();
+                                match SubscriptionSession::start(
+                                    client,
+                                    &target,
+                                    new_tx,
+                                    *subscription_options,
+                                )
+                                .await
+                                {
+                                    Ok(new_subscription) => {
+                                        subscription = new_subscription;
+                                        updates = new_rx;
+                                        app.subscription = Some(subscription.snapshot());
+                                        app.log(format!(
+                                            "Publishing interval: {}ms (subscription rebuilt)",
+                                            next.as_millis()
+                                        ));
+                                    }
+                                    Err(error) => {
+                                        *subscription_options = previous;
+                                        app.log(format!(
+                                            "Publishing interval change failed: {error:#}; kept {}ms",
+                                            previous.publishing_interval.as_millis()
+                                        ));
+                                    }
+                                }
+                            }
+                        }
                         Command::Scan => {
                             if app.scan_running {
                                 app.log("LAN scan already running");
@@ -418,7 +455,7 @@ async fn session<U: SessionUi>(
                             let (target, missing) = points_for_subscription(app, &points);
                             log_missing_points(app, &missing);
                             let (new_tx, new_rx) = mpsc::unbounded_channel::<PointUpdate>();
-                            match SubscriptionSession::start(client, &target, new_tx, subscription_options).await {
+                            match SubscriptionSession::start(client, &target, new_tx, *subscription_options).await {
                                 Ok(new_subscription) => {
                                     // 旧订阅 Drop 即删除监控项；随后替换事件通道。
                                     subscription = new_subscription;
@@ -1036,6 +1073,20 @@ pub fn points_for_subscription(
     (target, missing)
 }
 
+/// `p` 键循环的发布间隔档位（毫秒）。
+const PUBLISH_INTERVAL_STEPS_MS: [u64; 6] = [100, 250, 500, 1_000, 2_000, 5_000];
+
+/// 取下一个发布间隔档位；超过最大档位时回到最小档位。
+fn next_publish_interval(current: Duration) -> Duration {
+    let current_ms = u64::try_from(current.as_millis()).unwrap_or(u64::MAX);
+    let next = PUBLISH_INTERVAL_STEPS_MS
+        .iter()
+        .copied()
+        .find(|step| *step > current_ms)
+        .unwrap_or(PUBLISH_INTERVAL_STEPS_MS[0]);
+    Duration::from_millis(next)
+}
+
 /// 缺失点位统一日志：截断到前 5 个，避免大分组刷屏。
 fn log_missing_points(app: &mut App, missing: &[String]) {
     if missing.is_empty() {
@@ -1066,7 +1117,7 @@ pub async fn run<U: SessionUi>(
     app: &mut App,
     keys: &mut mpsc::UnboundedReceiver<event::KeyEvent>,
     ui: &mut U,
-    subscription_options: SubscriptionOptions,
+    mut subscription_options: SubscriptionOptions,
     event_options: EventOptions,
     settings: ReliabilitySettings,
     mut server_logs: Option<&mut mpsc::UnboundedReceiver<String>>,
@@ -1171,7 +1222,7 @@ pub async fn run<U: SessionUi>(
                     keys,
                     ui,
                     &mut connection,
-                    subscription_options,
+                    &mut subscription_options,
                     event_options,
                     settings,
                     &security,
@@ -1271,7 +1322,7 @@ pub async fn run<U: SessionUi>(
 mod tests {
     use super::{
         DiscoveryOutcome, apply_discovery, devices_from_report, drain_point_updates,
-        is_noisy_server_log, points_for_subscription,
+        is_noisy_server_log, next_publish_interval, points_for_subscription,
     };
     use crate::state::{App, Device, DeviceSource};
     use comm_core::PointQuality;
@@ -1542,6 +1593,26 @@ mod tests {
         assert!(!is_noisy_server_log(
             "[OPC UA Write → PointStore] Temperature = Double(50.0), revision=7"
         ));
+    }
+
+    #[test]
+    fn publish_interval_cycles_through_presets() {
+        assert_eq!(
+            next_publish_interval(Duration::from_millis(500)),
+            Duration::from_millis(1_000)
+        );
+        assert_eq!(
+            next_publish_interval(Duration::from_millis(750)),
+            Duration::from_millis(1_000)
+        );
+        assert_eq!(
+            next_publish_interval(Duration::from_millis(5_000)),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            next_publish_interval(Duration::from_millis(50)),
+            Duration::from_millis(100)
+        );
     }
 
     #[test]

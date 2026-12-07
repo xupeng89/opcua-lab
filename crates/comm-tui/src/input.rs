@@ -74,6 +74,8 @@ pub enum Command {
     Read(String, ua::NodeId),
     /// 一次请求读取当前视图里的全部点位（`R`）。
     ReadVisible(Vec<(String, ua::NodeId)>),
+    /// 循环发布间隔（`p`）：按预设档位重建订阅。
+    CyclePublishInterval,
     Write(String, ua::NodeId, String),
     /// 局域网探测发现：把扫描放到后台执行，结果并回 `App::devices`。
     Scan,
@@ -548,6 +550,7 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
             }
             return Some(Command::ReadVisible(points));
         }
+        KeyCode::Char('p') => return Some(Command::CyclePublishInterval),
         KeyCode::Char('d') => return Some(Command::Scan),
         KeyCode::Tab if !app.devices.is_empty() => {
             app.discovery_focus = true;
@@ -774,6 +777,16 @@ mod tests {
         app.browse_entries.clear();
         app.refresh_visible();
         assert!(handle_key(&mut app, key(KeyCode::Char('R'))).is_none());
+    }
+
+    #[test]
+    fn p_requests_publish_interval_cycle() {
+        let mut app = app_with(&[("Process.Temperature", true)]);
+
+        assert!(matches!(
+            handle_key(&mut app, key(KeyCode::Char('p'))),
+            Some(Command::CyclePublishInterval)
+        ));
     }
 
     #[test]
