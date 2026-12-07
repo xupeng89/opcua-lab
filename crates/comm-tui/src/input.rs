@@ -72,6 +72,8 @@ pub fn normalize_endpoint(input: &str) -> Option<String> {
 
 pub enum Command {
     Read(String, ua::NodeId),
+    /// 一次请求读取当前视图里的全部点位（`R`）。
+    ReadVisible(Vec<(String, ua::NodeId)>),
     Write(String, ua::NodeId, String),
     /// 局域网探测发现：把扫描放到后台执行，结果并回 `App::devices`。
     Scan,
@@ -538,6 +540,14 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
                 return Some(Command::Read(e.name.clone(), e.node_id.clone()));
             }
         }
+        KeyCode::Char('R') => {
+            let points = app.readable_visible();
+            if points.is_empty() {
+                app.log("No readable points in current view");
+                return None;
+            }
+            return Some(Command::ReadVisible(points));
+        }
         KeyCode::Char('d') => return Some(Command::Scan),
         KeyCode::Tab if !app.devices.is_empty() => {
             app.discovery_focus = true;
@@ -737,6 +747,33 @@ mod tests {
                 .iter()
                 .all(|entry| entry.depth == 0 || entry.depth == 1)
         );
+    }
+
+    #[test]
+    fn shift_r_reads_all_visible_points() {
+        let mut app = app_with(&[
+            ("Process", true),
+            ("Process.Temperature", true),
+            ("Process.SetCounter", false),
+        ]);
+        app.entries[0].data_type = "Object".into();
+        app.entries[2].data_type = "Method".into();
+        app.browse_entries = app.entries.clone();
+        app.refresh_visible();
+
+        match handle_key(&mut app, key(KeyCode::Char('R'))) {
+            Some(Command::ReadVisible(points)) => {
+                assert_eq!(points.len(), 1);
+                assert_eq!(points[0].0, "Process.Temperature");
+            }
+            _ => panic!("R 应返回批量读取"),
+        }
+
+        // 视图里没有可读点位时不发请求，只记一条日志。
+        app.entries.clear();
+        app.browse_entries.clear();
+        app.refresh_visible();
+        assert!(handle_key(&mut app, key(KeyCode::Char('R'))).is_none());
     }
 
     #[test]

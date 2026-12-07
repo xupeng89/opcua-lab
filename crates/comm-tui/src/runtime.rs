@@ -15,8 +15,8 @@ use comm_opcua::{
         WriteFailureKind, WriteQueueOutcome, browse_objects, browse_tree, call_method,
         classify_write_error, connect_with_discovery, data_type_name, discover_event_sources,
         flush_one, prepare_typed_write, read_method_arguments, read_server_metrics,
-        read_typed_value, resolve_namespace, scan_lan, scan_target_cidr, unavailable_updates,
-        write_prepared,
+        read_typed_value, read_values, resolve_namespace, scan_lan, scan_target_cidr,
+        unavailable_updates, write_prepared,
     },
     common::conversion::variant_to_string,
     reliability::{ConnectionStateMachine, ReliabilitySettings, RetryPolicy},
@@ -354,6 +354,37 @@ async fn session<U: SessionUi>(
                                 }
                                 Ok(Err(error)) => app.log(format!("Read {name} failed: {error:#}")),
                                 Err(_) => app.log(format!("Read {name} timed out")),
+                            }
+                        }
+                        Command::ReadVisible(points) => {
+                            let ids = points.iter().map(|(_, id)| id.clone()).collect::<Vec<_>>();
+                            match tokio::time::timeout(settings.heartbeat_timeout, read_values(client, &ids)).await {
+                                Ok(Ok(items)) => {
+                                    let mut good = 0;
+                                    let mut bad = 0;
+                                    for item in items {
+                                        for (name, id) in &points {
+                                            if id != &item.node_id {
+                                                continue;
+                                            }
+                                            app.values.insert(
+                                                name.clone(),
+                                                crate::state::LiveValue::new(item.value.clone(), item.quality),
+                                            );
+                                            if item.quality == PointQuality::Good {
+                                                good += 1;
+                                            } else {
+                                                bad += 1;
+                                            }
+                                        }
+                                    }
+                                    app.log(format!(
+                                        "Batch read {} points: {good} good, {bad} bad",
+                                        points.len()
+                                    ));
+                                }
+                                Ok(Err(error)) => app.log(format!("Batch read failed: {error:#}")),
+                                Err(_) => app.log("Batch read timed out"),
                             }
                         }
                         Command::Scan => {

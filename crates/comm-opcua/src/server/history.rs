@@ -2259,10 +2259,11 @@ unsafe extern "C" fn read_raw(
     }
 }
 
-/// 修改历史读取的最小实现：当前把所有历史样本视为 INSERT 修改返回。
+/// 修改历史读取：只返回带修改元信息的样本（`updateData` 写过的），
+/// 并按记录的类型映射 INSERT / REPLACE / UPDATE / DELETE。
 ///
-/// 完整的修改记录（updateData / deleteRawModified 及用户信息）尚未实现；这里先让
-/// 标准客户端的 `HistoryRead(isReadModified = true)` 不再返回服务不支持。
+/// `deleteRawModified` 删除的区间直接从存储移除，因此不会再出现在结果里；
+/// 修改者信息取 `updateData` 写入时记录的用户名，没有记录时留空。
 unsafe extern "C" fn read_modified(
     _server: *mut UA_Server,
     context: *mut c_void,

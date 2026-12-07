@@ -165,11 +165,12 @@ cargo run -p opcua-server
 | `Enter` / 空格                        | 展开/折叠节点；Watch View 组名 `[组名]` 也可折叠                    |
 | `/`                                   | 过滤节点，`Enter` 应用，`Esc` 清除                                  |
 | `r`                                   | 读取选中点位                                                        |
+| `R`                                   | 批量读取当前视图里的全部点位，日志给 good/bad 汇总                  |
 | `w`                                   | 输入写入值，`Enter` 后按 `y` 确认提交，其他键取消                   |
 | `d`                                   | 扫描 `discovery.scan` 配置的网段，结果进 Discovery 面板             |
 | `Tab`                                 | 打开/收起 Discovery 设备列表（有设备时）                            |
 | `↑↓` + `Enter`（Discovery）           | 选中设备后断开当前会话并按该端点重连；列表保留                      |
-| `a`                                   | 会话内手动添加 `host:port`，落到 `Manual` 组，不写回配置            |
+| `a`                                   | 手动添加 `host:port`，落到 `Manual` 组；设备列表随项目保存          |
 | `m`                                   | mDNS 浏览 `_opcua-tcp._tcp.local.` 并做 `GetEndpoints`              |
 | `l`                                   | LDS 查询：向 `discovery.lds.url` 发 FindServers 并做 `GetEndpoints` |
 | `1` / `2` / `3`                       | 浏览方式：Objects / Views / Watch（Watch 打开监听视图面板）        |

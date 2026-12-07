@@ -211,7 +211,7 @@ pub enum DeviceSource {
     Mdns,
     /// LDS 查询（`l`）。
     Lds,
-    /// 会话内手动添加（`a`）。
+    /// 手动添加（`a`），随项目保存。
     Manual,
 }
 
@@ -772,6 +772,24 @@ impl App {
         self.visible.get(self.selected).map(|&i| &self.entries[i])
     }
 
+    /// 当前视图里可批量读取的点位：排除对象/分组/方法，并按 NodeId 去重。
+    ///
+    /// 返回的是 `(显示名, NodeId)`，与单点读取写入 `values` 的键保持一致。
+    pub fn readable_visible(&self) -> Vec<(String, ua::NodeId)> {
+        let mut points: Vec<(String, ua::NodeId)> = Vec::new();
+        for &index in &self.visible {
+            let entry = &self.entries[index];
+            if matches!(entry.data_type.as_str(), "Object" | "Group" | "Method") {
+                continue;
+            }
+            if points.iter().any(|(_, id)| id == &entry.node_id) {
+                continue;
+            }
+            points.push((entry.name.clone(), entry.node_id.clone()));
+        }
+        points
+    }
+
     /// 当前生效的过滤文本：输入中的过滤优先于已确认条件。
     pub fn filter_text(&self) -> Option<&str> {
         match &self.input {
@@ -893,6 +911,24 @@ mod tests {
             writable: true,
             metadata: Default::default(),
         }
+    }
+
+    #[test]
+    fn readable_visible_skips_containers_methods_and_duplicates() {
+        let mut app = App::new();
+        app.entries = vec![
+            entry("Process", 0, "Object"),
+            entry("Process.Temperature", 1, "Double"),
+            entry("Process.Reset", 1, "Method"),
+            // 同一个节点被重复展开（例如别名）时只读一次。
+            entry("Process.Temperature", 1, "Double"),
+        ];
+        app.browse_entries = app.entries.clone();
+        app.refresh_visible();
+
+        let points = app.readable_visible();
+        assert_eq!(points.len(), 1);
+        assert_eq!(points[0].0, "Process.Temperature");
     }
 
     fn event(severity: u16) -> EventNotification {
