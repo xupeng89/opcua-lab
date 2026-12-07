@@ -89,6 +89,8 @@ pub struct MethodArgConfig {
 }
 
 /// 一个方法节点及其写入动作。
+///
+/// 方法节点随 `parent` 对象所属命名空间注册；跨 ns 由端点校验负责。
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MethodConfig {
@@ -164,6 +166,8 @@ pub fn validate_methods(config: &PointsConfig) -> anyhow::Result<()> {
         if method.role.trim().is_empty() {
             anyhow::bail!("{}: role 不能为空", method.id);
         }
+
+        // 方法节点随父对象命名空间注册；跨 ns 由端点校验负责。
         if !node_ids.insert(method.id.as_str()) {
             anyhow::bail!("节点 ID 重复: {}", method.id);
         }
@@ -185,6 +189,9 @@ pub fn validate_methods(config: &PointsConfig) -> anyhow::Result<()> {
             }
         }
 
+        // 方法/父对象/目标点位的 ns 一致性由端点视角的
+        // validate_namespaces_for_endpoint 校验：未暴露节点应跳过而非阻断启动。
+
         let Some(target) = points.get(method.target.as_str()) else {
             anyhow::bail!(
                 "方法 {} 引用了不存在的目标点位 {}",
@@ -192,6 +199,8 @@ pub fn validate_methods(config: &PointsConfig) -> anyhow::Result<()> {
                 method.target
             );
         };
+        // 目标点位与方法 ns 的一致性由端点校验负责（未暴露时跳过）。
+
         if !matches!(
             target.data_type,
             PointDataType::Boolean

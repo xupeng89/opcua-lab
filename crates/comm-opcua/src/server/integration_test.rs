@@ -6,8 +6,9 @@
 //! open62541 客户端，不使用 Mock，也不新增任何对外 API。
 
 use crate::client::{
-    PointMetadata, browse_objects, connect_checked, read_point_metadata, read_typed_value,
-    resolve_namespace, write_typed_value, write_values,
+    NamespaceScope, PointMetadata, browse_objects, browse_objects_scoped, connect_checked,
+    read_point_metadata, read_typed_value, resolve_namespace, resolve_namespaces,
+    write_typed_value, write_values,
 };
 use crate::data_source::WriteStats;
 use crate::security::SecuritySettings;
@@ -122,12 +123,31 @@ fn start_server_inner(
     points_toml: &str,
     write_back: Option<&WriteBackQueue>,
 ) -> InProcessServer {
-    let port = free_port();
+    start_server_with_namespaces(store, points_toml, vec![NAMESPACE_URI.into()], write_back)
+}
+
+fn start_server_with_namespaces(
+    store: &PointStore,
+    points_toml: &str,
+    namespace_uris: Vec<String>,
+    write_back: Option<&WriteBackQueue>,
+) -> InProcessServer {
+    start_server_on_port(free_port(), store, points_toml, namespace_uris, write_back)
+}
+
+fn start_server_on_port(
+    port: u16,
+    store: &PointStore,
+    points_toml: &str,
+    namespace_uris: Vec<String>,
+    write_back: Option<&WriteBackQueue>,
+) -> InProcessServer {
     let points: PointsConfig = toml::from_str(points_toml).expect("测试点位配置解析失败");
     let opcua = OpcuaConfig {
         endpoint: format!("opc.tcp://127.0.0.1:{port}"),
         application_uri: "urn:dtsp:opcua:server".into(),
-        namespace_uri: NAMESPACE_URI.into(),
+        namespace_uris,
+        namespace_aliases: Default::default(),
         security_policy: "None".into(),
         security_mode: "None".into(),
         subscription: None,
@@ -139,8 +159,16 @@ fn start_server_inner(
     };
     let write_stats = Arc::new(WriteStats::default());
     let history = Arc::new(HistoryStore::new(DEFAULT_HISTORY_CAPACITY));
-    let runtime = configure_server(&opcua, &points, store, &write_stats, &history, write_back)
-        .expect("创建 Server 失败");
+    let runtime = configure_server(
+        "test",
+        &opcua,
+        &points,
+        store,
+        &write_stats,
+        &history,
+        write_back,
+    )
+    .expect("创建 Server 失败");
 
     let stop = Arc::new(AtomicBool::new(false));
     let runner_stop = Arc::clone(&stop);
@@ -822,4 +850,395 @@ async fn subscription_survives_transport_cut_without_resubscribe() {
             server.shutdown();
         })
         .await;
+}
+
+async fn namespace_array(client: &AsyncClient) -> Vec<String> {
+    let value = client
+        .read_value(&ua::NodeId::numeric(0, crate::NAMESPACE_ARRAY_NODE_ID))
+        .await
+        .expect("读取 NamespaceArray 失败");
+    value
+        .value()
+        .expect("NamespaceArray 无值")
+        .to_array::<ua::String>()
+        .expect("NamespaceArray 非字符串数组")
+        .iter()
+        .filter_map(|name| name.as_str().map(str::to_owned))
+        .collect()
+}
+
+/// T1：旧单 `namespace_uri` 配置的 NamespaceArray、节点数量与 NodeId 保持原样。
+#[tokio::test]
+async fn single_namespace_keeps_legacy_layout() {
+    let store = PointStore::new(64);
+    let points: PointsConfig = toml::from_str(POINTS_TOML).expect("测试点位配置解析失败");
+    apply_points_store(&store, &points).expect("初始化 PointStore 失败");
+    let server = start_server(&store);
+    let client = wait_connectable(&server.endpoint()).await;
+
+    let uris = namespace_array(&client).await;
+    // 与改造前一致：ns0 + application_uri（open62541 注册）+ 业务 namespace_uri。
+    assert_eq!(
+        uris,
+        vec![
+            "http://opcfoundation.org/UA/".to_owned(),
+            "urn:dtsp:opcua:server".to_owned(),
+            NAMESPACE_URI.to_owned()
+        ],
+        "单 ns 的 NamespaceArray 必须保持原样"
+    );
+
+    let ns = resolve_namespace(&client, NAMESPACE_URI).await.unwrap();
+    let discovered = browse_objects(&client, ns).await.unwrap();
+    assert_eq!(
+        discovered.len(),
+        4,
+        "发现键数量应与改造前一致: {discovered:?}"
+    );
+    assert!(
+        discovered.contains_key("Process.Temperature"),
+        "{discovered:?}"
+    );
+    assert_eq!(
+        discovered["Process.Temperature"],
+        ua::NodeId::string(ns, "Temperature")
+    );
+    assert_eq!(
+        read_typed_value(&client, &ua::NodeId::string(ns, "Temperature"))
+            .await
+            .unwrap(),
+        "25.000"
+    );
+
+    client.disconnect().await;
+    server.shutdown();
+}
+
+const MULTI_POINTS_TOML: &str = r#"[[objects]]
+id = "LabProcess"
+namespace = "urn:dtsp:opcua:lab"
+browse_name = "Process"
+display_name = "Lab Process"
+
+[[objects]]
+id = "DemoProcess"
+namespace = "urn:dtsp:opcua:demo"
+browse_name = "Process"
+display_name = "Demo Process"
+
+[[points]]
+id = "LabTemperature"
+namespace = "urn:dtsp:opcua:lab"
+parent = "LabProcess"
+browse_name = "Temperature"
+display_name = "Lab Temperature"
+data_type = "double"
+initial_value = 11.0
+access = "read_write"
+
+[[points]]
+id = "DemoTemperature"
+namespace = "urn:dtsp:opcua:demo"
+parent = "DemoProcess"
+browse_name = "Temperature"
+display_name = "Demo Temperature"
+data_type = "double"
+initial_value = 22.0
+access = "read_write"
+
+[[views]]
+id = "LabView"
+namespace = "urn:dtsp:opcua:lab"
+browse_name = "LabView"
+display_name = "Lab View"
+nodes = ["LabTemperature"]
+"#;
+
+/// T2 / T12：双 ns 节点落在各自索引，同名对象不互相覆盖；同 ns View 可浏览。
+#[tokio::test]
+async fn multi_namespace_nodes_and_view_are_registered_per_namespace() {
+    let store = PointStore::new(64);
+    let points: PointsConfig = toml::from_str(MULTI_POINTS_TOML).expect("测试点位配置解析失败");
+    apply_points_store(&store, &points).expect("初始化 PointStore 失败");
+    let uris = vec![
+        "urn:dtsp:opcua:lab".to_owned(),
+        "urn:dtsp:opcua:demo".to_owned(),
+    ];
+    let server = start_server_with_namespaces(&store, MULTI_POINTS_TOML, uris.clone(), None);
+    let client = wait_connectable(&server.endpoint()).await;
+
+    let array = namespace_array(&client).await;
+    assert_eq!(array.len(), 4, "{array:?}");
+    assert!(
+        array.contains(&uris[0]) && array.contains(&uris[1]),
+        "{array:?}"
+    );
+
+    let indices = resolve_namespaces(&client, &uris).await.unwrap();
+    let scope = NamespaceScope::new(&uris, &indices, &Default::default()).unwrap();
+    let discovered = browse_objects_scoped(&client, &scope).await.unwrap();
+    assert_eq!(discovered.len(), 2, "{discovered:?}");
+    assert!(
+        discovered.contains_key("lab#Process.Temperature"),
+        "{discovered:?}"
+    );
+    assert!(
+        discovered.contains_key("demo#Process.Temperature"),
+        "{discovered:?}"
+    );
+
+    let lab = ua::NodeId::string(indices[0], "LabTemperature");
+    let demo = ua::NodeId::string(indices[1], "DemoTemperature");
+    assert_eq!(read_typed_value(&client, &lab).await.unwrap(), "11.000");
+    assert_eq!(read_typed_value(&client, &demo).await.unwrap(), "22.000");
+
+    let view = ua::NodeId::string(indices[0], "LabView");
+    let tree = crate::client::browse_tree(&client, view, indices[0], 2)
+        .await
+        .expect("同 ns View 应可浏览");
+    assert!(
+        tree.iter().any(|node| node.node_id == lab),
+        "View 子节点应引用 LabTemperature: {tree:?}"
+    );
+
+    client.disconnect().await;
+    server.shutdown();
+}
+
+/// T3：点位 namespace 不在端点列表时跳过该点位，服务仍正常启动。
+#[tokio::test]
+async fn point_from_unexposed_namespace_is_skipped_without_blocking_startup() {
+    let toml = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+[[points]]
+id = "Temperature"
+parent = "Process"
+browse_name = "Temperature"
+display_name = "Temperature"
+data_type = "double"
+initial_value = 25.0
+access = "read_only"
+
+[[points]]
+id = "Outside"
+namespace = "urn:dtsp:opcua:missing"
+parent = "Process"
+browse_name = "Outside"
+display_name = "Outside"
+data_type = "double"
+initial_value = 1.0
+access = "read_only"
+"#;
+    let store = PointStore::new(64);
+    let points: PointsConfig = toml::from_str(toml).expect("测试点位配置解析失败");
+    apply_points_store(&store, &points).expect("初始化 PointStore 失败");
+    let server = start_server_with(&store, toml);
+    let client = wait_connectable(&server.endpoint()).await;
+
+    let ns = resolve_namespace(&client, NAMESPACE_URI).await.unwrap();
+    let discovered = browse_objects(&client, ns).await.unwrap();
+    assert!(
+        discovered.contains_key("Process.Temperature"),
+        "{discovered:?}"
+    );
+    assert!(
+        !discovered
+            .values()
+            .any(|id| id.to_string().contains("Outside")),
+        "未暴露的 point 不应注册: {discovered:?}"
+    );
+
+    client.disconnect().await;
+    server.shutdown();
+}
+
+/// T9：客户端配置了服务端不存在的 URI 时，一次列出全部缺失项。
+#[tokio::test]
+async fn resolve_namespaces_reports_every_missing_uri() {
+    let store = PointStore::new(16);
+    let points: PointsConfig = toml::from_str(POINTS_TOML).unwrap();
+    apply_points_store(&store, &points).unwrap();
+    let server = start_server(&store);
+    let client = wait_connectable(&server.endpoint()).await;
+
+    let error = resolve_namespaces(
+        &client,
+        &[
+            NAMESPACE_URI.to_owned(),
+            "urn:missing:one".to_owned(),
+            "urn:missing:two".to_owned(),
+        ],
+    )
+    .await
+    .expect_err("缺失 URI 应报错");
+    let text = error.to_string();
+    assert!(
+        text.contains("urn:missing:one") && text.contains("urn:missing:two"),
+        "{text}"
+    );
+    assert!(text.contains("可用"), "错误应列出服务端可用 URI: {text}");
+
+    client.disconnect().await;
+    server.shutdown();
+}
+
+/// T10：服务端调换 `namespace_uris` 顺序后，重新解析的索引与 URI 映射必须跟着变。
+#[tokio::test]
+async fn reconnect_after_namespace_reorder_remaps_indices() {
+    let store = PointStore::new(64);
+    let points: PointsConfig = toml::from_str(MULTI_POINTS_TOML).unwrap();
+    apply_points_store(&store, &points).unwrap();
+    let port = free_port();
+    let lab = "urn:dtsp:opcua:lab".to_owned();
+    let demo = "urn:dtsp:opcua:demo".to_owned();
+
+    let first = start_server_on_port(
+        port,
+        &store,
+        MULTI_POINTS_TOML,
+        vec![lab.clone(), demo.clone()],
+        None,
+    );
+    let client = wait_connectable(&first.endpoint()).await;
+    let first_indices = resolve_namespaces(&client, &[lab.clone(), demo.clone()])
+        .await
+        .unwrap();
+    assert!(first_indices[0] < first_indices[1], "lab 应排在 demo 前");
+    let first_scope = NamespaceScope::new(
+        &[lab.clone(), demo.clone()],
+        &first_indices,
+        &Default::default(),
+    )
+    .unwrap();
+    let first_mapper = crate::node_mapping::NodeMapper::from_scope(first.endpoint(), &first_scope);
+    assert_eq!(
+        first_mapper
+            .identity(&ua::NodeId::string(first_indices[0], "LabTemperature"))
+            .unwrap()
+            .namespace_uri(),
+        Some(lab.as_str())
+    );
+    client.disconnect().await;
+    first.shutdown();
+
+    // 同一端口重启，调换声明顺序：原 lab 索引现在属于 demo。
+    let second = start_server_on_port(
+        port,
+        &store,
+        MULTI_POINTS_TOML,
+        vec![demo.clone(), lab.clone()],
+        None,
+    );
+    let client = wait_connectable(&second.endpoint()).await;
+    let second_indices = resolve_namespaces(&client, &[lab.clone(), demo.clone()])
+        .await
+        .unwrap();
+    assert!(
+        second_indices[0] > second_indices[1],
+        "重启后 lab 索引应大于 demo: {second_indices:?}"
+    );
+    let second_scope = NamespaceScope::new(
+        &[lab.clone(), demo.clone()],
+        &second_indices,
+        &Default::default(),
+    )
+    .unwrap();
+    let second_mapper =
+        crate::node_mapping::NodeMapper::from_scope(second.endpoint(), &second_scope);
+    assert_eq!(
+        second_mapper
+            .identity(&ua::NodeId::string(second_indices[0], "LabTemperature"))
+            .unwrap()
+            .namespace_uri(),
+        Some(lab.as_str())
+    );
+    assert_eq!(
+        second_mapper
+            .identity(&ua::NodeId::string(second_indices[1], "DemoTemperature"))
+            .unwrap()
+            .namespace_uri(),
+        Some(demo.as_str())
+    );
+
+    client.disconnect().await;
+    second.shutdown();
+}
+
+/// T11：多 ns 下订阅（两个命名空间各一个点位）与写入同时回归。
+#[tokio::test]
+async fn multi_namespace_subscription_and_write_round_trip() {
+    let store = PointStore::new(64);
+    let points: PointsConfig = toml::from_str(MULTI_POINTS_TOML).unwrap();
+    apply_points_store(&store, &points).unwrap();
+    let uris = vec![
+        "urn:dtsp:opcua:lab".to_owned(),
+        "urn:dtsp:opcua:demo".to_owned(),
+    ];
+    let server = start_server_with_namespaces(&store, MULTI_POINTS_TOML, uris.clone(), None);
+    let client = wait_connectable(&server.endpoint()).await;
+    let indices = resolve_namespaces(&client, &uris).await.unwrap();
+    let lab = ua::NodeId::string(indices[0], "LabTemperature");
+    let demo = ua::NodeId::string(indices[1], "DemoTemperature");
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let subscription = crate::client::SubscriptionSession::start(
+                &client,
+                &[
+                    ("LabTemperature".into(), lab.clone()),
+                    ("DemoTemperature".into(), demo.clone()),
+                ],
+                tx,
+                crate::client::SubscriptionOptions::default(),
+            )
+            .await
+            .expect("多 ns 订阅应建立成功");
+
+            let mut initial = std::collections::HashSet::new();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while initial.len() < 2 {
+                    let update = rx.recv().await.expect("订阅通道关闭");
+                    initial.insert(update.point_id);
+                }
+            })
+            .await
+            .expect("等待两个 ns 的初始值超时");
+            assert!(initial.contains("LabTemperature") && initial.contains("DemoTemperature"));
+
+            write_typed_value(&client, &lab, "31").await.unwrap();
+            write_typed_value(&client, &demo, "32").await.unwrap();
+
+            let mut updated = std::collections::HashSet::new();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while updated.len() < 2 {
+                    let update = rx.recv().await.expect("订阅通道关闭");
+                    if matches!(update.value.as_deref(), Some("31.000" | "32.000")) {
+                        updated.insert(update.point_id);
+                    }
+                }
+            })
+            .await
+            .expect("两个 ns 的写入推送超时");
+            assert!(updated.contains("LabTemperature") && updated.contains("DemoTemperature"));
+
+            drop(subscription);
+        })
+        .await;
+
+    assert_eq!(
+        store.get("LabTemperature").unwrap().value,
+        PointValue::Double(31.0)
+    );
+    assert_eq!(
+        store.get("DemoTemperature").unwrap().value,
+        PointValue::Double(32.0)
+    );
+
+    client.disconnect().await;
+    server.shutdown();
 }

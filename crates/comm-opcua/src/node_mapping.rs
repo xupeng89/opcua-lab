@@ -21,6 +21,9 @@
 use anyhow::{Context, Result};
 use comm_core::{ExternalIdentity, RemotePointMapping};
 use open62541::ua;
+use std::collections::HashMap;
+
+use crate::client::NamespaceScope;
 
 /// 把 `ua::NodeId` 的标识符部分规范化为字符串（不含 `ns=N;` 前缀）。
 pub fn identifier_of(node_id: &ua::NodeId) -> Result<String> {
@@ -63,49 +66,65 @@ pub fn identifier_of(node_id: &ua::NodeId) -> Result<String> {
     anyhow::bail!("不支持的 NodeId 类型: {node_id}")
 }
 
-/// 会话级 NodeId 转换器：绑定"目标 endpoint + 命名空间 URI + 运行时索引"。
+/// 会话级 NodeId 转换器：绑定"目标 endpoint + 命名空间索引→URI 映射"。
 ///
 /// 索引来自连接后的 NamespaceArray 解析结果，因此本类型不应跨会话复用——
-/// 远端 Server 重启后索引可能变化。
+/// 远端 Server 重启或调换命名空间顺序后索引可能变化，必须重新解析。
 pub struct NodeMapper {
     endpoint: String,
-    namespace_uri: String,
-    namespace_index: u16,
+    namespaces: HashMap<u16, String>,
+    primary_index: u16,
 }
 
 impl NodeMapper {
+    /// 单命名空间兼容构造：保留旧调用与单 ns 行为。
     pub fn new(
         endpoint: impl Into<String>,
         namespace_uri: impl Into<String>,
         namespace_index: u16,
     ) -> Self {
+        let endpoint = endpoint.into();
+        let namespace_uri = namespace_uri.into();
         Self {
-            endpoint: endpoint.into(),
-            namespace_uri: namespace_uri.into(),
-            namespace_index,
+            endpoint,
+            namespaces: HashMap::from([(namespace_index, namespace_uri)]),
+            primary_index: namespace_index,
         }
     }
 
-    /// 本会话解析出的命名空间索引。
-    pub fn namespace_index(&self) -> u16 {
-        self.namespace_index
+    /// 由已解析的多命名空间作用域构造。
+    pub fn from_scope(endpoint: impl Into<String>, scope: &NamespaceScope) -> Self {
+        let namespaces = scope
+            .bindings()
+            .iter()
+            .map(|binding| (binding.index, binding.uri.clone()))
+            .collect();
+        Self {
+            endpoint: endpoint.into(),
+            namespaces,
+            primary_index: scope.primary_index(),
+        }
     }
 
-    /// 把节点转成外部身份；节点若不在目标命名空间则报错（防止误映射到 ns=0 的标准节点）。
-    pub fn identity(&self, node_id: &ua::NodeId) -> Result<ExternalIdentity> {
-        anyhow::ensure!(
-            node_id.namespace_index() == self.namespace_index,
-            "节点 {node_id} 不属于命名空间 {}（当前索引 {}）",
-            self.namespace_uri,
-            self.namespace_index,
-        );
+    /// 主命名空间索引。
+    pub fn namespace_index(&self) -> u16 {
+        self.primary_index
+    }
 
-        ExternalIdentity::new(
-            &self.endpoint,
-            Some(&self.namespace_uri),
-            identifier_of(node_id)?,
-        )
-        .context("构造外部身份失败")
+    /// 当前会话声明的全部命名空间。
+    pub fn namespaces(&self) -> &HashMap<u16, String> {
+        &self.namespaces
+    }
+
+    /// 把节点转成外部身份；节点若不在已声明命名空间则报错（防止误映射到 ns=0 的标准节点）。
+    pub fn identity(&self, node_id: &ua::NodeId) -> Result<ExternalIdentity> {
+        let index = node_id.namespace_index();
+        let namespace_uri = self.namespaces.get(&index).with_context(|| {
+            format!("节点 {node_id} 不属于命名空间（当前索引 {index} 未在已声明命名空间中）")
+        })?;
+
+        ExternalIdentity::new(&self.endpoint, Some(namespace_uri), identifier_of(node_id)?)
+            .context("构造外部身份失败")
     }
 
     /// 建立"本地点位 → 远程节点"映射。
@@ -164,6 +183,27 @@ mod tests {
         let error = mapper().identity(&ua::NodeId::ns0(2255)).unwrap_err();
 
         assert!(error.to_string().contains("不属于命名空间"));
+    }
+
+    #[test]
+    fn maps_each_declared_namespace_to_its_uri() {
+        let scope = NamespaceScope::new(
+            &["urn:dtsp:opcua:lab".into(), "urn:dtsp:opcua:demo".into()],
+            &[2, 5],
+            &HashMap::new(),
+        )
+        .unwrap();
+        let mapper = NodeMapper::from_scope("opc.tcp://127.0.0.1:4840", &scope);
+
+        let lab = mapper
+            .identity(&ua::NodeId::string(2, "Temperature"))
+            .unwrap();
+        let demo = mapper
+            .identity(&ua::NodeId::string(5, "Temperature"))
+            .unwrap();
+
+        assert_eq!(lab.namespace_uri(), Some("urn:dtsp:opcua:lab"));
+        assert_eq!(demo.namespace_uri(), Some("urn:dtsp:opcua:demo"));
     }
 
     #[test]

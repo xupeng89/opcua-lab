@@ -101,7 +101,7 @@
 
 依赖方向单向无环：`mod → lifecycle → {address_space, builder, values, node_registry, diagnostics, reload, simulation}`。`'static` 回调所需的共享状态集中在 `builder` / `lifecycle` 一处，其余模块只接收引用。
 
-验证：`cargo test --workspace` 实测 439 passed / 0 failed / 7 ignored（30 个测试目标，2026-12-07 本机 debug 构建）；`cargo clippy --workspace --all-targets` 无告警；CI 同口径（`.github/workflows/ci.yml`），基准见 `docs/CI-与性能基准.md`。
+验证：`cargo test --workspace` 实测 441 passed / 0 failed / 7 ignored（30 个测试目标，2026-12-07 本机 debug 构建）；`cargo clippy --workspace --all-targets` 无告警；CI 同口径（`.github/workflows/ci.yml`），基准见 `docs/CI-与性能基准.md`。
 
 ### 8. `common::conversion` 统一
 

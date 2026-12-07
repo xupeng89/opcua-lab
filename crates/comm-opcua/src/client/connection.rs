@@ -93,6 +93,15 @@ fn has_credentials(security: &SecuritySettings) -> bool {
 ///
 /// 索引只是本次会话的下标，Server 重启后可能变化；不要持久化。
 pub async fn resolve_namespace(client: &AsyncClient, uri: &str) -> Result<u16> {
+    Ok(resolve_namespaces(client, std::slice::from_ref(&uri.to_owned())).await?[0])
+}
+
+/// 一次读取 NamespaceArray，把多个配置 URI 解析成当前会话索引。
+///
+/// 任何 URI 缺失都会统一报错并列出全部缺失项，不静默降级成部分命名空间。
+pub async fn resolve_namespaces(client: &AsyncClient, uris: &[String]) -> Result<Vec<u16>> {
+    anyhow::ensure!(!uris.is_empty(), "命名空间 URI 列表不能为空");
+
     let value = client
         .read_value(&ua::NodeId::numeric(0, NAMESPACE_ARRAY_NODE_ID))
         .await?;
@@ -100,9 +109,27 @@ pub async fn resolve_namespace(client: &AsyncClient, uri: &str) -> Result<u16> {
     let names = variant
         .to_array::<ua::String>()
         .context("NamespaceArray 不是 String 数组")?;
-    let index = names
-        .iter()
-        .position(|name| name.as_str() == Some(uri))
-        .with_context(|| format!("找不到 Namespace URI: {uri}"))?;
-    Ok(u16::try_from(index)?)
+
+    let mut indices = Vec::with_capacity(uris.len());
+    let mut missing = Vec::new();
+    for uri in uris {
+        match names.iter().position(|name| name.as_str() == Some(uri)) {
+            Some(index) => indices.push(u16::try_from(index)?),
+            None => missing.push(uri.clone()),
+        }
+    }
+
+    if !missing.is_empty() {
+        anyhow::bail!(
+            "服务端 NamespaceArray 缺少配置的 URI: {}（可用: {}）",
+            missing.join(", "),
+            names
+                .iter()
+                .filter_map(ua::String::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+
+    Ok(indices)
 }

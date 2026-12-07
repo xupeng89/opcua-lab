@@ -376,6 +376,14 @@ pub struct App {
     pub group_selected: usize,
     /// 正在往哪个分组里勾选点位（`None` 表示未在编辑）。
     pub active_group: Option<usize>,
+    /// 批量读取面板是否打开。
+    pub batch_panel: bool,
+    /// 面板打开时当前视图可读点位的快照。
+    pub batch_points: Vec<(String, ua::NodeId)>,
+    /// 已勾选的点位下标（指向 `batch_points`）。
+    pub batch_selected: HashSet<usize>,
+    /// 面板当前行。
+    pub batch_cursor: usize,
     /// 最近一次成功应用的订阅范围；分组应用失败时回滚到这里。
     pub applied_scope: ScopeSnapshot,
     /// 分组范围下实际订阅成功的点位数（服务器缺失的点位不计入）；全量时为 None。
@@ -445,6 +453,10 @@ impl App {
             group_panel: false,
             group_selected: 0,
             active_group: None,
+            batch_panel: false,
+            batch_points: Vec::new(),
+            batch_selected: HashSet::new(),
+            batch_cursor: 0,
             applied_scope: ScopeSnapshot {
                 subscribe_all: true,
                 watch_empty: false,
@@ -775,6 +787,29 @@ impl App {
     /// 当前视图里可批量读取的点位：排除对象/分组/方法，并按 NodeId 去重。
     ///
     /// 返回的是 `(显示名, NodeId)`，与单点读取写入 `values` 的键保持一致。
+    /// 打开批量读取面板；当前视图没有可读点位时返回 `false`，不改变面板状态。
+    pub fn open_batch_panel(&mut self) -> bool {
+        let points = self.readable_visible();
+        if points.is_empty() {
+            return false;
+        }
+        self.batch_points = points;
+        self.batch_selected = (0..self.batch_points.len()).collect();
+        self.batch_cursor = 0;
+        self.batch_panel = true;
+        true
+    }
+
+    /// 面板勾选结果；按候选顺序返回，避免 HashSet 顺序漂移。
+    pub fn batch_picks(&self) -> Vec<(String, ua::NodeId)> {
+        self.batch_points
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| self.batch_selected.contains(index))
+            .map(|(_, point)| point.clone())
+            .collect()
+    }
+
     pub fn readable_visible(&self) -> Vec<(String, ua::NodeId)> {
         let mut points: Vec<(String, ua::NodeId)> = Vec::new();
         for &index in &self.visible {

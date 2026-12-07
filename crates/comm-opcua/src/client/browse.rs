@@ -9,6 +9,7 @@ use crate::client::attributes::{
     PointMetadata, read_access_level, read_data_type, read_point_metadata, read_user_access_level,
     read_value_rank,
 };
+use crate::client::namespace::{NamespaceScope, strip_namespace_prefix};
 
 /// 地址空间浏览的最大深度。
 ///
@@ -36,26 +37,30 @@ pub struct BrowseNode {
 /// 返回「层级路径 → NodeId」，例如 `Plant.Line1.Temperature`；
 /// 路径保证不同分支的同名点位不会互相覆盖。
 pub async fn browse_objects(client: &AsyncClient, ns: u16) -> Result<HashMap<String, ua::NodeId>> {
+    let scope = NamespaceScope::single(ns);
+    browse_objects_scoped(client, &scope).await
+}
+
+/// 多命名空间发现：根层对象带 `alias#` 前缀，子层只拼普通名称。
+pub async fn browse_objects_scoped(
+    client: &AsyncClient,
+    scope: &NamespaceScope,
+) -> Result<HashMap<String, ua::NodeId>> {
     // 服务端业务对象层级上限按配置校验保证无环，这里用统一深度上限防御异常 Server。
-    let tree = browse_tree(client, ua::NodeId::numeric(0, 85), ns, MAX_BROWSE_DEPTH).await?;
+    let tree =
+        browse_tree_scoped(client, ua::NodeId::numeric(0, 85), scope, MAX_BROWSE_DEPTH).await?;
     let mut discovered = HashMap::new();
-    collect_variables(&tree, ns, "", &mut discovered);
+    collect_variables(&tree, "", &mut discovered);
     Ok(discovered)
 }
 
 fn collect_variables(
     nodes: &[BrowseNode],
-    ns: u16,
     prefix: &str,
     discovered: &mut HashMap<String, ua::NodeId>,
 ) {
-    let namespace_prefix = format!("{ns}:");
-
     for node in nodes {
-        let name = node
-            .browse_name
-            .strip_prefix(&namespace_prefix)
-            .unwrap_or(&node.browse_name);
+        let name = strip_namespace_prefix(&node.browse_name);
         let path = if prefix.is_empty() {
             name.to_owned()
         } else {
@@ -71,7 +76,7 @@ fn collect_variables(
                 discovered.insert(path, node.node_id.clone());
             }
         } else {
-            collect_variables(&node.children, ns, &path, discovered);
+            collect_variables(&node.children, &path, discovered);
         }
     }
 }
@@ -102,6 +107,17 @@ pub async fn browse_tree(
     client: &AsyncClient,
     root: ua::NodeId,
     namespace_index: u16,
+    max_depth: usize,
+) -> Result<Vec<BrowseNode>> {
+    let scope = NamespaceScope::single(namespace_index);
+    browse_tree_scoped(client, root, &scope, max_depth).await
+}
+
+/// 多命名空间浏览：只保留 scope 声明的命名空间；根层节点按 `alias#` 命名。
+pub async fn browse_tree_scoped(
+    client: &AsyncClient,
+    root: ua::NodeId,
+    scope: &NamespaceScope,
     max_depth: usize,
 ) -> Result<Vec<BrowseNode>> {
     // 保存待处理节点及其在树中的路径
@@ -145,18 +161,19 @@ pub async fn browse_tree(
 
             let child_id = expanded.node_id().clone();
 
-            if child_id.namespace_index() != namespace_index {
+            if !scope.contains(child_id.namespace_index()) {
                 continue;
             }
 
             // 诊断子树通过固定 NodeId 读取，不进入业务点位发现/订阅。
-            if child_id == ua::NodeId::string(namespace_index, crate::DIAGNOSTICS_OBJECT_ID) {
+            if child_id == ua::NodeId::string(scope.primary_index(), crate::DIAGNOSTICS_OBJECT_ID) {
                 continue;
             }
 
             let node_class = reference.node_class().clone();
 
             let index = children.len();
+            let root_level = depth == 0 && parent_path.is_empty();
 
             let data_type = if node_class == ua::NodeClass::VARIABLE {
                 Some(read_data_type(client, &child_id).await?)
@@ -188,9 +205,19 @@ pub async fn browse_tree(
                 None
             };
 
+            let browse_name = scope
+                .display_name(
+                    child_id.namespace_index(),
+                    &reference.browse_name().to_string(),
+                    root_level,
+                )
+                .unwrap_or_else(|| {
+                    strip_namespace_prefix(&reference.browse_name().to_string()).to_owned()
+                });
+
             children.push(BrowseNode {
                 node_id: child_id.clone(),
-                browse_name: reference.browse_name().to_string(),
+                browse_name,
                 node_class: node_class.clone(),
                 data_type,
                 children: Vec::new(),

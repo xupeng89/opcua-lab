@@ -21,6 +21,7 @@ pub mod diagnostics;
 pub mod discovery;
 pub mod events;
 pub mod history;
+pub mod namespace;
 pub mod read;
 pub mod run;
 pub mod scan;
@@ -35,12 +36,17 @@ pub use attributes::{
     PointMetadata, read_access_level, read_data_type, read_point_metadata, read_user_access_level,
     read_value_rank,
 };
-pub use browse::{BrowseNode, MAX_BROWSE_DEPTH, browse_objects, browse_tree};
+pub use browse::{
+    BrowseNode, MAX_BROWSE_DEPTH, browse_objects, browse_objects_scoped, browse_tree,
+    browse_tree_scoped,
+};
 pub use call::{
     DEFAULT_CALL_TIMEOUT, MethodArgument, MethodCallError, MethodCallFailure, call_method,
     call_method_with_default_timeout, parse_method_arguments, read_method_arguments,
 };
-pub use connection::{connect_checked, connect_sync, connect_with_discovery, resolve_namespace};
+pub use connection::{
+    connect_checked, connect_sync, connect_with_discovery, resolve_namespace, resolve_namespaces,
+};
 pub use diagnostics::{ServerMetrics, read_server_metrics};
 pub use discovery::{
     EndpointInfo, EndpointPreference, ResolvedEndpoint, discover_endpoints, resolve_endpoint,
@@ -55,6 +61,7 @@ pub use history::{
     read_processed_history, read_processed_history_with_options, read_raw_history,
     update_history_data,
 };
+pub use namespace::{NamespaceBinding, NamespaceScope, strip_namespace_prefix};
 pub use read::{BatchReadItem, read_typed_value, read_values};
 pub use run::run_client;
 pub use scan::{DiscoveredServer, ScanReport, scan_lan, scan_target_cidr};

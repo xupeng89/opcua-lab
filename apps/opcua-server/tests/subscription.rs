@@ -53,7 +53,8 @@ fn managed_connection(port: u16) -> ManagedConnection {
     ManagedConnection {
         id: "sub-test".into(),
         endpoint: format!("opc.tcp://127.0.0.1:{port}"),
-        namespace_uri: NAMESPACE_URI.into(),
+        namespace_uris: vec![NAMESPACE_URI.into()],
+        namespace_aliases: Default::default(),
         subscription: SubscriptionOptions::default(),
         reliability: FAST_RELIABILITY,
         security: SecuritySettings::default(),

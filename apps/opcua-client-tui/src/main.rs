@@ -73,7 +73,8 @@ fn client_spec(
     Ok(ClientSpec {
         id: connection_id.to_owned(),
         endpoint: opcua.endpoint.clone(),
-        namespace_uri: opcua.namespace_uri.clone(),
+        namespace_uris: opcua.namespace_uris.clone(),
+        namespace_aliases: opcua.namespace_aliases.clone(),
         role,
         subscription: subscription_options,
         event_options,

@@ -16,6 +16,10 @@ group = "本机"
 [connections.opcua]
 endpoint = "opc.tcp://127.0.0.1:8840"
 application_uri = "urn:dtsp:opcua:client"
+# 单命名空间旧写法；多命名空间改用 namespace_uris 数组，并可配别名：
+# namespace_uris = ["urn:dtsp:opcua:lab", "urn:dtsp:opcua:process"]
+# namespace_aliases = { "urn:dtsp:opcua:lab" = "lab", "urn:dtsp:opcua:process" = "proc" }
+# 仅多命名空间发现键带“别名#”前缀；单命名空间保持 Process.Temperature。
 namespace_uri = "urn:dtsp:opcua:lab"
 security_policy = "Basic256Sha256"
 security_mode = "SignAndEncrypt"

@@ -11,12 +11,12 @@ use comm_opcua::{
     DiscoveryConfig, DiscoveryScanConfig, SERVER_STATUS_STATE_NODE_ID,
     client::{
         DEFAULT_CALL_TIMEOUT, EventOptions, EventSession, MAX_BROWSE_DEPTH, MethodCallError,
-        PointUpdate, QueuedWrite, ScanReport, SubscriptionOptions, SubscriptionSession,
-        WriteFailureKind, WriteQueueOutcome, browse_objects, browse_tree, call_method,
-        classify_write_error, connect_with_discovery, data_type_name, discover_event_sources,
-        flush_one, prepare_typed_write, read_method_arguments, read_server_metrics,
-        read_typed_value, read_values, resolve_namespace, scan_lan, scan_target_cidr,
-        unavailable_updates, write_prepared,
+        NamespaceScope, PointUpdate, QueuedWrite, ScanReport, SubscriptionOptions,
+        SubscriptionSession, WriteFailureKind, WriteQueueOutcome, browse_objects_scoped,
+        browse_tree_scoped, call_method, classify_write_error, connect_with_discovery,
+        data_type_name, discover_event_sources, flush_one, prepare_typed_write,
+        read_method_arguments, read_server_metrics, read_typed_value, read_values,
+        resolve_namespaces, scan_lan, scan_target_cidr, unavailable_updates, write_prepared,
     },
     common::conversion::variant_to_string,
     reliability::{ConnectionStateMachine, ReliabilitySettings, RetryPolicy},
@@ -24,7 +24,7 @@ use comm_opcua::{
 };
 use crossterm::event;
 use open62541::{AsyncClient, ua};
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 use tokio::sync::mpsc;
 
 /// 会话绘制出口：单连接 TUI 直接画终端，多 Server Workspace 把快照发回主循环。
@@ -105,35 +105,48 @@ fn handle_disconnect(app: &mut App, points: &[(String, ua::NodeId)], reason: imp
 }
 
 /// 按浏览根抓一棵树并扁平成展示条目；View 节点与普通对象走同一路径。
-async fn browse_entries(client: &AsyncClient, ns: u16, root: &BrowseRoot) -> Result<Vec<Entry>> {
-    let tree = browse_tree(client, root.node_id(ns), ns, MAX_BROWSE_DEPTH).await?;
+async fn browse_entries(
+    client: &AsyncClient,
+    scope: &NamespaceScope,
+    root: &BrowseRoot,
+) -> Result<Vec<Entry>> {
+    let tree = browse_tree_scoped(
+        client,
+        root.node_id(scope.primary_index()),
+        scope,
+        MAX_BROWSE_DEPTH,
+    )
+    .await?;
     let mut entries = Vec::new();
-    flatten(&tree, 0, ns, "", &mut entries);
+    flatten(&tree, 0, scope.primary_index(), "", &mut entries);
     Ok(entries)
 }
 
 /// 按键触发的换根：超时也算失败，保持原树不动。
 async fn browse_into(
     client: &AsyncClient,
-    ns: u16,
+    scope: &NamespaceScope,
     root: &BrowseRoot,
     timeout_duration: Duration,
 ) -> Result<Vec<Entry>> {
-    tokio::time::timeout(timeout_duration, browse_entries(client, ns, root))
+    tokio::time::timeout(timeout_duration, browse_entries(client, scope, root))
         .await
         .map_err(|_| anyhow::anyhow!("browse timeout after {timeout_duration:?}"))?
 }
 
 async fn connect(
-    namespace: &str,
+    namespace_uris: &[String],
+    namespace_aliases: &HashMap<String, String>,
     client: &AsyncClient,
     app: &mut App,
-) -> Result<(Vec<(String, ua::NodeId)>, u16)> {
-    let ns = resolve_namespace(client, namespace).await?;
-    let discovered = browse_objects(client, ns).await?;
+) -> Result<(Vec<(String, ua::NodeId)>, NamespaceScope)> {
+    // 每次建连/重连都重新解析 NamespaceArray。
+    let indices = resolve_namespaces(client, namespace_uris).await?;
+    let scope = NamespaceScope::new(namespace_uris, &indices, namespace_aliases)?;
+    let discovered = browse_objects_scoped(client, &scope).await?;
     // 起始根可配（默认 Objects，可设 Views 或某个 View 节点），订阅发现仍固定走 Objects。
     // 根节点在目标 Server 上不存在时退回 Objects，避免配置笔误导致会话反复重连。
-    let entries = match browse_entries(client, ns, &app.browse_root).await {
+    let entries = match browse_entries(client, &scope, &app.browse_root).await {
         Ok(entries) => entries,
         Err(error) => {
             if app.browse_root == BrowseRoot::Standard(85) {
@@ -145,7 +158,7 @@ async fn connect(
             ));
             app.browse_root = BrowseRoot::Standard(85);
             app.browse_root_history.clear();
-            browse_entries(client, ns, &app.browse_root).await?
+            browse_entries(client, &scope, &app.browse_root).await?
         }
     };
     // 保留 Browse 全量树，分组视图切换/重连时从这里重建。
@@ -159,7 +172,7 @@ async fn connect(
     app.log(format!(
         "Discovered {} points, namespace {}",
         discovered.len(),
-        ns
+        scope.primary_index()
     ));
     let mut points: Vec<_> = discovered.into_iter().collect();
     points.sort_by(|a, b| a.0.cmp(&b.0));
@@ -168,7 +181,8 @@ async fn connect(
         .iter()
         .map(|(name, node_id)| (node_id.clone(), name.clone()))
         .collect();
-    Ok((points, ns))
+
+    Ok((points, scope))
 }
 
 /// 读取本仓库 Server 暴露的会话数节点；外部 Server 没有该节点时返回 None。
@@ -215,7 +229,8 @@ async fn flush_queued_write(client: &AsyncClient, app: &mut App, timeout: Durati
 #[allow(clippy::too_many_arguments)]
 async fn session<U: SessionUi>(
     endpoint: &str,
-    namespace: &str,
+    namespace_uris: &[String],
+    namespace_aliases: &HashMap<String, String>,
     role: &str,
     client: &AsyncClient,
     app: &mut App,
@@ -234,7 +249,8 @@ async fn session<U: SessionUi>(
     discovery_tx: &mpsc::UnboundedSender<DiscoveryOutcome>,
     discovery_rx: &mut mpsc::UnboundedReceiver<DiscoveryOutcome>,
 ) -> Result<()> {
-    let (points, ns) = connect(namespace, client, app).await?;
+    let (points, scope) = connect(namespace_uris, namespace_aliases, client, app).await?;
+    let ns = scope.primary_index();
     app.connected = true;
     app.status = "Connected".into();
     app.sample_process();
@@ -638,7 +654,7 @@ async fn session<U: SessionUi>(
                         }
                         Command::BrowseRoot(root) => {
                             let label = root.label();
-                            match browse_into(client, ns, &root, settings.heartbeat_timeout).await {
+                            match browse_into(client, &scope, &root, settings.heartbeat_timeout).await {
                                 Ok(entries) => {
                                     let count = entries.len();
                                     app.push_browse_root(root, entries);
@@ -655,7 +671,7 @@ async fn session<U: SessionUi>(
                             match app.browse_root_history.last().cloned() {
                                 Some(previous) => {
                                     let label = previous.label();
-                                    match browse_into(client, ns, &previous, settings.heartbeat_timeout).await {
+                                    match browse_into(client, &scope, &previous, settings.heartbeat_timeout).await {
                                         Ok(entries) => {
                                             app.browse_root_history.pop();
                                             let count = entries.len();
@@ -1112,7 +1128,8 @@ fn log_missing_points(app: &mut App, missing: &[String]) {
 #[allow(clippy::too_many_arguments)]
 pub async fn run<U: SessionUi>(
     endpoint: &str,
-    namespace: &str,
+    namespace_uris: &[String],
+    namespace_aliases: &HashMap<String, String>,
     role: &str,
     app: &mut App,
     keys: &mut mpsc::UnboundedReceiver<event::KeyEvent>,
@@ -1215,7 +1232,8 @@ pub async fn run<U: SessionUi>(
                 ui.draw(app, &active_endpoint, role)?;
                 let result = session(
                     &active_endpoint,
-                    namespace,
+                    namespace_uris,
+                    namespace_aliases,
                     role,
                     &client,
                     app,

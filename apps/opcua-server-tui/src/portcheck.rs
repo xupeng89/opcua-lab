@@ -117,7 +117,8 @@ mod tests {
                 opcua: OpcuaConfig {
                     endpoint: endpoint.into(),
                     application_uri: "urn:test".into(),
-                    namespace_uri: "urn:test:ns".into(),
+                    namespace_uris: vec!["urn:test:ns".into()],
+                    namespace_aliases: Default::default(),
                     security_policy: "None".into(),
                     security_mode: "None".into(),
                     subscription: None,

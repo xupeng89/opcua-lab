@@ -140,6 +140,7 @@ impl PointsConfig {
             // 结构体节点本身是 Object，字段是其 HasComponent 子变量。
             self.objects.push(ObjectConfig {
                 id: point.id.clone(),
+                namespace: point.namespace.clone(),
                 parent: Some(point.parent.clone()),
                 browse_name: point.browse_name.clone(),
                 display_name: point.display_name.clone(),
@@ -161,6 +162,7 @@ impl PointsConfig {
                 // 字段间用 "." 连接；点位 ID 的唯一性由 validate_points 兜底检查。
                 expanded.push(PointConfig {
                     id: format!("{}.{}", point.id, field.id),
+                    namespace: point.namespace.clone(),
                     parent: point.id.clone(),
                     browse_name: field
                         .browse_name
@@ -203,6 +205,9 @@ impl PointsConfig {
 #[serde(deny_unknown_fields)]
 pub struct ViewConfig {
     pub id: String,
+    /// 所属命名空间 URI；缺省取端点主命名空间。
+    #[serde(default)]
+    pub namespace: Option<String>,
     /// View 的 BrowseName；缺省回退 `id`。
     #[serde(default)]
     pub browse_name: Option<String>,
@@ -229,6 +234,9 @@ fn default_history_enabled() -> bool {
 #[serde(deny_unknown_fields)]
 pub struct ObjectConfig {
     pub id: String,
+    /// 所属命名空间 URI；缺省取端点主命名空间。
+    #[serde(default)]
+    pub namespace: Option<String>,
     /// 父对象 ID；缺省时挂在标准 ObjectsFolder 下。
     #[serde(default)]
     pub parent: Option<String>,
@@ -243,6 +251,9 @@ pub struct ObjectConfig {
 #[serde(deny_unknown_fields)]
 pub struct PointConfig {
     pub id: String,
+    /// 所属命名空间 URI；缺省取端点主命名空间。
+    #[serde(default)]
+    pub namespace: Option<String>,
     pub parent: String,
     pub browse_name: String,
     pub display_name: String,

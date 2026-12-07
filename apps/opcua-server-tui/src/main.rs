@@ -332,7 +332,8 @@ fn main() -> Result<()> {
         peer_connections.push(ManagedConnection {
             id: peer_id.to_owned(),
             endpoint: peer_opcua.endpoint.clone(),
-            namespace_uri: peer_opcua.namespace_uri.clone(),
+            namespace_uris: peer_opcua.namespace_uris.clone(),
+            namespace_aliases: peer_opcua.namespace_aliases.clone(),
             subscription: SubscriptionOptions::default(),
             reliability: ReliabilitySettings::default(),
             security: monitor_security(peer_opcua)?,
@@ -406,7 +407,7 @@ fn main() -> Result<()> {
 
         let mut ui = TerminalUi { terminal: &mut terminal };
         tokio::select! {
-            result = run(&opcua.endpoint, &opcua.namespace_uri, &role, &mut app, &mut keys, &mut ui, SubscriptionOptions::default(), EventOptions::default(), ReliabilitySettings::default(), Some(&mut server_logs), security, opcua.discovery.clone(), None, None, None) => result,
+            result = run(&opcua.endpoint, &opcua.namespace_uris, &opcua.namespace_aliases, &role, &mut app, &mut keys, &mut ui, SubscriptionOptions::default(), EventOptions::default(), ReliabilitySettings::default(), Some(&mut server_logs), security, opcua.discovery.clone(), None, None, None) => result,
             _ = async { loop { tokio::time::sleep(Duration::from_secs(1)).await; if let Ok(Some(status))=server.child.try_wait() { return status; } } } => Err(anyhow::anyhow!("Server process exited; 若提示端口被占用，先用 lsof 找到旧实例并停止")),
         }
     })

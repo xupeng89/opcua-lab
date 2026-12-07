@@ -35,7 +35,8 @@ use tokio::sync::mpsc;
 pub struct ClientSpec {
     pub id: String,
     pub endpoint: String,
-    pub namespace_uri: String,
+    pub namespace_uris: Vec<String>,
+    pub namespace_aliases: std::collections::HashMap<String, String>,
     pub role: String,
     pub subscription: SubscriptionOptions,
     pub event_options: EventOptions,
@@ -517,7 +518,8 @@ fn start_session(
         };
         let result = run(
             &spec.endpoint,
-            &spec.namespace_uri,
+            &spec.namespace_uris,
+            &spec.namespace_aliases,
             &spec.role,
             &mut app,
             &mut tab_key_rx,
@@ -575,7 +577,8 @@ mod tests {
             spec: super::ClientSpec {
                 id: id.into(),
                 endpoint: format!("opc.tcp://127.0.0.1/{id}"),
-                namespace_uri: "urn:test".into(),
+                namespace_uris: vec!["urn:test".into()],
+                namespace_aliases: Default::default(),
                 role: format!("client {id}"),
                 subscription: comm_opcua::client::SubscriptionOptions::default(),
                 event_options: comm_opcua::client::EventOptions::default(),

@@ -5,15 +5,16 @@
 use crate::{
     DiscoveryConfig, SERVER_STATUS_STATE_NODE_ID, SESSION_COUNT_NODE_ID,
     client::{
-        PointUpdate, SubscriptionOptions, SubscriptionSession, browse_objects,
-        connect_with_discovery, read_typed_value, resolve_namespace, unavailable_updates,
+        NamespaceScope, PointUpdate, SubscriptionOptions, SubscriptionSession,
+        browse_objects_scoped, connect_with_discovery, read_typed_value, resolve_namespaces,
+        unavailable_updates,
     },
     reliability::{ConnectionStateMachine, ReliabilitySettings, RetryPolicy},
     security::SecuritySettings,
 };
 use anyhow::Result;
 use open62541::{AsyncClient, ua};
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 use tokio::{
     sync::mpsc,
     time::{interval, timeout},
@@ -25,7 +26,10 @@ pub struct ManagedConnection {
     /// 配置里的连接 ID，用于区分事件来源。
     pub id: String,
     pub endpoint: String,
-    pub namespace_uri: String,
+    /// 连接声明的命名空间 URI；首项为主命名空间。
+    pub namespace_uris: Vec<String>,
+    /// URI → 发现键短名；缺省取 URI 末段。
+    pub namespace_aliases: HashMap<String, String>,
     pub subscription: SubscriptionOptions,
     pub reliability: ReliabilitySettings,
     pub security: SecuritySettings,
@@ -188,14 +192,28 @@ async fn session(
     tx: &mpsc::UnboundedSender<ConnectionEvent>,
 ) -> Result<()> {
     let settings = connection.reliability;
-    let ns = resolve_namespace(client, &connection.namespace_uri).await?;
+    // 每次会话/重连都重新解析 NamespaceArray，服务端调换 URI 顺序后映射仍正确。
+    let indices = resolve_namespaces(client, &connection.namespace_uris).await?;
+    let scope = NamespaceScope::new(
+        &connection.namespace_uris,
+        &indices,
+        &connection.namespace_aliases,
+    )?;
     // 断线前记下会话 token；恢复时 token 变了就是服务端新建了会话，旧订阅作废。
     let session_token = client.session_token_fingerprint();
-    let discovered = browse_objects(client, ns).await?;
-    let mut points: Vec<(String, ua::NodeId)> = discovered.into_iter().collect();
+    let discovered = browse_objects_scoped(client, &scope).await?;
+    let mut points: Vec<(String, ua::NodeId)> = discovered
+        .into_iter()
+        .map(|(key, node_id)| {
+            // `alias#` 只是多 ns 发现键的展示前缀；下游点位 ID 必须回到原名。
+            // 只剥本 scope 已知的别名，避免把节点名里自带的 `#` 误当分隔符。
+            let point_id = scope.strip_alias_prefix(&key).to_owned();
+            (point_id, node_id)
+        })
+        .collect();
     points.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let session_node = ua::NodeId::string(ns, SESSION_COUNT_NODE_ID);
+    let session_node = ua::NodeId::string(scope.primary_index(), SESSION_COUNT_NODE_ID);
     // 没有可读点位时不建订阅，只保留心跳，避免空订阅立即触发通道关闭。
     let (mut subscription, mut updates) = if points.is_empty() {
         (None, None)

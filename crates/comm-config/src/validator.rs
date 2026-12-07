@@ -57,6 +57,84 @@ pub fn config_warnings(config: &AppConfig, role: OpcuaRole) -> Vec<String> {
         .collect()
 }
 
+/// 校验单个 OPC UA 连接的命名空间声明与别名。
+fn validate_opcua_namespaces(id: &str, opcua: &OpcuaConfig) -> Result<()> {
+    if opcua.namespace_uris.is_empty() {
+        bail!("{id}: namespace_uris 不能为空");
+    }
+
+    let mut seen = HashSet::new();
+    for uri in &opcua.namespace_uris {
+        if uri.trim().is_empty() {
+            bail!("{id}: namespace URI 不能为空");
+        }
+        if uri != uri.trim() {
+            bail!("{id}: namespace URI 不能包含首尾空白: {uri:?}");
+        }
+        if uri.chars().any(char::is_whitespace) {
+            bail!("{id}: namespace URI 不能包含空白: {uri:?}");
+        }
+        if uri.contains('#') {
+            bail!("{id}: namespace URI 不能包含 #（发现键分隔符）: {uri}");
+        }
+        if uri.chars().all(|ch| ch.is_ascii_digit()) {
+            bail!("{id}: namespace 必须填 URI，不能是索引: {uri}");
+        }
+        if !seen.insert(uri.as_str()) {
+            bail!("{id}: namespace URI 重复: {uri}");
+        }
+    }
+
+    for uri in opcua.namespace_aliases.keys() {
+        if !seen.contains(uri.as_str()) {
+            bail!("{id}: namespace_aliases 引用了未声明的 URI: {uri}");
+        }
+    }
+
+    // 多命名空间才需要别名前缀；单 ns 仍校验显式别名自身合法性。
+    let mut aliases = HashSet::new();
+    for uri in &opcua.namespace_uris {
+        let alias = opcua.namespace_alias(uri);
+        if alias.trim().is_empty() {
+            bail!("{id}: namespace 别名不能为空（URI {uri}）");
+        }
+        if alias.contains('#') {
+            bail!("{id}: namespace 别名不能包含 #（URI {uri}）");
+        }
+        if alias.chars().any(char::is_whitespace) {
+            bail!("{id}: namespace 别名不能包含空白（URI {uri}）");
+        }
+        if opcua.namespace_uris.len() > 1 && !aliases.insert(alias.clone()) {
+            bail!("{id}: namespace 别名重复: {alias}");
+        }
+    }
+
+    Ok(())
+}
+
+/// 节点 namespace 字段形态：非空 URI、不含 #、不是纯数字索引。
+fn validate_node_namespace(kind: &str, id: &str, namespace: Option<&str>) -> Result<()> {
+    let Some(uri) = namespace else {
+        return Ok(());
+    };
+    if uri.trim().is_empty() {
+        bail!("{id}: {kind} namespace 不能为空");
+    }
+    if uri != uri.trim() {
+        bail!("{id}: {kind} namespace 不能包含首尾空白");
+    }
+    if uri.chars().any(char::is_whitespace) {
+        bail!("{id}: {kind} namespace 不能包含空白: {uri:?}");
+    }
+    if uri.contains('#') {
+        bail!("{id}: {kind} namespace 不能包含 #: {uri}");
+    }
+    if uri.chars().all(|ch| ch.is_ascii_digit()) {
+        bail!("{id}: {kind} namespace 必须填 URI，不能是索引: {uri}");
+    }
+    Ok(())
+}
+
 pub fn validate_config(config: &AppConfig) -> Result<()> {
     if config.application.config_version != 1 {
         bail!("不支持的配置版本");
@@ -164,10 +242,10 @@ pub fn validate_config(config: &AppConfig) -> Result<()> {
                     bail!("{id}: Server Endpoint 重复: {}", opcua.endpoint.trim());
                 }
 
-                if opcua.application_uri.trim().is_empty() || opcua.namespace_uri.trim().is_empty()
-                {
-                    bail!("{id}: Application URI 和 Namespace URI 不能为空");
+                if opcua.application_uri.trim().is_empty() {
+                    bail!("{id}: Application URI 不能为空");
                 }
+                validate_opcua_namespaces(id, opcua)?;
 
                 if let Some(lds) = &opcua.lds_server
                     && lds.enabled
@@ -379,6 +457,10 @@ pub fn validate_config(config: &AppConfig) -> Result<()> {
     Ok(())
 }
 
+/// 校验与端点无关的点位配置：ID 唯一、父对象/引用目标存在、字段形态与业务约束。
+///
+/// 父子/方法/View 的跨 namespace 一致性依赖端点实际暴露的 URI 子集，
+/// 统一由 [`validate_namespaces_for_endpoint`] 在启动该端点时校验。
 pub fn validate_points(config: &PointsConfig) -> Result<()> {
     if config.history.capacity == 0 {
         bail!("history.capacity 必须大于 0");
@@ -423,6 +505,8 @@ pub fn validate_points(config: &PointsConfig) -> Result<()> {
             }
         }
 
+        validate_node_namespace("Object", &object.id, object.namespace.as_deref())?;
+
         if !ids.insert(object.id.as_str()) {
             bail!("节点 ID 重复: {}", object.id);
         }
@@ -443,6 +527,9 @@ pub fn validate_points(config: &PointsConfig) -> Result<()> {
         if !object_ids.contains(parent) {
             bail!("对象 {} 引用了不存在的父对象 {}", object.id, parent);
         }
+
+        // 父子 ns 一致性由端点视角的 validate_namespaces_for_endpoint 校验：
+        // 同一份 points.toml 可能被多个端点按不同 URI 子集暴露，未暴露节点应跳过。
 
         let mut seen = HashSet::new();
         let mut current = Some(parent);
@@ -496,6 +583,8 @@ pub fn validate_points(config: &PointsConfig) -> Result<()> {
             }
         }
 
+        validate_node_namespace("Point", &point.id, point.namespace.as_deref())?;
+
         if !ids.insert(point.id.as_str()) {
             bail!("节点 ID 重复: {}", point.id);
         }
@@ -503,6 +592,8 @@ pub fn validate_points(config: &PointsConfig) -> Result<()> {
         if !object_ids.contains(point.parent.as_str()) {
             bail!("点位 {} 引用了不存在的父对象 {}", point.id, point.parent);
         }
+
+        // 点位与父对象的 ns 一致性同样按端点校验；未暴露的点位由服务端跳过。
 
         if let Some(modbus) = &point.modbus {
             validate_modbus_address(point, modbus)?;
@@ -604,6 +695,8 @@ fn validate_views(config: &PointsConfig) -> Result<()> {
             }
         }
 
+        validate_node_namespace("View", &view.id, view.namespace.as_deref())?;
+
         if !view_ids.insert(view.id.as_str()) {
             bail!("View ID 重复: {}", view.id);
         }
@@ -624,6 +717,7 @@ fn validate_views(config: &PointsConfig) -> Result<()> {
                     target
                 );
             }
+            // View 与目标的跨 ns 一致性由端点校验负责；未暴露目标应跳过。
             if !seen.insert(target.as_str()) {
                 bail!("{}: View 节点重复引用 {}", view.id, target);
             }
@@ -865,6 +959,204 @@ fn validate_modbus_address(point: &PointConfig, modbus: &ModbusAddressConfig) ->
     }
 
     Ok(())
+}
+
+/// 端点视角的命名空间校验：检查父子/方法/View 的 ns 一致性，并返回「节点 ns
+/// 未在该端点暴露、将被跳过」的 warning。
+///
+/// 同一个 `points.toml` 可以被多个端点按不同 URI 子集暴露，因此「未暴露」只是
+/// warning，不阻断启动；但一旦父节点与子节点都暴露，二者 ns 必须一致。
+pub fn validate_namespaces_for_endpoint(
+    points: &PointsConfig,
+    namespace_uris: &[String],
+    endpoint_id: &str,
+) -> Result<Vec<String>> {
+    let Some(primary) = namespace_uris.first().map(String::as_str) else {
+        bail!("端点 {endpoint_id} 未配置 namespace_uris");
+    };
+    let exposed: HashSet<&str> = namespace_uris.iter().map(String::as_str).collect();
+    let mut warnings = Vec::new();
+
+    let object_ns: std::collections::HashMap<&str, &str> = points
+        .objects
+        .iter()
+        .map(|object| {
+            (
+                object.id.as_str(),
+                object.namespace.as_deref().unwrap_or(primary),
+            )
+        })
+        .collect();
+    let point_ns: std::collections::HashMap<&str, &str> = points
+        .points
+        .iter()
+        .map(|point| {
+            (
+                point.id.as_str(),
+                point.namespace.as_deref().unwrap_or(primary),
+            )
+        })
+        .collect();
+
+    let mut warn_skipped = |kind: &str, id: &str, uri: &str, reason: &str| {
+        warnings.push(format!(
+            "端点 {endpoint_id} 跳过 {kind} {id}：namespace {uri} {reason}"
+        ));
+    };
+
+    for object in &points.objects {
+        let own = object_ns[object.id.as_str()];
+        if !exposed.contains(own) {
+            warn_skipped(
+                "Object",
+                &object.id,
+                own,
+                "未在该端点 namespace_uris 中暴露",
+            );
+            continue;
+        }
+        let Some(parent) = object.parent.as_deref() else {
+            continue;
+        };
+        let Some(&parent_ns) = object_ns.get(parent) else {
+            bail!(
+                "端点 {endpoint_id}: Object {} 引用了不存在的父对象 {parent}",
+                object.id
+            );
+        };
+        if !exposed.contains(parent_ns) {
+            warn_skipped(
+                "Object",
+                &object.id,
+                own,
+                &format!("的父对象 {parent} 的 namespace {parent_ns} 未暴露"),
+            );
+            continue;
+        }
+        if own != parent_ns {
+            bail!(
+                "端点 {endpoint_id}: Object {} 的 namespace {own} 与父对象 {parent} 的 namespace {parent_ns} 不一致",
+                object.id
+            );
+        }
+    }
+
+    for point in &points.points {
+        let own = point_ns[point.id.as_str()];
+        if !exposed.contains(own) {
+            warn_skipped("Point", &point.id, own, "未在该端点 namespace_uris 中暴露");
+            continue;
+        }
+        let Some(&parent_ns) = object_ns.get(point.parent.as_str()) else {
+            bail!(
+                "端点 {endpoint_id}: Point {} 引用了不存在的父对象 {}",
+                point.id,
+                point.parent
+            );
+        };
+        if !exposed.contains(parent_ns) {
+            warn_skipped(
+                "Point",
+                &point.id,
+                own,
+                &format!("的父对象 {} 的 namespace {parent_ns} 未暴露", point.parent),
+            );
+            continue;
+        }
+        if own != parent_ns {
+            bail!(
+                "端点 {endpoint_id}: Point {} 的 namespace {own} 与父对象 {} 的 namespace {parent_ns} 不一致",
+                point.id,
+                point.parent
+            );
+        }
+    }
+
+    for method in &points.methods {
+        let Some(&parent_ns) = object_ns.get(method.parent.as_str()) else {
+            bail!(
+                "端点 {endpoint_id}: Method {} 引用了不存在的父对象 {}",
+                method.id,
+                method.parent
+            );
+        };
+        let Some(&target_ns) = point_ns.get(method.target.as_str()) else {
+            bail!(
+                "端点 {endpoint_id}: Method {} 引用了不存在的目标点位 {}",
+                method.id,
+                method.target
+            );
+        };
+        // 方法节点随父对象命名空间注册；不单独声明 ns。
+        let own = parent_ns;
+        if !exposed.contains(own) {
+            warn_skipped(
+                "Method",
+                &method.id,
+                own,
+                "未在该端点 namespace_uris 中暴露",
+            );
+            continue;
+        }
+        if !exposed.contains(parent_ns) || !exposed.contains(target_ns) {
+            warn_skipped(
+                "Method",
+                &method.id,
+                own,
+                "的父对象或目标点位 namespace 未暴露",
+            );
+            continue;
+        }
+        if own != parent_ns || own != target_ns {
+            bail!(
+                "端点 {endpoint_id}: Method {} 的 namespace {own} 必须与父对象 {}（{parent_ns}）和目标点位 {}（{target_ns}）一致",
+                method.id,
+                method.parent,
+                method.target
+            );
+        }
+    }
+
+    for view in &points.views {
+        let own = view.namespace.as_deref().unwrap_or(primary);
+        if !exposed.contains(own) {
+            warn_skipped("View", &view.id, own, "未在该端点 namespace_uris 中暴露");
+            continue;
+        }
+        for target in &view.nodes {
+            let Some(target_ns) = object_ns
+                .get(target.as_str())
+                .or_else(|| point_ns.get(target.as_str()))
+                .copied()
+            else {
+                bail!(
+                    "端点 {endpoint_id}: View {} 引用了不存在的节点 {target}",
+                    view.id
+                );
+            };
+            if !exposed.contains(target_ns) {
+                warn_skipped(
+                    "View",
+                    &view.id,
+                    own,
+                    &format!("的目标节点 {target} 的 namespace {target_ns} 未暴露"),
+                );
+                continue;
+            }
+            if own != target_ns {
+                bail!(
+                    "端点 {endpoint_id}: View {} 的 namespace {own} 与目标节点 {target} 的 namespace {target_ns} 不一致",
+                    view.id
+                );
+            }
+        }
+    }
+
+    drop(warn_skipped);
+    // 同一个节点可能既因自身暴露问题、又因父节点问题被跳过；warning 去重但保持顺序。
+    let mut seen = HashSet::new();
+    warnings.retain(|warning| seen.insert(warning.clone()));
+    Ok(warnings)
 }
 
 #[cfg(test)]
@@ -1854,5 +2146,181 @@ severity = 500
             .replace("initial_value = 25.0", "initial_value = \"ok\"");
         let error = validate_points(&parse(&toml)).expect_err("字符串点位不能作为阈值事件源");
         assert!(error.to_string().contains("标量数值类型"));
+    }
+    fn app_with_namespaces(namespace: &str, aliases: &str) -> AppConfig {
+        toml::from_str(&format!(
+            r#"[application]
+name = "test"
+config_version = 1
+
+[[connections]]
+id = "server-a"
+protocol = "opcua"
+role = "server"
+enabled = true
+
+[connections.opcua]
+endpoint = "opc.tcp://127.0.0.1:4840"
+application_uri = "urn:test:server"
+{namespace}
+{aliases}
+security_policy = "None"
+security_mode = "None"
+"#
+        ))
+        .expect("测试 AppConfig 解析失败")
+    }
+
+    #[test]
+    fn namespace_uris_reject_empty_and_duplicate_entries() {
+        let empty = app_with_namespaces("namespace_uris = [\"\"]", "");
+        let error = validate_config(&empty).expect_err("空 URI 应失败");
+        assert!(error.to_string().contains("不能为空"), "{error}");
+
+        let duplicate = app_with_namespaces("namespace_uris = [\"urn:a\", \"urn:a\"]", "");
+        let error = validate_config(&duplicate).expect_err("重复 URI 应失败");
+        assert!(error.to_string().contains("重复"), "{error}");
+
+        let empty_list = app_with_namespaces("namespace_uris = []", "");
+        let error = validate_config(&empty_list).expect_err("空数组应失败");
+        assert!(error.to_string().contains("不能为空"), "{error}");
+    }
+
+    #[test]
+    fn namespace_aliases_reject_empty_duplicate_and_hash() {
+        let duplicate = app_with_namespaces(
+            "namespace_uris = [\"urn:a\", \"urn:b\"]",
+            "namespace_aliases = { \"urn:a\" = \"x\", \"urn:b\" = \"x\" }",
+        );
+        let error = validate_config(&duplicate).expect_err("别名重复应失败");
+        assert!(error.to_string().contains("别名重复"), "{error}");
+
+        let hash = app_with_namespaces(
+            "namespace_uris = [\"urn:a\", \"urn:b\"]",
+            "namespace_aliases = { \"urn:b\" = \"b#ad\" }",
+        );
+        let error = validate_config(&hash).expect_err("别名含 # 应失败");
+        assert!(error.to_string().contains('#'), "{error}");
+
+        let empty = app_with_namespaces(
+            "namespace_uris = [\"urn:a\", \"urn:b\"]",
+            "namespace_aliases = { \"urn:b\" = \"\" }",
+        );
+        let error = validate_config(&empty).expect_err("空别名应失败");
+        assert!(error.to_string().contains("别名不能为空"), "{error}");
+    }
+
+    fn namespace_points(objects: &str, points: &str, views: &str) -> PointsConfig {
+        parse(&format!("{objects}\n{points}\n{views}"))
+    }
+
+    #[test]
+    fn endpoint_validation_rejects_cross_namespace_parent() {
+        let points = namespace_points(
+            r#"[[objects]]
+id = "A"
+namespace = "urn:a"
+browse_name = "A"
+display_name = "A"
+
+[[objects]]
+id = "B"
+namespace = "urn:b"
+parent = "A"
+browse_name = "B"
+display_name = "B"
+"#,
+            "",
+            "",
+        );
+
+        let error = validate_namespaces_for_endpoint(
+            &points,
+            &["urn:a".into(), "urn:b".into()],
+            "server-a",
+        )
+        .expect_err("跨 ns 父子应失败");
+        let text = error.to_string();
+        assert!(text.contains("server-a") && text.contains('B') && text.contains("urn:b"));
+        assert!(text.contains('A') && text.contains("urn:a"));
+    }
+
+    #[test]
+    fn endpoint_validation_warns_for_unexposed_namespace() {
+        let points = namespace_points(
+            r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+"#,
+            r#"[[points]]
+id = "Outside"
+namespace = "urn:missing"
+parent = "Process"
+browse_name = "Outside"
+display_name = "Outside"
+data_type = "double"
+access = "read_only"
+"#,
+            "",
+        );
+
+        let warnings =
+            validate_namespaces_for_endpoint(&points, &["urn:primary".into()], "server-a")
+                .expect("未暴露的节点只应 warning");
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("Outside") && warning.contains("urn:missing")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn endpoint_validation_rejects_cross_namespace_view_reference() {
+        let points = namespace_points(
+            r#"[[objects]]
+id = "A"
+namespace = "urn:a"
+browse_name = "A"
+display_name = "A"
+
+[[points]]
+id = "Pa"
+namespace = "urn:a"
+parent = "A"
+browse_name = "Pa"
+display_name = "Pa"
+data_type = "double"
+access = "read_only"
+
+[[objects]]
+id = "B"
+namespace = "urn:b"
+browse_name = "B"
+display_name = "B"
+"#,
+            "",
+            r#"[[views]]
+id = "Cross"
+namespace = "urn:a"
+display_name = "Cross"
+nodes = ["Pa", "B"]
+"#,
+        );
+
+        let error = validate_namespaces_for_endpoint(
+            &points,
+            &["urn:a".into(), "urn:b".into()],
+            "server-a",
+        )
+        .expect_err("View 跨 ns 引用应失败");
+        assert!(error.to_string().contains("Cross") && error.to_string().contains('B'));
+
+        let same_ns = points.views[0].nodes[..1].to_vec();
+        let mut valid = points.clone();
+        valid.views[0].nodes = same_ns;
+        validate_namespaces_for_endpoint(&valid, &["urn:a".into()], "server-a")
+            .expect("同 ns View 应通过");
     }
 }

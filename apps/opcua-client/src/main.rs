@@ -19,7 +19,8 @@ async fn main() -> Result<()> {
             Ok(ManagedConnection {
                 id: id.to_owned(),
                 endpoint: opcua.endpoint.clone(),
-                namespace_uri: opcua.namespace_uri.clone(),
+                namespace_uris: opcua.namespace_uris.clone(),
+                namespace_aliases: opcua.namespace_aliases.clone(),
                 subscription: SubscriptionOptions::from_config(opcua.subscription.as_ref())?,
                 reliability: ReliabilitySettings::from_config(opcua.reliability.as_ref())?,
                 security: SecuritySettings::from_config(opcua)?,

@@ -21,7 +21,11 @@ use open62541::{
     MethodNode, Server, ua,
 };
 use open62541_sys::UA_NS0ID_HASCOMPONENT;
-use std::{collections::HashMap, sync::Arc, time::Instant};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Instant,
+};
 
 use super::history::HistoryStore;
 
@@ -29,10 +33,12 @@ use super::history::HistoryStore;
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn register_methods(
     server: &Server,
-    ns: u16,
+    namespace_uris: &[String],
+    ns_list: &[u16],
     methods: &[MethodConfig],
     points: &PointsConfig,
-    objects: &HashMap<String, ua::NodeId>,
+    objects: &HashMap<String, (u16, ua::NodeId)>,
+    skipped_objects: &HashSet<String>,
     point_store: &PointStore,
     authorization: Option<&Authorization>,
     history: &Arc<HistoryStore>,
@@ -42,14 +48,51 @@ pub(crate) fn register_methods(
         .iter()
         .map(|point| (point.id.as_str(), point))
         .collect();
+    let primary_ns = ns_list[0];
 
     for method in methods {
-        let parent_node_id = objects
-            .get(&method.parent)
-            .with_context(|| format!("找不到方法 {} 的父对象: {}", method.id, method.parent))?;
+        let Some((parent_ns, parent_node_id)) = objects.get(&method.parent) else {
+            if skipped_objects.contains(&method.parent) {
+                // 父对象 ns 未暴露；validator 已输出 warning。
+                continue;
+            }
+            anyhow::bail!("找不到方法 {} 的父对象: {}", method.id, method.parent);
+        };
+        // 方法节点随父对象命名空间注册；不单独声明 ns。
+        let ns = *parent_ns;
         let target = points_by_id
             .get(method.target.as_str())
             .with_context(|| format!("找不到方法 {} 的目标点位: {}", method.id, method.target))?;
+        if skipped_objects.contains(&target.parent) {
+            // 目标点位的父对象未暴露，点位本身也不会注册；方法一并跳过。
+            continue;
+        }
+        if !objects.contains_key(&target.parent) {
+            anyhow::bail!(
+                "找不到方法 {} 目标点位 {} 的父对象: {}",
+                method.id,
+                method.target,
+                target.parent
+            );
+        }
+        let target_ns = resolve_method_namespace(
+            target.namespace.as_deref(),
+            primary_ns,
+            namespace_uris,
+            ns_list,
+        );
+        match target_ns {
+            Some(target_ns) => anyhow::ensure!(
+                target_ns == ns,
+                "方法 {} 与目标点位 {} 的 namespace 不一致",
+                method.id,
+                method.target
+            ),
+            None => {
+                // 目标点位 ns 未暴露；validator 已输出 warning。
+                continue;
+            }
+        }
 
         let input_arguments = build_arguments(&method.input_args)
             .with_context(|| format!("构建方法 {} 输入参数失败", method.id))?;
@@ -96,6 +139,23 @@ pub(crate) fn register_methods(
     }
 
     Ok(())
+}
+
+/// 方法节点所属命名空间的索引；None 表示该 URI 未在端点声明。
+/// `default_ns` 仅在方法未显式声明 ns 时使用。
+fn resolve_method_namespace(
+    namespace: Option<&str>,
+    default_ns: u16,
+    namespace_uris: &[String],
+    ns_list: &[u16],
+) -> Option<u16> {
+    let Some(uri) = namespace else {
+        return Some(default_ns);
+    };
+    namespace_uris
+        .iter()
+        .position(|candidate| candidate == uri)
+        .map(|index| ns_list[index])
 }
 
 /// 回调里用来匹配审计上下文的 NodeId；注册前即可确定（请求 NodeId 固定）。

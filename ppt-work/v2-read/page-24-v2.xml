@@ -1,0 +1,50 @@
+<slide id="pkW">
+  <style>
+    <fill id="fkW">
+      <fillColor color="rgba(255, 255, 255, 1)"/>
+    </fill>
+  </style>
+  <data>
+    <shape width="500" height="12" topLeftX="60" topLeftY="41" type="text" id="bVv">
+      <content fontSize="12" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" bold="false" italic="false" underline="false" strikethrough="false" textAlign="left" autoFit="shape-auto-fit" defaultTabSize="72">
+        <p textAlign="left" marginRight="0" defaultTabSize="72"><span color="rgba(71, 85, 101, 1)" fontSize="12" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">opcua-lab 工程实现 · 03</span></p>
+      </content>
+    </shape>
+    <shape width="840" height="40" topLeftX="60" topLeftY="66" type="text" id="bVx">
+      <content fontSize="25" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="true" italic="false" underline="false" strikethrough="false" textAlign="left" autoFit="shape-auto-fit" defaultTabSize="72">
+        <p textAlign="left" marginRight="0" defaultTabSize="72"><strong><span color="rgba(0, 28, 84, 1)" fontSize="25" fontFamily="思源黑体" bold="true" italic="false" strikethrough="false" underline="false">连上之后：一屏给出连接、模型、数据与日志</span></strong></p>
+      </content>
+    </shape>
+    <shape width="840" height="22" topLeftX="60" topLeftY="107" type="text" id="bVZ">
+      <content fontSize="14" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" bold="false" italic="false" underline="false" strikethrough="false" textAlign="left" autoFit="shape-auto-fit" defaultTabSize="72">
+        <p textAlign="left" marginRight="0" defaultTabSize="72"><span color="rgba(71, 85, 101, 1)" fontSize="14" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">从左到右：连接与安全、地址空间、数据访问、属性与引用；底部是每一步的交互日志。</span></p>
+      </content>
+    </shape>
+    <line id="bVm" startX="60" startY="133" endX="900" endY="133" type="line">
+      <border color="rgba(212, 229, 247, 1)" width="1" lineCap="square" lineJoin="miter" miterLimit="10"/>
+      <startArrow widthScale="med" heightScale="med"/>
+      <endArrow widthScale="med" heightScale="med"/>
+    </line>
+    <img id="bVs" src="PlQTbN0nAoFzy8xptBKcKeDUnbb" width="780" height="387" topLeftX="90" topLeftY="141">
+      <crop leftOffset="0" rightOffset="0" topOffset="0" bottomOffset="0"/>
+    </img>
+    <shape width="46" height="16.9" topLeftX="890" topLeftY="509.8" type="text" id="bVt">
+      <content fontSize="11" fontFamily="思源黑体" color="rgba(120, 130, 145, 1)" bold="false" italic="false" underline="false" strikethrough="false" textAlign="right" autoFit="shape-auto-fit" wrap="false" defaultTabSize="72">
+        <p textAlign="right" marginRight="0" defaultTabSize="72"><span color="rgba(120, 130, 145, 1)" fontSize="11" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">24 / 32</span></p>
+      </content>
+    </shape>
+  </data>
+  <note>
+    <content>
+      <p>这一页先给整体印象，不逐字读界面。这是 UaExpert 以 None 方式连上本地服务后的完整界面，四块区域各管一件事。</p>
+      <p>左上 Project 里只有一条 Servers 记录，说明客户端就认这一台服务端；连的是哪个端点、用什么安全策略、以什么身份登录，都是在这里选的。</p>
+      <p>左下 Address Space 展开的是 DTSP Process 对象，下面挂着 FlowRate、Pressure、Temperature 三个变量，每个变量下面还有 Description、EngineeringUnits、PointKind 三个属性节点，这就是前面讲的“对象挂变量、描述靠属性”。</p>
+      <p>中间 Data Access View 是按点位读出来的值；右侧 Attributes 把 Pressure 一个节点的全部信息摆开：NodeId 是 ns=2;s=Pressure，NamespaceIndex 是 2，说明它落在第二个自定义命名空间里。</p>
+      <p>下半部分的 Value 是重点：值 1.54、StatusCode 是 Good、SourceTimestamp 与服务端时间戳各一行；底部 LOG 记录每一步浏览和读取的结果，出问题先看这里。</p>
+      <p>这一页只做定位，下一块开始放大，把 NodeId、DataValue 三要素和引用关系逐个说清。</p>
+    </content>
+  </note>
+  <animation>
+    <transition type="none"/>
+  </animation>
+</slide>

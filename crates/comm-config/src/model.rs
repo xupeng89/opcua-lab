@@ -1,4 +1,5 @@
 use serde::Deserialize;
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -137,33 +138,114 @@ pub enum ModbusRole {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "OpcuaConfigWire")]
 pub struct OpcuaConfig {
     pub endpoint: String,
     pub application_uri: String,
-    pub namespace_uri: String,
+    /// 本连接声明使用的命名空间 URI；首项为主命名空间。
+    pub namespace_uris: Vec<String>,
+    /// URI → 发现键短名；缺省取 URI 末段。只在多命名空间时参与发现键前缀。
+    pub namespace_aliases: HashMap<String, String>,
     pub security_policy: String,
     pub security_mode: String,
     /// 订阅/采样参数；缺省时使用 UA 默认值（500ms 发布、队列 1、丢弃最旧）。
-    #[serde(default)]
     pub subscription: Option<SubscriptionConfig>,
     /// 连接与心跳的可靠性参数；缺省时使用内置默认值。
-    #[serde(default)]
     pub reliability: Option<ReliabilityConfig>,
     /// 证书与用户认证；缺少该段表示匿名 + 无加密（保持旧配置可用）。
-    #[serde(default)]
     pub security: Option<SecurityConfig>,
     /// 端点发现：连接前先 GetEndpoints，按安全偏好挑选端点；缺省关闭。
-    #[serde(default)]
     pub discovery: Option<DiscoveryConfig>,
     /// 事件订阅参数；缺省时接收全部 severity。
-    #[serde(default)]
     pub events: Option<EventSubscriptionConfig>,
     /// 内置 LDS 服务端（仅 Server 角色）；缺省不启动。
-    #[serde(default)]
     pub lds_server: Option<LdsServerConfig>,
 }
 
+impl OpcuaConfig {
+    /// 主命名空间：缺省归属与缺省解析都用它。
+    pub fn primary_namespace(&self) -> &str {
+        self.namespace_uris
+            .first()
+            .map(String::as_str)
+            .unwrap_or_default()
+    }
+
+    /// URI 对应的发现键别名；显式配置优先，否则取 URI 末段。
+    pub fn namespace_alias(&self, uri: &str) -> String {
+        self.namespace_aliases
+            .get(uri)
+            .cloned()
+            .unwrap_or_else(|| Self::default_namespace_alias(uri))
+    }
+
+    /// 缺省别名：URI 最后一个非空路径段。
+    pub fn default_namespace_alias(uri: &str) -> String {
+        uri.rsplit([':', '/', '#'])
+            .find(|segment| !segment.is_empty())
+            .unwrap_or(uri)
+            .to_owned()
+    }
+}
+
+/// 反序列化中转：同时接受旧的 `namespace_uri` 与新的 `namespace_uris`，
+/// 两者同时出现时给出明确互斥错误。
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpcuaConfigWire {
+    endpoint: String,
+    application_uri: String,
+    #[serde(default)]
+    namespace_uri: Option<String>,
+    #[serde(default)]
+    namespace_uris: Option<Vec<String>>,
+    #[serde(default)]
+    namespace_aliases: HashMap<String, String>,
+    security_policy: String,
+    security_mode: String,
+    #[serde(default)]
+    subscription: Option<SubscriptionConfig>,
+    #[serde(default)]
+    reliability: Option<ReliabilityConfig>,
+    #[serde(default)]
+    security: Option<SecurityConfig>,
+    #[serde(default)]
+    discovery: Option<DiscoveryConfig>,
+    #[serde(default)]
+    events: Option<EventSubscriptionConfig>,
+    #[serde(default)]
+    lds_server: Option<LdsServerConfig>,
+}
+
+impl TryFrom<OpcuaConfigWire> for OpcuaConfig {
+    type Error = String;
+
+    fn try_from(raw: OpcuaConfigWire) -> Result<Self, Self::Error> {
+        let namespace_uris = match (raw.namespace_uri, raw.namespace_uris) {
+            (Some(_), Some(_)) => {
+                return Err("namespace_uri 与 namespace_uris 互斥，只能配置其中一个".to_owned());
+            }
+            (Some(one), None) => vec![one],
+            (None, Some(many)) => many,
+            (None, None) => Vec::new(),
+        };
+
+        Ok(Self {
+            endpoint: raw.endpoint,
+            application_uri: raw.application_uri,
+            namespace_uris,
+            namespace_aliases: raw.namespace_aliases,
+            security_policy: raw.security_policy,
+            security_mode: raw.security_mode,
+            subscription: raw.subscription,
+            reliability: raw.reliability,
+            security: raw.security,
+            discovery: raw.discovery,
+            events: raw.events,
+            lds_server: raw.lds_server,
+        })
+    }
+}
 /// 进程内 LDS：让实验室/单机部署不需要外部 DiscoveryServer。
 ///
 /// 启用后本进程额外监听一个 OPC UA 端口，`applicationType` 设为
@@ -637,7 +719,8 @@ mod tests {
         OpcuaConfig {
             endpoint: endpoint.into(),
             application_uri: "urn:test".into(),
-            namespace_uri: "urn:test:ns".into(),
+            namespace_uris: vec!["urn:test:ns".into()],
+            namespace_aliases: Default::default(),
             security_policy: "None".into(),
             security_mode: "None".into(),
             subscription: None,
@@ -657,6 +740,73 @@ mod tests {
             group: None,
             opcua: opcua_config("opc.tcp://127.0.0.1:4840"),
         }
+    }
+
+    fn opcua_app(namespace: &str, aliases: &str) -> String {
+        format!(
+            r#"[application]
+name = "test"
+config_version = 1
+
+[[connections]]
+id = "opcua-main"
+protocol = "opcua"
+role = "server"
+enabled = true
+
+[connections.opcua]
+endpoint = "opc.tcp://127.0.0.1:4840"
+application_uri = "urn:test:server"
+{namespace}
+{aliases}
+security_policy = "None"
+security_mode = "None"
+"#
+        )
+    }
+
+    #[test]
+    fn legacy_namespace_uri_is_one_element_array() {
+        let app: AppConfig =
+            toml::from_str(&opcua_app(r#"namespace_uri = "urn:dtsp:opcua:lab""#, ""))
+                .expect("旧 namespace_uri 应可解析");
+        let (_, opcua) = app
+            .enabled_opcua_connections(OpcuaRole::Server)
+            .next()
+            .unwrap();
+
+        assert_eq!(opcua.namespace_uris, vec!["urn:dtsp:opcua:lab"]);
+        assert_eq!(opcua.primary_namespace(), "urn:dtsp:opcua:lab");
+        assert!(opcua.namespace_aliases.is_empty());
+    }
+
+    #[test]
+    fn namespace_uris_and_aliases_parse() {
+        let app: AppConfig = toml::from_str(&opcua_app(
+            r#"namespace_uris = ["urn:dtsp:opcua:lab", "urn:dtsp:opcua:process"]
+namespace_aliases = { "urn:dtsp:opcua:process" = "proc" }"#,
+            "",
+        ))
+        .expect("namespace_uris 应可解析");
+        let (_, opcua) = app
+            .enabled_opcua_connections(OpcuaRole::Server)
+            .next()
+            .unwrap();
+
+        assert_eq!(opcua.primary_namespace(), "urn:dtsp:opcua:lab");
+        assert_eq!(opcua.namespace_alias("urn:dtsp:opcua:lab"), "lab");
+        assert_eq!(opcua.namespace_alias("urn:dtsp:opcua:process"), "proc");
+    }
+
+    #[test]
+    fn namespace_uri_and_namespace_uris_are_mutually_exclusive() {
+        let error = toml::from_str::<AppConfig>(&opcua_app(
+            "namespace_uri = \"urn:one\"\nnamespace_uris = [\"urn:two\"]",
+            "",
+        ))
+        .expect_err("同时配置应失败");
+
+        assert!(error.to_string().contains("互斥"), "{error}");
     }
 
     #[test]

@@ -440,7 +440,8 @@ mod tests {
         OpcuaConfig {
             endpoint: "opc.tcp://127.0.0.1:4840".into(),
             application_uri: "urn:test".into(),
-            namespace_uri: "urn:test:ns".into(),
+            namespace_uris: vec!["urn:test:ns".into()],
+            namespace_aliases: Default::default(),
             security_policy: policy.into(),
             security_mode: mode.into(),
             subscription: None,

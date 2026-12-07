@@ -136,7 +136,8 @@ mod tests {
         OpcuaConfig {
             endpoint: endpoint.to_owned(),
             application_uri: "urn:test:app".to_owned(),
-            namespace_uri: "urn:test:ns".to_owned(),
+            namespace_uris: vec!["urn:test:ns".to_owned()],
+            namespace_aliases: Default::default(),
             security_policy: "none".to_owned(),
             security_mode: "none".to_owned(),
             subscription: None,

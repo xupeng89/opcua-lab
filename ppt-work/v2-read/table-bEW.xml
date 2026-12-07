@@ -1,0 +1,140 @@
+<table id="bEW" width="840" height="240" topLeftX="60" topLeftY="140">
+      <colgroup>
+        <col span="1" width="110" />
+        <col span="1" width="260" />
+        <col span="1" width="470" />
+      </colgroup>
+      <tr height="30">
+        <td id="bKd">
+          <borderTop color="rgba(255, 255, 255, 1)" lineJoin="miter" miterLimit="10" />
+          <borderRight color="rgba(255, 255, 255, 1)" lineJoin="miter" miterLimit="10" />
+          <borderBottom color="rgba(255, 255, 255, 1)" lineJoin="miter" miterLimit="10" />
+          <borderLeft color="rgba(255, 255, 255, 1)" lineJoin="miter" miterLimit="10" />
+          <fill>
+            <fillColor color="rgba(0, 48, 135, 1)" />
+          </fill>
+          <content paddingTop="5.4" paddingBottom="5.4" paddingLeft="5.4" paddingRight="5.4" fontSize="9.5" fontFamily="思源黑体" color="rgba(255, 255, 255, 1)" bold="true" italic="false" underline="false" strikethrough="false" lineSpacing="multiple:1.2" defaultTabSize="72">
+            <p textAlign="center" lineSpacing="multiple:1.2" marginRight="0" defaultTabSize="72"><strong><span color="rgba(255, 255, 255, 1)" fontSize="9.5" fontFamily="思源黑体" italic="false" strikethrough="false" underline="false">协议</span></strong></p>
+          </content>
+        </td>
+        <td id="bEy">
+          <borderTop color="rgba(255, 255, 255, 1)" lineJoin="miter" miterLimit="10" />
+          <borderRight color="rgba(255, 255, 255, 1)" lineJoin="miter" miterLimit="10" />
+          <borderBottom color="rgba(255, 255, 255, 1)" lineJoin="miter" miterLimit="10" />
+          <fill>
+            <fillColor color="rgba(0, 48, 135, 1)" />
+          </fill>
+          <content paddingTop="5.4" paddingBottom="5.4" paddingLeft="5.4" paddingRight="5.4" fontSize="9.5" fontFamily="思源黑体" color="rgba(255, 255, 255, 1)" bold="false" italic="false" underline="false" strikethrough="false" lineSpacing="multiple:1.2" defaultTabSize="72">
+            <p textAlign="center" lineSpacing="multiple:1.2" marginRight="0" defaultTabSize="72"><span color="rgba(255, 255, 255, 1)" fontSize="9.5" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">它是什么</span></p>
+          </content>
+        </td>
+        <td id="bKk">
+          <borderTop color="rgba(255, 255, 255, 1)" lineJoin="miter" miterLimit="10" />
+          <borderRight color="rgba(255, 255, 255, 1)" lineJoin="miter" miterLimit="10" />
+          <borderBottom color="rgba(255, 255, 255, 1)" lineJoin="miter" miterLimit="10" />
+          <fill>
+            <fillColor color="rgba(0, 48, 135, 1)" />
+          </fill>
+          <content paddingTop="5.4" paddingBottom="5.4" paddingLeft="5.4" paddingRight="5.4" fontSize="9.5" fontFamily="思源黑体" color="rgba(255, 255, 255, 1)" bold="false" italic="false" underline="false" strikethrough="false" lineSpacing="multiple:1.2" defaultTabSize="72">
+            <p textAlign="center" lineSpacing="multiple:1.2" marginRight="0" defaultTabSize="72"><span color="rgba(255, 255, 255, 1)" fontSize="9.5" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">与 UA 的边界</span></p>
+          </content>
+        </td>
+      </tr>
+      <tr height="52">
+        <td id="bKl">
+          <borderRight color="rgba(255, 255, 255, 1)" lineJoin="miter" miterLimit="10" />
+          <borderBottom color="rgba(255, 255, 255, 1)" lineJoin="miter" miterLimit="10" />
+          <borderLeft color="rgba(255, 255, 255, 1)" lineJoin="miter" miterLimit="10" />
+          <content fontSize="9.5" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="false" italic="false" underline="false" strikethrough="false" lineSpacing="multiple:1.2" textAlign="left" defaultTabSize="72">
+            <p textAlign="left" lineSpacing="multiple:1.2" marginRight="0" defaultTabSize="72"><span color="rgba(0, 28, 84, 1)" fontSize="9.5" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">WebSocket</span></p>
+          </content>
+        </td>
+        <td id="bKC">
+          <borderRight color="rgba(255, 255, 255, 1)" lineJoin="miter" miterLimit="10" />
+          <borderBottom color="rgba(255, 255, 255, 1)" lineJoin="miter" miterLimit="10" />
+          <content fontSize="9.5" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" bold="false" italic="false" underline="false" strikethrough="false" lineSpacing="multiple:1.2" textAlign="left" defaultTabSize="72">
+            <p textAlign="left" lineSpacing="multiple:1.2" marginRight="0" defaultTabSize="72"><span color="rgba(71, 85, 101, 1)" fontSize="9.5" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">RFC 6455 全双工帧；WS 可主动写</span></p>
+          </content>
+        </td>
+        <td id="bEJ">
+          <borderRight color="rgba(255, 255, 255, 1)" lineJoin="miter" miterLimit="10" />
+          <borderBottom color="rgba(255, 255, 255, 1)" lineJoin="miter" miterLimit="10" />
+          <content fontSize="9.5" fontFamily="思源黑体" color="rgba(0, 48, 135, 1)" bold="false" italic="false" underline="false" strikethrough="false" lineSpacing="multiple:1.2" textAlign="left" defaultTabSize="72">
+            <p textAlign="left" lineSpacing="multiple:1.2" marginRight="0" defaultTabSize="72"><span color="rgba(0, 48, 135, 1)" fontSize="9.5" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">UA 不能主动推送，只能借 Publish 带回</span></p>
+          </content>
+        </td>
+      </tr>
+      <tr height="52">
+        <td id="bKK">
+          <borderRight color="rgba(255, 255, 255, 1)" lineJoin="miter" miterLimit="10" />
+          <borderBottom color="rgba(255, 255, 255, 1)" lineJoin="miter" miterLimit="10" />
+          <borderLeft color="rgba(255, 255, 255, 1)" lineJoin="miter" miterLimit="10" />
+          <content fontSize="9.5" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="false" italic="false" underline="false" strikethrough="false" lineSpacing="multiple:1.2" textAlign="left" defaultTabSize="72">
+            <p textAlign="left" lineSpacing="multiple:1.2" marginRight="0" defaultTabSize="72"><span color="rgba(0, 28, 84, 1)" fontSize="9.5" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">SSE</span></p>
+          </content>
+        </td>
+        <td id="bKs">
+          <borderRight color="rgba(255, 255, 255, 1)" lineJoin="miter" miterLimit="10" />
+          <borderBottom color="rgba(255, 255, 255, 1)" lineJoin="miter" miterLimit="10" />
+          <content fontSize="9.5" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" bold="false" italic="false" underline="false" strikethrough="false" lineSpacing="multiple:1.2" textAlign="left" defaultTabSize="72">
+            <p textAlign="left" lineSpacing="multiple:1.2" marginRight="0" defaultTabSize="72"><span color="rgba(71, 85, 101, 1)" fontSize="9.5" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">HTTP 文本单向流；不在 UA 绑定</span></p>
+          </content>
+        </td>
+        <td id="bEr">
+          <borderRight color="rgba(255, 255, 255, 1)" lineJoin="miter" miterLimit="10" />
+          <borderBottom color="rgba(255, 255, 255, 1)" lineJoin="miter" miterLimit="10" />
+          <content fontSize="9.5" fontFamily="思源黑体" color="rgba(0, 48, 135, 1)" bold="false" italic="false" underline="false" strikethrough="false" lineSpacing="multiple:1.2" textAlign="left" defaultTabSize="72">
+            <p textAlign="left" lineSpacing="multiple:1.2" marginRight="0" defaultTabSize="72"><span color="rgba(0, 48, 135, 1)" fontSize="9.5" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">GET 一次只管收；断线需重建订阅</span></p>
+          </content>
+        </td>
+      </tr>
+      <tr height="52">
+        <td id="bKO">
+          <borderRight color="rgba(255, 255, 255, 1)" lineJoin="miter" miterLimit="10" />
+          <borderBottom color="rgba(255, 255, 255, 1)" lineJoin="miter" miterLimit="10" />
+          <borderLeft color="rgba(255, 255, 255, 1)" lineJoin="miter" miterLimit="10" />
+          <content fontSize="9.5" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="false" italic="false" underline="false" strikethrough="false" lineSpacing="multiple:1.2" textAlign="left" defaultTabSize="72">
+            <p textAlign="left" lineSpacing="multiple:1.2" marginRight="0" defaultTabSize="72"><span color="rgba(0, 28, 84, 1)" fontSize="9.5" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">MQTT</span></p>
+          </content>
+        </td>
+        <td id="bKx">
+          <borderRight color="rgba(255, 255, 255, 1)" lineJoin="miter" miterLimit="10" />
+          <borderBottom color="rgba(255, 255, 255, 1)" lineJoin="miter" miterLimit="10" />
+          <content fontSize="9.5" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" bold="false" italic="false" underline="false" strikethrough="false" lineSpacing="multiple:1.2" textAlign="left" defaultTabSize="72">
+            <p textAlign="left" lineSpacing="multiple:1.2" marginRight="0" defaultTabSize="72"><span color="rgba(71, 85, 101, 1)" fontSize="9.5" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">Topic + Broker 中转；Part 14 映射</span></p>
+          </content>
+        </td>
+        <td id="bKh">
+          <borderRight color="rgba(255, 255, 255, 1)" lineJoin="miter" miterLimit="10" />
+          <borderBottom color="rgba(255, 255, 255, 1)" lineJoin="miter" miterLimit="10" />
+          <content fontSize="9.5" fontFamily="思源黑体" color="rgba(0, 48, 135, 1)" bold="false" italic="false" underline="false" strikethrough="false" lineSpacing="multiple:1.2" textAlign="left" defaultTabSize="72">
+            <p textAlign="left" lineSpacing="multiple:1.2" marginRight="0" defaultTabSize="72"><span color="rgba(0, 48, 135, 1)" fontSize="9.5" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">换传输中间件，不换 UA 编码与服务</span></p>
+          </content>
+        </td>
+      </tr>
+      <tr height="54">
+        <td id="bKe">
+          <borderRight color="rgba(255, 255, 255, 1)" lineJoin="miter" miterLimit="10" />
+          <borderBottom color="rgba(255, 255, 255, 1)" lineJoin="miter" miterLimit="10" />
+          <borderLeft color="rgba(255, 255, 255, 1)" lineJoin="miter" miterLimit="10" />
+          <content fontSize="9.5" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="false" italic="false" underline="false" strikethrough="false" lineSpacing="multiple:1.2" textAlign="left" defaultTabSize="72">
+            <p textAlign="left" lineSpacing="multiple:1.2" marginRight="0" defaultTabSize="72"><span color="rgba(0, 28, 84, 1)" fontSize="9.5" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">归类</span></p>
+          </content>
+        </td>
+        <td id="bEw">
+          <borderRight color="rgba(255, 255, 255, 1)" lineJoin="miter" miterLimit="10" />
+          <borderBottom color="rgba(255, 255, 255, 1)" lineJoin="miter" miterLimit="10" />
+          <content fontSize="9.5" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" bold="false" italic="false" underline="false" strikethrough="false" lineSpacing="multiple:1.2" textAlign="left" defaultTabSize="72">
+            <p textAlign="left" lineSpacing="multiple:1.2" marginRight="0" defaultTabSize="72"><span color="rgba(71, 85, 101, 1)" fontSize="9.5" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">HTTPS / WebSocket 传输绑定</span></p>
+          </content>
+        </td>
+        <td id="bKt">
+          <borderRight color="rgba(255, 255, 255, 1)" lineJoin="miter" miterLimit="10" />
+          <borderBottom color="rgba(255, 255, 255, 1)" lineJoin="miter" miterLimit="10" />
+          <content fontSize="9.5" fontFamily="思源黑体" color="rgba(0, 48, 135, 1)" bold="false" italic="false" underline="false" strikethrough="false" lineSpacing="multiple:1.2" textAlign="left" defaultTabSize="72">
+            <p textAlign="left" lineSpacing="multiple:1.2" marginRight="0" defaultTabSize="72"><span color="rgba(0, 48, 135, 1)" fontSize="9.5" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">MQTT 是 PubSub；只有 DA 同层</span></p>
+          </content>
+        </td>
+      </tr>
+    </table>
+    

@@ -1,0 +1,265 @@
+<slide id="pJO">
+  <style>
+    <fill id="fJO">
+      <fillColor color="rgba(255, 255, 255, 1)"/>
+    </fill>
+  </style>
+  <data>
+    <shape width="500" height="11.640157480314961" topLeftX="60" topLeftY="33.179921259842516" type="text" id="bSg">
+      <content fontSize="12" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" bold="false" italic="false" underline="false" strikethrough="false" textAlign="left" autoFit="shape-auto-fit" defaultTabSize="72">
+        <p textAlign="left" marginRight="0" defaultTabSize="72"><span color="rgba(71, 85, 101, 1)" fontSize="12" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">OPC UA 协议认知 · 01</span></p>
+      </content>
+    </shape>
+    <shape width="840" height="30.100157480314962" topLeftX="60" topLeftY="59.94992125984252" type="text" id="bSn">
+      <content fontSize="30" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="false" italic="false" underline="false" strikethrough="false" textAlign="left" autoFit="shape-auto-fit" defaultTabSize="72">
+        <p textAlign="left" marginRight="0" defaultTabSize="72"><span color="rgba(0, 28, 84, 1)" fontSize="30" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">地址空间：由节点与引用组成的网状图</span></p>
+      </content>
+    </shape>
+    <group id="bSi">
+      <shape width="380" height="36" topLeftX="60" topLeftY="118" presetHandlers="7.99992" type="round-rect" id="bSQ">
+        <fill>
+          <fillColor color="rgba(0, 48, 135, 1)"/>
+        </fill>
+        <content paddingTop="0" paddingBottom="0" paddingLeft="0" paddingRight="0" fontSize="16" fontFamily="思源黑体" color="rgba(31, 35, 41, 1)" defaultTabSize="72">
+          <p textAlign="center" marginRight="0" defaultTabSize="72"/>
+        </content>
+      </shape>
+      <shape width="375.3140157480315" height="14.550078740157481" topLeftX="62.34299212598424" topLeftY="128.72496062992127" type="text" id="bSX">
+        <content fontSize="15" fontFamily="思源黑体" color="rgba(255, 255, 255, 1)" bold="false" italic="false" underline="false" strikethrough="false" textAlign="center" autoFit="shape-auto-fit" defaultTabSize="72">
+          <p textAlign="center" marginRight="0" defaultTabSize="72"><span color="rgba(255, 255, 255, 1)" fontSize="15" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">服务端 · 建模地址空间</span></p>
+        </content>
+      </shape>
+    </group>
+    <shape width="380" height="252" topLeftX="60" topLeftY="164" presetHandlers="7.99848" type="round-rect" id="bSW">
+      <fill>
+        <fillColor color="rgba(212, 229, 247, 0.25)"/>
+      </fill>
+      <content paddingTop="0" paddingBottom="0" paddingLeft="0" paddingRight="0" fontSize="16" fontFamily="思源黑体" color="rgba(31, 35, 41, 1)" lineSpacing="multiple:1.2" defaultTabSize="72">
+        <p textAlign="center" lineSpacing="multiple:1.2" marginRight="0" defaultTabSize="72"/>
+      </content>
+    </shape>
+    <shape width="348" height="226" topLeftX="76" topLeftY="178" type="text" id="bSJ">
+      <content fontSize="12" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" bold="false" italic="false" underline="false" strikethrough="false" lineSpacing="multiple:1.4" list="bullet" listStyle="pptx-bullet" textAlign="left" autoFit="shape-auto-fit" defaultTabSize="72">
+        <ul listStyle="pptx-bullet">
+          <li>
+            <p textAlign="left" lineSpacing="multiple:1.4" marginLeft="14" marginRight="0" indent="-14" defaultTabSize="72" bulletColor="rgba(0, 48, 135, 1)" bulletSize="100px"><span color="rgba(71, 85, 101, 1)" fontSize="12" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">节点：规范定义 8 种 NodeClass；实例类 Object / Variable / Method / View</span></p>
+          </li>
+          <li>
+            <p textAlign="left" lineSpacing="multiple:1.4" marginLeft="14" marginRight="0" indent="-14" defaultTabSize="72" bulletColor="rgba(0, 48, 135, 1)" bulletSize="100px"><span color="rgba(71, 85, 101, 1)" fontSize="12" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">类型类：ObjectType / VariableType / ReferenceType / DataType</span></p>
+          </li>
+          <li>
+            <p textAlign="left" lineSpacing="multiple:1.4" marginLeft="14" marginRight="0" indent="-14" defaultTabSize="72" bulletColor="rgba(0, 48, 135, 1)" bulletSize="100px"><span color="rgba(71, 85, 101, 1)" fontSize="12" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">引用：有向边，Organizes / HasComponent / HasProperty 赋予语义</span></p>
+          </li>
+          <li>
+            <p textAlign="left" lineSpacing="multiple:1.4" marginLeft="14" marginRight="0" indent="-14" defaultTabSize="72" bulletColor="rgba(0, 48, 135, 1)" bulletSize="100px"><span color="rgba(71, 85, 101, 1)" fontSize="12" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">典型路径：ObjectsFolder —Organizes→ Process —HasComponent→ Temperature</span></p>
+          </li>
+          <li>
+            <p textAlign="left" lineSpacing="multiple:1.4" marginLeft="14" marginRight="0" indent="-14" defaultTabSize="72" bulletColor="rgba(0, 48, 135, 1)" bulletSize="100px"><span color="rgba(71, 85, 101, 1)" fontSize="12" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">两个概念：NodeId 是协议读写坐标；BrowsePath 是发现与展示路径</span></p>
+          </li>
+        </ul>
+      </content>
+    </shape>
+    <shape width="440" height="16" topLeftX="460" topLeftY="122" type="text" id="bSU">
+      <content fontSize="14" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="false" italic="false" underline="false" strikethrough="false" textAlign="left" autoFit="shape-auto-fit" defaultTabSize="72">
+        <p textAlign="left" marginRight="0" defaultTabSize="72"><span color="rgba(0, 28, 84, 1)" fontSize="14" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">客户端浏览定位：对象（Object）挂载变量（Variable）</span></p>
+      </content>
+    </shape>
+    <shape width="168" height="34" topLeftX="596" topLeftY="148" presetHandlers="6" type="round-rect" id="bQq">
+      <fill>
+        <fillColor color="rgba(212, 229, 247, 1)"/>
+      </fill>
+      <content paddingTop="0" paddingBottom="0" paddingLeft="0" paddingRight="0" fontSize="13" fontFamily="思源黑体" color="rgba(31, 35, 41, 1)" lineSpacing="multiple:1.1" defaultTabSize="72">
+        <p textAlign="center" lineSpacing="multiple:1.1" marginRight="0" defaultTabSize="72"/>
+      </content>
+    </shape>
+    <shape width="168" height="28" topLeftX="596" topLeftY="151" type="text" id="bSF">
+      <content fontSize="13" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="false" italic="false" underline="false" strikethrough="false" lineSpacing="multiple:1.15" textAlign="center" defaultTabSize="72">
+        <p textAlign="center" lineSpacing="multiple:1.15" marginRight="0" defaultTabSize="72"><strong><span color="rgba(0, 28, 84, 1)" fontSize="13" fontFamily="思源黑体" italic="false" strikethrough="false" underline="false">ObjectsFolder</span></strong></p>
+        <p textAlign="center" lineSpacing="multiple:1.15" marginRight="0" defaultTabSize="72"><span color="rgba(71, 85, 101, 1)" fontSize="10" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">Object · 根文件夹</span></p>
+      </content>
+    </shape>
+    <shape width="168" height="38" topLeftX="596" topLeftY="208" presetHandlers="6" type="round-rect" id="bST">
+      <fill>
+        <fillColor color="rgba(0, 48, 135, 1)"/>
+      </fill>
+      <content paddingTop="0" paddingBottom="0" paddingLeft="0" paddingRight="0" fontSize="13" fontFamily="思源黑体" color="rgba(31, 35, 41, 1)" lineSpacing="multiple:1.1" defaultTabSize="72">
+        <p textAlign="center" lineSpacing="multiple:1.1" marginRight="0" defaultTabSize="72"/>
+      </content>
+    </shape>
+    <shape width="168" height="28" topLeftX="596" topLeftY="213" type="text" id="bSR">
+      <content fontSize="13" fontFamily="思源黑体" color="rgba(255, 255, 255, 1)" bold="false" italic="false" underline="false" strikethrough="false" lineSpacing="multiple:1.15" textAlign="center" defaultTabSize="72">
+        <p textAlign="center" lineSpacing="multiple:1.15" marginRight="0" defaultTabSize="72"><strong><span color="rgba(255, 255, 255, 1)" fontSize="13" fontFamily="思源黑体" italic="false" strikethrough="false" underline="false">Process</span></strong></p>
+        <p textAlign="center" lineSpacing="multiple:1.15" marginRight="0" defaultTabSize="72"><span color="rgba(199, 216, 244, 1)" fontSize="10" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">Object · 设备对象</span></p>
+      </content>
+    </shape>
+    <shape width="136" height="46" topLeftX="464" topLeftY="296" presetHandlers="6" type="round-rect" id="bSy">
+      <fill>
+        <fillColor color="rgba(212, 229, 247, 1)"/>
+      </fill>
+      <content paddingTop="0" paddingBottom="0" paddingLeft="0" paddingRight="0" fontSize="13" fontFamily="思源黑体" color="rgba(31, 35, 41, 1)" lineSpacing="multiple:1.1" defaultTabSize="72">
+        <p textAlign="center" lineSpacing="multiple:1.1" marginRight="0" defaultTabSize="72"/>
+      </content>
+    </shape>
+    <shape width="136" height="34" topLeftX="464" topLeftY="302" type="text" id="bSH">
+      <content fontSize="13" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="false" italic="false" underline="false" strikethrough="false" lineSpacing="multiple:1.15" textAlign="center" defaultTabSize="72">
+        <p textAlign="center" lineSpacing="multiple:1.15" marginRight="0" defaultTabSize="72"><strong><span color="rgba(0, 28, 84, 1)" fontSize="13" fontFamily="思源黑体" italic="false" strikethrough="false" underline="false">Temperature</span></strong></p>
+        <p textAlign="center" lineSpacing="multiple:1.15" marginRight="0" defaultTabSize="72"><span color="rgba(71, 85, 101, 1)" fontSize="10" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">Variable · Double</span></p>
+      </content>
+    </shape>
+    <shape width="136" height="46" topLeftX="612" topLeftY="296" presetHandlers="6" type="round-rect" id="bSB">
+      <fill>
+        <fillColor color="rgba(212, 229, 247, 1)"/>
+      </fill>
+      <content paddingTop="0" paddingBottom="0" paddingLeft="0" paddingRight="0" fontSize="13" fontFamily="思源黑体" color="rgba(31, 35, 41, 1)" lineSpacing="multiple:1.1" defaultTabSize="72">
+        <p textAlign="center" lineSpacing="multiple:1.1" marginRight="0" defaultTabSize="72"/>
+      </content>
+    </shape>
+    <shape width="136" height="34" topLeftX="612" topLeftY="302" type="text" id="bSS">
+      <content fontSize="13" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="false" italic="false" underline="false" strikethrough="false" lineSpacing="multiple:1.15" textAlign="center" defaultTabSize="72">
+        <p textAlign="center" lineSpacing="multiple:1.15" marginRight="0" defaultTabSize="72"><strong><span color="rgba(0, 28, 84, 1)" fontSize="13" fontFamily="思源黑体" italic="false" strikethrough="false" underline="false">Pressure</span></strong></p>
+        <p textAlign="center" lineSpacing="multiple:1.15" marginRight="0" defaultTabSize="72"><span color="rgba(71, 85, 101, 1)" fontSize="10" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">Variable · Double</span></p>
+      </content>
+    </shape>
+    <shape width="136" height="46" topLeftX="760" topLeftY="296" presetHandlers="6" type="round-rect" id="bSG">
+      <fill>
+        <fillColor color="rgba(212, 229, 247, 1)"/>
+      </fill>
+      <content paddingTop="0" paddingBottom="0" paddingLeft="0" paddingRight="0" fontSize="13" fontFamily="思源黑体" color="rgba(31, 35, 41, 1)" lineSpacing="multiple:1.1" defaultTabSize="72">
+        <p textAlign="center" lineSpacing="multiple:1.1" marginRight="0" defaultTabSize="72"/>
+      </content>
+    </shape>
+    <shape width="136" height="34" topLeftX="760" topLeftY="302" type="text" id="bSV">
+      <content fontSize="13" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="false" italic="false" underline="false" strikethrough="false" lineSpacing="multiple:1.15" textAlign="center" defaultTabSize="72">
+        <p textAlign="center" lineSpacing="multiple:1.15" marginRight="0" defaultTabSize="72"><strong><span color="rgba(0, 28, 84, 1)" fontSize="13" fontFamily="思源黑体" italic="false" strikethrough="false" underline="false">ValveOpening</span></strong></p>
+        <p textAlign="center" lineSpacing="multiple:1.15" marginRight="0" defaultTabSize="72"><span color="rgba(71, 85, 101, 1)" fontSize="10" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">Variable · Double</span></p>
+      </content>
+    </shape>
+    <line id="bSL" startX="680" startY="182" endX="680" endY="208.01922366251537" type="line">
+      <border color="rgba(0, 112, 186, 1)" lineCap="square" lineJoin="miter" miterLimit="10"/>
+      <endArrow type="solid-triangle" widthScale="med" heightScale="med"/>
+    </line>
+    <line id="bEkt" startX="680" startY="246" endX="680" endY="274.0178514522438" type="line">
+      <border color="rgba(0, 112, 186, 1)" lineCap="square" lineJoin="miter" miterLimit="10"/>
+    </line>
+    <line id="bEkp" startX="532" startY="274" endX="828.0016891843693" endY="274" type="line">
+      <border color="rgba(0, 112, 186, 1)" lineCap="square" lineJoin="miter" miterLimit="10"/>
+    </line>
+    <line id="bSw" startX="532" startY="274" endX="532" endY="296.0227155455452" type="line">
+      <border color="rgba(0, 112, 186, 1)" lineCap="square" lineJoin="miter" miterLimit="10"/>
+      <endArrow type="solid-triangle" widthScale="med" heightScale="med"/>
+    </line>
+    <line id="bQE" startX="680" startY="274" endX="680" endY="296.0227155455452" type="line">
+      <border color="rgba(0, 112, 186, 1)" lineCap="square" lineJoin="miter" miterLimit="10"/>
+      <endArrow type="solid-triangle" widthScale="med" heightScale="med"/>
+    </line>
+    <line id="bSr" startX="828" startY="274" endX="828" endY="296.0227155455452" type="line">
+      <border color="rgba(0, 112, 186, 1)" lineCap="square" lineJoin="miter" miterLimit="10"/>
+      <endArrow type="solid-triangle" widthScale="med" heightScale="med"/>
+    </line>
+    <shape width="86" height="16" topLeftX="688" topLeftY="185" presetHandlers="8" type="round-rect" id="bEkz">
+      <fill>
+        <fillColor color="rgba(255, 255, 255, 1)"/>
+      </fill>
+      <border color="rgba(0, 112, 186, 1)" width="1"/>
+      <content paddingTop="0" paddingBottom="0" paddingLeft="2" paddingRight="2" fontSize="10" fontFamily="思源黑体" color="rgba(0, 112, 186, 1)" defaultTabSize="72">
+        <p textAlign="center" marginRight="0" defaultTabSize="72"/>
+      </content>
+    </shape>
+    <shape width="86" height="13" topLeftX="688" topLeftY="186.5" type="text" id="bEka">
+      <content fontSize="10" fontFamily="思源黑体" color="rgba(0, 112, 186, 1)" bold="true" italic="false" underline="false" strikethrough="false" textAlign="center" autoFit="shape-auto-fit" defaultTabSize="72">
+        <p textAlign="center" marginRight="0" defaultTabSize="72"><strong><span color="rgba(0, 112, 186, 1)" fontSize="10" fontFamily="思源黑体" italic="false" strikethrough="false" underline="false">Organizes</span></strong></p>
+      </content>
+    </shape>
+    <shape width="108" height="15" topLeftX="466" topLeftY="256" presetHandlers="7" type="round-rect" id="bEkE">
+      <fill>
+        <fillColor color="rgba(255, 255, 255, 1)"/>
+      </fill>
+      <border color="rgba(0, 112, 186, 1)" width="1"/>
+      <content paddingTop="0" paddingBottom="0" paddingLeft="2" paddingRight="2" fontSize="10" fontFamily="思源黑体" color="rgba(0, 112, 186, 1)" defaultTabSize="72">
+        <p textAlign="center" marginRight="0" defaultTabSize="72"/>
+      </content>
+    </shape>
+    <shape width="108" height="13" topLeftX="466" topLeftY="257" type="text" id="bEkk">
+      <content fontSize="10" fontFamily="思源黑体" color="rgba(0, 112, 186, 1)" bold="true" italic="false" underline="false" strikethrough="false" textAlign="center" autoFit="shape-auto-fit" defaultTabSize="72">
+        <p textAlign="center" marginRight="0" defaultTabSize="72"><strong><span color="rgba(0, 112, 186, 1)" fontSize="10" fontFamily="思源黑体" italic="false" strikethrough="false" underline="false">HasComponent</span></strong></p>
+      </content>
+    </shape>
+    <shape width="440" height="26" topLeftX="460" topLeftY="350" type="text" id="bSM">
+      <content fontSize="11" fontFamily="思源黑体" color="rgba(0, 112, 186, 1)" bold="false" italic="false" underline="false" strikethrough="false" textAlign="left" autoFit="shape-auto-fit" defaultTabSize="72">
+        <p textAlign="left" marginRight="0" defaultTabSize="72"><span color="rgba(0, 112, 186, 1)" fontSize="11" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">ObjectsFolder → Process：Organizes</span></p>
+        <p textAlign="left" marginRight="0" defaultTabSize="72"><span color="rgba(0, 112, 186, 1)" fontSize="11" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">Process → 点位（Variable）：HasComponent</span></p>
+      </content>
+    </shape>
+    <shape width="12" height="12" topLeftX="460" topLeftY="386" presetHandlers="0" type="rect" id="bEkI">
+      <fill>
+        <fillColor color="rgba(0, 48, 135, 1)"/>
+      </fill>
+      <content fontSize="16" fontFamily="思源黑体" color="rgba(31, 35, 41, 1)"/>
+    </shape>
+    <shape width="72" height="14" topLeftX="476" topLeftY="384" type="text" id="bEkD">
+      <content fontSize="11" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" bold="false" italic="false" underline="false" strikethrough="false" textAlign="left" autoFit="shape-auto-fit" defaultTabSize="72">
+        <p textAlign="left" marginRight="0" defaultTabSize="72"><span color="rgba(71, 85, 101, 1)" fontSize="11" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">对象 Object</span></p>
+      </content>
+    </shape>
+    <shape width="12" height="12" topLeftX="556" topLeftY="386" presetHandlers="0" type="rect" id="bEkN">
+      <fill>
+        <fillColor color="rgba(212, 229, 247, 1)"/>
+      </fill>
+      <border color="rgba(0, 112, 186, 1)" width="1"/>
+      <content fontSize="16" fontFamily="思源黑体" color="rgba(31, 35, 41, 1)"/>
+    </shape>
+    <shape width="88" height="14" topLeftX="572" topLeftY="384" type="text" id="bEkl">
+      <content fontSize="11" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" bold="false" italic="false" underline="false" strikethrough="false" textAlign="left" autoFit="shape-auto-fit" defaultTabSize="72">
+        <p textAlign="left" marginRight="0" defaultTabSize="72"><span color="rgba(71, 85, 101, 1)" fontSize="11" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">变量 Variable</span></p>
+      </content>
+    </shape>
+    <line id="bEkq" startX="676" startY="392" endX="700.0208242989286" endY="392" type="line">
+      <border color="rgba(0, 112, 186, 1)" lineCap="square" lineJoin="miter" miterLimit="10"/>
+      <endArrow type="solid-triangle" widthScale="sm" heightScale="sm"/>
+    </line>
+    <shape width="170" height="14" topLeftX="706" topLeftY="384" type="text" id="bEkK">
+      <content fontSize="11" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" bold="false" italic="false" underline="false" strikethrough="false" textAlign="left" autoFit="shape-auto-fit" defaultTabSize="72">
+        <p textAlign="left" marginRight="0" defaultTabSize="72"><span color="rgba(71, 85, 101, 1)" fontSize="11" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">引用：有向边，线上标类型</span></p>
+      </content>
+    </shape>
+    <shape width="840" height="64" topLeftX="60" topLeftY="412" presetHandlers="8" type="round-rect" id="bSf">
+      <fill>
+        <fillColor color="rgba(212, 229, 247, 1)"/>
+      </fill>
+      <content paddingTop="0" paddingBottom="0" paddingLeft="0" paddingRight="0" fontSize="16" fontFamily="思源黑体" color="rgba(31, 35, 41, 1)" lineSpacing="multiple:1.2" defaultTabSize="72">
+        <p textAlign="center" lineSpacing="multiple:1.2" marginRight="0" defaultTabSize="72"/>
+      </content>
+    </shape>
+    <shape width="816" height="13.580157480314961" topLeftX="72" topLeftY="424" type="text" id="bSv">
+      <content fontSize="14" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="false" italic="false" underline="false" strikethrough="false" textAlign="left" autoFit="shape-auto-fit" defaultTabSize="72">
+        <p textAlign="left" marginRight="0" defaultTabSize="72"><span color="rgba(0, 28, 84, 1)" fontSize="14" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">地址空间是客户端认识设备模型的入口：先 Browse 找节点，再按 NodeId 读写。</span></p>
+      </content>
+    </shape>
+    <shape width="816" height="12.61007874015748" topLeftX="72" topLeftY="455" type="text" id="bSu">
+      <content fontSize="13" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" bold="false" italic="false" underline="false" strikethrough="false" lineSpacing="multiple:1.3" textAlign="left" autoFit="shape-auto-fit" defaultTabSize="72">
+        <p textAlign="left" lineSpacing="multiple:1.3" marginRight="0" defaultTabSize="72"><span color="rgba(71, 85, 101, 1)" fontSize="13" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">NodeId 定位唯一节点；BrowsePath（如 Objects.Process.Temperature）只用于浏览与展示。</span></p>
+      </content>
+    </shape>
+    <shape width="46" height="16.90007874015748" topLeftX="890" topLeftY="509.75999999999993" type="text" id="bSo">
+      <content verticalAlign="top" paddingTop="3.6" paddingBottom="3.6" paddingLeft="3.5999212598425196" paddingRight="3.5999212598425196" fontSize="11" fontFamily="思源黑体" color="rgba(120, 130, 145, 1)" bold="false" italic="false" underline="false" strikethrough="false" lineSpacing="multiple:1.2" textAlign="right" autoFit="shape-auto-fit" wrap="false" defaultTabSize="72">
+        <p textAlign="right" lineSpacing="multiple:1.2" marginRight="0" defaultTabSize="72"><span color="rgba(120, 130, 145, 1)" fontSize="11" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">9 / 32</span></p>
+      </content>
+    </shape>
+  </data>
+  <note id="bIf">
+    <content>
+      <p textAlign="left" lineSpacing="multiple:1.2"><span color="rgba(0, 0, 0, 1)" fontSize="14" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">地址空间是服务端组织设备模型的方式：一切皆节点，靠引用相连。</span></p>
+      <p textAlign="left" lineSpacing="multiple:1.2"><span color="rgba(0, 0, 0, 1)" fontSize="14" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">节点分使用类和类型类：Object、Variable、Method 是业务数据节点，ObjectType、VariableType 等定义结构，另有视图 View；引用是有向边，比如 Organizes、HasComponent。</span></p>
+      <p textAlign="left" lineSpacing="multiple:1.2"><span color="rgba(0, 0, 0, 1)" fontSize="14" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">右侧是一个典型示例：ObjectsFolder 挂 Process 对象，Process 再挂温度、压力、阀门开度等变量。</span></p>
+      <p textAlign="left" lineSpacing="multiple:1.2"><span color="rgba(0, 0, 0, 1)" fontSize="14" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">客户端就是从这个入口出发，沿引用浏览、按 NodeId 定位节点，从而认识整台设备的模型。Alarm 不是独立节点类，而是 Object 上的条件模型。</span></p>
+      <p textAlign="left" lineSpacing="multiple:1.2"/>
+      <p textAlign="left" lineSpacing="multiple:1.2"><span color="rgba(0, 0, 0, 1)" fontSize="14" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">地址空间（Address Space）是“地图/目录树”本身：它是服务端维护的一张网状结构图，里面装的不只是设备列表，还包括每个设备下面挂载的所有点位（Variable）、可调用方法（Method）、数据类型和引用关系。你可以把它类比成电脑上的整个文件系统。</span></p>
+      <p textAlign="left" lineSpacing="multiple:1.2"><span color="rgba(0, 0, 0, 1)" fontSize="14" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">Browse 才是“获取设备列表”的动作：客户端通过发送 Browse 请求去“逛”地址空间——先从根节点 Objects 往下 Browse 一层，拿到的子节点通常就是“设备/工段列表”（对应工程里的 browse_objects）；再对着某个设备继续往下 Browse，就能拿到它下面的所有点位（browse_tree）。</span></p>
+      <p textAlign="left" lineSpacing="multiple:1.2"><span color="rgba(0, 0, 0, 1)" fontSize="14" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">换句话说：传统接口会专门写一个 GET /devices 返回设备清单，而 OPC UA 用“地址空间 + Browse 服务”把查设备、查点位、查结构统一成了一件事。</span></p>
+      <p textAlign="left" lineSpacing="multiple:1.2"><span color="rgba(0, 0, 0, 1)" fontSize="14" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">NodeId 是协议层的绝对地址，读写和订阅都用它；层级路径（项目里就是 browse_objects 返回的键，如 Process.Temperature）是客户端递归 Browse 后在本地拼出来的，用于浏览、发现和展示，不是另一个协议地址，也不是一次 BrowsePath 服务调用。</span></p>
+    </content>
+  </note>
+  <animation>
+    <transition type="none"/>
+  </animation>
+</slide>

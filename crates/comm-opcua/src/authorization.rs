@@ -831,6 +831,7 @@ mod tests {
     fn point(id: &str, read_roles: Option<&[&str]>, write_roles: Option<&[&str]>) -> PointConfig {
         PointConfig {
             id: id.into(),
+            namespace: None,
             parent: "Process".into(),
             browse_name: id.into(),
             display_name: id.into(),
@@ -857,6 +858,7 @@ mod tests {
         PointsConfig {
             objects: vec![ObjectConfig {
                 id: "Process".into(),
+                namespace: None,
                 description: None,
                 parent: None,
                 browse_name: "Process".into(),

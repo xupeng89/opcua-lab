@@ -14,7 +14,7 @@ pub use startup::{
     DEFAULT_STARTUP_CONFIG, ResolvedStartup, StartupConfig, StartupProfile, load_startup_config,
     load_startup_profile, resolve_startup_paths,
 };
-pub use validator::{validate_config, validate_points};
+pub use validator::{validate_config, validate_namespaces_for_endpoint, validate_points};
 pub mod events;
 pub mod methods;
 pub mod points;

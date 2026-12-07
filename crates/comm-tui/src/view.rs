@@ -4,7 +4,8 @@ use comm_opcua::client::ServerMetrics;
 use ratatui::{
     prelude::*,
     widgets::{
-        Block, Borders, Cell, List, ListItem, ListState, Paragraph, Row, Table, TableState, Wrap,
+        Block, Borders, Cell, Clear, List, ListItem, ListState, Paragraph, Row, Table, TableState,
+        Wrap,
     },
 };
 use std::time::Instant;
@@ -989,6 +990,10 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
                 "↑↓/jk select | Tab events/logs | x clear | Esc close | q quit".into()
             }
         }
+        (None, None, None) if app.batch_panel => {
+            "↑↓/jk select | Space toggle | a all | n none | Enter read selected | b/Esc close"
+                .into()
+        }
         (None, None, None) if app.group_panel => {
             "↑↓/jk select | Space toggle | Enter apply | n new view | x delete | X clear | A all | g/Esc close | q quit"
                 .into()
@@ -1023,6 +1028,64 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
         controls
     };
     frame.render_widget(controls, vertical[controls_index]);
+
+    if app.batch_panel {
+        draw_batch_panel(frame, app);
+    }
+}
+
+/// 批量读取面板：覆盖式弹窗，列出打开面板时的可读点位与勾选状态。
+fn draw_batch_panel(frame: &mut Frame, app: &App) {
+    let area = frame.area();
+    let width = area.width.saturating_mul(3) / 4;
+    let width = width.max(40).min(area.width);
+    let height = (app.batch_points.len() as u16 + 2)
+        .max(6)
+        .min(area.height.saturating_mul(4) / 5);
+    let popup = Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 2,
+        width,
+        height,
+    );
+    frame.render_widget(Clear, popup);
+
+    let list_height = usize::from(popup.height.saturating_sub(2));
+    let (start, end) = visible_window(app.batch_points.len(), app.batch_cursor, list_height);
+    let items: Vec<ListItem> = app.batch_points[start..end]
+        .iter()
+        .enumerate()
+        .map(|(offset, (name, _))| {
+            let index = start + offset;
+            let mark = if app.batch_selected.contains(&index) {
+                "[x]"
+            } else {
+                "[ ]"
+            };
+            ListItem::new(format!("{mark} {name}"))
+        })
+        .collect();
+    let mut state = ListState::default();
+    if end > start {
+        state.select(Some(app.batch_cursor - start));
+    }
+    let title = format!(
+        " Batch read · {}/{} selected ",
+        app.batch_selected.len(),
+        app.batch_points.len()
+    );
+    frame.render_stateful_widget(
+        List::new(items)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::Cyan))
+                    .title(title),
+            )
+            .highlight_style(Style::default().fg(Color::Black).bg(Color::Cyan)),
+        popup,
+        &mut state,
+    );
 }
 
 /// 事件严重度着色：>=700 红、>=500 黄，其余默认。

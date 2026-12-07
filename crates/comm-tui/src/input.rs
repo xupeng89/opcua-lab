@@ -313,6 +313,47 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
         return None;
     }
 
+    // 批量读取面板：方向键与空格归面板，Enter 读取勾选点位。
+    if app.batch_panel {
+        let count = app.batch_points.len();
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('b') => {
+                app.batch_panel = false;
+                app.log("Batch read cancelled");
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                app.batch_cursor = app.batch_cursor.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                app.batch_cursor = (app.batch_cursor + 1).min(count.saturating_sub(1));
+            }
+            KeyCode::Home => app.batch_cursor = 0,
+            KeyCode::End => app.batch_cursor = count.saturating_sub(1),
+            KeyCode::PageUp => app.batch_cursor = app.batch_cursor.saturating_sub(10),
+            KeyCode::PageDown => {
+                app.batch_cursor = (app.batch_cursor + 10).min(count.saturating_sub(1))
+            }
+            KeyCode::Char(' ') => {
+                if !app.batch_selected.remove(&app.batch_cursor) {
+                    app.batch_selected.insert(app.batch_cursor);
+                }
+            }
+            KeyCode::Char('a') => app.batch_selected = (0..count).collect(),
+            KeyCode::Char('n') => app.batch_selected.clear(),
+            KeyCode::Enter => {
+                let picks = app.batch_picks();
+                if picks.is_empty() {
+                    app.log("Batch read: no points selected");
+                } else {
+                    app.batch_panel = false;
+                    return Some(Command::ReadVisible(picks));
+                }
+            }
+            _ => {}
+        }
+        return None;
+    }
+
     // Events 面板：e 打开/关闭；聚焦后方向键只动事件列表，不穿透到节点树。
     if key.code == KeyCode::Char('e') {
         app.toggle_event_focus();
@@ -550,6 +591,11 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
             }
             return Some(Command::ReadVisible(points));
         }
+        KeyCode::Char('b') => {
+            if !app.open_batch_panel() {
+                app.log("No readable points in current view");
+            }
+        }
         KeyCode::Char('p') => return Some(Command::CyclePublishInterval),
         KeyCode::Char('d') => return Some(Command::Scan),
         KeyCode::Tab if !app.devices.is_empty() => {
@@ -777,6 +823,46 @@ mod tests {
         app.browse_entries.clear();
         app.refresh_visible();
         assert!(handle_key(&mut app, key(KeyCode::Char('R'))).is_none());
+    }
+
+    #[test]
+    fn batch_panel_reads_only_selected_points() {
+        let mut app = app_with(&[
+            ("Process", true),
+            ("Process.Temperature", true),
+            ("Process.Pressure", true),
+        ]);
+        app.entries[0].data_type = "Object".into();
+        app.browse_entries = app.entries.clone();
+        app.refresh_visible();
+
+        assert!(handle_key(&mut app, key(KeyCode::Char('b'))).is_none());
+        assert!(app.batch_panel);
+        assert_eq!(app.batch_points.len(), 2);
+        assert_eq!(app.batch_selected.len(), 2);
+
+        // 默认选中第一项（Temperature），空格取消后只读 Pressure。
+        assert!(handle_key(&mut app, key(KeyCode::Char(' '))).is_none());
+        assert_eq!(app.batch_selected.len(), 1);
+        match handle_key(&mut app, key(KeyCode::Enter)) {
+            Some(Command::ReadVisible(points)) => {
+                assert_eq!(points.len(), 1);
+                assert_eq!(points[0].0, "Process.Pressure");
+            }
+            _ => panic!("Enter 应返回勾选点位的批量读取"),
+        }
+        assert!(!app.batch_panel);
+    }
+
+    #[test]
+    fn batch_panel_does_not_open_without_readable_points() {
+        let mut app = app_with(&[("Process", true)]);
+        app.entries[0].data_type = "Object".into();
+        app.browse_entries = app.entries.clone();
+        app.refresh_visible();
+
+        assert!(handle_key(&mut app, key(KeyCode::Char('b'))).is_none());
+        assert!(!app.batch_panel);
     }
 
     #[test]

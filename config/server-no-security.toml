@@ -19,8 +19,11 @@ enabled = true
 
 [connections.opcua]
 # 默认回环地址，保证本机开箱可连；跨机 UaExpert 联调时改成局域网 IP。
-endpoint = "opc.tcp://127.0.0.1:8840"
+endpoint = "opc.tcp://0.0.0.0:8840"
 application_uri = "urn:dtsp:opcua:server"
+# 单命名空间旧写法（等价于 namespace_uris = ["urn:dtsp:opcua:lab"]）。
+# 多命名空间改用 namespace_uris = ["urn:dtsp:opcua:lab", "urn:dtsp:opcua:process"]；
+# 两种写法互斥，首项是主命名空间（诊断节点固定挂这里）。
 namespace_uri = "urn:dtsp:opcua:lab"
 security_policy = "None"
 security_mode = "None"
@@ -39,6 +42,6 @@ cleanup_timeout_secs = 3600
 # 主 Server 注册到内置 LDS。本机注册走回环即可，LDS 本身监听所有网卡。
 [connections.opcua.discovery.lds]
 enabled = true
-url = "opc.tcp://127.0.0.1:4850"
+url = "opc.tcp://0.0.0.0:4850"
 timeout_ms = 3000
 register_interval_secs = 30

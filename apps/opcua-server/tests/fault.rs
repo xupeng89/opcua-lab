@@ -82,7 +82,8 @@ fn managed_connection(endpoint: &str, id: &str) -> ManagedConnection {
     ManagedConnection {
         id: id.into(),
         endpoint: endpoint.into(),
-        namespace_uri: NAMESPACE_URI.into(),
+        namespace_uris: vec![NAMESPACE_URI.into()],
+        namespace_aliases: Default::default(),
         subscription: Default::default(),
         reliability: ReliabilitySettings::default(),
         security: SecuritySettings::default(),

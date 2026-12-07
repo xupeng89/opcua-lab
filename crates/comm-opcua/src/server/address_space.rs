@@ -79,7 +79,9 @@ fn add_text_property(
 
 /// 创建一个 Server 实例：注册命名空间、诊断节点、对象层级与点位节点。
 /// 多个实例共享同一个 `PointStore`。
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn configure_server(
+    connection_id: &str,
     opcua: &OpcuaConfig,
     points: &PointsConfig,
     point_store: &PointStore,
@@ -92,6 +94,16 @@ pub(crate) fn configure_server(
     if !endpoint.starts_with("opc.tcp://") {
         anyhow::bail!("无效的 OPC UA Endpoint: {endpoint}");
     }
+    if opcua.namespace_uris.is_empty() {
+        anyhow::bail!("连接 {connection_id} 未配置 namespace_uris");
+    }
+
+    // 端点视角的校验：同一份 points.toml 可按不同 URI 子集暴露给多个端点。
+    for warning in
+        comm_config::validate_namespaces_for_endpoint(points, &opcua.namespace_uris, connection_id)?
+    {
+        comm_core::log_err!("[Server:{connection_id}] {warning}");
+    }
 
     let security = SecuritySettings::from_config(opcua)?;
     let authorization = Authorization::from_config(&security, points)?;
@@ -100,24 +112,30 @@ pub(crate) fn configure_server(
         history::install(&server, history, authorization.is_some());
     }
 
-    // 注册命名空间
-    let ns = server.add_namespace(&opcua.namespace_uri);
+    // 注册全部声明命名空间；首项是主命名空间，诊断节点固定挂主 ns。
+    let ns_list: Vec<u16> = opcua
+        .namespace_uris
+        .iter()
+        .map(|uri| server.add_namespace(uri))
+        .collect();
+    let main_ns = ns_list[0];
+    let primary = opcua.primary_namespace();
 
     // 诊断对象：所有内部指标集中在这里，并由 browse_tree 整体排除，
     // 避免混入业务点位发现与订阅。值由后台线程每秒刷新。
     let diagnostics_name = ua::LocalizedText::new("zh-CN", "ServerDiagnostics")?;
     let diagnostics_parent = server.add_object_node(ObjectNode {
-        requested_new_node_id: Some(ua::NodeId::string(ns, crate::DIAGNOSTICS_OBJECT_ID)),
+        requested_new_node_id: Some(ua::NodeId::string(main_ns, crate::DIAGNOSTICS_OBJECT_ID)),
         parent_node_id: ua::NodeId::ns0(UA_NS0ID_OBJECTSFOLDER),
         reference_type_id: ua::NodeId::ns0(UA_NS0ID_ORGANIZES),
-        browse_name: ua::QualifiedName::new(ns, "ServerDiagnostics"),
+        browse_name: ua::QualifiedName::new(main_ns, "ServerDiagnostics"),
         type_definition: ua::NodeId::ns0(UA_NS0ID_BASEOBJECTTYPE),
         attributes: ua::ObjectAttributes::default().with_display_name(&diagnostics_name),
     })?;
 
     let session_count = add_diagnostic_node(
         &server,
-        ns,
+        main_ns,
         &diagnostics_parent,
         crate::SESSION_COUNT_NODE_ID,
         "ClientSessionCount",
@@ -125,7 +143,7 @@ pub(crate) fn configure_server(
     )?;
     let uptime = add_diagnostic_node(
         &server,
-        ns,
+        main_ns,
         &diagnostics_parent,
         crate::UPTIME_NODE_ID,
         "ServerUptimeSeconds",
@@ -133,7 +151,7 @@ pub(crate) fn configure_server(
     )?;
     let point_count = add_diagnostic_node(
         &server,
-        ns,
+        main_ns,
         &diagnostics_parent,
         crate::POINT_COUNT_NODE_ID,
         "ServerPointCount",
@@ -141,7 +159,7 @@ pub(crate) fn configure_server(
     )?;
     let simulation_updates = add_diagnostic_node(
         &server,
-        ns,
+        main_ns,
         &diagnostics_parent,
         crate::SIMULATION_UPDATES_NODE_ID,
         "SimulationUpdates",
@@ -149,7 +167,7 @@ pub(crate) fn configure_server(
     )?;
     let external_writes = add_diagnostic_node(
         &server,
-        ns,
+        main_ns,
         &diagnostics_parent,
         crate::EXTERNAL_WRITES_NODE_ID,
         "ExternalWrites",
@@ -157,7 +175,7 @@ pub(crate) fn configure_server(
     )?;
     let write_rejects = add_diagnostic_node(
         &server,
-        ns,
+        main_ns,
         &diagnostics_parent,
         crate::WRITE_REJECTS_NODE_ID,
         "WriteRejects",
@@ -189,7 +207,9 @@ pub(crate) fn configure_server(
         .collect();
 
     // 创建 OPC UA Object 节点：按父子依赖分层，父对象必须先创建。
-    let mut objects: HashMap<String, ua::NodeId> = HashMap::new();
+    // 值里的 u16 是该对象自身的 namespace 索引；未暴露的对象整棵子树跳过。
+    let mut objects: HashMap<String, (u16, ua::NodeId)> = HashMap::new();
+    let mut skipped_objects: HashSet<String> = HashSet::new();
     let mut pending: Vec<_> = points.objects.iter().collect();
 
     while !pending.is_empty() {
@@ -197,10 +217,36 @@ pub(crate) fn configure_server(
         let mut unresolved = Vec::new();
 
         for object in pending {
+            if skipped_objects.contains(&object.id) {
+                continue;
+            }
+            let Some(ns) = resolve_node_namespace(
+                object.namespace.as_deref(),
+                primary,
+                &opcua.namespace_uris,
+                &ns_list,
+            ) else {
+                // 具体 warning 已由 validate_namespaces_for_endpoint 输出。
+                skipped_objects.insert(object.id.clone());
+                continue;
+            };
+
             let parent_node_id = match object.parent.as_deref() {
                 None => ua::NodeId::ns0(UA_NS0ID_OBJECTSFOLDER),
                 Some(parent) => match objects.get(parent) {
-                    Some(node_id) => node_id.clone(),
+                    Some((parent_ns, node_id)) => {
+                        anyhow::ensure!(
+                            *parent_ns == ns,
+                            "Object {} 与父对象 {} 的 namespace 不一致",
+                            object.id,
+                            parent
+                        );
+                        node_id.clone()
+                    }
+                    None if skipped_objects.contains(parent) => {
+                        skipped_objects.insert(object.id.clone());
+                        continue;
+                    }
                     None => {
                         unresolved.push(object);
                         continue;
@@ -235,7 +281,7 @@ pub(crate) fn configure_server(
                 )?;
             }
 
-            objects.insert(object.id.clone(), node_id);
+            objects.insert(object.id.clone(), (ns, node_id));
         }
 
         // 校验会拦截缺失父对象和环；这里防御配置绕过校验的情况，避免死循环。
@@ -248,15 +294,17 @@ pub(crate) fn configure_server(
 
     // View 的引用目标：对象和点位都在这里按配置 ID 登记。
     // 自定义 View 不改变节点原有父子关系，只额外加一条 Organizes 引用。
-    let mut view_nodes = objects.clone();
+    let mut view_nodes: HashMap<String, (u16, ua::NodeId)> = objects.clone();
 
     // Methods 挂在对象下，先于点位变量注册；回调直接写 PointStore。
     super::methods::register_methods(
         &server,
-        ns,
+        &opcua.namespace_uris,
+        &ns_list,
         &points.methods,
         points,
         &objects,
+        &skipped_objects,
         point_store,
         authorization.as_ref(),
         history,
@@ -266,9 +314,27 @@ pub(crate) fn configure_server(
     // 注意：不要再对这类节点调用 server.write_value()，它会回调 DataSource::write，
     // 造成 PointStore.update → 回写 → update 的死循环。
     for point in &points.points {
-        let parent = objects
-            .get(&point.parent)
-            .with_context(|| format!("找不到父对象: {}", point.parent))?;
+        let Some(ns) = resolve_node_namespace(
+            point.namespace.as_deref(),
+            primary,
+            &opcua.namespace_uris,
+            &ns_list,
+        ) else {
+            continue;
+        };
+        let Some((parent_ns, parent_node_id)) = objects.get(&point.parent) else {
+            if skipped_objects.contains(&point.parent) {
+                // 父对象所在 ns 未暴露；validator 已给出 warning。
+                continue;
+            }
+            anyhow::bail!("找不到父对象: {}", point.parent);
+        };
+        anyhow::ensure!(
+            *parent_ns == ns,
+            "Point {} 与父对象 {} 的 namespace 不一致",
+            point.id,
+            point.parent
+        );
 
         let access = match point.access {
             PointAccess::ReadOnly => ua::AccessLevelType::NONE.with_current_read(true),
@@ -300,7 +366,7 @@ pub(crate) fn configure_server(
             .add_data_source_variable_node(
                 VariableNode {
                     requested_new_node_id: Some(point_node_id.clone()),
-                    parent_node_id: parent.clone(),
+                    parent_node_id: parent_node_id.clone(),
                     reference_type_id: ua::NodeId::ns0(UA_NS0ID_HASCOMPONENT),
                     browse_name: ua::QualifiedName::new(ns, &point.browse_name),
                     type_definition: ua::NodeId::ns0(UA_NS0ID_BASEDATAVARIABLETYPE),
@@ -318,7 +384,7 @@ pub(crate) fn configure_server(
             )
             .with_context(|| format!("注册点位 {} 的变量节点失败", point.id))?;
 
-        view_nodes.insert(point.id.clone(), point_node_id.clone());
+        view_nodes.insert(point.id.clone(), (ns, point_node_id.clone()));
 
         // 标记 Historizing，第三方客户端才会认为该节点支持 HistoryRead。
         if history.point_enabled(&point.id) {
@@ -364,6 +430,36 @@ pub(crate) fn configure_server(
     // 自定义 View：节点挂在标准 Views 文件夹下，子节点通过 Organizes 引用暴露。
     // open62541 的 Browse 不支持 viewId 过滤，客户端要按 View 节点本身浏览。
     for view in &points.views {
+        let Some(ns) = resolve_node_namespace(
+            view.namespace.as_deref(),
+            primary,
+            &opcua.namespace_uris,
+            &ns_list,
+        ) else {
+            continue;
+        };
+        // 目标全部未暴露时整条 View 跳过（validator 已给出 warning），不能阻断启动。
+        // 只要存在已暴露目标，就必须同 ns；跨 ns 不能静默跳过，否则 T12 会被掩盖。
+        let has_exposed_target = view
+            .nodes
+            .iter()
+            .any(|target| view_nodes.contains_key(target));
+        if !has_exposed_target {
+            continue;
+        }
+        for target in &view.nodes {
+            let Some((target_ns, _)) = view_nodes.get(target) else {
+                continue;
+            };
+            anyhow::ensure!(
+                *target_ns == ns,
+                "View {} 与目标节点 {} 的 namespace 不一致（{} != {}）",
+                view.id,
+                target,
+                target_ns,
+                ns
+            );
+        }
         let view_node_id = ua::NodeId::string(ns, &view.id);
         let display_name = ua::LocalizedText::new("zh-CN", &view.display_name)?;
         let attributes = ua::ViewAttributes::default().with_display_name(&display_name);
@@ -380,9 +476,15 @@ pub(crate) fn configure_server(
             .with_context(|| format!("注册 View {} 失败", view.id))?;
 
         for target in &view.nodes {
-            let target_node = view_nodes
-                .get(target)
-                .with_context(|| format!("View {} 找不到节点 {}", view.id, target))?;
+            let Some((target_ns, target_node)) = view_nodes.get(target) else {
+                continue;
+            };
+            anyhow::ensure!(
+                *target_ns == ns,
+                "View {} 与目标节点 {} 的 namespace 不一致",
+                view.id,
+                target
+            );
             server
                 .add_reference(
                     &added,
@@ -411,7 +513,7 @@ pub(crate) fn configure_server(
         .filter_map(|event| {
             objects
                 .get(&event.source)
-                .map(|node_id| (event.source.clone(), node_id.clone()))
+                .map(|(_, node_id)| (event.source.clone(), node_id.clone()))
         })
         .collect();
 
@@ -429,4 +531,19 @@ pub(crate) fn configure_server(
         event_sources,
         _history: Arc::clone(history),
     })
+}
+
+/// 把节点的 `namespace`（URI）解析成该端点 NamespaceArray 的索引。
+/// 返回 None 表示该 URI 未在端点声明，调用方应跳过该节点并记录 warning。
+fn resolve_node_namespace(
+    namespace: Option<&str>,
+    primary: &str,
+    namespace_uris: &[String],
+    ns_list: &[u16],
+) -> Option<u16> {
+    let uri = namespace.unwrap_or(primary);
+    namespace_uris
+        .iter()
+        .position(|candidate| candidate == uri)
+        .map(|index| ns_list[index])
 }

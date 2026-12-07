@@ -182,6 +182,7 @@ pub(crate) fn build_runtimes(
             .with_context(|| format!("Server 连接 {} 端口不可用", connection.id))?;
         runtimes.push(
             configure_server(
+                &connection.id,
                 &connection.opcua,
                 points,
                 point_store,

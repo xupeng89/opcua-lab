@@ -1673,7 +1673,8 @@ fn managed_connection(id: &str, port: u16) -> ManagedConnection {
     ManagedConnection {
         id: id.into(),
         endpoint: format!("opc.tcp://127.0.0.1:{port}"),
-        namespace_uri: "urn:dtsp:opcua:lab".into(),
+        namespace_uris: vec!["urn:dtsp:opcua:lab".into()],
+        namespace_aliases: Default::default(),
         subscription: SubscriptionOptions::default(),
         reliability: ReliabilitySettings::default(),
         security: SecuritySettings::default(),

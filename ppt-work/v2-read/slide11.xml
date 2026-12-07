@@ -1,0 +1,229 @@
+<slide id="pJU">
+  <style>
+    <fill id="fJU">
+      <fillColor color="rgba(255, 255, 255, 1)"/>
+    </fill>
+  </style>
+  <data>
+    <shape width="500" height="11.640157480314961" topLeftX="60" topLeftY="41.179921259842516" type="text" id="bQg">
+      <content fontSize="12" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" bold="false" italic="false" underline="false" strikethrough="false" textAlign="left" autoFit="shape-auto-fit" defaultTabSize="72">
+        <p textAlign="left" marginRight="0" defaultTabSize="72"><span color="rgba(71, 85, 101, 1)" fontSize="12" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">OPC UA 协议认知 · 01</span></p>
+      </content>
+    </shape>
+    <shape width="840" height="30.100157480314962" topLeftX="60" topLeftY="72.94992125984251" type="text" id="bQQ">
+      <content fontSize="30" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="false" italic="false" underline="false" strikethrough="false" textAlign="left" autoFit="shape-auto-fit" defaultTabSize="72">
+        <p textAlign="left" marginRight="0" defaultTabSize="72"><span color="rgba(0, 28, 84, 1)" fontSize="30" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">两个 URI 与 NodeId：稳定标识 vs 运行时下标</span></p>
+      </content>
+    </shape>
+    <shape width="840" height="60" topLeftX="60" topLeftY="118" presetHandlers="7.9998" type="round-rect" id="bQJ">
+      <fill>
+        <fillColor color="rgba(0, 48, 135, 1)"/>
+      </fill>
+      <content paddingTop="0" paddingBottom="0" paddingLeft="0" paddingRight="0" fontSize="16" fontFamily="思源黑体" color="rgba(31, 35, 41, 1)" lineSpacing="multiple:1.2" defaultTabSize="72">
+        <p textAlign="center" lineSpacing="multiple:1.2" marginRight="0" defaultTabSize="72"/>
+      </content>
+    </shape>
+    <shape width="808" height="28.711653543307087" topLeftX="76" topLeftY="133.64417322834646" type="text" id="bQF">
+      <content fontSize="14" fontFamily="思源黑体" color="rgba(255, 255, 255, 1)" bold="false" italic="false" underline="false" strikethrough="false" lineSpacing="multiple:1.3" textAlign="left" autoFit="shape-auto-fit" defaultTabSize="72">
+        <p textAlign="left" lineSpacing="multiple:1.3" marginRight="0" defaultTabSize="72"><span color="rgba(255, 255, 255, 1)" fontSize="14" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">ApplicationUri 标识应用实例，写入 X.509 证书 SAN 并在建会话时校验；NamespaceUri 标识地址空间来源，注册进 NamespaceArray。ns 下标只是运行时索引。</span></p>
+      </content>
+    </shape>
+    <group id="bQi">
+      <shape width="400" height="32" topLeftX="60" topLeftY="188" presetHandlers="8" type="round-rect" id="bQY">
+        <fill>
+          <fillColor color="rgba(0, 48, 135, 1)"/>
+        </fill>
+        <content paddingTop="0" paddingBottom="0" paddingLeft="0" paddingRight="0" fontSize="16" fontFamily="思源黑体" color="rgba(31, 35, 41, 1)" defaultTabSize="72">
+          <p textAlign="center" marginRight="0" defaultTabSize="72"/>
+        </content>
+      </shape>
+      <shape width="395.3138582677165" height="14.550078740157481" topLeftX="62.343070866141744" topLeftY="196.72496062992127" type="text" id="bQu">
+        <content fontSize="15" fontFamily="思源黑体" color="rgba(255, 255, 255, 1)" bold="false" italic="false" underline="false" strikethrough="false" textAlign="center" autoFit="shape-auto-fit" defaultTabSize="72">
+          <p textAlign="center" marginRight="0" defaultTabSize="72"><span color="rgba(255, 255, 255, 1)" fontSize="15" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">服务端 · 注册命名空间与标识</span></p>
+        </content>
+      </shape>
+    </group>
+    <shape width="400" height="120" topLeftX="60" topLeftY="226" presetHandlers="7.9992" type="round-rect" id="bQy">
+      <fill>
+        <fillColor color="rgba(212, 229, 247, 0.25)"/>
+      </fill>
+      <content paddingTop="0" paddingBottom="0" paddingLeft="0" paddingRight="0" fontSize="16" fontFamily="思源黑体" color="rgba(31, 35, 41, 1)" lineSpacing="multiple:1.2" defaultTabSize="72">
+        <p textAlign="center" lineSpacing="multiple:1.2" marginRight="0" defaultTabSize="72"/>
+      </content>
+    </shape>
+    <shape width="368" height="82.86409448818898" topLeftX="76" topLeftY="248.5679527559055" type="text" id="bQm">
+      <content fontSize="16" fontFamily="思源黑体" color="rgba(31, 35, 41, 1)" bold="false" italic="false" underline="false" strikethrough="false" lineSpacing="multiple:1.3" list="bullet" listStyle="pptx-bullet" textAlign="left" autoFit="shape-auto-fit" defaultTabSize="72">
+        <ul listStyle="pptx-bullet">
+          <li>
+            <p textAlign="left" lineSpacing="multiple:1.3" marginLeft="14" marginRight="0" indent="-14" defaultTabSize="72" bulletColor="rgba(71, 85, 101, 1)" bulletSize="100px"><span color="rgba(71, 85, 101, 1)" fontSize="13" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">注册命名空间 URI，按定义来源分组节点</span></p>
+          </li>
+          <li>
+            <p textAlign="left" lineSpacing="multiple:1.3" marginLeft="14" marginRight="0" indent="-14" defaultTabSize="72" bulletColor="rgba(71, 85, 101, 1)" bulletSize="100px"><span color="rgba(71, 85, 101, 1)" fontSize="13" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">为每个节点分配唯一 NodeId = ns 索引 + 标识符</span></p>
+          </li>
+          <li>
+            <p textAlign="left" lineSpacing="multiple:1.3" marginLeft="14" marginRight="0" indent="-14" defaultTabSize="72" bulletColor="rgba(71, 85, 101, 1)" bulletSize="100px"><span color="rgba(71, 85, 101, 1)" fontSize="12" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">ns=0</span><span color="rgba(71, 85, 101, 1)" fontSize="13" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false"> 内置标准节点；</span><span color="rgba(71, 85, 101, 1)" fontSize="12" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">ns=1</span><span color="rgba(71, 85, 101, 1)" fontSize="13" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false"> 及以上为应用自定义</span></p>
+          </li>
+          <li>
+            <p textAlign="left" lineSpacing="multiple:1.3" marginLeft="14" marginRight="0" indent="-14" defaultTabSize="72" bulletColor="rgba(71, 85, 101, 1)" bulletSize="100px"><span color="rgba(0, 48, 135, 1)" fontSize="12" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">i=</span><span color="rgba(71, 85, 101, 1)" fontSize="13" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false"> numeric：整数编号，标准节点常用</span></p>
+          </li>
+          <li>
+            <p textAlign="left" lineSpacing="multiple:1.3" marginLeft="14" marginRight="0" indent="-14" defaultTabSize="72" bulletColor="rgba(71, 85, 101, 1)" bulletSize="100px"><span color="rgba(0, 48, 135, 1)" fontSize="12" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">s=</span><span color="rgba(71, 85, 101, 1)" fontSize="13" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false"> string：名字串，业务点位常用</span></p>
+          </li>
+          <li>
+            <p textAlign="left" lineSpacing="multiple:1.3" marginLeft="14" marginRight="0" indent="-14" defaultTabSize="72" bulletColor="rgba(71, 85, 101, 1)" bulletSize="100px"><span color="rgba(0, 48, 135, 1)" fontSize="12" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">g=</span><span color="rgba(71, 85, 101, 1)" fontSize="13" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false"> guid：唯一串，跨系统避免重名</span></p>
+          </li>
+        </ul>
+      </content>
+    </shape>
+    <group id="bQB">
+      <shape width="400" height="32" topLeftX="500" topLeftY="188" presetHandlers="8" type="round-rect" id="bQS">
+        <fill>
+          <fillColor color="rgba(0, 48, 135, 1)"/>
+        </fill>
+        <content paddingTop="0" paddingBottom="0" paddingLeft="0" paddingRight="0" fontSize="16" fontFamily="思源黑体" color="rgba(31, 35, 41, 1)" defaultTabSize="72">
+          <p textAlign="center" marginRight="0" defaultTabSize="72"/>
+        </content>
+      </shape>
+      <shape width="395.3138582677165" height="14.550078740157481" topLeftX="502.3430708661417" topLeftY="196.72496062992127" type="text" id="bQr">
+        <content fontSize="15" fontFamily="思源黑体" color="rgba(255, 255, 255, 1)" bold="false" italic="false" underline="false" strikethrough="false" textAlign="center" autoFit="shape-auto-fit" defaultTabSize="72">
+          <p textAlign="center" marginRight="0" defaultTabSize="72"><span color="rgba(255, 255, 255, 1)" fontSize="15" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">客户端 · 动态解析，不写死 ns</span></p>
+        </content>
+      </shape>
+    </group>
+    <shape width="400" height="28" topLeftX="500" topLeftY="226" presetHandlers="3.9998" type="round-rect" id="bQT">
+      <fill>
+        <fillColor color="rgba(0, 48, 135, 1)"/>
+      </fill>
+      <content paddingTop="0" paddingBottom="0" paddingLeft="0" paddingRight="0" fontSize="16" fontFamily="思源黑体" color="rgba(31, 35, 41, 1)" lineSpacing="multiple:1.2" defaultTabSize="72">
+        <p textAlign="center" lineSpacing="multiple:1.2" marginRight="0" defaultTabSize="72"/>
+      </content>
+    </shape>
+    <shape width="368" height="12.61007874015748" topLeftX="516" topLeftY="235.69496062992127" type="text" id="bQV">
+      <content fontSize="12" fontFamily="思源黑体" color="rgba(255, 255, 255, 1)" bold="false" italic="false" underline="false" strikethrough="false" textAlign="left" autoFit="shape-auto-fit" defaultTabSize="72">
+        <p textAlign="left" marginRight="0" defaultTabSize="72"><span color="rgba(255, 255, 255, 1)" fontSize="12" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">1 · 读标准节点 ns=0;i=2255 拿命名空间表</span></p>
+      </content>
+    </shape>
+    <shape width="400" height="28" topLeftX="500" topLeftY="262" presetHandlers="3.9998" type="round-rect" id="bQU">
+      <fill>
+        <fillColor color="rgba(212, 229, 247, 1)"/>
+      </fill>
+      <content paddingTop="0" paddingBottom="0" paddingLeft="0" paddingRight="0" fontSize="16" fontFamily="思源黑体" color="rgba(31, 35, 41, 1)" lineSpacing="multiple:1.2" defaultTabSize="72">
+        <p textAlign="center" lineSpacing="multiple:1.2" marginRight="0" defaultTabSize="72"/>
+      </content>
+    </shape>
+    <shape width="368" height="12.61007874015748" topLeftX="516" topLeftY="271.69496062992124" type="text" id="bQf">
+      <content fontSize="12" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="false" italic="false" underline="false" strikethrough="false" textAlign="left" autoFit="shape-auto-fit" defaultTabSize="72">
+        <p textAlign="left" marginRight="0" defaultTabSize="72"><span color="rgba(0, 28, 84, 1)" fontSize="12" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">2 · 按 URI 在数组里查到下标</span></p>
+      </content>
+    </shape>
+    <shape width="400" height="28" topLeftX="500" topLeftY="298" presetHandlers="3.9998" type="round-rect" id="bQo">
+      <fill>
+        <fillColor color="rgba(212, 229, 247, 1)"/>
+      </fill>
+      <content paddingTop="0" paddingBottom="0" paddingLeft="0" paddingRight="0" fontSize="16" fontFamily="思源黑体" color="rgba(31, 35, 41, 1)" lineSpacing="multiple:1.2" defaultTabSize="72">
+        <p textAlign="center" lineSpacing="multiple:1.2" marginRight="0" defaultTabSize="72"/>
+      </content>
+    </shape>
+    <shape width="368" height="12.61007874015748" topLeftX="516" topLeftY="307.69496062992124" type="text" id="bQX">
+      <content fontSize="13" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="false" italic="false" underline="false" strikethrough="false" textAlign="left" autoFit="shape-auto-fit" defaultTabSize="72">
+        <p textAlign="left" marginRight="0" defaultTabSize="72"><span color="rgba(0, 28, 84, 1)" fontSize="13" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">3 · 用该索引构造 NodeId</span></p>
+      </content>
+    </shape>
+    <shape width="400" height="28" topLeftX="500" topLeftY="334" presetHandlers="3.9998" type="round-rect" id="bQM">
+      <fill>
+        <fillColor color="rgba(255, 255, 255, 1)"/>
+      </fill>
+      <content paddingTop="0" paddingBottom="0" paddingLeft="0" paddingRight="0" fontSize="16" fontFamily="思源黑体" color="rgba(31, 35, 41, 1)" lineSpacing="multiple:1.2" defaultTabSize="72">
+        <p textAlign="center" lineSpacing="multiple:1.2" marginRight="0" defaultTabSize="72"/>
+      </content>
+    </shape>
+    <shape width="368" height="12.61007874015748" topLeftX="516" topLeftY="343.69496062992124" type="text" id="bQb">
+      <content fontSize="13" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="false" italic="false" underline="false" strikethrough="false" textAlign="left" autoFit="shape-auto-fit" defaultTabSize="72">
+        <p textAlign="left" marginRight="0" defaultTabSize="72"><span color="rgba(0, 28, 84, 1)" fontSize="13" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">4 · Browse / Read / Write 使用解析结果</span></p>
+      </content>
+    </shape>
+    <line id="bQn" startX="699.9999212598425" startY="254" endX="700.0000010569372" endY="260.1644851631249" type="line">
+      <border color="rgba(0, 112, 186, 1)" lineCap="square" lineJoin="miter" miterLimit="10"/>
+      <startArrow widthScale="med" heightScale="med"/>
+      <endArrow type="solid-triangle" widthScale="med" heightScale="med"/>
+    </line>
+    <line id="bQW" startX="699.9999212598425" startY="290" endX="700.0000010569372" endY="296.1644851631249" type="line">
+      <border color="rgba(0, 112, 186, 1)" lineCap="square" lineJoin="miter" miterLimit="10"/>
+      <startArrow widthScale="med" heightScale="med"/>
+      <endArrow type="solid-triangle" widthScale="med" heightScale="med"/>
+    </line>
+    <line id="bQH" startX="699.9999212598425" startY="326" endX="700.0000010569372" endY="332.1644851631249" type="line">
+      <border color="rgba(0, 112, 186, 1)" lineCap="square" lineJoin="miter" miterLimit="10"/>
+      <startArrow widthScale="med" heightScale="med"/>
+      <endArrow type="solid-triangle" widthScale="med" heightScale="med"/>
+    </line>
+    <shape width="840" height="76" topLeftX="60" topLeftY="368" presetHandlers="7.99976" type="round-rect" id="bQe">
+      <fill>
+        <fillColor color="rgba(212, 229, 247, 0.25)"/>
+      </fill>
+      <border color="rgba(212, 229, 247, 1)" width="1" lineJoin="miter" miterLimit="10"/>
+      <content paddingTop="0" paddingBottom="0" paddingLeft="0" paddingRight="0" fontSize="16" fontFamily="思源黑体" color="rgba(31, 35, 41, 1)" lineSpacing="multiple:1.2" defaultTabSize="72">
+        <p textAlign="center" lineSpacing="multiple:1.2" marginRight="0" defaultTabSize="72"/>
+      </content>
+    </shape>
+    <shape width="600" height="11.640157480314961" topLeftX="76" topLeftY="376.1799212598425" type="text" id="bQL">
+      <content fontSize="12" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="false" italic="false" underline="false" strikethrough="false" textAlign="left" autoFit="shape-auto-fit" defaultTabSize="72">
+        <p textAlign="left" marginRight="0" defaultTabSize="72"><span color="rgba(0, 28, 84, 1)" fontSize="12" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">完整示例：命名空间表 NamespaceArray 与一个 NodeId（URI 为示意）</span></p>
+      </content>
+    </shape>
+    <shape width="384" height="35.64015748031496" topLeftX="76" topLeftY="400.1799212598425" type="text" id="bQR">
+      <content fontSize="12" fontFamily="思源黑体" color="rgba(31, 35, 41, 1)" bold="false" italic="false" underline="false" strikethrough="false" lineSpacing="multiple:1.2" textAlign="left" autoFit="shape-auto-fit" defaultTabSize="72">
+        <p textAlign="left" lineSpacing="multiple:1.2" marginRight="0" defaultTabSize="72"><span color="rgba(0, 48, 135, 1)" fontSize="12" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">ns=0</span><span color="rgba(71, 85, 101, 1)" fontSize="12" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">　　http://opcfoundation.org/UA/（内置标准）</span></p>
+        <p textAlign="left" lineSpacing="multiple:1.2" marginRight="0" defaultTabSize="72"><span color="rgba(0, 48, 135, 1)" fontSize="12" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">ns=1</span><span color="rgba(71, 85, 101, 1)" fontSize="12" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">　　urn:demo:machine（设备自定义）</span></p>
+        <p textAlign="left" lineSpacing="multiple:1.2" marginRight="0" defaultTabSize="72"><span color="rgba(0, 48, 135, 1)" fontSize="12" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">ns=2</span><span color="rgba(71, 85, 101, 1)" fontSize="12" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">　　urn:demo:process（工艺自定义）</span></p>
+      </content>
+    </shape>
+    <shape width="384" height="35.64015748031496" topLeftX="480" topLeftY="400.1799212598425" type="text" id="bQw">
+      <content fontSize="12" fontFamily="思源黑体" color="rgba(31, 35, 41, 1)" bold="false" italic="false" underline="false" strikethrough="false" lineSpacing="multiple:1.2" textAlign="left" autoFit="shape-auto-fit" defaultTabSize="72">
+        <p textAlign="left" lineSpacing="multiple:1.2" marginRight="0" defaultTabSize="72"><span color="rgba(71, 85, 101, 1)" fontSize="12" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">完整 NodeId：</span><span color="rgba(0, 48, 135, 1)" fontSize="12" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">ns=2;s=Temperature</span></p>
+        <p textAlign="left" lineSpacing="multiple:1.2" marginRight="0" defaultTabSize="72"><span color="rgba(71, 85, 101, 1)" fontSize="12" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">索引 ns = 2（按 URI 查上表）</span></p>
+        <p textAlign="left" lineSpacing="multiple:1.2" marginRight="0" defaultTabSize="72"><span color="rgba(71, 85, 101, 1)" fontSize="12" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">类型 = s= string　标识符 = Temperature</span></p>
+      </content>
+    </shape>
+    <shape width="840" height="12.61007874015748" topLeftX="60" topLeftY="455.69496062992124" type="text" id="bQv">
+      <content fontSize="13" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="false" italic="false" underline="false" strikethrough="false" textAlign="left" autoFit="shape-auto-fit" defaultTabSize="72">
+        <p textAlign="left" marginRight="0" defaultTabSize="72"><span color="rgba(0, 28, 84, 1)" fontSize="13" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">namespace_uri 标识地址空间，进 NamespaceArray；application_uri 标识应用，进证书与会话。</span></p>
+      </content>
+    </shape>
+    <shape width="840" height="11.640157480314961" topLeftX="60" topLeftY="476" type="text" id="bMr">
+      <content fontSize="11" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" bold="false" italic="false" underline="false" strikethrough="false" textAlign="left" autoFit="shape-auto-fit" defaultTabSize="72">
+        <p textAlign="left" marginRight="0" defaultTabSize="72"><span color="rgba(71, 85, 101, 1)" fontSize="11" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">客户端标准四步：读 ns=0;i=2255 → 按 URI 查下标 → 拼运行时 NodeId → 缓存映射；断线重连后必须重查，禁止沿用旧下标。</span></p>
+      </content>
+    </shape>
+    <shape width="46" height="16.90007874015748" topLeftX="890" topLeftY="509.75999999999993" type="text" id="bQG">
+      <content verticalAlign="top" paddingTop="3.6" paddingBottom="3.6" paddingLeft="3.5999212598425196" paddingRight="3.5999212598425196" fontSize="11" fontFamily="思源黑体" color="rgba(120, 130, 145, 1)" bold="false" italic="false" underline="false" strikethrough="false" lineSpacing="multiple:1.2" textAlign="right" autoFit="shape-auto-fit" wrap="false" defaultTabSize="72">
+        <p textAlign="right" lineSpacing="multiple:1.2" marginRight="0" defaultTabSize="72"><span color="rgba(120, 130, 145, 1)" fontSize="11" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">11 / 32</span></p>
+      </content>
+    </shape>
+  </data>
+  <note id="bDA">
+    <content>
+      <p textAlign="left" lineSpacing="multiple:1.2"><span color="rgba(0, 0, 0, 1)" fontSize="14" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">这一页先讲清楚命名空间是什么，再讲为什么不能写死索引。</span></p>
+      <p textAlign="left" lineSpacing="multiple:1.2"><span color="rgba(0, 0, 0, 1)" fontSize="14" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">服务端把节点按定义来源分组，每个来源对应一个命名空间 URI；ns 只是 NamespaceArray 里的下标，真正稳定的是 URI 字符串。</span></p>
+      <p textAlign="left" lineSpacing="multiple:1.2"><span color="rgba(0, 0, 0, 1)" fontSize="14" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">NodeId 由命名空间索引 + 标识符组成，ns=0 是内置标准节点，业务节点在 ns=1 及以上。</span></p>
+      <p textAlign="left" lineSpacing="multiple:1.2"><span color="rgba(0, 0, 0, 1)" fontSize="14" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">标识符有三种形式：numeric 用整数编号 i=，string 用名字串 s=，guid 用唯一串 g=；业务点位常用 string。</span></p>
+      <p textAlign="left" lineSpacing="multiple:1.2"><span color="rgba(0, 0, 0, 1)" fontSize="14" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">示例里 NamespaceArray 把下标映射到 URI：ns=2 对应工艺命名空间；NodeId ns=2;s=Temperature 拆成索引 2、string 类型、标识符 Temperature 三部分。</span></p>
+      <p textAlign="left" lineSpacing="multiple:1.2"><span color="rgba(0, 0, 0, 1)" fontSize="14" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">客户端正确做法是启动时读 NamespaceArray，按 URI 动态解析索引再构造 NodeId，而不是写死 ns 索引。</span></p>
+      <p textAlign="left" lineSpacing="multiple:1.2"/>
+      <p textAlign="left" lineSpacing="multiple:1.2"><span color="rgba(0, 0, 0, 1)" fontSize="14" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">1. Namespace + NodeId = 宾语（定位“操作谁”）</span></p>
+      <p textAlign="left" lineSpacing="multiple:1.2"><span color="rgba(0, 0, 0, 1)" fontSize="14" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">NodeId（节点唯一标识）：相当于地址空间里每个节点的“绝对路径”或“身份证号”。不只是设备，设备（Object）、点位（Variable）、方法（Method）全都有各自的 NodeId。</span></p>
+      <p textAlign="left" lineSpacing="multiple:1.2"><span color="rgba(0, 0, 0, 1)" fontSize="14" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">Namespace（命名空间）：相当于“身份证号的签发地/分组前缀”，核心作用是隔离来源、防止重名。比如 ns=0 固定放 OPC UA 官方标准节点，ns=1 放设备底层点位，ns=2 放你的业务点位——哪怕两套系统里都有叫 Temperature 的点，ns=1;s=Temperature 和 ns=2;s=Temperature 也不会冲突。</span></p>
+      <p textAlign="left" lineSpacing="multiple:1.2"><span color="rgba(0, 0, 0, 1)" fontSize="14" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">2. “发送的具体用途（干什么）”由 Service TypeId 决定</span></p>
+      <p textAlign="left" lineSpacing="multiple:1.2"><span color="rgba(0, 0, 0, 1)" fontSize="14" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">一条 OPC UA 报文里，用途（动词）和对象（宾语）是分开写的（对应你 PPT 第 6 页的 HTTP 类比）：</span></p>
+      <p textAlign="left" lineSpacing="multiple:1.2"><span color="rgba(0, 0, 0, 1)" fontSize="14" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">用途（动词 · Service TypeId）：决定这条消息要办什么事——是 Browse（翻目录）、Read（读值）、Write（写值）、Call（调方法），还是 Publish（等订阅推送）。</span></p>
+      <p textAlign="left" lineSpacing="multiple:1.2"><span color="rgba(0, 0, 0, 1)" fontSize="14" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">目标（宾语 · NodeId）：装在正文参数里，告诉服务端“你要对哪个节点做这件事”（例如：Read + ns=2;s=Temperature = 读取 2 号命名空间下的温度点）</span></p>
+      <p textAlign="left" lineSpacing="multiple:1.2"/>
+      <p textAlign="left" lineSpacing="multiple:1.2"><span color="rgba(0, 0, 0, 1)" fontSize="14" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">服务端维护一张由节点和引用组成的“地址空间”图谱，客户端通过 Browse 逛目录找点位；Variable 的 Value 由带类型标签的 Variant 封装，靠 NamespaceArray 把运行时 ns 下标解析成稳定 URI</span></p>
+      <p textAlign="left" lineSpacing="multiple:1.2"/>
+      <p textAlign="left" lineSpacing="multiple:1.2"><span color="rgba(0, 0, 0, 1)" fontSize="14" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">namespace_uri 是地址空间命名空间，写入 NamespaceArray；application_uri 是服务端应用身份，写入证书与 CreateSession，两者不是同一层概念。</span></p>
+    </content>
+  </note>
+  <animation>
+    <transition type="none"/>
+  </animation>
+</slide>

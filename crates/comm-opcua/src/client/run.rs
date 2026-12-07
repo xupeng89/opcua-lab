@@ -8,8 +8,7 @@ use tokio::sync::mpsc;
 use tokio::task::LocalSet;
 
 use crate::SERVER_STATUS_STATE_NODE_ID;
-use crate::client::browse::browse_objects;
-use crate::client::connection::{connect_checked, resolve_namespace};
+use crate::client::connection::connect_checked;
 use crate::client::subscription::{PointUpdate, SubscriptionOptions, SubscriptionSession};
 use crate::node_mapping::NodeMapper;
 use crate::reliability::{ConnectionStateMachine, ReliabilitySettings, RetryPolicy};
@@ -240,22 +239,46 @@ async fn initialize_session(
     opcua: &OpcuaConfig,
     points: &PointsConfig,
 ) -> Result<InitOutcome> {
-    let ns = resolve_namespace(client, &opcua.namespace_uri).await?;
-    let discovered_nodes = browse_objects(client, ns).await?;
+    // 每次建连/重连都重新解析索引，绝不沿用上一会话的 NamespaceArray 下标。
+    let indices = crate::client::resolve_namespaces(client, &opcua.namespace_uris).await?;
+    let scope = crate::client::NamespaceScope::from_config(opcua, &indices)?;
+    let discovered_nodes = crate::client::browse_objects_scoped(client, &scope).await?;
 
-    let mapper = NodeMapper::new(&opcua.endpoint, &opcua.namespace_uri, ns);
+    let mapper = NodeMapper::from_scope(&opcua.endpoint, &scope);
     let mut mapping = PointRegistry::new();
     let mut node_ids = Vec::with_capacity(points.points.len());
 
     for point in &points.points {
-        // 发现结果按层级路径命名；配置点位 ID 即服务端 NodeId 的字符串标识，
-        // 找不到路径名时按 NodeId 兜底匹配（兼容分层对象）。
+        let point_uri = point
+            .namespace
+            .as_deref()
+            .unwrap_or_else(|| opcua.primary_namespace());
+        let Some(binding) = scope
+            .bindings()
+            .iter()
+            .find(|binding| binding.uri == point_uri)
+        else {
+            anyhow::bail!(
+                "点位 {} 的 namespace {point_uri} 未在连接命名空间中声明",
+                point.id
+            );
+        };
+
+        // 多命名空间时发现键在根层带 `alias#`；单命名空间仍是原 point.id。
+        let qualified_id = if scope.is_multi() {
+            format!("{}#{}", binding.alias, point.id)
+        } else {
+            point.id.clone()
+        };
+        // 发现结果按层级路径命名；找不到路径名时按 NodeId 兜底匹配（兼容自定义 BrowseName），
+        // 兜底必须同时校验命名空间索引，避免跨 ns 的同名 NodeId 误匹配。
         let node_id = discovered_nodes
-            .get(&point.id)
+            .get(&qualified_id)
             .or_else(|| {
-                discovered_nodes
-                    .values()
-                    .find(|node_id| node_id.to_string().ends_with(&format!(";s={}", point.id)))
+                discovered_nodes.values().find(|node_id| {
+                    node_id.namespace_index() == binding.index
+                        && node_id.to_string().ends_with(&format!(";s={}", point.id))
+                })
             })
             .cloned();
         let Some(node_id) = node_id else {
