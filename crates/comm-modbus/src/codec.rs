@@ -6,6 +6,7 @@
 //! |---|---|
 //! | 0x01 / 0x02 | 读线圈 / 读离散输入 |
 //! | 0x03 / 0x04 | 读保持寄存器 / 读输入寄存器 |
+//! | 0x05 / 0x0f | 写单个线圈 / 写多个线圈 |
 //! | 0x06 | 写单个寄存器 |
 //! | 0x10 | 写多个寄存器 |
 //!
@@ -26,11 +27,18 @@ pub const FC_READ_HOLDING: u8 = 0x03;
 pub const FC_READ_INPUT: u8 = 0x04;
 pub const FC_WRITE_SINGLE_REGISTER: u8 = 0x06;
 pub const FC_WRITE_MULTIPLE_REGISTERS: u8 = 0x10;
+pub const FC_WRITE_SINGLE_COIL: u8 = 0x05;
+pub const FC_WRITE_MULTIPLE_COILS: u8 = 0x0f;
 
 /// 一次读取请求的字节上限：寄存器 125 个、线圈 2000 个（协议规定）。
 pub const MAX_READ_REGISTERS: u16 = 125;
 pub const MAX_READ_BITS: u16 = 2000;
 pub const MAX_WRITE_REGISTERS: u16 = 123;
+pub const MAX_WRITE_BITS: u16 = 1968;
+
+/// FC05 的线圈值编码：开 0xFF00、关 0x0000，其他值会被从站当非法数据拒绝。
+const COIL_ON: u16 = 0xff00;
+const COIL_OFF: u16 = 0x0000;
 
 /// 寄存器区类型。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -54,6 +62,11 @@ impl RegisterKind {
     /// 位区（线圈/离散输入）与字区（寄存器）的解析方式完全不同。
     pub fn is_bit(self) -> bool {
         matches!(self, Self::Coil | Self::Discrete)
+    }
+
+    /// 只有线圈与保持寄存器可写；离散输入、输入寄存器是从站侧只读区。
+    pub fn is_writable(self) -> bool {
+        matches!(self, Self::Coil | Self::Holding)
     }
 
     pub fn as_str(self) -> &'static str {
@@ -136,6 +149,50 @@ pub fn encode_write_multiple_registers(
     for value in values {
         pdu.extend_from_slice(&value.to_be_bytes());
     }
+    frame(transaction, unit_id, &pdu)
+}
+
+pub fn encode_write_single_coil(
+    transaction: u16,
+    unit_id: u8,
+    address: u16,
+    value: bool,
+) -> Vec<u8> {
+    let encoded = if value { COIL_ON } else { COIL_OFF };
+    let pdu = [
+        FC_WRITE_SINGLE_COIL,
+        address.to_be_bytes()[0],
+        address.to_be_bytes()[1],
+        encoded.to_be_bytes()[0],
+        encoded.to_be_bytes()[1],
+    ];
+    frame(transaction, unit_id, &pdu)
+}
+
+pub fn encode_write_multiple_coils(
+    transaction: u16,
+    unit_id: u8,
+    address: u16,
+    values: &[bool],
+) -> Vec<u8> {
+    let count = values.len() as u16;
+    let byte_count = values.len().div_ceil(8);
+    let mut pdu = vec![
+        FC_WRITE_MULTIPLE_COILS,
+        address.to_be_bytes()[0],
+        address.to_be_bytes()[1],
+        count.to_be_bytes()[0],
+        count.to_be_bytes()[1],
+        byte_count as u8,
+    ];
+    let mut packed = vec![0u8; byte_count];
+    for (offset, value) in values.iter().enumerate() {
+        if *value {
+            // 与读响应同一约定：字节内最低位是首个地址。
+            packed[offset / 8] |= 1 << (offset % 8);
+        }
+    }
+    pdu.extend_from_slice(&packed);
     frame(transaction, unit_id, &pdu)
 }
 
@@ -252,7 +309,8 @@ fn check_exception(function: u8, pdu: &[u8]) -> Result<()> {
 mod tests {
     use super::{
         ReadResult, RegisterKind, decode_read, decode_write, encode_read,
-        encode_write_multiple_registers, encode_write_single_register, exception_reason,
+        encode_write_multiple_coils, encode_write_multiple_registers, encode_write_single_coil,
+        encode_write_single_register, exception_reason,
     };
 
     /// 构造一个从站响应帧：MBAP + PDU。
@@ -332,5 +390,31 @@ mod tests {
         let frame = response(4, &[0x10, 0, 100, 0, 3]);
         assert!(decode_write(4, 0x10, &frame).is_ok());
         assert!(decode_write(4, 0x06, &frame).is_err());
+    }
+
+    #[test]
+    fn coil_write_frames_encode_on_off_and_packing() {
+        // FC05 的「开」必须是 0xFF00，不能写 0x0001。
+        let bytes = encode_write_single_coil(5, 1, 7, true);
+        assert_eq!(bytes[7], 0x05);
+        assert_eq!(&bytes[8..10], &7u16.to_be_bytes());
+        assert_eq!(&bytes[10..12], &[0xff, 0x00]);
+
+        let off = encode_write_single_coil(6, 1, 7, false);
+        assert_eq!(&off[10..12], &[0x00, 0x00]);
+
+        // FC0F：9 个线圈 → 2 字节；最低位是首个地址。
+        let values = [true, false, true, true, false, false, false, false, true];
+        let bytes = encode_write_multiple_coils(7, 1, 20, &values);
+        assert_eq!(bytes[7], 0x0f);
+        assert_eq!(&bytes[8..10], &20u16.to_be_bytes());
+        assert_eq!(&bytes[10..12], &9u16.to_be_bytes());
+        assert_eq!(bytes[12], 2);
+        assert_eq!(&bytes[13..15], &[0b0000_1101, 0b0000_0001]);
+
+        // 写多线圈的响应：功能码 + 起始地址 + 数量
+        let frame = response(7, &[0x0f, 0, 20, 0, 9]);
+        assert!(decode_write(7, 0x0f, &frame).is_ok());
+        assert!(decode_write(7, 0x05, &frame).is_err());
     }
 }

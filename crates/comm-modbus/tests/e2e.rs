@@ -254,6 +254,111 @@ raw = "u16"
 }
 
 #[test]
+fn client_writes_coils_on_the_slave() {
+    let slave = spawn_fake_slave();
+    let mut client = ModbusClient::new(
+        format!("127.0.0.1:{}", slave.port()),
+        Duration::from_millis(500),
+    );
+
+    client.write_single_coil(1, 7, true).expect("写单线圈");
+    assert!(slave.bit(7));
+    client.write_single_coil(1, 7, false).expect("复位单线圈");
+    assert!(!slave.bit(7));
+
+    client
+        .write_multiple_coils(1, 20, &[true, false, true])
+        .expect("写多线圈");
+    assert!(slave.bit(20));
+    assert!(!slave.bit(21));
+    assert!(slave.bit(22));
+
+    // 写完能按位读回来。
+    match client
+        .read(1, comm_modbus::RegisterKind::Coil, 20, 3)
+        .unwrap()
+    {
+        comm_modbus::ReadResult::Bits(bits) => assert_eq!(bits, vec![true, false, true]),
+        other => panic!("期望位数据，得到 {other:?}"),
+    }
+    assert_eq!(slave.functions(), vec![0x05, 0x05, 0x0f, 0x01]);
+
+    slave.shutdown();
+}
+
+#[test]
+fn ua_style_coil_write_is_forwarded() {
+    let slave = spawn_fake_slave();
+    let points = points_config(&format!(
+        r#"{OBJECT}
+[[points]]
+id = "Running"
+parent = "Process"
+browse_name = "Running"
+display_name = "Running"
+data_type = "boolean"
+access = "read_write"
+[points.modbus]
+register = "coil"
+address = 30
+raw = "bool"
+"#
+    ));
+
+    let mut harness = Harness::start_with_write_back(points, &slave);
+    assert!(
+        wait_until(
+            || harness.store.get("Running").is_ok(),
+            Duration::from_secs(2)
+        ),
+        "采集未建立"
+    );
+
+    harness
+        .store
+        .register_metadata(
+            "Running".into(),
+            PointMetadata {
+                writable: true,
+                min: None,
+                max: None,
+            },
+        )
+        .expect("注册元信息失败");
+    harness
+        .store
+        .write_external("Running", PointValue::Boolean(true))
+        .expect("写入失败");
+    harness
+        .write_back
+        .as_ref()
+        .expect("缺少回写队列")
+        .push(PointWriteRequest {
+            point_id: "Running".into(),
+            value: PointValue::Boolean(true),
+        });
+
+    assert!(
+        wait_until(|| slave.bit(30), Duration::from_secs(2)),
+        "线圈 30 未收到写入"
+    );
+    assert!(slave.functions().contains(&0x05), "单点线圈写应走 FC05");
+
+    // 下一轮采集把线圈状态读回来，证明写入与采集闭环。
+    assert!(
+        wait_until(
+            || harness.store.get("Running").is_ok_and(|state| {
+                state.value == PointValue::Boolean(true) && state.quality == PointQuality::Good
+            }),
+            Duration::from_secs(2),
+        ),
+        "回读值与回写值不一致"
+    );
+
+    harness.stop();
+}
+
+#[test]
 fn reads_coils_as_booleans() {
     let slave = spawn_fake_slave();
     slave.set_bit(7, true);

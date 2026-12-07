@@ -19,6 +19,7 @@ pub struct FakeSlave {
     pub addr: SocketAddr,
     registers: Arc<Mutex<HashMap<u16, u16>>>,
     bits: Arc<Mutex<HashMap<u16, bool>>>,
+    functions: Arc<Mutex<Vec<u8>>>,
     exception: Arc<Mutex<Option<u8>>>,
     stop: Arc<AtomicBool>,
 }
@@ -40,6 +41,20 @@ impl FakeSlave {
         self.bits.lock().unwrap().insert(address, value);
     }
 
+    pub fn bit(&self, address: u16) -> bool {
+        self.bits
+            .lock()
+            .unwrap()
+            .get(&address)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// 从站收到过的功能码序列，用来断言回写到底走了 FC05 还是 FC15。
+    pub fn functions(&self) -> Vec<u8> {
+        self.functions.lock().unwrap().clone()
+    }
+
     /// 让从站对**下一个及之后的所有请求**返回异常码；传 `None` 恢复正常。
     pub fn set_exception(&self, code: Option<u8>) {
         *self.exception.lock().unwrap() = code;
@@ -58,6 +73,7 @@ pub fn spawn_fake_slave() -> FakeSlave {
     let addr = listener.local_addr().unwrap();
     let registers = Arc::new(Mutex::new(HashMap::new()));
     let bits = Arc::new(Mutex::new(HashMap::new()));
+    let functions = Arc::new(Mutex::new(Vec::new()));
     let exception = Arc::new(Mutex::new(None));
     let stop = Arc::new(AtomicBool::new(false));
 
@@ -65,6 +81,7 @@ pub fn spawn_fake_slave() -> FakeSlave {
         addr,
         registers: Arc::clone(&registers),
         bits: Arc::clone(&bits),
+        functions: Arc::clone(&functions),
         exception: Arc::clone(&exception),
         stop: Arc::clone(&stop),
     };
@@ -78,9 +95,12 @@ pub fn spawn_fake_slave() -> FakeSlave {
             let Ok(stream) = stream else { continue };
             let registers = Arc::clone(&registers);
             let bits = Arc::clone(&bits);
+            let functions = Arc::clone(&functions);
             let exception = Arc::clone(&exception);
             let session_stop = Arc::clone(&thread_stop);
-            thread::spawn(move || serve(stream, registers, bits, exception, session_stop));
+            thread::spawn(move || {
+                serve(stream, registers, bits, functions, exception, session_stop)
+            });
         }
     });
 
@@ -91,6 +111,7 @@ fn serve(
     mut stream: TcpStream,
     registers: Arc<Mutex<HashMap<u16, u16>>>,
     bits: Arc<Mutex<HashMap<u16, bool>>>,
+    functions: Arc<Mutex<Vec<u8>>>,
     exception: Arc<Mutex<Option<u8>>>,
     stop: Arc<AtomicBool>,
 ) {
@@ -106,6 +127,7 @@ fn serve(
         let Some((transaction, unit_id, pdu)) = read_request(&mut stream) else {
             return;
         };
+        functions.lock().unwrap().push(pdu[0]);
 
         if let Some(code) = *exception.lock().unwrap() {
             let function = pdu[0];
@@ -119,6 +141,8 @@ fn serve(
             0x03 | 0x04 => read_registers(&pdu, &registers),
             0x06 => write_single_register(&pdu, &registers),
             0x10 => write_multiple_registers(&pdu, &registers),
+            0x05 => write_single_coil(&pdu, &bits),
+            0x0f => write_multiple_coils(&pdu, &bits),
             _ => vec![function | 0x80, 0x01],
         };
         write_response(&mut stream, transaction, unit_id, &response);
@@ -200,5 +224,30 @@ fn write_multiple_registers(pdu: &[u8], registers: &Arc<Mutex<HashMap<u16, u16>>
         map.insert(start + offset, value);
     }
     // 写多寄存器的响应：功能码 + 起始地址 + 数量
+    vec![pdu[0], pdu[1], pdu[2], pdu[3], pdu[4]]
+}
+
+fn write_single_coil(pdu: &[u8], bits: &Arc<Mutex<HashMap<u16, bool>>>) -> Vec<u8> {
+    let address = u16::from_be_bytes([pdu[1], pdu[2]]);
+    let value = u16::from_be_bytes([pdu[3], pdu[4]]);
+    match value {
+        0xff00 => bits.lock().unwrap().insert(address, true),
+        0x0000 => bits.lock().unwrap().insert(address, false),
+        // 协议只接受这两个值；其他值按「非法数据值」回异常。
+        _ => return vec![pdu[0] | 0x80, 0x03],
+    };
+    pdu.to_vec()
+}
+
+fn write_multiple_coils(pdu: &[u8], bits: &Arc<Mutex<HashMap<u16, bool>>>) -> Vec<u8> {
+    let start = u16::from_be_bytes([pdu[1], pdu[2]]);
+    let count = u16::from_be_bytes([pdu[3], pdu[4]]);
+    let mut map = bits.lock().unwrap();
+    for offset in 0..count {
+        let byte = pdu[6 + (offset / 8) as usize];
+        let value = (byte >> (offset % 8)) & 1 == 1;
+        map.insert(start + offset, value);
+    }
+    // 写多线圈的响应：功能码 + 起始地址 + 数量
     vec![pdu[0], pdu[1], pdu[2], pdu[3], pdu[4]]
 }

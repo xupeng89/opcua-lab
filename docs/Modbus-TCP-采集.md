@@ -113,7 +113,7 @@ UA Server（PointDataSource.write）
 comm_core::WriteBackQueue（有界 256，满了丢最旧）
    │ 每轮采集前 drain
    ▼
-comm-modbus（点位 → 绑定 → 寄存器编码 → FC06/FC16）
+comm-modbus（点位 → 绑定 → 寄存器/线圈编码 → FC05/FC06/FC15/FC16）
    ▼
 PLC
 ```
@@ -122,7 +122,8 @@ PLC
 - 只有 `write_external` 成功才入队：权限、量程、类型被拒的写入不会碰到 PLC。
 - 下发顺序是「先写后读」：同轮采集读到的是 PLC 接受后的值，写失败则保留旧值并在日志里记 `回写 <point> 失败`。
 - 编码是 `decode_binding` 的逆变换：`工程值 = 原始值 × scale + offset` 反算，`u16`/`i16`/`u32`/`i32`/`f32` 按 `word_order` 拆分；1 个字走 FC06，2 个字走 FC16。
-- 回写目标必须位于 holding 寄存器区：coil 需要 FC05/FC15（未实现），discrete/input 是只读区，都会记错误并丢弃该次写入。
+- 线圈点位只接受布尔写入：单条走 FC05；同一轮里同从站、地址连续的多条合并成一次 FC15（最多 1968 位），地址断档或类型不符的那条留给下一轮按单条处理并记错误。
+- discrete/input 是只读区，写入会记错误并丢弃该次请求。
 - 不做量程裁剪：UA 侧的 `limits` 在 `PointStore` 已经拦过；Modbus 配置侧没有额外 min/max，越界值会原样下发。
 
 ## 测试
@@ -134,7 +135,9 @@ PLC
 - 异常码（0x02 非法数据地址）→ 质量降 `Bad`、值不变；异常解除后回到 `Good`
 - 从站彻底消失 → 仍降 `Bad` 且采集线程不退出
 - 客户端写单寄存器 / 写多寄存器并读回校验
+- 客户端写单线圈 / 写多线圈（FC05、FC0F 报文与位序）并读回校验
 - UA 风格写入 → 回写队列 → 从站寄存器变化 → 下一轮采集读回（`ua_style_write_is_forwarded_to_the_slave`）
+- UA 风格布尔写入 → 线圈 FC05 → 下一轮采集读回（`ua_style_coil_write_is_forwarded`）
 
 ```sh
 cargo test -p comm-modbus
@@ -142,7 +145,7 @@ cargo test -p comm-modbus
 
 ## 已知边界
 
-- **写回只覆盖 holding 寄存器**：FC05/FC15 写线圈未实现，线圈点位写入会被拒绝并记日志。
 - **不支持 Modbus 串口（RTU）**、不支持 FC23（读写复合）。
+- **写多个线圈只在同一轮回写队列里合并**：跨轮写入各走一次 FC05，不做攒批。
 - **单从站单连接**：一条连接对应一个 `unit_id` 缺省值；多点位可用 `[points.modbus].unit_id` 覆盖，但同一 TCP 连接上串行请求，不并发。
 - **写回不做 Modbus 侧量程裁剪**：UA 的 `limits` 已在 `PointStore` 拦截，但 Modbus 绑定没有独立 min/max；需要时依赖 PLC 自身限幅。

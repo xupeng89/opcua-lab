@@ -15,7 +15,7 @@ use comm_config::{ModbusRawType, PointDataType, WordOrder};
 use comm_core::source::{
     PointUpdateSink, PointValueSource, PointValueUpdate, SourceRuntimeContext,
 };
-use comm_core::{PointQuality, PointValue};
+use comm_core::{PointQuality, PointValue, PointWriteRequest};
 use std::{collections::HashMap, thread, time::Duration};
 
 /// Modbus 采集数据源。
@@ -145,8 +145,8 @@ impl PointValueSource for ModbusSource {
 
 /// 把 UA 侧已落库的写入下发到从站。
 ///
-/// 只处理 holding 寄存器：线圈写协议上要 FC05/FC15（当前 codec 未实现），
-/// discrete/input 是只读区，遇到都记一条错误并丢弃，不静默改写别的点位。
+/// coil 用 FC05，连续地址的多条线圈写合并成 FC15；holding 用 FC06/FC16。
+/// discrete/input 是从站侧只读区，遇到记一条错误并丢弃，不静默改写别的点位。
 fn apply_writes(
     client: &mut ModbusClient,
     context: &SourceRuntimeContext,
@@ -157,55 +157,143 @@ fn apply_writes(
         return;
     };
 
-    for request in queue.drain() {
+    let requests = queue.drain();
+    let mut index = 0;
+    while index < requests.len() {
         if context.is_shutdown() {
             return;
         }
+        let request = &requests[index];
         let Some(binding) = bindings.get(&request.point_id) else {
             comm_core::log_err!(
                 "[{source_name}] 回写失败: 点位 {} 没有 Modbus 绑定",
                 request.point_id
             );
+            index += 1;
             continue;
         };
-        if binding.kind != crate::codec::RegisterKind::Holding {
+        if !binding.kind.is_writable() {
             comm_core::log_err!(
-                "[{source_name}] 回写失败: {} 位于 {} 区，只支持 holding 寄存器",
+                "[{source_name}] 回写失败: {} 位于 {} 区，只有 coil / holding 可写",
                 binding.point_id,
                 binding.kind.as_str()
             );
+            index += 1;
             continue;
         }
-        // 同一个从站地址可能被多个点位映射；写入按绑定地址走，读回由下一轮采集校验。
-        let words = match encode_binding(binding, &request.value) {
-            Ok(words) => words,
+
+        if binding.kind == crate::codec::RegisterKind::Holding {
+            // 同一个从站地址可能被多个点位映射；写入按绑定地址走，读回由下一轮采集校验。
+            let words = match encode_binding(binding, &request.value) {
+                Ok(words) => words,
+                Err(error) => {
+                    comm_core::log_err!(
+                        "[{source_name}] 回写编码失败 {}: {error:#}",
+                        binding.point_id
+                    );
+                    index += 1;
+                    continue;
+                }
+            };
+            let result = if words.len() == 1 {
+                client.write_single_register(binding.unit_id, binding.address, words[0])
+            } else {
+                client.write_multiple_registers(binding.unit_id, binding.address, &words)
+            };
+            match result {
+                Ok(()) => comm_core::log_out!(
+                    "[{source_name}] 回写 {} = {:?} → {} 地址 {}（{} 个字）",
+                    binding.point_id,
+                    request.value,
+                    binding.kind.as_str(),
+                    binding.address,
+                    words.len()
+                ),
+                Err(error) => {
+                    comm_core::log_err!("[{source_name}] 回写 {} 失败: {error:#}", binding.point_id)
+                }
+            }
+            index += 1;
+            continue;
+        }
+
+        // 线圈区：先编码首条，再看后面是否有同从站、地址连续的线圈写。
+        let first = match encode_coil(binding, &request.value) {
+            Ok(value) => value,
             Err(error) => {
                 comm_core::log_err!(
                     "[{source_name}] 回写编码失败 {}: {error:#}",
                     binding.point_id
                 );
+                index += 1;
                 continue;
             }
         };
-        let result = if words.len() == 1 {
-            client.write_single_register(binding.unit_id, binding.address, words[0])
+        let (values, next) = coil_run(&requests, bindings, index, first);
+        // 首条编码失败时不进入这里；合并后仍可能只有 1 条，退回 FC05。
+        let single = values.len() == 1;
+        let result = if single {
+            client.write_single_coil(binding.unit_id, binding.address, values[0])
         } else {
-            client.write_multiple_registers(binding.unit_id, binding.address, &words)
+            client.write_multiple_coils(binding.unit_id, binding.address, &values)
         };
         match result {
-            Ok(()) => comm_core::log_out!(
-                "[{source_name}] 回写 {} = {:?} → {} 地址 {}（{} 个字）",
-                binding.point_id,
-                request.value,
-                binding.kind.as_str(),
-                binding.address,
-                words.len()
-            ),
+            Ok(()) => {
+                for (offset, written) in requests[index..next].iter().enumerate() {
+                    comm_core::log_out!(
+                        "[{source_name}] 回写 {} = {:?} → coil 地址 {}（{}）",
+                        written.point_id,
+                        written.value,
+                        binding.address + offset as u16,
+                        if single { "FC05" } else { "FC15" }
+                    );
+                }
+            }
             Err(error) => {
-                comm_core::log_err!("[{source_name}] 回写 {} 失败: {error:#}", binding.point_id)
+                for written in &requests[index..next] {
+                    comm_core::log_err!(
+                        "[{source_name}] 回写 {} 失败: {error:#}",
+                        written.point_id
+                    );
+                }
             }
         }
+        index = next;
     }
+}
+
+/// 从 `start` 起把同从站、地址连续且可编码的线圈写收成一组。
+///
+/// 返回（位值, 结束下标）。遇到地址不连续、跨从站或编码失败就停在该条之前，
+/// 由外层循环按单条处理并记录具体错误——这里不吞掉后一条。
+fn coil_run(
+    requests: &[PointWriteRequest],
+    bindings: &HashMap<String, PointBinding>,
+    start: usize,
+    first: bool,
+) -> (Vec<bool>, usize) {
+    let binding = &bindings[&requests[start].point_id];
+    let mut values = vec![first];
+    let mut next = start + 1;
+    while next < requests.len() {
+        let candidate = &requests[next];
+        let Some(candidate_binding) = bindings.get(&candidate.point_id) else {
+            break;
+        };
+        let consecutive = candidate_binding.kind == crate::codec::RegisterKind::Coil
+            && candidate_binding.unit_id == binding.unit_id
+            && u32::from(candidate_binding.address)
+                == u32::from(binding.address) + values.len() as u32;
+        if !consecutive || values.len() as u16 >= crate::codec::MAX_WRITE_BITS {
+            break;
+        }
+        let Ok(value) = encode_coil(candidate_binding, &candidate.value) else {
+            break;
+        };
+        values.push(value);
+        next += 1;
+    }
+    (values, next)
 }
 
 /// 工程值 → 寄存器原始字（`decode_binding` 的逆变换）。
@@ -237,6 +325,19 @@ fn encode_binding(binding: &PointBinding, value: &PointValue) -> Result<Vec<u16>
         ModbusRawType::Bool => bail!("{} 用 bool 编码却落在寄存器区", binding.point_id),
     };
     Ok(words)
+}
+
+/// 线圈点位只接受布尔写入；数值点位写线圈容易把「0.0/1.0」误当开关，直接拒绝。
+fn encode_coil(binding: &PointBinding, value: &PointValue) -> Result<bool> {
+    match (binding.data_type, value) {
+        (PointDataType::Boolean, PointValue::Boolean(flag)) => Ok(*flag),
+        _ => bail!(
+            "{} 的写入类型 {:?} 与线圈点位类型 {:?} 不匹配",
+            binding.point_id,
+            value,
+            binding.data_type
+        ),
+    }
 }
 
 /// 32 位值拆成两个寄存器，顺序与 `combine_32` 相反。
@@ -405,11 +506,12 @@ fn combine_32(words: &[u16], order: WordOrder) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{BlockValues, combine_32, decode_binding, encode_binding, split_32};
+    use super::{BlockValues, coil_run, combine_32, decode_binding, encode_binding, split_32};
     use crate::codec::RegisterKind;
     use crate::config::PointBinding;
     use comm_config::{ModbusRawType, PointDataType, WordOrder};
-    use comm_core::PointValue;
+    use comm_core::{PointValue, PointWriteRequest};
+    use std::collections::HashMap;
 
     fn binding(raw: ModbusRawType, data_type: PointDataType, order: WordOrder) -> PointBinding {
         PointBinding {
@@ -423,6 +525,46 @@ mod tests {
             offset: 0.0,
             data_type,
         }
+    }
+
+    fn coil_binding(id: &str, address: u16) -> PointBinding {
+        PointBinding {
+            point_id: id.into(),
+            unit_id: 1,
+            kind: RegisterKind::Coil,
+            address,
+            raw: ModbusRawType::Bool,
+            word_order: WordOrder::Big,
+            scale: 1.0,
+            offset: 0.0,
+            data_type: PointDataType::Boolean,
+        }
+    }
+
+    fn write(id: &str, value: bool) -> PointWriteRequest {
+        PointWriteRequest {
+            point_id: id.into(),
+            value: PointValue::Boolean(value),
+        }
+    }
+
+    #[test]
+    fn coil_run_stops_at_gaps_and_type_errors() {
+        let mut bindings = HashMap::new();
+        for (id, address) in [("A", 10), ("B", 11), ("C", 13)] {
+            bindings.insert(id.to_string(), coil_binding(id, address));
+        }
+        let requests = vec![write("A", true), write("B", false), write("C", true)];
+
+        let (values, end) = coil_run(&requests, &bindings, 0, true);
+        assert_eq!(values, vec![true, false], "A/B 连续，合并成一次 FC15");
+        assert_eq!(end, 2, "C 与 B 不连续，留给下一条单写");
+
+        // 后续条目类型不对时不并入，也不吞掉，交回外层逐条报错。
+        bindings.get_mut("B").unwrap().data_type = PointDataType::Int32;
+        let (values, end) = coil_run(&requests, &bindings, 0, true);
+        assert_eq!(values, vec![true]);
+        assert_eq!(end, 1);
     }
 
     #[test]

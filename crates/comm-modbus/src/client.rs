@@ -132,6 +132,36 @@ impl ModbusClient {
         codec::decode_write(transaction, codec::FC_WRITE_MULTIPLE_REGISTERS, &response)
     }
 
+    pub fn write_single_coil(&mut self, unit_id: u8, address: u16, value: bool) -> Result<()> {
+        let transaction = self.next_transaction();
+        let frame = codec::encode_write_single_coil(transaction, unit_id, address, value);
+        let response = self
+            .send_frame(unit_id, frame)
+            .with_context(|| format!("写线圈 @{address} 失败"))?;
+        codec::decode_write(transaction, codec::FC_WRITE_SINGLE_COIL, &response)
+    }
+
+    pub fn write_multiple_coils(
+        &mut self,
+        unit_id: u8,
+        address: u16,
+        values: &[bool],
+    ) -> Result<()> {
+        if values.is_empty() || values.len() as u16 > codec::MAX_WRITE_BITS {
+            bail!(
+                "写线圈数量必须在 1..={}（现为 {}）",
+                codec::MAX_WRITE_BITS,
+                values.len()
+            );
+        }
+        let transaction = self.next_transaction();
+        let frame = codec::encode_write_multiple_coils(transaction, unit_id, address, values);
+        let response = self
+            .send_frame(unit_id, frame)
+            .with_context(|| format!("写线圈 @{address} 数量 {} 失败", values.len()))?;
+        codec::decode_write(transaction, codec::FC_WRITE_MULTIPLE_COILS, &response)
+    }
+
     fn send_frame(&mut self, unit_id: u8, frame: Vec<u8>) -> Result<Vec<u8>> {
         let result = (|| -> Result<Vec<u8>> {
             let stream = self.ensure_connected()?;
