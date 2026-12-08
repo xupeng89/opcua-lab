@@ -284,6 +284,7 @@ pub fn prepare_secure_config(
             private_key: Some(client_key.clone()),
             trust_list: Some(trust.clone()),
             crl_list: None,
+            rejected_dir: None,
             accept_all: false,
             allow_none_sessions: false,
             username: Some((*username).into()),

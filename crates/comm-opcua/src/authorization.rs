@@ -27,6 +27,7 @@ use open62541_sys::{
     UA_Server, UA_ServerConfig, UA_String, UA_UsernamePasswordLogin,
 };
 
+use crate::rejected::{RejectedStore, wrap_certificate_group};
 use crate::security::{ADMIN_ROLE, SecuritySettings, UserAccount};
 
 const READ_BIT: u8 = 0x01;
@@ -416,6 +417,8 @@ unsafe impl AccessControl for RoleBasedAccessControl {
 pub(crate) struct ServerAccessControl {
     authorization: Option<RoleBasedAccessControl>,
     trust_list: Option<ua::TrustListDataType>,
+    /// 校验失败时把对端证书写进 rejected 目录；未配置时保持原行为。
+    rejected: Option<Arc<RejectedStore>>,
     /// 安全模式下限制 None 通道只能执行发现服务。
     none_discovery_only: bool,
 }
@@ -424,11 +427,13 @@ impl ServerAccessControl {
     pub(crate) fn new(
         authorization: Option<RoleBasedAccessControl>,
         trust_list: Option<ua::TrustListDataType>,
+        rejected: Option<Arc<RejectedStore>>,
         none_discovery_only: bool,
     ) -> Self {
         Self {
             authorization,
             trust_list,
+            rejected,
             none_discovery_only,
         }
     }
@@ -451,6 +456,27 @@ unsafe impl AccessControl for ServerAccessControl {
 
         if let Some(trust_list) = &self.trust_list {
             unsafe { install_trust_list(config, trust_list)? };
+
+            // 信任列表安装完再包一层校验：失败时把对端证书落到 rejected 目录。
+            if let Some(rejected) = &self.rejected {
+                unsafe {
+                    wrap_certificate_group(
+                        &raw mut config.secureChannelPKI,
+                        Arc::clone(rejected),
+                        "secure-channel",
+                    );
+                    wrap_certificate_group(
+                        &raw mut config.sessionPKI,
+                        Arc::clone(rejected),
+                        "user-token",
+                    );
+                }
+                comm_core::log_out!(
+                    "[CertRejected] 已启用不受信证书落盘 dir={} max={}",
+                    rejected.dir().display(),
+                    rejected.max_files()
+                );
+            }
         }
 
         Ok(sentinel)

@@ -39,7 +39,7 @@ openssl req -new -newkey rsa:2048 -nodes \
   -subj "/C=CN/O=DTSP/CN=server"
 
 cat > "$ext" <<'EOF'
-subjectAltName = DNS:localhost,IP:127.0.0.1,URI:urn:open62541.unconfigured.application,URI:urn:dtsp:opcua:server
+subjectAltName = DNS:localhost,IP:0.0.0.0,URI:urn:open62541.unconfigured.application,URI:urn:dtsp:opcua:server
 basicConstraints = critical,CA:FALSE
 keyUsage = critical,digitalSignature,nonRepudiation,keyEncipherment,dataEncipherment
 extendedKeyUsage = serverAuth,clientAuth

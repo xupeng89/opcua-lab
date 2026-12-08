@@ -162,7 +162,7 @@ sequenceDiagram
     C->>S: 双向信任后 SecureChannel 建立成功
 ```
 
-**一个常见误解要澄清**：UA 标准里的 PKI 目录布局（`certs/`、`private/`、`rejected/`、`crl/`）是**部分商用栈的实现方式**，不是协议强制。`rejected/` 靠协议栈自动把对端证书落盘、再由运维手工挪进 `certs/` 的那套流程，**本工程没有实现**。
+**一个常见误解要澄清**：UA 标准里的 PKI 目录布局（`certs/`、`private/`、`rejected/`、`crl/`）是**部分商用栈的实现方式**，不是协议强制。`rejected/` 那套“协议栈自动落盘、运维手工挪进信任目录”的流程，本工程**默认不启用，但已支持**：在服务端 `[connections.opcua.security]` 里配置 `rejected_dir` 即可，校验失败时按 `CN[指纹].der` 落盘，详见 `docs/安全配置与多实例.md` 第 6 条。
 
 **本工程的实际证书布局**
 

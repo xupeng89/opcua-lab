@@ -98,6 +98,8 @@ pub struct SecuritySettings {
     pub trust_list: Option<PathBuf>,
     /// 服务端信任的客户端证书吊销列表目录（DER CRL）；客户端不使用。
     pub crl_list: Option<PathBuf>,
+    /// 服务端：不受信对端证书落盘目录（rejected）；客户端不使用。
+    pub rejected_dir: Option<PathBuf>,
     pub accept_all: bool,
     /// 仅服务端生效：安全模式下允许 None 通道建立会话（调试用）。
     /// 默认 false 时 None 通道只能执行 GetEndpoints/FindServers 等发现服务。
@@ -118,6 +120,7 @@ impl Default for SecuritySettings {
             private_key: None,
             trust_list: None,
             crl_list: None,
+            rejected_dir: None,
             accept_all: false,
             allow_none_sessions: false,
             username: None,
@@ -208,6 +211,7 @@ impl SecuritySettings {
             private_key: security.private_key.map(PathBuf::from),
             trust_list: security.trust_list.map(PathBuf::from),
             crl_list: security.crl_list.map(PathBuf::from),
+            rejected_dir: security.rejected_dir.map(PathBuf::from),
             accept_all: security.accept_all,
             allow_none_sessions: security.allow_none_sessions,
             username: security.username,
@@ -233,6 +237,20 @@ impl SecuritySettings {
             !self.is_secure() || self.has_credentials(),
             "启用安全策略时必须配置 security.users（至少一个用户）；否则匿名客户端会获得全权限"
         );
+
+        if let Some(rejected) = &self.rejected_dir {
+            anyhow::ensure!(
+                self.trust_list.is_some(),
+                "配置 security.rejected_dir 时必须同时配置 security.trust_list，否则没有校验失败可记录"
+            );
+            if let Some(trust_list) = &self.trust_list {
+                anyhow::ensure!(
+                    !rejected.starts_with(trust_list),
+                    "security.rejected_dir 不能位于 security.trust_list 内（{}）：写入会触发信任列表热重载循环",
+                    trust_list.display()
+                );
+            }
+        }
 
         Ok(())
     }

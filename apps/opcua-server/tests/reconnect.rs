@@ -650,6 +650,7 @@ fn prepare_secure_config(
             private_key: Some(client_key.clone()),
             trust_list: Some(trust.clone()),
             crl_list: None,
+            rejected_dir: None,
             accept_all: false,
             allow_none_sessions: false,
             username: Some((*username).into()),
@@ -1488,6 +1489,7 @@ async fn crl_revoked_client_is_rejected() -> Result<()> {
         private_key: Some(ca.client_key.clone()),
         trust_list: Some(client_trust),
         crl_list: None,
+        rejected_dir: None,
         accept_all: false,
         allow_none_sessions: false,
         username: Some("operator".into()),
@@ -1519,6 +1521,138 @@ async fn crl_revoked_client_is_rejected() -> Result<()> {
     let _ = server.kill();
     let _ = server.wait();
     Ok(())
+}
+
+/// 不受信客户端证书被拒后，DER 会以 `CN[指纹].der` 落进 `security.rejected_dir`；
+/// 把该 CA 移入信任目录并热重载后即可连上，且不再产生新的 rejected 文件。
+#[tokio::test]
+async fn untrusted_client_certificate_lands_in_rejected_dir() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let dir = temp_dir(port);
+    let pki = dir.join("pki");
+    std::fs::create_dir_all(&pki)?;
+
+    // 两条互不相干的 CA：客户端证书由 client CA 签发，服务端只信任 server CA。
+    let client_ca = CaPki::create(
+        &dir.join("ca-client"),
+        &dir.join("trust-client"),
+        &dir.join("crl-client"),
+    )?;
+    let _server_ca = CaPki::create(
+        &dir.join("ca-server"),
+        &dir.join("trust-server"),
+        &dir.join("crl-server"),
+    )?;
+
+    let (server_certificate, server_key) =
+        make_certificate(&pki, "server", "urn:dtsp:opcua:server")?;
+    std::fs::copy(
+        &server_certificate,
+        dir.join("trust-client").join("server.der"),
+    )?;
+
+    let rejected_dir = dir.join("rejected");
+    let security_section = format!(
+        "\n[connections.opcua.security]\ncertificate = \"{}\"\nprivate_key = \"{}\"\ntrust_list = \"{}\"\nrejected_dir = \"{}\"\n\n[[connections.opcua.security.users]]\nusername = \"operator\"\npassword = \"secret\"\nrole = \"admin\"\n",
+        server_certificate.display(),
+        server_key.display(),
+        dir.join("trust-server").display(),
+        rejected_dir.display()
+    );
+    let config = TempConfig::write(
+        port,
+        &server_config(port, "Basic256Sha256", "SignAndEncrypt", &security_section),
+        DEFAULT_POINTS,
+    )?;
+
+    let security = SecuritySettings {
+        policy: SecurityPolicy::Basic256Sha256,
+        mode: SecurityMode::SignAndEncrypt,
+        application_uri: "urn:dtsp:opcua:client".into(),
+        certificate: Some(client_ca.client_certificate.clone()),
+        private_key: Some(client_ca.client_key.clone()),
+        trust_list: Some(dir.join("trust-client")),
+        crl_list: None,
+        rejected_dir: None,
+        accept_all: false,
+        allow_none_sessions: false,
+        username: Some("operator".into()),
+        password: Some("secret".into()),
+        users: Vec::new(),
+    };
+
+    let mut server = spawn_server(&config.0)?;
+    wait_listening(port).await?;
+
+    // 1. 客户端证书不在信任列表：握手被拒，证书落进 rejected 目录。
+    let result = timeout(
+        Duration::from_secs(10),
+        connect_checked(&endpoint, PROBE_TIMEOUT, &security),
+    )
+    .await;
+    assert!(
+        matches!(result, Ok(Err(_))),
+        "不受信的客户端证书应被拒绝，实际: {result:?}"
+    );
+
+    let expected = std::fs::read(&client_ca.client_certificate)?;
+    let rejected = wait_rejected_certificate(&rejected_dir, &expected).await?;
+    assert!(
+        rejected
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.contains("[") && name.ends_with(".der")),
+        "rejected 文件名应为 CN[指纹].der: {}",
+        rejected.display()
+    );
+
+    // 2. 把客户端 CA 移进信任目录，热重载后连接成功，且不再新增 rejected 文件。
+    std::fs::copy(
+        dir.join("trust-client").join("ca.der"),
+        dir.join("trust-server").join("client-ca.der"),
+    )?;
+    let client = wait_connectable(&endpoint, &security).await?;
+    assert!(probe_read(&client).await, "信任后应能正常读取");
+    disconnect(client).await;
+
+    let count = std::fs::read_dir(&rejected_dir)?.count();
+    assert_eq!(count, 1, "信任后不应再产生新的 rejected 文件");
+
+    let _ = server.kill();
+    let _ = server.wait();
+    Ok(())
+}
+
+/// 等服务端端口可连接（业务连接可能仍被证书拒绝）。
+async fn wait_listening(port: u16) -> Result<()> {
+    let deadline = Instant::now() + WAIT_TIMEOUT;
+    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+        if Instant::now() >= deadline {
+            bail!("服务端未在 {}s 内监听端口 {port}", WAIT_TIMEOUT.as_secs());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Ok(())
+}
+
+/// 轮询 rejected 目录，等到与客户端证书逐字节相同的 DER 出现。
+async fn wait_rejected_certificate(dir: &Path, expected: &[u8]) -> Result<PathBuf> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() && std::fs::read(&path).is_ok_and(|bytes| bytes == expected) {
+                    return Ok(path);
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            bail!("rejected 目录 {} 中未出现客户端证书", dir.display());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// 浏览级授权：无读权限的点位不能被直接 Browse，也不能读取 BrowseName 属性。

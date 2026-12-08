@@ -531,6 +531,9 @@ pub struct SecurityConfig {
     pub trust_list: Option<String>,
     /// 服务端使用的证书吊销列表目录（DER CRL）；配置后未覆盖的签发者会被拒绝。
     pub crl_list: Option<String>,
+    /// 服务端：不受信对端证书的落盘目录（rejected）。缺省不落盘。
+    /// 校验失败时按 `CN[指纹].der` 写入，运维核对后人工移入 trust_list。
+    pub rejected_dir: Option<String>,
     /// 跳过证书校验（仅实验环境）。
     pub accept_all: bool,
     /// 用户名；与 password 同时配置才启用，角色固定为 admin（全部权限）。

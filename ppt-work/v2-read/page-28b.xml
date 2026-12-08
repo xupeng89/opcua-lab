@@ -1,0 +1,101 @@
+<slide id="pkC">
+  <style>
+    <fill id="fk2">
+      <fillColor color="rgba(255, 255, 255, 1)"/>
+    </fill>
+  </style>
+  <data>
+    <shape width="500" height="12" topLeftX="60" topLeftY="41" type="text" id="dB1">
+      <content fontSize="12" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" bold="false" italic="false" underline="false" strikethrough="false" textAlign="left" autoFit="shape-auto-fit" defaultTabSize="72">
+        <p textAlign="left" marginRight="0" defaultTabSize="72"><span color="rgba(71, 85, 101, 1)" fontSize="12" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">opcua-lab 工程实现 · 03</span></p>
+      </content>
+    </shape>
+    <shape width="840" height="40" topLeftX="60" topLeftY="66" type="text" id="dB2">
+      <content fontSize="25" fontFamily="思源黑体" color="rgba(0, 28, 84, 1)" bold="true" italic="false" underline="false" strikethrough="false" textAlign="left" autoFit="shape-auto-fit" defaultTabSize="72">
+        <p textAlign="left" marginRight="0" defaultTabSize="72"><strong><span color="rgba(0, 28, 84, 1)" fontSize="25" fontFamily="思源黑体" bold="true" italic="false" strikethrough="false" underline="false">加一个测点：points.toml 里改四件事</span></strong></p>
+      </content>
+    </shape>
+    <shape width="840" height="22" topLeftX="60" topLeftY="107" type="text" id="dB3">
+      <content fontSize="14" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" bold="false" italic="false" underline="false" strikethrough="false" textAlign="left" autoFit="shape-auto-fit" defaultTabSize="72">
+        <p textAlign="left" marginRight="0" defaultTabSize="72"><span color="rgba(71, 85, 101, 1)" fontSize="14" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">新增点位不改代码：加这一段配置，保存，UaExpert 刷新就能看到。</span></p>
+      </content>
+    </shape>
+    <line id="dB4" startX="60" startY="133" endX="900" endY="133" type="line">
+      <border color="rgba(212, 229, 247, 1)" width="1" lineCap="square" lineJoin="miter" miterLimit="10"/>
+      <startArrow widthScale="med" heightScale="med"/>
+      <endArrow widthScale="med" heightScale="med"/>
+    </line>
+    <shape width="470" height="308" topLeftX="60" topLeftY="148" type="round-rect" id="dB5" presetHandlers="4">
+      <fill><fillColor color="rgba(246, 249, 253, 1)"/></fill>
+      <content paddingTop="0" paddingBottom="0" paddingLeft="0" paddingRight="0" fontSize="14" fontFamily="思源黑体">
+        <p textAlign="center"/>
+      </content>
+    </shape>
+    <shape width="4" height="308" topLeftX="60" topLeftY="148" type="round-rect" id="dB6" presetHandlers="2">
+      <fill><fillColor color="rgba(0, 112, 186, 1)"/></fill>
+      <content paddingTop="0" paddingBottom="0" paddingLeft="0" paddingRight="0" fontSize="14" fontFamily="思源黑体">
+        <p textAlign="center"/>
+      </content>
+    </shape>
+    <shape width="430" height="22" topLeftX="78" topLeftY="158" type="text" id="dB7">
+      <content fontSize="14" fontFamily="Roboto Mono" color="rgba(0, 112, 186, 1)" bold="false" italic="false" underline="false" strikethrough="false" textAlign="left" autoFit="shape-auto-fit" wrap="false" defaultTabSize="72">
+        <p textAlign="left" marginRight="0" defaultTabSize="72"><span color="rgba(0, 112, 186, 1)" fontSize="14" fontFamily="Roboto Mono" bold="false" italic="false" strikethrough="false" underline="false">config/points.toml</span></p>
+      </content>
+    </shape>
+    <shape width="430" height="262" topLeftX="78" topLeftY="186" type="text" id="dB8">
+      <content fontSize="14" fontFamily="Roboto Mono" color="rgba(31, 35, 41, 1)" bold="false" italic="false" underline="false" strikethrough="false" textAlign="left" autoFit="shape-auto-fit" wrap="false" defaultTabSize="72"><p textAlign="left" marginRight="0" lineSpacing="multiple:1.18" defaultTabSize="72"><span color="rgba(0, 48, 135, 1)" fontSize="14" fontFamily="Roboto Mono" bold="true" italic="false" strikethrough="false" underline="false">[[points]]</span></p><p textAlign="left" marginRight="0" lineSpacing="multiple:1.18" defaultTabSize="72"><span color="rgba(31, 35, 41, 1)" fontSize="14" fontFamily="Roboto Mono" bold="false" italic="false" strikethrough="false" underline="false">id = &quot;Temperature&quot;</span>&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;<span color="rgba(120, 130, 145, 1)" fontSize="14" fontFamily="Roboto Mono" bold="false" italic="false" strikethrough="false" underline="false"># 唯一标识</span></p><p textAlign="left" marginRight="0" lineSpacing="multiple:1.18" defaultTabSize="72"><span color="rgba(31, 35, 41, 1)" fontSize="14" fontFamily="Roboto Mono" bold="false" italic="false" strikethrough="false" underline="false">parent = &quot;Process&quot;</span>&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;<span color="rgba(120, 130, 145, 1)" fontSize="14" fontFamily="Roboto Mono" bold="false" italic="false" strikethrough="false" underline="false"># 挂在哪一层</span></p><p textAlign="left" marginRight="0" lineSpacing="multiple:1.18" defaultTabSize="72"><span color="rgba(31, 35, 41, 1)" fontSize="14" fontFamily="Roboto Mono" bold="false" italic="false" strikethrough="false" underline="false">data_type = &quot;double&quot;</span>&#160;&#160;&#160;&#160;&#160;&#160;<span color="rgba(120, 130, 145, 1)" fontSize="14" fontFamily="Roboto Mono" bold="false" italic="false" strikethrough="false" underline="false"># 值类型</span></p><p textAlign="left" marginRight="0" lineSpacing="multiple:1.18" defaultTabSize="72"><span color="rgba(31, 35, 41, 1)" fontSize="14" fontFamily="Roboto Mono" bold="false" italic="false" strikethrough="false" underline="false">initial_value = 25.0</span>&#160;&#160;&#160;&#160;&#160;&#160;<span color="rgba(120, 130, 145, 1)" fontSize="14" fontFamily="Roboto Mono" bold="false" italic="false" strikethrough="false" underline="false"># 初值</span></p><p textAlign="left" marginRight="0" lineSpacing="multiple:1.18" defaultTabSize="72"><span color="rgba(31, 35, 41, 1)" fontSize="14" fontFamily="Roboto Mono" bold="false" italic="false" strikethrough="false" underline="false">access = &quot;read_write&quot;</span>&#160;&#160;&#160;&#160;&#160;<span color="rgba(120, 130, 145, 1)" fontSize="14" fontFamily="Roboto Mono" bold="false" italic="false" strikethrough="false" underline="false"># 可读可写</span></p><p textAlign="left" marginRight="0" lineSpacing="multiple:1.18" defaultTabSize="72"><span color="rgba(31, 35, 41, 1)" fontSize="14" fontFamily="Roboto Mono" bold="false" italic="false" strikethrough="false" underline="false">write_roles = [&quot;operator&quot;]</span><span color="rgba(120, 130, 145, 1)" fontSize="14" fontFamily="Roboto Mono" bold="false" italic="false" strikethrough="false" underline="false"># 谁能写</span></p><p textAlign="left" marginRight="0" lineSpacing="multiple:1.18" defaultTabSize="72"><span color="rgba(0, 48, 135, 1)" fontSize="14" fontFamily="Roboto Mono" bold="true" italic="false" strikethrough="false" underline="false">[points.simulation]</span></p><p textAlign="left" marginRight="0" lineSpacing="multiple:1.18" defaultTabSize="72"><span color="rgba(31, 35, 41, 1)" fontSize="14" fontFamily="Roboto Mono" bold="false" italic="false" strikethrough="false" underline="false">enabled = true</span>&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;<span color="rgba(120, 130, 145, 1)" fontSize="14" fontFamily="Roboto Mono" bold="false" italic="false" strikethrough="false" underline="false"># 打开才自动变</span></p><p textAlign="left" marginRight="0" lineSpacing="multiple:1.18" defaultTabSize="72"><span color="rgba(31, 35, 41, 1)" fontSize="14" fontFamily="Roboto Mono" bold="false" italic="false" strikethrough="false" underline="false">interval_ms = 1000</span>&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;<span color="rgba(120, 130, 145, 1)" fontSize="14" fontFamily="Roboto Mono" bold="false" italic="false" strikethrough="false" underline="false"># 每秒一次</span></p><p textAlign="left" marginRight="0" lineSpacing="multiple:1.18" defaultTabSize="72"><span color="rgba(31, 35, 41, 1)" fontSize="14" fontFamily="Roboto Mono" bold="false" italic="false" strikethrough="false" underline="false">step = 0.5</span>&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;<span color="rgba(120, 130, 145, 1)" fontSize="14" fontFamily="Roboto Mono" bold="false" italic="false" strikethrough="false" underline="false"># 每次加多少</span></p><p textAlign="left" marginRight="0" lineSpacing="multiple:1.18" defaultTabSize="72"><span color="rgba(31, 35, 41, 1)" fontSize="14" fontFamily="Roboto Mono" bold="false" italic="false" strikethrough="false" underline="false">min = 25.0</span>&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;<span color="rgba(120, 130, 145, 1)" fontSize="14" fontFamily="Roboto Mono" bold="false" italic="false" strikethrough="false" underline="false"># 回绕下限</span></p><p textAlign="left" marginRight="0" lineSpacing="multiple:1.18" defaultTabSize="72"><span color="rgba(31, 35, 41, 1)" fontSize="14" fontFamily="Roboto Mono" bold="false" italic="false" strikethrough="false" underline="false">max = 40.0</span>&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;<span color="rgba(120, 130, 145, 1)" fontSize="14" fontFamily="Roboto Mono" bold="false" italic="false" strikethrough="false" underline="false"># 回绕上限</span></p></content>
+    </shape>
+    <shape width="340" height="26" topLeftX="560" topLeftY="150" type="text" id="dB9">
+      <content fontSize="15" fontFamily="思源黑体" color="rgba(0, 48, 135, 1)" bold="true" italic="false" underline="false" strikethrough="false" textAlign="left" autoFit="shape-auto-fit" defaultTabSize="72">
+        <p textAlign="left" marginRight="0" defaultTabSize="72"><strong><span color="rgba(0, 48, 135, 1)" fontSize="15" fontFamily="思源黑体" bold="true" italic="false" strikethrough="false" underline="false">挂在哪一层</span></strong></p>
+      </content>
+    </shape>
+    <shape width="340" height="46" topLeftX="560" topLeftY="180" type="text" id="dBA">
+      <content fontSize="14" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" bold="false" italic="false" underline="false" strikethrough="false" textAlign="left" autoFit="shape-auto-fit" defaultTabSize="72">
+        <p textAlign="left" marginRight="0" defaultTabSize="72"><span color="rgba(71, 85, 101, 1)" fontSize="14" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">id 是唯一标识，parent 决定它挂在地址空间的哪个对象下。</span></p>
+      </content>
+    </shape>
+    <shape width="340" height="26" topLeftX="560" topLeftY="248" type="text" id="dBB">
+      <content fontSize="15" fontFamily="思源黑体" color="rgba(0, 48, 135, 1)" bold="true" italic="false" underline="false" strikethrough="false" textAlign="left" autoFit="shape-auto-fit" defaultTabSize="72">
+        <p textAlign="left" marginRight="0" defaultTabSize="72"><strong><span color="rgba(0, 48, 135, 1)" fontSize="15" fontFamily="思源黑体" bold="true" italic="false" strikethrough="false" underline="false">谁能读、谁能写</span></strong></p>
+      </content>
+    </shape>
+    <shape width="340" height="46" topLeftX="560" topLeftY="278" type="text" id="dBC">
+      <content fontSize="14" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" bold="false" italic="false" underline="false" strikethrough="false" textAlign="left" autoFit="shape-auto-fit" defaultTabSize="72">
+        <p textAlign="left" marginRight="0" defaultTabSize="72"><span color="rgba(71, 85, 101, 1)" fontSize="14" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">access 管读写能力，write_roles 管角色；viewer 能看不能写就靠这一行。</span></p>
+      </content>
+    </shape>
+    <shape width="340" height="26" topLeftX="560" topLeftY="346" type="text" id="dBD">
+      <content fontSize="15" fontFamily="思源黑体" color="rgba(0, 48, 135, 1)" bold="true" italic="false" underline="false" strikethrough="false" textAlign="left" autoFit="shape-auto-fit" defaultTabSize="72">
+        <p textAlign="left" marginRight="0" defaultTabSize="72"><strong><span color="rgba(0, 48, 135, 1)" fontSize="15" fontFamily="思源黑体" bold="true" italic="false" strikethrough="false" underline="false">会不会自己动</span></strong></p>
+      </content>
+    </shape>
+    <shape width="340" height="66" topLeftX="560" topLeftY="376" type="text" id="dBE">
+      <content fontSize="14" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" bold="false" italic="false" underline="false" strikethrough="false" textAlign="left" autoFit="shape-auto-fit" defaultTabSize="72">
+        <p textAlign="left" marginRight="0" defaultTabSize="72"><span color="rgba(71, 85, 101, 1)" fontSize="14" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">simulation 打开才自己变；关掉就停在 initial_value，只等外部写入。</span></p>
+      </content>
+    </shape>
+    <shape width="840" height="22" topLeftX="60" topLeftY="470" type="text" id="dBF">
+      <content fontSize="14" fontFamily="思源黑体" color="rgba(71, 85, 101, 1)" bold="false" italic="false" underline="false" strikethrough="false" textAlign="left" autoFit="shape-auto-fit" defaultTabSize="72">
+        <p textAlign="left" marginRight="0" defaultTabSize="72"><strong><span color="rgba(0, 28, 84, 1)" fontSize="14" fontFamily="思源黑体" bold="true" italic="false" strikethrough="false" underline="false">保存即生效：</span></strong><span color="rgba(71, 85, 101, 1)" fontSize="14" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">约一秒热重建，点位增删都不用重启进程，也不用重新连客户端。</span></p>
+      </content>
+    </shape>
+    <shape width="46" height="16.9" topLeftX="890" topLeftY="509.8" type="text" id="dBG">
+      <content fontSize="11" fontFamily="思源黑体" color="rgba(120, 130, 145, 1)" bold="false" italic="false" underline="false" strikethrough="false" textAlign="right" autoFit="shape-auto-fit" wrap="false" defaultTabSize="72">
+        <p textAlign="right" marginRight="0" defaultTabSize="72"><span color="rgba(120, 130, 145, 1)" fontSize="11" fontFamily="思源黑体" bold="false" italic="false" strikethrough="false" underline="false">28 / 32</span></p>
+      </content>
+    </shape>
+  </data>
+  <note>
+    <content>
+      <p>点位是这套系统里业务同事最常改的东西，所以单独一页。加一个测点就是加一段配置，不需要碰代码。</p>
+      <p>四件事：第一，挂在哪个对象下，parent 决定它出现在地址空间的哪一层，UaExpert 里看到的层级就是这样来的。第二，值是什么类型、初值多少，data_type 和 initial_value。</p>
+      <p>第三，谁能读谁能写：access 决定这个点是不是可写，write_roles 决定哪些角色能写。viewer 能看见但写不进去，就靠这两行配出来的，不是靠客户端限制。</p>
+      <p>第四，要不要自己动：simulation 打开就按节拍递增，方便演示；关掉就停在初值，等真正的采集源写进来。</p>
+      <p>保存后约一秒热重建，UaExpert 重新浏览就能看到新节点，不用重启服务，也不用重连。</p>
+    </content>
+  </note>
+  <animation>
+    <transition type="none"/>
+  </animation>
+</slide>

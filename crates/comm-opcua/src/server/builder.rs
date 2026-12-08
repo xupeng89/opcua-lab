@@ -5,6 +5,7 @@
 
 use crate::authorization::{Authorization, ServerAccessControl};
 use crate::data_source::WriteStats;
+use crate::rejected::RejectedStore;
 use crate::security::SecuritySettings;
 use anyhow::{Context, Result};
 use comm_config::{OpcuaConnections, PointsConfig};
@@ -69,11 +70,24 @@ pub(crate) fn build_server(
     // `GetEndpoints` / `FindServers` 使用 ApplicationDescription；证书 SAN 必须包含同一 URI。
     let builder = builder.application_uri(&security.application_uri);
 
+    // 只有真正启用证书校验时才需要 rejected 目录；accept_all 下没有“被拒”可记。
+    let rejected = if security.is_secure() && !security.accept_all {
+        security.rejected_dir.as_ref().map(|dir| {
+            Arc::new(RejectedStore::new(
+                dir.clone(),
+                crate::rejected::DEFAULT_MAX_REJECTED,
+            ))
+        })
+    } else {
+        None
+    };
+
     let none_discovery_only = security.is_secure() && !security.allow_none_sessions;
     let access_control = if authorization.is_some() || trust_list.is_some() || none_discovery_only {
         Some(ServerAccessControl::new(
             authorization.map(Authorization::access_control),
             trust_list,
+            rejected,
             none_discovery_only,
         ))
     } else {

@@ -14,6 +14,7 @@ pub const PROPERTY_DESCRIPTION: &str = "Description";
 pub const PROPERTY_ENGINEERING_UNITS: &str = "EngineeringUnits";
 pub const PROPERTY_POINT_KIND: &str = "PointKind";
 pub mod node_mapping;
+mod rejected;
 pub mod server;
 pub use client::run_client;
 
