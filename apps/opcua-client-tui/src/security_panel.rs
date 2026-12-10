@@ -81,6 +81,7 @@ enum PendingAction {
     Trust {
         source: PathBuf,
     },
+    TrustFetched,
 }
 
 pub struct ClientSecurityPanel {
@@ -91,10 +92,13 @@ pub struct ClientSecurityPanel {
     application_uri: String,
     security: SecuritySettings,
     current: Option<CertificateInfo>,
+    server_certificate: Option<Vec<u8>>,
+    server_info: Option<CertificateInfo>,
     trusted_files: usize,
     status: String,
     mode: PanelMode,
     pending: Option<PendingAction>,
+    fetch_requested: bool,
 }
 
 impl ClientSecurityPanel {
@@ -113,10 +117,13 @@ impl ClientSecurityPanel {
             application_uri: application_uri.to_owned(),
             security: security.clone(),
             current: None,
+            server_certificate: None,
+            server_info: None,
             trusted_files: 0,
             status: "按 K 打开证书页".into(),
             mode: PanelMode::Browse,
             pending: None,
+            fetch_requested: false,
         };
         panel.refresh();
         panel
@@ -130,6 +137,91 @@ impl ClientSecurityPanel {
     /// 证书页可能改写路径；调用方把它同步回当前标签的会话配置。
     pub fn security(&self) -> &SecuritySettings {
         &self.security
+    }
+
+    /// 取出一次异步读取服务端证书的请求。
+    pub fn take_fetch_request(&mut self) -> bool {
+        std::mem::take(&mut self.fetch_requested)
+    }
+
+    /// 回填 `GetEndpoints` 读到的服务端证书 DER；失败只在状态行展示。
+    pub fn set_server_certificate(&mut self, result: Result<Vec<u8>, String>) {
+        match result {
+            Ok(der) => match inspect(&der) {
+                Ok(info) => {
+                    let summary = format!(
+                        "服务端证书 CN={} 签发={} 自签名={} SHA256={}",
+                        info.subject_common_name.as_deref().unwrap_or("<无>"),
+                        info.issuer_common_name.as_deref().unwrap_or("<无>"),
+                        info.self_signed,
+                        info.sha256_fingerprint
+                    );
+                    self.server_info = Some(info);
+                    self.server_certificate = Some(der);
+                    self.status = summary;
+                }
+                Err(error) => {
+                    self.server_certificate = None;
+                    self.server_info = None;
+                    self.status = format!("服务端证书解析失败: {error:#}");
+                }
+            },
+            Err(error) => self.status = format!("读取服务端证书失败: {error}"),
+        }
+    }
+
+    fn trust_fetched(&mut self) -> anyhow::Result<String> {
+        let der = self
+            .server_certificate
+            .as_ref()
+            .cloned()
+            .context("没有已读取的服务端证书")?;
+        // trust_certificate 接收路径；这里 DER 来自网络，写在 0700 临时目录里再导入。
+        let directory = std::env::temp_dir().join(format!(
+            "opcua-client-server-cert-{}-{}",
+            process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&directory)
+            .map_err(|error| anyhow::anyhow!("创建临时目录失败: {error}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700));
+        }
+        let source = directory.join("server.der");
+        std::fs::write(&source, &der)
+            .map_err(|error| anyhow::anyhow!("写入临时证书失败: {error}"))?;
+
+        let trust_dir = self.trust_list_path();
+        let result = trust_certificate(&source, &trust_dir, TrustMode::Leaf)
+            .map_err(|error| anyhow::anyhow!("{error:#}"));
+        let _ = std::fs::remove_dir_all(&directory);
+        let promotion = result?;
+
+        if self.security.trust_list.as_deref() != Some(trust_dir.as_path()) {
+            set_security_paths_full(
+                &self.config_path,
+                &self.connection_id,
+                &SecurityPathUpdate {
+                    trust_list: Some(trust_dir.clone()),
+                    ..SecurityPathUpdate::default()
+                },
+            )?;
+            self.security.trust_list = Some(trust_dir);
+        }
+        Ok(format!(
+            "已信任服务端证书 -> {}（{}）；重启当前标签后生效",
+            promotion.destination.display(),
+            if promotion.already_trusted {
+                "已存在"
+            } else {
+                "新导入"
+            }
+        ))
     }
 
     fn refresh(&mut self) {
@@ -197,6 +289,18 @@ impl ClientSecurityPanel {
             KeyCode::Char('t') => {
                 self.mode = PanelMode::TrustPath(String::new());
                 self.status = "输入服务端证书或 CA 路径，Enter 继续，Esc 取消".into();
+            }
+            KeyCode::Char('s') => {
+                self.fetch_requested = true;
+                self.status = format!("正在从 {} 读取服务端证书（GetEndpoints）…", self.endpoint);
+            }
+            KeyCode::Char('u') => {
+                if self.server_certificate.is_none() {
+                    self.status = "请先按 s 读取服务端证书".into();
+                } else {
+                    self.pending = Some(PendingAction::TrustFetched);
+                    self.status = "按 y 信任已读取的服务端证书，n 取消".into();
+                }
             }
             KeyCode::Char('r') => self.refresh(),
             _ => {}
@@ -315,6 +419,7 @@ impl ClientSecurityPanel {
                 private_key,
             } => self.import(certificate, private_key),
             PendingAction::Trust { source } => self.trust(source),
+            PendingAction::TrustFetched => self.trust_fetched(),
         };
         match result {
             Ok(message) => {
@@ -483,8 +588,8 @@ impl ClientSecurityPanel {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(6),
-                Constraint::Min(5),
+                Constraint::Length(7),
+                Constraint::Min(4),
                 Constraint::Length(4),
             ])
             .split(inner);
@@ -519,6 +624,18 @@ impl ClientSecurityPanel {
                 )
             })
             .unwrap_or_else(|| "当前证书不可读".into());
+        let server_summary = self
+            .server_info
+            .as_ref()
+            .map(|info| {
+                format!(
+                    "服务端证书: CN={} 签发={} SHA256={}",
+                    info.subject_common_name.as_deref().unwrap_or("<无>"),
+                    info.issuer_common_name.as_deref().unwrap_or("<无>"),
+                    info.sha256_fingerprint.chars().take(16).collect::<String>()
+                )
+            })
+            .unwrap_or_else(|| "服务端证书: 未读取（按 s）".into());
         let header = Paragraph::new(vec![
             Line::from(format!(
                 "策略={:?} 模式={:?} 端点={}",
@@ -532,6 +649,7 @@ impl ClientSecurityPanel {
                 "信任目录: {trust}（{} 个文件）",
                 self.trusted_files
             )),
+            Line::from(server_summary),
         ])
         .wrap(Wrap { trim: false });
         frame.render_widget(header, chunks[0]);
@@ -551,7 +669,7 @@ impl ClientSecurityPanel {
                 vec![
                     Line::from(self.status.as_str()),
                     Line::from(
-                        "g 生成自签名 | i 导入证书/私钥 | t 信任服务端/CA | r 刷新 | K/Esc 关闭",
+                        "g 生成 | i 导入证书/私钥 | s 读取服务端证书 | u/t 信任 | r 刷新 | K/Esc 关闭",
                     ),
                 ]
             }
@@ -666,6 +784,45 @@ trust_list = "old/trust"
         assert!(panel.is_open());
         assert!(panel.handle_key(key(KeyCode::Esc)));
         assert!(!panel.is_open());
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn fetched_server_certificate_can_be_trusted() {
+        let directory = temp_dir("server-cert");
+        let file = config(&directory);
+        let trust = directory.join("trust");
+        fs::create_dir_all(&trust).unwrap();
+        let security = SecuritySettings {
+            policy: comm_opcua::security::SecurityPolicy::Basic256Sha256,
+            mode: comm_opcua::security::SecurityMode::SignAndEncrypt,
+            trust_list: Some(trust.clone()),
+            ..SecuritySettings::default()
+        };
+        let mut panel = ClientSecurityPanel::new(
+            &file,
+            "client-a",
+            "opc.tcp://127.0.0.1:4840",
+            "urn:test:client",
+            &security,
+        );
+        panel.handle_key(key(KeyCode::Char('K')));
+        assert!(panel.handle_key(key(KeyCode::Char('s'))));
+        assert!(panel.take_fetch_request());
+
+        let generated = generate_self_signed(&CertificateSpec::for_client("urn:test:server"))
+            .expect("生成测试服务端证书失败");
+        panel.set_server_certificate(Ok(generated.certificate_der.clone()));
+        assert!(panel.status.contains("服务端证书"));
+        panel.handle_key(key(KeyCode::Char('u')));
+        panel.handle_key(key(KeyCode::Char('y')));
+
+        assert_eq!(fs::read_dir(&trust).unwrap().count(), 1);
+        assert!(
+            panel.status.contains("已信任服务端证书"),
+            "{}",
+            panel.status
+        );
         let _ = fs::remove_dir_all(directory);
     }
 

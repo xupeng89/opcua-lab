@@ -346,6 +346,8 @@ pub async fn run_workspace(
     let mut terminal = TerminalGuard::new()?;
     let (snapshot_tx, mut snapshots) = mpsc::channel::<Snapshot>(SNAPSHOT_QUEUE);
     let (key_tx, mut keys) = mpsc::unbounded_channel();
+    // 服务端证书通过 GetEndpoints 异步读取，结果回填到证书页的状态行。
+    let (fetch_tx, mut fetch_rx) = mpsc::unbounded_channel::<Result<Vec<u8>, String>>();
     spawn_keyboard(key_tx);
 
     let mut tabs = Vec::with_capacity(specs.len() + standby.len());
@@ -392,6 +394,12 @@ pub async fn run_workspace(
                     }
                 }
             }
+            Some(result) = fetch_rx.recv() => {
+                if let Some(panel) = panel.as_mut() {
+                    panel.set_server_certificate(result);
+                }
+                dirty = true;
+            }
             Some(key) = keys.recv() => {
                 // Ctrl-C 是工作区级出口：不区分是否在输入，先保存项目再整体退出。
                 // 若交给会话处理，只会结束当前标签、留下一个 Stopped 的标签继续占屏幕。
@@ -400,12 +408,32 @@ pub async fn run_workspace(
                     break;
                 }
                 // 证书页是当前标签的一层叠加：打开时独占按键，关闭后按 K 再开。
+                let mut fetch_certificate = false;
+                let mut consumed_by_panel = false;
                 if let Some(existing) = panel.as_mut()
                     && existing.handle_key(key)
                 {
                     // 证书页可能改了路径/信任目录；同步到标签配置，关闭/重启标签时使用新值。
                     if let Some(tab) = tabs.get_mut(active) {
                         tab.spec.security = existing.security().clone();
+                    }
+                    fetch_certificate = existing.take_fetch_request();
+                    consumed_by_panel = true;
+                }
+                if consumed_by_panel {
+                    if fetch_certificate
+                        && let Some(endpoint) = tabs.get(active).map(|tab| tab.endpoint.clone())
+                    {
+                        let tx = fetch_tx.clone();
+                        tokio::spawn(async move {
+                            let result = comm_opcua::client::fetch_server_certificate(
+                                &endpoint,
+                                Duration::from_secs(5),
+                            )
+                            .await
+                            .map_err(|error| format!("{error:#}"));
+                            let _ = tx.send(result);
+                        });
                     }
                     dirty = true;
                     continue;

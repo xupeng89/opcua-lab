@@ -1394,6 +1394,7 @@ mod tests {
                             server_application_uri: "urn:test:server".into(),
                             security_policy_uri: display_name(policy),
                             security_mode: "None".into(),
+                            server_certificate: Vec::new(),
                         }]
                     },
                 })
@@ -1479,6 +1480,7 @@ mod tests {
                         security_policy_uri:
                             "http://opcfoundation.org/UA/SecurityPolicy#Basic256Sha256".into(),
                         security_mode: "SignAndEncrypt".into(),
+                        server_certificate: Vec::new(),
                     }],
                 },
                 // 与手动设备同端点：应被去重，不重复展示。
@@ -1536,6 +1538,7 @@ mod tests {
                         security_policy_uri:
                             "http://opcfoundation.org/UA/SecurityPolicy#Basic256Sha256".into(),
                         security_mode: "SignAndEncrypt".into(),
+                        server_certificate: Vec::new(),
                     }],
                 },
                 // 与手动设备同端点：应被去重。

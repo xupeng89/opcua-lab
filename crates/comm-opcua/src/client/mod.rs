@@ -49,8 +49,8 @@ pub use connection::{
 };
 pub use diagnostics::{ServerMetrics, read_server_metrics};
 pub use discovery::{
-    EndpointInfo, EndpointPreference, ResolvedEndpoint, discover_endpoints, resolve_endpoint,
-    select_endpoint,
+    EndpointInfo, EndpointPreference, ResolvedEndpoint, discover_endpoints,
+    fetch_server_certificate, resolve_endpoint, select_endpoint,
 };
 pub use events::{EventNotification, EventOptions, EventSession, discover_event_sources};
 pub use history::{

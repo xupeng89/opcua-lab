@@ -25,6 +25,8 @@ pub struct EndpointInfo {
     pub security_policy_uri: String,
     /// `None` / `Sign` / `SignAndEncrypt`。
     pub security_mode: String,
+    /// 服务端在端点描述里公布的证书 DER；没有加密端点时为空。
+    pub server_certificate: Vec<u8>,
 }
 
 impl EndpointInfo {
@@ -47,6 +49,11 @@ impl EndpointInfo {
                 .unwrap_or("<invalid>")
                 .to_owned(),
             security_mode: description.security_mode().to_string(),
+            server_certificate: description
+                .server_certificate()
+                .as_bytes()
+                .unwrap_or_default()
+                .to_vec(),
         }
     }
 
@@ -180,6 +187,20 @@ pub async fn discover_endpoints(
     Ok(endpoints)
 }
 
+/// 只读地取服务端在 `GetEndpoints` 里公布的证书 DER。
+///
+/// 不需要建立安全通道，适合在连接前核对证书主题/指纹，或把服务端证书放进客户端
+/// 信任目录。服务端只公布 None 端点时会报错（没有证书可取）。
+pub async fn fetch_server_certificate(endpoint_url: &str, timeout: Duration) -> Result<Vec<u8>> {
+    let endpoints = discover_endpoints(endpoint_url, timeout).await?;
+    endpoints
+        .iter()
+        .find_map(|endpoint| {
+            (!endpoint.server_certificate.is_empty()).then(|| endpoint.server_certificate.clone())
+        })
+        .with_context(|| format!("服务端未在端点中公布证书: {endpoint_url}"))
+}
+
 /// 按偏好选择端点；同策略下取安全等级最高的那个。
 pub fn select_endpoint<'a>(
     endpoints: &'a [EndpointInfo],
@@ -267,6 +288,7 @@ mod tests {
             server_application_uri: "urn:test:server".into(),
             security_policy_uri: format!("http://opcfoundation.org/UA/SecurityPolicy#{policy}"),
             security_mode: mode.into(),
+            server_certificate: Vec::new(),
         }
     }
 
