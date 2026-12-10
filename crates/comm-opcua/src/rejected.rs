@@ -189,7 +189,7 @@ fn rejected_file_name(subject: &str, thumbprint: &str) -> String {
 }
 
 /// 去掉路径分隔符等对文件名有特殊含义的字符。
-fn sanitize_file_stem(name: &str) -> String {
+pub(crate) fn sanitize_file_stem(name: &str) -> String {
     name.chars()
         .take(MAX_CN_CHARS)
         .map(|ch| {

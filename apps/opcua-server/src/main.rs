@@ -1,12 +1,14 @@
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use comm_config::{
-    DEFAULT_STARTUP_CONFIG, OpcuaConnections, OpcuaRole, load_config, load_points,
-    resolve_startup_paths, validate_config, validate_points,
+    DEFAULT_STARTUP_CONFIG, OpcuaConnections, OpcuaRole, SecurityPathUpdate, load_config,
+    load_points, resolve_startup_paths, set_security_paths_full, validate_config, validate_points,
 };
 use comm_modbus::{ModbusConnections, ModbusSource};
 use comm_opcua::{
     LdsServer, PointValueSource, SimulationSource, StaticSource, run_server_with_source,
-    security::initialize_server_certificates,
+    security::{
+        default_rejected_dir, ensure_dir_ready, initialize_server_certificates, startup_hint,
+    },
 };
 use std::path::{Path, PathBuf};
 
@@ -157,6 +159,9 @@ fn main() -> Result<()> {
 
     if args.init_security {
         let outcomes = initialize_server_certificates(&opcua, args.force)?;
+        let rejected = default_rejected_dir(server_path);
+        ensure_dir_ready(&rejected)
+            .with_context(|| format!("创建 rejected 目录失败: {}", rejected.display()))?;
         for outcome in outcomes {
             if outcome.created {
                 comm_core::log_out!(
@@ -165,7 +170,7 @@ fn main() -> Result<()> {
                     outcome.certificate_path.display(),
                     outcome.private_key_path.display()
                 );
-                if let Some(info) = outcome.info {
+                if let Some(info) = &outcome.info {
                     comm_core::log_out!(
                         "[Security]   CN={} 有效期={}..{} SHA256={}",
                         info.subject_common_name.as_deref().unwrap_or("<无>"),
@@ -181,10 +186,32 @@ fn main() -> Result<()> {
                     outcome.private_key_path.display()
                 );
             }
-            if let Some(trust) = outcome.trust_list {
+            if let Some(trust) = &outcome.trust_list {
                 comm_core::log_out!("[Security] 信任目录: {}", trust.display());
             }
+
+            // 初始化成功后写回路径；只改该连接的 security 段，原文件留 .bak。
+            let summary = set_security_paths_full(
+                server_path,
+                &outcome.connection_id,
+                &SecurityPathUpdate {
+                    certificate: Some(outcome.certificate_path.clone()),
+                    private_key: Some(outcome.private_key_path.clone()),
+                    trust_list: outcome.trust_list.clone(),
+                    rejected_dir: Some(rejected.clone()),
+                },
+            )?;
+            if summary.changed
+                && let Some(backup) = summary.backup
+            {
+                comm_core::log_out!(
+                    "[Security] 已写回 {} 的安全路径，原配置备份: {}",
+                    outcome.connection_id,
+                    backup.display()
+                );
+            }
         }
+        comm_core::log_out!("[Security] 初始化完成；普通启动仍只加载证书，不会自动生成");
         return Ok(());
     }
 
@@ -216,6 +243,15 @@ fn main() -> Result<()> {
         }
         None => None,
     };
+
+    // 启动前预检：证书/信任目录/用户配置的错误在这里一次性给出可执行提示。
+    let hints = opcua
+        .iter()
+        .filter_map(|connection| startup_hint(&connection.opcua, &connection.id))
+        .collect::<Vec<_>>();
+    if !hints.is_empty() {
+        bail!("{}", hints.join("\n\n"));
+    }
 
     run_server_with_source(
         &opcua,

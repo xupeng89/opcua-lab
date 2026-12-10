@@ -22,6 +22,23 @@ pub use certificate::{
 mod initialize;
 pub use initialize::{CertificateInitOutcome, initialize_server_certificates, inspect_file};
 
+mod precheck;
+pub use precheck::{
+    PrecheckIssue, PrecheckSeverity, ServerSecurityPrecheck, default_rejected_dir,
+    ensure_dir_ready, startup_hint,
+};
+
+pub mod trust;
+pub use trust::{
+    RejectedCertificate, TrustMode, TrustPromotion, count_certificate_files,
+    find_issuer_certificate, list_rejected_certificates, suggested_trust_mode, trust_certificate,
+};
+
+mod rotate;
+pub use rotate::{
+    RotationMode, RotationOutcome, RotationPlan, plan_server_rotation, rotate_server_leaf,
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SecurityPolicy {
     None,

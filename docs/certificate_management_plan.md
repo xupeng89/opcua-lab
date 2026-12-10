@@ -1,6 +1,6 @@
 # 证书管理改造计划
 
-> 状态：实施中。P0 基础切片与 P1 `--init-security` 已完成；TUI 面板、配置写回、CA/CSR 与服务端信任管理待后续阶段。
+> 状态：实施中。P0、P1 CLI 与 P2（服务端 TUI 安全预检、rejected 信任管理、配置写回、叶子证书轮换 UI）已完成；客户端证书面板与 CA/CSR 待后续阶段。
 > 目标：把当前“手工跑脚本生成证书 + 配置文件填路径”的方式，改成应用内可初始化、查看、导入、信任和轮换证书；服务端优先，客户端紧随。
 > 原则：不改变现有 OPC UA 安全协议与默认单 ns 行为；证书生成必须是显式动作，不在启动时自动生成。
 
@@ -10,14 +10,18 @@
 
 - `comm_opcua::security::certificate`：`CertificateSpec`、自签名证书生成、证书摘要解析、有效期校验、原子写盘与私钥 `0600`；
 - `comm_opcua::security::initialize`：服务端安全连接批量初始化、已有证书跳过硬覆盖、证书/私钥单边缺失拒绝；
-- `opcua-server --init-security` / `--force`：按 `server.toml` 中已配置的 `certificate` / `private_key` 路径生成服务端证书并创建 `trust_list` 目录；
-- 测试：证书生成/解析/写盘、服务端初始化、CLI 参数。
+- `opcua-server --init-security` / `--force`：按 `server.toml` 中已配置的 `certificate` / `private_key` 路径生成服务端证书并创建 `trust_list` 目录；初始化成功后用 `toml_edit` 写回安全路径（含 `rejected_dir`）并保留 `.bak`；
+- Server TUI 启动前安全预检页：证书/私钥/信任目录/用户检查，按 `i` 调用同一初始化服务；运行中按 `S` 打开安全页查看证书与 rejected 列表；
+- `comm-config::security_edit`：只改指定连接的 `[connections.opcua.security]`，写前备份、写前后 `validate_config`、失败回滚；
+- `comm_opcua::security::trust`：读取 rejected DER、找签发 CA、把 CA 或叶子证书提升进 `trust_list`，原文件保留；
+- `comm_opcua::security::rotate`：规划并执行服务端叶子轮换（有 `pki/ca` 时用现有 CA 签发，无 CA 时自签名），旧证书/私钥备份、失败恢复；
+- Server TUI 安全页 `R` 轮换入口：二次确认、断线提示、显示新指纹与备份路径；
+- 普通启动前用 `ServerSecurityPrecheck` 一次性给出可执行错误提示（含 `--init-security`）；
+- 测试：证书生成/解析/写盘、服务端初始化、CLI 参数、配置写回、rejected 列表与信任提升、预检、自签名/CA 签发轮换。
 
 尚未完成：
 
 - 证书 SAN / Application URI 的导入后校验（当前摘要只有 CN、签发者、有效期、指纹、自签名标记）；
-- `server.toml` 路径写回；
-- 服务端 TUI 安全预检/安全页、rejected 目录可视化；
 - 客户端证书面板、CSR、根 CA 签发、证书轮换 UI。
 
 > 说明：当前 `--init-security` 只生成服务端自签名证书，不生成客户端证书/根 CA；`trust_list` 为空时服务端仍不能启动，需要放入客户端 CA 或临时 `accept_all`。完整开发 PKI 仍用 `scripts/gen-dev-certs.sh`。
@@ -219,9 +223,12 @@ pub fn set_security_paths(
 | `crates/comm-opcua/src/security.rs` | 声明 `certificate` 子模块并 re-export 公共 API |
 | `crates/comm-opcua/src/security/certificate.rs` | 新增证书生成、解析、校验、文件写入 |
 | `crates/comm-config/Cargo.toml` | 增加 `toml_edit`，用于安全路径写回 |
-| `crates/comm-config/src/security_edit.rs` | 新增按 connection 修改 security 路径、校验、备份 |
-| `apps/opcua-server/src/main.rs` | 增加 `--init-security` 入口与错误提示 |
-| `apps/opcua-server-tui/src/` | 新增安全预检/安全页，接线初始化与 rejected 列表 |
+| `crates/comm-config/src/security_edit.rs` | 新增按 connection 修改 security 路径、校验、备份（已实现） |
+| `crates/comm-opcua/src/security/precheck.rs` | 服务端启动预检结果模型与提示（已实现） |
+| `crates/comm-opcua/src/security/trust.rs` | rejected 列表、签发 CA 查找与信任提升（已实现） |
+| `crates/comm-opcua/src/security/rotate.rs` | 叶子证书轮换规划、CA 签发/自签名、备份与失败恢复（已实现） |
+| `apps/opcua-server/src/main.rs` | `--init-security` 入口、配置写回与启动预检提示（已实现） |
+| `apps/opcua-server-tui/src/precheck_ui.rs` / `security_panel.rs` | 启动预检页与运行时安全页（已实现，叠加在现有 TUI 帧上） |
 | `apps/opcua-client-tui/src/` | 新增证书面板、生成/导入/信任动作，接线 `ClientSpec.security` |
 | `crates/comm-tui/src/` | 如两端复用，提供证书信息 view model/面板渲染；否则先在各 TUI 内做薄封装 |
 | `scripts/gen-dev-certs.sh` | 保留作为无 GUI/CI 的备用路径，文档标注与 UI 生成等价 |
@@ -247,12 +254,13 @@ pub fn set_security_paths(
 - 启动失败提示带初始化命令；
 - 集成测试：无证书启动失败，初始化后安全启动成功。
 
-### P2 · 服务端信任与轮换（1–2 天）
+### P2 · 服务端信任与轮换（已完成大部分）
 
-- 读取 `rejected_dir`，展示 CN/指纹/签发者；
-- 提升签发 CA 到 `trust_list`，触发重载；
-- 叶子证书轮换入口，保留根 CA，二次确认；
-- 测试：拒绝→信任→重连成功；轮换后客户端重连。
+- 读取 `rejected_dir`，展示 CN/指纹/签发者/有效期（TUI 安全页 `S`）；
+- 提升签发 CA 到 `trust_list`（找不到 CA 时只能信任叶子），复用约 1 秒的配置热重载；
+- 配置写回：CLI 初始化与 TUI 初始化/安全页 `c` 都通过 `toml_edit` 更新路径并留 `.bak`；
+- 叶子证书轮换 UI：安全页按 `R`，二次确认后调用 `rotation::rotate_server_leaf`；有 `pki/ca/ca.der` + `ca.key` 时用现有 CA 签发（客户端信任链不变），否则自签名并提示需重新信任；旧证书/私钥备份，写盘失败自动恢复；
+- 测试：配置写回保留注释/备份、rejected 列表与提升、预检通过/失败、自签名与 CA 签发轮换；真实拒绝→信任→重连待 UaExpert 手工验收。
 
 ### P3 · 客户端证书面板（2–3 天）
 

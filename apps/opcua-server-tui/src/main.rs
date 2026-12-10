@@ -1,4 +1,6 @@
 mod portcheck;
+mod precheck_ui;
+mod security_panel;
 
 use anyhow::{Context, Result};
 use comm_config::{
@@ -12,15 +14,18 @@ use comm_opcua::{
 };
 use comm_tui::{
     input::spawn_keyboard,
-    runtime::{TerminalUi, is_noisy_server_log, run},
+    runtime::{SessionUi, is_noisy_server_log, run},
     state::{App, BrowseMode, BrowseRoot, EventPaneTab, ServerSummary, parse_browse_root},
     terminal::TerminalGuard,
+    view,
 };
+use crossterm::event::KeyCode;
+use ratatui::Frame;
 use std::{
     io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -73,6 +78,25 @@ fn forward_server_logs<R: Read + Send + 'static>(reader: R, tx: mpsc::UnboundedS
             }
         }
     });
+}
+
+/// 安全页叠加在 comm-tui 的普通帧之上；面板关闭时渲染结果与原来一致。
+struct SecurityUi<'a> {
+    terminal: &'a mut TerminalGuard,
+    panel: Arc<Mutex<security_panel::SecurityPanel>>,
+}
+
+impl SessionUi for SecurityUi<'_> {
+    fn draw(&mut self, app: &App, endpoint: &str, role: &str) -> Result<()> {
+        let panel = self
+            .panel
+            .lock()
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        self.terminal.draw(|frame: &mut Frame<'_>| {
+            view::draw(frame, app, endpoint, role);
+            panel.draw(frame);
+        })
+    }
 }
 
 fn launch_server(
@@ -306,19 +330,39 @@ fn main() -> Result<()> {
     )?;
     let config_path = startup.server;
     let points_path = startup.points;
-    let config = load_config(&config_path)?;
-    let (connection_id, opcua) = match requested.as_deref() {
-        Some(id) => (
-            id,
+    let mut config = load_config(&config_path)?;
+    let connection_id = match requested.as_deref() {
+        Some(id) => {
             config
                 .enabled_opcua_by_id(OpcuaRole::Server, id)
-                .with_context(|| format!("未找到启用的 OPC UA Server 连接: {id}"))?,
-        ),
+                .with_context(|| format!("未找到启用的 OPC UA Server 连接: {id}"))?;
+            id.to_owned()
+        }
         None => config
             .enabled_opcua_connections(OpcuaRole::Server)
             .next()
-            .context("未找到启用的 OPC UA Server 配置")?,
+            .context("未找到启用的 OPC UA Server 配置")?
+            .0
+            .to_owned(),
     };
+
+    // 安全预检在拉起子进程之前；致命问题时停在预检页，按 i 才写盘初始化。
+    let mut terminal = TerminalGuard::new()?;
+    match precheck_ui::run_precheck(&mut terminal, &config_path, &connection_id, &mut config)? {
+        precheck_ui::PrecheckAction::Quit => return Ok(()),
+        precheck_ui::PrecheckAction::Continue => {}
+    }
+    let config = load_config(&config_path)?;
+    let opcua = config
+        .enabled_opcua_by_id(OpcuaRole::Server, &connection_id)
+        .with_context(|| format!("未找到启用的 OPC UA Server 连接: {connection_id}"))?;
+    let security_lines =
+        comm_opcua::security::ServerSecurityPrecheck::new(&connection_id, opcua).lines();
+    let endpoint = opcua.endpoint.clone();
+    let application_uri = opcua.application_uri.clone();
+    let namespace_uris = opcua.namespace_uris.clone();
+    let namespace_aliases = opcua.namespace_aliases.clone();
+    let discovery = opcua.discovery.clone();
     let security = monitor_security(opcua)?;
 
     // 其他启用的 Server 由监控客户端连接，仅用于汇总状态；
@@ -354,9 +398,17 @@ fn main() -> Result<()> {
     portcheck::ensure_ports_free(&config)?;
 
     let (mut server, mut server_logs) = launch_server(&source_args, &config_path, &points_path)?;
-    let mut terminal = TerminalGuard::new()?;
-    let (tx, mut keys) = mpsc::unbounded_channel();
-    spawn_keyboard(tx);
+    // 键盘先经过安全页：面板打开时方向键/t/y 等不会误触普通 TUI 操作。
+    let (raw_tx, raw_rx) = mpsc::unbounded_channel();
+    spawn_keyboard(raw_tx);
+    let (keys_tx, keys_rx) = mpsc::unbounded_channel();
+    let panel = Arc::new(Mutex::new(security_panel::SecurityPanel::new(
+        &config_path,
+        &connection_id,
+        &endpoint,
+        &application_uri,
+        &security,
+    )));
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -381,9 +433,12 @@ fn main() -> Result<()> {
     app.log("Server process started; OPC UA monitor uses a local client connection");
     app.log("Session counts exclude this TUI's own monitor connection");
     app.log(format!(
-        "Monitoring Server connection {connection_id} ({}); --server <id> selects another",
-        opcua.endpoint
+        "Monitoring Server connection {connection_id} ({endpoint}); --server <id> selects another"
     ));
+    app.log("Security page: S opens certificate / rejected list");
+    for line in &security_lines {
+        app.log(format!("[Security] {line}"));
+    }
     if !peer_connections.is_empty() {
         app.log(format!(
             "Also monitoring {} peer Server connection(s)",
@@ -394,6 +449,35 @@ fn main() -> Result<()> {
     let peer_servers = app.peer_servers.clone();
     let role = format!("OPC UA SERVER MONITOR [{connection_id}]");
     local.block_on(&runtime, async move {
+        let panel_for_keys = Arc::clone(&panel);
+        let mut keys_rx = keys_rx;
+        tokio::spawn(async move {
+            let mut raw_rx = raw_rx;
+            // 输入框开启时 S 是普通字符，不能把它当成安全页开关。
+            let mut typing = false;
+            while let Some(key) = raw_rx.recv().await {
+                let code = key.code;
+                let consumed = if typing {
+                    if matches!(code, KeyCode::Enter | KeyCode::Esc) {
+                        typing = false;
+                    }
+                    false
+                } else {
+                    let result = panel_for_keys
+                        .lock()
+                        .map(|mut panel| panel.handle_key(key))
+                        .unwrap_or(false);
+                    if !result && !panel_for_keys.lock().is_ok_and(|panel| panel.is_open()) {
+                        typing = matches!(code, KeyCode::Char('/' | 'w' | 'c'));
+                    }
+                    result
+                };
+                if !consumed && keys_tx.send(key).is_err() {
+                    break;
+                }
+            }
+        });
+
         let (peer_tx, mut peer_events) = mpsc::unbounded_channel();
         for connection in peer_connections {
             tokio::task::spawn_local(run_managed_connection(connection, peer_tx.clone()));
@@ -405,9 +489,12 @@ fn main() -> Result<()> {
             }
         });
 
-        let mut ui = TerminalUi { terminal: &mut terminal };
+        let mut ui = SecurityUi {
+            terminal: &mut terminal,
+            panel,
+        };
         tokio::select! {
-            result = run(&opcua.endpoint, &opcua.namespace_uris, &opcua.namespace_aliases, &role, &mut app, &mut keys, &mut ui, SubscriptionOptions::default(), EventOptions::default(), ReliabilitySettings::default(), Some(&mut server_logs), security, opcua.discovery.clone(), None, None, None) => result,
+            result = run(&endpoint, &namespace_uris, &namespace_aliases, &role, &mut app, &mut keys_rx, &mut ui, SubscriptionOptions::default(), EventOptions::default(), ReliabilitySettings::default(), Some(&mut server_logs), security, discovery, None, None, None) => result,
             _ = async { loop { tokio::time::sleep(Duration::from_secs(1)).await; if let Ok(Some(status))=server.child.try_wait() { return status; } } } => Err(anyhow::anyhow!("Server process exited; 若提示端口被占用，先用 lsof 找到旧实例并停止")),
         }
     })
