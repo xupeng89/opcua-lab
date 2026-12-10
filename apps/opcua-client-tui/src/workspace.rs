@@ -3,6 +3,7 @@
 //! 每个 Server 有独立的会话状态和输入队列，后台会话继续连接/订阅；
 //! 主循环只渲染当前选中的 Server，避免多终端互相覆盖。
 
+use crate::security_panel::ClientSecurityPanel;
 use anyhow::Result;
 use comm_config::{
     ClientProject, ProjectBrowseMode, ProjectConnection, ProjectDevice, ProjectDeviceSource,
@@ -35,6 +36,7 @@ use tokio::sync::mpsc;
 pub struct ClientSpec {
     pub id: String,
     pub endpoint: String,
+    pub application_uri: String,
     pub namespace_uris: Vec<String>,
     pub namespace_aliases: std::collections::HashMap<String, String>,
     pub role: String,
@@ -140,6 +142,7 @@ fn draw_active(
     tabs: &mut [Tab],
     active: usize,
     status: Option<&str>,
+    panel: Option<&ClientSecurityPanel>,
 ) -> Result<()> {
     let mut line = tab_line(tabs, active);
     if let Some(status) = status {
@@ -152,7 +155,12 @@ fn draw_active(
         return terminal.draw(|frame| view::draw(frame, &app, "", ""));
     };
     tab.app.tabs_line = Some(line);
-    terminal.draw(|frame| view::draw(frame, &tab.app, &tab.endpoint, &tab.role))
+    terminal.draw(|frame| {
+        view::draw(frame, &tab.app, &tab.endpoint, &tab.role);
+        if let Some(panel) = panel {
+            panel.draw(frame);
+        }
+    })
 }
 
 fn mode_for_root(root: &BrowseRoot) -> BrowseMode {
@@ -310,6 +318,7 @@ pub async fn run_workspace(
     mut standby: Vec<ClientSpec>,
     root: Option<BrowseRoot>,
     project_path: PathBuf,
+    client_config_path: PathBuf,
 ) -> Result<()> {
     anyhow::ensure!(!specs.is_empty(), "没有启用的 OPC UA Client 连接");
 
@@ -356,9 +365,16 @@ pub async fn run_workspace(
         .and_then(|id| tabs.iter().position(|tab| tab.id == id))
         .unwrap_or(0);
     let mut dirty = true;
+    let mut panel: Option<ClientSecurityPanel> = None;
     loop {
         if dirty {
-            draw_active(&mut terminal, &mut tabs, active, project_status.as_deref())?;
+            draw_active(
+                &mut terminal,
+                &mut tabs,
+                active,
+                project_status.as_deref(),
+                panel.as_ref(),
+            )?;
             dirty = false;
         }
 
@@ -383,16 +399,45 @@ pub async fn run_workspace(
                     let _ = save_workspace(&project_path, &tabs, active, &parked);
                     break;
                 }
+                // 证书页是当前标签的一层叠加：打开时独占按键，关闭后按 K 再开。
+                if let Some(existing) = panel.as_mut()
+                    && existing.handle_key(key)
+                {
+                    // 证书页可能改了路径/信任目录；同步到标签配置，关闭/重启标签时使用新值。
+                    if let Some(tab) = tabs.get_mut(active) {
+                        tab.spec.security = existing.security().clone();
+                    }
+                    dirty = true;
+                    continue;
+                }
+                if key.code == KeyCode::Char('K')
+                    && tabs
+                        .get(active)
+                        .is_some_and(|tab| tab.app.input.is_none())
+                    && let Some(tab) = tabs.get(active)
+                {
+                    panel = Some(ClientSecurityPanel::new(
+                        &client_config_path,
+                        &tab.id,
+                        &tab.endpoint,
+                        &tab.spec.application_uri,
+                        &tab.spec.security,
+                    ));
+                    dirty = true;
+                    continue;
+                }
                 let global = tabs.get(active).is_none_or(|tab| tab.app.input.is_none());
                 if global {
                     match key.code {
                         KeyCode::Char('[') => {
                             active = active.saturating_sub(1);
+                            panel = None;
                             dirty = true;
                             continue;
                         }
                         KeyCode::Char(']') => {
                             active = (active + 1).min(tabs.len().saturating_sub(1));
+                            panel = None;
                             dirty = true;
                             continue;
                         }
@@ -425,6 +470,7 @@ pub async fn run_workspace(
                             parked.retain(|connection| connection.id != id);
                             tabs.push(tab);
                             active = tabs.len() - 1;
+                            panel = None;
                             project_status = Some(format!("Server added: {id}"));
                             dirty = true;
                             continue;
@@ -444,6 +490,7 @@ pub async fn run_workspace(
                             parked.push(project_connection(&tab));
                             standby.push(tab.spec);
                             active = active.min(tabs.len().saturating_sub(1));
+                            panel = None;
                             project_status = Some(format!("Server closed: {id}"));
                             dirty = true;
                             continue;
@@ -577,6 +624,7 @@ mod tests {
             spec: super::ClientSpec {
                 id: id.into(),
                 endpoint: format!("opc.tcp://127.0.0.1/{id}"),
+                application_uri: "urn:test:client".into(),
                 namespace_uris: vec!["urn:test".into()],
                 namespace_aliases: Default::default(),
                 role: format!("client {id}"),

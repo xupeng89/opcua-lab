@@ -1,3 +1,4 @@
+mod security_panel;
 mod workspace;
 
 use anyhow::{Context, Result};
@@ -73,6 +74,7 @@ fn client_spec(
     Ok(ClientSpec {
         id: connection_id.to_owned(),
         endpoint: opcua.endpoint.clone(),
+        application_uri: opcua.application_uri.clone(),
         namespace_uris: opcua.namespace_uris.clone(),
         namespace_aliases: opcua.namespace_aliases.clone(),
         role,
@@ -138,7 +140,8 @@ fn split_specs(
 }
 
 fn main() -> Result<()> {
-    let config = load_config("config/client.toml")?;
+    let client_config_path = PathBuf::from("config/client.toml");
+    let config = load_config(&client_config_path)?;
     validate_config(&config)?;
     let (requested, browse_root, project_path) = parse_args()?;
 
@@ -151,7 +154,13 @@ fn main() -> Result<()> {
     let local = LocalSet::new();
     local.block_on(
         &runtime,
-        run_workspace(specs, standby, browse_root, project_path),
+        run_workspace(
+            specs,
+            standby,
+            browse_root,
+            project_path,
+            client_config_path,
+        ),
     )
 }
 

@@ -206,6 +206,8 @@ cargo run -p opcua-server
 
 不指定 `--connection` 时，Client TUI 会同时启动 `client.toml` 中所有启用的 Client 连接；每个 Server 有独立的会话、订阅、Watch View 和重连状态，顶部标签用 `[` / `]` 切换，后台 Server 继续收值。
 
+按 `K` 打开当前 Server 标签的证书页：查看证书摘要；`g` 生成客户端自签名证书、`i` 导入已有证书/私钥（校验密钥匹配）、`t` 信任服务端证书或 CA；动作需 `y` 二次确认，路径写回 `client.toml`，已有证书先备份。
+
 ### 5.1 当前项目保存
 
 Client TUI 默认读写 `config/client_project.toml`，按 `S` 保存，`q` / `Ctrl-C` 退出前也会保存。项目文件只保存工作区状态：激活的 Server 标签、每个连接的方式/浏览根、Watch View 及点位/启停状态；连接端点、安全策略、证书和密码仍以 `client.toml` 为准，不会复制到项目文件。

@@ -255,25 +255,8 @@ fn generate_ca_signed(
     let private_key =
         fs::read(&key_path).with_context(|| format!("读取新私钥失败: {}", key_path.display()))?;
 
-    let certificate_public = run_openssl([
-        "x509".into(),
-        "-inform".into(),
-        "DER".into(),
-        "-in".into(),
-        cert_path.into_os_string(),
-        "-noout".into(),
-        "-pubkey".into(),
-    ])?;
-    let private_public = run_openssl([
-        "pkey".into(),
-        "-in".into(),
-        key_path.into_os_string(),
-        "-pubout".into(),
-    ])?;
-    ensure!(
-        certificate_public.stdout == private_public.stdout,
-        "新证书与私钥不匹配，未覆盖现有文件"
-    );
+    crate::security::validate_key_pair(&certificate_der, &private_key)
+        .context("新证书与私钥不匹配，未覆盖现有文件")?;
 
     Ok(GeneratedCertificate {
         certificate_der,

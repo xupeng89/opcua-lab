@@ -1000,6 +1000,7 @@ dependencies = [
  "comm-opcua",
  "comm-tui",
  "crossterm",
+ "ratatui",
  "tokio",
 ]
 

@@ -1,6 +1,6 @@
 # 证书管理改造计划
 
-> 状态：实施中。P0、P1 CLI 与 P2（服务端 TUI 安全预检、rejected 信任管理、配置写回、叶子证书轮换 UI）已完成；客户端证书面板与 CA/CSR 待后续阶段。
+> 状态：实施中。P0、P1 CLI、P2（服务端安全预检/rejected/写回/轮换）与客户端证书页（生成/导入/信任/写回）已完成；CSR 与 CA 签发工作流待后续阶段。
 > 目标：把当前“手工跑脚本生成证书 + 配置文件填路径”的方式，改成应用内可初始化、查看、导入、信任和轮换证书；服务端优先，客户端紧随。
 > 原则：不改变现有 OPC UA 安全协议与默认单 ns 行为；证书生成必须是显式动作，不在启动时自动生成。
 
@@ -16,13 +16,16 @@
 - `comm_opcua::security::trust`：读取 rejected DER、找签发 CA、把 CA 或叶子证书提升进 `trust_list`，原文件保留；
 - `comm_opcua::security::rotate`：规划并执行服务端叶子轮换（有 `pki/ca` 时用现有 CA 签发，无 CA 时自签名），旧证书/私钥备份、失败恢复；
 - Server TUI 安全页 `R` 轮换入口：二次确认、断线提示、显示新指纹与备份路径；
+- Client TUI 证书页（`K`）：查看当前证书、生成客户端自签名证书、导入证书/私钥（校验密钥匹配）、信任服务端/CA，动作后写回 `client.toml`；
+- `security::validate_key_pair`：复用 open62541 `UA_CertificateUtils_checkKeyPair`，导入与轮换共用；
 - 普通启动前用 `ServerSecurityPrecheck` 一次性给出可执行错误提示（含 `--init-security`）；
-- 测试：证书生成/解析/写盘、服务端初始化、CLI 参数、配置写回、rejected 列表与信任提升、预检、自签名/CA 签发轮换。
+- 测试：证书生成/解析/写盘、服务端初始化、CLI 参数、配置写回、rejected 列表与信任提升、预检、自签名/CA 签发轮换、客户端证书页生成/备份/写回。
 
 尚未完成：
 
 - 证书 SAN / Application URI 的导入后校验（当前摘要只有 CN、签发者、有效期、指纹、自签名标记）；
-- 客户端证书面板、CSR、根 CA 签发、证书轮换 UI。
+- CSR 与根 CA 签发工作流；
+- 客户端多证书组切换与连接前读取服务端证书详情（当前按连接配置一组证书，信任需手工导入路径）。
 
 > 说明：当前 `--init-security` 只生成服务端自签名证书，不生成客户端证书/根 CA；`trust_list` 为空时服务端仍不能启动，需要放入客户端 CA 或临时 `accept_all`。完整开发 PKI 仍用 `scripts/gen-dev-certs.sh`。
 
@@ -229,6 +232,7 @@ pub fn set_security_paths(
 | `crates/comm-opcua/src/security/rotate.rs` | 叶子证书轮换规划、CA 签发/自签名、备份与失败恢复（已实现） |
 | `apps/opcua-server/src/main.rs` | `--init-security` 入口、配置写回与启动预检提示（已实现） |
 | `apps/opcua-server-tui/src/precheck_ui.rs` / `security_panel.rs` | 启动预检页与运行时安全页（已实现，叠加在现有 TUI 帧上） |
+| `apps/opcua-client-tui/src/security_panel.rs` | 客户端证书页：生成/导入/信任/写回 `client.toml`（已实现） |
 | `apps/opcua-client-tui/src/` | 新增证书面板、生成/导入/信任动作，接线 `ClientSpec.security` |
 | `crates/comm-tui/src/` | 如两端复用，提供证书信息 view model/面板渲染；否则先在各 TUI 内做薄封装 |
 | `scripts/gen-dev-certs.sh` | 保留作为无 GUI/CI 的备用路径，文档标注与 UI 生成等价 |
@@ -262,13 +266,14 @@ pub fn set_security_paths(
 - 叶子证书轮换 UI：安全页按 `R`，二次确认后调用 `rotation::rotate_server_leaf`；有 `pki/ca/ca.der` + `ca.key` 时用现有 CA 签发（客户端信任链不变），否则自签名并提示需重新信任；旧证书/私钥备份，写盘失败自动恢复；
 - 测试：配置写回保留注释/备份、rejected 列表与提升、预检通过/失败、自签名与 CA 签发轮换；真实拒绝→信任→重连待 UaExpert 手工验收。
 
-### P3 · 客户端证书面板（2–3 天）
+### P3 · 客户端证书面板（已完成主体）
 
-- 生成客户端自签名证书；
-- 导入证书/私钥并校验；
-- 选择连接使用哪组证书，写回 `client.toml`；
-- 查看/信任服务端证书；
-- TUI 测试与真实 Server 连接测试。
+- 生成客户端自签名证书，已有文件先备份；
+- 导入证书/私钥并校验有效期与密钥匹配；
+- 当前连接使用哪组证书由 `client.toml` 路径决定，生成/导入后写回；
+- 信任服务端证书或签发 CA 到 `trust-client`；
+- 测试：面板按键/生成/备份/配置写回；真实 Server 连接测试待下一阶段。
+- 未做：连接前读取并展示服务端证书详情、多组证书切换（需要把服务端证书从发现/连接层回传 TUI）。
 
 ### P4 · 文档与回归（1 天）
 

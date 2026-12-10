@@ -4,7 +4,7 @@
 //! 公共 API 通过 `comm_opcua::security` re-export，调用方无需引用本文件。
 
 use anyhow::{Context, Result, ensure};
-use open62541::{Certificate, ua};
+use open62541::{Certificate, DataType as _, ua};
 use std::{
     fs,
     net::IpAddr,
@@ -199,6 +199,29 @@ pub fn inspect(certificate_der: &[u8]) -> Result<CertificateInfo> {
         sha256_fingerprint: fingerprint,
         self_signed: certificate.subject_is_issuer(),
     })
+}
+
+/// 校验证书与私钥是否匹配。
+///
+/// 直接复用 open62541 的 `UA_CertificateUtils_checkKeyPair`，DER/PEM 均可；
+/// 导入已有证书或轮换后写盘前都应先过这一关，避免把不匹配的一对写进配置。
+pub fn validate_key_pair(certificate: &[u8], private_key: &[u8]) -> Result<()> {
+    ensure!(!certificate.is_empty(), "证书为空，无法校验密钥匹配");
+    ensure!(!private_key.is_empty(), "私钥为空，无法校验密钥匹配");
+    let mut certificate = ua::ByteString::new(certificate);
+    let mut private_key = ua::ByteString::new(private_key);
+    // SAFETY: 两个 ByteString 在调用期间保持有效；函数只读且不接管所有权。
+    let status = unsafe {
+        open62541_sys::UA_CertificateUtils_checkKeyPair(
+            certificate.as_mut_ptr(),
+            private_key.as_mut_ptr(),
+        )
+    };
+    ensure!(
+        status == open62541_sys::UA_STATUSCODE_GOOD,
+        "证书与私钥不匹配（status={status}）"
+    );
+    Ok(())
 }
 
 /// 检查证书当前是否在有效期内。
