@@ -1,8 +1,26 @@
 # 证书管理改造计划
 
-> 状态：计划稿，未开始实现
+> 状态：实施中。P0 基础切片与 P1 `--init-security` 已完成；TUI 面板、配置写回、CA/CSR 与服务端信任管理待后续阶段。
 > 目标：把当前“手工跑脚本生成证书 + 配置文件填路径”的方式，改成应用内可初始化、查看、导入、信任和轮换证书；服务端优先，客户端紧随。
 > 原则：不改变现有 OPC UA 安全协议与默认单 ns 行为；证书生成必须是显式动作，不在启动时自动生成。
+
+## 0. 当前实现进度
+
+已完成：
+
+- `comm_opcua::security::certificate`：`CertificateSpec`、自签名证书生成、证书摘要解析、有效期校验、原子写盘与私钥 `0600`；
+- `comm_opcua::security::initialize`：服务端安全连接批量初始化、已有证书跳过硬覆盖、证书/私钥单边缺失拒绝；
+- `opcua-server --init-security` / `--force`：按 `server.toml` 中已配置的 `certificate` / `private_key` 路径生成服务端证书并创建 `trust_list` 目录；
+- 测试：证书生成/解析/写盘、服务端初始化、CLI 参数。
+
+尚未完成：
+
+- 证书 SAN / Application URI 的导入后校验（当前摘要只有 CN、签发者、有效期、指纹、自签名标记）；
+- `server.toml` 路径写回；
+- 服务端 TUI 安全预检/安全页、rejected 目录可视化；
+- 客户端证书面板、CSR、根 CA 签发、证书轮换 UI。
+
+> 说明：当前 `--init-security` 只生成服务端自签名证书，不生成客户端证书/根 CA；`trust_list` 为空时服务端仍不能启动，需要放入客户端 CA 或临时 `accept_all`。完整开发 PKI 仍用 `scripts/gen-dev-certs.sh`。
 
 ## 1. 结论与范围
 

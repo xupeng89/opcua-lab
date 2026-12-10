@@ -13,6 +13,15 @@ use std::{
     time::UNIX_EPOCH,
 };
 
+mod certificate;
+pub use certificate::{
+    CertificateInfo, CertificateSpec, GeneratedCertificate, generate_self_signed, inspect,
+    validate_time, write_generated,
+};
+
+mod initialize;
+pub use initialize::{CertificateInitOutcome, initialize_server_certificates, inspect_file};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SecurityPolicy {
     None,

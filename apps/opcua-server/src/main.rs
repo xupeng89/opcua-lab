@@ -6,6 +6,7 @@ use comm_config::{
 use comm_modbus::{ModbusConnections, ModbusSource};
 use comm_opcua::{
     LdsServer, PointValueSource, SimulationSource, StaticSource, run_server_with_source,
+    security::initialize_server_certificates,
 };
 use std::path::{Path, PathBuf};
 
@@ -25,6 +26,8 @@ struct Args {
     profile: Option<String>,
     config: Option<PathBuf>,
     points: Option<PathBuf>,
+    init_security: bool,
+    force: bool,
 }
 
 /// 解析 `--source <simulation|static|modbus>`、`--profile <name>`、
@@ -34,6 +37,8 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args> {
     let mut profile = None;
     let mut config = None;
     let mut points = None;
+    let mut init_security = false;
+    let mut force = false;
     let mut args = args.peekable();
     while let Some(arg) = args.next() {
         if let Some(value) = arg.strip_prefix("--profile=") {
@@ -49,6 +54,12 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args> {
             continue;
         }
         match arg.as_str() {
+            "--init-security" => {
+                init_security = true;
+            }
+            "--force" => {
+                force = true;
+            }
             "--source" => {
                 let Some(value) = args.next() else {
                     bail!("--source 需要一个取值：simulation / static / modbus");
@@ -82,7 +93,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args> {
                 bail!(
                     "未知参数 {other}；用法：opcua-server [--source simulation|static|modbus] \
                      [--profile secure|no_security] [--config <server.toml>] \
-                     [--points <points.toml>]"
+                     [--points <points.toml>] [--init-security] [--force]"
                 )
             }
         }
@@ -92,6 +103,8 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args> {
         profile,
         config,
         points,
+        init_security,
+        force,
     })
 }
 
@@ -139,11 +152,44 @@ fn main() -> Result<()> {
     validate_config(&app)?;
     validate_points(&points)?;
 
-    let source = build_source(args.source, &app)?;
-    comm_core::log_out!("[Source] 数据源: {}", source.name());
-
     // 应用层负责从整份配置里提取 OPC UA 角色配置，协议层只看到 UA 连接。
     let opcua = OpcuaConnections::from_config(&app, OpcuaRole::Server);
+
+    if args.init_security {
+        let outcomes = initialize_server_certificates(&opcua, args.force)?;
+        for outcome in outcomes {
+            if outcome.created {
+                comm_core::log_out!(
+                    "[Security] 已生成证书: {} -> {} / {}",
+                    outcome.connection_id,
+                    outcome.certificate_path.display(),
+                    outcome.private_key_path.display()
+                );
+                if let Some(info) = outcome.info {
+                    comm_core::log_out!(
+                        "[Security]   CN={} 有效期={}..{} SHA256={}",
+                        info.subject_common_name.as_deref().unwrap_or("<无>"),
+                        info.not_before_unix,
+                        info.not_after_unix,
+                        info.sha256_fingerprint
+                    );
+                }
+            } else {
+                comm_core::log_out!(
+                    "[Security] 证书已存在，跳过: {} / {}",
+                    outcome.certificate_path.display(),
+                    outcome.private_key_path.display()
+                );
+            }
+            if let Some(trust) = outcome.trust_list {
+                comm_core::log_out!("[Security] 信任目录: {}", trust.display());
+            }
+        }
+        return Ok(());
+    }
+
+    let source = build_source(args.source, &app)?;
+    comm_core::log_out!("[Source] 数据源: {}", source.name());
 
     // 内置 LDS：进程内额外起一台 DiscoveryServer，省掉外部 LDS 依赖。
     // 没有显式配置 discovery.lds 的 Server 连接自动注册到它。
@@ -259,6 +305,16 @@ mod tests {
         assert_eq!(args.profile.as_deref(), Some("no_security"));
         assert_eq!(args.config, None);
         assert_eq!(args.points, None);
+        assert!(!args.init_security);
+        assert!(!args.force);
+    }
+
+    #[test]
+    fn security_init_flags_are_selectable() {
+        let args =
+            parse_args(["--init-security", "--force"].into_iter().map(String::from)).unwrap();
+        assert!(args.init_security);
+        assert!(args.force);
     }
 
     #[test]

@@ -5,7 +5,7 @@ edition = "2024"
 
 [dependencies]
 anyhow.workspace = true
-open62541.workspace = true
+open62541 = { workspace = true, features = ["x509"] }
 open62541-sys.workspace = true
 comm-config = { path = "../comm-config" }
 comm-core = { path = "../comm-core" }

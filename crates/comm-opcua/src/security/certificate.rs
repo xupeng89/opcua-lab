@@ -1,0 +1,399 @@
+//! 证书生成、解析与写盘。
+//!
+//! 这里只做“显式生成/检查”，不在配置加载或建连时自动创建证书。
+//! 公共 API 通过 `comm_opcua::security` re-export，调用方无需引用本文件。
+
+use anyhow::{Context, Result, ensure};
+use open62541::{Certificate, ua};
+use std::{
+    fs,
+    net::IpAddr,
+    path::{Path, PathBuf},
+    process,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+/// 生成证书所需的最小描述。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CertificateSpec {
+    pub common_name: String,
+    pub organization: String,
+    pub country: String,
+    pub application_uri: String,
+    pub dns_names: Vec<String>,
+    pub ip_addresses: Vec<IpAddr>,
+    pub validity_days: u16,
+    pub key_bits: u16,
+}
+
+/// 生成结果：证书 DER + 私钥原始字节。
+#[derive(Clone, Debug)]
+pub struct GeneratedCertificate {
+    pub certificate_der: Vec<u8>,
+    pub private_key: Vec<u8>,
+}
+
+/// 证书只读摘要； SAN/URI 校验在后续迭代补齐。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CertificateInfo {
+    pub subject_common_name: Option<String>,
+    pub issuer_common_name: Option<String>,
+    pub not_before_unix: i64,
+    pub not_after_unix: i64,
+    pub sha256_fingerprint: String,
+    pub self_signed: bool,
+}
+
+impl CertificateSpec {
+    /// 服务端证书：CN 取 Application URI 末段，SAN 覆盖 endpoint 与 Application URI。
+    pub fn for_server(endpoint: &str, application_uri: &str) -> Result<Self> {
+        let host = endpoint_host(endpoint)?;
+        let mut dns_names = vec!["localhost".to_owned()];
+        let mut ip_addresses = vec![IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)];
+
+        if host.eq_ignore_ascii_case("localhost") {
+            // 已有 localhost DNS；保留回环 IP。
+        } else if let Ok(ip) = host.parse::<IpAddr>() {
+            if !ip.is_unspecified() && !ip_addresses.contains(&ip) {
+                ip_addresses.push(ip);
+            }
+        } else if is_wildcard_host(&host) {
+            // 0.0.0.0 / :: 不能直接进 SAN；补本机非回环地址，跨机时仍建议显式传 IP。
+            if let Ok(interfaces) = if_addrs::get_if_addrs() {
+                for interface in interfaces {
+                    let ip = interface.ip();
+                    if !ip.is_loopback() && !ip.is_unspecified() && !ip_addresses.contains(&ip) {
+                        ip_addresses.push(ip);
+                    }
+                }
+            }
+        } else {
+            dns_names.push(host);
+        }
+
+        Ok(Self {
+            common_name: common_name_from_uri(application_uri),
+            organization: "DTSP".to_owned(),
+            country: "CN".to_owned(),
+            application_uri: application_uri.to_owned(),
+            dns_names,
+            ip_addresses,
+            validity_days: 3650,
+            key_bits: 2048,
+        })
+    }
+
+    /// 客户端证书：默认 localhost/回环地址，Application URI 由调用方提供。
+    pub fn for_client(application_uri: &str) -> Self {
+        Self {
+            common_name: common_name_from_uri(application_uri),
+            organization: "DTSP".to_owned(),
+            country: "CN".to_owned(),
+            application_uri: application_uri.to_owned(),
+            dns_names: vec!["localhost".to_owned()],
+            ip_addresses: vec![IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)],
+            validity_days: 3650,
+            key_bits: 2048,
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(!self.common_name.trim().is_empty(), "证书 CN 不能为空");
+        ensure!(
+            !self.application_uri.trim().is_empty(),
+            "证书 Application URI 不能为空"
+        );
+        ensure!(
+            !self.dns_names.is_empty() || !self.ip_addresses.is_empty(),
+            "证书至少需要一个 DNS 或 IP SAN"
+        );
+        ensure!(
+            (1024..=4096).contains(&self.key_bits),
+            "证书密钥长度必须在 1024..=4096 之间"
+        );
+        ensure!(
+            (1..=3650).contains(&self.validity_days),
+            "证书有效期必须在 1..=3650 天之间"
+        );
+        Ok(())
+    }
+}
+
+/// 用 open62541 生成自签名 X.509 证书。
+pub fn generate_self_signed(spec: &CertificateSpec) -> Result<GeneratedCertificate> {
+    spec.validate()?;
+
+    let mut subject = Vec::new();
+    for value in [
+        format!("C={}", spec.country),
+        format!("O={}", spec.organization),
+        format!("CN={}", spec.common_name),
+    ] {
+        subject
+            .push(ua::String::new(&value).with_context(|| format!("构造证书主题失败: {value}"))?);
+    }
+
+    let mut alt_names = Vec::new();
+    for dns in &spec.dns_names {
+        alt_names.push(
+            ua::String::new(&format!("DNS:{dns}"))
+                .with_context(|| format!("构造 DNS SAN 失败: {dns}"))?,
+        );
+    }
+    for ip in &spec.ip_addresses {
+        alt_names.push(
+            ua::String::new(&format!("IP:{ip}"))
+                .with_context(|| format!("构造 IP SAN 失败: {ip}"))?,
+        );
+    }
+    alt_names.push(
+        ua::String::new(&format!("URI:{}", spec.application_uri)).context("构造 URI SAN 失败")?,
+    );
+
+    let key_size = ua::QualifiedName::new(0, "key-size-bits");
+    let expires = ua::QualifiedName::new(0, "expires-in-days");
+    let params = ua::KeyValueMap::from_slice(&[
+        (
+            &key_size,
+            &ua::Variant::scalar(ua::UInt16::new(spec.key_bits)),
+        ),
+        (
+            &expires,
+            &ua::Variant::scalar(ua::UInt16::new(spec.validity_days)),
+        ),
+    ]);
+
+    let (certificate, private_key) = open62541::create_certificate(
+        &ua::Array::from_slice(&subject),
+        &ua::Array::from_slice(&alt_names),
+        &ua::CertificateFormat::DER,
+        Some(&params),
+    )
+    .context("open62541 生成自签名证书失败")?;
+
+    Ok(GeneratedCertificate {
+        certificate_der: certificate.as_bytes().to_vec(),
+        private_key: private_key.as_bytes().to_vec(),
+    })
+}
+
+/// 解析证书摘要，用于启动前提示和 TUI 展示。
+pub fn inspect(certificate_der: &[u8]) -> Result<CertificateInfo> {
+    let certificate = Certificate::from_bytes(certificate_der)
+        .into_x509()
+        .context("证书解析失败（需要 DER 或 PEM）")?;
+    let fingerprint = certificate
+        .sha256_fingerprint()
+        .context("计算证书 SHA-256 指纹失败")?;
+    let fingerprint = fingerprint
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02X}"))
+        .collect::<String>();
+
+    Ok(CertificateInfo {
+        subject_common_name: certificate.subject_common_name(),
+        issuer_common_name: certificate.issuer_common_name(),
+        not_before_unix: certificate.validity_not_before().timestamp(),
+        not_after_unix: certificate.validity_not_after().timestamp(),
+        sha256_fingerprint: fingerprint,
+        self_signed: certificate.subject_is_issuer(),
+    })
+}
+
+/// 检查证书当前是否在有效期内。
+pub fn validate_time(info: &CertificateInfo) -> Result<()> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .context("系统时间早于 UNIX_EPOCH")?
+        .as_secs() as i64;
+    ensure!(
+        now >= info.not_before_unix,
+        "证书尚未生效（notBefore={}）",
+        info.not_before_unix
+    );
+    ensure!(
+        now <= info.not_after_unix,
+        "证书已过期（notAfter={}）",
+        info.not_after_unix
+    );
+    Ok(())
+}
+
+/// 原子写入证书与私钥；默认拒绝覆盖已有文件。
+pub fn write_generated(
+    certificate_path: &Path,
+    private_key_path: &Path,
+    generated: &GeneratedCertificate,
+    overwrite: bool,
+) -> Result<()> {
+    ensure!(
+        !generated.certificate_der.is_empty(),
+        "生成的证书为空，拒绝写盘"
+    );
+    ensure!(
+        !generated.private_key.is_empty(),
+        "生成的私钥为空，拒绝写盘"
+    );
+
+    for path in [certificate_path, private_key_path] {
+        ensure!(
+            overwrite || !path.exists(),
+            "证书文件已存在，拒绝覆盖: {}（如需轮换请显式确认）",
+            path.display()
+        );
+    }
+
+    write_atomic(certificate_path, &generated.certificate_der)?;
+    write_atomic(private_key_path, &generated.private_key)?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(private_key_path, fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("设置私钥权限失败: {}", private_key_path.display()))?;
+    }
+
+    Ok(())
+}
+
+fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("创建证书目录失败: {}", parent.display()))?;
+    }
+    let temporary = temporary_path(path);
+    fs::write(&temporary, contents)
+        .with_context(|| format!("写入临时证书失败: {}", temporary.display()))?;
+    #[cfg(windows)]
+    if path.exists() {
+        fs::remove_file(path).with_context(|| format!("移除旧证书失败: {}", path.display()))?;
+    }
+    if let Err(error) = fs::rename(&temporary, path) {
+        let _ = fs::remove_file(&temporary);
+        return Err(error).with_context(|| format!("替换证书失败: {}", path.display()));
+    }
+    Ok(())
+}
+
+fn temporary_path(path: &Path) -> PathBuf {
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("certificate");
+    path.with_file_name(format!(".{file_name}.tmp.{}", process::id()))
+}
+
+fn endpoint_host(endpoint: &str) -> Result<String> {
+    let rest = endpoint
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(endpoint);
+    let authority = rest.split('/').next().unwrap_or(rest);
+    if let Some(rest) = authority.strip_prefix('[') {
+        return rest
+            .split_once(']')
+            .map(|(host, _)| host.to_owned())
+            .context("IPv6 endpoint 缺少 ]");
+    }
+    let host = authority
+        .rsplit_once(':')
+        .map(|(host, port)| {
+            if port.chars().all(|value| value.is_ascii_digit()) {
+                host
+            } else {
+                authority
+            }
+        })
+        .unwrap_or(authority);
+    ensure!(!host.is_empty(), "endpoint 缺少主机名: {endpoint}");
+    Ok(host.to_owned())
+}
+
+fn is_wildcard_host(host: &str) -> bool {
+    matches!(host, "0.0.0.0" | "::" | "*")
+}
+
+fn common_name_from_uri(application_uri: &str) -> String {
+    let tail = application_uri
+        .rsplit([':', '/', '#'])
+        .find(|segment| !segment.is_empty())
+        .unwrap_or("opcua");
+    let normalized: String = tail
+        .chars()
+        .map(|value| {
+            if value.is_ascii_alphanumeric() || matches!(value, '-' | '_' | '.') {
+                value
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if normalized.is_empty() {
+        "opcua".to_owned()
+    } else {
+        normalized
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CertificateSpec, generate_self_signed, inspect, validate_time, write_generated};
+    use std::net::IpAddr;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("系统时间应晚于 UNIX_EPOCH")
+            .as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("opcua-cert-{name}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&path).expect("创建临时目录失败");
+        path
+    }
+
+    #[test]
+    fn server_spec_uses_endpoint_host_and_application_uri() {
+        let spec = CertificateSpec::for_server("opc.tcp://127.0.0.1:8840", "urn:dtsp:opcua:server")
+            .expect("构造服务端证书描述失败");
+        assert_eq!(spec.common_name, "server");
+        assert!(spec.dns_names.contains(&"localhost".to_owned()));
+        assert!(
+            spec.ip_addresses
+                .contains(&IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
+        );
+        assert_eq!(spec.application_uri, "urn:dtsp:opcua:server");
+    }
+
+    #[test]
+    fn generated_certificate_is_parseable_and_time_valid() {
+        let spec = CertificateSpec::for_client("urn:dtsp:opcua:client");
+        let generated = generate_self_signed(&spec).expect("生成自签名证书失败");
+        let info = inspect(&generated.certificate_der).expect("解析生成的证书失败");
+        assert_eq!(info.subject_common_name.as_deref(), Some("client"));
+        assert!(info.self_signed);
+        validate_time(&info).expect("新证书应在有效期内");
+        assert_eq!(info.sha256_fingerprint.len(), 64);
+    }
+
+    #[test]
+    fn write_refuses_existing_files_without_overwrite() {
+        let directory = temp_dir("write");
+        let certificate = directory.join("client.der");
+        let private_key = directory.join("client.key");
+        let generated = generate_self_signed(&CertificateSpec::for_client("urn:dtsp:opcua:client"))
+            .expect("生成自签名证书失败");
+
+        write_generated(&certificate, &private_key, &generated, false).expect("首次写入应成功");
+        let error = write_generated(&certificate, &private_key, &generated, false)
+            .expect_err("重复写入应被拒绝");
+        assert!(error.to_string().contains("拒绝覆盖"), "{error}");
+
+        write_generated(&certificate, &private_key, &generated, true).expect("显式覆盖应成功");
+        let _ = std::fs::remove_dir_all(directory);
+    }
+}

@@ -52,6 +52,13 @@ ppt-work/       演示说明的ppt
 ./scripts/gen-dev-certs.sh
 ```
 
+如果只缺服务端证书，也可以用 `--init-security` 生成自签名服务端证书并创建信任目录（不会生成客户端证书/根 CA，`trust_list` 仍需放入客户端 CA 或临时 `accept_all`）：
+
+```sh
+cargo run -p opcua-server -- --profile secure --init-security
+# 显式路径：cargo run -p opcua-server -- --config config/server.toml --points config/points.toml --init-security
+```
+
 输出到 `config/pki/`（已被 `.gitignore` 忽略，不要入库）：
 
 ```
@@ -71,7 +78,7 @@ config/pki/
 
 服务端约 1 秒内自动重载新证书，客户端不用改信任目录。脚本不生成 CRL；配置了 `crl_list` 时按 [docs/安全配置与多实例.md](docs/安全配置与多实例.md) 用 `openssl ca -gencrl` 生成并转 DER。
 
-证书、私钥、信任目录在 `config/server.toml`、`config/client.toml` 的 `[connections.opcua.security]` 中配置；`certificate` / `private_key` 必须是 DER，PEM 会被拒绝。
+证书、私钥、信任目录在 `config/server.toml`、`config/client.toml` 的 `[connections.opcua.security]` 中配置；`certificate` 支持 DER/PEM，`private_key` 支持 DER/PEM，`trust_list` 目录内的信任证书必须是 DER。
 
 ### 3. 构建
 
