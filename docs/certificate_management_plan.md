@@ -1,0 +1,287 @@
+# 证书管理改造计划
+
+> 状态：计划稿，未开始实现
+> 目标：把当前“手工跑脚本生成证书 + 配置文件填路径”的方式，改成应用内可初始化、查看、导入、信任和轮换证书；服务端优先，客户端紧随。
+> 原则：不改变现有 OPC UA 安全协议与默认单 ns 行为；证书生成必须是显式动作，不在启动时自动生成。
+
+## 1. 结论与范围
+
+### 1.1 服务端需要，但形态不是完整 UaExpert
+
+服务端在安全模式下启动前必须有：
+
+- `certificate` / `private_key`
+- `trust_list`，或显式 `accept_all = true`
+
+当前缺的是“首次安全初始化”和“信任链管理”，不是安全通道本身。服务端应提供：
+
+1. 首次初始化向导或 CLI，生成服务端证书/私钥和信任目录；
+2. 证书只读信息与启动前校验；
+3. 显式轮换叶子证书，保留根 CA；
+4. 查看 `rejected_dir` 中不受信客户端证书，并把签发 CA 加入 `trust_list`。
+
+不建议服务端每次启动自动生成证书，也不建议把证书生成放在普通连接面板里；证书是服务身份，重建会导致已有客户端信任失效。
+
+### 1.2 客户端需要自己的证书管理
+
+客户端需要：
+
+1. 生成客户端自签名证书或 CSR；
+2. 导入已有证书/私钥，选择当前连接使用哪一组；
+3. 查看服务端证书并导入信任目录；
+4. 展示证书主题、SAN、Application URI、有效期、指纹和密钥匹配结果。
+
+### 1.3 本期不做
+
+- 完整 GDS / CA 服务端；
+- CSR 审批流、CA 签发工作流（可作为后续扩展）；
+- ECC 证书；
+- PKCS#12 / 加密私钥仓库；
+- CRL 生成器（继续使用外部 `openssl ca -gencrl`）；
+- 自动接受服务端证书、自动覆盖已有私钥；
+- UaExpert 全量功能复刻。
+
+## 2. 当前基线
+
+| 能力 | 现状 | 缺口 |
+| --- | --- | --- |
+| 服务端证书加载 | `SecuritySettings::load_certificate_bytes` 从配置路径读取 | 证书不存在时只能报错，没有生成入口 |
+| 客户端证书加载 | `connection.rs` 建连时读取证书/私钥 | 同上 |
+| 开发证书 | `scripts/gen-dev-certs.sh` 用 OpenSSL 生成 CA、Server/Client 证书 | 依赖 bash/openssl，不是应用能力 |
+| 服务端信任 | `trust_list` + `rejected_dir`，`GetRejectedList` 不读取 rejected 目录 | 无 UI/命令查看和提升信任 |
+| 服务端轮换 | `scripts/rotate-server-cert.sh`，`reload.rs` 监听证书/信任目录并重建 UA_Server | 无应用内入口，生成与校验仍靠脚本 |
+| 客户端文件监听 | `SecurityFileWatcher` 检测证书/私钥/信任目录变化并重连 | 只监听，不管理 |
+| 证书解析 | `open62541` 可选 `x509` feature 可把证书转 `X509Certificate` | 未启用，也没有统一信息模型 |
+
+## 3. 设计
+
+### 3.1 共享证书核心
+
+新增 `crates/comm-opcua/src/security/certificate.rs`，由 `security.rs` 声明子模块并统一 re-export。调用方只使用 `comm_opcua::security::...`，不直接依赖子模块路径。
+
+建议 API：
+
+```rust
+pub struct CertificateSpec {
+    pub common_name: String,
+    pub organization: String,
+    pub country: String,
+    pub application_uri: String,
+    pub dns_names: Vec<String>,
+    pub ip_addresses: Vec<IpAddr>,
+    pub validity_days: u16,
+    pub key_bits: u16,
+}
+
+pub struct GeneratedCertificate {
+    pub certificate_der: Vec<u8>,
+    pub private_key: Vec<u8>,
+}
+
+pub struct CertificateInfo {
+    pub subject: String,
+    pub issuer: String,
+    pub not_before: SystemTime,
+    pub not_after: SystemTime,
+    pub dns_names: Vec<String>,
+    pub ip_addresses: Vec<IpAddr>,
+    pub application_uris: Vec<String>,
+    pub sha256_fingerprint: String,
+    pub is_ca: bool,
+}
+
+pub fn generate_self_signed(spec: &CertificateSpec) -> Result<GeneratedCertificate>;
+pub fn inspect(certificate: &[u8]) -> Result<CertificateInfo>;
+pub fn validate_for_endpoint(
+    info: &CertificateInfo,
+    endpoint: &str,
+    application_uri: &str,
+) -> Result<()>;
+```
+
+实现要点：
+
+- 生成复用 `open62541::create_certificate`，RSA 2048、默认 3650 天、DER 证书；私钥按现有 `Certificate`/`PrivateKey` 可读格式保存；
+- SAN 必须包含 `DNS:localhost`、`IP:127.0.0.1`、`URI:<application_uri>`；服务端跨机时追加用户选择的网卡 IP；
+- SAN 不允许通配符；`0.0.0.0` 不能直接作为证书 SAN，要求选择实际地址；
+- `validate_for_endpoint` 校验 endpoint host、Application URI、有效期和密钥匹配；
+- `inspect` 用 `open62541` 的 `x509` feature（或等价的纯 Rust X.509 解析）输出主题、签发者、有效期、SAN、SHA-256 指纹；
+- 私钥文件 Unix 权限 `0600`，Windows 使用当前用户 ACL；日志只打印路径、主题和指纹，不打印私钥内容；
+- 写文件采用临时文件 + rename，先校验再覆盖；默认拒绝覆盖已有文件，需显式 `overwrite = true` 或交互确认。
+
+### 3.2 服务端流程
+
+#### 首次初始化
+
+入口优先级：
+
+1. `opcua-server --init-security`：不启动 UA Server，只生成/导入证书并更新配置；
+2. Server TUI 首次安全配置预检：检测到证书缺失时显示初始化页，确认后调用同一服务；
+3. 普通启动仍然只加载，不自动生成；失败信息带上可执行的初始化提示。
+
+流程：
+
+1. 读取 profile 对应 `server.toml`；
+2. 选择或生成服务端证书：
+   - 生成：CN、组织、Application URI、监听地址/SAN、有效期；
+   - 导入：选择已有 DER/PEM 证书与私钥；
+3. 校验证书和私钥匹配、SAN 覆盖 endpoint、Application URI 一致；
+4. 写入 `config/pki/server.der`、`config/pki/server.key`；
+5. 创建 `config/pki/trust-server`；可选把生成时的根 CA 放入；
+6. 用 `toml_edit` 更新 `server.toml` 的 `[connections.opcua.security]` 路径，保留注释和其余配置；
+7. 不自动重启；提示用户重新启动或等待现有文件监听重载。
+
+#### 运行时安全页
+
+服务端 TUI 增加只读安全页：
+
+- 当前证书主题、签发者、有效期、SAN、Application URI、指纹；
+- 私钥是否存在、是否匹配；
+- trust/rejected 目录路径和文件数量；
+- 证书即将过期时在 overview 显示 warning；
+- `R` 显式轮换叶子证书（二次确认，提示客户端会短暂断线）。
+
+#### 被拒证书
+
+- 读取 `rejected_dir` 的 DER 文件，展示 CN、指纹、签发者、有效期；
+- 允许把签发 CA 复制到 `trust_list`，或临时信任单张叶子证书；
+- 操作后复用 `reload.rs` 的文件监听，约 1 秒重建 UA_Server；
+- 不自动信任、不删除原文件，保留审计线索。
+
+### 3.3 客户端流程
+
+Client TUI 增加“安全/证书”面板：
+
+- 当前连接的策略、模式、证书路径、信任目录；
+- 生成客户端自签名证书：CN、Application URI、DNS/IP SAN、有效期；
+- 导入已有证书/私钥：DER/PEM，校验密钥匹配；
+- 选择当前连接使用哪组证书，写回 `client.toml`；
+- 查看服务端证书：连接前/连接后读取并展示主题、SAN、有效期、指纹；
+- 导入服务端证书或签发 CA 到 `trust_list`；
+- 证书变化后沿用 `SecurityFileWatcher`，提示重连。
+
+客户端默认生成路径仍为 `config/pki/client.der` / `client.key`，不改变现有配置结构。
+
+### 3.4 配置写回
+
+不使用整份 TOML 重新序列化，避免丢注释和手写格式。新增 `toml_edit` 依赖，提供：
+
+```rust
+pub fn set_security_paths(
+    config_path: &Path,
+    connection_id: &str,
+    certificate: Option<&Path>,
+    private_key: Option<&Path>,
+    trust_list: Option<&Path>,
+) -> Result<()>;
+```
+
+约束：
+
+- 只改指定 connection 的 `[connections.opcua.security]`；
+- 保留未知字段、注释和数组顺序；
+- 写前备份 `.bak`，写后重新加载并 `validate_config`；
+- 失败不覆盖原文件；
+- 生成文件路径相对仓库根目录，和现有配置保持一致。
+
+### 3.5 安全边界
+
+- 生成动作必须由用户显式触发，不能在 `load_config` 或 `from_config` 里隐式执行；
+- 私钥不进入日志、项目文件、TUI 快照或错误信息；
+- 覆盖已有私钥/证书必须二次确认；
+- 轮换服务端叶子证书必须提示“客户端会短暂断线，需重新验证信任”；
+- 证书生成失败时保留原配置和原文件；
+- 不改变现有 `accept_all` 的“仅实验环境”语义，不在 UI 中默认勾选。
+
+## 4. 文件级改动
+
+| 路径 | 改动 |
+| --- | --- |
+| `crates/comm-opcua/Cargo.toml` | 启用 `open62541` 的 `x509` feature；按需增加 `toml_edit`（若配置写回放在 comm-config） |
+| `crates/comm-opcua/src/security.rs` | 声明 `certificate` 子模块并 re-export 公共 API |
+| `crates/comm-opcua/src/security/certificate.rs` | 新增证书生成、解析、校验、文件写入 |
+| `crates/comm-config/Cargo.toml` | 增加 `toml_edit`，用于安全路径写回 |
+| `crates/comm-config/src/security_edit.rs` | 新增按 connection 修改 security 路径、校验、备份 |
+| `apps/opcua-server/src/main.rs` | 增加 `--init-security` 入口与错误提示 |
+| `apps/opcua-server-tui/src/` | 新增安全预检/安全页，接线初始化与 rejected 列表 |
+| `apps/opcua-client-tui/src/` | 新增证书面板、生成/导入/信任动作，接线 `ClientSpec.security` |
+| `crates/comm-tui/src/` | 如两端复用，提供证书信息 view model/面板渲染；否则先在各 TUI 内做薄封装 |
+| `scripts/gen-dev-certs.sh` | 保留作为无 GUI/CI 的备用路径，文档标注与 UI 生成等价 |
+| `docs/安全配置与多实例.md` | 增加应用内初始化、轮换、信任流程 |
+| `README.md` | 首次运行说明改为“UI 初始化或脚本二选一” |
+
+新增文件统一使用下划线 snake_case；公共调用只从目录模块 `security` 暴露，不直接引用 `security/certificate.rs`。
+
+## 5. 分阶段实施
+
+### P0 · 共享证书核心（1–2 天）
+
+- `CertificateSpec` / `GeneratedCertificate` / `CertificateInfo`；
+- `generate_self_signed`、`inspect`、`validate_for_endpoint`；
+- 私钥权限、原子写、拒绝覆盖；
+- 单测：SAN、URI、密钥匹配、过期校验、非法 CN/空 SAN。
+
+### P1 · 服务端初始化（2–3 天）
+
+- `opcua-server --init-security`；
+- Server TUI 安全预检页；
+- 生成/导入服务端证书，写回 `server.toml`；
+- 启动失败提示带初始化命令；
+- 集成测试：无证书启动失败，初始化后安全启动成功。
+
+### P2 · 服务端信任与轮换（1–2 天）
+
+- 读取 `rejected_dir`，展示 CN/指纹/签发者；
+- 提升签发 CA 到 `trust_list`，触发重载；
+- 叶子证书轮换入口，保留根 CA，二次确认；
+- 测试：拒绝→信任→重连成功；轮换后客户端重连。
+
+### P3 · 客户端证书面板（2–3 天）
+
+- 生成客户端自签名证书；
+- 导入证书/私钥并校验；
+- 选择连接使用哪组证书，写回 `client.toml`；
+- 查看/信任服务端证书；
+- TUI 测试与真实 Server 连接测试。
+
+### P4 · 文档与回归（1 天）
+
+- 更新 `README.md`、`docs/安全配置与多实例.md`、`docs/TUI-使用与测试.md`；
+- 保留脚本路径并注明与 UI 生成的关系；
+- `cargo test --workspace`、clippy、fmt；
+- UaExpert 手工验证：服务端证书、客户端证书、信任链。
+
+## 6. 验收标准
+
+| 编号 | 场景 | 期望 |
+| --- | --- | --- |
+| C1 | 服务端无证书启动安全模式 | 启动失败，提示可执行 `--init-security`，不自动生成 |
+| C2 | 生成服务端自签名证书 | SAN 含 endpoint host、127.0.0.1、Application URI；安全模式启动成功 |
+| C3 | 生成客户端证书并被服务端信任 | 客户端连接成功，读写/订阅正常 |
+| C4 | 证书与私钥不匹配 | 初始化/启动前明确报错，不写配置 |
+| C5 | 证书信息展示 | 主题、签发者、有效期、SAN、URI、SHA-256 指纹正确 |
+| C6 | 服务端拒绝客户端证书 | rejected 目录出现证书；提升签发 CA 后重连成功 |
+| C7 | 服务端轮换叶子证书 | 根 CA 信任不变，客户端短暂断线后自动重连 |
+| C8 | 已有证书被覆盖 | 默认拒绝，必须显式确认；原文件可恢复 |
+| C9 | 旧配置/旧脚本路径 | 不配置新字段时行为不变，`gen-dev-certs.sh` 仍可用 |
+| C10 | 私钥泄露检查 | 日志、错误、项目文件、TUI 快照中不出现私钥内容 |
+
+## 7. 风险与待确认
+
+1. **自签名 vs CSR/CA**：MVP 先做自签名；CSR/CA 签发需要额外证书库和审批流程，建议后续单独立项。
+2. **SAN 覆盖范围**：`0.0.0.0` 监听时不能自动猜网卡地址，初始化 UI 必须让用户选择实际 IP；否则 UaExpert 会报主机名不匹配。
+3. **信任对象**：现有文档要求信任目录放根 CA；自签名证书场景需要明确“信任叶子”还是“先建本地 CA 再签叶子”，实施前先定一个默认策略。
+4. **服务端热重载**：重建 UA_Server 会短暂断开会话；轮换操作必须二次确认，不能在保存配置时静默触发。
+5. **私钥保护**：本期只做文件权限，不做密码加密/系统钥匙串；如果交付环境有更高要求，需要单独设计。
+6. **UI 入口**：服务端先做 CLI + TUI 预检，客户端再做完整面板；不建议一开始同时铺开两端 UI。
+
+## 8. 建议的首个可交付切片
+
+先做 P0 + P1：
+
+- 共享证书生成/校验核心；
+- `opcua-server --init-security`；
+- 服务端启动前预检与错误提示；
+- 生成的证书能启动现有安全 Server，UaExpert 能正常连接。
+
+这一刀不碰客户端 UI，也不改变现有脚本和配置兼容性，风险最低；验证通过后再做客户端证书面板和服务端 rejected/轮换。
