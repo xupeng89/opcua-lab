@@ -96,6 +96,77 @@ async fn publishes_point_updates_to_points_topic() {
     handle.shutdown().await;
 }
 
+/// T11：多 ns 只影响发现键，MQTT 上行仍按全局 point_id 生成 topic。
+#[tokio::test]
+async fn point_ids_from_multiple_namespaces_keep_their_own_topics() {
+    let mut broker = spawn_broker().await;
+    let store = Arc::new(PointStore::new(64));
+    let points = ["LabTemperature", "DemoTemperature"];
+    for (index, point) in points.iter().enumerate() {
+        store
+            .register(*point, PointValue::Double(index as f64 + 1.0))
+            .unwrap();
+        store
+            .register_metadata(
+                (*point).into(),
+                PointMetadata {
+                    writable: true,
+                    min: None,
+                    max: None,
+                },
+            )
+            .unwrap();
+    }
+
+    let handle = spawn(
+        Arc::clone(&store),
+        connection(broker.addr.port(), MqttRole::Publisher),
+    )
+    .expect("启动桥接");
+
+    // 多 ns 只影响发现键，MQTT 仍按配置里的全局唯一点位 ID 生成 topic。
+    store
+        .update("LabTemperature", PointValue::Double(11.0))
+        .unwrap();
+    store
+        .update("DemoTemperature", PointValue::Double(22.0))
+        .unwrap();
+
+    let mut seen = std::collections::HashSet::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline && seen.len() < points.len() {
+        let Some((topic, payload)) = broker.next_received(Duration::from_millis(500)).await else {
+            continue;
+        };
+        for point in points {
+            if topic != format!("{PREFIX}/points/{point}") {
+                continue;
+            }
+            let parsed: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+            if parsed["value"]
+                == serde_json::json!(if point == "LabTemperature" {
+                    11.0
+                } else {
+                    22.0
+                })
+            {
+                seen.insert(point);
+            }
+        }
+    }
+
+    assert_eq!(
+        seen.len(),
+        points.len(),
+        "两个 ns 的点位应分别出现在各自的 point_id topic: {seen:?}"
+    );
+    assert!(
+        seen.iter().all(|point| !point.contains('#')),
+        "MQTT topic 不得使用发现键或别名前缀: {seen:?}"
+    );
+    handle.shutdown().await;
+}
+
 #[tokio::test]
 async fn writes_store_from_set_topic_and_echoes_back() {
     let mut broker = spawn_broker().await;

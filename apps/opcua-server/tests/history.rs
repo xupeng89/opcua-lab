@@ -10,7 +10,7 @@ use comm_opcua::client::{
     delete_raw_modified_history, read_at_time_history, read_at_time_history_with_bounds,
     read_modified_history, read_modified_history_entries, read_processed_average_history,
     read_processed_history, read_processed_history_with_options, read_raw_history,
-    resolve_namespace, update_history_data, write_typed_value,
+    resolve_namespace, resolve_namespaces, update_history_data, write_typed_value,
 };
 use common::{
     TestServer, disconnect, free_port, prepare_secure_config, wait_connectable,
@@ -74,6 +74,42 @@ data_type = "double"
 initial_value = 25.0
 access = "read_write"
 read_roles = ["operator"]
+
+[history]
+sqlite_path = "history.sqlite3"
+"#;
+
+const MULTI_POINTS_WITH_HISTORY: &str = r#"[[objects]]
+id = "LabProcess"
+namespace = "urn:dtsp:opcua:lab"
+browse_name = "Process"
+display_name = "Lab Process"
+
+[[objects]]
+id = "DemoProcess"
+namespace = "urn:dtsp:opcua:demo"
+browse_name = "Process"
+display_name = "Demo Process"
+
+[[points]]
+id = "LabTemperature"
+namespace = "urn:dtsp:opcua:lab"
+parent = "LabProcess"
+browse_name = "Temperature"
+display_name = "Lab Temperature"
+data_type = "double"
+initial_value = 11.0
+access = "read_write"
+
+[[points]]
+id = "DemoTemperature"
+namespace = "urn:dtsp:opcua:demo"
+parent = "DemoProcess"
+browse_name = "Temperature"
+display_name = "Demo Temperature"
+data_type = "double"
+initial_value = 22.0
+access = "read_write"
 
 [history]
 sqlite_path = "history.sqlite3"
@@ -154,6 +190,57 @@ async fn history_read_returns_written_values() -> Result<()> {
             .iter()
             .all(|value| value.source_timestamp().is_some()),
         "HistoryRead 应返回 SourceTimestamp"
+    );
+
+    Ok(())
+}
+
+/// T11：两个 ns 的点位写入后，历史库仍按全局 point_id 分别记录、分别读回。
+#[tokio::test]
+async fn multi_namespace_history_read_returns_values_from_both_namespaces() -> Result<()> {
+    let port = free_port()?;
+    let uris = ["urn:dtsp:opcua:lab", "urn:dtsp:opcua:demo"];
+    let (endpoint, _server) =
+        TestServer::start_with_namespaces(port, MULTI_POINTS_WITH_HISTORY, &uris)?;
+    let client = wait_connectable(&endpoint).await?;
+    let uri_owned: Vec<String> = uris.iter().map(|uri| (*uri).to_owned()).collect();
+    let indices = resolve_namespaces(&client, &uri_owned).await?;
+    let lab = ua::NodeId::string(indices[0], "LabTemperature");
+    let demo = ua::NodeId::string(indices[1], "DemoTemperature");
+
+    for value in ["31", "32"] {
+        write_typed_value(&client, &lab, value).await?;
+        write_typed_value(&client, &demo, &(value.parse::<i32>()? + 10).to_string()).await?;
+    }
+    disconnect(client).await;
+
+    let mut history_client = Client::new(&endpoint)?;
+    let now = unix_nanos(Duration::ZERO)?;
+    let start = ua::DateTime::try_from_unix_timestamp_nanos(now - 60_000_000_000)
+        .context("构造 HistoryRead 起始时间失败")?;
+    let end = ua::DateTime::try_from_unix_timestamp_nanos(now + 60_000_000_000)
+        .context("构造 HistoryRead 结束时间失败")?;
+    let lab_values = read_raw_history(&mut history_client, &lab, &start, &end, 0)?;
+    let demo_values = read_raw_history(&mut history_client, &demo, &start, &end, 0)?;
+    history_client.disconnect();
+
+    let doubles = |values: &[ua::DataValue]| -> Vec<f64> {
+        values
+            .iter()
+            .filter_map(|value| value.value())
+            .filter_map(|variant| variant.to_scalar::<ua::Double>())
+            .map(|value| value.value())
+            .collect()
+    };
+    assert!(
+        doubles(&lab_values).ends_with(&[31.0, 32.0]),
+        "lab ns 历史值不符: {:?}",
+        doubles(&lab_values)
+    );
+    assert!(
+        doubles(&demo_values).ends_with(&[41.0, 42.0]),
+        "demo ns 历史值不符: {:?}",
+        doubles(&demo_values)
     );
 
     Ok(())

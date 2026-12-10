@@ -135,16 +135,9 @@ fn start_server_with_namespaces(
     start_server_on_port(free_port(), store, points_toml, namespace_uris, write_back)
 }
 
-fn start_server_on_port(
-    port: u16,
-    store: &PointStore,
-    points_toml: &str,
-    namespace_uris: Vec<String>,
-    write_back: Option<&WriteBackQueue>,
-) -> InProcessServer {
-    let points: PointsConfig = toml::from_str(points_toml).expect("测试点位配置解析失败");
-    let opcua = OpcuaConfig {
-        endpoint: format!("opc.tcp://127.0.0.1:{port}"),
+fn test_opcua_config(endpoint: String, namespace_uris: Vec<String>) -> OpcuaConfig {
+    OpcuaConfig {
+        endpoint,
         application_uri: "urn:dtsp:opcua:server".into(),
         namespace_uris,
         namespace_aliases: Default::default(),
@@ -156,7 +149,18 @@ fn start_server_on_port(
         discovery: None,
         events: None,
         lds_server: None,
-    };
+    }
+}
+
+fn start_server_on_port(
+    port: u16,
+    store: &PointStore,
+    points_toml: &str,
+    namespace_uris: Vec<String>,
+    write_back: Option<&WriteBackQueue>,
+) -> InProcessServer {
+    let points: PointsConfig = toml::from_str(points_toml).expect("测试点位配置解析失败");
+    let opcua = test_opcua_config(format!("opc.tcp://127.0.0.1:{port}"), namespace_uris);
     let write_stats = Arc::new(WriteStats::default());
     let history = Arc::new(HistoryStore::new(DEFAULT_HISTORY_CAPACITY));
     let runtime = configure_server(
@@ -1053,6 +1057,118 @@ access = "read_only"
 
     client.disconnect().await;
     server.shutdown();
+}
+
+/// 用真实 `configure_server` 触发端点级校验，返回带上下文的错误文本。
+fn configure_error(points_toml: &str, namespace_uris: Vec<String>) -> String {
+    let points: PointsConfig = toml::from_str(points_toml).expect("测试点位配置解析失败");
+    let opcua = test_opcua_config(
+        format!("opc.tcp://127.0.0.1:{}", free_port()),
+        namespace_uris,
+    );
+    let store = PointStore::new(16);
+    let write_stats = Arc::new(WriteStats::default());
+    let history = Arc::new(HistoryStore::new(DEFAULT_HISTORY_CAPACITY));
+    let error = match configure_server(
+        "server-a",
+        &opcua,
+        &points,
+        &store,
+        &write_stats,
+        &history,
+        None,
+    ) {
+        Ok(_) => panic!("跨 ns 配置应在启动阶段失败"),
+        Err(error) => error,
+    };
+    format!("{error:#}")
+}
+
+/// T4：点位父对象跨 ns 时，真实启动路径必须失败，并同时带出端点、点位、父对象和两端 URI。
+#[test]
+fn cross_namespace_point_parent_is_rejected_at_startup() {
+    let toml = r#"[[objects]]
+id = "LabObject"
+namespace = "urn:dtsp:opcua:lab"
+browse_name = "LabObject"
+display_name = "Lab Object"
+
+[[points]]
+id = "DemoTemperature"
+namespace = "urn:dtsp:opcua:demo"
+parent = "LabObject"
+browse_name = "DemoTemperature"
+display_name = "Demo Temperature"
+data_type = "double"
+initial_value = 25.0
+access = "read_only"
+"#;
+    let error = configure_error(
+        toml,
+        vec![
+            "urn:dtsp:opcua:lab".to_owned(),
+            "urn:dtsp:opcua:demo".to_owned(),
+        ],
+    );
+    for expected in [
+        "server-a",
+        "DemoTemperature",
+        "LabObject",
+        "urn:dtsp:opcua:demo",
+        "urn:dtsp:opcua:lab",
+    ] {
+        assert!(error.contains(expected), "错误缺少 {expected}: {error}");
+    }
+}
+
+/// T12：View 引用跨 ns 目标时，真实启动路径必须失败。
+#[test]
+fn cross_namespace_view_reference_is_rejected_at_startup() {
+    let toml = r#"[[objects]]
+id = "LabObject"
+namespace = "urn:dtsp:opcua:lab"
+browse_name = "LabObject"
+display_name = "Lab Object"
+
+[[objects]]
+id = "DemoObject"
+namespace = "urn:dtsp:opcua:demo"
+browse_name = "DemoObject"
+display_name = "Demo Object"
+
+[[points]]
+id = "LabTemperature"
+namespace = "urn:dtsp:opcua:lab"
+parent = "LabObject"
+browse_name = "LabTemperature"
+display_name = "Lab Temperature"
+data_type = "double"
+initial_value = 25.0
+access = "read_only"
+
+[[views]]
+id = "CrossView"
+namespace = "urn:dtsp:opcua:lab"
+browse_name = "CrossView"
+display_name = "Cross View"
+nodes = ["LabTemperature", "DemoObject"]
+"#;
+    let error = configure_error(
+        toml,
+        vec![
+            "urn:dtsp:opcua:lab".to_owned(),
+            "urn:dtsp:opcua:demo".to_owned(),
+        ],
+    );
+    for expected in [
+        "server-a",
+        "CrossView",
+        "DemoObject",
+        "urn:dtsp:opcua:lab",
+        "urn:dtsp:opcua:demo",
+    ] {
+        assert!(error.contains(expected), "错误缺少 {expected}: {error}");
+    }
 }
 
 /// T9：客户端配置了服务端不存在的 URI 时，一次列出全部缺失项。

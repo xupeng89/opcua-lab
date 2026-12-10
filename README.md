@@ -294,9 +294,9 @@ cargo run -p comm-opcua --example mdns_check
 
 ## 已实现能力（摘要）
 
-- **Server**：多实例共享 `PointStore`、安全通道与角色授权、诊断节点、写入/会话审计、点位配置热重载；
+- **Server**：多实例共享 `PointStore`、单端点多 Namespace（对象/点位/View 按 URI 归属，方法随父对象，诊断固定主 ns）、安全通道与角色授权、诊断节点、写入/会话审计、点位配置热重载；
 - **可替换点位数据源**：`server/simulation.rs` 定义推送式 `PointValueSource`，数据源自己控制节奏，通过 `PointUpdateSink::send` 交给生命周期写入 `PointStore`；默认 `SimulationSource` 内部按 20ms tick 检查、按点位 `interval_ms` 推送（默认 1s，可配 20ms），入口已打通：`opcua-server --source simulation|static`（Server TUI 同名参数透传），`static` 为不产数的 `StaticSource`；正式采集用 `CollectorSource` 适配器骨架（采集线程 `handle.publish`，按点位合并最新值后转发）或自实现 trait，经 `run_server_with_source` 注入，地址空间、订阅、诊断与热重载全部复用；
-- **Client**：连接状态机 + 心跳判活 + 指数退避、递归 Browse、类型化读写、批处理、订阅重建；
+- **Client**：连接状态机 + 心跳判活 + 指数退避、递归 Browse（多 Namespace 发现与别名前缀）、类型化读写、批处理、订阅重建；
 - **数据质量**：`FreshnessPolicy`（`reliability.stale_after_ms`）把陈旧值降为 `Uncertain`，断线置 `Bad` 并清空值，三条断线路径统一处理；
 - **端点发现**：`GetEndpoints` 封装 + 按安全策略/模式筛选排序，`connect_with_discovery` 发现失败即报错（不回退直连）；
 - **标准 mDNS 发现（B 路线）**：引 `mdns-sd`，Server 启动时按 `discovery.mdns.enabled` 把自身注册成 `_opcua-tcp._tcp.local.`（实例名 `<application>-<端口>@<网卡>` + `xxx.local.` + 本机地址（IPv4 优先，双栈同时宣告）+ 端口），注册不依赖 open62541 的 mDNS 开关（TXT 带 Part 12 约定的 `path=/` 与 `application`），UaExpert 等标准客户端也能看到；Client TUI 按 `m` 浏览同一服务类型 → 解析出 `host:port`（IPv6 自动补方括号）→ 逐台 `GetEndpoints`，结果并入同一份分组设备列表（`mDNS · <实例名>` 标注）。浏览结果分 `first_match`（第一条匹配耗时）与 `window`（配置窗口），摘要形如 `first 12ms / window 3.0s`；`d` 与 `m` 可并行跑，面板按实际在跑的任务显示状态行。多播在容器/防火墙里可能被拦，失败只打日志、不阻断 Server 启动；自检：`cargo run -p comm-opcua --example mdns_check`；

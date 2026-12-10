@@ -87,6 +87,34 @@ security_mode = "None"
     )
 }
 
+/// 多命名空间测试配置；`namespace_uris` 第一项是主命名空间。
+pub fn server_toml_with_namespaces(port: u16, namespace_uris: &[&str]) -> String {
+    let uris = namespace_uris
+        .iter()
+        .map(|uri| format!("\"{uri}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        r#"[application]
+name = "OPC UA multi-namespace test server"
+config_version = 1
+
+[[connections]]
+id = "opcua-main"
+protocol = "opcua"
+role = "server"
+enabled = true
+
+[connections.opcua]
+endpoint = "opc.tcp://127.0.0.1:{port}"
+application_uri = "urn:dtsp:opcua:server"
+namespace_uris = [{uris}]
+security_policy = "None"
+security_mode = "None"
+"#
+    )
+}
+
 pub fn spawn_server(cwd: &Path) -> Result<Child> {
     spawn_server_with_args(cwd, &[])
 }
@@ -310,6 +338,20 @@ impl TestServer {
     /// 用独立临时端口与临时配置启动真实 opcua-server 二进制，返回 endpoint 与守卫。
     pub fn start(port: u16, points_toml: &str) -> Result<(String, Self)> {
         let config = TempConfig::write(port, &server_toml(port), points_toml)?;
+        Self::start_from_config(port, config)
+    }
+
+    /// 用多个命名空间启动真实服务端，供 T11 等多 ns 端到端测试复用。
+    pub fn start_with_namespaces(
+        port: u16,
+        points_toml: &str,
+        namespace_uris: &[&str],
+    ) -> Result<(String, Self)> {
+        let config = TempConfig::write(
+            port,
+            &server_toml_with_namespaces(port, namespace_uris),
+            points_toml,
+        )?;
         Self::start_from_config(port, config)
     }
 
