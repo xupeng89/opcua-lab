@@ -10,7 +10,8 @@ use comm_config::{
     load_config, set_security_paths_full,
 };
 use comm_opcua::security::{
-    ServerSecurityPrecheck, default_rejected_dir, ensure_dir_ready, initialize_server_certificates,
+    ServerSecurityPrecheck, create_local_ca, default_rejected_dir, ensure_dir_ready,
+    initialize_server_certificates,
 };
 use comm_tui::terminal::TerminalGuard;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
@@ -65,6 +66,12 @@ pub fn run_precheck(
                     }
                 }
             }
+            KeyCode::Char('c') | KeyCode::Char('C') => {
+                status = Some(match initialize_local_ca(config_path) {
+                    Ok(lines) => lines.join("\n"),
+                    Err(error) => format!("创建本地 CA 失败: {error:#}"),
+                });
+            }
             KeyCode::Char('q') | KeyCode::Esc => return Ok(PrecheckAction::Quit),
             // 允许带着问题继续：日志会保留全部预检结果，Server 子进程自己也会报错。
             KeyCode::Enter => return Ok(PrecheckAction::Continue),
@@ -80,6 +87,40 @@ fn next_key() -> Result<KeyCode> {
             _ => {}
         }
     }
+}
+
+/// 创建本地根 CA 并分发到默认信任目录；已存在时拒绝覆盖。
+fn initialize_local_ca(config_path: &Path) -> Result<Vec<String>> {
+    let pki = config_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("pki");
+    let ca = create_local_ca(&pki, "DTSP Local CA", "DTSP", "CN", 3650)?;
+    let mut lines = vec![
+        format!("已创建本地根 CA: {}", ca.certificate_path.display()),
+        format!(
+            "CN={} SHA256={}",
+            ca.info.subject_common_name.as_deref().unwrap_or("<无>"),
+            ca.info.sha256_fingerprint
+        ),
+    ];
+    for trust in [pki.join("trust-server"), pki.join("trust-client")] {
+        std::fs::create_dir_all(&trust)
+            .with_context(|| format!("创建信任目录失败: {}", trust.display()))?;
+        let destination = trust.join("ca.der");
+        if destination.exists() {
+            lines.push(format!(
+                "信任目录已有 CA，未覆盖: {}",
+                destination.display()
+            ));
+        } else {
+            std::fs::copy(&ca.certificate_path, &destination)
+                .with_context(|| format!("复制 CA 到信任目录失败: {}", destination.display()))?;
+            lines.push(format!("已信任本地 CA: {}", destination.display()));
+        }
+    }
+    lines.push("再按 i 初始化，叶子证书会自动用该 CA 签发".into());
+    Ok(lines)
 }
 
 fn draw_precheck(frame: &mut Frame<'_>, report: &ServerSecurityPrecheck, status: Option<&str>) {
@@ -132,6 +173,8 @@ fn draw_precheck(frame: &mut Frame<'_>, report: &ServerSecurityPrecheck, status:
     frame.render_widget(widget, popup);
 
     let footer = Line::from(vec![
+        Span::styled("c", Style::default().fg(Color::Yellow)),
+        Span::raw(" 建 CA  "),
         Span::styled("i", Style::default().fg(Color::Yellow)),
         Span::raw(" 初始化  "),
         Span::styled("Enter", Style::default().fg(Color::Yellow)),

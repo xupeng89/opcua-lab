@@ -52,11 +52,13 @@ ppt-work/       演示说明的ppt
 ./scripts/gen-dev-certs.sh
 ```
 
-如果只缺服务端证书，也可以用 `--init-security` 生成自签名服务端证书并创建信任目录（不会生成客户端证书/根 CA，`trust_list` 仍需放入客户端 CA 或临时 `accept_all`）：
+也可以用应用内命令完成最小 PKI：先建本地根 CA，再由它签发服务端叶子：
 
 ```sh
-cargo run -p opcua-server -- --profile secure --init-security
-# 显式路径：cargo run -p opcua-server -- --config config/server.toml --points config/points.toml --init-security
+cargo run -p opcua-server -- --profile secure --init-ca       # pki/ca + 分发到 trust-server/trust-client
+cargo run -p opcua-server -- --profile secure --init-security # 有 CA 时 CA 签发，无 CA 时自签名
+# 外部 CA：cargo run -p opcua-server -- --profile secure --csr server-csr
+# 显式路径：在命令后加 --config config/server.toml --points config/points.toml
 ```
 
 初始化成功后会把证书/私钥/信任目录/`rejected_dir` 路径写回 `server.toml`（只改目标连接的 security 段，原文件留 `.bak`）。Server TUI 启动时也会做安全预检：证书缺失时停在预检页，按 `i` 调用同一初始化服务；运行中按 `S` 打开安全页，查看证书信息、把 rejected 目录里的被拒证书提升为信任 CA/叶子证书（两步确认，不删原文件），或按 `R` 轮换叶子证书（有根 CA 时信任链不变，旧证书/私钥自动备份）。
@@ -206,7 +208,7 @@ cargo run -p opcua-server
 
 不指定 `--connection` 时，Client TUI 会同时启动 `client.toml` 中所有启用的 Client 连接；每个 Server 有独立的会话、订阅、Watch View 和重连状态，顶部标签用 `[` / `]` 切换，后台 Server 继续收值。
 
-按 `K` 打开当前 Server 标签的证书页：查看证书摘要；`g` 生成客户端自签名证书、`i` 导入已有证书/私钥（校验密钥匹配）、`s` 通过 GetEndpoints 读取并展示服务端证书、`u` 或 `t` 信任服务端证书/CA；动作需 `y` 二次确认，路径写回 `client.toml`，已有证书先备份。
+按 `K` 打开当前 Server 标签的证书页：查看证书摘要；`g` 生成客户端证书（有本地 CA 时 CA 签发）、`e` 导出 CSR、`i` 导入已有证书/私钥（校验密钥匹配）、`s` 通过 GetEndpoints 读取并展示服务端证书、`u` 或 `t` 信任服务端证书/CA；动作需 `y` 二次确认，路径写回 `client.toml`，已有证书先备份。
 
 ### 5.1 当前项目保存
 

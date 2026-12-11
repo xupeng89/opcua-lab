@@ -1,6 +1,6 @@
 # 证书管理改造计划
 
-> 状态：实施中。P0、P1 CLI、P2（服务端安全预检/rejected/写回/轮换）与客户端证书页（生成/导入/读取服务端证书/信任/写回）已完成；CSR 与 CA 签发工作流、多证书组切换待后续阶段。
+> 状态：实施中。P0、P1 CLI、P2（服务端安全预检/rejected/写回/轮换）、客户端证书页与本地 CA/CSR 签发已完成；多证书组切换与外部 CA 审批流待后续阶段。
 > 目标：把当前“手工跑脚本生成证书 + 配置文件填路径”的方式，改成应用内可初始化、查看、导入、信任和轮换证书；服务端优先，客户端紧随。
 > 原则：不改变现有 OPC UA 安全协议与默认单 ns 行为；证书生成必须是显式动作，不在启动时自动生成。
 
@@ -16,15 +16,19 @@
 - `comm_opcua::security::trust`：读取 rejected DER、找签发 CA、把 CA 或叶子证书提升进 `trust_list`，原文件保留；
 - `comm_opcua::security::rotate`：规划并执行服务端叶子轮换（有 `pki/ca` 时用现有 CA 签发，无 CA 时自签名），旧证书/私钥备份、失败恢复；
 - Server TUI 安全页 `R` 轮换入口：二次确认、断线提示、显示新指纹与备份路径；
-- Client TUI 证书页（`K`）：查看当前证书、生成客户端自签名证书、导入证书/私钥（校验密钥匹配）、`GetEndpoints` 只读读取并展示服务端证书、信任服务端/CA，动作后写回 `client.toml`；
+- Client TUI 证书页（`K`）：查看当前证书、生成客户端证书（优先本地 CA）、导出 CSR、导入证书/私钥（校验密钥匹配）、`GetEndpoints` 只读读取并展示服务端证书、信任服务端/CA，动作后写回 `client.toml`；
 - `security::validate_key_pair`：复用 open62541 `UA_CertificateUtils_checkKeyPair`，导入与轮换共用；
+- `security::ca`：创建/加载本地根 CA（`pki/ca`，CA:TRUE）、用 CA 签发叶子、导出 CSR+私钥；
+- `opcua-server --init-ca`：显式创建本地 CA 并分发到 `trust-server` / `trust-client`；`--csr <name>` 导出外部 CA 用的 CSR；
+- `--init-security` 与 Server TUI 初始化优先使用现有 `pki/ca` 签发叶子；无 CA 时仍自签名；
+- Client TUI 生成客户端证书同样优先使用本地 CA；`e` 导出客户端 CSR；
 - 普通启动前用 `ServerSecurityPrecheck` 一次性给出可执行错误提示（含 `--init-security`）；
 - 测试：证书生成/解析/写盘、服务端初始化、CLI 参数、配置写回、rejected 列表与信任提升、预检、自签名/CA 签发轮换、客户端证书页生成/备份/写回。
 
 尚未完成：
 
 - 证书 SAN / Application URI 的导入后校验（当前摘要只有 CN、签发者、有效期、指纹、自签名标记）；
-- CSR 与根 CA 签发工作流；
+- 外部 CA 的 CSR 审批/回填自动化（当前导出 CSR 后需人工签发并放回证书）；
 - 客户端多证书组切换（当前按连接配置一组证书）。
 
 > 说明：当前 `--init-security` 只生成服务端自签名证书，不生成客户端证书/根 CA；`trust_list` 为空时服务端仍不能启动，需要放入客户端 CA 或临时 `accept_all`。完整开发 PKI 仍用 `scripts/gen-dev-certs.sh`。
@@ -268,7 +272,8 @@ pub fn set_security_paths(
 
 ### P3 · 客户端证书面板（已完成主体）
 
-- 生成客户端自签名证书，已有文件先备份；
+- 生成客户端证书：优先用本地 CA 签发，无 CA 时自签名；已有文件先备份；
+- 导出客户端 CSR + 私钥，供外部 CA 签发（`e`）；
 - 导入证书/私钥并校验有效期与密钥匹配；
 - 当前连接使用哪组证书由 `client.toml` 路径决定，生成/导入后写回；
 - `s` 通过 `GetEndpoints` 只读读取服务端证书并显示 CN/签发者/自签名/指纹，无需先建立安全通道；

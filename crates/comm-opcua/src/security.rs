@@ -34,6 +34,10 @@ pub use trust::{
     find_issuer_certificate, list_rejected_certificates, suggested_trust_mode, trust_certificate,
 };
 
+pub mod ca;
+mod openssl;
+pub use ca::{CsrOutcome, LocalCa, create_local_ca, generate_csr, issue_leaf, load_local_ca};
+
 mod rotate;
 pub use rotate::{
     RotationMode, RotationOutcome, RotationPlan, plan_server_rotation, rotate_server_leaf,

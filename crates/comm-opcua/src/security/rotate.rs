@@ -4,27 +4,24 @@
 //! OpenSSL 以现有 CA 签发新叶子（客户端信任链不变）；没有 CA 时退回自签名，
 //! 并明确提示客户端需要重新信任新证书。旧证书/私钥先备份，写盘失败自动恢复。
 
+use super::ca::{LocalCa, issue_leaf, load_local_ca};
 use crate::security::{
     CertificateInfo, CertificateSpec, GeneratedCertificate, SecuritySettings, generate_self_signed,
     inspect, inspect_file, validate_time, write_generated,
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use std::{
-    ffi::OsString,
     fs,
     path::{Path, PathBuf},
-    process::{Command, id},
+    process::id,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 /// 轮换方式。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum RotationMode {
     /// 用现有根 CA 签发新叶子，客户端信任链不变。
-    CaSigned {
-        ca_certificate: PathBuf,
-        ca_private_key: PathBuf,
-    },
+    CaSigned { ca: LocalCa },
     /// 没有根 CA 时生成自签名叶子；客户端需要重新信任新证书。
     SelfSigned,
 }
@@ -100,30 +97,9 @@ pub fn plan_server_rotation(
     }
 
     let pki_dir = certificate_path.parent().unwrap_or_else(|| Path::new("."));
-    let ca_dir = pki_dir.join("ca");
-    let ca_certificate = [ca_dir.join("ca.der"), ca_dir.join("ca.pem")]
-        .into_iter()
-        .find(|path| path.is_file());
-    let ca_private_key = [ca_dir.join("ca.key"), ca_dir.join("ca-key.pem")]
-        .into_iter()
-        .find(|path| path.is_file());
-
-    let mode = match (ca_certificate, ca_private_key) {
-        (Some(ca_certificate), Some(ca_private_key)) => {
-            // 先确认 CA 证书能解析，避免签发到一半才发现文件是坏的。
-            inspect_file(&ca_certificate)
-                .with_context(|| format!("根 CA 证书不可用: {}", ca_certificate.display()))?;
-            RotationMode::CaSigned {
-                ca_certificate,
-                ca_private_key,
-            }
-        }
-        (None, None) => RotationMode::SelfSigned,
-        _ => bail!(
-            "根 CA 文件不完整：{} 下需要同时存在 ca.der/ca.pem 与 ca.key；\
-             修复后再轮换，或删除 CA 文件改为自签名轮换",
-            ca_dir.display()
-        ),
+    let mode = match load_local_ca(pki_dir)? {
+        Some(ca) => RotationMode::CaSigned { ca },
+        None => RotationMode::SelfSigned,
     };
 
     Ok(RotationPlan {
@@ -177,133 +153,8 @@ fn generate_new_leaf(plan: &RotationPlan) -> Result<GeneratedCertificate> {
         RotationMode::SelfSigned => {
             generate_self_signed(&plan.spec).context("生成自签名轮换证书失败")
         }
-        RotationMode::CaSigned {
-            ca_certificate,
-            ca_private_key,
-        } => generate_ca_signed(plan, ca_certificate, ca_private_key),
+        RotationMode::CaSigned { ca } => issue_leaf(ca, &plan.spec),
     }
-}
-
-/// 用 OpenSSL 生成新私钥/CSR，并由现有 CA 签发 DER 叶子证书。
-///
-/// 项目本身已把 `openssl` 列为开发证书前置依赖；这里不拼 shell，参数直接传给
-/// `Command`，临时文件集中在一个 0700 临时目录里，结束后删除。
-fn generate_ca_signed(
-    plan: &RotationPlan,
-    ca_certificate: &Path,
-    ca_private_key: &Path,
-) -> Result<GeneratedCertificate> {
-    let workspace = TempDir::new()?;
-    let key_path = workspace.path().join("leaf.key");
-    let csr_path = workspace.path().join("leaf.csr");
-    let ext_path = workspace.path().join("leaf.ext");
-    let cert_path = workspace.path().join("leaf.der");
-
-    let subject = format!(
-        "/C={}/O={}/CN={}",
-        plan.spec.country, plan.spec.organization, plan.spec.common_name
-    );
-    run_openssl([
-        "req".into(),
-        "-new".into(),
-        "-batch".into(),
-        "-newkey".into(),
-        format!("rsa:{}", plan.spec.key_bits).into(),
-        "-nodes".into(),
-        "-keyout".into(),
-        key_path.clone().into_os_string(),
-        "-out".into(),
-        csr_path.clone().into_os_string(),
-        "-subj".into(),
-        subject.into(),
-        "-sha256".into(),
-    ])?;
-
-    fs::write(&ext_path, san_extension(&plan.spec))
-        .with_context(|| format!("写入临时 SAN 扩展失败: {}", ext_path.display()))?;
-
-    let ca_dir = ca_certificate.parent().unwrap_or_else(|| Path::new("."));
-    let serial_path = ca_dir.join("ca.srl");
-    let mut arguments: Vec<OsString> = vec![
-        "x509".into(),
-        "-req".into(),
-        "-in".into(),
-        csr_path.into_os_string(),
-        "-CA".into(),
-        ca_certificate.to_path_buf().into_os_string(),
-        "-CAkey".into(),
-        ca_private_key.to_path_buf().into_os_string(),
-        "-CAserial".into(),
-        serial_path.clone().into_os_string(),
-        "-out".into(),
-        cert_path.clone().into_os_string(),
-        "-outform".into(),
-        "DER".into(),
-        "-days".into(),
-        plan.spec.validity_days.to_string().into(),
-        "-sha256".into(),
-        "-extfile".into(),
-        ext_path.into_os_string(),
-    ];
-    if !serial_path.is_file() {
-        arguments.push("-CAcreateserial".into());
-    }
-    run_openssl(arguments)?;
-
-    let certificate_der = fs::read(&cert_path)
-        .with_context(|| format!("读取新签发证书失败: {}", cert_path.display()))?;
-    let private_key =
-        fs::read(&key_path).with_context(|| format!("读取新私钥失败: {}", key_path.display()))?;
-
-    crate::security::validate_key_pair(&certificate_der, &private_key)
-        .context("新证书与私钥不匹配，未覆盖现有文件")?;
-
-    Ok(GeneratedCertificate {
-        certificate_der,
-        private_key,
-    })
-}
-
-fn san_extension(spec: &CertificateSpec) -> String {
-    let mut names = Vec::new();
-    names.extend(spec.dns_names.iter().map(|dns| format!("DNS:{dns}")));
-    names.extend(
-        spec.ip_addresses
-            .iter()
-            .map(|address| format!("IP:{address}")),
-    );
-    names.push(format!("URI:{}", spec.application_uri));
-    format!(
-        "subjectAltName = {}\n\
-         basicConstraints = critical,CA:FALSE\n\
-         keyUsage = critical,digitalSignature,nonRepudiation,keyEncipherment,dataEncipherment\n\
-         extendedKeyUsage = serverAuth,clientAuth\n",
-        names.join(",")
-    )
-}
-
-fn run_openssl(arguments: impl IntoIterator<Item = OsString>) -> Result<std::process::Output> {
-    let arguments = arguments.into_iter().collect::<Vec<_>>();
-    let output = Command::new("openssl")
-        .args(&arguments)
-        .output()
-        .map_err(|error| {
-            anyhow::anyhow!(
-                "无法执行 openssl（根 CA 签发轮换证书需要它）: {error}；\
-                 也可改用 scripts/rotate-server-cert.sh"
-            )
-        })?;
-    ensure!(
-        output.status.success(),
-        "openssl 执行失败（{}）:\n{}",
-        arguments
-            .iter()
-            .map(|argument| argument.to_string_lossy())
-            .collect::<Vec<_>>()
-            .join(" "),
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
-    Ok(output)
 }
 
 fn backup_file(path: &Path) -> Result<PathBuf> {
@@ -325,44 +176,14 @@ fn backup_file(path: &Path) -> Result<PathBuf> {
     Ok(backup)
 }
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new() -> Result<Self> {
-        let path = std::env::temp_dir().join(format!(
-            "opcua-rotate-{}-{}",
-            id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|elapsed| elapsed.as_nanos())
-                .unwrap_or(0)
-        ));
-        fs::create_dir_all(&path)
-            .with_context(|| format!("创建轮换临时目录失败: {}", path.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o700));
-        }
-        Ok(Self(path))
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::security::{CertificateSpec, generate_self_signed, write_generated};
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::{
+        process::Command,
+        time::{SystemTime, UNIX_EPOCH},
+    };
 
     fn temp_dir(name: &str) -> PathBuf {
         let nanos = SystemTime::now()

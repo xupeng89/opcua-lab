@@ -8,8 +8,8 @@ use anyhow::Context;
 use comm_config::{SecurityPathUpdate, set_security_paths_full};
 use comm_opcua::security::{
     CertificateInfo, CertificateSpec, SecuritySettings, TrustMode, count_certificate_files,
-    generate_self_signed, inspect, inspect_file, trust_certificate, validate_key_pair,
-    validate_time, write_generated,
+    generate_csr, generate_self_signed, inspect, inspect_file, issue_leaf, load_local_ca,
+    trust_certificate, validate_key_pair, validate_time, write_generated,
 };
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
@@ -170,6 +170,39 @@ impl ClientSecurityPanel {
         }
     }
 
+    fn export_csr(&mut self) {
+        let spec = CertificateSpec::for_client(&self.application_uri);
+        let pki = self
+            .security
+            .certificate
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .or_else(|| self.config_path.parent().map(|parent| parent.join("pki")))
+            .unwrap_or_else(|| PathBuf::from("config/pki"));
+        let stem = self
+            .connection_id
+            .chars()
+            .map(|character| {
+                if character.is_ascii_alphanumeric() || matches!(character, '-' | '_') {
+                    character
+                } else {
+                    '-'
+                }
+            })
+            .collect::<String>();
+        match generate_csr(&spec, &pki, &stem) {
+            Ok(outcome) => {
+                self.status = format!(
+                    "已导出 CSR: {}（私钥 {}）；交给外部 CA 签发后把证书放到配置的 certificate 路径",
+                    outcome.csr_path.display(),
+                    outcome.private_key_path.display()
+                );
+            }
+            Err(error) => self.status = format!("导出 CSR 失败: {error:#}"),
+        }
+    }
+
     fn trust_fetched(&mut self) -> anyhow::Result<String> {
         let der = self
             .server_certificate
@@ -290,6 +323,7 @@ impl ClientSecurityPanel {
                 self.mode = PanelMode::TrustPath(String::new());
                 self.status = "输入服务端证书或 CA 路径，Enter 继续，Esc 取消".into();
             }
+            KeyCode::Char('e') => self.export_csr(),
             KeyCode::Char('s') => {
                 self.fetch_requested = true;
                 self.status = format!("正在从 {} 读取服务端证书（GetEndpoints）…", self.endpoint);
@@ -437,7 +471,15 @@ impl ClientSecurityPanel {
         overwrite: bool,
     ) -> anyhow::Result<String> {
         let spec = CertificateSpec::for_client(&self.application_uri);
-        let generated = generate_self_signed(&spec)?;
+        let pki = certificate
+            .parent()
+            .map(Path::to_path_buf)
+            .or_else(|| self.config_path.parent().map(|parent| parent.join("pki")))
+            .unwrap_or_else(|| PathBuf::from("config/pki"));
+        let (generated, mode) = match load_local_ca(&pki)? {
+            Some(ca) => (issue_leaf(&ca, &spec)?, "根 CA 签发"),
+            None => (generate_self_signed(&spec)?, "自签名"),
+        };
         validate_key_pair(&generated.certificate_der, &generated.private_key)?;
 
         let certificate_backup = backup_existing(&certificate)?;
@@ -465,7 +507,7 @@ impl ClientSecurityPanel {
         let info = inspect(&generated.certificate_der)?;
 
         let mut message = format!(
-            "已生成客户端证书 {}（CN={}，覆盖={overwrite}）；SHA256={}",
+            "已生成客户端证书 {}（{mode}，CN={}，覆盖={overwrite}）；SHA256={}",
             certificate.display(),
             info.subject_common_name.as_deref().unwrap_or("<无>"),
             info.sha256_fingerprint
@@ -669,7 +711,7 @@ impl ClientSecurityPanel {
                 vec![
                     Line::from(self.status.as_str()),
                     Line::from(
-                        "g 生成 | i 导入证书/私钥 | s 读取服务端证书 | u/t 信任 | r 刷新 | K/Esc 关闭",
+                        "g 生成 | e 导出 CSR | i 导入 | s 读服务端证书 | u/t 信任 | r 刷新 | K/Esc 关闭",
                     ),
                 ]
             }
@@ -784,6 +826,41 @@ trust_list = "old/trust"
         assert!(panel.is_open());
         assert!(panel.handle_key(key(KeyCode::Esc)));
         assert!(!panel.is_open());
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn csr_export_writes_request_and_key() {
+        if !std::process::Command::new("openssl")
+            .arg("version")
+            .output()
+            .is_ok_and(|output| output.status.success())
+        {
+            return;
+        }
+        let directory = temp_dir("csr");
+        let file = config(&directory);
+        let pki = directory.join("pki");
+        fs::create_dir_all(&pki).unwrap();
+        let security = SecuritySettings {
+            policy: comm_opcua::security::SecurityPolicy::Basic256Sha256,
+            mode: comm_opcua::security::SecurityMode::SignAndEncrypt,
+            certificate: Some(pki.join("client.der")),
+            private_key: Some(pki.join("client.key")),
+            trust_list: Some(pki.join("trust-client")),
+            ..SecuritySettings::default()
+        };
+        let mut panel = ClientSecurityPanel::new(
+            &file,
+            "client-a",
+            "opc.tcp://127.0.0.1:4840",
+            "urn:test:client",
+            &security,
+        );
+        panel.handle_key(key(KeyCode::Char('K')));
+        panel.handle_key(key(KeyCode::Char('e')));
+        assert!(pki.join("client-a.csr").is_file(), "{}", panel.status);
+        assert!(pki.join("client-a.key").is_file(), "{}", panel.status);
         let _ = fs::remove_dir_all(directory);
     }
 

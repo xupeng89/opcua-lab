@@ -4,8 +4,8 @@
 //! 不会在这里隐式生成或覆盖任何文件。
 
 use crate::security::{
-    CertificateInfo, CertificateSpec, SecurityPolicy, generate_self_signed, inspect, validate_time,
-    write_generated,
+    CertificateInfo, CertificateSpec, SecurityPolicy, generate_self_signed, inspect, issue_leaf,
+    load_local_ca, validate_time, write_generated,
 };
 use anyhow::{Context, Result, bail, ensure};
 use comm_config::OpcuaConnections;
@@ -23,6 +23,8 @@ pub struct CertificateInitOutcome {
     pub private_key_path: PathBuf,
     pub trust_list: Option<PathBuf>,
     pub created: bool,
+    /// 签发者 CN；自签名证书等于本端 CN，CA 签发时是根 CA 的 CN。
+    pub issuer: Option<String>,
     pub info: Option<CertificateInfo>,
 }
 
@@ -86,6 +88,7 @@ pub fn initialize_server_certificates(
                     private_key_path,
                     trust_list,
                     created: false,
+                    issuer: None,
                     info: None,
                 });
                 continue;
@@ -103,8 +106,15 @@ pub fn initialize_server_certificates(
             &connection.opcua.application_uri,
         )
         .with_context(|| format!("连接 {} 的证书描述构造失败", connection.id))?;
-        let generated = generate_self_signed(&spec)
-            .with_context(|| format!("连接 {} 生成服务端证书失败", connection.id))?;
+        let pki_dir = certificate_path.parent().unwrap_or_else(|| Path::new("."));
+        let generated = match load_local_ca(pki_dir)
+            .with_context(|| format!("连接 {} 读取根 CA 失败", connection.id))?
+        {
+            Some(ca) => issue_leaf(&ca, &spec)
+                .with_context(|| format!("连接 {} 用根 CA 签发证书失败", connection.id))?,
+            None => generate_self_signed(&spec)
+                .with_context(|| format!("连接 {} 生成服务端证书失败", connection.id))?,
+        };
         let info = inspect(&generated.certificate_der)
             .with_context(|| format!("连接 {} 生成证书后解析失败", connection.id))?;
         validate_time(&info)
@@ -122,6 +132,7 @@ pub fn initialize_server_certificates(
             private_key_path,
             trust_list,
             created: true,
+            issuer: info.issuer_common_name.clone(),
             info: Some(info),
         });
     }
@@ -237,6 +248,70 @@ trust_list = "{}"
         let second = initialize_server_certificates(&connections, false).expect("已有证书应跳过");
         assert_eq!(second.len(), 1);
         assert!(!second[0].created);
+
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn ca_signed_initialization_uses_existing_root_ca() {
+        if !std::process::Command::new("openssl")
+            .arg("version")
+            .output()
+            .is_ok_and(|output| output.status.success())
+        {
+            return;
+        }
+        let directory = temp_dir("ca-signed");
+        let pki = directory.join("pki");
+        crate::security::create_local_ca(&pki, "Test Root CA", "DTSP", "CN", 365)
+            .expect("创建测试根 CA 失败");
+        let certificate = pki.join("server.der");
+        let private_key = pki.join("server.key");
+        let trust = pki.join("trust");
+        let config = directory.join("server.toml");
+        std::fs::write(
+            &config,
+            format!(
+                r#"[application]
+name = "test"
+config_version = 1
+
+[[connections]]
+id = "server-a"
+protocol = "opcua"
+role = "server"
+enabled = true
+
+[connections.opcua]
+endpoint = "opc.tcp://127.0.0.1:4840"
+application_uri = "urn:dtsp:opcua:server"
+namespace_uri = "urn:dtsp:opcua:lab"
+security_policy = "Basic256Sha256"
+security_mode = "SignAndEncrypt"
+
+[connections.opcua.security]
+certificate = "{}"
+private_key = "{}"
+trust_list = "{}"
+"#,
+                certificate.display(),
+                private_key.display(),
+                trust.display()
+            ),
+        )
+        .expect("写入测试配置失败");
+
+        let app = comm_config::load_config(&config).expect("读取测试配置失败");
+        let connections = OpcuaConnections::from_config(&app, OpcuaRole::Server);
+        let outcome = initialize_server_certificates(&connections, false)
+            .expect("初始化应使用现有根 CA")
+            .remove(0);
+        assert!(outcome.created);
+        assert_eq!(outcome.issuer.as_deref(), Some("Test Root CA"));
+        let info =
+            crate::security::inspect(&std::fs::read(&certificate).expect("读取生成证书失败"))
+                .expect("解析生成证书失败");
+        assert!(!info.self_signed);
 
         let _ = std::fs::remove_dir_all(directory);
     }

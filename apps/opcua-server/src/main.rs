@@ -7,7 +7,8 @@ use comm_modbus::{ModbusConnections, ModbusSource};
 use comm_opcua::{
     LdsServer, PointValueSource, SimulationSource, StaticSource, run_server_with_source,
     security::{
-        default_rejected_dir, ensure_dir_ready, initialize_server_certificates, startup_hint,
+        create_local_ca, default_rejected_dir, ensure_dir_ready, generate_csr,
+        initialize_server_certificates, startup_hint,
     },
 };
 use std::path::{Path, PathBuf};
@@ -29,6 +30,8 @@ struct Args {
     config: Option<PathBuf>,
     points: Option<PathBuf>,
     init_security: bool,
+    init_ca: bool,
+    csr: Option<String>,
     force: bool,
 }
 
@@ -40,6 +43,8 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args> {
     let mut config = None;
     let mut points = None;
     let mut init_security = false;
+    let mut init_ca = false;
+    let mut csr = None;
     let mut force = false;
     let mut args = args.peekable();
     while let Some(arg) = args.next() {
@@ -55,9 +60,19 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args> {
             points = Some(PathBuf::from(value));
             continue;
         }
+        if let Some(value) = arg.strip_prefix("--csr=") {
+            csr = Some(value.to_owned());
+            continue;
+        }
         match arg.as_str() {
             "--init-security" => {
                 init_security = true;
+            }
+            "--init-ca" => {
+                init_ca = true;
+            }
+            "--csr" => {
+                csr = Some(args.next().context("--csr 需要一个文件名（不含扩展名）")?);
             }
             "--force" => {
                 force = true;
@@ -95,7 +110,8 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args> {
                 bail!(
                     "未知参数 {other}；用法：opcua-server [--source simulation|static|modbus] \
                      [--profile secure|no_security] [--config <server.toml>] \
-                     [--points <points.toml>] [--init-security] [--force]"
+                     [--points <points.toml>] [--init-ca] [--init-security] \
+                     [--csr <name>] [--force]"
                 )
             }
         }
@@ -106,6 +122,8 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args> {
         config,
         points,
         init_security,
+        init_ca,
+        csr,
         force,
     })
 }
@@ -137,6 +155,76 @@ fn build_source(
     })
 }
 
+/// 为第一条启用的安全 Server 连接导出 CSR 与私钥，供外部 CA 签发。
+fn export_csr(server_path: &Path, connections: &OpcuaConnections, stem: &str) -> Result<()> {
+    let connection = connections
+        .iter()
+        .find(|connection| connection.opcua.security_policy != "None")
+        .context("没有启用的安全 Server 连接，无法生成 CSR")?;
+    let spec = comm_opcua::security::CertificateSpec::for_server(
+        &connection.opcua.endpoint,
+        &connection.opcua.application_uri,
+    )?;
+    let pki = server_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("pki");
+    let outcome = generate_csr(&spec, &pki, stem)?;
+    comm_core::log_out!(
+        "[Security] 已生成 CSR: {}（私钥 {}）",
+        outcome.csr_path.display(),
+        outcome.private_key_path.display()
+    );
+    comm_core::log_out!(
+        "[Security]   CN={} Application URI={} SAN DNS={:?} IP={:?}",
+        outcome.spec.common_name,
+        outcome.spec.application_uri,
+        outcome.spec.dns_names,
+        outcome.spec.ip_addresses
+    );
+    comm_core::log_out!(
+        "[Security] 把 CSR 交给 CA 签发后，将证书放回配置的 certificate 路径并保留该私钥"
+    );
+    Ok(())
+}
+
+/// 创建本地根 CA，并分发到服务端/客户端默认信任目录；不覆盖已有 CA。
+fn initialize_local_ca(server_path: &Path) -> Result<()> {
+    let pki = server_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("pki");
+    let ca = create_local_ca(&pki, "DTSP Local CA", "DTSP", "CN", 3650)?;
+    comm_core::log_out!(
+        "[Security] 已创建本地根 CA: {} / {}",
+        ca.certificate_path.display(),
+        ca.private_key_path.display()
+    );
+    comm_core::log_out!(
+        "[Security]   CN={} SHA256={}",
+        ca.info.subject_common_name.as_deref().unwrap_or("<无>"),
+        ca.info.sha256_fingerprint
+    );
+
+    for trust in [pki.join("trust-server"), pki.join("trust-client")] {
+        std::fs::create_dir_all(&trust)
+            .context(format!("创建信任目录失败: {}", trust.display()))?;
+        let destination = trust.join("ca.der");
+        if destination.exists() {
+            comm_core::log_out!(
+                "[Security] 信任目录已有 CA，未覆盖: {}",
+                destination.display()
+            );
+        } else {
+            std::fs::copy(&ca.certificate_path, &destination)
+                .context(format!("复制 CA 到信任目录失败: {}", destination.display()))?;
+            comm_core::log_out!("[Security] 已信任本地 CA: {}", destination.display());
+        }
+    }
+    comm_core::log_out!("[Security] 下一步运行 --init-security，叶子证书会自动改用该 CA 签发");
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args = parse_args(std::env::args().skip(1))?;
     let startup = resolve_startup_paths(
@@ -157,6 +245,16 @@ fn main() -> Result<()> {
     // 应用层负责从整份配置里提取 OPC UA 角色配置，协议层只看到 UA 连接。
     let opcua = OpcuaConnections::from_config(&app, OpcuaRole::Server);
 
+    if let Some(stem) = args.csr.as_deref() {
+        export_csr(server_path, &opcua, stem)?;
+        return Ok(());
+    }
+
+    if args.init_ca {
+        initialize_local_ca(server_path)?;
+        return Ok(());
+    }
+
     if args.init_security {
         let outcomes = initialize_server_certificates(&opcua, args.force)?;
         let rejected = default_rejected_dir(server_path);
@@ -172,8 +270,9 @@ fn main() -> Result<()> {
                 );
                 if let Some(info) = &outcome.info {
                     comm_core::log_out!(
-                        "[Security]   CN={} 有效期={}..{} SHA256={}",
+                        "[Security]   CN={} 签发={} 有效期={}..{} SHA256={}",
                         info.subject_common_name.as_deref().unwrap_or("<无>"),
+                        outcome.issuer.as_deref().unwrap_or("<无>"),
                         info.not_before_unix,
                         info.not_after_unix,
                         info.sha256_fingerprint
@@ -342,14 +441,27 @@ mod tests {
         assert_eq!(args.config, None);
         assert_eq!(args.points, None);
         assert!(!args.init_security);
+        assert!(!args.init_ca);
+        assert!(args.csr.is_none());
         assert!(!args.force);
     }
 
     #[test]
     fn security_init_flags_are_selectable() {
-        let args =
-            parse_args(["--init-security", "--force"].into_iter().map(String::from)).unwrap();
+        let args = parse_args(
+            [
+                "--init-ca",
+                "--init-security",
+                "--csr=server-csr",
+                "--force",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        assert!(args.init_ca);
         assert!(args.init_security);
+        assert_eq!(args.csr.as_deref(), Some("server-csr"));
         assert!(args.force);
     }
 
