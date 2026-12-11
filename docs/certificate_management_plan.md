@@ -1,6 +1,6 @@
 # 证书管理改造计划
 
-> 状态：实施中。P0、P1 CLI、P2（服务端安全预检/rejected/写回/轮换）、客户端证书页、本地 CA/CSR 签发与 SAN/Application URI 校验已完成；多证书组切换与外部 CA 审批流待后续阶段。
+> 状态：实施中。P0、P1 CLI、P2（服务端安全预检/rejected/写回/轮换）、客户端证书页、本地 CA/CSR 签发与 SAN/Application URI 校验已完成；P4 自动化回归已通过，UaExpert 手工验收待执行；多证书组切换与外部 CA 审批流待后续阶段。
 > 目标：把当前“手工跑脚本生成证书 + 配置文件填路径”的方式，改成应用内可初始化、查看、导入、信任和轮换证书；服务端优先，客户端紧随。
 > 原则：不改变现有 OPC UA 安全协议与默认单 ns 行为；证书生成必须是显式动作，不在启动时自动生成。
 
@@ -24,12 +24,14 @@
 - `--init-security` 与 Server TUI 初始化优先使用现有 `pki/ca` 签发叶子；无 CA 时仍自签名；
 - Client TUI 生成客户端证书同样优先使用本地 CA；`e` 导出客户端 CSR；
 - 普通启动前用 `ServerSecurityPrecheck` 一次性给出可执行错误提示（含 `--init-security`）；
-- 测试：证书生成/解析/写盘、SAN/Application URI 校验、服务端初始化、CLI 参数、配置写回、rejected 列表与信任提升、预检、自签名/CA 签发轮换、客户端证书页生成/备份/写回。
+- 测试：证书生成/解析/写盘、SAN/Application URI 校验、服务端初始化、CLI 参数、配置写回、rejected 列表与信任提升、预检、自签名/CA 签发轮换、客户端证书页生成/备份/写回；
+- P4 自动化回归：`cargo test --workspace` 全部通过；`cargo fmt --all --check` 通过；`cargo clippy --workspace --all-targets` 仅剩 `RotationMode` 的 `large_enum_variant` 警告（既有代码）。
 
 尚未完成：
 
 - 外部 CA 的 CSR 审批/回填自动化（当前导出 CSR 后需人工签发并放回证书）；
-- 客户端多证书组切换（当前按连接配置一组证书）。
+- 客户端多证书组切换（当前按连接配置一组证书）；
+- UaExpert 手工验收：服务端证书、客户端证书、信任链与轮换后的重连。
 
 > 说明：`--init-security` 优先使用现有 `pki/ca` 签发服务端叶子证书，无 CA 时回退自签名；`--init-ca` 才显式创建根 CA。`trust_list` 为空时服务端仍不能启动，需要放入客户端 CA 或临时 `accept_all`。完整开发 PKI 仍可用 `scripts/gen-dev-certs.sh`。
 
@@ -283,8 +285,8 @@ pub fn set_security_paths(
 
 - 更新 `README.md`、`docs/安全配置与多实例.md`、`docs/TUI-使用与测试.md`；
 - 保留脚本路径并注明与 UI 生成的关系；
-- `cargo test --workspace`、clippy、fmt；
-- UaExpert 手工验证：服务端证书、客户端证书、信任链。
+- `cargo test --workspace`、clippy、fmt（自动化回归已通过）；
+- UaExpert 手工验证：服务端证书、客户端证书、信任链（待执行）。
 
 ## 6. 验收标准
 

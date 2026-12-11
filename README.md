@@ -208,7 +208,7 @@ cargo run -p opcua-server
 
 不指定 `--connection` 时，Client TUI 会同时启动 `client.toml` 中所有启用的 Client 连接；每个 Server 有独立的会话、订阅、Watch View 和重连状态，顶部标签用 `[` / `]` 切换，后台 Server 继续收值。
 
-按 `K` 打开当前 Server 标签的证书页：查看证书摘要；`g` 生成客户端证书（有本地 CA 时 CA 签发）、`e` 导出 CSR、`i` 导入已有证书/私钥（校验密钥匹配）、`s` 通过 GetEndpoints 读取并展示服务端证书、`u` 或 `t` 信任服务端证书/CA；动作需 `y` 二次确认，路径写回 `client.toml`，已有证书先备份。
+按 `K` 打开当前 Server 标签的证书页：查看证书摘要；`g` 生成客户端证书（有本地 CA 时 CA 签发）、`e` 导出 CSR、`i` 导入已有证书/私钥（校验密钥匹配、Application URI 与有效期）、`s` 通过 GetEndpoints 读取并展示服务端证书（校验 endpoint SAN）、`u` 或 `t` 信任服务端证书/CA；动作需 `y` 二次确认，路径写回 `client.toml`，已有证书先备份。
 
 ### 5.1 当前项目保存
 
@@ -303,6 +303,7 @@ cargo run -p comm-opcua --example mdns_check
 - **切换到发现服务器后连接失败**：TUI 只切换端点 URL，不切换安全配置。目标只公布 `None` 时，先把 `security_policy` / `security_mode` 改成 `None` 并删除 `[connections.opcua.security]` 段。
 - **mDNS 看不到服务**：多播常被容器/防火墙拦截，失败只记日志、不阻断 Server；跨机演示还要把 Server `endpoint` 从 `127.0.0.1` 改成 `0.0.0.0` 或具体网卡 IP。
 - **证书启动报错**：确认已跑过 `gen-dev-certs.sh`、配置路径指向 `config/pki` 下的 DER 文件；`accept_all = true` 只适合实验环境，未配 `trust_list` 又未显式 `accept_all` 时服务端会拒绝启动。
+- **证书 SAN/URI 不匹配**：客户端导入的证书必须包含当前连接 `application_uri` 的 URI SAN；信任服务端证书前，服务端证书的 DNS/IP SAN 必须覆盖 `endpoint` 主机。报错时重签证书或改用与 SAN 一致的主机名/IP，不要手工跳过校验。
 - **Server TUI 报找不到 `opcua-server`**：先执行 `cargo build -p opcua-server`，不要只 `cargo run -p opcua-server-tui`。
 
 ## 已实现能力（摘要）
