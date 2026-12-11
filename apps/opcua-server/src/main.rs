@@ -32,6 +32,8 @@ struct Args {
     init_security: bool,
     init_ca: bool,
     csr: Option<String>,
+    import_cert: Option<PathBuf>,
+    import_key: Option<PathBuf>,
     force: bool,
 }
 
@@ -45,6 +47,8 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args> {
     let mut init_security = false;
     let mut init_ca = false;
     let mut csr = None;
+    let mut import_cert = None;
+    let mut import_key = None;
     let mut force = false;
     let mut args = args.peekable();
     while let Some(arg) = args.next() {
@@ -64,6 +68,14 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args> {
             csr = Some(value.to_owned());
             continue;
         }
+        if let Some(value) = arg.strip_prefix("--import-cert=") {
+            import_cert = Some(PathBuf::from(value));
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--import-key=") {
+            import_key = Some(PathBuf::from(value));
+            continue;
+        }
         match arg.as_str() {
             "--init-security" => {
                 init_security = true;
@@ -73,6 +85,18 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args> {
             }
             "--csr" => {
                 csr = Some(args.next().context("--csr 需要一个文件名（不含扩展名）")?);
+            }
+            "--import-cert" => {
+                let Some(value) = args.next() else {
+                    bail!("--import-cert 需要一个证书文件路径");
+                };
+                import_cert = Some(PathBuf::from(value));
+            }
+            "--import-key" => {
+                let Some(value) = args.next() else {
+                    bail!("--import-key 需要一个私钥文件路径");
+                };
+                import_key = Some(PathBuf::from(value));
             }
             "--force" => {
                 force = true;
@@ -111,7 +135,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args> {
                     "未知参数 {other}；用法：opcua-server [--source simulation|static|modbus] \
                      [--profile secure|no_security] [--config <server.toml>] \
                      [--points <points.toml>] [--init-ca] [--init-security] \
-                     [--csr <name>] [--force]"
+                     [--csr <name>] [--import-cert <cert>] [--import-key <key>] [--force]"
                 )
             }
         }
@@ -124,6 +148,8 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args> {
         init_security,
         init_ca,
         csr,
+        import_cert,
+        import_key,
         force,
     })
 }
@@ -188,6 +214,90 @@ fn export_csr(server_path: &Path, connections: &OpcuaConnections, stem: &str) ->
     Ok(())
 }
 
+/// 外部 CA 签发后的证书回填：校验身份/密钥后写入配置路径并写回配置。
+fn import_external_certificate(
+    server_path: &Path,
+    connections: &OpcuaConnections,
+    certificate: &Path,
+    private_key: Option<&Path>,
+) -> Result<()> {
+    let connection = connections
+        .iter()
+        .find(|connection| connection.opcua.security_policy != "None")
+        .context("没有启用的安全 Server 连接，无法回填证书")?;
+    let security = connection.opcua.security.clone().unwrap_or_default();
+    let pki = server_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("pki");
+    let target_certificate = security
+        .certificate
+        .map(PathBuf::from)
+        .unwrap_or_else(|| pki.join("server.der"));
+    let target_private_key = security
+        .private_key
+        .map(PathBuf::from)
+        .unwrap_or_else(|| pki.join("server.key"));
+    let source_private_key = private_key.unwrap_or(&target_private_key);
+    let spec = comm_opcua::security::CertificateSpec::for_server(
+        &connection.opcua.endpoint,
+        &connection.opcua.application_uri,
+    )?;
+
+    let outcome = comm_opcua::security::import_signed_certificate(
+        certificate,
+        source_private_key,
+        &target_certificate,
+        &target_private_key,
+        &spec,
+        &connection.opcua.endpoint,
+    )?;
+    let summary = set_security_paths_full(
+        server_path,
+        &connection.id,
+        &SecurityPathUpdate {
+            certificate: Some(target_certificate.clone()),
+            private_key: Some(target_private_key.clone()),
+            ..SecurityPathUpdate::default()
+        },
+    )?;
+
+    comm_core::log_out!(
+        "[Security] 已回填外部签发证书: {} / {}",
+        outcome.certificate_path.display(),
+        outcome.private_key_path.display()
+    );
+    comm_core::log_out!(
+        "[Security]   CN={} 签发={} URI={} SHA256={}",
+        outcome
+            .info
+            .subject_common_name
+            .as_deref()
+            .unwrap_or("<无>"),
+        outcome.info.issuer_common_name.as_deref().unwrap_or("<无>"),
+        outcome.info.application_uris.join(","),
+        outcome.info.sha256_fingerprint
+    );
+    if let Some(backup) = outcome.certificate_backup {
+        comm_core::log_out!("[Security] 旧证书备份: {}", backup.display());
+    }
+    if let Some(backup) = outcome.private_key_backup {
+        comm_core::log_out!("[Security] 旧私钥备份: {}", backup.display());
+    }
+    if summary.changed {
+        comm_core::log_out!(
+            "[Security] 已写回 {} 的 security 路径{}",
+            connection.id,
+            summary
+                .backup
+                .as_ref()
+                .map(|backup| format!("，原配置备份: {}", backup.display()))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
 /// 创建本地根 CA，并分发到服务端/客户端默认信任目录；不覆盖已有 CA。
 fn initialize_local_ca(server_path: &Path) -> Result<()> {
     let pki = server_path
@@ -244,6 +354,14 @@ fn main() -> Result<()> {
 
     // 应用层负责从整份配置里提取 OPC UA 角色配置，协议层只看到 UA 连接。
     let opcua = OpcuaConnections::from_config(&app, OpcuaRole::Server);
+
+    if let Some(certificate) = args.import_cert.as_deref() {
+        import_external_certificate(server_path, &opcua, certificate, args.import_key.as_deref())?;
+        return Ok(());
+    }
+    if args.import_key.is_some() {
+        bail!("--import-key 必须与 --import-cert 一起使用");
+    }
 
     if let Some(stem) = args.csr.as_deref() {
         export_csr(server_path, &opcua, stem)?;
@@ -463,6 +581,24 @@ mod tests {
         assert!(args.init_security);
         assert_eq!(args.csr.as_deref(), Some("server-csr"));
         assert!(args.force);
+    }
+
+    #[test]
+    fn import_certificate_flags_are_selectable() {
+        let args = parse_args(
+            [
+                "--import-cert",
+                "pki/signed.der",
+                "--import-key=pki/signed.key",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(args.import_cert, Some(PathBuf::from("pki/signed.der")));
+        assert_eq!(args.import_key, Some(PathBuf::from("pki/signed.key")));
+        assert!(parse_args(["--import-cert"].into_iter().map(String::from)).is_err());
+        assert!(parse_args(["--import-key"].into_iter().map(String::from)).is_err());
     }
 
     #[test]

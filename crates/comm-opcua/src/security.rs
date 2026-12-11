@@ -23,6 +23,9 @@ pub use certificate::{
 mod initialize;
 pub use initialize::{CertificateInitOutcome, initialize_server_certificates, inspect_file};
 
+mod import;
+pub use import::{ImportOutcome, import_signed_certificate};
+
 mod precheck;
 pub use precheck::{
     PrecheckIssue, PrecheckSeverity, ServerSecurityPrecheck, default_rejected_dir,

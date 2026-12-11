@@ -1,6 +1,6 @@
 # 证书管理改造计划
 
-> 状态：实施中。P0、P1 CLI、P2（服务端安全预检/rejected/写回/轮换）、客户端证书页、本地 CA/CSR 签发与 SAN/Application URI 校验已完成；P4 自动化回归已通过，UaExpert 手工验收待执行；多证书组切换与外部 CA 审批流待后续阶段。
+> 状态：实施中。P0、P1 CLI、P2（服务端安全预检/rejected/写回/轮换）、客户端证书页、本地 CA/CSR 签发与 SAN/Application URI 校验已完成；P4 自动化回归已通过，UaExpert 手工验收待执行；外部 CA 回填已实现，多证书组切换与外部 CA 审批流待后续阶段。
 > 目标：把当前“手工跑脚本生成证书 + 配置文件填路径”的方式，改成应用内可初始化、查看、导入、信任和轮换证书；服务端优先，客户端紧随。
 > 原则：不改变现有 OPC UA 安全协议与默认单 ns 行为；证书生成必须是显式动作，不在启动时自动生成。
 
@@ -20,7 +20,7 @@
 - `security::validate_key_pair`：复用 open62541 `UA_CertificateUtils_checkKeyPair`，导入与轮换共用；
 - `security::validate_application_uri` / `validate_endpoint_host`：解析 URI/DNS/IP SAN，导入客户端证书时校验 Application URI，信任服务端证书前校验 endpoint 主机；
 - `security::ca`：创建/加载本地根 CA（`pki/ca`，CA:TRUE）、用 CA 签发叶子、导出 CSR+私钥；
-- `opcua-server --init-ca`：显式创建本地 CA 并分发到 `trust-server` / `trust-client`；`--csr <name>` 导出外部 CA 用的 CSR；
+- `opcua-server --init-ca`：显式创建本地 CA 并分发到 `trust-server` / `trust-client`；`--csr <name>` 导出外部 CA 用的 CSR；`--import-cert <cert>`（可配 `--import-key <key>`）校验并回填外部 CA 签发的叶子证书；
 - `--init-security` 与 Server TUI 初始化优先使用现有 `pki/ca` 签发叶子；无 CA 时仍自签名；
 - Client TUI 生成客户端证书同样优先使用本地 CA；`e` 导出客户端 CSR；
 - 普通启动前用 `ServerSecurityPrecheck` 一次性给出可执行错误提示（含 `--init-security`）；
@@ -29,7 +29,7 @@
 
 尚未完成：
 
-- 外部 CA 的 CSR 审批/回填自动化（当前导出 CSR 后需人工签发并放回证书）；
+- 外部 CA 的 CSR 审批自动化（证书回填已由 `--import-cert` 覆盖，仍需外部 CA 人工签发）；
 - 客户端多证书组切换（当前按连接配置一组证书）；
 - UaExpert 手工验收：服务端证书、客户端证书、信任链与轮换后的重连。
 
@@ -229,6 +229,7 @@ pub fn set_security_paths(
 | `crates/comm-opcua/Cargo.toml` | 启用 `open62541` 的 `x509` feature；按需增加 `toml_edit`（若配置写回放在 comm-config） |
 | `crates/comm-opcua/src/security.rs` | 声明 `certificate` 子模块并 re-export 公共 API |
 | `crates/comm-opcua/src/security/certificate.rs` | 新增证书生成、解析、校验、文件写入 |
+| `crates/comm-opcua/src/security/import.rs` | 外部 CA 签发后的证书回填、备份与失败恢复（已实现） |
 | `crates/comm-config/Cargo.toml` | 增加 `toml_edit`，用于安全路径写回 |
 | `crates/comm-config/src/security_edit.rs` | 新增按 connection 修改 security 路径、校验、备份（已实现） |
 | `crates/comm-opcua/src/security/precheck.rs` | 服务端启动预检结果模型与提示（已实现） |
