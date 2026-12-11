@@ -121,14 +121,28 @@ pub struct UserAccount {
     pub role: String,
 }
 
+/// 一组可选的本端证书/私钥；客户端可在运行时切换。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CertificateGroup {
+    pub name: String,
+    pub certificate: PathBuf,
+    pub private_key: PathBuf,
+}
+
 /// 客户端/服务端共用的安全配置。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SecuritySettings {
     pub policy: SecurityPolicy,
     pub mode: SecurityMode,
     pub application_uri: String,
+    /// 当前启用组的证书路径；配置了 `certificate_groups` 时由当前组解析。
     pub certificate: Option<PathBuf>,
+    /// 当前启用组的私钥路径；配置了 `certificate_groups` 时由当前组解析。
     pub private_key: Option<PathBuf>,
+    /// 可选的多证书组；空表示继续使用旧的单证书字段。
+    pub certificate_groups: Vec<CertificateGroup>,
+    /// 当前启用的证书组；空表示使用第一组。
+    pub active_certificate_group: Option<String>,
     pub trust_list: Option<PathBuf>,
     /// 服务端信任的客户端证书吊销列表目录（DER CRL）；客户端不使用。
     pub crl_list: Option<PathBuf>,
@@ -152,6 +166,8 @@ impl Default for SecuritySettings {
             application_uri: "urn:open62541.unconfigured.application".into(),
             certificate: None,
             private_key: None,
+            certificate_groups: Vec::new(),
+            active_certificate_group: None,
             trust_list: None,
             crl_list: None,
             rejected_dir: None,
@@ -182,10 +198,59 @@ impl SecuritySettings {
 
         let security = opcua.security.clone().unwrap_or_default();
 
+        let mut certificate_groups = Vec::with_capacity(security.certificate_groups.len());
+        let mut group_names = HashSet::new();
+        for group in &security.certificate_groups {
+            let name = group.name.trim();
+            anyhow::ensure!(!name.is_empty(), "security.certificate_groups 组名不能为空");
+            anyhow::ensure!(
+                !group.certificate.trim().is_empty() && !group.private_key.trim().is_empty(),
+                "security.certificate_groups 组 {name} 必须同时配置 certificate 与 private_key"
+            );
+            anyhow::ensure!(
+                group_names.insert(name.to_owned()),
+                "security.certificate_groups 组名重复: {name}"
+            );
+            certificate_groups.push(CertificateGroup {
+                name: name.to_owned(),
+                certificate: PathBuf::from(group.certificate.trim()),
+                private_key: PathBuf::from(group.private_key.trim()),
+            });
+        }
+
+        let (certificate, private_key, active_certificate_group) = if certificate_groups.is_empty()
+        {
+            anyhow::ensure!(
+                security.active_certificate_group.is_none(),
+                "配置 security.active_certificate_group 时必须同时配置 certificate_groups"
+            );
+            (
+                security.certificate.clone().map(PathBuf::from),
+                security.private_key.clone().map(PathBuf::from),
+                None,
+            )
+        } else {
+            let requested = security.active_certificate_group.as_deref().map(str::trim);
+            let group = match requested {
+                Some(name) => certificate_groups
+                    .iter()
+                    .find(|group| group.name == name)
+                    .with_context(|| format!("找不到 active_certificate_group: {name}"))?,
+                None => certificate_groups
+                    .first()
+                    .context("certificate_groups 不应为空")?,
+            };
+            (
+                Some(group.certificate.clone()),
+                Some(group.private_key.clone()),
+                Some(group.name.clone()),
+            )
+        };
+
         if policy != SecurityPolicy::None {
             anyhow::ensure!(
-                security.certificate.is_some() && security.private_key.is_some(),
-                "启用安全策略时必须配置 security.certificate 与 security.private_key"
+                certificate.is_some() && private_key.is_some(),
+                "启用安全策略时必须配置 security.certificate 与 security.private_key，或至少一组 certificate_groups"
             );
         }
 
@@ -241,8 +306,10 @@ impl SecuritySettings {
             policy,
             mode,
             application_uri: opcua.application_uri.clone(),
-            certificate: security.certificate.map(PathBuf::from),
-            private_key: security.private_key.map(PathBuf::from),
+            certificate,
+            private_key,
+            certificate_groups,
+            active_certificate_group,
             trust_list: security.trust_list.map(PathBuf::from),
             crl_list: security.crl_list.map(PathBuf::from),
             rejected_dir: security.rejected_dir.map(PathBuf::from),
@@ -486,7 +553,7 @@ impl SecuritySettings {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use comm_config::{OpcuaConfig, SecurityConfig, UserConfig};
+    use comm_config::{CertificateGroupConfig, OpcuaConfig, SecurityConfig, UserConfig};
 
     fn opcua(policy: &str, mode: &str, security: Option<SecurityConfig>) -> OpcuaConfig {
         OpcuaConfig {
@@ -510,6 +577,72 @@ mod tests {
         let settings = SecuritySettings::from_config(&opcua("None", "None", None)).unwrap();
         assert!(!settings.is_secure());
         assert_eq!(settings.mode.to_ua(), ua::MessageSecurityMode::NONE);
+    }
+
+    #[test]
+    fn certificate_groups_resolve_active_group_and_validate_names() {
+        let security = SecurityConfig {
+            certificate_groups: vec![
+                CertificateGroupConfig {
+                    name: "alpha".into(),
+                    certificate: "alpha.der".into(),
+                    private_key: "alpha.key".into(),
+                },
+                CertificateGroupConfig {
+                    name: "beta".into(),
+                    certificate: "beta.der".into(),
+                    private_key: "beta.key".into(),
+                },
+            ],
+            active_certificate_group: Some("beta".into()),
+            ..SecurityConfig::default()
+        };
+        let settings = SecuritySettings::from_config(&opcua(
+            "Basic256Sha256",
+            "SignAndEncrypt",
+            Some(security),
+        ))
+        .unwrap();
+        assert_eq!(settings.active_certificate_group.as_deref(), Some("beta"));
+        assert_eq!(settings.certificate, Some("beta.der".into()));
+        assert_eq!(settings.private_key, Some("beta.key".into()));
+
+        let first = SecurityConfig {
+            certificate_groups: vec![CertificateGroupConfig {
+                name: "alpha".into(),
+                certificate: "alpha.der".into(),
+                private_key: "alpha.key".into(),
+            }],
+            ..SecurityConfig::default()
+        };
+        let settings =
+            SecuritySettings::from_config(&opcua("Basic256Sha256", "SignAndEncrypt", Some(first)))
+                .unwrap();
+        assert_eq!(settings.active_certificate_group.as_deref(), Some("alpha"));
+
+        let duplicate = SecurityConfig {
+            certificate_groups: vec![
+                CertificateGroupConfig {
+                    name: "same".into(),
+                    certificate: "a.der".into(),
+                    private_key: "a.key".into(),
+                },
+                CertificateGroupConfig {
+                    name: "same".into(),
+                    certificate: "b.der".into(),
+                    private_key: "b.key".into(),
+                },
+            ],
+            ..SecurityConfig::default()
+        };
+        assert!(
+            SecuritySettings::from_config(&opcua(
+                "Basic256Sha256",
+                "SignAndEncrypt",
+                Some(duplicate)
+            ))
+            .is_err()
+        );
     }
 
     #[test]

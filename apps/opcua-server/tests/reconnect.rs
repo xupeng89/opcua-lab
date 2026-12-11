@@ -656,6 +656,7 @@ fn prepare_secure_config(
             username: Some((*username).into()),
             password: Some((*password).into()),
             users: Vec::new(),
+            ..SecuritySettings::default()
         })
         .collect();
 
@@ -1495,6 +1496,7 @@ async fn crl_revoked_client_is_rejected() -> Result<()> {
         username: Some("operator".into()),
         password: Some("secret".into()),
         users: Vec::new(),
+        ..SecuritySettings::default()
     };
 
     // 1. 未吊销：CRL 覆盖 CA 且不含该证书，允许连接。
@@ -1580,6 +1582,7 @@ async fn untrusted_client_certificate_lands_in_rejected_dir() -> Result<()> {
         username: Some("operator".into()),
         password: Some("secret".into()),
         users: Vec::new(),
+        ..SecuritySettings::default()
     };
 
     let mut server = spawn_server(&config.0)?;

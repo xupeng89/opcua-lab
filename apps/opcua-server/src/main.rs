@@ -416,6 +416,7 @@ fn main() -> Result<()> {
                     private_key: Some(outcome.private_key_path.clone()),
                     trust_list: outcome.trust_list.clone(),
                     rejected_dir: Some(rejected.clone()),
+                    ..SecurityPathUpdate::default()
                 },
             )?;
             if summary.changed

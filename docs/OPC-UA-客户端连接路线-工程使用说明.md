@@ -196,6 +196,7 @@ config/pki/
 | 配置项 | 作用 | 生产建议 |
 | --- | --- | --- |
 | `certificate` / `private_key` | 本端证书与私钥，**必须是 DER**（PEM 会被拒绝，用 `openssl x509 -outform der` 转换） | 私钥权限收紧，禁止入库；`config/pki` 不入 git |
+| `certificate_groups` / `active_certificate_group` | 客户端多证书组；每组一对证书/私钥，配置后优先于单证书字段，缺省启用第一组 | 多环境/多身份切换时使用；TUI 证书页 `[` / `]` 切换并写回 |
 | `trust_list` | 信任的根 CA **目录**（服务端放对端根 CA，客户端放服务端根 CA） | 只放根 CA，不要散放对端叶子证书 |
 | `crl_list` | 服务端专用：DER CRL 目录（同时也在热重载监听范围内） | 有吊销需求时必配 |
 | `accept_all` | 跳过客户端证书链校验 | **仅实验环境**。启用安全策略但没配 `trust_list` 时，启动会直接报错并要求显式设 `accept_all = true`；它不会“告警后放行” |

@@ -318,6 +318,7 @@ pub fn prepare_secure_config(
             username: Some((*username).into()),
             password: Some((*password).into()),
             users: Vec::new(),
+            ..SecuritySettings::default()
         })
         .collect();
 

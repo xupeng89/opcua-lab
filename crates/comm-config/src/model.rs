@@ -520,13 +520,29 @@ pub fn cidr_hosts(cidr: &str) -> Result<Vec<std::net::Ipv4Addr>, String> {
     Ok(hosts)
 }
 
+/// 客户端多证书组：每组一对证书/私钥，运行时只启用其中一组。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CertificateGroupConfig {
+    /// 组名；同一连接内唯一，用于 `active_certificate_group` 引用。
+    pub name: String,
+    /// 该组的证书路径（DER/PEM）。
+    pub certificate: String,
+    /// 该组的私钥路径（DER/PEM）。
+    pub private_key: String,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SecurityConfig {
-    /// 本端证书路径（DER/PEM）。启用加密时必填。
+    /// 本端证书路径（DER/PEM）。启用加密时必填；配置 `certificate_groups` 时由当前组解析。
     pub certificate: Option<String>,
-    /// 本端私钥路径（DER/PEM）。启用加密时必填。
+    /// 本端私钥路径（DER/PEM）。启用加密时必填；配置 `certificate_groups` 时由当前组解析。
     pub private_key: Option<String>,
+    /// 可选的多证书组；非空时优先于 `certificate` / `private_key`。
+    pub certificate_groups: Vec<CertificateGroupConfig>,
+    /// 当前启用的证书组名；缺省使用第一组，切换时写回该字段。
+    pub active_certificate_group: Option<String>,
     /// 信任证书目录（DER）：客户端用于校验服务端证书链，服务端用于校验客户端证书链。
     pub trust_list: Option<String>,
     /// 服务端使用的证书吊销列表目录（DER CRL）；配置后未覆盖的签发者会被拒绝。

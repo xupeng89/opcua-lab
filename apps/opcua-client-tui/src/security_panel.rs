@@ -5,7 +5,7 @@
 //! 所有生成/覆盖动作都需要二次确认；私钥内容不进入界面或日志。
 
 use anyhow::Context;
-use comm_config::{SecurityPathUpdate, set_security_paths_full};
+use comm_config::{CertificateGroupPathUpdate, SecurityPathUpdate, set_security_paths_full};
 use comm_opcua::security::{
     CertificateInfo, CertificateSpec, SecuritySettings, TrustMode, count_certificate_files,
     generate_csr, generate_self_signed, inspect, inspect_file, issue_leaf, load_local_ca,
@@ -279,7 +279,11 @@ impl ClientSecurityPanel {
             .map(count_certificate_files)
             .unwrap_or(0);
         self.status = format!(
-            "证书{}；信任目录 {} 个文件",
+            "证书组={}；证书{}；信任目录 {} 个文件",
+            self.security
+                .active_certificate_group
+                .as_deref()
+                .unwrap_or("<单证书>"),
             if self.current.is_some() {
                 "可读"
             } else {
@@ -287,6 +291,50 @@ impl ClientSecurityPanel {
             },
             self.trusted_files
         );
+    }
+
+    fn switch_certificate_group(&mut self, delta: isize) {
+        let groups = self.security.certificate_groups.clone();
+        if groups.len() < 2 {
+            self.status =
+                "未配置多个证书组；在 [connections.opcua.security] 添加 certificate_groups".into();
+            return;
+        }
+        let current = self
+            .security
+            .active_certificate_group
+            .as_deref()
+            .and_then(|name| groups.iter().position(|group| group.name == name))
+            .unwrap_or(0);
+        let next = (current as isize + delta).rem_euclid(groups.len() as isize) as usize;
+        let group = groups[next].clone();
+        match set_security_paths_full(
+            &self.config_path,
+            &self.connection_id,
+            &SecurityPathUpdate {
+                active_certificate_group: Some(group.name.clone()),
+                ..SecurityPathUpdate::default()
+            },
+        ) {
+            Ok(summary) => {
+                self.security.active_certificate_group = Some(group.name.clone());
+                self.security.certificate = Some(group.certificate.clone());
+                self.security.private_key = Some(group.private_key.clone());
+                self.refresh();
+                self.status = format!(
+                    "已切换到证书组 {}（{} / {}）{}；重连或重启当前标签后生效",
+                    group.name,
+                    next + 1,
+                    groups.len(),
+                    if summary.changed {
+                        "，client.toml 已写回"
+                    } else {
+                        ""
+                    }
+                );
+            }
+            Err(error) => self.status = format!("切换证书组失败: {error:#}"),
+        }
     }
 
     /// 返回 `true` 表示按键已被证书页消费。
@@ -345,6 +393,8 @@ impl ClientSecurityPanel {
                     self.status = "按 y 信任已读取的服务端证书，n 取消".into();
                 }
             }
+            KeyCode::Char(']') => self.switch_certificate_group(1),
+            KeyCode::Char('[') => self.switch_certificate_group(-1),
             KeyCode::Char('r') => self.refresh(),
             _ => {}
         }
@@ -473,6 +523,50 @@ impl ClientSecurityPanel {
         }
     }
 
+    fn path_update(
+        &self,
+        certificate: PathBuf,
+        private_key: PathBuf,
+        trust_list: PathBuf,
+    ) -> SecurityPathUpdate {
+        if let Some(name) = self.security.active_certificate_group.clone() {
+            SecurityPathUpdate {
+                active_certificate_group: Some(name.clone()),
+                certificate_group_paths: Some(CertificateGroupPathUpdate {
+                    name,
+                    certificate,
+                    private_key,
+                }),
+                trust_list: Some(trust_list),
+                ..SecurityPathUpdate::default()
+            }
+        } else {
+            SecurityPathUpdate {
+                certificate: Some(certificate),
+                private_key: Some(private_key),
+                trust_list: Some(trust_list),
+                ..SecurityPathUpdate::default()
+            }
+        }
+    }
+
+    fn remember_group_paths(&mut self, certificate: &Path, private_key: &Path) {
+        let Some(name) = self.security.active_certificate_group.as_deref() else {
+            return;
+        };
+        if let Some(group) = self
+            .security
+            .certificate_groups
+            .iter_mut()
+            .find(|group| group.name == name)
+        {
+            group.certificate = certificate.to_path_buf();
+            group.private_key = private_key.to_path_buf();
+        }
+        self.security.certificate = Some(certificate.to_path_buf());
+        self.security.private_key = Some(private_key.to_path_buf());
+    }
+
     fn generate(
         &mut self,
         certificate: PathBuf,
@@ -503,15 +597,9 @@ impl ClientSecurityPanel {
         let summary = set_security_paths_full(
             &self.config_path,
             &self.connection_id,
-            &SecurityPathUpdate {
-                certificate: Some(certificate.clone()),
-                private_key: Some(private_key.clone()),
-                trust_list: Some(trust_list.clone()),
-                ..SecurityPathUpdate::default()
-            },
+            &self.path_update(certificate.clone(), private_key.clone(), trust_list.clone()),
         )?;
-        self.security.certificate = Some(certificate.clone());
-        self.security.private_key = Some(private_key.clone());
+        self.remember_group_paths(&certificate, &private_key);
         self.security.trust_list = Some(trust_list);
         let info = inspect(&generated.certificate_der)?;
 
@@ -547,15 +635,9 @@ impl ClientSecurityPanel {
         let summary = set_security_paths_full(
             &self.config_path,
             &self.connection_id,
-            &SecurityPathUpdate {
-                certificate: Some(certificate.clone()),
-                private_key: Some(private_key.clone()),
-                trust_list: Some(trust_list.clone()),
-                ..SecurityPathUpdate::default()
-            },
+            &self.path_update(certificate.clone(), private_key.clone(), trust_list.clone()),
         )?;
-        self.security.certificate = Some(certificate.clone());
-        self.security.private_key = Some(private_key.clone());
+        self.remember_group_paths(&certificate, &private_key);
         self.security.trust_list = Some(trust_list);
 
         let mut message = format!(
@@ -641,7 +723,7 @@ impl ClientSecurityPanel {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(7),
+                Constraint::Length(8),
                 Constraint::Min(4),
                 Constraint::Length(4),
             ])
@@ -697,6 +779,14 @@ impl ClientSecurityPanel {
                 self.security.policy, self.security.mode, self.endpoint
             )),
             Line::from(format!("Application URI: {}", self.application_uri)),
+            Line::from(format!(
+                "证书组: {}（{} 组）",
+                self.security
+                    .active_certificate_group
+                    .as_deref()
+                    .unwrap_or("<单证书>"),
+                self.security.certificate_groups.len()
+            )),
             Line::from(format!("证书: {certificate}")),
             Line::from(format!("私钥: {private_key}")),
             Line::from(summary),
@@ -724,7 +814,7 @@ impl ClientSecurityPanel {
                 vec![
                     Line::from(self.status.as_str()),
                     Line::from(
-                        "g 生成 | e 导出 CSR | i 导入 | s 读服务端证书 | u/t 信任 | r 刷新 | K/Esc 关闭",
+                        "g 生成 | e 导出 CSR | i 导入 | [/] 证书组 | s 读服务端证书 | u/t 信任 | r 刷新 | K/Esc 关闭",
                     ),
                 ]
             }
@@ -823,6 +913,46 @@ trust_list = "old/trust"
         file
     }
 
+    fn grouped_config(path: &Path) -> PathBuf {
+        let file = path.join("client.toml");
+        fs::write(
+            &file,
+            r#"[application]
+name = "test"
+config_version = 1
+
+[[connections]]
+id = "client-a"
+protocol = "opcua"
+role = "client"
+enabled = true
+
+[connections.opcua]
+endpoint = "opc.tcp://127.0.0.1:4840"
+application_uri = "urn:test:client"
+namespace_uri = "urn:test:ns"
+security_policy = "Basic256Sha256"
+security_mode = "SignAndEncrypt"
+
+[connections.opcua.security]
+trust_list = "old/trust"
+active_certificate_group = "alpha"
+
+[[connections.opcua.security.certificate_groups]]
+name = "alpha"
+certificate = "pki/alpha.der"
+private_key = "pki/alpha.key"
+
+[[connections.opcua.security.certificate_groups]]
+name = "beta"
+certificate = "pki/beta.der"
+private_key = "pki/beta.key"
+"#,
+        )
+        .unwrap();
+        file
+    }
+
     #[test]
     fn security_key_toggles_and_consumes_keys_when_open() {
         let directory = temp_dir("toggle");
@@ -913,6 +1043,122 @@ trust_list = "old/trust"
             panel.security.certificate.as_deref(),
             Some(pki.join("current.der").as_path())
         );
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn certificate_groups_can_be_switched_and_written_back() {
+        let directory = temp_dir("group-switch");
+        let file = grouped_config(&directory);
+        let security = SecuritySettings {
+            policy: comm_opcua::security::SecurityPolicy::Basic256Sha256,
+            mode: comm_opcua::security::SecurityMode::SignAndEncrypt,
+            certificate: Some(PathBuf::from("pki/alpha.der")),
+            private_key: Some(PathBuf::from("pki/alpha.key")),
+            certificate_groups: vec![
+                comm_opcua::security::CertificateGroup {
+                    name: "alpha".into(),
+                    certificate: PathBuf::from("pki/alpha.der"),
+                    private_key: PathBuf::from("pki/alpha.key"),
+                },
+                comm_opcua::security::CertificateGroup {
+                    name: "beta".into(),
+                    certificate: PathBuf::from("pki/beta.der"),
+                    private_key: PathBuf::from("pki/beta.key"),
+                },
+            ],
+            active_certificate_group: Some("alpha".into()),
+            trust_list: Some(PathBuf::from("old/trust")),
+            ..SecuritySettings::default()
+        };
+        let mut panel = ClientSecurityPanel::new(
+            &file,
+            "client-a",
+            "opc.tcp://127.0.0.1:4840",
+            "urn:test:client",
+            &security,
+        );
+        assert!(panel.handle_key(key(KeyCode::Char('K'))));
+        assert!(panel.handle_key(key(KeyCode::Char(']'))));
+        assert_eq!(
+            panel.security().active_certificate_group.as_deref(),
+            Some("beta")
+        );
+        assert_eq!(
+            panel.security().certificate.as_deref(),
+            Some(Path::new("pki/beta.der"))
+        );
+        assert!(
+            panel.status.contains("已切换到证书组 beta"),
+            "{}",
+            panel.status
+        );
+        let saved = fs::read_to_string(&file).unwrap();
+        assert!(
+            saved.contains(r#"active_certificate_group = "beta""#),
+            "{saved}"
+        );
+
+        assert!(panel.handle_key(key(KeyCode::Char('['))));
+        assert_eq!(
+            panel.security().active_certificate_group.as_deref(),
+            Some("alpha")
+        );
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn group_import_updates_active_group_paths() {
+        let directory = temp_dir("group-import");
+        let file = grouped_config(&directory);
+        let cert = directory.join("imported.der");
+        let key = directory.join("imported.key");
+        let generated = generate_self_signed(&CertificateSpec::for_client("urn:test:client"))
+            .expect("生成测试证书失败");
+        fs::write(&cert, &generated.certificate_der).unwrap();
+        fs::write(&key, &generated.private_key).unwrap();
+        let security = SecuritySettings {
+            policy: comm_opcua::security::SecurityPolicy::Basic256Sha256,
+            mode: comm_opcua::security::SecurityMode::SignAndEncrypt,
+            certificate: Some(PathBuf::from("pki/alpha.der")),
+            private_key: Some(PathBuf::from("pki/alpha.key")),
+            certificate_groups: vec![
+                comm_opcua::security::CertificateGroup {
+                    name: "alpha".into(),
+                    certificate: PathBuf::from("pki/alpha.der"),
+                    private_key: PathBuf::from("pki/alpha.key"),
+                },
+                comm_opcua::security::CertificateGroup {
+                    name: "beta".into(),
+                    certificate: PathBuf::from("pki/beta.der"),
+                    private_key: PathBuf::from("pki/beta.key"),
+                },
+            ],
+            active_certificate_group: Some("alpha".into()),
+            trust_list: Some(PathBuf::from("old/trust")),
+            ..SecuritySettings::default()
+        };
+        let mut panel = ClientSecurityPanel::new(
+            &file,
+            "client-a",
+            "opc.tcp://127.0.0.1:4840",
+            "urn:test:client",
+            &security,
+        );
+        panel.import(cert.clone(), key.clone()).expect("导入应成功");
+        assert_eq!(
+            panel.security().certificate_groups[0].certificate,
+            cert,
+            "活动组路径应更新"
+        );
+        assert_eq!(
+            panel.security().certificate_groups[0].private_key,
+            key,
+            "活动组私钥路径应更新"
+        );
+        let saved = fs::read_to_string(&file).unwrap();
+        assert!(saved.contains("imported.der"), "{saved}");
+        assert!(saved.contains("imported.key"), "{saved}");
         let _ = fs::remove_dir_all(directory);
     }
 

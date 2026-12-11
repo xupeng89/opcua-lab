@@ -21,6 +21,14 @@ pub struct EditSummary {
     pub backup: Option<PathBuf>,
 }
 
+/// 更新一个已存在的多证书组路径。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CertificateGroupPathUpdate {
+    pub name: String,
+    pub certificate: PathBuf,
+    pub private_key: PathBuf,
+}
+
 /// 可写回的安全路径；`None` 表示保持原值不变。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SecurityPathUpdate {
@@ -28,6 +36,10 @@ pub struct SecurityPathUpdate {
     pub private_key: Option<PathBuf>,
     pub trust_list: Option<PathBuf>,
     pub rejected_dir: Option<PathBuf>,
+    /// 客户端多证书组：写回当前启用的组名。
+    pub active_certificate_group: Option<String>,
+    /// 客户端多证书组：更新指定组的证书/私钥路径。
+    pub certificate_group_paths: Option<CertificateGroupPathUpdate>,
 }
 
 impl SecurityPathUpdate {
@@ -36,6 +48,8 @@ impl SecurityPathUpdate {
             && self.private_key.is_none()
             && self.trust_list.is_none()
             && self.rejected_dir.is_none()
+            && self.active_certificate_group.is_none()
+            && self.certificate_group_paths.is_none()
     }
 }
 
@@ -55,6 +69,8 @@ pub fn set_security_paths(
             private_key: private_key.map(Path::to_path_buf),
             trust_list: trust_list.map(Path::to_path_buf),
             rejected_dir: None,
+            active_certificate_group: None,
+            certificate_group_paths: None,
         },
     )
 }
@@ -125,6 +141,42 @@ pub fn set_security_paths_full(
         }
         security.insert(key, toml_edit::value(value));
         changed = true;
+    }
+    if let Some(group) = update.active_certificate_group.as_deref() {
+        if security
+            .get("active_certificate_group")
+            .and_then(toml_edit::Item::as_str)
+            != Some(group)
+        {
+            security.insert("active_certificate_group", toml_edit::value(group));
+            changed = true;
+        }
+    }
+    if let Some(group_update) = &update.certificate_group_paths {
+        let groups = security
+            .get_mut("certificate_groups")
+            .and_then(toml_edit::Item::as_array_of_tables_mut)
+            .with_context(|| {
+                format!("连接 {connection_id} 的 security 缺少 certificate_groups 数组")
+            })?;
+        let table = groups
+            .iter_mut()
+            .find(|table| {
+                table.get("name").and_then(toml_edit::Item::as_str)
+                    == Some(group_update.name.as_str())
+            })
+            .with_context(|| format!("找不到证书组: {}", group_update.name))?;
+        for (key, path) in [
+            ("certificate", &group_update.certificate),
+            ("private_key", &group_update.private_key),
+        ] {
+            let value = stored_path(path).to_string_lossy().into_owned();
+            if table.get(key).and_then(toml_edit::Item::as_str) == Some(value.as_str()) {
+                continue;
+            }
+            table.insert(key, toml_edit::value(value));
+            changed = true;
+        }
     }
 
     if !changed {
@@ -280,6 +332,7 @@ security_mode = "None"
                 private_key: Some(PathBuf::from("new/server.key")),
                 trust_list: Some(PathBuf::from("new/trust")),
                 rejected_dir: Some(PathBuf::from("new/rejected")),
+                ..SecurityPathUpdate::default()
             },
         )
         .unwrap();

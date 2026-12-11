@@ -263,6 +263,7 @@ fn initialize_security(
                 private_key: Some(outcome.private_key_path),
                 trust_list: outcome.trust_list,
                 rejected_dir: Some(rejected_dir.clone()),
+                ..SecurityPathUpdate::default()
             },
         )?;
         if let Some(backup) = summary.backup {

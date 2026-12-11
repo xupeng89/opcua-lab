@@ -98,6 +98,21 @@ accept_all = false
 username = "operator"
 password = "operator-secret"
 
+# 多证书组（可选；配置后优先于上面的 certificate/private_key）：
+# 每组一对证书/私钥，active_certificate_group 指定启用组；缺省使用第一组。
+# Client TUI 证书页按 [ / ] 切换，切换会写回 active_certificate_group。
+# active_certificate_group = "default"
+#
+# [[connections.opcua.security.certificate_groups]]
+# name = "default"
+# certificate = "config/pki/client.der"
+# private_key = "config/pki/client.key"
+#
+# [[connections.opcua.security.certificate_groups]]
+# name = "factory"
+# certificate = "config/pki/factory-client.der"
+# private_key = "config/pki/factory-client.key"
+
 # 第二个客户端连接：指向 server.toml 里的第二个 Server 实例。
 # opcua-client CLI 和 Client TUI 都会同时运行所有启用的 Client 连接；
 # Client TUI 用顶部 [ / ] 切换 Server，--connection 可只启动其中一个。
