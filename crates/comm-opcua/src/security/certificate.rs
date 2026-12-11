@@ -12,6 +12,11 @@ use std::{
     process,
     time::{SystemTime, UNIX_EPOCH},
 };
+use x509_parser::{
+    extensions::GeneralName,
+    pem::parse_x509_pem,
+    prelude::{FromDer, X509Certificate},
+};
 
 /// 生成证书所需的最小描述。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,7 +38,7 @@ pub struct GeneratedCertificate {
     pub private_key: Vec<u8>,
 }
 
-/// 证书只读摘要； SAN/URI 校验在后续迭代补齐。
+/// 证书只读摘要；SAN/URI 供导入与端点校验使用。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CertificateInfo {
     pub subject_common_name: Option<String>,
@@ -42,6 +47,14 @@ pub struct CertificateInfo {
     pub not_after_unix: i64,
     pub sha256_fingerprint: String,
     pub self_signed: bool,
+    /// Subject Alternative Name 中的 URI 条目（OPC UA Application URI）。
+    pub application_uris: Vec<String>,
+    /// Subject Alternative Name 中的 DNS 条目。
+    pub dns_names: Vec<String>,
+    /// Subject Alternative Name 中的 IP 条目。
+    pub ip_addresses: Vec<IpAddr>,
+    /// 是否为 CA 证书。
+    pub is_ca: bool,
 }
 
 impl CertificateSpec {
@@ -190,6 +203,7 @@ pub fn inspect(certificate_der: &[u8]) -> Result<CertificateInfo> {
         .iter()
         .map(|byte| format!("{byte:02X}"))
         .collect::<String>();
+    let names = inspect_names(certificate_der)?;
 
     Ok(CertificateInfo {
         subject_common_name: certificate.subject_common_name(),
@@ -198,6 +212,117 @@ pub fn inspect(certificate_der: &[u8]) -> Result<CertificateInfo> {
         not_after_unix: certificate.validity_not_after().timestamp(),
         sha256_fingerprint: fingerprint,
         self_signed: certificate.subject_is_issuer(),
+        application_uris: names.application_uris,
+        dns_names: names.dns_names,
+        ip_addresses: names.ip_addresses,
+        is_ca: names.is_ca,
+    })
+}
+
+#[derive(Default)]
+struct CertificateNames {
+    application_uris: Vec<String>,
+    dns_names: Vec<String>,
+    ip_addresses: Vec<IpAddr>,
+    is_ca: bool,
+}
+
+fn inspect_names(certificate_bytes: &[u8]) -> Result<CertificateNames> {
+    if certificate_bytes.starts_with(b"-----BEGIN") {
+        let (_, pem) = parse_x509_pem(certificate_bytes)
+            .map_err(|error| anyhow::anyhow!("证书 PEM 解析失败: {error:?}"))?;
+        inspect_names_der(&pem.contents)
+    } else {
+        inspect_names_der(certificate_bytes)
+    }
+}
+
+fn inspect_names_der(certificate_der: &[u8]) -> Result<CertificateNames> {
+    let (_, certificate) = X509Certificate::from_der(certificate_der)
+        .map_err(|error| anyhow::anyhow!("证书 DER 解析失败: {error}"))?;
+    let mut names = CertificateNames {
+        is_ca: certificate.is_ca(),
+        ..CertificateNames::default()
+    };
+    if let Some(san) = certificate
+        .subject_alternative_name()
+        .context("读取 Subject Alternative Name 失败")?
+    {
+        for name in &san.value.general_names {
+            match name {
+                GeneralName::URI(uri) => names.application_uris.push((*uri).to_owned()),
+                GeneralName::DNSName(dns) => names.dns_names.push((*dns).to_owned()),
+                GeneralName::IPAddress(raw) => {
+                    if let Some(ip) = parse_ip_san(raw) {
+                        names.ip_addresses.push(ip);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    names.application_uris.sort();
+    names.application_uris.dedup();
+    names.dns_names.sort();
+    names.dns_names.dedup();
+    Ok(names)
+}
+
+fn parse_ip_san(raw: &[u8]) -> Option<IpAddr> {
+    match raw.len() {
+        4 => <[u8; 4]>::try_from(raw).ok().map(IpAddr::from),
+        16 => <[u8; 16]>::try_from(raw).ok().map(IpAddr::from),
+        _ => None,
+    }
+}
+
+/// 校验证书的 URI SAN 是否包含配置的 Application URI。
+///
+/// OPC UA 规范要求证书 SAN 中的 URI 与 Application URI 一致；导入客户端证书
+/// 或检查服务端证书时应先过这一关，避免证书与连接身份不匹配。
+pub fn validate_application_uri(info: &CertificateInfo, application_uri: &str) -> Result<()> {
+    ensure!(
+        !info.application_uris.is_empty(),
+        "证书缺少 URI SAN，无法匹配 Application URI {application_uri}"
+    );
+    ensure!(
+        info.application_uris
+            .iter()
+            .any(|uri| uri == application_uri),
+        "证书 URI SAN 不包含 Application URI {application_uri}（实际: {}）",
+        info.application_uris.join(", ")
+    );
+    Ok(())
+}
+
+/// 校验证书的 DNS/IP SAN 是否覆盖 endpoint 主机。
+pub fn validate_endpoint_host(info: &CertificateInfo, endpoint: &str) -> Result<()> {
+    let host = endpoint_host(endpoint)?;
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        ensure!(
+            info.ip_addresses.contains(&ip),
+            "证书 IP SAN 不包含 endpoint 主机 {ip}"
+        );
+        return Ok(());
+    }
+    ensure!(
+        info.dns_names
+            .iter()
+            .any(|dns| dns_name_matches(dns, &host)),
+        "证书 DNS SAN 不包含 endpoint 主机 {host}（实际: {}）",
+        info.dns_names.join(", ")
+    );
+    Ok(())
+}
+
+fn dns_name_matches(pattern: &str, host: &str) -> bool {
+    if pattern.eq_ignore_ascii_case(host) {
+        return true;
+    }
+    pattern.strip_prefix("*.").is_some_and(|suffix| {
+        host.len() > suffix.len()
+            && host.ends_with(suffix)
+            && host.as_bytes()[host.len() - suffix.len() - 1] == b'.'
     })
 }
 
@@ -363,7 +488,10 @@ fn common_name_from_uri(application_uri: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{CertificateSpec, generate_self_signed, inspect, validate_time, write_generated};
+    use super::{
+        CertificateSpec, generate_self_signed, inspect, validate_application_uri,
+        validate_endpoint_host, validate_time, write_generated,
+    };
     use std::net::IpAddr;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -401,6 +529,27 @@ mod tests {
         assert!(info.self_signed);
         validate_time(&info).expect("新证书应在有效期内");
         assert_eq!(info.sha256_fingerprint.len(), 64);
+        assert_eq!(info.application_uris, vec!["urn:dtsp:opcua:client"]);
+        assert!(info.dns_names.contains(&"localhost".to_owned()));
+        validate_application_uri(&info, "urn:dtsp:opcua:client").expect("URI SAN 应匹配");
+    }
+
+    #[test]
+    fn application_uri_and_endpoint_host_are_validated_from_san() {
+        let spec = CertificateSpec::for_server("opc.tcp://127.0.0.1:8840", "urn:dtsp:opcua:server")
+            .expect("构造服务端证书描述失败");
+        let generated = generate_self_signed(&spec).expect("生成自签名证书失败");
+        let info = inspect(&generated.certificate_der).expect("解析生成的证书失败");
+
+        validate_application_uri(&info, "urn:dtsp:opcua:server").expect("URI SAN 应匹配");
+        validate_endpoint_host(&info, "opc.tcp://127.0.0.1:8840").expect("IP SAN 应匹配");
+        validate_endpoint_host(&info, "opc.tcp://localhost:8840").expect("DNS SAN 应匹配");
+
+        let uri_error = validate_application_uri(&info, "urn:dtsp:opcua:other")
+            .expect_err("不同 Application URI 应被拒绝");
+        assert!(uri_error.to_string().contains("不包含 Application URI"));
+        validate_endpoint_host(&info, "opc.tcp://192.0.2.10:8840")
+            .expect_err("未覆盖的 endpoint IP 应被拒绝");
     }
 
     #[test]

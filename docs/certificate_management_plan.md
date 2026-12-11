@@ -1,6 +1,6 @@
 # 证书管理改造计划
 
-> 状态：实施中。P0、P1 CLI、P2（服务端安全预检/rejected/写回/轮换）、客户端证书页与本地 CA/CSR 签发已完成；多证书组切换与外部 CA 审批流待后续阶段。
+> 状态：实施中。P0、P1 CLI、P2（服务端安全预检/rejected/写回/轮换）、客户端证书页、本地 CA/CSR 签发与 SAN/Application URI 校验已完成；多证书组切换与外部 CA 审批流待后续阶段。
 > 目标：把当前“手工跑脚本生成证书 + 配置文件填路径”的方式，改成应用内可初始化、查看、导入、信任和轮换证书；服务端优先，客户端紧随。
 > 原则：不改变现有 OPC UA 安全协议与默认单 ns 行为；证书生成必须是显式动作，不在启动时自动生成。
 
@@ -16,22 +16,22 @@
 - `comm_opcua::security::trust`：读取 rejected DER、找签发 CA、把 CA 或叶子证书提升进 `trust_list`，原文件保留；
 - `comm_opcua::security::rotate`：规划并执行服务端叶子轮换（有 `pki/ca` 时用现有 CA 签发，无 CA 时自签名），旧证书/私钥备份、失败恢复；
 - Server TUI 安全页 `R` 轮换入口：二次确认、断线提示、显示新指纹与备份路径；
-- Client TUI 证书页（`K`）：查看当前证书、生成客户端证书（优先本地 CA）、导出 CSR、导入证书/私钥（校验密钥匹配）、`GetEndpoints` 只读读取并展示服务端证书、信任服务端/CA，动作后写回 `client.toml`；
+- Client TUI 证书页（`K`）：查看当前证书、生成客户端证书（优先本地 CA）、导出 CSR、导入证书/私钥（校验密钥匹配与 Application URI）、`GetEndpoints` 只读读取并展示服务端证书（校验 endpoint SAN）、信任服务端/CA，动作后写回 `client.toml`；
 - `security::validate_key_pair`：复用 open62541 `UA_CertificateUtils_checkKeyPair`，导入与轮换共用；
+- `security::validate_application_uri` / `validate_endpoint_host`：解析 URI/DNS/IP SAN，导入客户端证书时校验 Application URI，信任服务端证书前校验 endpoint 主机；
 - `security::ca`：创建/加载本地根 CA（`pki/ca`，CA:TRUE）、用 CA 签发叶子、导出 CSR+私钥；
 - `opcua-server --init-ca`：显式创建本地 CA 并分发到 `trust-server` / `trust-client`；`--csr <name>` 导出外部 CA 用的 CSR；
 - `--init-security` 与 Server TUI 初始化优先使用现有 `pki/ca` 签发叶子；无 CA 时仍自签名；
 - Client TUI 生成客户端证书同样优先使用本地 CA；`e` 导出客户端 CSR；
 - 普通启动前用 `ServerSecurityPrecheck` 一次性给出可执行错误提示（含 `--init-security`）；
-- 测试：证书生成/解析/写盘、服务端初始化、CLI 参数、配置写回、rejected 列表与信任提升、预检、自签名/CA 签发轮换、客户端证书页生成/备份/写回。
+- 测试：证书生成/解析/写盘、SAN/Application URI 校验、服务端初始化、CLI 参数、配置写回、rejected 列表与信任提升、预检、自签名/CA 签发轮换、客户端证书页生成/备份/写回。
 
 尚未完成：
 
-- 证书 SAN / Application URI 的导入后校验（当前摘要只有 CN、签发者、有效期、指纹、自签名标记）；
 - 外部 CA 的 CSR 审批/回填自动化（当前导出 CSR 后需人工签发并放回证书）；
 - 客户端多证书组切换（当前按连接配置一组证书）。
 
-> 说明：当前 `--init-security` 只生成服务端自签名证书，不生成客户端证书/根 CA；`trust_list` 为空时服务端仍不能启动，需要放入客户端 CA 或临时 `accept_all`。完整开发 PKI 仍用 `scripts/gen-dev-certs.sh`。
+> 说明：`--init-security` 优先使用现有 `pki/ca` 签发服务端叶子证书，无 CA 时回退自签名；`--init-ca` 才显式创建根 CA。`trust_list` 为空时服务端仍不能启动，需要放入客户端 CA 或临时 `accept_all`。完整开发 PKI 仍可用 `scripts/gen-dev-certs.sh`。
 
 ## 1. 结论与范围
 
@@ -108,24 +108,22 @@ pub struct GeneratedCertificate {
 }
 
 pub struct CertificateInfo {
-    pub subject: String,
-    pub issuer: String,
-    pub not_before: SystemTime,
-    pub not_after: SystemTime,
+    pub subject_common_name: Option<String>,
+    pub issuer_common_name: Option<String>,
+    pub not_before_unix: i64,
+    pub not_after_unix: i64,
+    pub sha256_fingerprint: String,
+    pub self_signed: bool,
+    pub application_uris: Vec<String>,
     pub dns_names: Vec<String>,
     pub ip_addresses: Vec<IpAddr>,
-    pub application_uris: Vec<String>,
-    pub sha256_fingerprint: String,
     pub is_ca: bool,
 }
 
 pub fn generate_self_signed(spec: &CertificateSpec) -> Result<GeneratedCertificate>;
 pub fn inspect(certificate: &[u8]) -> Result<CertificateInfo>;
-pub fn validate_for_endpoint(
-    info: &CertificateInfo,
-    endpoint: &str,
-    application_uri: &str,
-) -> Result<()>;
+pub fn validate_application_uri(info: &CertificateInfo, application_uri: &str) -> Result<()>;
+pub fn validate_endpoint_host(info: &CertificateInfo, endpoint: &str) -> Result<()>;
 ```
 
 实现要点：
@@ -133,7 +131,7 @@ pub fn validate_for_endpoint(
 - 生成复用 `open62541::create_certificate`，RSA 2048、默认 3650 天、DER 证书；私钥按现有 `Certificate`/`PrivateKey` 可读格式保存；
 - SAN 必须包含 `DNS:localhost`、`IP:127.0.0.1`、`URI:<application_uri>`；服务端跨机时追加用户选择的网卡 IP；
 - SAN 不允许通配符；`0.0.0.0` 不能直接作为证书 SAN，要求选择实际地址；
-- `validate_for_endpoint` 校验 endpoint host、Application URI、有效期和密钥匹配；
+- `validate_application_uri` 校验 Application URI；`validate_endpoint_host` 校验 endpoint host；有效期与密钥匹配分别由 `validate_time` / `validate_key_pair` 负责；
 - `inspect` 用 `open62541` 的 `x509` feature（或等价的纯 Rust X.509 解析）输出主题、签发者、有效期、SAN、SHA-256 指纹；
 - 私钥文件 Unix 权限 `0600`，Windows 使用当前用户 ACL；日志只打印路径、主题和指纹，不打印私钥内容；
 - 写文件采用临时文件 + rename，先校验再覆盖；默认拒绝覆盖已有文件，需显式 `overwrite = true` 或交互确认。

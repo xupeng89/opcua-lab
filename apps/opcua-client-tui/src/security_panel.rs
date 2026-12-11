@@ -9,7 +9,8 @@ use comm_config::{SecurityPathUpdate, set_security_paths_full};
 use comm_opcua::security::{
     CertificateInfo, CertificateSpec, SecuritySettings, TrustMode, count_certificate_files,
     generate_csr, generate_self_signed, inspect, inspect_file, issue_leaf, load_local_ca,
-    trust_certificate, validate_key_pair, validate_time, write_generated,
+    trust_certificate, validate_application_uri, validate_endpoint_host, validate_key_pair,
+    validate_time, write_generated,
 };
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
@@ -149,13 +150,18 @@ impl ClientSecurityPanel {
         match result {
             Ok(der) => match inspect(&der) {
                 Ok(info) => {
-                    let summary = format!(
-                        "服务端证书 CN={} 签发={} 自签名={} SHA256={}",
+                    let host_check = validate_endpoint_host(&info, &self.endpoint);
+                    let mut summary = format!(
+                        "服务端证书 CN={} 签发={} 自签名={} URI={} SHA256={}",
                         info.subject_common_name.as_deref().unwrap_or("<无>"),
                         info.issuer_common_name.as_deref().unwrap_or("<无>"),
                         info.self_signed,
+                        info.application_uris.join(","),
                         info.sha256_fingerprint
                     );
+                    if let Err(error) = host_check {
+                        summary.push_str(&format!("；SAN 警告: {error}"));
+                    }
                     self.server_info = Some(info);
                     self.server_certificate = Some(der);
                     self.status = summary;
@@ -209,6 +215,9 @@ impl ClientSecurityPanel {
             .as_ref()
             .cloned()
             .context("没有已读取的服务端证书")?;
+        let info = inspect(&der).context("服务端证书解析失败")?;
+        validate_endpoint_host(&info, &self.endpoint)
+            .context("服务端证书 SAN 与 endpoint 不匹配，拒绝信任")?;
         // trust_certificate 接收路径；这里 DER 来自网络，写在 0700 临时目录里再导入。
         let directory = std::env::temp_dir().join(format!(
             "opcua-client-server-cert-{}-{}",
@@ -529,6 +538,8 @@ impl ClientSecurityPanel {
         let info = inspect(&certificate_bytes)
             .map_err(|error| anyhow::anyhow!("证书解析失败: {error:#}"))?;
         validate_time(&info).map_err(|error| anyhow::anyhow!("证书不可用: {error:#}"))?;
+        validate_application_uri(&info, &self.application_uri)
+            .map_err(|error| anyhow::anyhow!("证书身份不匹配: {error:#}"))?;
         validate_key_pair(&certificate_bytes, &private_key_bytes)
             .map_err(|error| anyhow::anyhow!("{error:#}"))?;
 
@@ -659,9 +670,10 @@ impl ClientSecurityPanel {
             .as_ref()
             .map(|info| {
                 format!(
-                    "CN={} 签发={} 指纹={}",
+                    "CN={} 签发={} URI={} 指纹={}",
                     info.subject_common_name.as_deref().unwrap_or("<无>"),
                     info.issuer_common_name.as_deref().unwrap_or("<无>"),
+                    info.application_uris.join(","),
                     info.sha256_fingerprint.chars().take(16).collect::<String>()
                 )
             })
@@ -671,9 +683,10 @@ impl ClientSecurityPanel {
             .as_ref()
             .map(|info| {
                 format!(
-                    "服务端证书: CN={} 签发={} SHA256={}",
+                    "服务端证书: CN={} 签发={} URI={} SHA256={}",
                     info.subject_common_name.as_deref().unwrap_or("<无>"),
                     info.issuer_common_name.as_deref().unwrap_or("<无>"),
+                    info.application_uris.join(","),
                     info.sha256_fingerprint.chars().take(16).collect::<String>()
                 )
             })
@@ -861,6 +874,45 @@ trust_list = "old/trust"
         panel.handle_key(key(KeyCode::Char('e')));
         assert!(pki.join("client-a.csr").is_file(), "{}", panel.status);
         assert!(pki.join("client-a.key").is_file(), "{}", panel.status);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn import_rejects_certificate_with_mismatched_application_uri() {
+        let directory = temp_dir("import-uri");
+        let file = config(&directory);
+        let pki = directory.join("pki");
+        fs::create_dir_all(&pki).unwrap();
+        let certificate = pki.join("client.der");
+        let private_key = pki.join("client.key");
+        let generated =
+            generate_self_signed(&CertificateSpec::for_client("urn:test:another-client"))
+                .expect("生成测试证书失败");
+        write_generated(&certificate, &private_key, &generated, false).expect("写入测试证书失败");
+
+        let security = SecuritySettings {
+            policy: comm_opcua::security::SecurityPolicy::Basic256Sha256,
+            mode: comm_opcua::security::SecurityMode::SignAndEncrypt,
+            certificate: Some(pki.join("current.der")),
+            private_key: Some(pki.join("current.key")),
+            trust_list: Some(pki.join("trust-client")),
+            ..SecuritySettings::default()
+        };
+        let mut panel = ClientSecurityPanel::new(
+            &file,
+            "client-a",
+            "opc.tcp://127.0.0.1:4840",
+            "urn:test:client",
+            &security,
+        );
+        let error = panel
+            .import(certificate, private_key)
+            .expect_err("Application URI 不匹配的证书应被拒绝");
+        assert!(format!("{error:#}").contains("证书身份不匹配"), "{error:#}");
+        assert_eq!(
+            panel.security.certificate.as_deref(),
+            Some(pki.join("current.der").as_path())
+        );
         let _ = fs::remove_dir_all(directory);
     }
 
