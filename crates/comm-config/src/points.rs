@@ -142,6 +142,7 @@ impl PointsConfig {
                 id: point.id.clone(),
                 namespace: point.namespace.clone(),
                 parent: Some(point.parent.clone()),
+                type_definition: None,
                 browse_name: point.browse_name.clone(),
                 display_name: point.display_name.clone(),
                 description: point.description.clone(),
@@ -240,6 +241,11 @@ pub struct ObjectConfig {
     /// 父对象 ID；缺省时挂在标准 ObjectsFolder 下。
     #[serde(default)]
     pub parent: Option<String>,
+    /// 类型定义 NodeId（如 `i=58`、`ns=1;i=1000`）；缺省 `BaseObjectType`（i=58）。
+    ///
+    /// 指向自定义 ObjectType 时，客户端可据类型识别对象语义；类型节点需已存在于地址空间。
+    #[serde(default)]
+    pub type_definition: Option<String>,
     pub browse_name: String,
     pub display_name: String,
     /// 中文/现场描述，作为 UA 属性 `Description` 暴露。

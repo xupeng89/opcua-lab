@@ -8,13 +8,14 @@ use crate::authorization::Authorization;
 use crate::data_source::{PointDataSource, WriteStats};
 use crate::security::SecuritySettings;
 use anyhow::{Context, Result};
-use comm_config::{OpcuaConfig, PointAccess, PointsConfig};
+use comm_config::{OpcuaConfig, PointAccess, PointDataType, PointsConfig};
 use comm_core::PointStore;
 use open62541::{Attributes, Node, ObjectNode, Server, ServerRunner, VariableNode, ua};
 use open62541_sys::{
-    UA_NS0ID_BASEDATAVARIABLETYPE, UA_NS0ID_BASEOBJECTTYPE, UA_NS0ID_HASCOMPONENT,
-    UA_NS0ID_HASPROPERTY, UA_NS0ID_OBJECTSFOLDER, UA_NS0ID_ORGANIZES, UA_NS0ID_PROPERTYTYPE,
-    UA_NS0ID_STRING, UA_NS0ID_UINT32, UA_NS0ID_UINT64, UA_NS0ID_VIEWSFOLDER,
+    UA_NS0ID_ANALOGITEMTYPE, UA_NS0ID_BASEDATAVARIABLETYPE, UA_NS0ID_BASEOBJECTTYPE,
+    UA_NS0ID_HASCOMPONENT, UA_NS0ID_HASPROPERTY, UA_NS0ID_OBJECTSFOLDER, UA_NS0ID_ORGANIZES,
+    UA_NS0ID_PROPERTYTYPE, UA_NS0ID_RANGE, UA_NS0ID_STRING, UA_NS0ID_UINT32, UA_NS0ID_UINT64,
+    UA_NS0ID_VIEWSFOLDER,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -73,6 +74,47 @@ fn add_text_property(
     server
         .write_value(&node_id, &ua::Variant::scalar(ua::String::new(value)?))
         .with_context(|| format!("写入元数据属性失败: {owner_id}.{name}"))?;
+
+    Ok(())
+}
+
+/// 给模拟量点位挂标准 `EURange` Property（`AnalogItemType` 的必选组件）。
+///
+/// 值是 UA `Range` 结构（`low` / `high`），线路上按 `ExtensionObject` 编码；客户端读出来
+/// 即可拿到量程。NodeId 仍沿用 `<owner-id>.__meta.EURange` 约定。
+fn add_range_property(
+    server: &Server,
+    ns: u16,
+    parent_node_id: &ua::NodeId,
+    owner_id: &str,
+    limits: &comm_config::LimitsConfig,
+) -> Result<()> {
+    let meta_id = format!("{owner_id}.__meta.{}", crate::PROPERTY_EURANGE);
+    let node_id = ua::NodeId::string(ns, &meta_id);
+    let display_name = ua::LocalizedText::new("zh-CN", crate::PROPERTY_EURANGE)?;
+    let attributes = ua::VariableAttributes::default()
+        .with_data_type(&ua::NodeId::ns0(UA_NS0ID_RANGE))
+        .with_value_rank(-1)
+        .with_access_level(&ua::AccessLevelType::NONE.with_current_read(true))
+        .with_display_name(&display_name);
+
+    server
+        .add_variable_node(VariableNode {
+            requested_new_node_id: Some(node_id.clone()),
+            parent_node_id: parent_node_id.clone(),
+            reference_type_id: ua::NodeId::ns0(UA_NS0ID_HASPROPERTY),
+            browse_name: ua::QualifiedName::new(ns, crate::PROPERTY_EURANGE),
+            type_definition: ua::NodeId::ns0(UA_NS0ID_PROPERTYTYPE),
+            attributes,
+        })
+        .with_context(|| format!("注册 EURange 失败: {owner_id}"))?;
+
+    server
+        .write_value(
+            &node_id,
+            &ua::Variant::scalar(ua::Range::new(limits.min, limits.max)),
+        )
+        .with_context(|| format!("写入 EURange 失败: {owner_id}"))?;
 
     Ok(())
 }
@@ -256,6 +298,14 @@ pub(crate) fn configure_server(
 
             let display_name = ua::LocalizedText::new("zh-CN", &object.display_name)?;
 
+            // 自定义 ObjectType 由配置显式给出；缺省仍是 BaseObjectType。
+            let type_definition = match object.type_definition.as_deref() {
+                None => ua::NodeId::ns0(UA_NS0ID_BASEOBJECTTYPE),
+                Some(text) => text.parse().with_context(|| {
+                    format!("Object {} 的 type_definition 无法解析: {text}", object.id)
+                })?,
+            };
+
             let mut attributes = ua::ObjectAttributes::default().with_display_name(&display_name);
             if event_source_ids.contains(object.id.as_str()) {
                 attributes = super::events::with_event_notifier(attributes);
@@ -266,7 +316,7 @@ pub(crate) fn configure_server(
                 parent_node_id,
                 reference_type_id: ua::NodeId::ns0(UA_NS0ID_ORGANIZES),
                 browse_name: ua::QualifiedName::new(ns, &object.browse_name),
-                type_definition: ua::NodeId::ns0(UA_NS0ID_BASEOBJECTTYPE),
+                type_definition,
                 attributes,
             })?;
 
@@ -350,6 +400,15 @@ pub(crate) fn configure_server(
             .value_rank()
             .expect("结构体已在配置层展开，不会注册为变量节点");
 
+        // 模拟量：Double 标量且配置了 limits 时按 AnalogItemType 建模，
+        // limits 同时作为标准 EURange 暴露，客户端据此知道量程而不是只做写入校验。
+        let analog = matches!(point.data_type, PointDataType::Double) && point.limits.is_some();
+        let type_definition = if analog {
+            ua::NodeId::ns0(UA_NS0ID_ANALOGITEMTYPE)
+        } else {
+            ua::NodeId::ns0(UA_NS0ID_BASEDATAVARIABLETYPE)
+        };
+
         // ValueRank = 1 时必须给出 1 个 ArrayDimensions（0 表示维度未知），
         // 否则 open62541 在写 ArrayDimensions 属性时返回 BadTypeMismatch。
         let mut attributes = ua::VariableAttributes::default()
@@ -369,7 +428,7 @@ pub(crate) fn configure_server(
                     parent_node_id: parent_node_id.clone(),
                     reference_type_id: ua::NodeId::ns0(UA_NS0ID_HASCOMPONENT),
                     browse_name: ua::QualifiedName::new(ns, &point.browse_name),
-                    type_definition: ua::NodeId::ns0(UA_NS0ID_BASEDATAVARIABLETYPE),
+                    type_definition,
                     attributes,
                 },
                 PointDataSource {
@@ -420,6 +479,11 @@ pub(crate) fn configure_server(
                 crate::PROPERTY_ENGINEERING_UNITS,
                 unit,
             )?;
+        }
+
+        // AnalogItemType 的必选组件：范围以 Range 结构暴露，客户端可读下限/上限。
+        if analog && let Some(limits) = &point.limits {
+            add_range_property(&server, ns, &point_node_id, &point.id, limits)?;
         }
 
         if let Some(authorization) = &authorization {

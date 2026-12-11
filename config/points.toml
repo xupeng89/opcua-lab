@@ -11,9 +11,10 @@ id = "Process"
 browse_name = "Process"
 display_name = "DTSP Process"
 description = "DTSP 工艺演示对象"
+# type_definition = "i=58"              # 可选，缺省 BaseObjectType；填自定义 ObjectType 的 NodeId
 
 [[points]]
-id = "Temperature"
+id = "Temperature"           # 也就是nodeid
 parent = "Process"
 browse_name = "Temperature"
 display_name = "Temperature"
@@ -39,6 +40,7 @@ min = 25.0
 max = 40.0
 
 # 工艺写入限值，与仿真区间独立。
+# 配了 limits 的 Double 点位按 AnalogItemType 建模，limits 同时作为标准 EURange 暴露。
 [points.limits]
 min = 25.0
 max = 100.0
@@ -234,7 +236,9 @@ parent = "Process"
 role = "operator"
 description = "设置阀门开度，返回写入后的开度"
 target = "ValveOpening"
-input_args = [{ name = "Opening", type = "double", description = "目标开度 0..100" }]
+input_args = [
+    { name = "Opening", type = "double", description = "目标开度 0..100" },
+]
 output_args = [{ name = "Current", type = "double" }]
 idempotent = true
 
@@ -260,16 +264,16 @@ browse_name = "DataAccess"
 display_name = "Data Access"
 description = "Process 下的数据点集合"
 nodes = [
-  "Temperature",
-  "Pressure",
-  "FlowRate",
-  "ValveOpening",
-  "PumpRunning",
-  "BatchCount",
-  "ProductName",
-  "TemperatureTrend",
-  "BatchSetpoints",
-  "Motor.Speed",
-  "Motor.Current",
-  "Motor.Running",
+    "Temperature",
+    "Pressure",
+    "FlowRate",
+    "ValveOpening",
+    "PumpRunning",
+    "BatchCount",
+    "ProductName",
+    "TemperatureTrend",
+    "BatchSetpoints",
+    "Motor.Speed",
+    "Motor.Current",
+    "Motor.Running",
 ]

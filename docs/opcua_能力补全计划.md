@@ -32,6 +32,8 @@
 - PubSub：无业务驱动，库虽编译开启但配置面与测试成本高
 - 服务端冗余（Redundancy）：超出单机 lab 定位
 - 完整信息模型建模（ObjectType / VariableType / 自定义 DataType）：等真实设备模型需求
+  - 已落地一部分：对象可配 `type_definition` 引用已有 ObjectType；`Double + limits` 的点位按 `AnalogItemType` 建模并暴露 `EURange`
+  - 仍未做：在配置里定义类型节点、自定义 Structure DataType、`EUInformation` 形式的工程单位
 - GDS 服务端：open62541 不提供，需外部 PKI，单独立项
 
 ## 3. P0-A：正确性与一致性（约 1 周）

@@ -887,6 +887,7 @@ mod tests {
                 namespace: None,
                 description: None,
                 parent: None,
+                type_definition: None,
                 browse_name: "Process".into(),
                 display_name: "Process".into(),
             }],

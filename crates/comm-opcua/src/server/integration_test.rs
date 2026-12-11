@@ -18,6 +18,10 @@ use crate::server::node_registry::apply_points_store;
 use comm_config::{OpcuaConfig, PointsConfig};
 use comm_core::{PointQuality, PointStore, PointValue, WriteBackQueue};
 use open62541::{AsyncClient, ua};
+use open62541_sys::{
+    UA_NS0ID_ANALOGITEMTYPE, UA_NS0ID_BASEDATAVARIABLETYPE, UA_NS0ID_BASEOBJECTTYPE,
+    UA_NS0ID_FOLDERTYPE, UA_NS0ID_HASTYPEDEFINITION,
+};
 use std::{
     net::TcpListener,
     sync::{
@@ -638,6 +642,131 @@ async fn point_metadata_properties_are_readable() {
         !discovered.contains_key("Line.Description"),
         "Description 属性不应出现在点位列表: {:?}",
         discovered.keys().collect::<Vec<_>>()
+    );
+
+    let _ = tokio::time::timeout(Duration::from_secs(5), client.disconnect()).await;
+    server.shutdown();
+}
+
+/// 模拟量点位应按 AnalogItemType 建模，并把 limits 暴露成标准 EURange（Range 结构）。
+/// 未配置 limits 的点位保持 BaseDataVariableType，避免客户端误判量程。
+#[tokio::test]
+async fn analog_points_expose_analog_item_type_and_eurange() {
+    let store = PointStore::new(64);
+    let points: PointsConfig = toml::from_str(POINTS_TOML).expect("测试点位配置解析失败");
+    apply_points_store(&store, &points).expect("初始化 PointStore 失败");
+
+    let server = start_server(&store);
+    let client = wait_connectable(&server.endpoint()).await;
+    let ns = resolve_namespace(&client, NAMESPACE_URI)
+        .await
+        .expect("解析命名空间失败");
+
+    let type_definition = async |node_id: &ua::NodeId| {
+        let browse = ua::BrowseDescription::default()
+            .with_node_id(node_id)
+            .with_reference_type_id(&ua::NodeId::ns0(UA_NS0ID_HASTYPEDEFINITION));
+        let (references, _) = client.browse(&browse).await.expect("浏览类型定义失败");
+        references
+            .first()
+            .expect("节点必须有类型定义")
+            .node_id()
+            .node_id()
+            .clone()
+    };
+
+    // 有 limits 的 Double：AnalogItemType + EURange。
+    let temperature = ua::NodeId::string(ns, "Temperature");
+    assert_eq!(
+        type_definition(&temperature).await,
+        ua::NodeId::ns0(UA_NS0ID_ANALOGITEMTYPE)
+    );
+
+    let eurange = ua::NodeId::string(ns, "Temperature.__meta.EURange");
+    let value = client
+        .read_value(&eurange)
+        .await
+        .expect("读取 EURange 失败");
+    let variant = value.value().expect("EURange 没有值");
+    let range = if let Some(range) = variant.to_scalar::<ua::Range>() {
+        (range.low(), range.high())
+    } else {
+        // 部分路径按 ExtensionObject 返回，需要解出内层 Range。
+        let extension = variant
+            .to_scalar::<ua::ExtensionObject>()
+            .expect("EURange 应为 Range 或 ExtensionObject");
+        let range = extension
+            .decoded_content::<ua::Range>()
+            .expect("EURange 应解码为 Range 结构");
+        (range.low(), range.high())
+    };
+    assert_eq!(range, (0.0, 100.0));
+
+    // 无 limits 的 Double：仍是 BaseDataVariableType，也没有 EURange 子节点。
+    let pressure = ua::NodeId::string(ns, "Pressure");
+    assert_eq!(
+        type_definition(&pressure).await,
+        ua::NodeId::ns0(UA_NS0ID_BASEDATAVARIABLETYPE)
+    );
+
+    let _ = tokio::time::timeout(Duration::from_secs(5), client.disconnect()).await;
+    server.shutdown();
+}
+
+/// 对象的类型定义可由配置指定；不写时仍是 BaseObjectType。
+#[tokio::test]
+async fn object_type_definition_is_configurable() {
+    const TOML: &str = r#"[[objects]]
+id = "Folder"
+browse_name = "Folder"
+display_name = "Folder"
+type_definition = "i=61"
+
+[[objects]]
+id = "Plain"
+browse_name = "Plain"
+display_name = "Plain"
+
+[[points]]
+id = "Value"
+parent = "Folder"
+browse_name = "Value"
+display_name = "Value"
+data_type = "double"
+initial_value = 1.0
+access = "read_only"
+"#;
+
+    let store = PointStore::new(64);
+    let points: PointsConfig = toml::from_str(TOML).expect("测试点位配置解析失败");
+    apply_points_store(&store, &points).expect("初始化 PointStore 失败");
+
+    let server = start_server_with(&store, TOML);
+    let client = wait_connectable(&server.endpoint()).await;
+    let ns = resolve_namespace(&client, NAMESPACE_URI)
+        .await
+        .expect("解析命名空间失败");
+
+    let type_of = async |name: &str| {
+        let browse = ua::BrowseDescription::default()
+            .with_node_id(&ua::NodeId::string(ns, name))
+            .with_reference_type_id(&ua::NodeId::ns0(UA_NS0ID_HASTYPEDEFINITION));
+        let (references, _) = client.browse(&browse).await.expect("浏览类型定义失败");
+        references
+            .first()
+            .expect("对象必须有类型定义")
+            .node_id()
+            .node_id()
+            .clone()
+    };
+
+    assert_eq!(
+        type_of("Folder").await,
+        ua::NodeId::ns0(UA_NS0ID_FOLDERTYPE)
+    );
+    assert_eq!(
+        type_of("Plain").await,
+        ua::NodeId::ns0(UA_NS0ID_BASEOBJECTTYPE)
     );
 
     let _ = tokio::time::timeout(Duration::from_secs(5), client.disconnect()).await;
