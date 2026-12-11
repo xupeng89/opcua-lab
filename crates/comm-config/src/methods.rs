@@ -4,10 +4,13 @@
 //! 值作为唯一输出参数返回。方法节点本身不带业务逻辑，执行仍由 Server 侧完成；
 //! 这样配置可以独立校验，客户端也能通过 `InputArguments` 读到完整签名。
 
+use crate::points::{PointConfig, PointDataType, PointsConfig};
+use open62541_sys::{
+    UA_NS0ID_BOOLEAN, UA_NS0ID_DOUBLE, UA_NS0ID_INT32, UA_NS0ID_INT64, UA_NS0ID_STRING,
+    UA_NS0ID_UINT32,
+};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
-
-use crate::points::{PointConfig, PointDataType, PointsConfig};
 
 /// 方法参数类型；仅覆盖 P1 冻结的标量集合。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -26,12 +29,12 @@ impl MethodArgType {
     /// UA 内置类型的 Numeric NodeId（ns=0）。
     pub const fn ua_data_type_id(self) -> u32 {
         match self {
-            Self::Boolean => 1,
-            Self::Int32 => 6,
-            Self::UInt32 => 7,
-            Self::Int64 => 8,
-            Self::Double => 11,
-            Self::String => 12,
+            Self::Boolean => UA_NS0ID_BOOLEAN,
+            Self::Int32 => UA_NS0ID_INT32,
+            Self::UInt32 => UA_NS0ID_UINT32,
+            Self::Int64 => UA_NS0ID_INT64,
+            Self::Double => UA_NS0ID_DOUBLE,
+            Self::String => UA_NS0ID_STRING,
         }
     }
 
@@ -473,5 +476,37 @@ value = 0
 
         let error = validate_points(&config).expect_err("Boolean 点位不能写整数");
         assert!(error.to_string().contains("value 与目标点位"), "{error}");
+    }
+
+    #[test]
+    fn label_matches_node_id() {
+        // 用 open62541-sys 的常量做交叉校验，防止两处枚举分支写错
+        assert_eq!(
+            MethodArgType::Boolean.ua_data_type_id(),
+            open62541_sys::UA_NS0ID_BOOLEAN
+        );
+        assert_eq!(
+            MethodArgType::Int32.ua_data_type_id(),
+            open62541_sys::UA_NS0ID_INT32
+        );
+        assert_eq!(
+            MethodArgType::UInt32.ua_data_type_id(),
+            open62541_sys::UA_NS0ID_UINT32
+        );
+        assert_eq!(
+            MethodArgType::Int64.ua_data_type_id(),
+            open62541_sys::UA_NS0ID_INT64
+        );
+        assert_eq!(
+            MethodArgType::Double.ua_data_type_id(),
+            open62541_sys::UA_NS0ID_DOUBLE
+        );
+        assert_eq!(
+            MethodArgType::String.ua_data_type_id(),
+            open62541_sys::UA_NS0ID_STRING
+        );
+
+        // label 本身是给人看的，这里只做一个防呆检查
+        assert_eq!(MethodArgType::Boolean.label(), "Boolean");
     }
 }

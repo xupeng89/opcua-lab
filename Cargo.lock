@@ -283,6 +283,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "criterion",
+ "open62541-sys",
  "serde",
  "toml",
  "toml_edit",

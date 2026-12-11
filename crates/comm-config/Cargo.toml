@@ -12,6 +12,7 @@ serde.workspace = true
 toml.workspace = true
 toml_edit = "0.25"
 anyhow.workspace = true
+open62541-sys.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
