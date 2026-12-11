@@ -4,7 +4,9 @@
 //! `--import-cert <cert> --import-key <key>` 校验证书身份并写回配置路径。
 //! 本模块只做校验、备份和原子写入，不生成证书，也不修改信任目录。
 
-use super::certificate::{CertificateInfo, CertificateSpec, GeneratedCertificate};
+use super::certificate::{
+    CertificateInfo, CertificateSpec, GeneratedCertificate, is_wildcard_endpoint,
+};
 use crate::security::{
     inspect, validate_application_uri, validate_endpoint_host, validate_key_pair, validate_time,
     write_generated,
@@ -50,7 +52,7 @@ pub fn import_signed_certificate(
     validate_time(&info).context("待导入证书有效期异常")?;
     validate_application_uri(&info, &spec.application_uri)
         .context("待导入证书 Application URI 与配置不一致")?;
-    if !endpoint_is_wildcard(endpoint) {
+    if !is_wildcard_endpoint(endpoint) {
         validate_endpoint_host(&info, endpoint).context("待导入证书 SAN 与 endpoint 不匹配")?;
     }
     validate_key_pair(&certificate, &private_key).context("待导入证书与私钥不匹配")?;
@@ -78,29 +80,6 @@ pub fn import_signed_certificate(
         private_key_backup,
         info,
     })
-}
-
-fn endpoint_is_wildcard(endpoint: &str) -> bool {
-    let rest = endpoint
-        .split_once("://")
-        .map(|(_, rest)| rest)
-        .unwrap_or(endpoint);
-    let authority = rest.split('/').next().unwrap_or(rest);
-    let host = if let Some(rest) = authority.strip_prefix('[') {
-        rest.split_once(']').map(|(host, _)| host).unwrap_or(rest)
-    } else {
-        authority
-            .rsplit_once(':')
-            .map(|(host, port)| {
-                if port.chars().all(|value| value.is_ascii_digit()) {
-                    host
-                } else {
-                    authority
-                }
-            })
-            .unwrap_or(authority)
-    };
-    matches!(host, "0.0.0.0" | "::" | "*")
 }
 
 fn backup_existing(path: &Path) -> Result<Option<PathBuf>> {

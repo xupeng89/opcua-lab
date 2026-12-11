@@ -18,13 +18,13 @@
 - Server TUI 安全页 `R` 轮换入口：二次确认、断线提示、显示新指纹与备份路径；
 - Client TUI 证书页（`K`）：查看当前证书、生成客户端证书（优先本地 CA）、导出 CSR、导入证书/私钥（校验密钥匹配与 Application URI）、`GetEndpoints` 只读读取并展示服务端证书（校验 endpoint SAN）、信任服务端/CA，动作后写回 `client.toml`；
 - `security::validate_key_pair`：复用 open62541 `UA_CertificateUtils_checkKeyPair`，导入与轮换共用；
-- `security::validate_application_uri` / `validate_endpoint_host`：解析 URI/DNS/IP SAN，导入客户端证书时校验 Application URI，信任服务端证书前校验 endpoint 主机；
+- `security::validate_application_uri` / `validate_endpoint_host`：解析 URI/DNS/IP SAN，导入客户端证书时校验 Application URI，信任服务端证书前校验 endpoint 主机；服务端启动预检也会校验自身证书 URI/SAN（通配监听地址跳过主机 SAN）；
 - `security::ca`：创建/加载本地根 CA（`pki/ca`，CA:TRUE）、用 CA 签发叶子、导出 CSR+私钥；
 - `opcua-server --init-ca`：显式创建本地 CA 并分发到 `trust-server` / `trust-client`；`--csr <name>` 导出外部 CA 用的 CSR；`--import-cert <cert>`（可配 `--import-key <key>`）校验并回填外部 CA 签发的叶子证书；
 - `--init-security` 与 Server TUI 初始化优先使用现有 `pki/ca` 签发叶子；无 CA 时仍自签名；
 - Client TUI 生成客户端证书同样优先使用本地 CA；`e` 导出客户端 CSR；`certificate_groups` + `active_certificate_group` 支持多证书组，证书页 `[` / `]` 切换并写回配置；
 - 普通启动前用 `ServerSecurityPrecheck` 一次性给出可执行错误提示（含 `--init-security`）；
-- 测试：证书生成/解析/写盘、SAN/Application URI 校验、服务端初始化、CLI 参数、配置写回、rejected 列表与信任提升、预检、自签名/CA 签发轮换、客户端证书页生成/备份/写回；
+- 测试：证书生成/解析/写盘、SAN/Application URI 校验、服务端预检 URI/SAN 不匹配、服务端初始化、CLI 参数、配置写回、rejected 列表与信任提升、预检、自签名/CA 签发轮换、客户端证书页生成/备份/写回；
 - P4 自动化回归：`cargo test --workspace` 全部通过；`cargo fmt --all --check` 通过；`cargo clippy --workspace --all-targets` 仅剩 `RotationMode` 的 `large_enum_variant` 警告（既有代码）。
 
 尚未完成：

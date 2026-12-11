@@ -3,8 +3,10 @@
 //! 普通启动仍然只加载证书、不生成任何文件；这里把加载前能检查出的配置错误
 //! 汇总成可展示的结果，并给出可执行的下一步（初始化命令或 TUI 初始化入口）。
 
+use super::certificate::is_wildcard_endpoint;
 use crate::security::{
-    SecuritySettings, inspect_file, trust::count_certificate_files, validate_time,
+    SecuritySettings, inspect_file, trust::count_certificate_files, validate_application_uri,
+    validate_endpoint_host, validate_time,
 };
 use comm_config::OpcuaConfig;
 use std::{
@@ -154,6 +156,18 @@ impl ServerSecurityPrecheck {
                             "证书将在 {} 天内过期（{}）",
                             days_until_expiry(&info),
                             certificate_path.display()
+                        )));
+                    }
+                    if let Err(error) = validate_application_uri(&info, &settings.application_uri) {
+                        result.issues.push(PrecheckIssue::fatal(format!(
+                            "证书 Application URI 与连接配置不一致: {error:#}"
+                        )));
+                    }
+                    if !is_wildcard_endpoint(&opcua.endpoint)
+                        && let Err(error) = validate_endpoint_host(&info, &opcua.endpoint)
+                    {
+                        result.issues.push(PrecheckIssue::fatal(format!(
+                            "证书 SAN 与 endpoint 不匹配: {error:#}"
                         )));
                     }
                     result.certificate = Some(info);
@@ -341,6 +355,68 @@ mod tests {
         assert_eq!(report.trusted_files, 1);
         assert!(report.certificate.is_some());
 
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn certificate_uri_mismatch_is_fatal() {
+        let directory = temp_dir("uri-mismatch");
+        let config = secure_config(security(&directory));
+        let spec = CertificateSpec::for_server(&config.endpoint, "urn:test:other").unwrap();
+        let generated = generate_self_signed(&spec).unwrap();
+        write_generated(
+            &directory.join("server.der"),
+            &directory.join("server.key"),
+            &generated,
+            false,
+        )
+        .unwrap();
+        let trust = directory.join("trust");
+        fs::create_dir_all(&trust).unwrap();
+        fs::write(trust.join("ca.der"), &generated.certificate_der).unwrap();
+        fs::create_dir_all(directory.join("rejected")).unwrap();
+
+        let report = ServerSecurityPrecheck::new("server-a", &config);
+        assert!(report.has_fatal());
+        assert!(
+            report
+                .lines()
+                .iter()
+                .any(|line| line.contains("Application URI")),
+            "{:?}",
+            report.lines()
+        );
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn certificate_endpoint_san_mismatch_is_fatal() {
+        let directory = temp_dir("san-mismatch");
+        let config = secure_config(security(&directory));
+        let mut spec =
+            CertificateSpec::for_server("opc.tcp://192.0.2.10:4840", "urn:test:server").unwrap();
+        spec.dns_names.clear();
+        spec.ip_addresses = vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 10))];
+        let generated = generate_self_signed(&spec).unwrap();
+        write_generated(
+            &directory.join("server.der"),
+            &directory.join("server.key"),
+            &generated,
+            false,
+        )
+        .unwrap();
+        let trust = directory.join("trust");
+        fs::create_dir_all(&trust).unwrap();
+        fs::write(trust.join("ca.der"), &generated.certificate_der).unwrap();
+        fs::create_dir_all(directory.join("rejected")).unwrap();
+
+        let report = ServerSecurityPrecheck::new("server-a", &config);
+        assert!(report.has_fatal());
+        assert!(
+            report.lines().iter().any(|line| line.contains("SAN")),
+            "{:?}",
+            report.lines()
+        );
         let _ = fs::remove_dir_all(directory);
     }
 

@@ -434,6 +434,10 @@ fn temporary_path(path: &Path) -> PathBuf {
     path.with_file_name(format!(".{file_name}.tmp.{}", process::id()))
 }
 
+pub(crate) fn is_wildcard_endpoint(endpoint: &str) -> bool {
+    endpoint_host(endpoint).is_ok_and(|host| matches!(host.as_str(), "0.0.0.0" | "::" | "*"))
+}
+
 fn endpoint_host(endpoint: &str) -> Result<String> {
     let rest = endpoint
         .split_once("://")
