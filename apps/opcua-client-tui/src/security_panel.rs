@@ -9,7 +9,7 @@ use comm_config::{CertificateGroupPathUpdate, SecurityPathUpdate, set_security_p
 use comm_opcua::security::{
     CertificateInfo, CertificateSpec, SecuritySettings, TrustMode, count_certificate_files,
     format_unix_utc_date, generate_csr, generate_self_signed, inspect, inspect_file, issue_leaf,
-    load_local_ca, trust_certificate, validate_application_uri, validate_endpoint_host,
+    load_local_ca, sign_csr, trust_certificate, validate_application_uri, validate_endpoint_host,
     validate_key_pair, validate_time, write_generated,
 };
 use crossterm::event::{KeyCode, KeyEvent};
@@ -33,6 +33,7 @@ enum PanelMode {
     CertificatePath(String),
     PrivateKeyPath { certificate: PathBuf, input: String },
     TrustPath(String),
+    CsrPath(String),
 }
 
 impl PanelMode {
@@ -46,6 +47,7 @@ impl PanelMode {
             Self::CertificatePath(_) => "证书路径（DER/PEM）",
             Self::PrivateKeyPath { .. } => "私钥路径（DER/PEM）",
             Self::TrustPath(_) => "服务端证书或 CA 路径（DER/PEM）",
+            Self::CsrPath(_) => "待签发 CSR 路径",
         }
     }
 
@@ -54,7 +56,8 @@ impl PanelMode {
             Self::Browse => "",
             Self::CertificatePath(input)
             | Self::PrivateKeyPath { input, .. }
-            | Self::TrustPath(input) => input,
+            | Self::TrustPath(input)
+            | Self::CsrPath(input) => input,
         }
     }
 
@@ -63,7 +66,8 @@ impl PanelMode {
             Self::Browse => None,
             Self::CertificatePath(input)
             | Self::PrivateKeyPath { input, .. }
-            | Self::TrustPath(input) => Some(input),
+            | Self::TrustPath(input)
+            | Self::CsrPath(input) => Some(input),
         }
     }
 }
@@ -83,6 +87,9 @@ enum PendingAction {
         source: PathBuf,
     },
     TrustFetched,
+    SignCsr {
+        csr: PathBuf,
+    },
 }
 
 pub struct ClientSecurityPanel {
@@ -380,6 +387,10 @@ impl ClientSecurityPanel {
                 self.mode = PanelMode::TrustPath(String::new());
                 self.status = "输入服务端证书或 CA 路径，Enter 继续，Esc 取消".into();
             }
+            KeyCode::Char('a') => {
+                self.mode = PanelMode::CsrPath(String::new());
+                self.status = "输入待签发的 CSR 路径，Enter 后按 y 用本地 CA 签发".into();
+            }
             KeyCode::Char('e') => self.export_csr(),
             KeyCode::Char('s') => {
                 self.fetch_requested = true;
@@ -453,6 +464,13 @@ impl ClientSecurityPanel {
                 });
                 self.status = "按 y 确认把该证书放进信任目录，n 取消".into();
             }
+            PanelMode::CsrPath(_) => {
+                self.mode = PanelMode::Browse;
+                self.pending = Some(PendingAction::SignCsr {
+                    csr: PathBuf::from(input),
+                });
+                self.status = "按 y 用本地 CA 签发 CSR，n 取消".into();
+            }
             PanelMode::Browse => {}
         }
     }
@@ -513,6 +531,7 @@ impl ClientSecurityPanel {
             } => self.import(certificate, private_key),
             PendingAction::Trust { source } => self.trust(source),
             PendingAction::TrustFetched => self.trust_fetched(),
+            PendingAction::SignCsr { csr } => self.sign_csr(csr),
         };
         match result {
             Ok(message) => {
@@ -565,6 +584,29 @@ impl ClientSecurityPanel {
         }
         self.security.certificate = Some(certificate.to_path_buf());
         self.security.private_key = Some(private_key.to_path_buf());
+    }
+
+    fn sign_csr(&mut self, csr: PathBuf) -> anyhow::Result<String> {
+        let pki = self
+            .config_path
+            .parent()
+            .map(|parent| parent.join("pki"))
+            .unwrap_or_else(|| PathBuf::from("config/pki"));
+        let ca = load_local_ca(&pki)?.with_context(|| {
+            format!(
+                "未找到本地根 CA: {}；先执行 opcua-server --init-ca",
+                pki.join("ca").display()
+            )
+        })?;
+        let spec = CertificateSpec::for_client(&self.application_uri);
+        let certificate = csr.with_extension("der");
+        let outcome = sign_csr(&ca, &csr, &certificate, &spec, false)?;
+        Ok(format!(
+            "已签发 {} -> {}；SHA256={}；请求方私钥不变，按 i 导入证书",
+            csr.display(),
+            outcome.certificate_path.display(),
+            outcome.info.sha256_fingerprint
+        ))
     }
 
     fn generate(
@@ -830,7 +872,7 @@ impl ClientSecurityPanel {
                 vec![
                     Line::from(self.status.as_str()),
                     Line::from(
-                        "g 生成 | e 导出 CSR | i 导入 | [/] 证书组 | s 读服务端证书 | u/t 信任 | r 刷新 | K/Esc 关闭",
+                        "g 生成 | e 导出 CSR | a 代签 CSR | i 导入 | [/] 证书组 | s 读服务端证书 | u/t 信任 | r 刷新 | K/Esc 关闭",
                     ),
                 ]
             }
@@ -879,6 +921,7 @@ fn restore(backup: &Option<PathBuf>, target: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use comm_opcua::security::create_local_ca;
     use crossterm::event::{KeyEvent, KeyModifiers};
 
     fn key(code: KeyCode) -> KeyEvent {
@@ -1213,6 +1256,46 @@ private_key = "pki/beta.key"
             panel.status.contains("已信任服务端证书"),
             "{}",
             panel.status
+        );
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn sign_csr_with_local_ca_writes_client_certificate() {
+        let directory = temp_dir("sign-csr");
+        let file = config(&directory);
+        let pki = directory.join("pki");
+        create_local_ca(&pki, "Client Test CA", "DTSP", "CN", 365).unwrap();
+        let spec = CertificateSpec::for_client("urn:test:client");
+        let request = generate_csr(&spec, &pki, "client").unwrap();
+        let security = SecuritySettings {
+            policy: comm_opcua::security::SecurityPolicy::Basic256Sha256,
+            mode: comm_opcua::security::SecurityMode::SignAndEncrypt,
+            certificate: Some(pki.join("client.der")),
+            private_key: Some(pki.join("client.key")),
+            ..SecuritySettings::default()
+        };
+        let mut panel = ClientSecurityPanel::new(
+            &file,
+            "client-a",
+            "opc.tcp://127.0.0.1:4840",
+            "urn:test:client",
+            &security,
+        );
+        panel.handle_key(key(KeyCode::Char('K')));
+        panel.pending = Some(PendingAction::SignCsr {
+            csr: request.csr_path.clone(),
+        });
+        panel.confirm();
+
+        assert!(panel.status.contains("已签发"), "{}", panel.status);
+        let certificate = pki.join("client.der");
+        let info = inspect(&fs::read(&certificate).unwrap()).unwrap();
+        assert_eq!(info.issuer_common_name.as_deref(), Some("Client Test CA"));
+        assert!(!info.self_signed);
+        assert!(
+            info.application_uris
+                .contains(&"urn:test:client".to_owned())
         );
         let _ = fs::remove_dir_all(directory);
     }

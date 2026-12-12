@@ -16,7 +16,7 @@
 - `comm_opcua::security::trust`：读取 rejected DER、找签发 CA、把 CA 或叶子证书提升进 `trust_list`，原文件保留；
 - `comm_opcua::security::rotate`：规划并执行服务端叶子轮换（有 `pki/ca` 时用现有 CA 签发，无 CA 时自签名），旧证书/私钥备份、失败恢复；
 - Server TUI 安全页 `R` 轮换入口：二次确认、断线提示、显示新指纹与备份路径；
-- Client TUI 证书页（`K`）：查看当前证书、生成客户端证书（优先本地 CA）、导出 CSR、导入证书/私钥（校验密钥匹配与 Application URI）、`GetEndpoints` 只读读取并展示服务端证书（校验 endpoint SAN）、信任服务端/CA，动作后写回 `client.toml`；
+- Client TUI 证书页（`K`）：查看当前证书、生成客户端证书（优先本地 CA）、导出 CSR、用本地 CA 代签 CSR、导入证书/私钥（校验密钥匹配与 Application URI）、`GetEndpoints` 只读读取并展示服务端证书（校验 endpoint SAN）、信任服务端/CA，动作后写回 `client.toml`；
 - `security::validate_key_pair`：复用 open62541 `UA_CertificateUtils_checkKeyPair`，导入与轮换共用；
 - `security::validate_application_uri` / `validate_endpoint_host`：解析 URI/DNS/IP SAN，导入客户端证书时校验 Application URI，信任服务端证书前校验 endpoint 主机；服务端启动预检也会校验自身证书 URI/SAN（通配监听地址跳过主机 SAN）；
 - `security::ca`：创建/加载本地根 CA（`pki/ca`，CA:TRUE）、用 CA 签发叶子、导出 CSR+私钥；
