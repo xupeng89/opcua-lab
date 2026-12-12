@@ -15,9 +15,9 @@ use std::{
 
 mod certificate;
 pub use certificate::{
-    CertificateInfo, CertificateSpec, GeneratedCertificate, generate_self_signed, inspect,
-    validate_application_uri, validate_endpoint_host, validate_key_pair, validate_time,
-    write_generated,
+    CertificateInfo, CertificateSpec, GeneratedCertificate, format_unix_utc_date,
+    generate_self_signed, inspect, validate_application_uri, validate_endpoint_host,
+    validate_key_pair, validate_time, write_generated,
 };
 
 mod initialize;

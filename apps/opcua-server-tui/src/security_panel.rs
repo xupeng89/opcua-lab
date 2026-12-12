@@ -6,9 +6,9 @@
 use comm_config::{SecurityPathUpdate, set_security_paths_full};
 use comm_opcua::security::{
     CertificateInfo, CertificateSpec, RejectedCertificate, SecuritySettings, TrustMode,
-    default_rejected_dir, import_signed_certificate, inspect_file, list_rejected_certificates,
-    load_local_ca, plan_server_rotation, rotate_server_leaf, sign_csr, suggested_trust_mode,
-    trust_certificate,
+    default_rejected_dir, format_unix_utc_date, import_signed_certificate, inspect_file,
+    list_rejected_certificates, load_local_ca, plan_server_rotation, rotate_server_leaf, sign_csr,
+    suggested_trust_mode, trust_certificate,
 };
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
@@ -656,9 +656,9 @@ impl SecurityPanel {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(5),
-                Constraint::Min(4),
                 Constraint::Length(6),
+                Constraint::Min(4),
+                Constraint::Length(5),
                 Constraint::Length(3),
             ])
             .split(inner);
@@ -686,10 +686,11 @@ impl SecurityPanel {
             .as_ref()
             .map(|info| {
                 format!(
-                    "CN={} 签发={} 自签名={} 指纹={}",
+                    "CN={} 签发={} 自签名={} 到期={} 指纹={}",
                     info.subject_common_name.as_deref().unwrap_or("<无>"),
                     info.issuer_common_name.as_deref().unwrap_or("<无>"),
                     info.self_signed,
+                    format_unix_utc_date(info.not_after_unix),
                     info.sha256_fingerprint.chars().take(16).collect::<String>()
                 )
             })
@@ -701,6 +702,21 @@ impl SecurityPanel {
             )),
             Line::from(format!("证书: {certificate}")),
             Line::from(certificate_summary),
+            Line::from(self.current.as_ref().map_or_else(
+                || "SAN: <无>".into(),
+                |info| {
+                    format!(
+                        "SAN: URI={} DNS={} IP={}",
+                        info.application_uris.join(","),
+                        info.dns_names.join(","),
+                        info.ip_addresses
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    )
+                },
+            )),
             Line::from(format!(
                 "信任目录: {trust} | rejected: {rejected_dir} ({})",
                 self.rejected.len()
@@ -765,8 +781,10 @@ impl SecurityPanel {
                             info.self_signed
                         )),
                         Line::from(format!(
-                            "有效期(unix)={}..{} SHA256={}",
-                            info.not_before_unix, info.not_after_unix, info.sha256_fingerprint
+                            "有效期={}..{} SHA256={}",
+                            format_unix_utc_date(info.not_before_unix),
+                            format_unix_utc_date(info.not_after_unix),
+                            info.sha256_fingerprint
                         )),
                     ]
                 } else {

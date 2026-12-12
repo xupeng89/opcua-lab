@@ -368,6 +368,25 @@ pub fn validate_time(info: &CertificateInfo) -> Result<()> {
     Ok(())
 }
 
+/// 把 Unix 秒格式化为 UTC 日期 `YYYY-MM-DD`（证书有效期展示用，不引入日期库）。
+pub fn format_unix_utc_date(seconds: i64) -> String {
+    let days = seconds.div_euclid(86_400);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let day_of_era = z - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let mut year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
+    if month <= 2 {
+        year += 1;
+    }
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
 /// 原子写入证书与私钥；默认拒绝覆盖已有文件。
 pub fn write_generated(
     certificate_path: &Path,
@@ -492,6 +511,13 @@ fn common_name_from_uri(application_uri: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unix_dates_are_formatted_as_utc_days() {
+        assert_eq!(super::format_unix_utc_date(0), "1970-01-01");
+        assert_eq!(super::format_unix_utc_date(1_709_164_800), "2024-02-29");
+        assert_eq!(super::format_unix_utc_date(1_735_689_599), "2024-12-31");
+    }
+
     use super::{
         CertificateSpec, generate_self_signed, inspect, validate_application_uri,
         validate_endpoint_host, validate_time, write_generated,

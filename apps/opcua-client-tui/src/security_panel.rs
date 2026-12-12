@@ -8,9 +8,9 @@ use anyhow::Context;
 use comm_config::{CertificateGroupPathUpdate, SecurityPathUpdate, set_security_paths_full};
 use comm_opcua::security::{
     CertificateInfo, CertificateSpec, SecuritySettings, TrustMode, count_certificate_files,
-    generate_csr, generate_self_signed, inspect, inspect_file, issue_leaf, load_local_ca,
-    trust_certificate, validate_application_uri, validate_endpoint_host, validate_key_pair,
-    validate_time, write_generated,
+    format_unix_utc_date, generate_csr, generate_self_signed, inspect, inspect_file, issue_leaf,
+    load_local_ca, trust_certificate, validate_application_uri, validate_endpoint_host,
+    validate_key_pair, validate_time, write_generated,
 };
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
@@ -723,7 +723,7 @@ impl ClientSecurityPanel {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(8),
+                Constraint::Length(9),
                 Constraint::Min(4),
                 Constraint::Length(4),
             ])
@@ -752,10 +752,11 @@ impl ClientSecurityPanel {
             .as_ref()
             .map(|info| {
                 format!(
-                    "CN={} 签发={} URI={} 指纹={}",
+                    "CN={} 签发={} 自签名={} 到期={} 指纹={}",
                     info.subject_common_name.as_deref().unwrap_or("<无>"),
                     info.issuer_common_name.as_deref().unwrap_or("<无>"),
-                    info.application_uris.join(","),
+                    info.self_signed,
+                    format_unix_utc_date(info.not_after_unix),
                     info.sha256_fingerprint.chars().take(16).collect::<String>()
                 )
             })
@@ -790,6 +791,21 @@ impl ClientSecurityPanel {
             Line::from(format!("证书: {certificate}")),
             Line::from(format!("私钥: {private_key}")),
             Line::from(summary),
+            Line::from(self.current.as_ref().map_or_else(
+                || "SAN: <无>".into(),
+                |info| {
+                    format!(
+                        "SAN: URI={} DNS={} IP={}",
+                        info.application_uris.join(","),
+                        info.dns_names.join(","),
+                        info.ip_addresses
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    )
+                },
+            )),
             Line::from(format!(
                 "信任目录: {trust}（{} 个文件）",
                 self.trusted_files
