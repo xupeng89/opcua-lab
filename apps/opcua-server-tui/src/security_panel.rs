@@ -7,7 +7,8 @@ use comm_config::{SecurityPathUpdate, set_security_paths_full};
 use comm_opcua::security::{
     CertificateInfo, CertificateSpec, RejectedCertificate, SecuritySettings, TrustMode,
     default_rejected_dir, import_signed_certificate, inspect_file, list_rejected_certificates,
-    plan_server_rotation, rotate_server_leaf, suggested_trust_mode, trust_certificate,
+    load_local_ca, plan_server_rotation, rotate_server_leaf, sign_csr, suggested_trust_mode,
+    trust_certificate,
 };
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
@@ -30,6 +31,7 @@ struct PendingTrust {
 enum ImportMode {
     Certificate(String),
     PrivateKey { certificate: PathBuf, input: String },
+    Csr(String),
 }
 
 impl ImportMode {
@@ -37,18 +39,19 @@ impl ImportMode {
         match self {
             Self::Certificate(_) => "待导入证书路径（DER/PEM）",
             Self::PrivateKey { .. } => "对应私钥路径（DER/PEM）",
+            Self::Csr(_) => "待签发 CSR 路径",
         }
     }
 
     fn input(&self) -> &str {
         match self {
-            Self::Certificate(input) | Self::PrivateKey { input, .. } => input,
+            Self::Certificate(input) | Self::PrivateKey { input, .. } | Self::Csr(input) => input,
         }
     }
 
     fn input_mut(&mut self) -> &mut String {
         match self {
-            Self::Certificate(input) | Self::PrivateKey { input, .. } => input,
+            Self::Certificate(input) | Self::PrivateKey { input, .. } | Self::Csr(input) => input,
         }
     }
 }
@@ -74,6 +77,7 @@ pub struct SecurityPanel {
     rotation_pending: bool,
     import_mode: Option<ImportMode>,
     import_pending: Option<PendingImport>,
+    sign_pending: Option<PathBuf>,
 }
 
 impl SecurityPanel {
@@ -99,6 +103,7 @@ impl SecurityPanel {
             rotation_pending: false,
             import_mode: None,
             import_pending: None,
+            sign_pending: None,
         };
         panel.refresh();
         panel
@@ -145,6 +150,18 @@ impl SecurityPanel {
             return self.handle_import_input(key);
         }
 
+        if self.sign_pending.is_some() {
+            match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => self.confirm_sign(),
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                    self.sign_pending = None;
+                    self.status = "已取消 CSR 签发".into();
+                }
+                _ => {}
+            }
+            return true;
+        }
+
         if self.import_pending.is_some() {
             match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') => self.confirm_import(),
@@ -169,6 +186,7 @@ impl SecurityPanel {
                 self.rotation_pending = false;
                 self.import_mode = None;
                 self.import_pending = None;
+                self.sign_pending = None;
                 self.status = "安全页已关闭".into();
                 true
             }
@@ -208,6 +226,12 @@ impl SecurityPanel {
                 self.write_rejected_path();
                 true
             }
+            KeyCode::Char('a') => {
+                self.pending = None;
+                self.rotation_pending = false;
+                self.start_sign();
+                true
+            }
             KeyCode::Char('i') => {
                 self.pending = None;
                 self.rotation_pending = false;
@@ -245,6 +269,19 @@ impl SecurityPanel {
             }
             _ => false,
         }
+    }
+
+    fn start_sign(&mut self) {
+        if !self.security.is_secure() {
+            self.status = "安全策略为 None，无需签发 CSR".into();
+            return;
+        }
+        if !self.security.certificate_groups.is_empty() {
+            self.status = "服务端暂不支持多证书组；请使用单证书配置".into();
+            return;
+        }
+        self.import_mode = Some(ImportMode::Csr(String::new()));
+        self.status = "输入待签发的 CSR 路径，Enter 后按 y 用本地 CA 签发".into();
     }
 
     fn start_import(&mut self) {
@@ -310,6 +347,11 @@ impl SecurityPanel {
                 });
                 self.status = "按 y 校验并回填证书/私钥，n 取消（会先备份旧文件）".into();
             }
+            ImportMode::Csr(_) => {
+                self.import_mode = None;
+                self.sign_pending = Some(PathBuf::from(input));
+                self.status = "按 y 用本地 CA 签发 CSR，n 取消".into();
+            }
         }
     }
 
@@ -329,6 +371,51 @@ impl SecurityPanel {
                 .clone()
                 .unwrap_or_else(|| pki.join("server.key")),
         )
+    }
+
+    fn confirm_sign(&mut self) {
+        let Some(csr_path) = self.sign_pending.take() else {
+            self.status = "没有待签发的 CSR".into();
+            return;
+        };
+        let pki = self
+            .config_path
+            .parent()
+            .map(|parent| parent.join("pki"))
+            .unwrap_or_else(|| PathBuf::from("config/pki"));
+        let ca = match load_local_ca(&pki) {
+            Ok(Some(ca)) => ca,
+            Ok(None) => {
+                self.status = format!(
+                    "未找到本地根 CA: {}；先执行 opcua-server --init-ca",
+                    pki.join("ca").display()
+                );
+                return;
+            }
+            Err(error) => {
+                self.status = format!("加载本地 CA 失败: {error:#}");
+                return;
+            }
+        };
+        let spec = match CertificateSpec::for_server(&self.endpoint, &self.application_uri) {
+            Ok(spec) => spec,
+            Err(error) => {
+                self.status = format!("构造证书描述失败: {error:#}");
+                return;
+            }
+        };
+        let certificate = csr_path.with_extension("der");
+        match sign_csr(&ca, &csr_path, &certificate, &spec, false) {
+            Ok(outcome) => {
+                self.status = format!(
+                    "已签发 {} -> {}；SHA256={}；请求方私钥不变，按 i 回填证书",
+                    csr_path.display(),
+                    outcome.certificate_path.display(),
+                    outcome.info.sha256_fingerprint
+                );
+            }
+            Err(error) => self.status = format!("签发失败: {error:#}"),
+        }
     }
 
     fn confirm_import(&mut self) {
@@ -709,7 +796,7 @@ impl SecurityPanel {
         } else if self.import_pending.is_some() {
             "y 校验并回填外部证书 | n/Esc 取消".into()
         } else {
-            "↑/↓ 选择 | i 导入外部签发证书 | t 信任 → y | R 轮换 → y | n 取消 | r 刷新 | c 写回 rejected_dir | S/Esc 关闭".into()
+            "↑/↓ 选择 | a 代签 CSR | i 导入外部证书 | t 信任 → y | R 轮换 → y | n 取消 | r 刷新 | c 写回 rejected_dir | S/Esc 关闭".into()
         };
         let footer = vec![Line::from(self.status.as_str()), Line::from(help)];
         frame.render_widget(Paragraph::new(footer).wrap(Wrap { trim: false }), chunks[3]);
@@ -721,7 +808,8 @@ mod tests {
     use super::*;
     use comm_config::ConnectionConfig;
     use comm_opcua::security::{
-        SecurityMode, SecurityPolicy, generate_self_signed, write_generated,
+        SecurityMode, SecurityPolicy, create_local_ca, generate_csr, generate_self_signed,
+        write_generated,
     };
     use crossterm::event::{KeyEvent, KeyModifiers};
 
@@ -782,6 +870,48 @@ mod tests {
         ));
         std::fs::create_dir_all(&path).expect("创建临时目录失败");
         path
+    }
+
+    #[test]
+    fn sign_csr_with_panel_ca_writes_certificate() {
+        let directory = temp_dir("sign-csr");
+        let config_path = directory.join("server.toml");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/server.toml");
+        std::fs::copy(fixture, &config_path).expect("复制配置失败");
+        let pki = directory.join("pki");
+        create_local_ca(&pki, "Panel CA", "DTSP", "CN", 365).unwrap();
+        let endpoint = "opc.tcp://127.0.0.1:8840";
+        let application_uri = "urn:test:server";
+        let spec = CertificateSpec::for_server(endpoint, application_uri).unwrap();
+        let request = generate_csr(&spec, &pki, "server").unwrap();
+        let security = SecuritySettings {
+            policy: SecurityPolicy::Basic256Sha256,
+            mode: SecurityMode::SignAndEncrypt,
+            application_uri: application_uri.into(),
+            certificate: Some(pki.join("server.der")),
+            private_key: Some(pki.join("server.key")),
+            ..SecuritySettings::default()
+        };
+        let mut panel = SecurityPanel::new(
+            &config_path,
+            "opcua-main",
+            endpoint,
+            application_uri,
+            &security,
+        );
+        panel.sign_pending = Some(request.csr_path.clone());
+        panel.confirm_sign();
+
+        assert!(panel.status.contains("已签发"), "{}", panel.status);
+        let certificate = pki.join("server.der");
+        let info = inspect_file(&certificate).unwrap();
+        assert_eq!(info.issuer_common_name.as_deref(), Some("Panel CA"));
+        assert!(!info.self_signed);
+        assert!(
+            info.application_uris
+                .contains(&"urn:test:server".to_owned())
+        );
+        let _ = std::fs::remove_dir_all(directory);
     }
 
     #[test]

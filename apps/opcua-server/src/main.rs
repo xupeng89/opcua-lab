@@ -8,7 +8,7 @@ use comm_opcua::{
     LdsServer, PointValueSource, SimulationSource, StaticSource, run_server_with_source,
     security::{
         create_local_ca, default_rejected_dir, ensure_dir_ready, generate_csr,
-        initialize_server_certificates, startup_hint,
+        initialize_server_certificates, load_local_ca, sign_csr, startup_hint,
     },
 };
 use std::path::{Path, PathBuf};
@@ -32,6 +32,8 @@ struct Args {
     init_security: bool,
     init_ca: bool,
     csr: Option<String>,
+    sign_csr: Option<PathBuf>,
+    sign_out: Option<PathBuf>,
     import_cert: Option<PathBuf>,
     import_key: Option<PathBuf>,
     force: bool,
@@ -47,6 +49,8 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args> {
     let mut init_security = false;
     let mut init_ca = false;
     let mut csr = None;
+    let mut sign_csr = None;
+    let mut sign_out = None;
     let mut import_cert = None;
     let mut import_key = None;
     let mut force = false;
@@ -68,6 +72,14 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args> {
             csr = Some(value.to_owned());
             continue;
         }
+        if let Some(value) = arg.strip_prefix("--sign-csr=") {
+            sign_csr = Some(PathBuf::from(value));
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--sign-out=") {
+            sign_out = Some(PathBuf::from(value));
+            continue;
+        }
         if let Some(value) = arg.strip_prefix("--import-cert=") {
             import_cert = Some(PathBuf::from(value));
             continue;
@@ -85,6 +97,18 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args> {
             }
             "--csr" => {
                 csr = Some(args.next().context("--csr 需要一个文件名（不含扩展名）")?);
+            }
+            "--sign-csr" => {
+                let Some(value) = args.next() else {
+                    bail!("--sign-csr 需要一个 CSR 文件路径");
+                };
+                sign_csr = Some(PathBuf::from(value));
+            }
+            "--sign-out" => {
+                let Some(value) = args.next() else {
+                    bail!("--sign-out 需要一个证书输出路径");
+                };
+                sign_out = Some(PathBuf::from(value));
             }
             "--import-cert" => {
                 let Some(value) = args.next() else {
@@ -135,7 +159,8 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args> {
                     "未知参数 {other}；用法：opcua-server [--source simulation|static|modbus] \
                      [--profile secure|no_security] [--config <server.toml>] \
                      [--points <points.toml>] [--init-ca] [--init-security] \
-                     [--csr <name>] [--import-cert <cert>] [--import-key <key>] [--force]"
+                     [--csr <name>] [--sign-csr <csr>] [--sign-out <cert>] \
+                     [--import-cert <cert>] [--import-key <key>] [--force]"
                 )
             }
         }
@@ -148,6 +173,8 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args> {
         init_security,
         init_ca,
         csr,
+        sign_csr,
+        sign_out,
         import_cert,
         import_key,
         force,
@@ -210,6 +237,58 @@ fn export_csr(server_path: &Path, connections: &OpcuaConnections, stem: &str) ->
     );
     comm_core::log_out!(
         "[Security] 把 CSR 交给 CA 签发后，将证书放回配置的 certificate 路径并保留该私钥"
+    );
+    Ok(())
+}
+
+/// 用本地根 CA 给 CSR 签发证书；私钥仍保留在请求方。
+fn sign_csr_with_local_ca(
+    server_path: &Path,
+    connections: &OpcuaConnections,
+    csr_path: &Path,
+    output: Option<&Path>,
+    force: bool,
+) -> Result<()> {
+    let connection = connections
+        .iter()
+        .find(|connection| connection.opcua.security_policy != "None")
+        .context("没有启用的安全 Server 连接，无法确定 CSR 的证书身份")?;
+    let spec = comm_opcua::security::CertificateSpec::for_server(
+        &connection.opcua.endpoint,
+        &connection.opcua.application_uri,
+    )?;
+    let pki = server_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("pki");
+    let ca = load_local_ca(&pki)?.with_context(|| {
+        format!(
+            "未找到本地根 CA: {}；先执行 --init-ca 创建 CA，或把 CSR 交给外部 CA",
+            pki.join("ca").display()
+        )
+    })?;
+    let certificate_path = output
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| csr_path.with_extension("der"));
+    let outcome = sign_csr(&ca, csr_path, &certificate_path, &spec, force)?;
+    comm_core::log_out!(
+        "[Security] 已用本地 CA 签发 CSR: {} -> {}",
+        csr_path.display(),
+        outcome.certificate_path.display()
+    );
+    comm_core::log_out!(
+        "[Security]   CN={} 签发={} SHA256={}",
+        outcome
+            .info
+            .subject_common_name
+            .as_deref()
+            .unwrap_or("<无>"),
+        outcome.info.issuer_common_name.as_deref().unwrap_or("<无>"),
+        outcome.info.sha256_fingerprint
+    );
+    comm_core::log_out!(
+        "[Security] 请求方私钥保持不变；用 --import-cert {} --import-key <原 CSR 私钥> 回填",
+        outcome.certificate_path.display()
     );
     Ok(())
 }
@@ -354,6 +433,20 @@ fn main() -> Result<()> {
 
     // 应用层负责从整份配置里提取 OPC UA 角色配置，协议层只看到 UA 连接。
     let opcua = OpcuaConnections::from_config(&app, OpcuaRole::Server);
+
+    if let Some(csr_path) = args.sign_csr.as_deref() {
+        sign_csr_with_local_ca(
+            server_path,
+            &opcua,
+            csr_path,
+            args.sign_out.as_deref(),
+            args.force,
+        )?;
+        return Ok(());
+    }
+    if args.sign_out.is_some() {
+        bail!("--sign-out 必须与 --sign-csr 一起使用");
+    }
 
     if let Some(certificate) = args.import_cert.as_deref() {
         import_external_certificate(server_path, &opcua, certificate, args.import_key.as_deref())?;
@@ -562,6 +655,7 @@ mod tests {
         assert!(!args.init_security);
         assert!(!args.init_ca);
         assert!(args.csr.is_none());
+        assert!(args.sign_csr.is_none());
         assert!(!args.force);
     }
 
@@ -582,6 +676,26 @@ mod tests {
         assert!(args.init_security);
         assert_eq!(args.csr.as_deref(), Some("server-csr"));
         assert!(args.force);
+    }
+
+    #[test]
+    fn sign_csr_flags_are_selectable() {
+        let args = parse_args(
+            [
+                "--sign-csr",
+                "pki/server.csr",
+                "--sign-out=pki/server-signed.der",
+                "--force",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(args.sign_csr, Some(PathBuf::from("pki/server.csr")));
+        assert_eq!(args.sign_out, Some(PathBuf::from("pki/server-signed.der")));
+        assert!(args.force);
+        assert!(parse_args(["--sign-csr"].into_iter().map(String::from)).is_err());
+        assert!(parse_args(["--sign-out"].into_iter().map(String::from)).is_err());
     }
 
     #[test]

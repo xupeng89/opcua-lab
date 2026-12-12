@@ -5,7 +5,7 @@
 
 use crate::security::{
     CertificateInfo, CertificateSpec, GeneratedCertificate, inspect, inspect_file,
-    validate_key_pair, validate_time, write_generated,
+    validate_application_uri, validate_key_pair, validate_time, write_generated,
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -29,6 +29,13 @@ pub struct CsrOutcome {
     pub csr_path: PathBuf,
     pub private_key_path: PathBuf,
     pub spec: CertificateSpec,
+}
+
+/// 本地 CA 对 CSR 的签发结果；不包含私钥，私钥始终留在请求方。
+#[derive(Clone, Debug)]
+pub struct SignedCsrOutcome {
+    pub certificate_path: PathBuf,
+    pub info: CertificateInfo,
 }
 
 /// 加载 `pki/ca` 下的根 CA；不存在时返回 `None`，文件不完整时报错。
@@ -293,6 +300,137 @@ pub fn generate_csr(spec: &CertificateSpec, out_dir: &Path, stem: &str) -> Resul
     })
 }
 
+/// 用本地 CA 给外部 CSR 签发证书，不读取也不生成请求方私钥。
+///
+/// 最终证书的 SAN 以 `spec` 为准，而不是复制 CSR 自带扩展，避免请求方
+/// 在 CSR 里塞入与当前连接配置不一致的 URI/主机名。签发后仍会解析证书，
+/// 校验 Application URI、DNS/IP SAN、有效期和 `CA:FALSE`。
+pub fn sign_csr(
+    ca: &LocalCa,
+    csr_path: &Path,
+    certificate_path: &Path,
+    spec: &CertificateSpec,
+    overwrite: bool,
+) -> Result<SignedCsrOutcome> {
+    spec.validate()?;
+    ensure!(csr_path.is_file(), "CSR 文件不存在: {}", csr_path.display());
+    ensure!(
+        overwrite || !certificate_path.exists(),
+        "证书文件已存在，拒绝覆盖: {}（如需覆盖请显式确认）",
+        certificate_path.display()
+    );
+    ensure!(
+        !certificate_path.is_dir(),
+        "证书输出路径是目录: {}",
+        certificate_path.display()
+    );
+
+    openssl::run([
+        "req".into(),
+        "-in".into(),
+        csr_path.as_os_str().to_owned(),
+        "-noout".into(),
+        "-verify".into(),
+    ])
+    .context("CSR 签名校验失败")?;
+
+    let workspace = TempDir::new()?;
+    let ext_path = workspace.path().join("csr.ext");
+    let cert_path = workspace.path().join("signed.der");
+    fs::write(&ext_path, openssl::san_extension(spec))
+        .with_context(|| format!("写入临时 SAN 扩展失败: {}", ext_path.display()))?;
+
+    let ca_dir = ca
+        .certificate_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."));
+    let serial_path = ca_dir.join("ca.srl");
+    let mut arguments: Vec<std::ffi::OsString> = vec![
+        "x509".into(),
+        "-req".into(),
+        "-in".into(),
+        csr_path.as_os_str().to_owned(),
+        "-CA".into(),
+        ca.certificate_path.clone().into_os_string(),
+        "-CAkey".into(),
+        ca.private_key_path.clone().into_os_string(),
+        "-CAserial".into(),
+        serial_path.clone().into_os_string(),
+        "-out".into(),
+        cert_path.clone().into_os_string(),
+        "-outform".into(),
+        "DER".into(),
+        "-days".into(),
+        spec.validity_days.to_string().into(),
+        "-sha256".into(),
+        "-extfile".into(),
+        ext_path.into_os_string(),
+    ];
+    if !serial_path.is_file() {
+        arguments.push("-CAcreateserial".into());
+    }
+    openssl::run(arguments)?;
+
+    let certificate_der = fs::read(&cert_path)
+        .with_context(|| format!("读取签发证书失败: {}", cert_path.display()))?;
+    let info = inspect(&certificate_der).context("解析签发证书失败")?;
+    validate_time(&info).context("签发证书有效期异常")?;
+    ensure!(!info.is_ca, "签发结果不应是 CA 证书");
+    validate_application_uri(&info, &spec.application_uri)?;
+    for dns in &spec.dns_names {
+        ensure!(
+            info.dns_names
+                .iter()
+                .any(|actual| actual.eq_ignore_ascii_case(dns)),
+            "签发证书缺少 DNS SAN {dns}（实际: {:?}）",
+            info.dns_names
+        );
+    }
+    for ip in &spec.ip_addresses {
+        ensure!(
+            info.ip_addresses.contains(ip),
+            "签发证书缺少 IP SAN {ip}（实际: {:?}）",
+            info.ip_addresses
+        );
+    }
+
+    if certificate_path.exists() {
+        let file_name = certificate_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("certificate.der");
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs())
+            .unwrap_or(0);
+        let mut backup = certificate_path.with_file_name(format!("{file_name}.bak.{stamp}"));
+        if backup.exists() {
+            backup = certificate_path
+                .with_file_name(format!("{file_name}.bak.{stamp}-{}", std::process::id()));
+        }
+        fs::copy(certificate_path, &backup).with_context(|| {
+            format!(
+                "备份旧证书失败: {} -> {}",
+                certificate_path.display(),
+                backup.display()
+            )
+        })?;
+    }
+    if let Some(parent) = certificate_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("创建证书目录失败: {}", parent.display()))?;
+    }
+    fs::write(certificate_path, &certificate_der)
+        .with_context(|| format!("写入签发证书失败: {}", certificate_path.display()))?;
+
+    Ok(SignedCsrOutcome {
+        certificate_path: certificate_path.to_path_buf(),
+        info,
+    })
+}
+
 /// 为同步测试生成带时间戳的临时目录。
 #[cfg(test)]
 fn temp_dir(name: &str) -> PathBuf {
@@ -353,6 +491,70 @@ mod tests {
         assert!(!info.self_signed, "CA 签发的叶子不应是自签名");
         assert_eq!(info.issuer_common_name.as_deref(), Some("Test Root CA"));
         validate_key_pair(&leaf.certificate_der, &leaf.private_key).unwrap();
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn sign_csr_issues_certificate_with_configured_identity() {
+        if !openssl_available() {
+            return;
+        }
+        let directory = temp_dir("sign-csr");
+        let ca = create_local_ca(&directory, "Test Root CA", "DTSP", "CN", 365).unwrap();
+        let spec =
+            CertificateSpec::for_server("opc.tcp://127.0.0.1:4840", "urn:test:server").unwrap();
+        let request = generate_csr(&spec, &directory, "server").unwrap();
+        let certificate = directory.join("server-signed.der");
+        let outcome = sign_csr(&ca, &request.csr_path, &certificate, &spec, false).unwrap();
+        assert_eq!(outcome.certificate_path, certificate);
+        assert!(!outcome.info.self_signed);
+        assert!(!outcome.info.is_ca);
+        assert_eq!(
+            outcome.info.issuer_common_name.as_deref(),
+            Some("Test Root CA")
+        );
+        assert!(
+            outcome
+                .info
+                .application_uris
+                .contains(&"urn:test:server".to_owned())
+        );
+        assert!(
+            outcome
+                .info
+                .ip_addresses
+                .contains(&"127.0.0.1".parse().unwrap())
+        );
+        assert!(request.private_key_path.is_file(), "请求方私钥必须保留");
+
+        let foreign_spec = CertificateSpec::for_client("urn:test:foreign");
+        let foreign_request = generate_csr(&foreign_spec, &directory, "foreign").unwrap();
+        let foreign_certificate = directory.join("foreign-signed.der");
+        let foreign = sign_csr(
+            &ca,
+            &foreign_request.csr_path,
+            &foreign_certificate,
+            &spec,
+            false,
+        )
+        .unwrap();
+        assert!(
+            foreign
+                .info
+                .application_uris
+                .contains(&"urn:test:server".to_owned())
+        );
+        assert!(
+            !foreign
+                .info
+                .application_uris
+                .contains(&"urn:test:foreign".to_owned()),
+            "签发时不应复制 CSR 自带的 Application URI"
+        );
+
+        let error = sign_csr(&ca, &request.csr_path, &certificate, &spec, false).unwrap_err();
+        assert!(error.to_string().contains("拒绝覆盖"), "{error}");
+        assert!(sign_csr(&ca, &request.csr_path, &certificate, &spec, true).is_ok());
         let _ = fs::remove_dir_all(directory);
     }
 

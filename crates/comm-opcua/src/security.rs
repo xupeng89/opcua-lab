@@ -40,7 +40,10 @@ pub use trust::{
 
 pub mod ca;
 mod openssl;
-pub use ca::{CsrOutcome, LocalCa, create_local_ca, generate_csr, issue_leaf, load_local_ca};
+pub use ca::{
+    CsrOutcome, LocalCa, SignedCsrOutcome, create_local_ca, generate_csr, issue_leaf,
+    load_local_ca, sign_csr,
+};
 
 mod rotate;
 pub use rotate::{

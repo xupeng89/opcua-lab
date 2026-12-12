@@ -1,6 +1,6 @@
 # 证书管理改造计划
 
-> 状态：实施中。P0、P1 CLI、P2（服务端安全预检/rejected/写回/轮换）、客户端证书页、本地 CA/CSR 签发与 SAN/Application URI 校验已完成；P4 自动化回归已通过；外部 CA 回填与客户端多证书组切换已实现；剩余 UaExpert 手工验收与外部 CA 审批自动化。
+> 状态：实施中。P0、P1 CLI、P2（服务端安全预检/rejected/写回/轮换）、客户端证书页、本地 CA/CSR 签发与 SAN/Application URI 校验已完成；P4 自动化回归已通过；外部 CA 回填、客户端多证书组切换与服务端 TUI 回填已实现；本地 CA 代签 CSR（`--sign-csr`）已实现；剩余 UaExpert 手工验收与外部 CA 侧审批自动化。
 > 目标：把当前“手工跑脚本生成证书 + 配置文件填路径”的方式，改成应用内可初始化、查看、导入、信任和轮换证书；服务端优先，客户端紧随。
 > 原则：不改变现有 OPC UA 安全协议与默认单 ns 行为；证书生成必须是显式动作，不在启动时自动生成。
 
@@ -20,7 +20,7 @@
 - `security::validate_key_pair`：复用 open62541 `UA_CertificateUtils_checkKeyPair`，导入与轮换共用；
 - `security::validate_application_uri` / `validate_endpoint_host`：解析 URI/DNS/IP SAN，导入客户端证书时校验 Application URI，信任服务端证书前校验 endpoint 主机；服务端启动预检也会校验自身证书 URI/SAN（通配监听地址跳过主机 SAN）；
 - `security::ca`：创建/加载本地根 CA（`pki/ca`，CA:TRUE）、用 CA 签发叶子、导出 CSR+私钥；
-- `opcua-server --init-ca`：显式创建本地 CA 并分发到 `trust-server` / `trust-client`；`--csr <name>` 导出外部 CA 用的 CSR；`--import-cert <cert>`（可配 `--import-key <key>`）校验并回填外部 CA 签发的叶子证书；
+- `opcua-server --init-ca`：显式创建本地 CA 并分发到 `trust-server` / `trust-client`；`--csr <name>` 导出外部 CA 用的 CSR；`--sign-csr <csr>` 用本地 CA 代签并输出 DER（可配 `--sign-out` / `--force`）；`--import-cert <cert>`（可配 `--import-key <key>`）校验并回填外部 CA 签发的叶子证书；
 - `--init-security` 与 Server TUI 初始化优先使用现有 `pki/ca` 签发叶子；无 CA 时仍自签名；
 - Client TUI 生成客户端证书同样优先使用本地 CA；`e` 导出客户端 CSR；`certificate_groups` + `active_certificate_group` 支持多证书组，证书页 `[` / `]` 切换并写回配置；
 - 普通启动前用 `ServerSecurityPrecheck` 一次性给出可执行错误提示（含 `--init-security`）；
@@ -29,7 +29,7 @@
 
 尚未完成：
 
-- 外部 CA 的 CSR 审批自动化（证书回填已由 `--import-cert` 覆盖，仍需外部 CA 人工签发）；
+- 外部 CA 侧的 CSR 审批自动化（本仓库已提供 CSR 导出、本地 CA 代签与证书回填，外部 CA 的审批/签发仍由外部系统完成）；
 - UaExpert 手工验收：服务端证书、客户端证书、证书组切换、信任链与轮换后的重连。
 
 > 说明：`--init-security` 优先使用现有 `pki/ca` 签发服务端叶子证书，无 CA 时回退自签名；`--init-ca` 才显式创建根 CA。`trust_list` 为空时服务端仍不能启动，需要放入客户端 CA 或临时 `accept_all`。完整开发 PKI 仍可用 `scripts/gen-dev-certs.sh`。
@@ -64,7 +64,7 @@
 ### 1.3 本期不做
 
 - 完整 GDS / CA 服务端；
-- CSR 审批流、CA 签发工作流（可作为后续扩展）；
+- 完整 GDS / 外部 CA 审批服务端（本仓库只提供 CSR 导出、本地 CA 代签和回填）；
 - ECC 证书；
 - PKCS#12 / 加密私钥仓库；
 - CRL 生成器（继续使用外部 `openssl ca -gencrl`）；
@@ -265,7 +265,7 @@ pub fn set_security_paths(
 ### P2 · 服务端信任与轮换（已完成大部分）
 
 - 读取 `rejected_dir`，展示 CN/指纹/签发者/有效期（TUI 安全页 `S`）；
-- 安全页按 `i` 回填外部 CA 已签发的证书/私钥：校验有效期、Application URI、endpoint SAN、`CA:FALSE` 与密钥匹配，备份旧文件并写回 `certificate` / `private_key`；
+- 安全页按 `a` 用本地 CA 代签 CSR（输出 `<csr>.der`，请求方保留私钥），按 `i` 回填外部 CA 已签发的证书/私钥：校验有效期、Application URI、endpoint SAN、`CA:FALSE` 与密钥匹配，备份旧文件并写回 `certificate` / `private_key`；
 - 提升签发 CA 到 `trust_list`（找不到 CA 时只能信任叶子），复用约 1 秒的配置热重载；
 - 配置写回：CLI 初始化与 TUI 初始化/安全页 `c` 都通过 `toml_edit` 更新路径并留 `.bak`；
 - 叶子证书轮换 UI：安全页按 `R`，二次确认后调用 `rotation::rotate_server_leaf`；有 `pki/ca/ca.der` + `ca.key` 时用现有 CA 签发（客户端信任链不变），否则自签名并提示需重新信任；旧证书/私钥备份，写盘失败自动恢复；
