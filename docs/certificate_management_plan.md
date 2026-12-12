@@ -11,7 +11,7 @@
 - `comm_opcua::security::certificate`：`CertificateSpec`、自签名证书生成、证书摘要解析、有效期校验、原子写盘与私钥 `0600`；
 - `comm_opcua::security::initialize`：服务端安全连接批量初始化、已有证书跳过硬覆盖、证书/私钥单边缺失拒绝；
 - `opcua-server --init-security` / `--force`：按 `server.toml` 中已配置的 `certificate` / `private_key` 路径生成服务端证书并创建 `trust_list` 目录；初始化成功后用 `toml_edit` 写回安全路径（含 `rejected_dir`）并保留 `.bak`；
-- Server TUI 启动前安全预检页：证书/私钥/信任目录/用户检查，按 `i` 调用同一初始化服务；运行中按 `S` 打开安全页查看证书与 rejected 列表；
+- Server TUI 启动前安全预检页：证书/私钥/信任目录/用户检查，按 `i` 调用同一初始化服务；运行中按 `S` 打开安全页查看证书与 rejected 列表，按 `i` 回填外部 CA 签发的证书/私钥；
 - `comm-config::security_edit`：只改指定连接的 `[connections.opcua.security]`，写前备份、写前后 `validate_config`、失败回滚；
 - `comm_opcua::security::trust`：读取 rejected DER、找签发 CA、把 CA 或叶子证书提升进 `trust_list`，原文件保留；
 - `comm_opcua::security::rotate`：规划并执行服务端叶子轮换（有 `pki/ca` 时用现有 CA 签发，无 CA 时自签名），旧证书/私钥备份、失败恢复；
@@ -265,6 +265,7 @@ pub fn set_security_paths(
 ### P2 · 服务端信任与轮换（已完成大部分）
 
 - 读取 `rejected_dir`，展示 CN/指纹/签发者/有效期（TUI 安全页 `S`）；
+- 安全页按 `i` 回填外部 CA 已签发的证书/私钥：校验有效期、Application URI、endpoint SAN、`CA:FALSE` 与密钥匹配，备份旧文件并写回 `certificate` / `private_key`；
 - 提升签发 CA 到 `trust_list`（找不到 CA 时只能信任叶子），复用约 1 秒的配置热重载；
 - 配置写回：CLI 初始化与 TUI 初始化/安全页 `c` 都通过 `toml_edit` 更新路径并留 `.bak`；
 - 叶子证书轮换 UI：安全页按 `R`，二次确认后调用 `rotation::rotate_server_leaf`；有 `pki/ca/ca.der` + `ca.key` 时用现有 CA 签发（客户端信任链不变），否则自签名并提示需重新信任；旧证书/私钥备份，写盘失败自动恢复；

@@ -5,9 +5,9 @@
 
 use comm_config::{SecurityPathUpdate, set_security_paths_full};
 use comm_opcua::security::{
-    CertificateInfo, RejectedCertificate, SecuritySettings, TrustMode, default_rejected_dir,
-    inspect_file, list_rejected_certificates, plan_server_rotation, rotate_server_leaf,
-    suggested_trust_mode, trust_certificate,
+    CertificateInfo, CertificateSpec, RejectedCertificate, SecuritySettings, TrustMode,
+    default_rejected_dir, import_signed_certificate, inspect_file, list_rejected_certificates,
+    plan_server_rotation, rotate_server_leaf, suggested_trust_mode, trust_certificate,
 };
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
@@ -26,6 +26,39 @@ struct PendingTrust {
     file_name: String,
 }
 
+#[derive(Clone)]
+enum ImportMode {
+    Certificate(String),
+    PrivateKey { certificate: PathBuf, input: String },
+}
+
+impl ImportMode {
+    fn prompt(&self) -> &'static str {
+        match self {
+            Self::Certificate(_) => "待导入证书路径（DER/PEM）",
+            Self::PrivateKey { .. } => "对应私钥路径（DER/PEM）",
+        }
+    }
+
+    fn input(&self) -> &str {
+        match self {
+            Self::Certificate(input) | Self::PrivateKey { input, .. } => input,
+        }
+    }
+
+    fn input_mut(&mut self) -> &mut String {
+        match self {
+            Self::Certificate(input) | Self::PrivateKey { input, .. } => input,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct PendingImport {
+    certificate: PathBuf,
+    private_key: PathBuf,
+}
+
 pub struct SecurityPanel {
     open: bool,
     config_path: PathBuf,
@@ -39,6 +72,8 @@ pub struct SecurityPanel {
     status: String,
     pending: Option<PendingTrust>,
     rotation_pending: bool,
+    import_mode: Option<ImportMode>,
+    import_pending: Option<PendingImport>,
 }
 
 impl SecurityPanel {
@@ -62,6 +97,8 @@ impl SecurityPanel {
             status: "按 S 打开安全页".into(),
             pending: None,
             rotation_pending: false,
+            import_mode: None,
+            import_pending: None,
         };
         panel.refresh();
         panel
@@ -104,6 +141,22 @@ impl SecurityPanel {
             return false;
         }
 
+        if self.import_mode.is_some() {
+            return self.handle_import_input(key);
+        }
+
+        if self.import_pending.is_some() {
+            match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => self.confirm_import(),
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                    self.import_pending = None;
+                    self.status = "已取消导入".into();
+                }
+                _ => {}
+            }
+            return true;
+        }
+
         match key.code {
             KeyCode::Esc if self.rotation_pending => {
                 self.rotation_pending = false;
@@ -114,6 +167,8 @@ impl SecurityPanel {
                 self.open = false;
                 self.pending = None;
                 self.rotation_pending = false;
+                self.import_mode = None;
+                self.import_pending = None;
                 self.status = "安全页已关闭".into();
                 true
             }
@@ -153,6 +208,12 @@ impl SecurityPanel {
                 self.write_rejected_path();
                 true
             }
+            KeyCode::Char('i') => {
+                self.pending = None;
+                self.rotation_pending = false;
+                self.start_import();
+                true
+            }
             KeyCode::Char('t') | KeyCode::Enter => {
                 self.rotation_pending = false;
                 self.prepare_trust();
@@ -183,6 +244,151 @@ impl SecurityPanel {
                 true
             }
             _ => false,
+        }
+    }
+
+    fn start_import(&mut self) {
+        if !self.security.is_secure() {
+            self.status = "安全策略为 None，无需导入证书".into();
+            return;
+        }
+        if !self.security.certificate_groups.is_empty() {
+            self.status = "服务端暂不支持多证书组；请使用单证书配置".into();
+            return;
+        }
+        self.import_mode = Some(ImportMode::Certificate(String::new()));
+        self.status = "输入待导入证书路径，Enter 继续，Esc 取消".into();
+    }
+
+    fn handle_import_input(&mut self, key: KeyEvent) -> bool {
+        if self.import_mode.is_none() {
+            return false;
+        }
+        match key.code {
+            KeyCode::Esc => {
+                self.import_mode = None;
+                self.status = "已取消导入".into();
+            }
+            KeyCode::Enter => self.finish_import_input(),
+            KeyCode::Backspace => {
+                if let Some(mode) = self.import_mode.as_mut() {
+                    mode.input_mut().pop();
+                }
+            }
+            KeyCode::Char(character) => {
+                if let Some(mode) = self.import_mode.as_mut() {
+                    mode.input_mut().push(character);
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
+    fn finish_import_input(&mut self) {
+        let Some(mode) = self.import_mode.clone() else {
+            return;
+        };
+        let input = mode.input().trim().to_owned();
+        if input.is_empty() {
+            self.status = "路径不能为空".into();
+            return;
+        }
+        match mode {
+            ImportMode::Certificate(_) => {
+                self.import_mode = Some(ImportMode::PrivateKey {
+                    certificate: PathBuf::from(input),
+                    input: String::new(),
+                });
+                self.status = "输入对应私钥路径，Enter 校验后待确认".into();
+            }
+            ImportMode::PrivateKey { certificate, .. } => {
+                self.import_mode = None;
+                self.import_pending = Some(PendingImport {
+                    certificate,
+                    private_key: PathBuf::from(input),
+                });
+                self.status = "按 y 校验并回填证书/私钥，n 取消（会先备份旧文件）".into();
+            }
+        }
+    }
+
+    fn target_paths(&self) -> (PathBuf, PathBuf) {
+        let pki = self
+            .config_path
+            .parent()
+            .map(|parent| parent.join("pki"))
+            .unwrap_or_else(|| PathBuf::from("config/pki"));
+        (
+            self.security
+                .certificate
+                .clone()
+                .unwrap_or_else(|| pki.join("server.der")),
+            self.security
+                .private_key
+                .clone()
+                .unwrap_or_else(|| pki.join("server.key")),
+        )
+    }
+
+    fn confirm_import(&mut self) {
+        let Some(pending) = self.import_pending.take() else {
+            self.status = "没有待确认的导入".into();
+            return;
+        };
+        let (certificate, private_key) = self.target_paths();
+        let spec = match CertificateSpec::for_server(&self.endpoint, &self.application_uri) {
+            Ok(spec) => spec,
+            Err(error) => {
+                self.status = format!("构造证书描述失败: {error:#}");
+                return;
+            }
+        };
+        let outcome = match import_signed_certificate(
+            &pending.certificate,
+            &pending.private_key,
+            &certificate,
+            &private_key,
+            &spec,
+            &self.endpoint,
+        ) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                self.status = format!("导入失败: {error:#}");
+                return;
+            }
+        };
+        match set_security_paths_full(
+            &self.config_path,
+            &self.connection_id,
+            &SecurityPathUpdate {
+                certificate: Some(certificate.clone()),
+                private_key: Some(private_key.clone()),
+                ..SecurityPathUpdate::default()
+            },
+        ) {
+            Ok(summary) => {
+                self.security.certificate = Some(certificate.clone());
+                self.security.private_key = Some(private_key.clone());
+                self.refresh();
+                let mut message = format!(
+                    "已回填外部签发证书: {} / {}；SHA256={}",
+                    certificate.display(),
+                    private_key.display(),
+                    outcome.info.sha256_fingerprint
+                );
+                if let Some(backup) = outcome.certificate_backup {
+                    message.push_str(&format!("；旧证书备份 {}", backup.display()));
+                }
+                if let Some(backup) = outcome.private_key_backup {
+                    message.push_str(&format!("；旧私钥备份 {}", backup.display()));
+                }
+                if summary.changed {
+                    message.push_str("；server.toml 已写回，约 1 秒后热重载");
+                }
+                self.status = message;
+            }
+            Err(error) => self.status = format!("写回配置失败: {error:#}"),
         }
     }
 
@@ -494,12 +700,18 @@ impl SecurityPanel {
             chunks[2],
         );
 
-        let footer = vec![
-            Line::from(self.status.as_str()),
-            Line::from(
-                "↑/↓ 选择 | t 信任方式 → y 确认 | R 轮换叶子 → y 确认 | n 取消 | r 刷新 | c 写回 rejected_dir | S/Esc 关闭",
-            ),
-        ];
+        let help = if let Some(mode) = &self.import_mode {
+            format!(
+                "{}: {}_ | Enter 继续 | Esc 取消",
+                mode.prompt(),
+                mode.input()
+            )
+        } else if self.import_pending.is_some() {
+            "y 校验并回填外部证书 | n/Esc 取消".into()
+        } else {
+            "↑/↓ 选择 | i 导入外部签发证书 | t 信任 → y | R 轮换 → y | n 取消 | r 刷新 | c 写回 rejected_dir | S/Esc 关闭".into()
+        };
+        let footer = vec![Line::from(self.status.as_str()), Line::from(help)];
         frame.render_widget(Paragraph::new(footer).wrap(Wrap { trim: false }), chunks[3]);
     }
 }
@@ -507,6 +719,10 @@ impl SecurityPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use comm_config::ConnectionConfig;
+    use comm_opcua::security::{
+        SecurityMode, SecurityPolicy, generate_self_signed, write_generated,
+    };
     use crossterm::event::{KeyEvent, KeyModifiers};
 
     fn key(code: KeyCode) -> KeyEvent {
@@ -552,5 +768,90 @@ mod tests {
         assert!(panel.status.contains("没有选中的"));
         assert!(panel.handle_key(key(KeyCode::Char('y'))));
         assert!(panel.status.contains("没有待确认"));
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("系统时间应晚于 UNIX_EPOCH")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "opcua-server-tui-{name}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).expect("创建临时目录失败");
+        path
+    }
+
+    #[test]
+    fn import_external_certificate_updates_paths_and_files() {
+        let directory = temp_dir("import");
+        let config_path = directory.join("server.toml");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/server.toml");
+        std::fs::copy(fixture, &config_path).expect("复制配置失败");
+        let endpoint = "opc.tcp://127.0.0.1:8840";
+        let application_uri = "urn:test:server";
+        let certificate = directory.join("server.der");
+        let private_key = directory.join("server.key");
+        let spec = CertificateSpec::for_server(endpoint, application_uri).unwrap();
+        let old = generate_self_signed(&spec).unwrap();
+        write_generated(&certificate, &private_key, &old, true).unwrap();
+        let source = generate_self_signed(&spec).unwrap();
+        let source_certificate = directory.join("signed.der");
+        let source_key = directory.join("signed.key");
+        write_generated(&source_certificate, &source_key, &source, true).unwrap();
+        set_security_paths_full(
+            &config_path,
+            "opcua-main",
+            &SecurityPathUpdate {
+                certificate: Some(certificate.clone()),
+                private_key: Some(private_key.clone()),
+                ..SecurityPathUpdate::default()
+            },
+        )
+        .unwrap();
+
+        let security = SecuritySettings {
+            policy: SecurityPolicy::Basic256Sha256,
+            mode: SecurityMode::SignAndEncrypt,
+            application_uri: application_uri.into(),
+            certificate: Some(certificate.clone()),
+            private_key: Some(private_key.clone()),
+            ..SecuritySettings::default()
+        };
+        let mut panel = SecurityPanel::new(
+            &config_path,
+            "opcua-main",
+            endpoint,
+            application_uri,
+            &security,
+        );
+        panel.import_mode = None;
+        panel.import_pending = Some(PendingImport {
+            certificate: source_certificate,
+            private_key: source_key,
+        });
+        panel.confirm_import();
+
+        assert!(panel.status.contains("已回填"), "{}", panel.status);
+        assert_eq!(
+            inspect_file(&certificate).unwrap().sha256_fingerprint,
+            old_info(&source)
+        );
+        let loaded = comm_config::load_config(&config_path).unwrap();
+        let ConnectionConfig::Opcua { opcua, .. } = &loaded.connections[0] else {
+            panic!("应为 OPC UA 连接");
+        };
+        let loaded_security = opcua.security.as_ref().unwrap();
+        assert_eq!(loaded_security.certificate.as_deref(), certificate.to_str());
+        assert_eq!(loaded_security.private_key.as_deref(), private_key.to_str());
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    fn old_info(certificate: &comm_opcua::security::GeneratedCertificate) -> String {
+        comm_opcua::security::inspect(&certificate.certificate_der)
+            .unwrap()
+            .sha256_fingerprint
     }
 }
