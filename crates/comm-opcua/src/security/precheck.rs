@@ -5,7 +5,7 @@
 
 use super::certificate::is_wildcard_endpoint;
 use crate::security::{
-    SecuritySettings, inspect_file, trust::count_certificate_files, validate_application_uri,
+    SecuritySettings, inspect_file, trust::list_trusted_certificates, validate_application_uri,
     validate_endpoint_host, validate_time,
 };
 use comm_config::OpcuaConfig;
@@ -68,6 +68,8 @@ pub struct ServerSecurityPrecheck {
     pub rejected_dir: Option<PathBuf>,
     pub trusted_files: usize,
     pub rejected_files: usize,
+    /// 信任目录中解析成功的证书摘要（含解析失败的占位条目）。
+    pub trusts: Vec<crate::security::TrustedCertificate>,
     /// 证书摘要：解析成功时可用于 TUI 安全页展示。
     pub certificate: Option<crate::security::CertificateInfo>,
 }
@@ -86,6 +88,7 @@ impl ServerSecurityPrecheck {
             rejected_dir: None,
             trusted_files: 0,
             rejected_files: 0,
+            trusts: Vec::new(),
             certificate: None,
         };
 
@@ -179,12 +182,35 @@ impl ServerSecurityPrecheck {
         }
 
         if let Some(trust_list) = settings.trust_list.as_deref() {
-            result.trusted_files = count_certificate_files(trust_list);
+            result.trusts = list_trusted_certificates(trust_list);
+            result.trusted_files = result.trusts.len();
             if result.trusted_files == 0 && !settings.accept_all {
                 result.issues.push(PrecheckIssue::fatal(format!(
                     "信任目录为空或不存在: {}；请放入客户端 CA 或临时配置 accept_all = true（仅实验环境）",
                     trust_list.display()
                 )));
+            }
+            for trusted in &result.trusts {
+                let Some(info) = &trusted.info else {
+                    result.issues.push(PrecheckIssue::warning(format!(
+                        "信任证书解析失败: {}（{}）",
+                        trusted.path.display(),
+                        trusted.error.as_deref().unwrap_or("未知错误")
+                    )));
+                    continue;
+                };
+                if let Err(error) = validate_time(info) {
+                    result.issues.push(PrecheckIssue::warning(format!(
+                        "信任证书不可用: {}（{error:#}）",
+                        trusted.path.display()
+                    )));
+                } else if days_until_expiry(info) < 30 {
+                    result.issues.push(PrecheckIssue::warning(format!(
+                        "信任证书将在 {} 天内过期: {}",
+                        days_until_expiry(info),
+                        trusted.path.display()
+                    )));
+                }
             }
         } else if !settings.accept_all {
             result.issues.push(PrecheckIssue::fatal(
@@ -353,6 +379,7 @@ mod tests {
         let report = ServerSecurityPrecheck::new("server-a", &config);
         assert!(!report.has_fatal(), "{:?}", report.lines());
         assert_eq!(report.trusted_files, 1);
+        assert_eq!(report.trusts.len(), 1);
         assert!(report.certificate.is_some());
 
         let _ = fs::remove_dir_all(directory);

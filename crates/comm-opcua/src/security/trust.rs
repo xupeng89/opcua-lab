@@ -94,6 +94,48 @@ pub fn list_rejected_certificates(dir: &Path) -> Result<Vec<RejectedCertificate>
         .collect())
 }
 
+/// 信任目录中的一张证书；解析失败也保留条目，供预检提示。
+#[derive(Clone, Debug)]
+pub struct TrustedCertificate {
+    pub path: PathBuf,
+    pub info: Option<CertificateInfo>,
+    pub error: Option<String>,
+}
+
+impl TrustedCertificate {
+    pub fn display_name(&self) -> &str {
+        self.info
+            .as_ref()
+            .and_then(|info| info.subject_common_name.as_deref())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| {
+                self.path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("certificate")
+            })
+    }
+}
+
+/// 列出信任目录中的证书；目录不存在返回空。
+pub fn list_trusted_certificates(dir: &Path) -> Vec<TrustedCertificate> {
+    trust_dir_files(dir)
+        .into_iter()
+        .map(|path| match inspect_file_der(&path) {
+            Ok(info) => TrustedCertificate {
+                path,
+                info: Some(info),
+                error: None,
+            },
+            Err(error) => TrustedCertificate {
+                path,
+                info: None,
+                error: Some(format!("{error:#}")),
+            },
+        })
+        .collect()
+}
+
 /// 判断证书是否被 `trust_dir` 直接或通过签发 CA 信任。
 ///
 /// 只做链上“叶子 -> 信任目录中的 CA”一层校验；当前工程要求信任目录放根 CA，
@@ -364,6 +406,24 @@ mod tests {
         );
         let parsed = entries.iter().find(|entry| entry.info.is_some()).unwrap();
         assert_eq!(parsed.display_name(), "client");
+
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn trusted_list_keeps_unparsable_entries() {
+        let directory = temp_dir("trusted-list");
+        let certificate = generated("trusted");
+        fs::write(directory.join("trusted.der"), &certificate.certificate_der).unwrap();
+        fs::write(directory.join("bad.der"), b"not a certificate").unwrap();
+        fs::write(directory.join("notes.txt"), b"ignore").unwrap();
+
+        let entries = list_trusted_certificates(&directory);
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().any(|entry| entry.info.is_some()));
+        assert!(entries.iter().any(|entry| entry.error.is_some()));
+        let parsed = entries.iter().find(|entry| entry.info.is_some()).unwrap();
+        assert_eq!(parsed.display_name(), "trusted");
 
         let _ = fs::remove_dir_all(directory);
     }

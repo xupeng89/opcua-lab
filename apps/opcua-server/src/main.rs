@@ -447,6 +447,21 @@ fn check_server_security(connections: &OpcuaConnections) -> Result<()> {
                 info.sha256_fingerprint
             );
         }
+        for trusted in &precheck.trusts {
+            match &trusted.info {
+                Some(info) => comm_core::log_out!(
+                    "[Security]   信任证书 CN={} 到期={} SHA256={}",
+                    info.subject_common_name.as_deref().unwrap_or("<无>"),
+                    format_unix_utc_date(info.not_after_unix),
+                    info.sha256_fingerprint
+                ),
+                None => comm_core::log_out!(
+                    "[Security]   信任证书无法解析: {}（{}）",
+                    trusted.path.display(),
+                    trusted.error.as_deref().unwrap_or("未知错误")
+                ),
+            }
+        }
         if precheck.issues.is_empty() {
             comm_core::log_out!("[Security]   通过");
         } else {
