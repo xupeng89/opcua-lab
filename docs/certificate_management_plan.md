@@ -269,7 +269,7 @@ pub fn set_security_paths(
 - 提升签发 CA 到 `trust_list`（找不到 CA 时只能信任叶子），复用约 1 秒的配置热重载；
 - 配置写回：CLI 初始化与 TUI 初始化/安全页 `c` 都通过 `toml_edit` 更新路径并留 `.bak`；
 - 叶子证书轮换 UI：安全页按 `R`，二次确认后调用 `rotation::rotate_server_leaf`；有 `pki/ca/ca.der` + `ca.key` 时用现有 CA 签发（客户端信任链不变），否则自签名并提示需重新信任；旧证书/私钥备份，写盘失败自动恢复；
-- 测试：配置写回保留注释/备份、rejected 列表与提升、预检通过/失败、自签名与 CA 签发轮换；真实拒绝→信任→重连待 UaExpert 手工验收。
+- 测试：配置写回保留注释/备份、rejected 列表与提升、预检通过/失败、自签名与 CA 签发轮换；C7 的 CA 轮换重连已由 `ca_signed_leaf_rotation_keeps_client_trust` 集成测试覆盖，真实 UaExpert 拒绝→信任→重连仍待手工验收。
 
 ### P3 · 客户端证书面板（已完成主体）
 
@@ -287,6 +287,7 @@ pub fn set_security_paths(
 - 更新 `README.md`、`docs/安全配置与多实例.md`、`docs/TUI-使用与测试.md`；
 - 保留脚本路径并注明与 UI 生成的关系；
 - `cargo test --workspace`、clippy、fmt（自动化回归已通过）；
+- C7 自动化：`ca_signed_leaf_rotation_keeps_client_trust` 用本地 CA 签发客户端/服务端叶子，轮换服务端叶子后客户端仅信任根 CA 仍能自动重连读取；
 - UaExpert 手工验证：服务端证书、客户端证书、信任链（待执行）。
 
 ## 6. 验收标准

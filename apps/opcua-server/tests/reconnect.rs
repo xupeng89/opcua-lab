@@ -12,7 +12,10 @@ use comm_opcua::{
     },
     managed::{ConnectionEvent, ManagedConnection, run_managed_connection},
     reliability::ReliabilitySettings,
-    security::{SecurityMode, SecurityPolicy, SecuritySettings},
+    security::{
+        CertificateSpec, SecurityMode, SecurityPolicy, SecuritySettings, create_local_ca,
+        inspect_file, issue_leaf, plan_server_rotation, rotate_server_leaf, write_generated,
+    },
 };
 use open62541::{AsyncClient, ua};
 use std::{
@@ -1202,6 +1205,104 @@ async fn cert_change_restarts_server_in_process() -> Result<()> {
     assert!(probe_read(&client).await, "信任目录变更后端点应可再次连接");
     disconnect(client).await;
 
+    let _ = server.kill();
+    let _ = server.wait();
+    Ok(())
+}
+
+/// C7：CA 签发的服务端叶子轮换后，客户端只信任根 CA 也能自动重连。
+#[tokio::test]
+async fn ca_signed_leaf_rotation_keeps_client_trust() -> Result<()> {
+    if std::process::Command::new("openssl")
+        .arg("version")
+        .output()
+        .is_err()
+    {
+        return Ok(());
+    }
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let application_uri = "urn:dtsp:opcua:server";
+    let directory = temp_dir(port);
+    let pki = directory.join("pki");
+    let trust = directory.join("trust");
+    let server_trust = directory.join("trust-server");
+    std::fs::create_dir_all(&pki)?;
+    std::fs::create_dir_all(&trust)?;
+    std::fs::create_dir_all(&server_trust)?;
+
+    let ca = create_local_ca(&pki, "Integration Root CA", "DTSP", "CN", 365)?;
+    let server_spec = CertificateSpec::for_server(&endpoint, application_uri)?;
+    let server_leaf = issue_leaf(&ca, &server_spec)?;
+    let server_certificate = pki.join("server.der");
+    let server_key = pki.join("server.key");
+    write_generated(&server_certificate, &server_key, &server_leaf, true)?;
+    let client_spec = CertificateSpec::for_client("urn:dtsp:opcua:client");
+    let client_leaf = issue_leaf(&ca, &client_spec)?;
+    let client_certificate = pki.join("client.der");
+    let client_key = pki.join("client.key");
+    write_generated(&client_certificate, &client_key, &client_leaf, true)?;
+    std::fs::copy(pki.join("ca/ca.der"), trust.join("ca.der"))?;
+    std::fs::copy(pki.join("ca/ca.der"), server_trust.join("ca.der"))?;
+
+    let security_section = format!(
+        "\n[connections.opcua.security]\ncertificate = \"{}\"\nprivate_key = \"{}\"\ntrust_list = \"{}\"\n\n[[connections.opcua.security.users]]\nusername = \"operator\"\npassword = \"secret\"\nrole = \"operator\"\n",
+        server_certificate.display(),
+        server_key.display(),
+        server_trust.display()
+    );
+    let server_toml = server_config(port, "Basic256Sha256", "SignAndEncrypt", &security_section);
+    let config = TempConfig::write(port, &server_toml, DEFAULT_POINTS)?;
+    let server_security = SecuritySettings {
+        policy: SecurityPolicy::Basic256Sha256,
+        mode: SecurityMode::SignAndEncrypt,
+        application_uri: application_uri.into(),
+        certificate: Some(server_certificate.clone()),
+        private_key: Some(server_key.clone()),
+        trust_list: Some(server_trust.clone()),
+        ..SecuritySettings::default()
+    };
+    let client_security = SecuritySettings {
+        policy: SecurityPolicy::Basic256Sha256,
+        mode: SecurityMode::SignAndEncrypt,
+        application_uri: "urn:dtsp:opcua:client".into(),
+        certificate: Some(client_certificate),
+        private_key: Some(client_key),
+        trust_list: Some(trust),
+        username: Some("operator".into()),
+        password: Some("secret".into()),
+        ..SecuritySettings::default()
+    };
+
+    let (mut server, mut logs) = spawn_server_capture(&config.0)?;
+    let client = wait_connectable(&endpoint, &client_security).await?;
+    assert!(probe_read(&client).await, "初始连接应可读");
+    disconnect(client).await;
+    let before = inspect_file(&server_certificate)?.sha256_fingerprint;
+
+    let plan = plan_server_rotation(&server_security, &endpoint, application_uri)?;
+    assert!(
+        matches!(
+            plan.mode,
+            comm_opcua::security::RotationMode::CaSigned { .. }
+        ),
+        "应使用现有根 CA 轮换"
+    );
+    let outcome = rotate_server_leaf(&plan)?;
+    assert_ne!(before, outcome.new_info.sha256_fingerprint);
+
+    let detecting = wait_for_audit_line(&mut logs, "[CertReload]", "正在重启 Server").await?;
+    assert!(detecting.contains("安全文件变更"), "{detecting}");
+    let restarted =
+        wait_for_audit_line(&mut logs, "[CertReload]", "已重新加载安全配置并重启").await?;
+    assert!(
+        restarted.contains("已重新加载安全配置并重启"),
+        "{restarted}"
+    );
+
+    let client = wait_connectable(&endpoint, &client_security).await?;
+    assert!(probe_read(&client).await, "CA 轮换后客户端应可重连读取");
+    disconnect(client).await;
     let _ = server.kill();
     let _ = server.wait();
     Ok(())
