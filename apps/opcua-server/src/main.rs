@@ -7,8 +7,9 @@ use comm_modbus::{ModbusConnections, ModbusSource};
 use comm_opcua::{
     LdsServer, PointValueSource, SimulationSource, StaticSource, run_server_with_source,
     security::{
-        create_local_ca, default_rejected_dir, ensure_dir_ready, generate_csr,
-        initialize_server_certificates, load_local_ca, sign_csr, startup_hint,
+        ServerSecurityPrecheck, create_local_ca, default_rejected_dir, ensure_dir_ready,
+        format_unix_utc_date, generate_csr, initialize_server_certificates, load_local_ca,
+        sign_csr, startup_hint,
     },
 };
 use std::path::{Path, PathBuf};
@@ -37,6 +38,7 @@ struct Args {
     import_cert: Option<PathBuf>,
     import_key: Option<PathBuf>,
     force: bool,
+    check_security: bool,
 }
 
 /// 解析 `--source <simulation|static|modbus>`、`--profile <name>`、
@@ -54,6 +56,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args> {
     let mut import_cert = None;
     let mut import_key = None;
     let mut force = false;
+    let mut check_security = false;
     let mut args = args.peekable();
     while let Some(arg) = args.next() {
         if let Some(value) = arg.strip_prefix("--profile=") {
@@ -125,6 +128,9 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args> {
             "--force" => {
                 force = true;
             }
+            "--check-security" => {
+                check_security = true;
+            }
             "--source" => {
                 let Some(value) = args.next() else {
                     bail!("--source 需要一个取值：simulation / static / modbus");
@@ -160,7 +166,8 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args> {
                      [--profile secure|no_security] [--config <server.toml>] \
                      [--points <points.toml>] [--init-ca] [--init-security] \
                      [--csr <name>] [--sign-csr <csr>] [--sign-out <cert>] \
-                     [--import-cert <cert>] [--import-key <key>] [--force]"
+                     [--import-cert <cert>] [--import-key <key>] [--force] \
+                     [--check-security]"
                 )
             }
         }
@@ -178,6 +185,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args> {
         import_cert,
         import_key,
         force,
+        check_security,
     })
 }
 
@@ -414,6 +422,56 @@ fn initialize_local_ca(server_path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// 只做安全预检，不启动 Server；用于部署前检查和 CI。
+fn check_server_security(connections: &OpcuaConnections) -> Result<()> {
+    if connections.is_empty() {
+        bail!("没有启用的 Server 连接，无法做安全预检");
+    }
+
+    let mut fatal_connections = 0usize;
+    for connection in connections.iter() {
+        let precheck = ServerSecurityPrecheck::new(&connection.id, &connection.opcua);
+        comm_core::log_out!(
+            "[Security] 预检 {}: {}（{}/{}）",
+            connection.id,
+            connection.opcua.endpoint,
+            connection.opcua.security_policy,
+            connection.opcua.security_mode
+        );
+        if let Some(info) = &precheck.certificate {
+            comm_core::log_out!(
+                "[Security]   证书 CN={} 签发者={} 到期={} SHA256={}",
+                info.subject_common_name.as_deref().unwrap_or("<无>"),
+                info.issuer_common_name.as_deref().unwrap_or("<无>"),
+                format_unix_utc_date(info.not_after_unix),
+                info.sha256_fingerprint
+            );
+        }
+        if precheck.issues.is_empty() {
+            comm_core::log_out!("[Security]   通过");
+        } else {
+            for line in precheck.lines() {
+                comm_core::log_out!("[Security]   {line}");
+            }
+        }
+        if precheck.has_fatal() {
+            fatal_connections += 1;
+        }
+    }
+
+    if fatal_connections > 0 {
+        bail!(
+            "安全预检未通过：{fatal_connections}/{} 个 Server 连接存在错误",
+            connections.len()
+        );
+    }
+    comm_core::log_out!(
+        "[Security] 安全预检通过：{} 个 Server 连接",
+        connections.len()
+    );
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args = parse_args(std::env::args().skip(1))?;
     let startup = resolve_startup_paths(
@@ -426,13 +484,27 @@ fn main() -> Result<()> {
     let points_path = startup.points.as_path();
 
     let app = load_config(server_path)?;
-    let points = load_points(points_path)?;
-
     validate_config(&app)?;
-    validate_points(&points)?;
 
     // 应用层负责从整份配置里提取 OPC UA 角色配置，协议层只看到 UA 连接。
     let opcua = OpcuaConnections::from_config(&app, OpcuaRole::Server);
+
+    if args.check_security {
+        if args.init_ca
+            || args.init_security
+            || args.csr.is_some()
+            || args.sign_csr.is_some()
+            || args.sign_out.is_some()
+            || args.import_cert.is_some()
+            || args.import_key.is_some()
+        {
+            bail!("--check-security 不能与初始化、CSR 或导入参数同时使用");
+        }
+        return check_server_security(&opcua);
+    }
+
+    let points = load_points(points_path)?;
+    validate_points(&points)?;
 
     if let Some(csr_path) = args.sign_csr.as_deref() {
         sign_csr_with_local_ca(
@@ -577,9 +649,9 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{SourceKind, build_source, parse_args};
+    use super::{SourceKind, build_source, check_server_security, parse_args};
     use anyhow::Result;
-    use comm_config::{AppConfig, ApplicationConfig};
+    use comm_config::{AppConfig, ApplicationConfig, OpcuaConnections, OpcuaRole};
     use std::path::PathBuf;
 
     fn source_kind(args: &[&str]) -> Result<SourceKind> {
@@ -714,6 +786,25 @@ mod tests {
         assert_eq!(args.import_key, Some(PathBuf::from("pki/signed.key")));
         assert!(parse_args(["--import-cert"].into_iter().map(String::from)).is_err());
         assert!(parse_args(["--import-key"].into_iter().map(String::from)).is_err());
+    }
+
+    #[test]
+    fn security_check_flag_is_selectable() {
+        let args = parse_args(
+            ["--profile", "secure", "--check-security"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap();
+        assert!(args.check_security);
+        assert_eq!(args.profile.as_deref(), Some("secure"));
+    }
+
+    #[test]
+    fn security_check_requires_a_server_connection() {
+        let app = empty_app();
+        let connections = OpcuaConnections::from_config(&app, OpcuaRole::Server);
+        assert!(check_server_security(&connections).is_err());
     }
 
     #[test]

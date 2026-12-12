@@ -62,6 +62,8 @@ cargo run -p opcua-server -- --profile secure --csr server-csr
 cargo run -p opcua-server -- --profile secure --import-cert pki/server-signed.der --import-key pki/server-csr.key
 # 本地 CA 代签 CSR（请求方保留私钥；默认输出 <csr>.der，可加 --sign-out 指定）
 cargo run -p opcua-server -- --profile secure --sign-csr pki/server-csr.csr --sign-out pki/server-signed.der
+# 只做安全预检，不启动 Server；有错误时退出码非 0
+cargo run -p opcua-server -- --profile secure --check-security
 # 显式路径：在命令后加 --config config/server.toml --points config/points.toml
 ```
 
