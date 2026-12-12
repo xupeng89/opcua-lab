@@ -35,7 +35,8 @@ pub use precheck::{
 pub mod trust;
 pub use trust::{
     RejectedCertificate, TrustMode, TrustPromotion, count_certificate_files,
-    find_issuer_certificate, list_rejected_certificates, suggested_trust_mode, trust_certificate,
+    find_issuer_certificate, is_certificate_trusted, list_rejected_certificates,
+    suggested_trust_mode, trust_certificate,
 };
 
 pub mod ca;

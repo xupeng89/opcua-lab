@@ -12,6 +12,10 @@ use std::{
     path::{Path, PathBuf},
     process,
 };
+use x509_parser::{
+    pem::parse_x509_pem,
+    prelude::{FromDer, X509Certificate},
+};
 
 /// 信任一张被拒证书的方式。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,6 +92,42 @@ pub fn list_rejected_certificates(dir: &Path) -> Result<Vec<RejectedCertificate>
             }
         })
         .collect())
+}
+
+/// 判断证书是否被 `trust_dir` 直接或通过签发 CA 信任。
+///
+/// 只做链上“叶子 -> 信任目录中的 CA”一层校验；当前工程要求信任目录放根 CA，
+/// 中间 CA 也可以作为信任锚直接放入。自签名证书只有与信任目录中的某个文件
+/// 指纹一致时才算受信，避免仅凭 CN 相同误判。
+pub fn is_certificate_trusted(certificate: &[u8], trust_dir: &Path) -> Result<bool> {
+    let leaf_der = certificate_der(certificate)?;
+    let (_, leaf) = X509Certificate::from_der(&leaf_der)
+        .map_err(|error| anyhow::anyhow!("证书 DER 解析失败: {error}"))?;
+    let leaf_fingerprint = inspect(&leaf_der)?.sha256_fingerprint;
+
+    for path in trust_dir_files(trust_dir) {
+        let Ok(candidate_der) = der_bytes(&path) else {
+            continue;
+        };
+        let Ok(candidate_info) = inspect(&candidate_der) else {
+            continue;
+        };
+        if candidate_info.sha256_fingerprint == leaf_fingerprint {
+            return Ok(true);
+        }
+        let Ok((_, candidate)) = X509Certificate::from_der(&candidate_der) else {
+            continue;
+        };
+        if candidate.is_ca()
+            && leaf.issuer() == candidate.subject()
+            && leaf
+                .verify_signature(Some(&candidate.tbs_certificate.subject_pki))
+                .is_ok()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// 目录中的证书文件数；目录不存在返回 0。
@@ -253,6 +293,16 @@ fn inspect_file_der(path: &Path) -> Result<CertificateInfo> {
     inspect(&der).with_context(|| format!("解析证书失败: {}", path.display()))
 }
 
+fn certificate_der(bytes: &[u8]) -> Result<Vec<u8>> {
+    ensure!(!bytes.is_empty(), "证书为空");
+    if bytes.starts_with(b"-----BEGIN") {
+        let (_, pem) = parse_x509_pem(bytes)
+            .map_err(|error| anyhow::anyhow!("证书 PEM 解析失败: {error:?}"))?;
+        return Ok(pem.contents);
+    }
+    Ok(bytes.to_vec())
+}
+
 fn der_bytes(path: &Path) -> Result<Vec<u8>> {
     let bytes = fs::read(path).with_context(|| format!("读取证书失败: {}", path.display()))?;
     ensure!(!bytes.is_empty(), "证书文件为空: {}", path.display());
@@ -271,7 +321,9 @@ fn der_bytes(path: &Path) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::security::{CertificateSpec, GeneratedCertificate, generate_self_signed};
+    use crate::security::{
+        CertificateSpec, GeneratedCertificate, create_local_ca, generate_self_signed, issue_leaf,
+    };
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -312,6 +364,36 @@ mod tests {
         );
         let parsed = entries.iter().find(|entry| entry.info.is_some()).unwrap();
         assert_eq!(parsed.display_name(), "client");
+
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn trust_check_accepts_ca_signed_and_directly_trusted_leaf() {
+        if std::process::Command::new("openssl")
+            .arg("version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let directory = temp_dir("trust-check");
+        let pki = directory.join("pki");
+        let trust = directory.join("trust");
+        fs::create_dir_all(&trust).unwrap();
+        let ca = create_local_ca(&pki, "Trust Test CA", "DTSP", "CN", 365).unwrap();
+        let leaf = issue_leaf(&ca, &CertificateSpec::for_client("urn:test:leaf")).unwrap();
+        fs::copy(&ca.certificate_path, trust.join("ca.der")).unwrap();
+        assert!(is_certificate_trusted(&leaf.certificate_der, &trust).unwrap());
+
+        let other = generated("other");
+        assert!(!is_certificate_trusted(&other.certificate_der, &trust).unwrap());
+
+        let direct = directory.join("direct");
+        fs::create_dir_all(&direct).unwrap();
+        fs::write(direct.join("leaf.der"), &other.certificate_der).unwrap();
+        assert!(is_certificate_trusted(&other.certificate_der, &direct).unwrap());
+        assert!(!is_certificate_trusted(&leaf.certificate_der, &direct).unwrap());
 
         let _ = fs::remove_dir_all(directory);
     }

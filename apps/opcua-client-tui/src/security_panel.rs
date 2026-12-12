@@ -8,9 +8,10 @@ use anyhow::Context;
 use comm_config::{CertificateGroupPathUpdate, SecurityPathUpdate, set_security_paths_full};
 use comm_opcua::security::{
     CertificateInfo, CertificateSpec, SecuritySettings, TrustMode, count_certificate_files,
-    format_unix_utc_date, generate_csr, generate_self_signed, inspect, inspect_file, issue_leaf,
-    load_local_ca, sign_csr, trust_certificate, validate_application_uri, validate_endpoint_host,
-    validate_key_pair, validate_time, write_generated,
+    format_unix_utc_date, generate_csr, generate_self_signed, inspect, inspect_file,
+    is_certificate_trusted, issue_leaf, load_local_ca, sign_csr, trust_certificate,
+    validate_application_uri, validate_endpoint_host, validate_key_pair, validate_time,
+    write_generated,
 };
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
@@ -158,13 +159,27 @@ impl ClientSecurityPanel {
             Ok(der) => match inspect(&der) {
                 Ok(info) => {
                     let host_check = validate_endpoint_host(&info, &self.endpoint);
+                    let trust = match self.security.trust_list.as_deref() {
+                        None => "信任目录未配置".to_owned(),
+                        Some(dir) => match is_certificate_trusted(&der, dir) {
+                            Ok(true) => "信任=已受信".to_owned(),
+                            Ok(false) => "信任=未受信（目录无匹配 CA）".to_owned(),
+                            Err(error) => format!("信任检查失败: {error:#}"),
+                        },
+                    };
+                    let validity = match validate_time(&info) {
+                        Ok(()) => format!("到期={}", format_unix_utc_date(info.not_after_unix)),
+                        Err(error) => format!("有效期异常: {error:#}"),
+                    };
                     let mut summary = format!(
-                        "服务端证书 CN={} 签发={} 自签名={} URI={} SHA256={}",
+                        "服务端证书 CN={} 签发={} 自签名={} URI={} SHA256={}；{}；{}",
                         info.subject_common_name.as_deref().unwrap_or("<无>"),
                         info.issuer_common_name.as_deref().unwrap_or("<无>"),
                         info.self_signed,
                         info.application_uris.join(","),
-                        info.sha256_fingerprint
+                        info.sha256_fingerprint,
+                        trust,
+                        validity
                     );
                     if let Err(error) = host_check {
                         summary.push_str(&format!("；SAN 警告: {error}"));
@@ -1248,6 +1263,7 @@ private_key = "pki/beta.key"
             .expect("生成测试服务端证书失败");
         panel.set_server_certificate(Ok(generated.certificate_der.clone()));
         assert!(panel.status.contains("服务端证书"));
+        assert!(panel.status.contains("信任=未受信"), "{}", panel.status);
         panel.handle_key(key(KeyCode::Char('u')));
         panel.handle_key(key(KeyCode::Char('y')));
 
@@ -1257,6 +1273,8 @@ private_key = "pki/beta.key"
             "{}",
             panel.status
         );
+        panel.set_server_certificate(Ok(generated.certificate_der));
+        assert!(panel.status.contains("信任=已受信"), "{}", panel.status);
         let _ = fs::remove_dir_all(directory);
     }
 
