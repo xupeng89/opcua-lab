@@ -6,9 +6,9 @@
 use comm_config::{SecurityPathUpdate, set_security_paths_full};
 use comm_opcua::security::{
     CertificateInfo, CertificateSpec, RejectedCertificate, SecuritySettings, TrustMode,
-    default_rejected_dir, format_unix_utc_date, import_signed_certificate, inspect_file,
-    list_rejected_certificates, load_local_ca, plan_server_rotation, rotate_server_leaf, sign_csr,
-    suggested_trust_mode, trust_certificate,
+    TrustedCertificate, default_rejected_dir, format_unix_utc_date, import_signed_certificate,
+    inspect_file, list_rejected_certificates, list_trusted_certificates, load_local_ca,
+    plan_server_rotation, rotate_server_leaf, sign_csr, suggested_trust_mode, trust_certificate,
 };
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
@@ -70,6 +70,7 @@ pub struct SecurityPanel {
     application_uri: String,
     security: SecuritySettings,
     current: Option<CertificateInfo>,
+    trusts: Vec<TrustedCertificate>,
     rejected: Vec<RejectedCertificate>,
     selected: usize,
     status: String,
@@ -96,6 +97,7 @@ impl SecurityPanel {
             application_uri: application_uri.to_owned(),
             security: security.clone(),
             current: None,
+            trusts: Vec::new(),
             rejected: Vec::new(),
             selected: 0,
             status: "按 S 打开安全页".into(),
@@ -115,6 +117,12 @@ impl SecurityPanel {
             .certificate
             .as_deref()
             .and_then(|path| inspect_file(path).ok());
+        self.trusts = self
+            .security
+            .trust_list
+            .as_deref()
+            .map(list_trusted_certificates)
+            .unwrap_or_default();
         let Some(dir) = self.security.rejected_dir.as_deref() else {
             self.rejected.clear();
             self.status = "未配置 rejected_dir，按 c 写回默认路径".into();
@@ -681,6 +689,23 @@ impl SecurityPanel {
             .as_ref()
             .map(|path| path.display().to_string())
             .unwrap_or_else(|| "<未配置>".into());
+        let trust_summary = if self.trusts.is_empty() {
+            "空".to_owned()
+        } else {
+            let valid = self
+                .trusts
+                .iter()
+                .filter_map(|trusted| trusted.info.as_ref())
+                .collect::<Vec<_>>();
+            match valid.iter().min_by_key(|info| info.not_after_unix) {
+                Some(info) => format!(
+                    "{} 张，最近到期 {}",
+                    valid.len(),
+                    format_unix_utc_date(info.not_after_unix)
+                ),
+                None => format!("{} 张，均无法解析", self.trusts.len()),
+            }
+        };
         let certificate_summary = self
             .current
             .as_ref()
@@ -718,7 +743,7 @@ impl SecurityPanel {
                 },
             )),
             Line::from(format!(
-                "信任目录: {trust} | rejected: {rejected_dir} ({})",
+                "信任目录: {trust}（{trust_summary}） | rejected: {rejected_dir} ({})",
                 self.rejected.len()
             )),
         ])
@@ -854,6 +879,38 @@ mod tests {
         assert!(panel.handle_key(key(KeyCode::Esc)));
         assert!(!panel.open);
         assert!(!panel.handle_key(key(KeyCode::Char('r'))));
+    }
+
+    #[test]
+    fn refresh_reads_trust_certificate_summary() {
+        let directory = temp_dir("trust-summary");
+        let trust = directory.join("trust");
+        std::fs::create_dir_all(&trust).unwrap();
+        let spec = CertificateSpec::for_client("urn:test:trusted");
+        let generated = generate_self_signed(&spec).unwrap();
+        std::fs::write(trust.join("trusted.der"), generated.certificate_der).unwrap();
+        let security = SecuritySettings {
+            trust_list: Some(trust),
+            ..SecuritySettings::default()
+        };
+        let panel = SecurityPanel::new(
+            Path::new("config/server.toml"),
+            "server-a",
+            "opc.tcp://127.0.0.1:4840",
+            "urn:test:server",
+            &security,
+        );
+        assert_eq!(panel.trusts.len(), 1);
+        assert_eq!(
+            panel.trusts[0]
+                .info
+                .as_ref()
+                .unwrap()
+                .subject_common_name
+                .as_deref(),
+            Some("trusted")
+        );
+        let _ = std::fs::remove_dir_all(directory);
     }
 
     #[test]
