@@ -59,10 +59,12 @@ impl MethodArgType {
             (self, point),
             (Self::Boolean, PointDataType::Boolean)
                 | (Self::Int32, PointDataType::Int32)
+                | (Self::Int32, PointDataType::Enum)
                 | (Self::UInt32, PointDataType::Int64)
                 | (Self::Int64, PointDataType::Int64)
                 | (Self::Double, PointDataType::Double)
                 | (Self::String, PointDataType::String)
+                | (Self::String, PointDataType::Enum)
         )
     }
 
@@ -72,6 +74,7 @@ impl MethodArgType {
             (point, self),
             (PointDataType::Boolean, Self::Boolean)
                 | (PointDataType::Int32, Self::Int32)
+                | (PointDataType::Enum, Self::Int32)
                 | (PointDataType::Int64, Self::UInt32)
                 | (PointDataType::Int64, Self::Int64)
                 | (PointDataType::Double, Self::Double)
@@ -210,13 +213,6 @@ pub fn validate_methods(config: &PointsConfig) -> anyhow::Result<()> {
         };
         // 目标点位与方法 ns 的一致性由端点校验负责（未暴露时跳过）。
 
-        if target.data_type == PointDataType::Enum {
-            anyhow::bail!(
-                "方法 {} 的目标点位 {} 是枚举类型，v1 不支持 Methods 写枚举",
-                method.id,
-                method.target
-            );
-        }
         if !matches!(
             target.data_type,
             PointDataType::Boolean
@@ -224,9 +220,10 @@ pub fn validate_methods(config: &PointsConfig) -> anyhow::Result<()> {
                 | PointDataType::Int64
                 | PointDataType::Double
                 | PointDataType::String
+                | PointDataType::Enum
         ) {
             anyhow::bail!(
-                "方法 {} 的目标点位 {} 必须是标量（Boolean/Int32/Int64/Double/String）",
+                "方法 {} 的目标点位 {} 必须是标量（Boolean/Int32/Int64/Double/String/Enum）",
                 method.id,
                 method.target
             );
@@ -277,7 +274,7 @@ pub fn validate_methods(config: &PointsConfig) -> anyhow::Result<()> {
         }
 
         if let Some(value) = &method.value {
-            validate_fixed_value(method, target, value)?;
+            validate_fixed_value(method, target, value, config)?;
         }
 
         if let Some(arg) = method.output_arg()
@@ -301,7 +298,28 @@ fn validate_fixed_value(
     method: &MethodConfig,
     target: &PointConfig,
     value: &toml::Value,
+    config: &PointsConfig,
 ) -> anyhow::Result<()> {
+    if target.data_type == PointDataType::Enum {
+        let Some(enum_name) = target.enum_type.as_deref() else {
+            anyhow::bail!(
+                "{}: 目标点位 {} 缺少 enum_type，无法校验 value",
+                method.id,
+                method.target
+            );
+        };
+        let Some(enum_config) = config.enums.iter().find(|item| item.id == enum_name) else {
+            anyhow::bail!(
+                "{}: 目标点位 {} 引用了不存在的枚举类型 {enum_name}",
+                method.id,
+                method.target
+            );
+        };
+        enum_config
+            .resolve_value(value)
+            .map_err(|message| anyhow::anyhow!("{}: {message}", method.id))?;
+        return Ok(());
+    }
     let valid = match target.data_type {
         PointDataType::Boolean => value.as_bool().is_some(),
         PointDataType::Int32 => value
@@ -394,6 +412,152 @@ idempotent = true
         validate_points(&config).expect("固定值方法应通过校验");
         let method = &config.methods[0];
         assert_eq!(method.browse_name(), "ResetCounter");
+    }
+
+    fn enum_points(methods: &str) -> PointsConfig {
+        let text = format!(
+            r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+[[enums]]
+id = "ProcessMode"
+display_name = "过程模式"
+variants = [
+  {{ name = "Idle", value = 0 }},
+  {{ name = "Running", value = 10, display_name = "运行" }},
+]
+
+[[points]]
+id = "Mode"
+parent = "Process"
+browse_name = "Mode"
+display_name = "模式"
+data_type = "enum"
+enum_type = "ProcessMode"
+initial_value = "Idle"
+access = "read_write"
+{methods}"#
+        );
+        toml::from_str(&text).expect("解析枚举点位配置失败")
+    }
+
+    #[test]
+    fn enum_method_accepts_variant_or_number_arguments() {
+        let fixed_name = enum_points(
+            r#"
+[[methods]]
+id = "SetModeFixed"
+display_name = "Set Mode Fixed"
+parent = "Process"
+role = "operator"
+target = "Mode"
+value = "Running"
+output_args = [{ name = "Current", type = "int32" }]
+"#,
+        );
+        validate_points(&fixed_name).expect("固定值写枚举应按变体名校验");
+
+        let fixed_number = enum_points(
+            r#"
+[[methods]]
+id = "SetModeNumber"
+display_name = "Set Mode Number"
+parent = "Process"
+role = "operator"
+target = "Mode"
+value = 10
+"#,
+        );
+        validate_points(&fixed_number).expect("固定值写枚举应按枚举值校验");
+
+        let by_int = enum_points(
+            r#"
+[[methods]]
+id = "SetModeInt"
+display_name = "Set Mode Int"
+parent = "Process"
+role = "operator"
+target = "Mode"
+input_args = [{ name = "Mode", type = "int32" }]
+output_args = [{ name = "Current", type = "int32" }]
+"#,
+        );
+        validate_points(&by_int).expect("Int32 参数应可写入枚举点位");
+
+        let by_label = enum_points(
+            r#"
+[[methods]]
+id = "SetModeLabel"
+display_name = "Set Mode Label"
+parent = "Process"
+role = "operator"
+target = "Mode"
+input_args = [{ name = "Mode", type = "string" }]
+"#,
+        );
+        validate_points(&by_label).expect("String 标签参数应可写入枚举点位");
+    }
+
+    #[test]
+    fn enum_method_rejects_invalid_value_and_arguments() {
+        let bad_fixed = enum_points(
+            r#"
+[[methods]]
+id = "SetModeFixed"
+display_name = "Set Mode Fixed"
+parent = "Process"
+role = "operator"
+target = "Mode"
+value = "Nope"
+"#,
+        );
+        let error = validate_points(&bad_fixed).expect_err("未知变体名应报错");
+        assert!(error.to_string().contains("枚举"), "{error}");
+
+        let bad_number = enum_points(
+            r#"
+[[methods]]
+id = "SetModeNumber"
+display_name = "Set Mode Number"
+parent = "Process"
+role = "operator"
+target = "Mode"
+value = 5
+"#,
+        );
+        let error = validate_points(&bad_number).expect_err("未定义枚举值应报错");
+        assert!(error.to_string().contains("没有值为 5 的变体"), "{error}");
+
+        let double_input = enum_points(
+            r#"
+[[methods]]
+id = "SetModeDouble"
+display_name = "Set Mode Double"
+parent = "Process"
+role = "operator"
+target = "Mode"
+input_args = [{ name = "Mode", type = "double" }]
+"#,
+        );
+        let error = validate_points(&double_input).expect_err("Double 参数不能写枚举");
+        assert!(error.to_string().contains("无法写入"), "{error}");
+
+        let string_output = enum_points(
+            r#"
+[[methods]]
+id = "SetModeOutputString"
+display_name = "Set Mode Output"
+parent = "Process"
+role = "operator"
+target = "Mode"
+input_args = [{ name = "Mode", type = "int32" }]
+output_args = [{ name = "Current", type = "string" }]
+"#,
+        );
+        let error = validate_points(&string_output).expect_err("String 输出不能返回枚举");
+        assert!(error.to_string().contains("无法返回"), "{error}");
     }
 
     #[test]

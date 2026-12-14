@@ -403,3 +403,179 @@ idempotent = true
 
     Ok(())
 }
+
+const ENUM_POINTS: &str = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "DTSP Process"
+
+[[enums]]
+id = "ProcessMode"
+display_name = "过程模式"
+variants = [
+  { name = "Idle", value = 0 },
+  { name = "Running", value = 10, display_name = "运行" },
+]
+
+[[points]]
+id = "Mode"
+parent = "Process"
+browse_name = "Mode"
+display_name = "模式"
+data_type = "enum"
+enum_type = "ProcessMode"
+initial_value = "Idle"
+access = "read_write"
+
+[[methods]]
+id = "SetModeFixed"
+display_name = "Set Mode Fixed"
+parent = "Process"
+role = "operator"
+target = "Mode"
+value = "Running"
+output_args = [{ name = "Current", type = "int32" }]
+
+[[methods]]
+id = "SetModeLabel"
+display_name = "Set Mode Label"
+parent = "Process"
+role = "operator"
+target = "Mode"
+input_args = [{ name = "Mode", type = "string" }]
+output_args = [{ name = "Current", type = "int32" }]
+
+[[methods]]
+id = "SetModeInt"
+display_name = "Set Mode Int"
+parent = "Process"
+role = "operator"
+target = "Mode"
+input_args = [{ name = "Mode", type = "int32" }]
+"#;
+
+/// 枚举目标点位：固定值按变体名解析，String 参数按名称/展示名解析，
+/// Int32 参数按定义中的枚举值校验。
+#[tokio::test]
+async fn methods_write_enum_target_by_value_or_label() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let (config, settings) =
+        prepare_secure_config(port, &[("operator", "secret", "operator")], ENUM_POINTS)?;
+    let (child, _logs) = spawn_capture(config.dir())?;
+    let _server = TestServer {
+        child,
+        _config: config,
+    };
+    let client = wait_connectable(&endpoint, &settings[0]).await?;
+    let ns = resolve_namespace(&client, NAMESPACE_URI).await?;
+    let process = ua::NodeId::string(ns, "Process");
+    let mode = ua::NodeId::string(ns, "Mode");
+
+    // 1) 固定值按变体名校验：Running = 10。
+    let outputs = call_method(
+        &client,
+        &process,
+        &ua::NodeId::string(ns, "SetModeFixed"),
+        &[],
+        CALL_TIMEOUT,
+    )
+    .await
+    .context("SetModeFixed 调用失败")?;
+    assert_eq!(
+        outputs[0]
+            .to_scalar::<ua::Int32>()
+            .map(|value| value.value()),
+        Some(10)
+    );
+    let value = client.read_value(&mode).await?;
+    assert_eq!(
+        value
+            .value()
+            .and_then(|variant| variant.to_scalar::<ua::Int32>())
+            .map(|value| value.value()),
+        Some(10)
+    );
+
+    // 2) String 参数按名称（大小写不敏感）解析。
+    let set_label = ua::NodeId::string(ns, "SetModeLabel");
+    let outputs = call_method(
+        &client,
+        &process,
+        &set_label,
+        &[ua::Variant::scalar(ua::String::new("idle")?)],
+        CALL_TIMEOUT,
+    )
+    .await
+    .context("SetModeLabel(Idle) 调用失败")?;
+    assert_eq!(
+        outputs[0]
+            .to_scalar::<ua::Int32>()
+            .map(|value| value.value()),
+        Some(0)
+    );
+
+    // 3) String 参数也可用 display_name。
+    let outputs = call_method(
+        &client,
+        &process,
+        &set_label,
+        &[ua::Variant::scalar(ua::String::new("运行")?)],
+        CALL_TIMEOUT,
+    )
+    .await
+    .context("SetModeLabel(运行) 调用失败")?;
+    assert_eq!(
+        outputs[0]
+            .to_scalar::<ua::Int32>()
+            .map(|value| value.value()),
+        Some(10)
+    );
+
+    // 4) Int32 参数按定义中的枚举值校验。
+    let set_int = ua::NodeId::string(ns, "SetModeInt");
+    call_method(
+        &client,
+        &process,
+        &set_int,
+        &[ua::Variant::scalar(ua::Int32::new(0))],
+        CALL_TIMEOUT,
+    )
+    .await
+    .context("SetModeInt(0) 调用失败")?;
+    let rejected = call_method(
+        &client,
+        &process,
+        &set_int,
+        &[ua::Variant::scalar(ua::Int32::new(5))],
+        CALL_TIMEOUT,
+    )
+    .await
+    .expect_err("未定义的枚举值应被拒绝");
+    assert_eq!(rejected.failure(), MethodCallFailure::OutOfRange);
+
+    // 5) 未知标签返回 BadInvalidArgument，值保持 0。
+    let rejected = call_method(
+        &client,
+        &process,
+        &set_label,
+        &[ua::Variant::scalar(ua::String::new("bogus")?)],
+        CALL_TIMEOUT,
+    )
+    .await
+    .expect_err("未知枚举标签应被拒绝");
+    assert_eq!(
+        rejected.status_code(),
+        Some(ua::StatusCode::BADINVALIDARGUMENT)
+    );
+    let value = client.read_value(&mode).await?;
+    assert_eq!(
+        value
+            .value()
+            .and_then(|variant| variant.to_scalar::<ua::Int32>())
+            .map(|value| value.value()),
+        Some(0)
+    );
+
+    Ok(())
+}

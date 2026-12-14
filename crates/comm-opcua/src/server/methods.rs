@@ -13,7 +13,8 @@ use crate::authorization::{
 use crate::common::conversion::variant_to_string;
 use anyhow::{Context, Result};
 use comm_config::{
-    MethodArgConfig, MethodArgType, MethodConfig, PointConfig, PointDataType, PointsConfig,
+    EnumConfig, MethodArgConfig, MethodArgType, MethodConfig, PointConfig, PointDataType,
+    PointsConfig,
 };
 use comm_core::{PointStore, PointValue};
 use open62541::{
@@ -98,10 +99,15 @@ pub(crate) fn register_methods(
             .with_context(|| format!("构建方法 {} 输入参数失败", method.id))?;
         let output_arguments = build_arguments(&method.output_args)
             .with_context(|| format!("构建方法 {} 输出参数失败", method.id))?;
+        let enum_choices = if target.data_type == PointDataType::Enum {
+            Some(enum_choices(target, &points.enums)?)
+        } else {
+            None
+        };
         let fixed_value = method
             .value
             .as_ref()
-            .map(|_| fixed_point_value(method, target))
+            .map(|_| fixed_point_value(method, target, &points.enums))
             .transpose()?;
 
         let display_name = ua::LocalizedText::new("zh-CN", &method.display_name)?;
@@ -129,6 +135,7 @@ pub(crate) fn register_methods(
                     output_arg: method.output_arg().cloned(),
                     store: point_store.clone(),
                     history: Arc::clone(history),
+                    enum_choices,
                 },
             )
             .with_context(|| format!("注册方法 {} 失败", method.id))?;
@@ -184,7 +191,51 @@ fn build_arguments(args: &[MethodArgConfig]) -> Result<ua::Array<ua::Argument>> 
     Ok(ua::Array::from_slice(&arguments))
 }
 
-fn fixed_point_value(method: &MethodConfig, target: &PointConfig) -> Result<PointValue> {
+/// 枚举点位在 Methods 侧的可选值：数值 + 名称 + 展示名。
+#[derive(Clone)]
+struct EnumChoice {
+    value: i32,
+    name: String,
+    display_name: String,
+}
+
+impl EnumChoice {
+    fn matches(&self, text: &str) -> bool {
+        self.name == text
+            || self.name.eq_ignore_ascii_case(text)
+            || self.display_name == text
+            || self.display_name.eq_ignore_ascii_case(text)
+    }
+}
+
+fn enum_choices(target: &PointConfig, enums: &[EnumConfig]) -> Result<Vec<EnumChoice>> {
+    let enum_name = target
+        .enum_type
+        .as_deref()
+        .with_context(|| format!("枚举点位 {} 缺少 enum_type", target.id))?;
+    let enum_config = enums
+        .iter()
+        .find(|item| item.id == enum_name)
+        .with_context(|| format!("找不到枚举类型 {enum_name}"))?;
+    Ok(enum_config
+        .variants
+        .iter()
+        .map(|variant| EnumChoice {
+            value: variant.value,
+            name: variant.name.clone(),
+            display_name: variant
+                .display_name
+                .clone()
+                .unwrap_or_else(|| variant.name.clone()),
+        })
+        .collect())
+}
+
+fn fixed_point_value(
+    method: &MethodConfig,
+    target: &PointConfig,
+    enums: &[EnumConfig],
+) -> Result<PointValue> {
     let value = method
         .value
         .as_ref()
@@ -220,6 +271,23 @@ fn fixed_point_value(method: &MethodConfig, target: &PointConfig) -> Result<Poin
             .as_str()
             .map(|text| PointValue::String(text.to_owned()))
             .with_context(|| format!("{}: value 必须是 String", method.id))?,
+        PointDataType::Enum => {
+            let enum_name = target
+                .enum_type
+                .as_deref()
+                .with_context(|| format!("枚举点位 {} 缺少 enum_type", target.id))?;
+            let enum_config = enums
+                .iter()
+                .find(|item| item.id == enum_name)
+                .with_context(|| format!("找不到枚举类型 {enum_name}"))?;
+            let resolved = enum_config
+                .resolve_value(value)
+                .map_err(anyhow::Error::msg)
+                .with_context(|| {
+                    format!("{}: value 不是枚举 {} 的合法取值", method.id, enum_name)
+                })?;
+            PointValue::Int32(resolved)
+        }
         other => anyhow::bail!(
             "{}: 目标点位类型 {:?} 不支持 Methods 写入",
             method.id,
@@ -241,6 +309,8 @@ struct PointWriteMethod {
     output_arg: Option<MethodArgConfig>,
     store: PointStore,
     history: Arc<HistoryStore>,
+    /// 枚举目标点位的可选值；非枚举目标为 `None`。
+    enum_choices: Option<Vec<EnumChoice>>,
 }
 
 impl MethodCallback for PointWriteMethod {
@@ -272,7 +342,8 @@ impl MethodCallback for PointWriteMethod {
                         "argument-missing",
                     );
                 };
-                match input_point_value(arg, input, self.target_type) {
+                match input_point_value(arg, input, self.target_type, self.enum_choices.as_deref())
+                {
                     Ok(value) => value,
                     Err(status) => {
                         return self.reject(access.as_ref(), &args, status, "input-argument");
@@ -385,16 +456,26 @@ fn input_point_value(
     arg: &MethodArgConfig,
     variant: &ua::Variant,
     target_type: PointDataType,
+    enum_choices: Option<&[EnumChoice]>,
 ) -> Result<PointValue, ua::StatusCode> {
     match arg.data_type {
         MethodArgType::Boolean => variant
             .to_scalar::<ua::Boolean>()
             .map(|value| PointValue::Boolean(value.value()))
             .ok_or(ua::StatusCode::BADTYPEMISMATCH),
-        MethodArgType::Int32 => variant
-            .to_scalar::<ua::Int32>()
-            .map(|value| PointValue::Int32(value.value()))
-            .ok_or(ua::StatusCode::BADTYPEMISMATCH),
+        MethodArgType::Int32 => {
+            let value = variant
+                .to_scalar::<ua::Int32>()
+                .map(|value| value.value())
+                .ok_or(ua::StatusCode::BADTYPEMISMATCH)?;
+            if target_type == PointDataType::Enum
+                && !enum_choices
+                    .is_some_and(|choices| choices.iter().any(|entry| entry.value == value))
+            {
+                return Err(ua::StatusCode::BADOUTOFRANGE);
+            }
+            Ok(PointValue::Int32(value))
+        }
         MethodArgType::UInt32 => {
             let value = variant
                 .to_scalar::<ua::UInt32>()
@@ -420,14 +501,23 @@ fn input_point_value(
                 Err(ua::StatusCode::BADOUTOFRANGE)
             }
         }
-        MethodArgType::String => variant
-            .to_scalar::<ua::String>()
-            .and_then(|value| {
-                value
-                    .as_str()
-                    .map(|text| PointValue::String(text.to_owned()))
-            })
-            .ok_or(ua::StatusCode::BADTYPEMISMATCH),
+        MethodArgType::String => {
+            let text = variant
+                .to_scalar::<ua::String>()
+                .and_then(|value| value.as_str().map(str::to_owned))
+                .ok_or(ua::StatusCode::BADTYPEMISMATCH)?;
+            if target_type == PointDataType::Enum {
+                // String 参数写枚举：接受变体名称或 display_name（大小写不敏感）。
+                let choices = enum_choices.ok_or(ua::StatusCode::BADTYPEMISMATCH)?;
+                let value = choices
+                    .iter()
+                    .find(|entry| entry.matches(&text))
+                    .map(|entry| entry.value)
+                    .ok_or(ua::StatusCode::BADINVALIDARGUMENT)?;
+                return Ok(PointValue::Int32(value));
+            }
+            Ok(PointValue::String(text))
+        }
     }
 }
 

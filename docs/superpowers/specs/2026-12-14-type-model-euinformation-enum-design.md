@@ -89,7 +89,7 @@
 
 - 枚举除了 `EnumStrings`，还通过 open62541 1.4 的 `UA_Server_addDataTypeFromDescription(EnumDescription)` 注册自定义 `UA_DataType`（`typeKind = ENUM`）：客户端写入的 Int32 由 open62541 自动调整成枚举类型，`DataTypeDefinition` 属性可读；回调数据源读值时以该自定义类型编码 Int32（`CustomDataType::int32_variant`），写入解析同时接受枚举类型与内置 Int32（`Variant::to_enum_i32`）。
 - 枚举同时写 `EnumValues`（`EnumValueType[]`，显式 `value`，支持任意 int32 取值）；`EnumStrings` 只在取值恰为 `0..n-1` 连续时写，供只认下标的老客户端。因此取值不再要求连续。
-- 枚举点位不支持作为 `[[methods]]` 写入目标与 Modbus 绑定（校验直接拒绝）。
+- 枚举点位可作为 `[[methods]]` 写入目标：固定值按枚举定义解析，`Int32` 参数校验枚举值、`String` 参数按变体名/展示名解析，输出参数仅 `Int32`；仍不支持 Modbus 绑定。
 - 客户端 `read_point_metadata` 新增 `enum_values`（`(value, label)`，优先 `EnumValues` 回退 `EnumStrings`），`write_typed_value` 支持枚举标签/定义中的整数，TUI 显示 `标签 (值)`。
 
 ## 限制与后续
