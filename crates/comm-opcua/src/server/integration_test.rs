@@ -20,7 +20,8 @@ use comm_core::{PointQuality, PointStore, PointValue, WriteBackQueue};
 use open62541::{AsyncClient, ua};
 use open62541_sys::{
     UA_NS0ID_ANALOGITEMTYPE, UA_NS0ID_BASEDATAVARIABLETYPE, UA_NS0ID_BASEOBJECTTYPE,
-    UA_NS0ID_EUINFORMATION, UA_NS0ID_FOLDERTYPE, UA_NS0ID_HASPROPERTY, UA_NS0ID_HASTYPEDEFINITION,
+    UA_NS0ID_DOUBLE, UA_NS0ID_EUINFORMATION, UA_NS0ID_FOLDERTYPE, UA_NS0ID_HASPROPERTY,
+    UA_NS0ID_HASTYPEDEFINITION,
 };
 use std::{
     collections::HashSet,
@@ -1822,5 +1823,139 @@ async fn multi_namespace_subscription_and_write_round_trip() {
     );
 
     client.disconnect().await;
+    server.shutdown();
+}
+
+const TYPE_POINTS_TOML: &str = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+[[objects]]
+id = "Tank1"
+parent = "Process"
+browse_name = "Tank1"
+display_name = "1 号罐"
+type_definition = "TankType"
+
+[[object_types]]
+id = "TankType"
+display_name = "储罐类型"
+description = "带液位与温度的储罐"
+super_type = "i=58"
+
+[[variable_types]]
+id = "TemperatureType"
+display_name = "温度类型"
+super_type = "i=63"
+data_type = "double"
+
+[[points]]
+id = "Temperature"
+parent = "Process"
+browse_name = "Temperature"
+display_name = "温度"
+data_type = "double"
+initial_value = 25.0
+access = "read_only"
+type_definition = "TemperatureType"
+"#;
+
+/// 配置级 ObjectType / VariableType：创建 HasSubtype 子类型节点，并可被对象/点位引用。
+#[tokio::test]
+async fn configured_type_definitions_are_registered_and_referenced() {
+    let store = PointStore::new(64);
+    let points: PointsConfig = toml::from_str(TYPE_POINTS_TOML).expect("类型点位配置解析失败");
+    apply_points_store(&store, &points).expect("初始化 PointStore 失败");
+
+    let server = start_server_with(&store, TYPE_POINTS_TOML);
+    let client = wait_connectable(&server.endpoint()).await;
+    let ns = resolve_namespace(&client, NAMESPACE_URI)
+        .await
+        .expect("解析命名空间失败");
+
+    // ObjectType 节点：NodeClass = ObjectType，DisplayName/Description 取配置。
+    let object_type = ua::NodeId::string(ns, "TankType");
+    let node_class = client
+        .read_attribute(&object_type, ua::AttributeId::NODECLASS_T)
+        .await
+        .expect("读取 ObjectType NodeClass 失败");
+    assert_eq!(
+        node_class.value().and_then(|variant| variant.to_enum_i32()),
+        Some(ua::NodeClass::OBJECTTYPE_U32 as i32)
+    );
+    let display = client
+        .read_attribute(&object_type, ua::AttributeId::DISPLAYNAME_T)
+        .await
+        .expect("读取 ObjectType DisplayName 失败");
+    assert_eq!(
+        display
+            .value()
+            .and_then(|variant| variant.to_scalar::<ua::LocalizedText>())
+            .and_then(|text| text.text().as_str().map(str::to_owned)),
+        Some("储罐类型".to_owned())
+    );
+
+    // VariableType 节点：NodeClass = VariableType，DataType = Double，ValueRank = -1。
+    let variable_type = ua::NodeId::string(ns, "TemperatureType");
+    let node_class = client
+        .read_attribute(&variable_type, ua::AttributeId::NODECLASS_T)
+        .await
+        .expect("读取 VariableType NodeClass 失败");
+    assert_eq!(
+        node_class.value().and_then(|variant| variant.to_enum_i32()),
+        Some(ua::NodeClass::VARIABLETYPE_U32 as i32)
+    );
+    assert_eq!(
+        read_data_type(&client, &variable_type)
+            .await
+            .expect("读取 VariableType DataType 失败"),
+        ua::NodeId::ns0(UA_NS0ID_DOUBLE)
+    );
+    let rank = client
+        .read_attribute(&variable_type, ua::AttributeId::VALUERANK_T)
+        .await
+        .expect("读取 VariableType ValueRank 失败");
+    assert_eq!(
+        rank.value()
+            .and_then(|variant| variant.to_scalar::<ua::Int32>())
+            .map(|value| value.value()),
+        Some(-1)
+    );
+
+    // 对象与点位都引用到配置内的自定义类型。
+    let type_of = async |node_id: ua::NodeId| {
+        let browse = ua::BrowseDescription::default()
+            .with_node_id(&node_id)
+            .with_reference_type_id(&ua::NodeId::ns0(UA_NS0ID_HASTYPEDEFINITION));
+        let (references, _) = client.browse(&browse).await.expect("浏览类型定义失败");
+        references
+            .first()
+            .expect("节点必须有类型定义")
+            .node_id()
+            .node_id()
+            .clone()
+    };
+    assert_eq!(type_of(ua::NodeId::string(ns, "Tank1")).await, object_type);
+    assert_eq!(
+        type_of(ua::NodeId::string(ns, "Temperature")).await,
+        variable_type
+    );
+
+    // 引用自定义 VariableType 的点位仍可正常读写。
+    let temperature = ua::NodeId::string(ns, "Temperature");
+    let value = client
+        .read_value(&temperature)
+        .await
+        .expect("读取点位值失败");
+    assert_eq!(
+        value
+            .value()
+            .and_then(|variant| variant.to_scalar::<ua::Double>())
+            .map(|value| value.value()),
+        Some(25.0)
+    );
+
+    let _ = tokio::time::timeout(Duration::from_secs(5), client.disconnect()).await;
     server.shutdown();
 }

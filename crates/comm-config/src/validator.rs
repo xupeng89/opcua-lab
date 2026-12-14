@@ -135,6 +135,81 @@ fn validate_node_namespace(kind: &str, id: &str, namespace: Option<&str>) -> Res
     Ok(())
 }
 
+/// 校验字段是否是 UA NodeId 文本（如 `i=58`、`ns=1;i=1000`）。
+fn looks_like_node_id(text: &str) -> bool {
+    let text = text.trim();
+    if text.is_empty() || text.chars().any(char::is_whitespace) {
+        return false;
+    }
+    ["i=", "ns=", "s=", "g=", "b="]
+        .iter()
+        .any(|prefix| text.starts_with(prefix))
+}
+
+/// 类型定义（ObjectType / VariableType）通用字段校验。
+fn validate_type_definition_common(
+    kind: &str,
+    id: &str,
+    namespace: Option<&str>,
+    browse_name: &str,
+    display_name: &str,
+    description: Option<&str>,
+) -> Result<()> {
+    if id.trim().is_empty() {
+        bail!("{kind} ID 不能为空");
+    }
+    if display_name.trim().is_empty() {
+        bail!("{id}: {kind} display_name 不能为空");
+    }
+    if display_name.chars().count() > 100 {
+        bail!("{id}: {kind} display_name 超过 100 字符");
+    }
+    if browse_name.trim().is_empty() {
+        bail!("{id}: {kind} browse_name 不能为空白");
+    }
+    if let Some(description) = description {
+        let trimmed = description.trim();
+        if trimmed.is_empty() {
+            bail!("{id}: {kind} description 不能为空白");
+        }
+        if trimmed.chars().count() > 200 {
+            bail!("{id}: {kind} description 超过 200 字符");
+        }
+    }
+    validate_node_namespace(kind, id, namespace)
+}
+
+/// `super_type` 只接受 NodeId 文本（暂不支持指向配置内自定义类型）。
+fn validate_super_type(kind: &str, id: &str, super_type: &str) -> Result<()> {
+    if super_type.trim().is_empty() {
+        bail!("{id}: {kind} 的 super_type 不能为空白");
+    }
+    if !looks_like_node_id(super_type) {
+        bail!(
+            "{id}: {kind} 的 super_type 仅支持 NodeId 文本（如 i=58 / i=63），暂不支持指向配置内类型"
+        );
+    }
+    Ok(())
+}
+
+/// `type_definition` 要么是 NodeId 文本，要么引用已配置的类型 ID。
+fn validate_type_reference(
+    kind: &str,
+    owner_id: &str,
+    type_definition: &str,
+    known_ids: &HashSet<&str>,
+) -> Result<()> {
+    if type_definition.trim().is_empty() {
+        bail!("{owner_id}: {kind} 的 type_definition 不能为空白");
+    }
+    if looks_like_node_id(type_definition) || known_ids.contains(type_definition) {
+        return Ok(());
+    }
+    bail!(
+        "{owner_id}: {kind} 的 type_definition 引用了不存在的类型 {type_definition}（需为 NodeId 文本或已定义的类型 ID）"
+    )
+}
+
 pub fn validate_config(config: &AppConfig) -> Result<()> {
     if config.application.config_version != 1 {
         bail!("不支持的配置版本");
@@ -490,6 +565,58 @@ pub fn validate_points(config: &PointsConfig) -> Result<()> {
     let mut ids = HashSet::new();
     let mut object_ids = HashSet::new();
 
+    // 配置级类型定义：与对象/点位/方法/视图/枚举共用节点 ID 空间。
+    for object_type in &config.object_types {
+        validate_type_definition_common(
+            "ObjectType",
+            &object_type.id,
+            object_type.namespace.as_deref(),
+            object_type.browse_name(),
+            &object_type.display_name,
+            object_type.description.as_deref(),
+        )?;
+        if !ids.insert(object_type.id.as_str()) {
+            bail!("节点 ID 重复: {}", object_type.id);
+        }
+        if let Some(super_type) = object_type.super_type.as_deref() {
+            validate_super_type("ObjectType", &object_type.id, super_type)?;
+        }
+    }
+    for variable_type in &config.variable_types {
+        validate_type_definition_common(
+            "VariableType",
+            &variable_type.id,
+            variable_type.namespace.as_deref(),
+            variable_type.browse_name(),
+            &variable_type.display_name,
+            variable_type.description.as_deref(),
+        )?;
+        if !ids.insert(variable_type.id.as_str()) {
+            bail!("节点 ID 重复: {}", variable_type.id);
+        }
+        if let Some(super_type) = variable_type.super_type.as_deref() {
+            validate_super_type("VariableType", &variable_type.id, super_type)?;
+        }
+        if let Some(data_type) = variable_type.data_type
+            && matches!(data_type, PointDataType::Struct | PointDataType::Enum)
+        {
+            bail!(
+                "{}: VariableType 的 data_type 仅支持内置标量/数组类型",
+                variable_type.id
+            );
+        }
+    }
+    let object_type_ids: HashSet<&str> = config
+        .object_types
+        .iter()
+        .map(|item| item.id.as_str())
+        .collect();
+    let variable_type_ids: HashSet<&str> = config
+        .variable_types
+        .iter()
+        .map(|item| item.id.as_str())
+        .collect();
+
     // 枚举类型定义：与对象/点位/方法/视图共用节点 ID 空间。
     for enum_config in &config.enums {
         if enum_config.id.trim().is_empty() {
@@ -557,6 +684,10 @@ pub fn validate_points(config: &PointsConfig) -> Result<()> {
         }
 
         validate_node_namespace("Object", &object.id, object.namespace.as_deref())?;
+
+        if let Some(type_definition) = object.type_definition.as_deref() {
+            validate_type_reference("Object", &object.id, type_definition, &object_type_ids)?;
+        }
 
         if !ids.insert(object.id.as_str()) {
             bail!("节点 ID 重复: {}", object.id);
@@ -646,6 +777,10 @@ pub fn validate_points(config: &PointsConfig) -> Result<()> {
         }
 
         validate_node_namespace("Point", &point.id, point.namespace.as_deref())?;
+
+        if let Some(type_definition) = point.type_definition.as_deref() {
+            validate_type_reference("Point", &point.id, type_definition, &variable_type_ids)?;
+        }
 
         if !ids.insert(point.id.as_str()) {
             bail!("节点 ID 重复: {}", point.id);
@@ -753,11 +888,18 @@ fn validate_views(config: &PointsConfig) -> Result<()> {
         .iter()
         .map(|enum_config| enum_config.id.as_str())
         .collect();
+    let type_ids: HashSet<&str> = config
+        .object_types
+        .iter()
+        .map(|item| item.id.as_str())
+        .chain(config.variable_types.iter().map(|item| item.id.as_str()))
+        .collect();
     let mut used_ids: HashSet<&str> = object_ids
         .iter()
         .chain(point_ids.iter())
         .chain(method_ids.iter())
         .chain(enum_ids.iter())
+        .chain(type_ids.iter())
         .copied()
         .collect();
     let mut view_ids = HashSet::new();
@@ -1096,6 +1238,26 @@ pub fn validate_namespaces_for_endpoint(
             )
         })
         .collect();
+    let object_type_ns: std::collections::HashMap<&str, &str> = points
+        .object_types
+        .iter()
+        .map(|item| {
+            (
+                item.id.as_str(),
+                item.namespace.as_deref().unwrap_or(primary),
+            )
+        })
+        .collect();
+    let variable_type_ns: std::collections::HashMap<&str, &str> = points
+        .variable_types
+        .iter()
+        .map(|item| {
+            (
+                item.id.as_str(),
+                item.namespace.as_deref().unwrap_or(primary),
+            )
+        })
+        .collect();
 
     let mut warn_skipped = |kind: &str, id: &str, uri: &str, reason: &str| {
         warnings.push(format!(
@@ -1114,6 +1276,28 @@ pub fn validate_namespaces_for_endpoint(
             );
         }
     }
+    for item in &points.object_types {
+        let own = object_type_ns[item.id.as_str()];
+        if !exposed.contains(own) {
+            warn_skipped(
+                "ObjectType",
+                &item.id,
+                own,
+                "未在该端点 namespace_uris 中暴露",
+            );
+        }
+    }
+    for item in &points.variable_types {
+        let own = variable_type_ns[item.id.as_str()];
+        if !exposed.contains(own) {
+            warn_skipped(
+                "VariableType",
+                &item.id,
+                own,
+                "未在该端点 namespace_uris 中暴露",
+            );
+        }
+    }
 
     for object in &points.objects {
         let own = object_ns[object.id.as_str()];
@@ -1125,6 +1309,25 @@ pub fn validate_namespaces_for_endpoint(
                 "未在该端点 namespace_uris 中暴露",
             );
             continue;
+        }
+        if let Some(type_definition) = object.type_definition.as_deref()
+            && let Some(&type_ns) = object_type_ns.get(type_definition)
+        {
+            if !exposed.contains(type_ns) {
+                warn_skipped(
+                    "Object",
+                    &object.id,
+                    own,
+                    &format!("的类型 {type_definition} 的 namespace {type_ns} 未暴露"),
+                );
+                continue;
+            }
+            if own != type_ns {
+                bail!(
+                    "端点 {endpoint_id}: Object {} 的 namespace {own} 与类型 {type_definition} 的 namespace {type_ns} 不一致",
+                    object.id
+                );
+            }
         }
         let Some(parent) = object.parent.as_deref() else {
             continue;
@@ -1200,6 +1403,25 @@ pub fn validate_namespaces_for_endpoint(
             if own != enum_uri {
                 bail!(
                     "端点 {endpoint_id}: Point {} 的 namespace {own} 与枚举类型 {enum_type} 的 namespace {enum_uri} 不一致",
+                    point.id
+                );
+            }
+        }
+        if let Some(type_definition) = point.type_definition.as_deref()
+            && let Some(&type_ns) = variable_type_ns.get(type_definition)
+        {
+            if !exposed.contains(type_ns) {
+                warn_skipped(
+                    "Point",
+                    &point.id,
+                    own,
+                    &format!("的变量类型 {type_definition} 的 namespace {type_ns} 未暴露"),
+                );
+                continue;
+            }
+            if own != type_ns {
+                bail!(
+                    "端点 {endpoint_id}: Point {} 的 namespace {own} 与变量类型 {type_definition} 的 namespace {type_ns} 不一致",
                     point.id
                 );
             }
@@ -2374,6 +2596,105 @@ access = "read_write"
         )
         .expect_err("枚举与点位跨命名空间应报错");
         assert!(error.to_string().contains("枚举"), "{error}");
+    }
+
+    const TYPE_POINTS: &str = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+[[object_types]]
+id = "TankType"
+display_name = "储罐类型"
+description = "带液位与温度的储罐"
+super_type = "i=58"
+
+[[variable_types]]
+id = "TemperatureType"
+display_name = "温度类型"
+super_type = "i=63"
+data_type = "double"
+
+[[points]]
+id = "Temperature"
+parent = "Process"
+browse_name = "Temperature"
+display_name = "温度"
+data_type = "double"
+initial_value = 25.0
+access = "read_only"
+type_definition = "TemperatureType"
+"#;
+
+    #[test]
+    fn type_definitions_and_references_validate() {
+        let config = parse(TYPE_POINTS);
+        validate_points(&config).expect("类型定义与点位引用应通过校验");
+        assert_eq!(config.object_types.len(), 1);
+        assert_eq!(config.variable_types.len(), 1);
+
+        // 对象也可以引用配置内的 ObjectType。
+        let with_object = format!(
+            "{TYPE_POINTS}\n[[objects]]\nid = \"Tank1\"\nbrowse_name = \"Tank1\"\ndisplay_name = \"1 号罐\"\nparent = \"Process\"\ntype_definition = \"TankType\"\n"
+        );
+        validate_points(&parse(&with_object)).expect("对象引用自定义 ObjectType 应通过");
+
+        // NodeId 文本仍然可用。
+        let node_id_text = TYPE_POINTS.replace(
+            "type_definition = \"TemperatureType\"",
+            "type_definition = \"i=2368\"",
+        );
+        validate_points(&parse(&node_id_text)).expect("NodeId 文本 type_definition 应通过");
+    }
+
+    #[test]
+    fn type_definitions_reject_unknown_and_cross_kind_references() {
+        let unknown_object = format!(
+            "{TYPE_POINTS}\n[[objects]]\nid = \"Tank1\"\nbrowse_name = \"Tank1\"\ndisplay_name = \"1 号罐\"\nparent = \"Process\"\ntype_definition = \"TankTypeX\"\n"
+        );
+        let error = validate_points(&parse(&unknown_object)).expect_err("未知 ObjectType 应报错");
+        assert!(error.to_string().contains("不存在"), "{error}");
+
+        // 点位引用 ObjectType（类型种类不匹配）同样视为不存在。
+        let wrong_kind = TYPE_POINTS.replace(
+            "type_definition = \"TemperatureType\"",
+            "type_definition = \"TankType\"",
+        );
+        let error = validate_points(&parse(&wrong_kind)).expect_err("跨类型种类引用应报错");
+        assert!(error.to_string().contains("不存在"), "{error}");
+
+        let bad_super = TYPE_POINTS.replace("super_type = \"i=58\"", "super_type = \"BaseTank\"");
+        let error = validate_points(&parse(&bad_super)).expect_err("非 NodeId super_type 应报错");
+        assert!(error.to_string().contains("super_type"), "{error}");
+
+        let unsupported_data_type = TYPE_POINTS.replace(
+            "super_type = \"i=63\"\ndata_type = \"double\"",
+            "super_type = \"i=63\"\ndata_type = \"struct\"",
+        );
+        let error = validate_points(&parse(&unsupported_data_type))
+            .expect_err("VariableType 不支持 struct/枚举 data_type");
+        assert!(error.to_string().contains("data_type"), "{error}");
+
+        let collision = TYPE_POINTS.replace("id = \"TemperatureType\"", "id = \"Process\"");
+        let error = validate_points(&parse(&collision)).expect_err("类型 ID 与对象 ID 冲突应报错");
+        assert!(error.to_string().contains("节点 ID 重复"), "{error}");
+    }
+
+    #[test]
+    fn type_reference_namespace_must_match() {
+        let cross = TYPE_POINTS.replace(
+            "[[variable_types]]\nid = \"TemperatureType\"",
+            "[[variable_types]]\nid = \"TemperatureType\"\nnamespace = \"urn:other\"",
+        );
+        let config = parse(&cross);
+        validate_points(&config).expect("points 校验不解析默认主命名空间");
+        let error = validate_namespaces_for_endpoint(
+            &config,
+            &["urn:dtsp:opcua:lab".to_string(), "urn:other".to_string()],
+            "opcua-main",
+        )
+        .expect_err("跨命名空间引用变量类型应报错");
+        assert!(error.to_string().contains("变量类型"), "{error}");
     }
 
     fn event_points(event_extra: &str) -> String {

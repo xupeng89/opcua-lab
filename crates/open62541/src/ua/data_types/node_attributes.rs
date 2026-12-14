@@ -31,6 +31,12 @@ macro_rules! derived {
                     self
                 }
 
+                fn with_description(mut self, description: &ua::LocalizedText) -> Self {
+                    description.clone_into_raw(&mut self.0.description);
+                    self.0.specifiedAttributes |= ua::SpecifiedAttributes::DESCRIPTION.as_u32();
+                    self
+                }
+
                 fn as_node_attributes(&self) -> &ua::NodeAttributes {
                     // SAFETY: This transmutes from `Self` to `UA_NodeAttributes`, a strict subset of
                     // `UA_(...)Attributes` with the same memory layout.

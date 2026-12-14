@@ -77,6 +77,10 @@ pub trait Attributes: DataType {
     #[must_use]
     fn with_display_name(self, display_name: &ua::LocalizedText) -> Self;
 
+    /// Sets description.
+    #[must_use]
+    fn with_description(self, description: &ua::LocalizedText) -> Self;
+
     /// Gets generic [`ua::NodeAttributes`] type.
     fn as_node_attributes(&self) -> &ua::NodeAttributes;
 }

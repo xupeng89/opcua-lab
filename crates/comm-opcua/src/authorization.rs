@@ -867,6 +867,7 @@ mod tests {
             engineering_unit_id: None,
             data_type: PointDataType::Double,
             enum_type: None,
+            type_definition: None,
             initial_value: Some(toml::Value::Float(0.0)),
             access: PointAccess::ReadWrite,
             read_roles: read_roles.map(|roles| roles.iter().map(|role| role.to_string()).collect()),
@@ -898,6 +899,8 @@ mod tests {
             events: Vec::new(),
             views: Vec::new(),
             enums: Vec::new(),
+            object_types: Vec::new(),
+            variable_types: Vec::new(),
             history: comm_config::HistoryConfig::default(),
         }
     }

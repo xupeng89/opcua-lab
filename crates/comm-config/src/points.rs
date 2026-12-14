@@ -44,6 +44,62 @@ impl PointKind {
     }
 }
 
+/// 配置级 ObjectType 定义；`super_type` 只接受 NodeId 文本（如 `i=58`）。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObjectTypeConfig {
+    pub id: String,
+    #[serde(default)]
+    pub namespace: Option<String>,
+    #[serde(default)]
+    pub browse_name: Option<String>,
+    pub display_name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    /// 父类型 NodeId 文本；缺省 BaseObjectType（`i=58`）。
+    #[serde(default)]
+    pub super_type: Option<String>,
+    #[serde(default)]
+    pub is_abstract: bool,
+}
+
+impl ObjectTypeConfig {
+    /// BrowseName 缺省回退 ID。
+    pub fn browse_name(&self) -> &str {
+        self.browse_name.as_deref().unwrap_or(&self.id)
+    }
+}
+
+/// 配置级 VariableType 定义；`super_type` 只接受 NodeId 文本（如 `i=63`）。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VariableTypeConfig {
+    pub id: String,
+    #[serde(default)]
+    pub namespace: Option<String>,
+    #[serde(default)]
+    pub browse_name: Option<String>,
+    pub display_name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    /// 父类型 NodeId 文本；缺省 BaseDataVariableType（`i=63`）。
+    #[serde(default)]
+    pub super_type: Option<String>,
+    #[serde(default)]
+    pub is_abstract: bool,
+    /// 该变量类型的 DataType；缺省 BaseDataType（`i=24`，不限类型）。
+    /// 仅支持标量/数组内置类型（boolean/int32/int64/double/string/*_array）。
+    #[serde(default)]
+    pub data_type: Option<PointDataType>,
+}
+
+impl VariableTypeConfig {
+    /// BrowseName 缺省回退 ID。
+    pub fn browse_name(&self) -> &str {
+        self.browse_name.as_deref().unwrap_or(&self.id)
+    }
+}
+
 /// 配置级枚举类型定义；服务端注册为 `Enumeration` 子类型 DataType 节点。
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -159,6 +215,14 @@ pub struct PointsConfig {
     #[serde(default)]
     pub enums: Vec<EnumConfig>,
 
+    /// 配置级 ObjectType 定义：服务端创建 `HasSubtype` 子类型节点，可被对象 `type_definition` 引用。
+    #[serde(default)]
+    pub object_types: Vec<ObjectTypeConfig>,
+
+    /// 配置级 VariableType 定义：服务端创建 `HasSubtype` 子类型节点，可被点位 `type_definition` 引用。
+    #[serde(default)]
+    pub variable_types: Vec<VariableTypeConfig>,
+
     /// 服务端历史数据；缺省开启，容量 1024，不按时间淘汰。
     #[serde(default)]
     pub history: HistoryConfig,
@@ -243,6 +307,7 @@ impl PointsConfig {
                     engineering_unit_id: field.engineering_unit_id,
                     data_type: field.data_type,
                     enum_type: field.enum_type.clone(),
+                    type_definition: None,
                     initial_value: Some(field.initial_value.clone()),
                     access: field.access.clone(),
                     read_roles: point.read_roles.clone(),
@@ -346,6 +411,10 @@ pub struct PointConfig {
     /// 枚举类型 ID；仅 `data_type = "enum"` 时必填。
     #[serde(default)]
     pub enum_type: Option<String>,
+    /// 变量类型：NodeId 文本（如 `i=2368`）或配置的 `[[variable_types]]` 的 `id`；
+    /// 缺省按数据类型选择（Double + limits 用 AnalogItemType，其余 BaseDataVariableType）。
+    #[serde(default)]
+    pub type_definition: Option<String>,
     /// 标量/数组的初始值；`data_type = "struct"` 时不使用（值在字段里给出）。
     #[serde(default)]
     pub initial_value: Option<toml::Value>,

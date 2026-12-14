@@ -11,7 +11,7 @@ id = "Process"
 browse_name = "Process"
 display_name = "DTSP Process"
 description = "DTSP 工艺演示对象"
-# type_definition = "i=58"              # 可选，缺省 BaseObjectType；填自定义 ObjectType 的 NodeId
+# type_definition = "i=58"              # 可选，缺省 BaseObjectType；可填 NodeId 或 [[object_types]] 的 id
 
 [[points]]
 id = "Temperature"           # 也就是nodeid

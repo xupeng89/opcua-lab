@@ -15,11 +15,11 @@ use open62541::{
     ua,
 };
 use open62541_sys::{
-    UA_NS0ID_ANALOGITEMTYPE, UA_NS0ID_BASEDATAVARIABLETYPE, UA_NS0ID_BASEOBJECTTYPE,
-    UA_NS0ID_ENUMERATION, UA_NS0ID_ENUMVALUETYPE, UA_NS0ID_EUINFORMATION, UA_NS0ID_HASCOMPONENT,
-    UA_NS0ID_HASPROPERTY, UA_NS0ID_HASSUBTYPE, UA_NS0ID_LOCALIZEDTEXT, UA_NS0ID_OBJECTSFOLDER,
-    UA_NS0ID_ORGANIZES, UA_NS0ID_PROPERTYTYPE, UA_NS0ID_RANGE, UA_NS0ID_STRING, UA_NS0ID_UINT32,
-    UA_NS0ID_UINT64, UA_NS0ID_VIEWSFOLDER,
+    UA_NS0ID_ANALOGITEMTYPE, UA_NS0ID_BASEDATATYPE, UA_NS0ID_BASEDATAVARIABLETYPE,
+    UA_NS0ID_BASEOBJECTTYPE, UA_NS0ID_ENUMERATION, UA_NS0ID_ENUMVALUETYPE, UA_NS0ID_EUINFORMATION,
+    UA_NS0ID_HASCOMPONENT, UA_NS0ID_HASPROPERTY, UA_NS0ID_HASSUBTYPE, UA_NS0ID_LOCALIZEDTEXT,
+    UA_NS0ID_OBJECTSFOLDER, UA_NS0ID_ORGANIZES, UA_NS0ID_PROPERTYTYPE, UA_NS0ID_RANGE,
+    UA_NS0ID_STRING, UA_NS0ID_UINT32, UA_NS0ID_UINT64, UA_NS0ID_VIEWSFOLDER,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -466,6 +466,105 @@ pub(crate) fn configure_server(
         enum_nodes.insert(enum_config.id.clone(), (ns, node_id, custom_type));
     }
 
+    // 配置级类型定义：ObjectType / VariableType 节点挂在各自 super_type 下（HasSubtype）。
+    // 所属 namespace 未在该端点暴露时跳过（validator 已输出 warning）。
+    let mut object_types: HashMap<String, (u16, ua::NodeId)> = HashMap::new();
+    for object_type in &points.object_types {
+        let Some(ns) = resolve_node_namespace(
+            object_type.namespace.as_deref(),
+            primary,
+            &opcua.namespace_uris,
+            &ns_list,
+        ) else {
+            continue;
+        };
+        let super_type = match object_type.super_type.as_deref() {
+            Some(text) => text.parse::<ua::NodeId>().with_context(|| {
+                format!(
+                    "ObjectType {} 的 super_type 无法解析: {text}",
+                    object_type.id
+                )
+            })?,
+            None => ua::NodeId::ns0(UA_NS0ID_BASEOBJECTTYPE),
+        };
+        let display_name = ua::LocalizedText::new("zh-CN", &object_type.display_name)?;
+        let mut attributes = ua::ObjectTypeAttributes::default()
+            .with_display_name(&display_name)
+            .with_is_abstract(object_type.is_abstract);
+        if let Some(description) = object_type.description.as_deref() {
+            attributes =
+                attributes.with_description(&ua::LocalizedText::new("zh-CN", description)?);
+        }
+        let node_id = ua::NodeId::string(ns, &object_type.id);
+        server
+            .add_node(
+                Node::new(
+                    super_type,
+                    ua::NodeId::ns0(UA_NS0ID_HASSUBTYPE),
+                    ua::QualifiedName::new(ns, object_type.browse_name()),
+                    attributes,
+                )
+                .with_requested_new_node_id(node_id.clone()),
+            )
+            .with_context(|| format!("注册 ObjectType {} 失败", object_type.id))?;
+        object_types.insert(object_type.id.clone(), (ns, node_id));
+    }
+
+    let mut variable_types: HashMap<String, (u16, ua::NodeId)> = HashMap::new();
+    for variable_type in &points.variable_types {
+        let Some(ns) = resolve_node_namespace(
+            variable_type.namespace.as_deref(),
+            primary,
+            &opcua.namespace_uris,
+            &ns_list,
+        ) else {
+            continue;
+        };
+        let super_type = match variable_type.super_type.as_deref() {
+            Some(text) => text.parse::<ua::NodeId>().with_context(|| {
+                format!(
+                    "VariableType {} 的 super_type 无法解析: {text}",
+                    variable_type.id
+                )
+            })?,
+            None => ua::NodeId::ns0(UA_NS0ID_BASEDATAVARIABLETYPE),
+        };
+        let display_name = ua::LocalizedText::new("zh-CN", &variable_type.display_name)?;
+        let data_type = variable_type
+            .data_type
+            .map(point_ua_data_type)
+            .unwrap_or_else(|| ua::NodeId::ns0(UA_NS0ID_BASEDATATYPE));
+        let value_rank = variable_type
+            .data_type
+            .and_then(PointDataType::value_rank)
+            .unwrap_or(-1);
+        let mut attributes = ua::VariableTypeAttributes::default()
+            .with_display_name(&display_name)
+            .with_data_type(&data_type)
+            .with_value_rank(value_rank)
+            .with_is_abstract(variable_type.is_abstract);
+        if value_rank == 1 {
+            attributes = attributes.with_array_dimensions(&[0]);
+        }
+        if let Some(description) = variable_type.description.as_deref() {
+            attributes =
+                attributes.with_description(&ua::LocalizedText::new("zh-CN", description)?);
+        }
+        let node_id = ua::NodeId::string(ns, &variable_type.id);
+        server
+            .add_node(
+                Node::new(
+                    super_type,
+                    ua::NodeId::ns0(UA_NS0ID_HASSUBTYPE),
+                    ua::QualifiedName::new(ns, variable_type.browse_name()),
+                    attributes,
+                )
+                .with_requested_new_node_id(node_id.clone()),
+            )
+            .with_context(|| format!("注册 VariableType {} 失败", variable_type.id))?;
+        variable_types.insert(variable_type.id.clone(), (ns, node_id));
+    }
+
     // 创建 OPC UA Object 节点：按父子依赖分层，父对象必须先创建。
     // 值里的 u16 是该对象自身的 namespace 索引；未暴露的对象整棵子树跳过。
     let mut objects: HashMap<String, (u16, ua::NodeId)> = HashMap::new();
@@ -516,12 +615,28 @@ pub(crate) fn configure_server(
 
             let display_name = ua::LocalizedText::new("zh-CN", &object.display_name)?;
 
-            // 自定义 ObjectType 由配置显式给出；缺省仍是 BaseObjectType。
+            // 自定义 ObjectType：可引用配置内 [[object_types]] 的 id，也可填 NodeId 文本。
             let type_definition = match object.type_definition.as_deref() {
                 None => ua::NodeId::ns0(UA_NS0ID_BASEOBJECTTYPE),
-                Some(text) => text.parse().with_context(|| {
-                    format!("Object {} 的 type_definition 无法解析: {text}", object.id)
-                })?,
+                Some(text) => {
+                    if let Some((type_ns, type_node_id)) = object_types.get(text) {
+                        anyhow::ensure!(
+                            *type_ns == ns,
+                            "Object {} 与类型 {} 的 namespace 不一致",
+                            object.id,
+                            text
+                        );
+                        type_node_id.clone()
+                    } else if points.object_types.iter().any(|item| item.id == text) {
+                        // 类型定义所在 ns 未暴露，对象无法注册；子节点随父对象一起跳过。
+                        skipped_objects.insert(object.id.clone());
+                        continue;
+                    } else {
+                        text.parse().with_context(|| {
+                            format!("Object {} 的 type_definition 无法解析: {text}", object.id)
+                        })?
+                    }
+                }
             };
 
             let mut attributes = ua::ObjectAttributes::default().with_display_name(&display_name);
@@ -642,10 +757,27 @@ pub(crate) fn configure_server(
         // 模拟量：Double 标量且配置了 limits 时按 AnalogItemType 建模，
         // limits 同时作为标准 EURange 暴露，客户端据此知道量程而不是只做写入校验。
         let analog = matches!(point.data_type, PointDataType::Double) && point.limits.is_some();
-        let type_definition = if analog {
-            ua::NodeId::ns0(UA_NS0ID_ANALOGITEMTYPE)
-        } else {
-            ua::NodeId::ns0(UA_NS0ID_BASEDATAVARIABLETYPE)
+        let type_definition = match point.type_definition.as_deref() {
+            Some(text) => {
+                if let Some((type_ns, type_node_id)) = variable_types.get(text) {
+                    anyhow::ensure!(
+                        *type_ns == ns,
+                        "Point {} 与变量类型 {} 的 namespace 不一致",
+                        point.id,
+                        text
+                    );
+                    type_node_id.clone()
+                } else if points.variable_types.iter().any(|item| item.id == text) {
+                    // 变量类型所在 ns 未暴露（validator 已告警）：点位跳过。
+                    continue;
+                } else {
+                    text.parse().with_context(|| {
+                        format!("Point {} 的 type_definition 无法解析: {text}", point.id)
+                    })?
+                }
+            }
+            None if analog => ua::NodeId::ns0(UA_NS0ID_ANALOGITEMTYPE),
+            None => ua::NodeId::ns0(UA_NS0ID_BASEDATAVARIABLETYPE),
         };
 
         // ValueRank = 1 时必须给出 1 个 ArrayDimensions（0 表示维度未知），
