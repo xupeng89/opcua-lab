@@ -17,9 +17,10 @@ use open62541::{
 use open62541_sys::{
     UA_NS0ID_ANALOGITEMTYPE, UA_NS0ID_BASEDATATYPE, UA_NS0ID_BASEDATAVARIABLETYPE,
     UA_NS0ID_BASEOBJECTTYPE, UA_NS0ID_ENUMERATION, UA_NS0ID_ENUMVALUETYPE, UA_NS0ID_EUINFORMATION,
-    UA_NS0ID_HASCOMPONENT, UA_NS0ID_HASPROPERTY, UA_NS0ID_HASSUBTYPE, UA_NS0ID_LOCALIZEDTEXT,
-    UA_NS0ID_OBJECTSFOLDER, UA_NS0ID_ORGANIZES, UA_NS0ID_PROPERTYTYPE, UA_NS0ID_RANGE,
-    UA_NS0ID_STRING, UA_NS0ID_UINT32, UA_NS0ID_UINT64, UA_NS0ID_VIEWSFOLDER,
+    UA_NS0ID_HASCOMPONENT, UA_NS0ID_HASMODELLINGRULE, UA_NS0ID_HASPROPERTY, UA_NS0ID_HASSUBTYPE,
+    UA_NS0ID_LOCALIZEDTEXT, UA_NS0ID_MODELLINGRULE_MANDATORY, UA_NS0ID_OBJECTSFOLDER,
+    UA_NS0ID_ORGANIZES, UA_NS0ID_PROPERTYTYPE, UA_NS0ID_RANGE, UA_NS0ID_STRING, UA_NS0ID_UINT32,
+    UA_NS0ID_UINT64, UA_NS0ID_VIEWSFOLDER,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -95,6 +96,18 @@ fn add_eu_information_property(
     unit: &str,
     unit_id: i32,
 ) -> Result<()> {
+    add_eu_property_node(server, ns, parent_node_id, owner_id, unit, unit_id).map(|_| ())
+}
+
+/// 同 [`add_eu_information_property`]，返回属性节点 NodeId（供类型成员添加建模规则）。
+fn add_eu_property_node(
+    server: &Server,
+    ns: u16,
+    parent_node_id: &ua::NodeId,
+    owner_id: &str,
+    unit: &str,
+    unit_id: i32,
+) -> Result<ua::NodeId> {
     let meta_id = format!("{owner_id}.__meta.{}", crate::PROPERTY_ENGINEERING_UNITS);
     let node_id = ua::NodeId::string(ns, &meta_id);
     let display_name = ua::LocalizedText::new("zh-CN", crate::PROPERTY_ENGINEERING_UNITS)?;
@@ -127,7 +140,7 @@ fn add_eu_information_property(
         .write_value(&node_id, &ua::Variant::scalar(value))
         .with_context(|| format!("写入 EngineeringUnits 失败: {owner_id}"))?;
 
-    Ok(())
+    Ok(node_id)
 }
 
 /// 给模拟量点位挂标准 `EURange` Property（`AnalogItemType` 的必选组件）。
@@ -276,6 +289,103 @@ fn enum_values_are_contiguous(ordered: &[&comm_config::EnumVariantConfig]) -> bo
         .iter()
         .enumerate()
         .all(|(index, variant)| variant.value == index as i32)
+}
+
+/// 在类型节点下注册一个成员变量声明（Mandatory 实例声明模板）。
+///
+/// 实例化该类型时，open62541 只复制带 `HasModellingRule → Mandatory` 的子节点；
+/// 成员若配置了工程单位，再挂 `EngineeringUnits`（EUInformation）属性，随成员一起被复制。
+fn add_type_member(
+    server: &Server,
+    ns: u16,
+    type_node_id: &ua::NodeId,
+    owner_id: &str,
+    member: &comm_config::TypeMemberConfig,
+) -> Result<()> {
+    let data_type = point_ua_data_type(member.data_type);
+    let value_rank = member.data_type.value_rank().unwrap_or(-1);
+    let access = match member.access.as_ref().unwrap_or(&PointAccess::ReadOnly) {
+        PointAccess::ReadOnly => ua::AccessLevelType::NONE.with_current_read(true),
+        PointAccess::ReadWrite => ua::AccessLevelType::NONE
+            .with_current_read(true)
+            .with_current_write(true),
+    };
+    let display_name = ua::LocalizedText::new("zh-CN", member.display_name())?;
+    let mut attributes = ua::VariableAttributes::default()
+        .with_data_type(&data_type)
+        .with_value_rank(value_rank)
+        .with_access_level(&access)
+        .with_display_name(&display_name);
+    if value_rank == 1 {
+        attributes = attributes.with_array_dimensions(&[0]);
+    }
+    if let Some(description) = member.description.as_deref() {
+        attributes = attributes.with_description(&ua::LocalizedText::new("zh-CN", description)?);
+    }
+    let reference_type = if member.property {
+        ua::NodeId::ns0(UA_NS0ID_HASPROPERTY)
+    } else {
+        ua::NodeId::ns0(UA_NS0ID_HASCOMPONENT)
+    };
+
+    let member_node_id = server
+        .add_variable_node(VariableNode {
+            requested_new_node_id: None,
+            parent_node_id: type_node_id.clone(),
+            reference_type_id: reference_type,
+            browse_name: ua::QualifiedName::new(ns, &member.browse_name),
+            type_definition: ua::NodeId::ns0(UA_NS0ID_BASEDATAVARIABLETYPE),
+            attributes,
+        })
+        .with_context(|| format!("注册类型 {owner_id} 的成员 {} 失败", member.browse_name))?;
+
+    // Mandatory 建模规则：实例化类型时复制到实例（无该引用会被视为可选而跳过）。
+    server
+        .add_reference(
+            &member_node_id,
+            &ua::NodeId::ns0(UA_NS0ID_HASMODELLINGRULE),
+            &ua::ExpandedNodeId::numeric(0, UA_NS0ID_MODELLINGRULE_MANDATORY),
+            true,
+        )
+        .with_context(|| {
+            format!(
+                "添加类型 {owner_id} 成员 {} 的 ModellingRule 失败",
+                member.browse_name
+            )
+        })?;
+
+    if let Some(unit) = member.engineering_unit.as_deref() {
+        let member_owner = format!("{owner_id}.{}", member.browse_name);
+        let units_node = add_eu_property_node(
+            server,
+            ns,
+            &member_node_id,
+            &member_owner,
+            unit,
+            member.engineering_unit_id.unwrap_or(0),
+        )
+        .with_context(|| {
+            format!(
+                "为类型 {owner_id} 成员 {} 注册 EngineeringUnits 失败",
+                member.browse_name
+            )
+        })?;
+        // 嵌套属性同样需要 Mandatory 规则，否则递归复制成员时会被跳过。
+        server
+            .add_reference(
+                &units_node,
+                &ua::NodeId::ns0(UA_NS0ID_HASMODELLINGRULE),
+                &ua::ExpandedNodeId::numeric(0, UA_NS0ID_MODELLINGRULE_MANDATORY),
+                true,
+            )
+            .with_context(|| {
+                format!(
+                    "为类型 {owner_id} 成员 {} 的 EngineeringUnits 添加 ModellingRule 失败",
+                    member.browse_name
+                )
+            })?;
+    }
+    Ok(())
 }
 
 /// 创建一个 Server 实例：注册命名空间、诊断节点、对象层级与点位节点。
@@ -467,102 +577,179 @@ pub(crate) fn configure_server(
     }
 
     // 配置级类型定义：ObjectType / VariableType 节点挂在各自 super_type 下（HasSubtype）。
-    // 所属 namespace 未在该端点暴露时跳过（validator 已输出 warning）。
+    // super_type 可引用配置内同类类型，按依赖顺序创建；所属 namespace 未暴露时跳过
+    // （validator 已输出 warning），引用它的对象/点位在下面也会被跳过。
     let mut object_types: HashMap<String, (u16, ua::NodeId)> = HashMap::new();
-    for object_type in &points.object_types {
-        let Some(ns) = resolve_node_namespace(
-            object_type.namespace.as_deref(),
-            primary,
-            &opcua.namespace_uris,
-            &ns_list,
-        ) else {
-            continue;
-        };
-        let super_type = match object_type.super_type.as_deref() {
-            Some(text) => text.parse::<ua::NodeId>().with_context(|| {
-                format!(
-                    "ObjectType {} 的 super_type 无法解析: {text}",
-                    object_type.id
+    let mut skipped_object_types: HashSet<String> = HashSet::new();
+    let mut pending_types: Vec<&comm_config::ObjectTypeConfig> =
+        points.object_types.iter().collect();
+    while !pending_types.is_empty() {
+        let before = pending_types.len();
+        let mut unresolved = Vec::new();
+        for object_type in pending_types {
+            if skipped_object_types.contains(&object_type.id) {
+                continue;
+            }
+            let Some(ns) = resolve_node_namespace(
+                object_type.namespace.as_deref(),
+                primary,
+                &opcua.namespace_uris,
+                &ns_list,
+            ) else {
+                skipped_object_types.insert(object_type.id.clone());
+                continue;
+            };
+            let super_type = match object_type.super_type.as_deref() {
+                None => ua::NodeId::ns0(UA_NS0ID_BASEOBJECTTYPE),
+                Some(text) => {
+                    if let Some((super_ns, super_node)) = object_types.get(text) {
+                        anyhow::ensure!(
+                            *super_ns == ns,
+                            "ObjectType {} 与父类型 {} 的 namespace 不一致",
+                            object_type.id,
+                            text
+                        );
+                        super_node.clone()
+                    } else if points.object_types.iter().any(|item| item.id == text) {
+                        if skipped_object_types.contains(text) {
+                            skipped_object_types.insert(object_type.id.clone());
+                            continue;
+                        }
+                        unresolved.push(object_type);
+                        continue;
+                    } else {
+                        text.parse::<ua::NodeId>().with_context(|| {
+                            format!(
+                                "ObjectType {} 的 super_type 无法解析: {text}",
+                                object_type.id
+                            )
+                        })?
+                    }
+                }
+            };
+            let display_name = ua::LocalizedText::new("zh-CN", &object_type.display_name)?;
+            let mut attributes = ua::ObjectTypeAttributes::default()
+                .with_display_name(&display_name)
+                .with_is_abstract(object_type.is_abstract);
+            if let Some(description) = object_type.description.as_deref() {
+                attributes =
+                    attributes.with_description(&ua::LocalizedText::new("zh-CN", description)?);
+            }
+            let node_id = ua::NodeId::string(ns, &object_type.id);
+            server
+                .add_node(
+                    Node::new(
+                        super_type,
+                        ua::NodeId::ns0(UA_NS0ID_HASSUBTYPE),
+                        ua::QualifiedName::new(ns, object_type.browse_name()),
+                        attributes,
+                    )
+                    .with_requested_new_node_id(node_id.clone()),
                 )
-            })?,
-            None => ua::NodeId::ns0(UA_NS0ID_BASEOBJECTTYPE),
-        };
-        let display_name = ua::LocalizedText::new("zh-CN", &object_type.display_name)?;
-        let mut attributes = ua::ObjectTypeAttributes::default()
-            .with_display_name(&display_name)
-            .with_is_abstract(object_type.is_abstract);
-        if let Some(description) = object_type.description.as_deref() {
-            attributes =
-                attributes.with_description(&ua::LocalizedText::new("zh-CN", description)?);
+                .with_context(|| format!("注册 ObjectType {} 失败", object_type.id))?;
+            for member in &object_type.members {
+                add_type_member(&server, ns, &node_id, &object_type.id, member)?;
+            }
+            object_types.insert(object_type.id.clone(), (ns, node_id));
         }
-        let node_id = ua::NodeId::string(ns, &object_type.id);
-        server
-            .add_node(
-                Node::new(
-                    super_type,
-                    ua::NodeId::ns0(UA_NS0ID_HASSUBTYPE),
-                    ua::QualifiedName::new(ns, object_type.browse_name()),
-                    attributes,
-                )
-                .with_requested_new_node_id(node_id.clone()),
-            )
-            .with_context(|| format!("注册 ObjectType {} 失败", object_type.id))?;
-        object_types.insert(object_type.id.clone(), (ns, node_id));
+        anyhow::ensure!(
+            unresolved.len() < before,
+            "ObjectType super_type 无法解析：父类型不存在或存在循环依赖"
+        );
+        pending_types = unresolved;
     }
 
     let mut variable_types: HashMap<String, (u16, ua::NodeId)> = HashMap::new();
-    for variable_type in &points.variable_types {
-        let Some(ns) = resolve_node_namespace(
-            variable_type.namespace.as_deref(),
-            primary,
-            &opcua.namespace_uris,
-            &ns_list,
-        ) else {
-            continue;
-        };
-        let super_type = match variable_type.super_type.as_deref() {
-            Some(text) => text.parse::<ua::NodeId>().with_context(|| {
-                format!(
-                    "VariableType {} 的 super_type 无法解析: {text}",
-                    variable_type.id
+    let mut skipped_variable_types: HashSet<String> = HashSet::new();
+    let mut pending_types: Vec<&comm_config::VariableTypeConfig> =
+        points.variable_types.iter().collect();
+    while !pending_types.is_empty() {
+        let before = pending_types.len();
+        let mut unresolved = Vec::new();
+        for variable_type in pending_types {
+            if skipped_variable_types.contains(&variable_type.id) {
+                continue;
+            }
+            let Some(ns) = resolve_node_namespace(
+                variable_type.namespace.as_deref(),
+                primary,
+                &opcua.namespace_uris,
+                &ns_list,
+            ) else {
+                skipped_variable_types.insert(variable_type.id.clone());
+                continue;
+            };
+            let super_type = match variable_type.super_type.as_deref() {
+                None => ua::NodeId::ns0(UA_NS0ID_BASEDATAVARIABLETYPE),
+                Some(text) => {
+                    if let Some((super_ns, super_node)) = variable_types.get(text) {
+                        anyhow::ensure!(
+                            *super_ns == ns,
+                            "VariableType {} 与父类型 {} 的 namespace 不一致",
+                            variable_type.id,
+                            text
+                        );
+                        super_node.clone()
+                    } else if points.variable_types.iter().any(|item| item.id == text) {
+                        if skipped_variable_types.contains(text) {
+                            skipped_variable_types.insert(variable_type.id.clone());
+                            continue;
+                        }
+                        unresolved.push(variable_type);
+                        continue;
+                    } else {
+                        text.parse::<ua::NodeId>().with_context(|| {
+                            format!(
+                                "VariableType {} 的 super_type 无法解析: {text}",
+                                variable_type.id
+                            )
+                        })?
+                    }
+                }
+            };
+            let display_name = ua::LocalizedText::new("zh-CN", &variable_type.display_name)?;
+            let data_type = variable_type
+                .data_type
+                .map(point_ua_data_type)
+                .unwrap_or_else(|| ua::NodeId::ns0(UA_NS0ID_BASEDATATYPE));
+            let value_rank = variable_type
+                .data_type
+                .and_then(PointDataType::value_rank)
+                .unwrap_or(-1);
+            let mut attributes = ua::VariableTypeAttributes::default()
+                .with_display_name(&display_name)
+                .with_data_type(&data_type)
+                .with_value_rank(value_rank)
+                .with_is_abstract(variable_type.is_abstract);
+            if value_rank == 1 {
+                attributes = attributes.with_array_dimensions(&[0]);
+            }
+            if let Some(description) = variable_type.description.as_deref() {
+                attributes =
+                    attributes.with_description(&ua::LocalizedText::new("zh-CN", description)?);
+            }
+            let node_id = ua::NodeId::string(ns, &variable_type.id);
+            server
+                .add_node(
+                    Node::new(
+                        super_type,
+                        ua::NodeId::ns0(UA_NS0ID_HASSUBTYPE),
+                        ua::QualifiedName::new(ns, variable_type.browse_name()),
+                        attributes,
+                    )
+                    .with_requested_new_node_id(node_id.clone()),
                 )
-            })?,
-            None => ua::NodeId::ns0(UA_NS0ID_BASEDATAVARIABLETYPE),
-        };
-        let display_name = ua::LocalizedText::new("zh-CN", &variable_type.display_name)?;
-        let data_type = variable_type
-            .data_type
-            .map(point_ua_data_type)
-            .unwrap_or_else(|| ua::NodeId::ns0(UA_NS0ID_BASEDATATYPE));
-        let value_rank = variable_type
-            .data_type
-            .and_then(PointDataType::value_rank)
-            .unwrap_or(-1);
-        let mut attributes = ua::VariableTypeAttributes::default()
-            .with_display_name(&display_name)
-            .with_data_type(&data_type)
-            .with_value_rank(value_rank)
-            .with_is_abstract(variable_type.is_abstract);
-        if value_rank == 1 {
-            attributes = attributes.with_array_dimensions(&[0]);
+                .with_context(|| format!("注册 VariableType {} 失败", variable_type.id))?;
+            for member in &variable_type.members {
+                add_type_member(&server, ns, &node_id, &variable_type.id, member)?;
+            }
+            variable_types.insert(variable_type.id.clone(), (ns, node_id));
         }
-        if let Some(description) = variable_type.description.as_deref() {
-            attributes =
-                attributes.with_description(&ua::LocalizedText::new("zh-CN", description)?);
-        }
-        let node_id = ua::NodeId::string(ns, &variable_type.id);
-        server
-            .add_node(
-                Node::new(
-                    super_type,
-                    ua::NodeId::ns0(UA_NS0ID_HASSUBTYPE),
-                    ua::QualifiedName::new(ns, variable_type.browse_name()),
-                    attributes,
-                )
-                .with_requested_new_node_id(node_id.clone()),
-            )
-            .with_context(|| format!("注册 VariableType {} 失败", variable_type.id))?;
-        variable_types.insert(variable_type.id.clone(), (ns, node_id));
+        anyhow::ensure!(
+            unresolved.len() < before,
+            "VariableType super_type 无法解析：父类型不存在或存在循环依赖"
+        );
+        pending_types = unresolved;
     }
 
     // 创建 OPC UA Object 节点：按父子依赖分层，父对象必须先创建。

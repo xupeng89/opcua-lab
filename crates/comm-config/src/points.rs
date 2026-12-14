@@ -44,7 +44,39 @@ impl PointKind {
     }
 }
 
-/// 配置级 ObjectType 定义；`super_type` 只接受 NodeId 文本（如 `i=58`）。
+/// 类型节点的成员变量声明（实例声明模板）：实例化类型时作为 Mandatory 子节点复制到实例。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TypeMemberConfig {
+    /// 成员 BrowseName；实例上复制出的子节点同名。
+    pub browse_name: String,
+    /// DisplayName；缺省同 `browse_name`。
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    /// 仅支持内置标量/数组数据类型（boolean/int32/int64/double/string/*_array）。
+    pub data_type: PointDataType,
+    /// 成员节点访问级别；缺省 read_only。
+    #[serde(default)]
+    pub access: Option<PointAccess>,
+    /// `true` 时用 `HasProperty` 引用，缺省 `HasComponent`。
+    #[serde(default)]
+    pub property: bool,
+    #[serde(default)]
+    pub engineering_unit: Option<String>,
+    #[serde(default)]
+    pub engineering_unit_id: Option<i32>,
+}
+
+impl TypeMemberConfig {
+    /// DisplayName 缺省回退 BrowseName。
+    pub fn display_name(&self) -> &str {
+        self.display_name.as_deref().unwrap_or(&self.browse_name)
+    }
+}
+
+/// 配置级 ObjectType 定义；`super_type` 接受 NodeId 文本（如 `i=58`）或配置内同类类型 ID。
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ObjectTypeConfig {
@@ -61,6 +93,9 @@ pub struct ObjectTypeConfig {
     pub super_type: Option<String>,
     #[serde(default)]
     pub is_abstract: bool,
+    /// 成员变量声明（Mandatory 实例声明模板）。
+    #[serde(default)]
+    pub members: Vec<TypeMemberConfig>,
 }
 
 impl ObjectTypeConfig {
@@ -91,6 +126,9 @@ pub struct VariableTypeConfig {
     /// 仅支持标量/数组内置类型（boolean/int32/int64/double/string/*_array）。
     #[serde(default)]
     pub data_type: Option<PointDataType>,
+    /// 成员变量声明（Mandatory 实例声明模板）。
+    #[serde(default)]
+    pub members: Vec<TypeMemberConfig>,
 }
 
 impl VariableTypeConfig {

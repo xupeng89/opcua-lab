@@ -19,9 +19,9 @@ use comm_config::{OpcuaConfig, PointsConfig};
 use comm_core::{PointQuality, PointStore, PointValue, WriteBackQueue};
 use open62541::{AsyncClient, ua};
 use open62541_sys::{
-    UA_NS0ID_ANALOGITEMTYPE, UA_NS0ID_BASEDATAVARIABLETYPE, UA_NS0ID_BASEOBJECTTYPE,
-    UA_NS0ID_DOUBLE, UA_NS0ID_EUINFORMATION, UA_NS0ID_FOLDERTYPE, UA_NS0ID_HASPROPERTY,
-    UA_NS0ID_HASTYPEDEFINITION,
+    UA_NS0ID_AGGREGATES, UA_NS0ID_ANALOGITEMTYPE, UA_NS0ID_BASEDATAVARIABLETYPE,
+    UA_NS0ID_BASEOBJECTTYPE, UA_NS0ID_DOUBLE, UA_NS0ID_EUINFORMATION, UA_NS0ID_FOLDERTYPE,
+    UA_NS0ID_HASPROPERTY, UA_NS0ID_HASSUBTYPE, UA_NS0ID_HASTYPEDEFINITION, UA_NS0ID_INT32,
 };
 use std::{
     collections::HashSet,
@@ -2044,6 +2044,185 @@ async fn int_points_with_limits_are_analog_items_and_enforce_range() {
     assert_eq!(
         store.get("Level").expect("PointStore 缺少 Level").value,
         PointValue::Int32(60)
+    );
+
+    let _ = tokio::time::timeout(Duration::from_secs(5), client.disconnect()).await;
+    server.shutdown();
+}
+
+const MEMBER_TYPE_POINTS_TOML: &str = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+[[object_types]]
+id = "TankBase"
+display_name = "储罐基类"
+members = [
+  { browse_name = "BaseTag", display_name = "BaseTag", data_type = "string" },
+]
+
+[[object_types]]
+id = "TankType"
+display_name = "储罐类型"
+super_type = "TankBase"
+members = [
+  { browse_name = "Setpoint", display_name = "设定值", data_type = "double", access = "read_write" },
+  { browse_name = "AlarmThreshold", display_name = "报警阈值", data_type = "double", property = true, engineering_unit = "°C", engineering_unit_id = 4408652 },
+]
+
+[[objects]]
+id = "Tank1"
+parent = "Process"
+browse_name = "Tank1"
+display_name = "1 号罐"
+type_definition = "TankType"
+
+[[variable_types]]
+id = "TemperatureType"
+display_name = "温度类型"
+super_type = "i=63"
+data_type = "double"
+members = [
+  { browse_name = "AlarmLevel", display_name = "报警等级", data_type = "int32", property = true },
+]
+
+[[points]]
+id = "Temperature"
+parent = "Process"
+browse_name = "Temperature"
+display_name = "温度"
+data_type = "double"
+initial_value = 25.0
+access = "read_only"
+type_definition = "TemperatureType"
+"#;
+
+/// 类型成员按 Mandatory 实例声明模板复制到实例；super_type 可指向配置内类型。
+#[tokio::test]
+async fn configured_types_instantiate_members_and_resolve_super_type() {
+    let store = PointStore::new(64);
+    let points: PointsConfig =
+        toml::from_str(MEMBER_TYPE_POINTS_TOML).expect("类型成员配置解析失败");
+    apply_points_store(&store, &points).expect("初始化 PointStore 失败");
+
+    let server = start_server_with(&store, MEMBER_TYPE_POINTS_TOML);
+    let client = wait_connectable(&server.endpoint()).await;
+    let ns = resolve_namespace(&client, NAMESPACE_URI)
+        .await
+        .expect("解析命名空间失败");
+
+    let children = async |node_id: &ua::NodeId| -> Vec<(String, ua::NodeId)> {
+        let browse = ua::BrowseDescription::default()
+            .with_node_id(node_id)
+            .with_reference_type_id(&ua::NodeId::ns0(UA_NS0ID_AGGREGATES))
+            .with_include_subtypes(true);
+        let (references, _) = client.browse(&browse).await.expect("浏览子节点失败");
+        references
+            .iter()
+            .map(|reference| {
+                (
+                    reference.browse_name().name().to_string(),
+                    reference.node_id().node_id().clone(),
+                )
+            })
+            .collect()
+    };
+
+    // 配置内 super_type：TankBase --HasSubtype--> TankType。
+    let (subtypes, _) = client
+        .browse(
+            &ua::BrowseDescription::default()
+                .with_node_id(&ua::NodeId::string(ns, "TankBase"))
+                .with_reference_type_id(&ua::NodeId::ns0(UA_NS0ID_HASSUBTYPE)),
+        )
+        .await
+        .expect("浏览子类型失败");
+    assert!(
+        subtypes
+            .iter()
+            .any(|reference| reference.node_id().node_id() == &ua::NodeId::string(ns, "TankType")),
+        "TankBase 应包含子类型 TankType"
+    );
+
+    // Tank1 实例化 TankType：自身成员 Setpoint/AlarmThreshold + 继承自 TankBase 的 BaseTag。
+    let tank = ua::NodeId::string(ns, "Tank1");
+    let tank_children = children(&tank).await;
+    let find = |children: &[(String, ua::NodeId)], name: &str| {
+        children
+            .iter()
+            .find(|(browse_name, _)| browse_name == name)
+            .map(|(_, node_id)| node_id.clone())
+    };
+    let setpoint = find(&tank_children, "Setpoint").expect("Tank1 应实例化 Setpoint");
+    let threshold = find(&tank_children, "AlarmThreshold").expect("Tank1 应实例化 AlarmThreshold");
+    assert!(
+        find(&tank_children, "BaseTag").is_some(),
+        "Tank1 应继承 super_type 的成员 BaseTag: {tank_children:?}"
+    );
+    assert_eq!(
+        read_data_type(&client, &setpoint)
+            .await
+            .expect("读取 Setpoint DataType 失败"),
+        ua::NodeId::ns0(UA_NS0ID_DOUBLE)
+    );
+
+    // read_write 成员可写并读回；默认值 0.0。
+    let initial = client
+        .read_value(&setpoint)
+        .await
+        .expect("读取 Setpoint 失败");
+    assert_eq!(
+        initial
+            .value()
+            .and_then(|variant| variant.to_scalar::<ua::Double>())
+            .map(|value| value.value()),
+        Some(0.0)
+    );
+    client
+        .write_value(
+            &setpoint,
+            &ua::DataValue::new(ua::Variant::scalar(ua::Double::new(42.5))),
+        )
+        .await
+        .expect("写入 Setpoint 失败");
+    let updated = client
+        .read_value(&setpoint)
+        .await
+        .expect("读取 Setpoint 失败");
+    assert_eq!(
+        updated
+            .value()
+            .and_then(|variant| variant.to_scalar::<ua::Double>())
+            .map(|value| value.value()),
+        Some(42.5)
+    );
+
+    // 成员的 EngineeringUnits 属性随声明一起被复制，仍是 EUInformation。
+    let threshold_children = children(&threshold).await;
+    let units = find(&threshold_children, "EngineeringUnits")
+        .expect("AlarmThreshold 应带 EngineeringUnits 属性");
+    let units_value = client
+        .read_value(&units)
+        .await
+        .expect("读取成员 EngineeringUnits 失败");
+    let info = units_value
+        .value()
+        .and_then(|variant| variant.to_scalar::<ua::EUInformation>())
+        .expect("EngineeringUnits 应为 EUInformation");
+    assert_eq!(info.display_name().text().as_str(), Some("°C"));
+    assert_eq!(info.unit_id().value(), 4408652);
+
+    // VariableType 成员复制到引用它的点位：Temperature 获得 AlarmLevel 属性。
+    let temperature = ua::NodeId::string(ns, "Temperature");
+    let point_children = children(&temperature).await;
+    let alarm_level = find(&point_children, "AlarmLevel")
+        .expect("Temperature 应实例化 VariableType 成员 AlarmLevel");
+    assert_eq!(
+        read_data_type(&client, &alarm_level)
+            .await
+            .expect("读取 AlarmLevel DataType 失败"),
+        ua::NodeId::ns0(UA_NS0ID_INT32)
     );
 
     let _ = tokio::time::timeout(Duration::from_secs(5), client.disconnect()).await;

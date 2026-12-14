@@ -179,15 +179,116 @@ fn validate_type_definition_common(
     validate_node_namespace(kind, id, namespace)
 }
 
-/// `super_type` 只接受 NodeId 文本（暂不支持指向配置内自定义类型）。
-fn validate_super_type(kind: &str, id: &str, super_type: &str) -> Result<()> {
+/// `super_type` 可以是 NodeId 文本，或同一种类的已定义类型 ID。
+fn validate_super_type(
+    kind: &str,
+    id: &str,
+    super_type: &str,
+    known_ids: &HashSet<&str>,
+) -> Result<()> {
     if super_type.trim().is_empty() {
         bail!("{id}: {kind} 的 super_type 不能为空白");
     }
-    if !looks_like_node_id(super_type) {
-        bail!(
-            "{id}: {kind} 的 super_type 仅支持 NodeId 文本（如 i=58 / i=63），暂不支持指向配置内类型"
-        );
+    if looks_like_node_id(super_type) {
+        return Ok(());
+    }
+    if known_ids.contains(super_type) {
+        if super_type == id {
+            bail!("{id}: {kind} 的 super_type 不能指向自身");
+        }
+        return Ok(());
+    }
+    bail!("{id}: {kind} 的 super_type 必须是 NodeId 文本或已定义的同类类型 ID（现为 {super_type}）")
+}
+
+/// 成员变量声明校验（类型定义内嵌）。
+fn validate_type_members(kind: &str, id: &str, members: &[crate::TypeMemberConfig]) -> Result<()> {
+    let mut names = HashSet::new();
+    for member in members {
+        if member.browse_name.trim().is_empty() {
+            bail!("{id}: {kind} 成员 browse_name 不能为空");
+        }
+        if !names.insert(member.browse_name.as_str()) {
+            bail!("{id}: {kind} 成员 BrowseName 重复: {}", member.browse_name);
+        }
+        if member.display_name().trim().is_empty() {
+            bail!(
+                "{id}: {kind} 成员 {} display_name 不能为空白",
+                member.browse_name
+            );
+        }
+        if matches!(
+            member.data_type,
+            PointDataType::Struct | PointDataType::Enum
+        ) {
+            bail!(
+                "{id}: {kind} 成员 {} 的 data_type 仅支持内置标量/数组类型",
+                member.browse_name
+            );
+        }
+        if let Some(description) = member.description.as_deref() {
+            let trimmed = description.trim();
+            if trimmed.is_empty() {
+                bail!(
+                    "{id}: {kind} 成员 {} description 不能为空白",
+                    member.browse_name
+                );
+            }
+            if trimmed.chars().count() > 200 {
+                bail!(
+                    "{id}: {kind} 成员 {} description 超过 200 字符",
+                    member.browse_name
+                );
+            }
+        }
+        if let Some(unit) = member.engineering_unit.as_deref() {
+            let trimmed = unit.trim();
+            if trimmed.is_empty() {
+                bail!(
+                    "{id}: {kind} 成员 {} engineering_unit 不能为空白",
+                    member.browse_name
+                );
+            }
+            if trimmed.chars().count() > 32 {
+                bail!(
+                    "{id}: {kind} 成员 {} engineering_unit 超过 32 字符",
+                    member.browse_name
+                );
+            }
+        }
+        if let Some(unit_id) = member.engineering_unit_id {
+            if member.engineering_unit.is_none() {
+                bail!(
+                    "{id}: {kind} 成员 {} engineering_unit_id 必须与 engineering_unit 一起配置",
+                    member.browse_name
+                );
+            }
+            if unit_id < 0 {
+                bail!(
+                    "{id}: {kind} 成员 {} engineering_unit_id 不能为负数",
+                    member.browse_name
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 配置内类型 `super_type` 链不能成环。
+fn validate_super_type_cycles(kind: &str, types: &[(&str, Option<&str>)]) -> Result<()> {
+    for (id, _) in types {
+        let mut seen = HashSet::new();
+        let mut current = Some(*id);
+        while let Some(value) = current {
+            if !seen.insert(value) {
+                bail!("{id}: {kind} 的 super_type 存在循环依赖");
+            }
+            current = types
+                .iter()
+                .find(|(candidate, _)| *candidate == value)
+                .and_then(|(_, super_type)| *super_type)
+                .filter(|super_type| !looks_like_node_id(super_type));
+        }
     }
     Ok(())
 }
@@ -566,6 +667,16 @@ pub fn validate_points(config: &PointsConfig) -> Result<()> {
     let mut object_ids = HashSet::new();
 
     // 配置级类型定义：与对象/点位/方法/视图/枚举共用节点 ID 空间。
+    let object_type_ids: HashSet<&str> = config
+        .object_types
+        .iter()
+        .map(|item| item.id.as_str())
+        .collect();
+    let variable_type_ids: HashSet<&str> = config
+        .variable_types
+        .iter()
+        .map(|item| item.id.as_str())
+        .collect();
     for object_type in &config.object_types {
         validate_type_definition_common(
             "ObjectType",
@@ -579,9 +690,18 @@ pub fn validate_points(config: &PointsConfig) -> Result<()> {
             bail!("节点 ID 重复: {}", object_type.id);
         }
         if let Some(super_type) = object_type.super_type.as_deref() {
-            validate_super_type("ObjectType", &object_type.id, super_type)?;
+            validate_super_type("ObjectType", &object_type.id, super_type, &object_type_ids)?;
         }
+        validate_type_members("ObjectType", &object_type.id, &object_type.members)?;
     }
+    validate_super_type_cycles(
+        "ObjectType",
+        &config
+            .object_types
+            .iter()
+            .map(|item| (item.id.as_str(), item.super_type.as_deref()))
+            .collect::<Vec<_>>(),
+    )?;
     for variable_type in &config.variable_types {
         validate_type_definition_common(
             "VariableType",
@@ -595,7 +715,12 @@ pub fn validate_points(config: &PointsConfig) -> Result<()> {
             bail!("节点 ID 重复: {}", variable_type.id);
         }
         if let Some(super_type) = variable_type.super_type.as_deref() {
-            validate_super_type("VariableType", &variable_type.id, super_type)?;
+            validate_super_type(
+                "VariableType",
+                &variable_type.id,
+                super_type,
+                &variable_type_ids,
+            )?;
         }
         if let Some(data_type) = variable_type.data_type
             && matches!(data_type, PointDataType::Struct | PointDataType::Enum)
@@ -605,17 +730,16 @@ pub fn validate_points(config: &PointsConfig) -> Result<()> {
                 variable_type.id
             );
         }
+        validate_type_members("VariableType", &variable_type.id, &variable_type.members)?;
     }
-    let object_type_ids: HashSet<&str> = config
-        .object_types
-        .iter()
-        .map(|item| item.id.as_str())
-        .collect();
-    let variable_type_ids: HashSet<&str> = config
-        .variable_types
-        .iter()
-        .map(|item| item.id.as_str())
-        .collect();
+    validate_super_type_cycles(
+        "VariableType",
+        &config
+            .variable_types
+            .iter()
+            .map(|item| (item.id.as_str(), item.super_type.as_deref()))
+            .collect::<Vec<_>>(),
+    )?;
 
     // 枚举类型定义：与对象/点位/方法/视图共用节点 ID 空间。
     for enum_config in &config.enums {
@@ -1307,6 +1431,26 @@ pub fn validate_namespaces_for_endpoint(
                 own,
                 "未在该端点 namespace_uris 中暴露",
             );
+            continue;
+        }
+        if let Some(super_type) = item.super_type.as_deref()
+            && let Some(&super_ns) = object_type_ns.get(super_type)
+        {
+            if !exposed.contains(super_ns) {
+                warn_skipped(
+                    "ObjectType",
+                    &item.id,
+                    own,
+                    &format!("的父类型 {super_type} 的 namespace {super_ns} 未暴露"),
+                );
+                continue;
+            }
+            if own != super_ns {
+                bail!(
+                    "端点 {endpoint_id}: ObjectType {} 的 namespace {own} 与父类型 {super_type} 的 namespace {super_ns} 不一致",
+                    item.id
+                );
+            }
         }
     }
     for item in &points.variable_types {
@@ -1318,6 +1462,26 @@ pub fn validate_namespaces_for_endpoint(
                 own,
                 "未在该端点 namespace_uris 中暴露",
             );
+            continue;
+        }
+        if let Some(super_type) = item.super_type.as_deref()
+            && let Some(&super_ns) = variable_type_ns.get(super_type)
+        {
+            if !exposed.contains(super_ns) {
+                warn_skipped(
+                    "VariableType",
+                    &item.id,
+                    own,
+                    &format!("的父类型 {super_type} 的 namespace {super_ns} 未暴露"),
+                );
+                continue;
+            }
+            if own != super_ns {
+                bail!(
+                    "端点 {endpoint_id}: VariableType {} 的 namespace {own} 与父类型 {super_type} 的 namespace {super_ns} 不一致",
+                    item.id
+                );
+            }
         }
     }
 
@@ -2756,6 +2920,112 @@ type_definition = "TemperatureType"
         )
         .expect_err("跨命名空间引用变量类型应报错");
         assert!(error.to_string().contains("变量类型"), "{error}");
+    }
+
+    #[test]
+    fn type_super_type_can_reference_configured_type_and_checks_cycles() {
+        let valid = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+[[object_types]]
+id = "BaseTank"
+display_name = "储罐基类"
+
+[[object_types]]
+id = "TankType"
+display_name = "储罐类型"
+super_type = "BaseTank"
+
+[[objects]]
+id = "Tank1"
+parent = "Process"
+browse_name = "Tank1"
+display_name = "1 号罐"
+type_definition = "TankType"
+
+[[variable_types]]
+id = "BaseTemp"
+display_name = "基础温度"
+data_type = "double"
+
+[[variable_types]]
+id = "TempType"
+display_name = "温度类型"
+super_type = "BaseTemp"
+"#;
+        validate_points(&parse(valid)).expect("super_type 引用配置内类型应通过校验");
+
+        let self_ref = valid.replace(
+            "id = \"TankType\"\ndisplay_name = \"储罐类型\"\nsuper_type = \"BaseTank\"",
+            "id = \"TankType\"\ndisplay_name = \"储罐类型\"\nsuper_type = \"TankType\"",
+        );
+        let error = validate_points(&parse(&self_ref)).expect_err("自引用应报错");
+        assert!(error.to_string().contains("不能指向自身"), "{error}");
+
+        let cycle = valid.replace(
+            "id = \"BaseTank\"\ndisplay_name = \"储罐基类\"",
+            "id = \"BaseTank\"\ndisplay_name = \"储罐基类\"\nsuper_type = \"TankType\"",
+        );
+        let error = validate_points(&parse(&cycle)).expect_err("循环 super_type 应报错");
+        assert!(error.to_string().contains("循环依赖"), "{error}");
+
+        let unknown = valid.replace("super_type = \"BaseTank\"", "super_type = \"NoSuch\"");
+        let error = validate_points(&parse(&unknown)).expect_err("未知 super_type 应报错");
+        assert!(error.to_string().contains("super_type"), "{error}");
+    }
+
+    #[test]
+    fn type_members_are_validated() {
+        let valid = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+[[object_types]]
+id = "TankType"
+display_name = "储罐类型"
+
+[[object_types.members]]
+browse_name = "Setpoint"
+display_name = "设定值"
+data_type = "double"
+access = "read_write"
+
+[[object_types.members]]
+browse_name = "AlarmThreshold"
+display_name = "报警阈值"
+data_type = "double"
+property = true
+engineering_unit = "°C"
+engineering_unit_id = 4408652
+"#;
+        validate_points(&parse(valid)).expect("合法成员声明应通过校验");
+
+        let duplicate = format!(
+            "{valid}\n[[object_types.members]]\nbrowse_name = \"Setpoint\"\ndisplay_name = \"重复\"\ndata_type = \"double\"\n"
+        );
+        let error = validate_points(&parse(&duplicate)).expect_err("成员 BrowseName 重复应报错");
+        assert!(error.to_string().contains("重复"), "{error}");
+
+        let bad_type = valid.replace(
+            "browse_name = \"Setpoint\"\ndisplay_name = \"设定值\"\ndata_type = \"double\"",
+            "browse_name = \"Setpoint\"\ndisplay_name = \"设定值\"\ndata_type = \"enum\"",
+        );
+        let error = validate_points(&parse(&bad_type)).expect_err("成员 enum 类型应报错");
+        assert!(
+            error.to_string().contains("仅支持内置标量/数组类型"),
+            "{error}"
+        );
+
+        let orphan_unit_id = valid.replace(
+            "engineering_unit = \"°C\"\nengineering_unit_id = 4408652",
+            "engineering_unit_id = 4408652",
+        );
+        let error =
+            validate_points(&parse(&orphan_unit_id)).expect_err("缺 engineering_unit 应报错");
+        assert!(error.to_string().contains("engineering_unit_id"), "{error}");
     }
 
     fn event_points(event_extra: &str) -> String {
