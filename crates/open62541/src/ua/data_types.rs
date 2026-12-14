@@ -41,6 +41,7 @@ mod endpoint_description;
 mod enum_definition;
 mod enum_description;
 mod enum_field;
+mod enum_value_type;
 mod enumeration;
 mod eu_information;
 mod event_filter;
@@ -130,6 +131,7 @@ pub use self::{
     enum_definition::EnumDefinition,
     enum_description::EnumDescription,
     enum_field::EnumField,
+    enum_value_type::EnumValueType,
     enumeration::Enumeration,
     eu_information::EUInformation,
     event_filter::EventFilter,

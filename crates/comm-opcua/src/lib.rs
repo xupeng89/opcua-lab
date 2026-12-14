@@ -15,6 +15,9 @@ pub const PROPERTY_DESCRIPTION: &str = "Description";
 pub const PROPERTY_ENGINEERING_UNITS: &str = "EngineeringUnits";
 pub const PROPERTY_POINT_KIND: &str = "PointKind";
 pub const PROPERTY_EURANGE: &str = "EURange";
+
+/// UNECE CEFACT 单位码命名空间：`EUInformation.namespaceUri` 使用该 URI（`unitId > 0` 时）。
+pub const ENGINEERING_UNIT_NAMESPACE_URI: &str = "http://www.opcfoundation.org/UA/units/un/cefact";
 pub mod node_mapping;
 mod rejected;
 pub mod server;

@@ -6,8 +6,8 @@ use open62541_sys::UA_NS0ID_HASPROPERTY;
 use std::collections::{HashMap, HashSet};
 
 use crate::client::attributes::{
-    PointMetadata, read_access_level, read_data_type, read_point_metadata, read_user_access_level,
-    read_value_rank,
+    PointMetadata, read_access_level, read_data_type, read_point_metadata_with_data_type,
+    read_user_access_level, read_value_rank,
 };
 use crate::client::namespace::{NamespaceScope, strip_namespace_prefix};
 
@@ -200,7 +200,9 @@ pub async fn browse_tree_scoped(
 
             // 元数据是可选增强：读不到不影响节点发现本身。
             let metadata = if node_class == ua::NodeClass::VARIABLE {
-                read_point_metadata(client, &child_id).await.ok()
+                read_point_metadata_with_data_type(client, &child_id, data_type.as_ref())
+                    .await
+                    .ok()
             } else {
                 None
             };

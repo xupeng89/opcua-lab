@@ -44,6 +44,65 @@ impl PointKind {
     }
 }
 
+/// 配置级枚举类型定义；服务端注册为 `Enumeration` 子类型 DataType 节点。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnumConfig {
+    pub id: String,
+    /// 所属命名空间 URI；缺省取端点主命名空间，必须与使用它的点位同命名空间。
+    #[serde(default)]
+    pub namespace: Option<String>,
+    /// BrowseName；缺省使用 `id`。
+    #[serde(default)]
+    pub browse_name: Option<String>,
+    pub display_name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    pub variants: Vec<EnumVariantConfig>,
+}
+
+impl EnumConfig {
+    /// BrowseName 缺省回退 ID。
+    pub fn browse_name(&self) -> &str {
+        self.browse_name.as_deref().unwrap_or(&self.id)
+    }
+
+    /// 把配置值（变体名或枚举整数值）解析成 Int32 枚举值。
+    pub fn resolve_value(&self, value: &toml::Value) -> Result<i32, String> {
+        if let Some(name) = value.as_str() {
+            return self
+                .variants
+                .iter()
+                .find(|variant| variant.name == name)
+                .map(|variant| variant.value)
+                .ok_or_else(|| format!("枚举 {} 没有名为 {} 的变体", self.id, name));
+        }
+        if let Some(number) = value.as_integer() {
+            let value =
+                i32::try_from(number).map_err(|_| format!("枚举值超出 Int32 范围: {number}"))?;
+            if self.variants.iter().any(|variant| variant.value == value) {
+                return Ok(value);
+            }
+            return Err(format!("枚举 {} 没有值为 {} 的变体", self.id, value));
+        }
+        Err(format!(
+            "枚举 {} 的初始值必须是变体名（字符串）或变体值（整数）",
+            self.id
+        ))
+    }
+}
+
+/// 枚举的一个变体。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnumVariantConfig {
+    pub name: String,
+    pub value: i32,
+    /// `EnumStrings` 里展示的文本；缺省与 `name` 相同。
+    #[serde(default)]
+    pub display_name: Option<String>,
+}
+
 pub const DEFAULT_HISTORY_CAPACITY: usize = 1024;
 pub const MAX_HISTORY_CAPACITY: usize = 1_000_000;
 
@@ -95,6 +154,10 @@ pub struct PointsConfig {
     /// 自定义 OPC UA View：在标准 Views 文件夹下暴露节点子集。
     #[serde(default)]
     pub views: Vec<ViewConfig>,
+
+    /// 配置级枚举类型：服务端据此创建 `Enumeration` 子类型 DataType 节点。
+    #[serde(default)]
+    pub enums: Vec<EnumConfig>,
 
     /// 服务端历史数据；缺省开启，容量 1024，不按时间淘汰。
     #[serde(default)]
@@ -177,7 +240,9 @@ impl PointsConfig {
                     modbus: None,
                     point_kind: field.point_kind,
                     engineering_unit: field.engineering_unit.clone(),
+                    engineering_unit_id: field.engineering_unit_id,
                     data_type: field.data_type,
+                    enum_type: field.enum_type.clone(),
                     initial_value: Some(field.initial_value.clone()),
                     access: field.access.clone(),
                     read_roles: point.read_roles.clone(),
@@ -272,7 +337,15 @@ pub struct PointConfig {
     /// 工程单位（如 `°C`、`bar`、`m³/h`），作为 UA 属性 `EngineeringUnits` 暴露。
     #[serde(default)]
     pub engineering_unit: Option<String>,
+    /// 工程单位的 UNECE 码（如 `°C` = 4408652）；缺省为 0（未指定码，只显示单位名称）。
+    ///
+    /// 必须与 `engineering_unit` 同时配置。
+    #[serde(default)]
+    pub engineering_unit_id: Option<i32>,
     pub data_type: PointDataType,
+    /// 枚举类型 ID；仅 `data_type = "enum"` 时必填。
+    #[serde(default)]
+    pub enum_type: Option<String>,
     /// 标量/数组的初始值；`data_type = "struct"` 时不使用（值在字段里给出）。
     #[serde(default)]
     pub initial_value: Option<toml::Value>,
@@ -419,7 +492,13 @@ pub struct StructFieldConfig {
     pub point_kind: PointKind,
     #[serde(default)]
     pub engineering_unit: Option<String>,
+    /// 工程单位的 UNECE 码；必须与 `engineering_unit` 同时配置。
+    #[serde(default)]
+    pub engineering_unit_id: Option<i32>,
     pub data_type: PointDataType,
+    /// 枚举类型 ID；仅 `data_type = "enum"` 时必填。
+    #[serde(default)]
+    pub enum_type: Option<String>,
     pub initial_value: toml::Value,
     pub access: PointAccess,
     #[serde(default)]
@@ -440,6 +519,8 @@ pub enum PointDataType {
     Int32Array,
     /// 结构体：加载时展开为对象与子点位，不产生单值节点。
     Struct,
+    /// 配置级枚举：值按 Int32 存储，地址空间 DataType 指向自定义 Enumeration 节点。
+    Enum,
 }
 
 impl PointDataType {

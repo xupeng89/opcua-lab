@@ -23,6 +23,11 @@ use comm_config::MqttTlsConfig;
 
 /// 配置 → rumqttc transport；调用方只在配了 `tls` 段时调用它。
 pub(crate) fn transport(config: &MqttTlsConfig) -> Result<Transport> {
+    // 先把纯配置错误拦在最前面：不匹配的 cert/key 组合不该受系统根证书库加载结果影响。
+    if config.client_cert_file.is_some() != config.client_key_file.is_some() {
+        bail!("client_cert_file 与 client_key_file 必须同时配置");
+    }
+
     let roots = root_store(config)?;
 
     let builder = ClientConfig::builder().with_root_certificates(roots);
@@ -30,8 +35,7 @@ pub(crate) fn transport(config: &MqttTlsConfig) -> Result<Transport> {
         (Some(cert), Some(key)) => builder
             .with_client_auth_cert(load_certs(Path::new(cert))?, load_key(Path::new(key))?)
             .with_context(|| format!("MQTT TLS 客户端证书与私钥不匹配: {cert}"))?,
-        (None, None) => builder.with_no_client_auth(),
-        _ => bail!("client_cert_file 与 client_key_file 必须同时配置"),
+        _ => builder.with_no_client_auth(),
     };
 
     if config.insecure_skip_verify {

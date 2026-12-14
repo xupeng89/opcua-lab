@@ -4,7 +4,7 @@ mod common;
 
 use anyhow::{Context, Result};
 use comm_opcua::client::{browse_objects, read_typed_value, resolve_namespace};
-use common::{TempConfig, free_port, server_toml, spawn_server, wait_connectable};
+use common::{TestServer, free_port, wait_connectable};
 use open62541::ClientBuilder;
 use std::time::Duration;
 
@@ -26,15 +26,16 @@ access = "read_write"
 #[tokio::test]
 async fn short_lived_secure_channel_renews_without_losing_session() -> Result<()> {
     let port = free_port()?;
-    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
-    let config = TempConfig::write(port, &server_toml(port), POINTS)?;
-    let mut server = spawn_server(config.dir())?;
+    // TestServer 守卫保证断言失败时也会回收子进程，不会遗留仍在监听的 Server。
+    let (endpoint, _server) = TestServer::start(port, POINTS)?;
     let _ = wait_connectable(&endpoint).await?;
 
-    // 2s 寿命意味着 open62541 在约 1.5s 时发送 OPN 续期；等 6s 后读值仍成功，
-    // 说明续期没有把会话/订阅链路弄丢。
+    // 续期发生在通道寿命的 75%（约 4.5s），寿命到期前留 1.5s 余量；
+    // 之前用 2s 寿命只有 0.5s 余量，CI 繁忙时会因续期延迟而“偶发”失败。
+    // 等 9s 跨过完整寿命后读值仍成功，说明续期没有把会话/订阅链路弄丢。
+    let lifetime = Duration::from_secs(6);
     let client = ClientBuilder::default()
-        .secure_channel_life_time(Duration::from_secs(2))
+        .secure_channel_life_time(lifetime)
         .connect(&endpoint)?
         .into_async();
     let ns = resolve_namespace(&client, "urn:dtsp:opcua:lab").await?;
@@ -43,16 +44,25 @@ async fn short_lived_secure_channel_renews_without_losing_session() -> Result<()
         .get("Process.Temperature")
         .context("未发现 Temperature")?;
 
-    assert_eq!(read_typed_value(&client, temperature).await?, "25.000");
-    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!(
+        read_typed_value(&client, temperature)
+            .await
+            .context("续期前读值失败")?,
+        "25.000"
+    );
+    tokio::time::sleep(lifetime + Duration::from_secs(3)).await;
     assert_eq!(
         client.state().connect_status.name(),
         "Good",
         "续期后连接状态应保持 Good"
     );
-    assert_eq!(read_typed_value(&client, temperature).await?, "25.000");
+    assert_eq!(
+        read_typed_value(&client, temperature)
+            .await
+            .context("续期后读值失败")?,
+        "25.000",
+        "续期后会话应仍可用"
+    );
 
-    let _ = server.kill();
-    let _ = server.wait();
     Ok(())
 }

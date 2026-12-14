@@ -10,12 +10,16 @@ use crate::security::SecuritySettings;
 use anyhow::{Context, Result};
 use comm_config::{OpcuaConfig, PointAccess, PointDataType, PointsConfig};
 use comm_core::PointStore;
-use open62541::{Attributes, Node, ObjectNode, Server, ServerRunner, VariableNode, ua};
+use open62541::{
+    Attributes, CustomDataType, DataTypeNode, Node, ObjectNode, Server, ServerRunner, VariableNode,
+    ua,
+};
 use open62541_sys::{
     UA_NS0ID_ANALOGITEMTYPE, UA_NS0ID_BASEDATAVARIABLETYPE, UA_NS0ID_BASEOBJECTTYPE,
-    UA_NS0ID_HASCOMPONENT, UA_NS0ID_HASPROPERTY, UA_NS0ID_OBJECTSFOLDER, UA_NS0ID_ORGANIZES,
-    UA_NS0ID_PROPERTYTYPE, UA_NS0ID_RANGE, UA_NS0ID_STRING, UA_NS0ID_UINT32, UA_NS0ID_UINT64,
-    UA_NS0ID_VIEWSFOLDER,
+    UA_NS0ID_ENUMERATION, UA_NS0ID_ENUMVALUETYPE, UA_NS0ID_EUINFORMATION, UA_NS0ID_HASCOMPONENT,
+    UA_NS0ID_HASPROPERTY, UA_NS0ID_HASSUBTYPE, UA_NS0ID_LOCALIZEDTEXT, UA_NS0ID_OBJECTSFOLDER,
+    UA_NS0ID_ORGANIZES, UA_NS0ID_PROPERTYTYPE, UA_NS0ID_RANGE, UA_NS0ID_STRING, UA_NS0ID_UINT32,
+    UA_NS0ID_UINT64, UA_NS0ID_VIEWSFOLDER,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -78,6 +82,54 @@ fn add_text_property(
     Ok(())
 }
 
+/// 给点位挂标准 `EngineeringUnits` Property（值为 EUInformation 结构）。
+///
+/// 旧实现把单位写成纯字符串；改成 EUInformation 后 UaExpert / 第三方客户端
+/// 能读到单位码（UNECE）、单位名称与描述。NodeId 仍为
+/// `<owner-id>.__meta.EngineeringUnits`，BrowseName 与引用关系不变。
+fn add_eu_information_property(
+    server: &Server,
+    ns: u16,
+    parent_node_id: &ua::NodeId,
+    owner_id: &str,
+    unit: &str,
+    unit_id: i32,
+) -> Result<()> {
+    let meta_id = format!("{owner_id}.__meta.{}", crate::PROPERTY_ENGINEERING_UNITS);
+    let node_id = ua::NodeId::string(ns, &meta_id);
+    let display_name = ua::LocalizedText::new("zh-CN", crate::PROPERTY_ENGINEERING_UNITS)?;
+    let attributes = ua::VariableAttributes::default()
+        .with_data_type(&ua::NodeId::ns0(UA_NS0ID_EUINFORMATION))
+        .with_value_rank(-1)
+        .with_access_level(&ua::AccessLevelType::NONE.with_current_read(true))
+        .with_display_name(&display_name);
+
+    server
+        .add_variable_node(VariableNode {
+            requested_new_node_id: Some(node_id.clone()),
+            parent_node_id: parent_node_id.clone(),
+            reference_type_id: ua::NodeId::ns0(UA_NS0ID_HASPROPERTY),
+            browse_name: ua::QualifiedName::new(ns, crate::PROPERTY_ENGINEERING_UNITS),
+            type_definition: ua::NodeId::ns0(UA_NS0ID_PROPERTYTYPE),
+            attributes,
+        })
+        .with_context(|| format!("注册 EngineeringUnits 失败: {owner_id}"))?;
+
+    // unitId = 0 表示未指定单位码，此时 namespaceUri 留空（按规范约定）。
+    let namespace_uri = if unit_id > 0 {
+        crate::ENGINEERING_UNIT_NAMESPACE_URI
+    } else {
+        ""
+    };
+    let value = ua::EUInformation::new(namespace_uri, unit_id, unit, unit)
+        .with_context(|| format!("构造 EngineeringUnits 失败: {owner_id}"))?;
+    server
+        .write_value(&node_id, &ua::Variant::scalar(value))
+        .with_context(|| format!("写入 EngineeringUnits 失败: {owner_id}"))?;
+
+    Ok(())
+}
+
 /// 给模拟量点位挂标准 `EURange` Property（`AnalogItemType` 的必选组件）。
 ///
 /// 值是 UA `Range` 结构（`low` / `high`），线路上按 `ExtensionObject` 编码；客户端读出来
@@ -117,6 +169,113 @@ fn add_range_property(
         .with_context(|| format!("写入 EURange 失败: {owner_id}"))?;
 
     Ok(())
+}
+
+/// 给枚举 DataType 节点挂标准 `EnumValues` 属性（EnumValueType[]，值显式给出）。
+///
+/// 支持任意 int32 取值（稀疏值、位/状态码）；BrowseName 取 ns0 的 `EnumValues`。
+fn add_enum_values_property(
+    server: &Server,
+    ns: u16,
+    type_node_id: &ua::NodeId,
+    enum_id: &str,
+    ordered: &[&comm_config::EnumVariantConfig],
+) -> Result<()> {
+    let values_id = format!("{enum_id}.EnumValues");
+    let node_id = ua::NodeId::string(ns, &values_id);
+    let display_name = ua::LocalizedText::new("zh-CN", "EnumValues")?;
+    let attributes = ua::VariableAttributes::default()
+        .with_data_type(&ua::NodeId::ns0(UA_NS0ID_ENUMVALUETYPE))
+        .with_value_rank(1)
+        .with_array_dimensions(&[0])
+        .with_access_level(&ua::AccessLevelType::NONE.with_current_read(true))
+        .with_display_name(&display_name);
+
+    server
+        .add_variable_node(VariableNode {
+            requested_new_node_id: Some(node_id.clone()),
+            parent_node_id: type_node_id.clone(),
+            reference_type_id: ua::NodeId::ns0(UA_NS0ID_HASPROPERTY),
+            browse_name: ua::QualifiedName::new(0, "EnumValues"),
+            type_definition: ua::NodeId::ns0(UA_NS0ID_PROPERTYTYPE),
+            attributes,
+        })
+        .with_context(|| format!("注册枚举 {enum_id} 的 EnumValues 失败"))?;
+
+    let mut entries = Vec::with_capacity(ordered.len());
+    for variant in ordered {
+        let label = variant.display_name.as_deref().unwrap_or(&variant.name);
+        entries.push(
+            ua::EnumValueType::new(variant.value, label, label)
+                .with_context(|| format!("构造枚举 {enum_id} 的 EnumValues 失败"))?,
+        );
+    }
+    server
+        .write_value(
+            &node_id,
+            &ua::Variant::array(ua::Array::from_slice(&entries)),
+        )
+        .with_context(|| format!("写入枚举 {enum_id} 的 EnumValues 失败"))?;
+    Ok(())
+}
+
+/// 给枚举 DataType 节点挂标准 `EnumStrings` 属性（按值排序的 LocalizedText[]）。
+///
+/// 只有取值恰为 `0..n-1` 时才能用下标表达，因此调用方只在连续取值时写该属性；
+/// 稀疏取值由 `EnumValues` 与 `EnumDefinition` 表达。
+fn add_enum_strings_property(
+    server: &Server,
+    ns: u16,
+    type_node_id: &ua::NodeId,
+    enum_id: &str,
+    ordered: &[&comm_config::EnumVariantConfig],
+) -> Result<()> {
+    let strings_id = format!("{enum_id}.EnumStrings");
+    let node_id = ua::NodeId::string(ns, &strings_id);
+    let display_name = ua::LocalizedText::new("zh-CN", "EnumStrings")?;
+    let attributes = ua::VariableAttributes::default()
+        .with_data_type(&ua::NodeId::ns0(UA_NS0ID_LOCALIZEDTEXT))
+        .with_value_rank(1)
+        .with_array_dimensions(&[0])
+        .with_access_level(&ua::AccessLevelType::NONE.with_current_read(true))
+        .with_display_name(&display_name);
+
+    server
+        .add_variable_node(VariableNode {
+            requested_new_node_id: Some(node_id.clone()),
+            parent_node_id: type_node_id.clone(),
+            reference_type_id: ua::NodeId::ns0(UA_NS0ID_HASPROPERTY),
+            browse_name: ua::QualifiedName::new(0, "EnumStrings"),
+            type_definition: ua::NodeId::ns0(UA_NS0ID_PROPERTYTYPE),
+            attributes,
+        })
+        .with_context(|| format!("注册枚举 {enum_id} 的 EnumStrings 失败"))?;
+
+    let mut ordered_texts = Vec::with_capacity(ordered.len());
+    for variant in ordered {
+        ordered_texts.push(
+            ua::LocalizedText::new(
+                "zh-CN",
+                variant.display_name.as_deref().unwrap_or(&variant.name),
+            )
+            .with_context(|| format!("构造枚举 {enum_id} 的 EnumStrings 失败"))?,
+        );
+    }
+    server
+        .write_value(
+            &node_id,
+            &ua::Variant::array(ua::Array::from_slice(&ordered_texts)),
+        )
+        .with_context(|| format!("写入枚举 {enum_id} 的 EnumStrings 失败"))?;
+    Ok(())
+}
+
+/// `EnumStrings` 按下标对应枚举值，只有取值恰为 `0..n-1` 时语义才成立。
+fn enum_values_are_contiguous(ordered: &[&comm_config::EnumVariantConfig]) -> bool {
+    ordered
+        .iter()
+        .enumerate()
+        .all(|(index, variant)| variant.value == index as i32)
 }
 
 /// 创建一个 Server 实例：注册命名空间、诊断节点、对象层级与点位节点。
@@ -247,6 +406,65 @@ pub(crate) fn configure_server(
         .iter()
         .map(|event| event.source.as_str())
         .collect();
+
+    // 枚举类型：在声明命名空间下建 Enumeration 子类型 DataType 节点 + EnumStrings。
+    // 命名空间未在该端点暴露时整条跳过，与对象/点位规则一致。
+    let mut enum_nodes: HashMap<String, (u16, ua::NodeId, CustomDataType)> = HashMap::new();
+    for enum_config in &points.enums {
+        let Some(ns) = resolve_node_namespace(
+            enum_config.namespace.as_deref(),
+            primary,
+            &opcua.namespace_uris,
+            &ns_list,
+        ) else {
+            continue;
+        };
+        let node_id = ua::NodeId::string(ns, &enum_config.id);
+        let display_name = ua::LocalizedText::new("zh-CN", &enum_config.display_name)?;
+        let attributes = ua::DataTypeAttributes::default().with_display_name(&display_name);
+        server
+            .add_data_type_node(DataTypeNode {
+                requested_new_node_id: Some(node_id.clone()),
+                parent_node_id: ua::NodeId::ns0(UA_NS0ID_ENUMERATION),
+                reference_type_id: ua::NodeId::ns0(UA_NS0ID_HASSUBTYPE),
+                browse_name: ua::QualifiedName::new(ns, enum_config.browse_name()),
+                attributes,
+            })
+            .with_context(|| format!("注册枚举类型 {} 失败", enum_config.id))?;
+
+        // 注册枚举的 UA_DataType：客户端写入的 Int32 会被调整成该枚举类型，
+        // 同时 DataTypeDefinition 属性可读（UaExpert 1.04 据此显示 EnumDefinition）。
+        let mut ordered: Vec<&comm_config::EnumVariantConfig> =
+            enum_config.variants.iter().collect();
+        ordered.sort_by_key(|variant| variant.value);
+        let fields = ordered
+            .iter()
+            .map(|variant| {
+                let label = variant.display_name.as_deref().unwrap_or(&variant.name);
+                ua::EnumField::new(&variant.name, variant.value, label, label)
+                    .with_context(|| format!("构造枚举 {} 的字段失败", enum_config.id))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let definition = ua::EnumDefinition::new(ua::Array::from_slice(&fields));
+        let description = ua::EnumDescription::new_enumeration(
+            node_id.clone(),
+            ua::QualifiedName::new(ns, enum_config.browse_name()),
+            definition,
+        );
+        server
+            .add_data_type_from_description(&ua::ExtensionObject::new(&description))
+            .with_context(|| format!("注册枚举类型 {} 的自定义类型失败", enum_config.id))?;
+        let custom_type = server
+            .find_custom_data_type(&node_id)
+            .with_context(|| format!("注册后找不到枚举类型 {} 的 UA_DataType", enum_config.id))?;
+
+        // EnumValues 支持任意 int32 取值；EnumStrings 只适用于 0..n-1 连续取值。
+        add_enum_values_property(&server, ns, &node_id, &enum_config.id, &ordered)?;
+        if enum_values_are_contiguous(&ordered) {
+            add_enum_strings_property(&server, ns, &node_id, &enum_config.id, &ordered)?;
+        }
+        enum_nodes.insert(enum_config.id.clone(), (ns, node_id, custom_type));
+    }
 
     // 创建 OPC UA Object 节点：按父子依赖分层，父对象必须先创建。
     // 值里的 u16 是该对象自身的 namespace 索引；未暴露的对象整棵子树跳过。
@@ -386,6 +604,27 @@ pub(crate) fn configure_server(
             point.parent
         );
 
+        // 枚举点位的变量 DataType 指向自定义枚举节点；值仍按 Int32 编码。
+        let (data_type, enum_type) = if point.data_type == PointDataType::Enum {
+            let enum_name = point
+                .enum_type
+                .as_deref()
+                .with_context(|| format!("枚举点位 {} 缺少 enum_type", point.id))?;
+            let Some((enum_ns, enum_node_id, custom_type)) = enum_nodes.get(enum_name) else {
+                // 枚举类型所在 ns 未暴露；validator 已给出 warning。
+                continue;
+            };
+            anyhow::ensure!(
+                *enum_ns == ns,
+                "Point {} 与枚举类型 {} 的 namespace 不一致",
+                point.id,
+                enum_name
+            );
+            (enum_node_id.clone(), Some(*custom_type))
+        } else {
+            (point_ua_data_type(point.data_type), None)
+        };
+
         let access = match point.access {
             PointAccess::ReadOnly => ua::AccessLevelType::NONE.with_current_read(true),
             PointAccess::ReadWrite => ua::AccessLevelType::NONE
@@ -412,7 +651,7 @@ pub(crate) fn configure_server(
         // ValueRank = 1 时必须给出 1 个 ArrayDimensions（0 表示维度未知），
         // 否则 open62541 在写 ArrayDimensions 属性时返回 BadTypeMismatch。
         let mut attributes = ua::VariableAttributes::default()
-            .with_data_type(&point_ua_data_type(point.data_type))
+            .with_data_type(&data_type)
             .with_access_level(&access)
             .with_display_name(&display_name)
             .with_value_rank(value_rank);
@@ -439,6 +678,7 @@ pub(crate) fn configure_server(
                     write_stats: write_stats.clone(),
                     write_back: write_back.cloned(),
                     history: Arc::clone(history),
+                    enum_type,
                 },
             )
             .with_context(|| format!("注册点位 {} 的变量节点失败", point.id))?;
@@ -471,13 +711,13 @@ pub(crate) fn configure_server(
             point.point_kind.label(),
         )?;
         if let Some(unit) = point.engineering_unit.as_deref() {
-            add_text_property(
+            add_eu_information_property(
                 &server,
                 ns,
                 &point_node_id,
                 &point.id,
-                crate::PROPERTY_ENGINEERING_UNITS,
                 unit,
+                point.engineering_unit_id.unwrap_or(0),
             )?;
         }
 

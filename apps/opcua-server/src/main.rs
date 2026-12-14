@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use comm_config::{
     DEFAULT_STARTUP_CONFIG, OpcuaConnections, OpcuaRole, SecurityPathUpdate, load_config,
     load_points, resolve_startup_paths, set_security_paths_full, validate_config, validate_points,
@@ -7,9 +7,10 @@ use comm_modbus::{ModbusConnections, ModbusSource};
 use comm_opcua::{
     LdsServer, PointValueSource, SimulationSource, StaticSource, run_server_with_source,
     security::{
-        ServerSecurityPrecheck, create_local_ca, default_rejected_dir, ensure_dir_ready,
-        format_unix_utc_date, generate_csr, initialize_server_certificates, load_local_ca,
-        sign_csr, startup_hint,
+        ServerSecurityPrecheck, TrustMode, create_local_ca, default_rejected_dir, ensure_dir_ready,
+        find_issuer_certificate, format_unix_utc_date, generate_csr,
+        initialize_server_certificates, inspect_file, list_rejected_certificates, load_local_ca,
+        sign_csr, startup_hint, suggested_trust_mode, trust_certificate,
     },
 };
 use std::path::{Path, PathBuf};
@@ -20,6 +21,28 @@ enum SourceKind {
     Simulation,
     Static,
     Modbus,
+}
+
+/// `--trust` 的信任方式。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrustChoice {
+    /// 优先信任签发 CA，找不到时退回信任叶子证书。
+    Auto,
+    /// 必须找到并信任签发 CA。
+    Issuer,
+    /// 只信任该叶子证书。
+    Leaf,
+}
+
+impl TrustChoice {
+    fn parse(value: &str) -> Result<Self> {
+        match value {
+            "auto" => Ok(Self::Auto),
+            "issuer" | "ca" => Ok(Self::Issuer),
+            "leaf" => Ok(Self::Leaf),
+            other => bail!("未知信任方式 {other}；可选 auto / issuer / leaf"),
+        }
+    }
 }
 
 /// 启动参数。默认读 `config/active.toml`，由它选择 server/points；
@@ -39,6 +62,9 @@ struct Args {
     import_key: Option<PathBuf>,
     force: bool,
     check_security: bool,
+    list_rejected: bool,
+    trust_cert: Option<PathBuf>,
+    trust_mode: TrustChoice,
 }
 
 /// 解析 `--source <simulation|static|modbus>`、`--profile <name>`、
@@ -57,6 +83,10 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args> {
     let mut import_key = None;
     let mut force = false;
     let mut check_security = false;
+    let mut list_rejected = false;
+    let mut trust_cert = None;
+    let mut trust_mode = TrustChoice::Auto;
+    let mut trust_mode_given = false;
     let mut args = args.peekable();
     while let Some(arg) = args.next() {
         if let Some(value) = arg.strip_prefix("--profile=") {
@@ -89,6 +119,15 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args> {
         }
         if let Some(value) = arg.strip_prefix("--import-key=") {
             import_key = Some(PathBuf::from(value));
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--trust=") {
+            trust_cert = Some(PathBuf::from(value));
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--trust-mode=") {
+            trust_mode = TrustChoice::parse(value)?;
+            trust_mode_given = true;
             continue;
         }
         match arg.as_str() {
@@ -131,6 +170,22 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args> {
             "--check-security" => {
                 check_security = true;
             }
+            "--list-rejected" => {
+                list_rejected = true;
+            }
+            "--trust" => {
+                let Some(value) = args.next() else {
+                    bail!("--trust 需要一个证书文件路径（DER/PEM）");
+                };
+                trust_cert = Some(PathBuf::from(value));
+            }
+            "--trust-mode" => {
+                let Some(value) = args.next() else {
+                    bail!("--trust-mode 需要一个取值：auto / issuer / leaf");
+                };
+                trust_mode = TrustChoice::parse(&value)?;
+                trust_mode_given = true;
+            }
             "--source" => {
                 let Some(value) = args.next() else {
                     bail!("--source 需要一个取值：simulation / static / modbus");
@@ -167,10 +222,17 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args> {
                      [--points <points.toml>] [--init-ca] [--init-security] \
                      [--csr <name>] [--sign-csr <csr>] [--sign-out <cert>] \
                      [--import-cert <cert>] [--import-key <key>] [--force] \
-                     [--check-security]"
+                     [--check-security] [--list-rejected] \
+                     [--trust <cert>] [--trust-mode auto|issuer|leaf]"
                 )
             }
         }
+    }
+    if trust_mode_given && trust_cert.is_none() {
+        bail!("--trust-mode 必须与 --trust 一起使用");
+    }
+    if list_rejected && trust_cert.is_some() {
+        bail!("--list-rejected 与 --trust 不能同时使用");
     }
     Ok(Args {
         source: kind,
@@ -186,6 +248,9 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args> {
         import_key,
         force,
         check_security,
+        list_rejected,
+        trust_cert,
+        trust_mode,
     })
 }
 
@@ -385,6 +450,177 @@ fn import_external_certificate(
     Ok(())
 }
 
+/// 打印各安全 Server 连接 configured rejected 目录里的被拒证书。
+///
+/// rejected 是运维线索，不是信任来源：这里只读目录、不改配置、不写信任目录。
+fn list_rejected_cli(server_path: &Path, connections: &OpcuaConnections) -> Result<()> {
+    let secure = connections
+        .iter()
+        .filter(|connection| connection.opcua.security_policy != "None")
+        .collect::<Vec<_>>();
+    if secure.is_empty() {
+        bail!("没有启用的安全 Server 连接，无法读取 rejected 目录");
+    }
+
+    let fallback = default_rejected_dir(server_path);
+    let mut total = 0usize;
+    for connection in secure {
+        let dir = connection
+            .opcua
+            .security
+            .as_ref()
+            .and_then(|security| security.rejected_dir.as_deref())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| fallback.clone());
+        let entries = list_rejected_certificates(&dir)?;
+        total += entries.len();
+        comm_core::log_out!(
+            "[Security] rejected 目录: {}（连接 {}{}）",
+            dir.display(),
+            connection.id,
+            if dir.is_dir() {
+                ""
+            } else {
+                "，目录不存在"
+            }
+        );
+        if entries.is_empty() {
+            comm_core::log_out!("[Security]   没有被拒证书");
+            continue;
+        }
+        for entry in &entries {
+            match &entry.info {
+                Some(info) => comm_core::log_out!(
+                    "[Security]   {} CN={} 签发={} 到期={} SHA256={}",
+                    entry.file_name,
+                    info.subject_common_name.as_deref().unwrap_or("<无>"),
+                    info.issuer_common_name.as_deref().unwrap_or("<无>"),
+                    format_unix_utc_date(info.not_after_unix),
+                    info.sha256_fingerprint
+                ),
+                None => comm_core::log_out!(
+                    "[Security]   {} 无法解析: {}",
+                    entry.file_name,
+                    entry.error.as_deref().unwrap_or("未知错误")
+                ),
+            }
+        }
+    }
+
+    if total == 0 {
+        comm_core::log_out!(
+            "[Security] 共 0 张被拒证书；确认 security.rejected_dir 已配置（--init-security 会自动写回，Server TUI 安全页按 c 也可写回）"
+        );
+    } else {
+        comm_core::log_out!(
+            "[Security] 共 {total} 张；用 --trust <文件> 提升进 trust_list（rejected 原文件保留）"
+        );
+    }
+    Ok(())
+}
+
+/// 信任提升时可搜索签发 CA 的目录：trust_list 本身、其父目录与父目录下的 `ca`。
+fn trust_candidate_dirs(trust_dir: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![trust_dir.to_path_buf()];
+    if let Some(parent) = trust_dir.parent() {
+        dirs.push(parent.to_path_buf());
+        dirs.push(parent.join("ca"));
+    }
+    dirs
+}
+
+/// 把一个证书文件提升进 trust_list，供无 TUI 环境做外部 CA 联调。
+///
+/// `auto` 优先信任签发 CA（在 trust_list/父目录/ca 中找），找不到才退回叶子证书；
+/// `issuer` 要求必须找到 CA；`leaf` 始终信任传入的证书本身。
+fn trust_certificate_cli(
+    connections: &OpcuaConnections,
+    source: &Path,
+    choice: TrustChoice,
+) -> Result<()> {
+    let connection = connections
+        .iter()
+        .find(|connection| connection.opcua.security_policy != "None")
+        .context("没有启用的安全 Server 连接，无法确定 trust_list")?;
+    let security = connection.opcua.security.clone().unwrap_or_default();
+    let trust_dir = security.trust_list.map(PathBuf::from).with_context(|| {
+        format!(
+            "连接 {} 未配置 security.trust_list；先运行 --init-security 或手工配置信任目录",
+            connection.id
+        )
+    })?;
+
+    let source = source.to_path_buf();
+    ensure!(source.is_file(), "证书文件不存在: {}", source.display());
+    let info =
+        inspect_file(&source).with_context(|| format!("解析证书失败: {}", source.display()))?;
+    let candidate_dirs = trust_candidate_dirs(&trust_dir);
+
+    let (mode, target) = match choice {
+        TrustChoice::Leaf => (TrustMode::Leaf, source.clone()),
+        TrustChoice::Auto => {
+            let (mode, candidate) = suggested_trust_mode(&info, &candidate_dirs);
+            (
+                mode,
+                candidate
+                    .map(|(path, _)| path)
+                    .unwrap_or_else(|| source.clone()),
+            )
+        }
+        TrustChoice::Issuer => {
+            let (path, _) = find_issuer_certificate(&info, &candidate_dirs).with_context(|| {
+                format!(
+                    "找不到 {} 的签发 CA（搜索: {}）；把 CA 的 DER 放进这些目录，或改用 --trust-mode leaf",
+                    source.display(),
+                    candidate_dirs
+                        .iter()
+                        .map(|dir| dir.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            })?;
+            (TrustMode::Issuer, path)
+        }
+    };
+
+    let promotion = trust_certificate(&target, &trust_dir, mode)?;
+    if promotion.already_trusted {
+        comm_core::log_out!(
+            "[Security] {} 已在信任目录，未重复写入: {}",
+            mode.label(),
+            promotion.destination.display()
+        );
+        return Ok(());
+    }
+
+    comm_core::log_out!(
+        "[Security] 已信任{}: {} -> {}",
+        mode.label(),
+        target.display(),
+        promotion.destination.display()
+    );
+    comm_core::log_out!(
+        "[Security]   CN={} 签发={} 到期={} SHA256={}",
+        promotion
+            .info
+            .subject_common_name
+            .as_deref()
+            .unwrap_or("<无>"),
+        promotion
+            .info
+            .issuer_common_name
+            .as_deref()
+            .unwrap_or("<无>"),
+        format_unix_utc_date(promotion.info.not_after_unix),
+        promotion.info.sha256_fingerprint
+    );
+    comm_core::log_out!(
+        "[Security] 连接 {} 的信任目录约 1 秒内热重载；客户端重连即可（rejected 原文件保留）",
+        connection.id
+    );
+    Ok(())
+}
+
 /// 创建本地根 CA，并分发到服务端/客户端默认信任目录；不覆盖已有 CA。
 fn initialize_local_ca(server_path: &Path) -> Result<()> {
     let pki = server_path
@@ -512,10 +748,30 @@ fn main() -> Result<()> {
             || args.sign_out.is_some()
             || args.import_cert.is_some()
             || args.import_key.is_some()
+            || args.list_rejected
+            || args.trust_cert.is_some()
         {
-            bail!("--check-security 不能与初始化、CSR 或导入参数同时使用");
+            bail!("--check-security 不能与初始化、CSR、导入或信任参数同时使用");
         }
         return check_server_security(&opcua);
+    }
+
+    let trust_action = args.list_rejected || args.trust_cert.is_some();
+    let init_action = args.init_ca
+        || args.init_security
+        || args.csr.is_some()
+        || args.sign_csr.is_some()
+        || args.sign_out.is_some()
+        || args.import_cert.is_some()
+        || args.import_key.is_some();
+    if trust_action && init_action {
+        bail!("--list-rejected / --trust 不能与初始化、CSR 或导入参数同时使用");
+    }
+    if args.list_rejected {
+        return list_rejected_cli(server_path, &opcua);
+    }
+    if let Some(source) = args.trust_cert.as_deref() {
+        return trust_certificate_cli(&opcua, source, args.trust_mode);
     }
 
     let points = load_points(points_path)?;
@@ -664,7 +920,7 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{SourceKind, build_source, check_server_security, parse_args};
+    use super::{SourceKind, TrustChoice, build_source, check_server_security, parse_args};
     use anyhow::Result;
     use comm_config::{AppConfig, ApplicationConfig, OpcuaConnections, OpcuaRole};
     use std::path::PathBuf;
@@ -813,6 +1069,56 @@ mod tests {
         .unwrap();
         assert!(args.check_security);
         assert_eq!(args.profile.as_deref(), Some("secure"));
+    }
+
+    #[test]
+    fn rejected_and_trust_flags_are_selectable() {
+        let args = parse_args(["--list-rejected"].into_iter().map(String::from)).unwrap();
+        assert!(args.list_rejected);
+        assert!(args.trust_cert.is_none());
+        assert_eq!(args.trust_mode, TrustChoice::Auto);
+
+        let args = parse_args(
+            [
+                "--trust",
+                "pki/rejected/UaExpert[AB].der",
+                "--trust-mode",
+                "issuer",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(
+            args.trust_cert,
+            Some(PathBuf::from("pki/rejected/UaExpert[AB].der"))
+        );
+        assert_eq!(args.trust_mode, TrustChoice::Issuer);
+
+        let args = parse_args(["--trust=pki/client.der"].into_iter().map(String::from)).unwrap();
+        assert_eq!(args.trust_mode, TrustChoice::Auto);
+
+        assert!(parse_args(["--trust"].into_iter().map(String::from)).is_err());
+        assert!(
+            parse_args(["--trust-mode", "leaf"].into_iter().map(String::from)).is_err(),
+            "--trust-mode 必须与 --trust 一起使用"
+        );
+        assert!(
+            parse_args(
+                ["--trust", "a.der", "--trust-mode", "bogus"]
+                    .into_iter()
+                    .map(String::from)
+            )
+            .is_err()
+        );
+        assert!(
+            parse_args(
+                ["--list-rejected", "--trust", "a.der"]
+                    .into_iter()
+                    .map(String::from)
+            )
+            .is_err()
+        );
     }
 
     #[test]

@@ -464,6 +464,35 @@ pub struct Server {
     state: Arc<RunnerState>,
 }
 
+/// Handle to a custom `UA_DataType` registered with a [`Server`].
+///
+/// The pointer stays valid for the lifetime of the server that registered it.
+#[derive(Clone, Copy, Debug)]
+pub struct CustomDataType(*const open62541_sys::UA_DataType);
+
+impl CustomDataType {
+    /// Creates an Int32 scalar variant typed as this custom DataType.
+    ///
+    /// Enumeration types are stored as 4-byte integers internally and encoded
+    /// as Int32 on the wire.
+    #[must_use]
+    pub fn int32_variant(self, value: i32) -> ua::Variant {
+        let mut variant = ua::Variant::init();
+        let value = ua::Int32::new(value);
+        let ptr = value.leak_into_raw();
+        // SAFETY: `ptr` carries an owned Int32 value that the variant takes over;
+        // `self.0` is a valid UA_DataType pointer for this custom enum type.
+        unsafe {
+            open62541_sys::UA_Variant_setScalar(
+                variant.as_mut_ptr(),
+                ptr.cast(),
+                self.0,
+            );
+        }
+        variant
+    }
+}
+
 impl Server {
     /// Creates default server.
     ///
@@ -1032,6 +1061,39 @@ impl Server {
                 output_arguments_out_new_node_id,
             ),
         ))
+    }
+
+    /// Registers a custom DataType description (enum / structure) with the server.
+    ///
+    /// This makes the type known for value type checks and decoding, and exposes
+    /// the `DataTypeDefinition` attribute for clients. A description can only be
+    /// added once during the server lifetime.
+    ///
+    /// # Errors
+    ///
+    /// This fails when the description is invalid or the type ID already exists.
+    pub fn add_data_type_from_description(&self, description: &ua::ExtensionObject) -> Result<()> {
+        let status_code = ua::StatusCode::new(unsafe {
+            // SAFETY: `description` is a valid ExtensionObject; the server copies
+            // the contained description.
+            open62541_sys::UA_Server_addDataTypeFromDescription(
+                self.as_mut_ptr(),
+                description.as_ptr(),
+            )
+        });
+        Error::verify_good(&status_code)
+    }
+
+    /// Looks up a custom DataType registered with the server (for example an
+    /// enumeration added via [`Self::add_data_type_from_description`]).
+    #[must_use]
+    pub fn find_custom_data_type(&self, type_id: &ua::NodeId) -> Option<CustomDataType> {
+        // SAFETY: `Self` holds a valid server pointer; `UA_Server_findDataType`
+        // returns either null or a pointer owned by the server.
+        let data_type = unsafe {
+            open62541_sys::UA_Server_findDataType(self.as_mut_ptr(), type_id.as_ptr())
+        };
+        (!data_type.is_null()).then_some(CustomDataType(data_type))
     }
 
     /// Adds data type node to address space.

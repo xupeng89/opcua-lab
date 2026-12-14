@@ -165,6 +165,70 @@ pub fn create_local_ca(
     })
 }
 
+/// 给出 `openssl x509 -CA` 可用的 PEM 证书路径。
+///
+/// macOS 自带的 LibreSSL 不接受 DER 格式的 `-CA`，会报
+/// `Expecting: TRUSTED CERTIFICATE`，因此：
+/// 1. 同目录 `ca.pem` 存在且指纹与当前 CA 一致时直接复用；
+/// 2. 证书本身就是 PEM 时直接用；
+/// 3. 否则把 DER 转换成临时 PEM。
+///
+/// 这样不依赖 Homebrew OpenSSL。
+fn ca_certificate_pem(ca: &LocalCa, workspace: &TempDir) -> Result<PathBuf> {
+    if let Some(parent) = ca.certificate_path.parent() {
+        let sibling = parent.join("ca.pem");
+        if sibling.is_file()
+            && inspect_file(&sibling)
+                .map(|info| info.sha256_fingerprint == ca.info.sha256_fingerprint)
+                .unwrap_or(false)
+        {
+            return Ok(sibling);
+        }
+    }
+    let certificate_bytes = fs::read(&ca.certificate_path)
+        .with_context(|| format!("读取根 CA 证书失败: {}", ca.certificate_path.display()))?;
+    if certificate_bytes.starts_with(b"-----BEGIN") {
+        return Ok(ca.certificate_path.clone());
+    }
+    let pem_path = workspace.path().join("ca-converted.pem");
+    openssl::run([
+        "x509".into(),
+        "-inform".into(),
+        "DER".into(),
+        "-in".into(),
+        ca.certificate_path.clone().into_os_string(),
+        "-out".into(),
+        pem_path.clone().into_os_string(),
+    ])
+    .context("根 CA 证书 DER 转 PEM 失败")?;
+    Ok(pem_path)
+}
+
+/// 给出 `openssl x509 -CAkey` 可用的 PEM 私钥路径。
+///
+/// open62541 的 `create_certificate` 在 DER 证书模式下会同时输出 DER 私钥，
+/// 而 macOS 自带的 LibreSSL 不会自动识别 DER 私钥（`-keyform DER` 也不生效），
+/// 所以不是 PEM 时先转成临时 PEM。
+fn ca_private_key_pem(ca: &LocalCa, workspace: &TempDir) -> Result<PathBuf> {
+    let key_bytes = fs::read(&ca.private_key_path)
+        .with_context(|| format!("读取根 CA 私钥失败: {}", ca.private_key_path.display()))?;
+    if key_bytes.starts_with(b"-----BEGIN") {
+        return Ok(ca.private_key_path.clone());
+    }
+    let pem_path = workspace.path().join("ca-key-converted.pem");
+    openssl::run([
+        "pkey".into(),
+        "-inform".into(),
+        "DER".into(),
+        "-in".into(),
+        ca.private_key_path.clone().into_os_string(),
+        "-out".into(),
+        pem_path.clone().into_os_string(),
+    ])
+    .context("根 CA 私钥 DER 转 PEM 失败")?;
+    Ok(pem_path)
+}
+
 /// 用本地 CA 签发一张叶子证书（证书 + 私钥，DER/PEM 混合返回）。
 pub fn issue_leaf(ca: &LocalCa, spec: &CertificateSpec) -> Result<GeneratedCertificate> {
     spec.validate()?;
@@ -192,6 +256,8 @@ pub fn issue_leaf(ca: &LocalCa, spec: &CertificateSpec) -> Result<GeneratedCerti
     fs::write(&ext_path, openssl::san_extension(spec))
         .with_context(|| format!("写入临时 SAN 扩展失败: {}", ext_path.display()))?;
 
+    let ca_certificate = ca_certificate_pem(ca, &workspace)?;
+    let ca_private_key = ca_private_key_pem(ca, &workspace)?;
     let ca_dir = ca
         .certificate_path
         .parent()
@@ -203,9 +269,9 @@ pub fn issue_leaf(ca: &LocalCa, spec: &CertificateSpec) -> Result<GeneratedCerti
         "-in".into(),
         csr_path.into_os_string(),
         "-CA".into(),
-        ca.certificate_path.clone().into_os_string(),
+        ca_certificate.into_os_string(),
         "-CAkey".into(),
-        ca.private_key_path.clone().into_os_string(),
+        ca_private_key.into_os_string(),
         "-CAserial".into(),
         serial_path.clone().into_os_string(),
         "-out".into(),
@@ -340,6 +406,8 @@ pub fn sign_csr(
     fs::write(&ext_path, openssl::san_extension(spec))
         .with_context(|| format!("写入临时 SAN 扩展失败: {}", ext_path.display()))?;
 
+    let ca_certificate = ca_certificate_pem(ca, &workspace)?;
+    let ca_private_key = ca_private_key_pem(ca, &workspace)?;
     let ca_dir = ca
         .certificate_path
         .parent()
@@ -351,9 +419,9 @@ pub fn sign_csr(
         "-in".into(),
         csr_path.as_os_str().to_owned(),
         "-CA".into(),
-        ca.certificate_path.clone().into_os_string(),
+        ca_certificate.into_os_string(),
         "-CAkey".into(),
-        ca.private_key_path.clone().into_os_string(),
+        ca_private_key.into_os_string(),
         "-CAserial".into(),
         serial_path.clone().into_os_string(),
         "-out".into(),

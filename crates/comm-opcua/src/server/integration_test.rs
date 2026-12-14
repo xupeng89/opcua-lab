@@ -6,9 +6,9 @@
 //! open62541 客户端，不使用 Mock，也不新增任何对外 API。
 
 use crate::client::{
-    NamespaceScope, PointMetadata, browse_objects, browse_objects_scoped, connect_checked,
-    read_point_metadata, read_typed_value, resolve_namespace, resolve_namespaces,
-    write_typed_value, write_values,
+    EnumValue, NamespaceScope, PointMetadata, browse_objects, browse_objects_scoped,
+    connect_checked, read_data_type, read_point_metadata, read_typed_value, resolve_namespace,
+    resolve_namespaces, write_typed_value, write_values,
 };
 use crate::data_source::WriteStats;
 use crate::security::SecuritySettings;
@@ -20,12 +20,13 @@ use comm_core::{PointQuality, PointStore, PointValue, WriteBackQueue};
 use open62541::{AsyncClient, ua};
 use open62541_sys::{
     UA_NS0ID_ANALOGITEMTYPE, UA_NS0ID_BASEDATAVARIABLETYPE, UA_NS0ID_BASEOBJECTTYPE,
-    UA_NS0ID_FOLDERTYPE, UA_NS0ID_HASTYPEDEFINITION,
+    UA_NS0ID_EUINFORMATION, UA_NS0ID_FOLDERTYPE, UA_NS0ID_HASPROPERTY, UA_NS0ID_HASTYPEDEFINITION,
 };
 use std::{
+    collections::HashSet,
     net::TcpListener,
     sync::{
-        Arc,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -55,6 +56,7 @@ display_name = "Temperature"
 description = "转炉出口温度"
 point_kind = "telemetry"
 engineering_unit = "°C"
+engineering_unit_id = 4408652
 data_type = "double"
 initial_value = 25.0
 access = "read_write"
@@ -92,10 +94,22 @@ access = "read_write"
 "#;
 
 fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("分配临时端口失败");
-    let port = listener.local_addr().expect("读取临时端口失败").port();
-    drop(listener);
-    port
+    // 本进程内不复用端口：open62541 带 SO_REUSEPORT，同端口两个 Server 会同时监听
+    // 并把客户端随机分流，并行测试会变得时好时坏。
+    static ALLOCATED: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
+    let mut allocated = ALLOCATED
+        .get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    for _ in 0..128 {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("分配临时端口失败");
+        let port = listener.local_addr().expect("读取临时端口失败").port();
+        drop(listener);
+        if allocated.insert(port) {
+            return port;
+        }
+    }
+    panic!("无法分配进程内唯一的临时端口");
 }
 
 /// 进程内 Server 守卫：持有取消标志与 runner 线程，drop 时兜底停机回收。
@@ -594,6 +608,306 @@ async fn lan_scan_discovers_in_process_server() {
     server.shutdown();
 }
 
+const ENUM_POINTS_TOML: &str = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+[[enums]]
+id = "ProcessMode"
+display_name = "过程模式"
+variants = [
+  { name = "Idle", value = 0 },
+  { name = "Running", value = 1 },
+  { name = "Fault", value = 2, display_name = "故障" },
+]
+
+[[points]]
+id = "Mode"
+parent = "Process"
+browse_name = "Mode"
+display_name = "模式"
+data_type = "enum"
+enum_type = "ProcessMode"
+initial_value = "Running"
+access = "read_write"
+"#;
+
+/// 枚举点位：自定义 Enumeration DataType + EnumStrings，值仍是 Int32。
+#[tokio::test]
+async fn enum_point_exposes_custom_data_type_and_strings() {
+    let store = PointStore::new(64);
+    let points: PointsConfig = toml::from_str(ENUM_POINTS_TOML).expect("测试枚举配置解析失败");
+    apply_points_store(&store, &points).expect("初始化 PointStore 失败");
+    assert_eq!(
+        store.get("Mode").expect("枚举点位应注册").value,
+        PointValue::Int32(1)
+    );
+
+    let server = start_server_with(&store, ENUM_POINTS_TOML);
+    let client = wait_connectable(&server.endpoint()).await;
+    let ns = resolve_namespace(&client, NAMESPACE_URI)
+        .await
+        .expect("解析命名空间失败");
+
+    let mode = ua::NodeId::string(ns, "Mode");
+    let data_type = read_data_type(&client, &mode)
+        .await
+        .expect("读取枚举点位 DataType 失败");
+    assert_eq!(data_type, ua::NodeId::string(ns, "ProcessMode"));
+
+    // DataType 节点本身：非抽象、DisplayName 取配置。
+    let enum_node = ua::NodeId::string(ns, "ProcessMode");
+    let is_abstract = client
+        .read_attribute(&enum_node, ua::AttributeId::ISABSTRACT_T)
+        .await
+        .expect("读取 ISABSTRACT 失败");
+    assert_eq!(
+        is_abstract
+            .value()
+            .and_then(|variant| variant.to_scalar::<ua::Boolean>())
+            .map(|value| value.value()),
+        Some(false)
+    );
+    let display = client
+        .read_attribute(&enum_node, ua::AttributeId::DISPLAYNAME_T)
+        .await
+        .expect("读取枚举 DisplayName 失败");
+    let display = display
+        .value()
+        .and_then(|variant| variant.to_scalar::<ua::LocalizedText>())
+        .expect("DisplayName 应为 LocalizedText");
+    assert_eq!(display.text().as_str(), Some("过程模式"));
+
+    // EnumStrings：按值排序的 LocalizedText[]，变体 display_name 优先。
+    let strings_node = ua::NodeId::string(ns, "ProcessMode.EnumStrings");
+    let strings_value = client
+        .read_value(&strings_node)
+        .await
+        .expect("读取 EnumStrings 失败");
+    let strings = strings_value
+        .value()
+        .and_then(|variant| variant.to_array::<ua::LocalizedText>())
+        .expect("EnumStrings 应为 LocalizedText[]");
+    let labels: Vec<String> = strings
+        .iter()
+        .map(|text| text.text().as_str().unwrap_or_default().to_owned())
+        .collect();
+    assert_eq!(labels, vec!["Idle", "Running", "故障"]);
+
+    // 线上值仍是 Int32：读回初始值 1，写入 2 后 PointStore 同步。
+    let read = client.read_value(&mode).await.expect("读取枚举点位失败");
+    assert_eq!(
+        read.value()
+            .and_then(|variant| variant.to_scalar::<ua::Int32>())
+            .map(|value| value.value()),
+        Some(1)
+    );
+    client
+        .write_value(
+            &mode,
+            &ua::DataValue::new(ua::Variant::scalar(ua::Int32::new(2))),
+        )
+        .await
+        .expect("写入枚举点位失败");
+    assert_eq!(
+        store.get("Mode").expect("枚举点位应仍在").value,
+        PointValue::Int32(2)
+    );
+
+    // 客户端元数据解析枚举标签；带类型写入接受标签或整数。
+    let metadata = read_point_metadata(&client, &mode)
+        .await
+        .expect("读取枚举元数据失败");
+    assert_eq!(
+        metadata.enum_values,
+        Some(vec![
+            EnumValue {
+                value: 0,
+                label: "Idle".to_owned()
+            },
+            EnumValue {
+                value: 1,
+                label: "Running".to_owned()
+            },
+            EnumValue {
+                value: 2,
+                label: "故障".to_owned()
+            },
+        ])
+    );
+    assert_eq!(metadata.format_value("2"), "故障 (2)");
+
+    write_typed_value(&client, &mode, "Running")
+        .await
+        .expect("按枚举标签写入失败");
+    assert_eq!(
+        store.get("Mode").expect("枚举点位应仍在").value,
+        PointValue::Int32(1)
+    );
+    write_typed_value(&client, &mode, "2")
+        .await
+        .expect("按枚举整数值写入失败");
+    assert_eq!(
+        store.get("Mode").expect("枚举点位应仍在").value,
+        PointValue::Int32(2)
+    );
+
+    let _ = tokio::time::timeout(Duration::from_secs(5), client.disconnect()).await;
+    server.shutdown();
+}
+
+const SPARSE_ENUM_POINTS_TOML: &str = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+[[enums]]
+id = "AlarmLevel"
+display_name = "报警等级"
+variants = [
+  { name = "Normal", value = 0 },
+  { name = "Warning", value = 10, display_name = "警告" },
+  { name = "Critical", value = 20 },
+]
+
+[[points]]
+id = "Level"
+parent = "Process"
+browse_name = "Level"
+display_name = "报警等级"
+data_type = "enum"
+enum_type = "AlarmLevel"
+initial_value = "Warning"
+access = "read_write"
+"#;
+
+/// 稀疏枚举：写 EnumValues 而不是 EnumStrings，整数与标签写入都按定义值。
+#[tokio::test]
+async fn sparse_enum_uses_enum_values_property() {
+    let store = PointStore::new(64);
+    let points: PointsConfig =
+        toml::from_str(SPARSE_ENUM_POINTS_TOML).expect("稀疏枚举配置解析失败");
+    apply_points_store(&store, &points).expect("初始化 PointStore 失败");
+    assert_eq!(
+        store.get("Level").expect("枚举点位应注册").value,
+        PointValue::Int32(10)
+    );
+
+    let server = start_server_with(&store, SPARSE_ENUM_POINTS_TOML);
+    let client = wait_connectable(&server.endpoint()).await;
+    let ns = resolve_namespace(&client, NAMESPACE_URI)
+        .await
+        .expect("解析命名空间失败");
+
+    let node = ua::NodeId::string(ns, "Level");
+    let enum_node = ua::NodeId::string(ns, "AlarmLevel");
+    assert_eq!(
+        read_data_type(&client, &node)
+            .await
+            .expect("读取枚举点位 DataType 失败"),
+        enum_node
+    );
+
+    // 稀疏取值只写 EnumValues（EnumValueType[]），不写按下标解释的 EnumStrings。
+    let values_node = ua::NodeId::string(ns, "AlarmLevel.EnumValues");
+    let values_value = client
+        .read_value(&values_node)
+        .await
+        .expect("读取 EnumValues 失败");
+    let entries = values_value
+        .value()
+        .and_then(|variant| variant.to_array::<ua::EnumValueType>())
+        .expect("EnumValues 应为 EnumValueType[]");
+    let pairs: Vec<(i64, String)> = entries
+        .iter()
+        .map(|entry| {
+            (
+                entry.value(),
+                entry
+                    .display_name()
+                    .text()
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        pairs,
+        vec![
+            (0, "Normal".to_owned()),
+            (10, "警告".to_owned()),
+            (20, "Critical".to_owned())
+        ]
+    );
+    let (properties, _) = client
+        .browse(
+            &ua::BrowseDescription::default()
+                .with_node_id(&enum_node)
+                .with_reference_type_id(&ua::NodeId::ns0(UA_NS0ID_HASPROPERTY))
+                .with_include_subtypes(true),
+        )
+        .await
+        .expect("浏览枚举属性失败");
+    let property_names: Vec<String> = properties
+        .iter()
+        .map(|reference| reference.browse_name().name().to_string())
+        .collect();
+    assert!(
+        property_names.contains(&"EnumValues".to_owned()),
+        "应暴露 EnumValues: {property_names:?}"
+    );
+    assert!(
+        !property_names.contains(&"EnumStrings".to_owned()),
+        "稀疏枚举不应暴露 EnumStrings: {property_names:?}"
+    );
+
+    let metadata = read_point_metadata(&client, &node)
+        .await
+        .expect("读取枚举元数据失败");
+    assert_eq!(
+        metadata.enum_values,
+        Some(vec![
+            EnumValue {
+                value: 0,
+                label: "Normal".to_owned()
+            },
+            EnumValue {
+                value: 10,
+                label: "警告".to_owned()
+            },
+            EnumValue {
+                value: 20,
+                label: "Critical".to_owned()
+            },
+        ])
+    );
+    assert_eq!(metadata.format_value("10"), "警告 (10)");
+
+    write_typed_value(&client, &node, "Critical")
+        .await
+        .expect("按标签写入稀疏枚举失败");
+    assert_eq!(
+        store.get("Level").expect("枚举点位应仍在").value,
+        PointValue::Int32(20)
+    );
+    write_typed_value(&client, &node, "0")
+        .await
+        .expect("按定义整数写入稀疏枚举失败");
+    assert_eq!(
+        store.get("Level").expect("枚举点位应仍在").value,
+        PointValue::Int32(0)
+    );
+    assert!(
+        write_typed_value(&client, &node, "5").await.is_err(),
+        "未定义的枚举值应被客户端拒绝"
+    );
+
+    let _ = tokio::time::timeout(Duration::from_secs(5), client.disconnect()).await;
+    server.shutdown();
+}
+
 /// 元数据：Description / PointKind / EngineeringUnits 作为 HasProperty 子节点可读，
 /// 且不会污染点位发现；ns 索引来自运行期解析的命名空间。
 #[tokio::test]
@@ -615,7 +929,30 @@ async fn point_metadata_properties_are_readable() {
     assert_eq!(metadata.description.as_deref(), Some("转炉出口温度"));
     assert_eq!(metadata.point_kind.as_deref(), Some("Telemetry"));
     assert_eq!(metadata.engineering_unit.as_deref(), Some("°C"));
+    assert_eq!(metadata.engineering_unit_id, Some(4408652));
     assert_eq!(metadata.namespace_index, ns);
+
+    // EngineeringUnits 必须是标准 EUInformation 结构（DataType 887），不是纯字符串。
+    let units_node = ua::NodeId::string(ns, "Temperature.__meta.EngineeringUnits");
+    let units_type = read_data_type(&client, &units_node)
+        .await
+        .expect("读取 EngineeringUnits 的 DataType 失败");
+    assert_eq!(units_type, ua::NodeId::ns0(UA_NS0ID_EUINFORMATION));
+    let units_value = client
+        .read_value(&units_node)
+        .await
+        .expect("读取 EngineeringUnits 失败");
+    let variant = units_value.value().expect("EngineeringUnits 应有值");
+    let info = variant
+        .to_scalar::<ua::EUInformation>()
+        .expect("EngineeringUnits 应为 EUInformation 标量");
+    assert_eq!(info.display_name().text().as_str(), Some("°C"));
+    assert_eq!(info.description().text().as_str(), Some("°C"));
+    assert_eq!(info.unit_id().value(), 4408652);
+    assert_eq!(
+        info.namespace_uri().as_str(),
+        Some("http://www.opcfoundation.org/UA/units/un/cefact")
+    );
 
     // 没有元数据属性的对象：全部为空，但 ns 索引依然可读。
     let process = ua::NodeId::string(ns, "Process");

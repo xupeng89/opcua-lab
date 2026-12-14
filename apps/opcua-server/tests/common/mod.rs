@@ -11,32 +11,64 @@ use comm_opcua::{
 };
 use open62541::{AsyncClient, ua};
 use std::{
+    collections::HashSet,
     net::TcpListener,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 pub const WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
-pub fn free_port() -> Result<u16> {
-    let listener = TcpListener::bind("127.0.0.1:0").context("分配临时端口失败")?;
-    let port = listener.local_addr()?.port();
-    drop(listener);
-    Ok(port)
+/// 本进程已分发过的端口。
+///
+/// `free_port` 是「先 bind :0 再释放」，并行测试可能拿到同一个端口；
+/// open62541 带 `SO_REUSEPORT`，重端口的两个 Server 会同时监听并把客户端随机分流，
+/// 测试就会“全量偶发、单跑通过”。
+fn allocated_ports() -> &'static Mutex<HashSet<u16>> {
+    static PORTS: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
+    PORTS.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-fn temp_dir(port: u16) -> PathBuf {
-    std::env::temp_dir().join(format!("opcua-lab-test-{}-{port}", std::process::id()))
+pub fn free_port() -> Result<u16> {
+    let mut allocated = allocated_ports()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    for _ in 0..128 {
+        let listener = TcpListener::bind("127.0.0.1:0").context("分配临时端口失败")?;
+        let port = listener.local_addr()?.port();
+        drop(listener);
+        if allocated.insert(port) {
+            return Ok(port);
+        }
+    }
+    anyhow::bail!("无法分配进程内唯一的临时端口")
+}
+
+/// 每个临时目录带进程内单调序号，不依赖端口，避免并行测试共写同一份配置/SQLite。
+fn temp_dir(label: &str) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let unique = NEXT.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "opcua-lab-test-{label}-{}-{unique}",
+        std::process::id()
+    ))
 }
 
 /// 临时配置目录，drop 时清理。
 pub struct TempConfig(PathBuf);
 
 impl TempConfig {
-    pub fn write(port: u16, server_toml: &str, points_toml: &str) -> Result<Self> {
-        let dir = temp_dir(port);
+    pub fn write(_port: u16, server_toml: &str, points_toml: &str) -> Result<Self> {
+        Self::write_in(temp_dir("server"), server_toml, points_toml)
+    }
+
+    fn write_in(dir: PathBuf, server_toml: &str, points_toml: &str) -> Result<Self> {
         let config_dir = dir.join("config");
         std::fs::create_dir_all(&config_dir).context("创建临时配置目录失败")?;
         std::fs::write(config_dir.join("server.toml"), server_toml)?;
@@ -273,7 +305,28 @@ pub fn prepare_secure_config(
     users: &[(&str, &str, &str)],
     points_toml: &str,
 ) -> Result<(TempConfig, Vec<SecuritySettings>)> {
-    let dir = temp_dir(port);
+    prepare_secure_config_inner(port, users, points_toml, false)
+}
+
+/// 同上，但额外配置 `security.rejected_dir`（被拒客户端证书落盘），
+/// 返回该目录供「落盘 → 列表 → 提升信任」链路测试使用。
+pub fn prepare_secure_config_with_rejected(
+    port: u16,
+    users: &[(&str, &str, &str)],
+    points_toml: &str,
+) -> Result<(TempConfig, Vec<SecuritySettings>, PathBuf)> {
+    let (config, settings) = prepare_secure_config_inner(port, users, points_toml, true)?;
+    let rejected = config.dir().join("rejected");
+    Ok((config, settings, rejected))
+}
+
+fn prepare_secure_config_inner(
+    port: u16,
+    users: &[(&str, &str, &str)],
+    points_toml: &str,
+    with_rejected: bool,
+) -> Result<(TempConfig, Vec<SecuritySettings>)> {
+    let dir = temp_dir("secure");
     let pki = dir.join("pki");
     let trust = dir.join("trust");
     let server_trust = dir.join("trust-server");
@@ -295,6 +348,11 @@ pub fn prepare_secure_config(
         server_key.display(),
         server_trust.display()
     );
+    if with_rejected {
+        let rejected = dir.join("rejected");
+        std::fs::create_dir_all(&rejected)?;
+        security_section.push_str(&format!("rejected_dir = \"{}\"\n", rejected.display()));
+    }
     for (username, password, role) in users {
         security_section.push_str(&format!(
             "\n[[connections.opcua.security.users]]\nusername = \"{username}\"\npassword = \"{password}\"\nrole = \"{role}\"\n"
@@ -323,7 +381,7 @@ pub fn prepare_secure_config(
         .collect();
 
     Ok((
-        TempConfig::write(port, &server_toml, points_toml)?,
+        TempConfig::write_in(dir, &server_toml, points_toml)?,
         settings,
     ))
 }

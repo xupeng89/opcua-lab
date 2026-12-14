@@ -85,6 +85,13 @@
 - `comm_opcua::client::attributes::read_point_metadata`（真实 Server 端到端 + 纯转换单测）：新旧单位属性兼容、枚举标签读取。
 - 客户端/TUI 纯函数（标签格式化）单测。
 
+## 实现补充（落地时确定）
+
+- 枚举除了 `EnumStrings`，还通过 open62541 1.4 的 `UA_Server_addDataTypeFromDescription(EnumDescription)` 注册自定义 `UA_DataType`（`typeKind = ENUM`）：客户端写入的 Int32 由 open62541 自动调整成枚举类型，`DataTypeDefinition` 属性可读；回调数据源读值时以该自定义类型编码 Int32（`CustomDataType::int32_variant`），写入解析同时接受枚举类型与内置 Int32（`Variant::to_enum_i32`）。
+- 枚举同时写 `EnumValues`（`EnumValueType[]`，显式 `value`，支持任意 int32 取值）；`EnumStrings` 只在取值恰为 `0..n-1` 连续时写，供只认下标的老客户端。因此取值不再要求连续。
+- 枚举点位不支持作为 `[[methods]]` 写入目标与 Modbus 绑定（校验直接拒绝）。
+- 客户端 `read_point_metadata` 新增 `enum_values`（`(value, label)`，优先 `EnumValues` 回退 `EnumStrings`），`write_typed_value` 支持枚举标签/定义中的整数，TUI 显示 `标签 (值)`。
+
 ## 限制与后续
 
 - 枚举只写 `EnumStrings`，不写 `EnumDefinition` 属性 / `EnumValues`；后者需要 open62541 扩展属性写入支持，可作为下一期。

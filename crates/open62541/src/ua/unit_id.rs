@@ -10,6 +10,12 @@ impl UnitId {
         Self(unit_id)
     }
 
+    /// 原始 `unitId` 整数值（UNECE 码或 0 表示未指定）。
+    #[must_use]
+    pub const fn value(&self) -> i32 {
+        self.0
+    }
+
     /// The common UNECE code.
     ///
     /// Decoded from the wrapped integer value according to the

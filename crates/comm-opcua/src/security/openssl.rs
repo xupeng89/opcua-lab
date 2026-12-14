@@ -9,6 +9,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::{Command, id},
+    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -72,9 +73,14 @@ pub(crate) struct TempDir(PathBuf);
 
 impl TempDir {
     pub(crate) fn new() -> Result<Self> {
+        // 只用 pid + 时间戳在并行测试里可能重复（macOS 时钟粒度粗，同进程两个测试
+        // 拿到相同 nanos 时会互相删目录），加一个进程内单调序号保证唯一。
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let unique = NEXT.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
-            "opcua-cert-{}-{}",
+            "opcua-cert-{}-{}-{}",
             id(),
+            unique,
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|elapsed| elapsed.as_nanos())

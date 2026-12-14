@@ -3,10 +3,12 @@
 //! 写入失败要区分三种语义：服务端明确拒绝（重试无意义）、请求未送达
 //! （可安全重放）、结果未知（超时/通信中断，不能重放，避免重复写）。
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use open62541::{AsyncClient, DataType as _, ua};
 
-use crate::client::attributes::{read_data_type, read_user_access_level, read_value_rank};
+use crate::client::attributes::{
+    EnumValue, read_data_type, read_enum_values, read_user_access_level, read_value_rank,
+};
 use crate::common::conversion::parse_write_variant_by_rank;
 
 /// 批量写入的单项结果。
@@ -85,11 +87,41 @@ pub async fn prepare_typed_write(
         "仅支持标量与一维数组写入，ValueRank={rank}"
     );
     let data_type = read_data_type(client, node_id).await?;
-    let value = ua::DataValue::new(parse_write_variant_by_rank(&data_type, rank, input)?);
+    // 自定义枚举：接受枚举标签或定义的整数值，线上仍按 Int32 写入。
+    let variant = match read_enum_values(client, &data_type).await? {
+        Some(values) => parse_enum_variant(&values, input)?,
+        None => parse_write_variant_by_rank(&data_type, rank, input)?,
+    };
+    let value = ua::DataValue::new(variant);
     Ok(PreparedWrite {
         node_id: node_id.clone(),
         value,
     })
+}
+
+/// 按枚举标签或数值解析写入值；返回 Int32 标量 Variant。
+fn parse_enum_variant(values: &[EnumValue], input: &str) -> Result<ua::Variant> {
+    let trimmed = input.trim();
+    let choices = || {
+        values
+            .iter()
+            .map(|entry| format!("{}({})", entry.label, entry.value))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    if let Ok(number) = trimmed.parse::<i32>() {
+        anyhow::ensure!(
+            values.iter().any(|entry| entry.value == number),
+            "枚举值 {number} 不在定义中；可选: {}",
+            choices()
+        );
+        return Ok(ua::Variant::scalar(ua::Int32::new(number)));
+    }
+    let entry = values
+        .iter()
+        .find(|entry| entry.label == trimmed || entry.label.eq_ignore_ascii_case(trimmed))
+        .with_context(|| format!("未知枚举值 {trimmed}；可选: {}", choices()))?;
+    Ok(ua::Variant::scalar(ua::Int32::new(entry.value)))
 }
 
 /// 提交一次已完成解析的写入。
@@ -177,5 +209,34 @@ mod tests {
             write_failure_kind(&ua::StatusCode::BADNOTWRITABLE),
             WriteFailureKind::Rejected
         );
+    }
+
+    #[test]
+    fn enum_variant_accepts_label_or_value() {
+        let values = vec![
+            EnumValue {
+                value: 0,
+                label: "Idle".into(),
+            },
+            EnumValue {
+                value: 10,
+                label: "警告".into(),
+            },
+        ];
+        let value_of = |variant: ua::Variant| {
+            variant
+                .to_scalar::<ua::Int32>()
+                .expect("枚举写入应为 Int32")
+                .value()
+        };
+        assert_eq!(value_of(parse_enum_variant(&values, "0").unwrap()), 0);
+        assert_eq!(value_of(parse_enum_variant(&values, "10").unwrap()), 10);
+        assert_eq!(value_of(parse_enum_variant(&values, " idle ").unwrap()), 0);
+        assert_eq!(value_of(parse_enum_variant(&values, "警告").unwrap()), 10);
+
+        let error = parse_enum_variant(&values, "5").expect_err("未定义枚举值应报错");
+        assert!(error.to_string().contains("不在定义中"), "{error}");
+        let error = parse_enum_variant(&values, "bogus").expect_err("未知标签应报错");
+        assert!(error.to_string().contains("可选"), "{error}");
     }
 }

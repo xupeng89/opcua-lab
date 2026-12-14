@@ -33,7 +33,8 @@ pub use crate::common::conversion::{
     data_type_name, parse_write_variant, status_to_quality, variant_to_string,
 };
 pub use attributes::{
-    PointMetadata, read_access_level, read_data_type, read_point_metadata, read_user_access_level,
+    EnumValue, PointMetadata, read_access_level, read_data_type, read_enum_values,
+    read_point_metadata, read_point_metadata_with_data_type, read_user_access_level,
     read_value_rank,
 };
 pub use browse::{

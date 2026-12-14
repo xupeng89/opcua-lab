@@ -490,6 +490,57 @@ pub fn validate_points(config: &PointsConfig) -> Result<()> {
     let mut ids = HashSet::new();
     let mut object_ids = HashSet::new();
 
+    // 枚举类型定义：与对象/点位/方法/视图共用节点 ID 空间。
+    for enum_config in &config.enums {
+        if enum_config.id.trim().is_empty() {
+            bail!("Enum ID 不能为空");
+        }
+        if enum_config.display_name.trim().is_empty() {
+            bail!("{}: Enum display_name 不能为空", enum_config.id);
+        }
+        if enum_config.browse_name().trim().is_empty() {
+            bail!("{}: Enum browse_name 不能为空白", enum_config.id);
+        }
+        if let Some(description) = enum_config.description.as_deref() {
+            let trimmed = description.trim();
+            if trimmed.is_empty() {
+                bail!("{}: description 不能为空白", enum_config.id);
+            }
+            if trimmed.chars().count() > 200 {
+                bail!("{}: description 超过 200 字符", enum_config.id);
+            }
+        }
+        validate_node_namespace("Enum", &enum_config.id, enum_config.namespace.as_deref())?;
+        if !ids.insert(enum_config.id.as_str()) {
+            bail!("节点 ID 重复: {}", enum_config.id);
+        }
+        if enum_config.variants.is_empty() {
+            bail!("{}: 枚举 variants 不能为空", enum_config.id);
+        }
+        let mut variant_names = HashSet::new();
+        let mut variant_values = HashSet::new();
+        for variant in &enum_config.variants {
+            if variant.name.trim().is_empty() {
+                bail!("{}: 枚举变体 name 不能为空", enum_config.id);
+            }
+            if !variant_names.insert(variant.name.as_str()) {
+                bail!("{}: 枚举变体名重复: {}", enum_config.id, variant.name);
+            }
+            if !variant_values.insert(variant.value) {
+                bail!("{}: 枚举变体值重复: {}", enum_config.id, variant.value);
+            }
+            if let Some(display) = variant.display_name.as_deref()
+                && display.trim().is_empty()
+            {
+                bail!(
+                    "{}: 枚举变体 {} display_name 不能为空白",
+                    enum_config.id,
+                    variant.name
+                );
+            }
+        }
+    }
+
     for object in &config.objects {
         if object.id.trim().is_empty() || object.browse_name.trim().is_empty() {
             bail!("Object ID 和 BrowseName 不能为空");
@@ -582,6 +633,17 @@ pub fn validate_points(config: &PointsConfig) -> Result<()> {
                 bail!("{}: engineering_unit 超过 32 字符", point.id);
             }
         }
+        if let Some(unit_id) = point.engineering_unit_id {
+            if point.engineering_unit.is_none() {
+                bail!(
+                    "{}: engineering_unit_id 必须与 engineering_unit 一起配置",
+                    point.id
+                );
+            }
+            if unit_id < 0 {
+                bail!("{}: engineering_unit_id 不能为负数", point.id);
+            }
+        }
 
         validate_node_namespace("Point", &point.id, point.namespace.as_deref())?;
 
@@ -599,8 +661,27 @@ pub fn validate_points(config: &PointsConfig) -> Result<()> {
             validate_modbus_address(point, modbus)?;
         }
 
-        if let Err(message) = validate_initial_value(point) {
-            bail!("{}: {}", point.id, message);
+        if point.data_type == PointDataType::Enum {
+            let Some(enum_name) = point.enum_type.as_deref() else {
+                bail!("{}: data_type = \"enum\" 必须配置 enum_type", point.id);
+            };
+            let Some(enum_config) = config.enums.iter().find(|item| item.id == enum_name) else {
+                bail!("{}: 引用了不存在的枚举类型 {enum_name}", point.id);
+            };
+            let value = point
+                .initial_value
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("{}: 缺少 initial_value", point.id))?;
+            enum_config
+                .resolve_value(value)
+                .map_err(|message| anyhow::anyhow!("{}: {message}", point.id))?;
+        } else {
+            if point.enum_type.is_some() {
+                bail!("{}: 只有 data_type = \"enum\" 才可配置 enum_type", point.id);
+            }
+            if let Err(message) = validate_initial_value(point) {
+                bail!("{}: {}", point.id, message);
+            }
         }
 
         if let Some(sim) = &point.simulation {
@@ -667,10 +748,16 @@ fn validate_views(config: &PointsConfig) -> Result<()> {
         .map(|method| method.id.as_str())
         .collect();
 
+    let enum_ids: HashSet<&str> = config
+        .enums
+        .iter()
+        .map(|enum_config| enum_config.id.as_str())
+        .collect();
     let mut used_ids: HashSet<&str> = object_ids
         .iter()
         .chain(point_ids.iter())
         .chain(method_ids.iter())
+        .chain(enum_ids.iter())
         .copied()
         .collect();
     let mut view_ids = HashSet::new();
@@ -861,6 +948,7 @@ fn validate_initial_value(point: &PointConfig) -> Result<(), String> {
         }
 
         PointDataType::Struct => unreachable!("结构体在上方已拦截"),
+        PointDataType::Enum => unreachable!("枚举在 validate_points 中按枚举定义单独校验"),
     }
 
     Ok(())
@@ -998,11 +1086,34 @@ pub fn validate_namespaces_for_endpoint(
         })
         .collect();
 
+    let enum_ns: std::collections::HashMap<&str, &str> = points
+        .enums
+        .iter()
+        .map(|enum_config| {
+            (
+                enum_config.id.as_str(),
+                enum_config.namespace.as_deref().unwrap_or(primary),
+            )
+        })
+        .collect();
+
     let mut warn_skipped = |kind: &str, id: &str, uri: &str, reason: &str| {
         warnings.push(format!(
             "端点 {endpoint_id} 跳过 {kind} {id}：namespace {uri} {reason}"
         ));
     };
+
+    for enum_config in &points.enums {
+        let own = enum_ns[enum_config.id.as_str()];
+        if !exposed.contains(own) {
+            warn_skipped(
+                "Enum",
+                &enum_config.id,
+                own,
+                "未在该端点 namespace_uris 中暴露",
+            );
+        }
+    }
 
     for object in &points.objects {
         let own = object_ns[object.id.as_str()];
@@ -1069,6 +1180,29 @@ pub fn validate_namespaces_for_endpoint(
                 point.id,
                 point.parent
             );
+        }
+        if let Some(enum_type) = point.enum_type.as_deref() {
+            let Some(&enum_uri) = enum_ns.get(enum_type) else {
+                bail!(
+                    "端点 {endpoint_id}: Point {} 引用了不存在的枚举类型 {enum_type}",
+                    point.id
+                );
+            };
+            if !exposed.contains(enum_uri) {
+                warn_skipped(
+                    "Point",
+                    &point.id,
+                    own,
+                    &format!("的枚举类型 {enum_type} 的 namespace {enum_uri} 未暴露"),
+                );
+                continue;
+            }
+            if own != enum_uri {
+                bail!(
+                    "端点 {endpoint_id}: Point {} 的 namespace {own} 与枚举类型 {enum_type} 的 namespace {enum_uri} 不一致",
+                    point.id
+                );
+            }
         }
     }
 
@@ -2071,6 +2205,175 @@ access = "read_write"
             .expect("结构体字段应展开");
         assert_eq!(field.engineering_unit.as_deref(), Some("rpm"));
         assert_eq!(field.point_kind, crate::PointKind::Telemetry);
+    }
+
+    #[test]
+    fn engineering_unit_id_requires_unit_and_is_non_negative() {
+        let orphan = nested_points("Plant").replace(
+            "display_name = \"温度\"",
+            "display_name = \"温度\"\nengineering_unit_id = 4408652",
+        );
+        let error = validate_points(&parse(&orphan)).expect_err("缺 engineering_unit 时应报错");
+        assert!(error.to_string().contains("engineering_unit_id"), "{error}");
+
+        let negative = nested_points("Plant").replace(
+            "display_name = \"温度\"",
+            "display_name = \"温度\"\nengineering_unit = \"°C\"\nengineering_unit_id = -1",
+        );
+        let error = validate_points(&parse(&negative)).expect_err("负数 unitId 应报错");
+        assert!(error.to_string().contains("engineering_unit_id"), "{error}");
+
+        let valid = nested_points("Plant").replace(
+            "display_name = \"温度\"",
+            "display_name = \"温度\"\nengineering_unit = \"°C\"\nengineering_unit_id = 4408652",
+        );
+        validate_points(&parse(&valid)).expect("带 UNECE 码的单位应通过校验");
+
+        // 结构体字段展开后同样保留 engineering_unit_id。
+        let structured = format!(
+            "{}{}",
+            nested_points("Plant"),
+            r#"
+[[points]]
+id = "Motor"
+parent = "Line1"
+browse_name = "Motor"
+display_name = "电机"
+data_type = "struct"
+access = "read_only"
+
+[[points.struct.fields]]
+id = "Speed"
+display_name = "转速"
+engineering_unit = "rpm"
+engineering_unit_id = 4408656
+data_type = "double"
+initial_value = 1500.0
+access = "read_write"
+"#
+        );
+        let expanded = parse(&structured)
+            .expand_structs()
+            .expect("结构体点位应可展开");
+        validate_points(&expanded).expect("结构体字段单位码应通过校验");
+        let field = expanded
+            .points
+            .iter()
+            .find(|point| point.id == "Motor.Speed")
+            .expect("结构体字段应展开");
+        assert_eq!(field.engineering_unit_id, Some(4408656));
+    }
+
+    const ENUM_POINTS: &str = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+[[enums]]
+id = "ProcessMode"
+display_name = "过程模式"
+variants = [
+  { name = "Idle", value = 0 },
+  { name = "Running", value = 1, display_name = "运行" },
+]
+
+[[points]]
+id = "Mode"
+parent = "Process"
+browse_name = "Mode"
+display_name = "模式"
+data_type = "enum"
+enum_type = "ProcessMode"
+initial_value = "Idle"
+access = "read_write"
+"#;
+
+    #[test]
+    fn enum_point_accepts_variant_name_or_value() {
+        let config = parse(ENUM_POINTS);
+        validate_points(&config).expect("合法枚举配置应通过校验");
+        assert_eq!(config.enums.len(), 1);
+        assert_eq!(config.enums[0].variants.len(), 2);
+
+        let numeric = ENUM_POINTS.replace("initial_value = \"Idle\"", "initial_value = 1");
+        validate_points(&parse(&numeric)).expect("整数初始值应通过校验");
+    }
+
+    #[test]
+    fn enum_point_rejects_unknown_variant_and_missing_type() {
+        let bad_value = ENUM_POINTS.replace("initial_value = \"Idle\"", "initial_value = \"Nope\"");
+        let error = validate_points(&parse(&bad_value)).expect_err("未知变体名应报错");
+        assert!(error.to_string().contains("Nope"), "{error}");
+
+        let missing = ENUM_POINTS.replace("enum_type = \"ProcessMode\"\n", "");
+        let error = validate_points(&parse(&missing)).expect_err("缺 enum_type 应报错");
+        assert!(error.to_string().contains("enum_type"), "{error}");
+
+        let unknown = ENUM_POINTS.replace("enum_type = \"ProcessMode\"", "enum_type = \"Nope\"");
+        let error = validate_points(&parse(&unknown)).expect_err("未知 enum_type 应报错");
+        assert!(error.to_string().contains("Nope"), "{error}");
+
+        let stray = ENUM_POINTS.replace(
+            "data_type = \"enum\"\nenum_type = \"ProcessMode\"\ninitial_value = \"Idle\"",
+            "data_type = \"int32\"\nenum_type = \"ProcessMode\"\ninitial_value = 0",
+        );
+        let error = validate_points(&parse(&stray)).expect_err("非 enum 点位不应带 enum_type");
+        assert!(error.to_string().contains("enum_type"), "{error}");
+    }
+
+    #[test]
+    fn enum_definition_rejects_duplicates_and_id_collisions() {
+        let duplicate_values = ENUM_POINTS.replace(
+            "{ name = \"Running\", value = 1",
+            "{ name = \"Running\", value = 0",
+        );
+        let error = validate_points(&parse(&duplicate_values)).expect_err("重复变体值应报错");
+        assert!(error.to_string().contains("枚举"), "{error}");
+
+        let duplicate_names = ENUM_POINTS.replace(
+            "{ name = \"Running\", value = 1",
+            "{ name = \"Idle\", value = 1",
+        );
+        let error = validate_points(&parse(&duplicate_names)).expect_err("重复变体名应报错");
+        assert!(error.to_string().contains("枚举"), "{error}");
+
+        let empty = ENUM_POINTS.replace("variants = [\n  { name = \"Idle\", value = 0 },\n  { name = \"Running\", value = 1, display_name = \"运行\" },\n]", "variants = []");
+        let error = validate_points(&parse(&empty)).expect_err("空变体列表应报错");
+        assert!(error.to_string().contains("variants"), "{error}");
+
+        let collision = ENUM_POINTS.replace("id = \"ProcessMode\"", "id = \"Mode\"");
+        let error = validate_points(&parse(&collision)).expect_err("枚举 ID 与点位 ID 冲突应报错");
+        assert!(error.to_string().contains("节点 ID 重复"), "{error}");
+
+        // 稀疏取值合法（服务端写 EnumValues；EnumStrings 只在 0..n-1 连续时写）。
+        let sparse = ENUM_POINTS.replace(
+            "{ name = \"Running\", value = 1, display_name = \"运行\" }",
+            "{ name = \"Running\", value = 10, display_name = \"运行\" }",
+        );
+        let sparse_config = parse(&sparse);
+        validate_points(&sparse_config).expect("稀疏枚举值应通过校验");
+        let numeric = sparse.replace("initial_value = \"Idle\"", "initial_value = 10");
+        validate_points(&parse(&numeric)).expect("稀疏取值按整数写初始值应通过校验");
+        let bad_numeric = sparse.replace("initial_value = \"Idle\"", "initial_value = 5");
+        let error = validate_points(&parse(&bad_numeric)).expect_err("未定义枚举值应报错");
+        assert!(error.to_string().contains("没有值为 5 的变体"), "{error}");
+    }
+
+    #[test]
+    fn enum_and_point_namespace_must_match() {
+        let cross = ENUM_POINTS.replace(
+            "[[enums]]\nid = \"ProcessMode\"",
+            "[[enums]]\nid = \"ProcessMode\"\nnamespace = \"urn:other\"",
+        );
+        let config = parse(&cross);
+        validate_points(&config).expect("points 自身无法解析默认主命名空间，交由端点校验");
+        let error = validate_namespaces_for_endpoint(
+            &config,
+            &["urn:dtsp:opcua:lab".to_string(), "urn:other".to_string()],
+            "opcua-main",
+        )
+        .expect_err("枚举与点位跨命名空间应报错");
+        assert!(error.to_string().contains("枚举"), "{error}");
     }
 
     fn event_points(event_extra: &str) -> String {

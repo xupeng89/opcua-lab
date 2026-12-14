@@ -64,6 +64,9 @@ cargo run -p opcua-server -- --profile secure --import-cert pki/server-signed.de
 cargo run -p opcua-server -- --profile secure --sign-csr pki/server-csr.csr --sign-out pki/server-signed.der
 # 只做安全预检，不启动 Server；列出信任证书，有错误时退出码非 0
 cargo run -p opcua-server -- --profile secure --check-security
+# 被拒的客户端证书（rejected_dir）：无 TUI 也能查看并提升信任
+cargo run -p opcua-server -- --profile secure --list-rejected
+cargo run -p opcua-server -- --profile secure --trust config/pki/rejected/<文件>.der --trust-mode auto
 # 显式路径：在命令后加 --config config/server.toml --points config/points.toml
 ```
 

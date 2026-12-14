@@ -79,6 +79,33 @@ impl Variant {
         unsafe { UA_Variant_isEmpty(self.as_ptr()) }
     }
 
+    /// Reads a scalar integer, also accepting a scalar typed as a custom
+    /// enumeration DataType (enum values are stored as 4-byte integers).
+    #[must_use]
+    pub fn to_enum_i32(&self) -> Option<i32> {
+        if let Some(value) = self.to_scalar::<ua::Int32>() {
+            return Some(value.value());
+        }
+        let data_type = self.0.type_;
+        if data_type.is_null() {
+            return None;
+        }
+        // SAFETY: `data_type` is a valid pointer owned by open62541; reading the header fields is
+        // safe. Only enum values with 4-byte layout are interpreted.
+        let is_enum = unsafe {
+            (*data_type).typeKind() == open62541_sys::UA_DataTypeKind::UA_DATATYPEKIND_ENUM.0
+                && (*data_type).memSize() == size_of::<i32>() as u32
+        };
+        if !is_enum || self.0.arrayLength != 0 {
+            return None;
+        }
+        if self.0.data.is_null() {
+            return None;
+        }
+        // SAFETY: checked above that the payload is a single 4-byte integer.
+        Some(unsafe { *(self.0.data.cast::<i32>()) })
+    }
+
     #[must_use]
     pub fn is_scalar(&self) -> bool {
         unsafe { UA_Variant_isScalar(self.as_ptr()) }

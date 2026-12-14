@@ -21,7 +21,11 @@ use std::{
 #[derive(Clone, Debug, PartialEq)]
 pub enum RotationMode {
     /// 用现有根 CA 签发新叶子，客户端信任链不变。
-    CaSigned { ca: LocalCa },
+    ///
+    /// `LocalCa` 内含 `CertificateInfo`（体积明显大于 `SelfSigned` 单元变体），
+    /// 装箱避免整个 `RotationMode`（以及持有它的 `RotationPlan`/`RotationOutcome`）
+    /// 按最大变体分配。
+    CaSigned { ca: Box<LocalCa> },
     /// 没有根 CA 时生成自签名叶子；客户端需要重新信任新证书。
     SelfSigned,
 }
@@ -98,7 +102,7 @@ pub fn plan_server_rotation(
 
     let pki_dir = certificate_path.parent().unwrap_or_else(|| Path::new("."));
     let mode = match load_local_ca(pki_dir)? {
-        Some(ca) => RotationMode::CaSigned { ca },
+        Some(ca) => RotationMode::CaSigned { ca: Box::new(ca) },
         None => RotationMode::SelfSigned,
     };
 

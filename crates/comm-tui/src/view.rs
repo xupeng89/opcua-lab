@@ -376,9 +376,10 @@ fn point_detail(app: &App, now: Instant) -> String {
         return "No node selected".into();
     };
     let live = app.values.get(app.point_name(e));
-    let value = live
+    let raw_value = live
         .and_then(|v| v.value.clone())
         .unwrap_or_else(|| "--".into());
+    let value = e.metadata.format_value(&raw_value);
     let quality = live
         .map(|v| format!("{:?}", v.quality))
         .unwrap_or_else(|| "-".into());
@@ -419,9 +420,10 @@ fn point_row(app: &App, entry: &Entry, now: Instant) -> Row<'static> {
     let live = app.values.get(app.point_name(entry));
     let quality = live.map(|v| v.reported_quality(now, app.freshness));
     let stale = live.is_some_and(|v| v.is_stale(now, app.freshness));
-    let value = live
+    let raw_value = live
         .and_then(|v| v.value.clone())
         .unwrap_or_else(|| "--".into());
+    let value = entry.metadata.format_value(&raw_value);
     let value = if stale {
         format!("{value} (stale)")
     } else {
@@ -1219,7 +1221,7 @@ fn group_panel_lines(app: &App, start: usize, end: usize) -> Vec<Line<'static>> 
 mod tests {
     use super::{
         cpu_sparkline, draw, format_bytes, format_uptime, live_point_indices, metrics,
-        process_line, server_header_height, server_header_lines, server_metrics_line,
+        point_detail, process_line, server_header_height, server_header_lines, server_metrics_line,
         summary_style, visible_window,
     };
     use crate::state::{
@@ -1278,6 +1280,38 @@ mod tests {
         assert_eq!(summary_style(false, Some(2), true).fg, Some(Color::Yellow));
         // 会话数还没读到时不能当成“有外部客户端”，保持黄色。
         assert_eq!(summary_style(true, None, true).fg, Some(Color::Yellow));
+    }
+
+    #[test]
+    fn enum_point_detail_shows_label() {
+        let mut app = App::new();
+        app.entries = vec![Entry {
+            name: "Mode".into(),
+            depth: 0,
+            node_id: ua::NodeId::string(1, "Mode"),
+            data_type: "ProcessMode".into(),
+            writable: true,
+            metadata: comm_opcua::client::PointMetadata {
+                enum_values: Some(vec![
+                    comm_opcua::client::EnumValue {
+                        value: 0,
+                        label: "Idle".into(),
+                    },
+                    comm_opcua::client::EnumValue {
+                        value: 1,
+                        label: "Running".into(),
+                    },
+                ]),
+                ..Default::default()
+            },
+        }];
+        app.visible = vec![0];
+        app.values.insert(
+            "Mode".into(),
+            LiveValue::new(Some("1".into()), PointQuality::Good),
+        );
+        let detail = point_detail(&app, Instant::now());
+        assert!(detail.contains("Value: Running (1)"), "{detail}");
     }
 
     #[test]

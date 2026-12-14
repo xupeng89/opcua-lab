@@ -142,15 +142,14 @@ pub fn set_security_paths_full(
         security.insert(key, toml_edit::value(value));
         changed = true;
     }
-    if let Some(group) = update.active_certificate_group.as_deref() {
-        if security
+    if let Some(group) = update.active_certificate_group.as_deref()
+        && security
             .get("active_certificate_group")
             .and_then(toml_edit::Item::as_str)
             != Some(group)
-        {
-            security.insert("active_certificate_group", toml_edit::value(group));
-            changed = true;
-        }
+    {
+        security.insert("active_certificate_group", toml_edit::value(group));
+        changed = true;
     }
     if let Some(group_update) = &update.certificate_group_paths {
         let groups = security

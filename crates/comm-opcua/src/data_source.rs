@@ -4,8 +4,8 @@ use comm_core::{
     PointError, PointQuality, PointState, PointStore, PointValue, PointWriteRequest, WriteBackQueue,
 };
 use open62541::{
-    DataSource, DataSourceError, DataSourceReadContext, DataSourceResult, DataSourceWriteContext,
-    ua,
+    CustomDataType, DataSource, DataSourceError, DataSourceReadContext, DataSourceResult,
+    DataSourceWriteContext, ua,
 };
 use std::sync::{
     Arc,
@@ -28,6 +28,8 @@ pub struct PointDataSource {
     /// 非空时，成功写入会在落库后进入回写队列，由现场设备侧下发。
     pub write_back: Option<WriteBackQueue>,
     pub(crate) history: Arc<crate::server::history::HistoryStore>,
+    /// 枚举点位的自定义 DataType：读值/类型校验需要以该类型编码 Int32。
+    pub enum_type: Option<CustomDataType>,
 }
 
 /// 把内部点位值转成 UA Variant；字符串含 NUL 等非法内容时返回 `None`。
@@ -109,7 +111,13 @@ impl PointDataSource {
         }
     }
 
-    fn to_variant(value: PointValue) -> Result<ua::Variant, DataSourceError> {
+    fn to_variant(
+        value: PointValue,
+        enum_type: Option<CustomDataType>,
+    ) -> Result<ua::Variant, DataSourceError> {
+        if let (Some(data_type), PointValue::Int32(raw)) = (enum_type, &value) {
+            return Ok(data_type.int32_variant(*raw));
+        }
         point_value_variant(&value).ok_or_else(|| Self::error(ua::StatusCode::BADINVALIDARGUMENT))
     }
 
@@ -117,8 +125,11 @@ impl PointDataSource {
     ///
     /// 时间戳取采集侧写入 `PointStore` 的时刻，不是 Server 响应时刻；
     /// 客户端据此判断数据在链路上停留了多久。
-    fn data_value(state: &PointState) -> Result<ua::DataValue, DataSourceError> {
-        let variant = Self::to_variant(state.value.clone())?;
+    fn data_value(
+        state: &PointState,
+        enum_type: Option<CustomDataType>,
+    ) -> Result<ua::DataValue, DataSourceError> {
+        let variant = Self::to_variant(state.value.clone(), enum_type)?;
         let status = Self::quality_status(state.quality);
         let mut data_value = ua::DataValue::new(variant).with_status(&status);
 
@@ -142,8 +153,10 @@ impl PointDataSource {
             }
 
             PointValue::Int32(_) => {
-                let v = variant.to_scalar::<ua::Int32>().ok_or_else(mismatch)?;
-                Ok(PointValue::Int32(v.value()))
+                // 服务端会把外部写入的 Int32 自动调整成自定义枚举类型；
+                // 两种编码都按 4 字节整数读取。
+                let value = variant.to_enum_i32().ok_or_else(mismatch)?;
+                Ok(PointValue::Int32(value))
             }
 
             PointValue::Int64(_) => {
@@ -200,7 +213,7 @@ impl DataSource for PointDataSource {
             .get(&self.point_id)
             .map_err(Self::map_point_error)?;
 
-        ctx.set_value(Self::data_value(&state)?);
+        ctx.set_value(Self::data_value(&state, self.enum_type)?);
 
         Ok(())
     }
@@ -296,7 +309,7 @@ mod tests {
             revision: 7,
         };
 
-        let data_value = PointDataSource::data_value(&state).expect("构造 DataValue 失败");
+        let data_value = PointDataSource::data_value(&state, None).expect("构造 DataValue 失败");
         let source_timestamp = data_value.source_timestamp().expect("缺少 SourceTimestamp");
         let expected = i128::try_from(
             timestamp

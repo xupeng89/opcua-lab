@@ -3,7 +3,7 @@
 //! 不依赖 Server 实例与回调，可独立测试。
 
 use anyhow::{Context, Result};
-use comm_config::{PointConfig, PointDataType};
+use comm_config::{EnumConfig, PointConfig, PointDataType};
 use comm_core::PointValue;
 use open62541::ua;
 use open62541_sys::{
@@ -25,7 +25,7 @@ pub(crate) fn write_limits(point: &PointConfig) -> (Option<f64>, Option<f64>) {
         .unwrap_or((None, None))
 }
 
-pub(crate) fn point_initial_value(point: &PointConfig) -> Result<PointValue> {
+pub(crate) fn point_initial_value(point: &PointConfig, enums: &[EnumConfig]) -> Result<PointValue> {
     let value = point
         .initial_value
         .as_ref()
@@ -96,6 +96,22 @@ pub(crate) fn point_initial_value(point: &PointConfig) -> Result<PointValue> {
 
         // 结构体在配置加载阶段已展开为对象与子点位，不会走到这里。
         PointDataType::Struct => anyhow::bail!("结构体点位不应注册为变量节点"),
+
+        // 枚举值在 PointStore 里按 Int32 存储；初始值可写变体名或整数。
+        PointDataType::Enum => {
+            let enum_type = point
+                .enum_type
+                .as_deref()
+                .with_context(|| format!("枚举点位 {} 缺少 enum_type", point.id))?;
+            let enum_config = enums
+                .iter()
+                .find(|item| item.id == enum_type)
+                .with_context(|| format!("找不到枚举类型 {enum_type}"))?;
+            let resolved = enum_config
+                .resolve_value(value)
+                .map_err(anyhow::Error::msg)?;
+            PointValue::Int32(resolved)
+        }
     };
 
     Ok(result)
@@ -110,6 +126,8 @@ pub(crate) fn point_ua_data_type(data_type: PointDataType) -> ua::NodeId {
         PointDataType::String => UA_NS0ID_STRING,
         // 仅占位；结构体不创建变量节点。
         PointDataType::Struct => UA_NS0ID_STRING,
+        // 枚举变量在注册时会替换成自定义枚举 DataType 节点；线上编码仍为 Int32。
+        PointDataType::Enum => UA_NS0ID_INT32,
     };
 
     ua::NodeId::ns0(id)
@@ -146,7 +164,7 @@ display_name = "P"
             "id = \"Trend\"\ndata_type = \"double_array\"\ninitial_value = [1.0, 2, 3.5]\naccess = \"read_only\"\n",
         );
         assert_eq!(
-            point_initial_value(&point).unwrap(),
+            point_initial_value(&point, &[]).unwrap(),
             PointValue::DoubleArray(vec![1.0, 2.0, 3.5])
         );
 
@@ -154,7 +172,7 @@ display_name = "P"
             "id = \"Counts\"\ndata_type = \"int32_array\"\ninitial_value = [1, 2, -3]\naccess = \"read_only\"\n",
         );
         assert_eq!(
-            point_initial_value(&point).unwrap(),
+            point_initial_value(&point, &[]).unwrap(),
             PointValue::Int32Array(vec![1, 2, -3])
         );
     }
@@ -164,14 +182,14 @@ display_name = "P"
         let point = single_point(
             "id = \"Bad\"\ndata_type = \"int32_array\"\ninitial_value = [1.5]\naccess = \"read_only\"\n",
         );
-        assert!(point_initial_value(&point).is_err());
+        assert!(point_initial_value(&point, &[]).is_err());
 
         let point = single_point(
             "id = \"Empty\"\ndata_type = \"double_array\"\ninitial_value = []\naccess = \"read_only\"\n",
         );
         // 空数组在 UA 里是合法的空值，但配置层要求至少一个元素以免模型含糊。
         assert_eq!(
-            point_initial_value(&point).unwrap(),
+            point_initial_value(&point, &[]).unwrap(),
             PointValue::DoubleArray(vec![])
         );
     }

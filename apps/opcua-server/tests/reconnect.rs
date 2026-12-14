@@ -24,6 +24,10 @@ use std::{
     net::TcpListener,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{sync::mpsc, task::LocalSet, time::timeout};
@@ -296,19 +300,33 @@ read_roles = ["operator"]
 "#;
 
 fn free_port() -> Result<u16> {
-    let listener = TcpListener::bind("127.0.0.1:0").context("分配临时端口失败")?;
-    let port = listener.local_addr()?.port();
-    drop(listener);
-    Ok(port)
+    // 本进程内不复用端口：open62541 带 SO_REUSEPORT，同端口两个 Server 会同时
+    // 监听并把客户端随机分流，造成并行测试的间歇性失败。
+    static ALLOCATED: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
+    let mut allocated = ALLOCATED
+        .get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    for _ in 0..128 {
+        let listener = TcpListener::bind("127.0.0.1:0").context("分配临时端口失败")?;
+        let port = listener.local_addr()?.port();
+        drop(listener);
+        if allocated.insert(port) {
+            return Ok(port);
+        }
+    }
+    anyhow::bail!("无法分配进程内唯一的临时端口")
 }
 
 /// 临时目录，drop 时清理。
 struct TempConfig(PathBuf);
 
-fn temp_dir(port: u16) -> PathBuf {
-    // 端口唯一 → 目录唯一，避免并行测试写同一份临时配置。
+/// 每次调用生成唯一目录，不拿端口当唯一标识，避免并行测试共写同一份配置/SQLite。
+fn temp_dir(label: &str) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let unique = NEXT.fetch_add(1, Ordering::Relaxed);
     std::env::temp_dir().join(format!(
-        "opcua-lab-server-test-{}-{port}",
+        "opcua-lab-server-test-{label}-{}-{unique}",
         std::process::id()
     ))
 }
@@ -577,8 +595,11 @@ security_mode = "{mode}"
 }
 
 impl TempConfig {
-    fn write(port: u16, server_toml: &str, points_toml: &str) -> Result<Self> {
-        let dir = temp_dir(port);
+    fn write(_port: u16, server_toml: &str, points_toml: &str) -> Result<Self> {
+        Self::write_in(temp_dir("server"), server_toml, points_toml)
+    }
+
+    fn write_in(dir: PathBuf, server_toml: &str, points_toml: &str) -> Result<Self> {
         let config_dir = dir.join("config");
         std::fs::create_dir_all(&config_dir).context("创建临时配置目录失败")?;
         std::fs::write(config_dir.join("server.toml"), server_toml)?;
@@ -612,7 +633,7 @@ fn prepare_secure_config(
     users: &[(&str, &str, &str)],
     points_toml: &str,
 ) -> Result<(TempConfig, Vec<SecuritySettings>)> {
-    let dir = temp_dir(port);
+    let dir = temp_dir("secure");
     let pki = dir.join("pki");
     let trust = dir.join("trust");
     let server_trust = dir.join("trust-server");
@@ -664,7 +685,7 @@ fn prepare_secure_config(
         .collect();
 
     Ok((
-        TempConfig::write(port, &server_toml, points_toml)?,
+        TempConfig::write_in(dir, &server_toml, points_toml)?,
         settings,
     ))
 }
@@ -1223,7 +1244,7 @@ async fn ca_signed_leaf_rotation_keeps_client_trust() -> Result<()> {
     let port = free_port()?;
     let endpoint = format!("opc.tcp://127.0.0.1:{port}");
     let application_uri = "urn:dtsp:opcua:server";
-    let directory = temp_dir(port);
+    let directory = temp_dir("ca-signed");
     let pki = directory.join("pki");
     let trust = directory.join("trust");
     let server_trust = directory.join("trust-server");
@@ -1559,7 +1580,7 @@ async fn server_rejects_client_not_in_trust_list() -> Result<()> {
 async fn crl_revoked_client_is_rejected() -> Result<()> {
     let port = free_port()?;
     let endpoint = format!("opc.tcp://127.0.0.1:{port}");
-    let dir = temp_dir(port);
+    let dir = temp_dir("crl");
     let pki = dir.join("pki");
     std::fs::create_dir_all(&pki)?;
 
@@ -1632,7 +1653,7 @@ async fn crl_revoked_client_is_rejected() -> Result<()> {
 async fn untrusted_client_certificate_lands_in_rejected_dir() -> Result<()> {
     let port = free_port()?;
     let endpoint = format!("opc.tcp://127.0.0.1:{port}");
-    let dir = temp_dir(port);
+    let dir = temp_dir("rejected");
     let pki = dir.join("pki");
     std::fs::create_dir_all(&pki)?;
 

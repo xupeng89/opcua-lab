@@ -156,6 +156,12 @@ pub fn validate_methods(config: &PointsConfig) -> anyhow::Result<()> {
 
     let mut node_ids: HashSet<&str> = object_ids.iter().copied().collect();
     node_ids.extend(points.keys().copied());
+    node_ids.extend(
+        config
+            .enums
+            .iter()
+            .map(|enum_config| enum_config.id.as_str()),
+    );
 
     let mut method_ids = HashSet::new();
 
@@ -204,6 +210,13 @@ pub fn validate_methods(config: &PointsConfig) -> anyhow::Result<()> {
         };
         // 目标点位与方法 ns 的一致性由端点校验负责（未暴露时跳过）。
 
+        if target.data_type == PointDataType::Enum {
+            anyhow::bail!(
+                "方法 {} 的目标点位 {} 是枚举类型，v1 不支持 Methods 写枚举",
+                method.id,
+                method.target
+            );
+        }
         if !matches!(
             target.data_type,
             PointDataType::Boolean
@@ -325,6 +338,7 @@ fn point_type_label(point: PointDataType) -> &'static str {
         PointDataType::DoubleArray => "Double[]",
         PointDataType::Int32Array => "Int32[]",
         PointDataType::Struct => "Struct",
+        PointDataType::Enum => "Enum",
     }
 }
 

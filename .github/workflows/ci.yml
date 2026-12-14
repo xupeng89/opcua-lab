@@ -65,6 +65,12 @@ jobs:
       - name: Test
         # 测试全部用临时端口 + 临配置文件，不依赖 config/pki；默认跳过 interop/soak 等重量级 ignored 用例。
         run: cargo test --workspace
+      # macOS 的 /usr/bin/openssl 是 LibreSSL，不接受 DER 形式的 -CA/-CAkey。
+      # CI 机器上通常还装了 Homebrew OpenSSL 并排在 PATH 前面，会掩盖可移植性问题；
+      # 这里显式只用系统 openssl 再跑一遍证书工具链。
+      - name: Certificate toolchain against system OpenSSL (macOS)
+        if: runner.os == 'macOS'
+        run: PATH="/usr/bin:/bin:/usr/sbin:/sbin:$HOME/.cargo/bin" cargo test -p comm-opcua security::
       - name: Upload test logs on failure
         if: failure()
         uses: actions/upload-artifact@v4

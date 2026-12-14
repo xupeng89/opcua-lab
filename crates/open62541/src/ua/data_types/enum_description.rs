@@ -6,7 +6,6 @@ crate::data_type!(EnumDescription);
 
 impl EnumDescription {
     // TODO: Find abstraction for `built_in_type`.
-    #[expect(dead_code, reason = "unused for now")]
     pub(crate) fn new(
         data_type_id: ua::NodeId,
         name: ua::QualifiedName,
@@ -19,6 +18,22 @@ impl EnumDescription {
             enumDefinition: definition.into_raw(),
             builtInType: built_in_type,
         })
+    }
+
+    /// Creates an enumeration description (built-in type Int32).
+    ///
+    /// Registering it with `Server::add_data_type_from_description` makes the
+    /// custom enumeration known to the server: values can be read/written and
+    /// the `DataTypeDefinition` attribute becomes available to clients.
+    #[must_use]
+    pub fn new_enumeration(
+        data_type_id: ua::NodeId,
+        name: ua::QualifiedName,
+        definition: ua::EnumDefinition,
+    ) -> Self {
+        // open62541 expects the built-in Variant type id: UA_TYPES_INT32 + 1.
+        let built_in_type = (open62541_sys::UA_TYPES_INT32 as u8) + 1;
+        Self::new(data_type_id, name, definition, built_in_type)
     }
 
     #[must_use]
