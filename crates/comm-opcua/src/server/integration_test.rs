@@ -1959,3 +1959,93 @@ async fn configured_type_definitions_are_registered_and_referenced() {
     let _ = tokio::time::timeout(Duration::from_secs(5), client.disconnect()).await;
     server.shutdown();
 }
+
+const INT_LIMITS_POINTS_TOML: &str = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+[[points]]
+id = "Level"
+parent = "Process"
+browse_name = "Level"
+display_name = "Level"
+data_type = "int32"
+initial_value = 50
+access = "read_write"
+
+[points.limits]
+min = 0
+max = 100
+"#;
+
+/// Int32 点位配置 limits：按 AnalogItemType 建模并暴露 EURange，写入同样受范围校验。
+#[tokio::test]
+async fn int_points_with_limits_are_analog_items_and_enforce_range() {
+    let store = PointStore::new(32);
+    let points: PointsConfig =
+        toml::from_str(INT_LIMITS_POINTS_TOML).expect("int limits 配置解析失败");
+    apply_points_store(&store, &points).expect("初始化 PointStore 失败");
+
+    let server = start_server_with(&store, INT_LIMITS_POINTS_TOML);
+    let client = wait_connectable(&server.endpoint()).await;
+    let ns = resolve_namespace(&client, NAMESPACE_URI)
+        .await
+        .expect("解析命名空间失败");
+
+    let level = ua::NodeId::string(ns, "Level");
+    let browse = ua::BrowseDescription::default()
+        .with_node_id(&level)
+        .with_reference_type_id(&ua::NodeId::ns0(UA_NS0ID_HASTYPEDEFINITION));
+    let (references, _) = client.browse(&browse).await.expect("浏览类型定义失败");
+    assert_eq!(
+        references
+            .first()
+            .expect("节点必须有类型定义")
+            .node_id()
+            .node_id(),
+        &ua::NodeId::ns0(UA_NS0ID_ANALOGITEMTYPE)
+    );
+
+    let eurange = ua::NodeId::string(ns, "Level.__meta.EURange");
+    let value = client
+        .read_value(&eurange)
+        .await
+        .expect("读取 EURange 失败");
+    let variant = value.value().expect("EURange 没有值");
+    let range = if let Some(range) = variant.to_scalar::<ua::Range>() {
+        (range.low(), range.high())
+    } else {
+        let extension = variant
+            .to_scalar::<ua::ExtensionObject>()
+            .expect("EURange 应为 Range 或 ExtensionObject");
+        let range = extension
+            .decoded_content::<ua::Range>()
+            .expect("EURange 应解码为 Range 结构");
+        (range.low(), range.high())
+    };
+    assert_eq!(range, (0.0, 100.0));
+
+    write_typed_value(&client, &level, "60")
+        .await
+        .expect("范围内的 int32 写入应成功");
+    assert_eq!(
+        store.get("Level").expect("PointStore 缺少 Level").value,
+        PointValue::Int32(60)
+    );
+    assert!(
+        write_typed_value(&client, &level, "101").await.is_err(),
+        "超出 limits 的 int32 写入应被拒绝"
+    );
+    assert!(
+        write_typed_value(&client, &level, "-1").await.is_err(),
+        "低于 limits 的 int32 写入应被拒绝"
+    );
+    assert_eq!(
+        store.get("Level").expect("PointStore 缺少 Level").value,
+        PointValue::Int32(60)
+    );
+
+    let _ = tokio::time::timeout(Duration::from_secs(5), client.disconnect()).await;
+    server.shutdown();
+}

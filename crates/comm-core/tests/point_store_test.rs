@@ -91,3 +91,58 @@ fn write_external_distinguishes_missing_metadata_from_missing_point() {
     let state = store.write_external("T", PointValue::Double(2.0)).unwrap();
     assert_eq!(state.value, PointValue::Double(2.0));
 }
+
+#[test]
+fn write_external_enforces_limits_for_integer_scalars() {
+    let store = PointStore::new(16);
+
+    store.register("Level", PointValue::Int32(50)).unwrap();
+    store
+        .register_metadata(
+            "Level".into(),
+            comm_core::PointMetadata {
+                writable: true,
+                min: Some(0.0),
+                max: Some(100.0),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .write_external("Level", PointValue::Int32(100))
+            .unwrap()
+            .value,
+        PointValue::Int32(100)
+    );
+    assert!(matches!(
+        store.write_external("Level", PointValue::Int32(101)),
+        Err(PointError::OutOfRange { .. })
+    ));
+    assert!(matches!(
+        store.write_external("Level", PointValue::Int32(-1)),
+        Err(PointError::OutOfRange { .. })
+    ));
+
+    store.register("Big", PointValue::Int64(0)).unwrap();
+    store
+        .register_metadata(
+            "Big".into(),
+            comm_core::PointMetadata {
+                writable: true,
+                min: Some(-1000.0),
+                max: Some(1000.0),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .write_external("Big", PointValue::Int64(-1000))
+            .unwrap()
+            .value,
+        PointValue::Int64(-1000)
+    );
+    assert!(matches!(
+        store.write_external("Big", PointValue::Int64(1001)),
+        Err(PointError::OutOfRange { .. })
+    ));
+}

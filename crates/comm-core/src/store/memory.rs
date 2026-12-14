@@ -110,14 +110,22 @@ impl PointStore {
             return Err(PointError::NotWritable(id.to_string()));
         }
 
-        if let PointValue::Double(v) = &value
-            && (!v.is_finite()
-                || metadata.min.is_some_and(|min| *v < min)
-                || metadata.max.is_some_and(|max| *v > max))
+        // 数值标量（Double / Int32 / Int64）都受 limits 约束；整数比较时按 f64 提升，
+        // 配置层已限制 Int32 全范围与 Int64 ±2^53 的精确整数范围。
+        let numeric = match &value {
+            PointValue::Double(v) => Some(*v),
+            PointValue::Int32(v) => Some(f64::from(*v)),
+            PointValue::Int64(v) => Some(*v as f64),
+            _ => None,
+        };
+        if let Some(number) = numeric
+            && (!number.is_finite()
+                || metadata.min.is_some_and(|min| number < min)
+                || metadata.max.is_some_and(|max| number > max))
         {
             return Err(PointError::OutOfRange {
                 id: id.to_string(),
-                value: *v,
+                value: number,
             });
         }
 

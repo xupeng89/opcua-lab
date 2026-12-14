@@ -849,11 +849,33 @@ pub fn validate_points(config: &PointsConfig) -> Result<()> {
         }
 
         if let Some(limits) = &point.limits {
-            if point.data_type != PointDataType::Double {
-                bail!("{}: limits 当前只支持 Double 类型", point.id);
-            }
             if !limits.min.is_finite() || !limits.max.is_finite() || limits.min > limits.max {
                 bail!("{}: limits 参数无效", point.id);
+            }
+            match point.data_type {
+                PointDataType::Double => {}
+                PointDataType::Int32 => {
+                    if limits.min.fract() != 0.0 || limits.max.fract() != 0.0 {
+                        bail!("{}: int32 点位的 limits 必须是整数", point.id);
+                    }
+                    if limits.min < f64::from(i32::MIN) || limits.max > f64::from(i32::MAX) {
+                        bail!("{}: limits 超出 Int32 范围", point.id);
+                    }
+                }
+                PointDataType::Int64 => {
+                    // f64 只能精确表示 ±2^53 以内的整数；超出时无法可靠比较。
+                    const MAX_SAFE: f64 = 9_007_199_254_740_992.0;
+                    if limits.min.fract() != 0.0 || limits.max.fract() != 0.0 {
+                        bail!("{}: int64 点位的 limits 必须是整数", point.id);
+                    }
+                    if limits.min < -MAX_SAFE || limits.max > MAX_SAFE {
+                        bail!("{}: int64 limits 超出 ±2^53 精确范围", point.id);
+                    }
+                }
+                _ => bail!(
+                    "{}: limits 当前只支持 Double / Int32 / Int64 类型",
+                    point.id
+                ),
             }
         }
     }
@@ -1963,9 +1985,8 @@ max = 0.0
     }
 
     #[test]
-    fn non_double_limits_are_rejected() {
-        let config = parse(
-            r#"[[objects]]
+    fn limits_support_int32_int64_but_not_other_types() {
+        let boolean_limits = r#"[[objects]]
 id = "Process"
 browse_name = "Process"
 display_name = "Process"
@@ -1982,10 +2003,50 @@ access = "read_write"
 [points.limits]
 min = 0.0
 max = 1.0
-"#,
+"#;
+        let error = validate_points(&parse(boolean_limits)).expect_err("Boolean 不支持 limits");
+        assert!(
+            error.to_string().contains("只支持 Double / Int32 / Int64"),
+            "{error}"
         );
-        let error = validate_points(&config).expect_err("Boolean 不支持 limits");
-        assert!(error.to_string().contains("只支持 Double"));
+
+        let int_config = |data_type: &str, min: &str, max: &str| {
+            parse(&format!(
+                r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+[[points]]
+id = "Level"
+parent = "Process"
+browse_name = "Level"
+display_name = "Level"
+data_type = "{data_type}"
+initial_value = 0
+access = "read_write"
+
+[points.limits]
+min = {min}
+max = {max}
+"#
+            ))
+        };
+
+        validate_points(&int_config("int32", "0", "100")).expect("int32 整数 limits 应通过");
+        validate_points(&int_config("int64", "0", "100")).expect("int64 整数 limits 应通过");
+
+        let error = validate_points(&int_config("int32", "0.5", "100"))
+            .expect_err("int32 小数 limits 应报错");
+        assert!(error.to_string().contains("必须是整数"), "{error}");
+
+        let error = validate_points(&int_config("int32", "0", "5000000000"))
+            .expect_err("超出 Int32 范围应报错");
+        assert!(error.to_string().contains("超出 Int32 范围"), "{error}");
+
+        let error = validate_points(&int_config("int64", "0", "10000000000000000"))
+            .expect_err("超出 ±2^53 应报错");
+        assert!(error.to_string().contains("±2^53"), "{error}");
     }
 
     #[test]

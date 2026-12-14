@@ -754,9 +754,12 @@ pub(crate) fn configure_server(
             .value_rank()
             .expect("结构体已在配置层展开，不会注册为变量节点");
 
-        // 模拟量：Double 标量且配置了 limits 时按 AnalogItemType 建模，
+        // 模拟量：数值标量（Double / Int32 / Int64）且配置了 limits 时按 AnalogItemType 建模，
         // limits 同时作为标准 EURange 暴露，客户端据此知道量程而不是只做写入校验。
-        let analog = matches!(point.data_type, PointDataType::Double) && point.limits.is_some();
+        let analog = matches!(
+            point.data_type,
+            PointDataType::Double | PointDataType::Int32 | PointDataType::Int64
+        ) && point.limits.is_some();
         let type_definition = match point.type_definition.as_deref() {
             Some(text) => {
                 if let Some((type_ns, type_node_id)) = variable_types.get(text) {
