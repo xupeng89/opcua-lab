@@ -4,8 +4,15 @@
 
 mod common;
 
-use anyhow::Result;
-use common::{TempConfig, free_port};
+use anyhow::{Context, Result};
+use comm_opcua::{
+    client::{browse_objects, read_typed_value, resolve_namespace, write_typed_value},
+    security::{
+        CertificateSpec, SecurityMode, SecurityPolicy, SecuritySettings, issue_leaf, load_local_ca,
+        write_generated,
+    },
+};
+use common::{TempConfig, free_port, spawn_server_with_args, wait_connectable_with};
 use std::{fs, path::Path, process::Command};
 
 /// 以临时配置目录为 cwd 运行 opcua-server 二进制。
@@ -35,9 +42,9 @@ fn secure_config(port: u16) -> Result<TempConfig> {
             "security_mode = \"SignAndEncrypt\"",
         );
     server.push_str(
-        "\n[connections.opcua.security]\ncertificate = \"config/pki/server.der\"\nprivate_key = \"config/pki/server.key\"\ntrust_list = \"config/pki/trust-server\"\n",
+        "\n[connections.opcua.security]\ncertificate = \"config/pki/server.der\"\nprivate_key = \"config/pki/server.key\"\ntrust_list = \"config/pki/trust-server\"\n\n[[connections.opcua.security.users]]\nusername = \"operator\"\npassword = \"secret\"\nrole = \"operator\"\n",
     );
-    TempConfig::write(port, &server, "")
+    TempConfig::write(port, &server, common::BASIC_POINTS)
 }
 
 #[test]
@@ -121,6 +128,79 @@ fn approve_csrs_rejects_unregistered_csr_with_actionable_reason() -> Result<()> 
     let audit = fs::read_to_string(pki.join("csr-audit.log"))?;
     assert!(audit.contains("action=REJECTED stem=stranger"), "{audit}");
     Ok(())
+}
+
+/// 联调验收：审批队列产出的证书能真的启动安全 Server，并由独立客户端完成安全连接读写。
+#[tokio::test]
+async fn approved_csr_lets_server_start_and_secure_client_connect() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let config = secure_config(port)?;
+    let dir = config.dir();
+    let pki = dir.join("config").join("pki");
+
+    let (ok, text) = run_cli(dir, &["--init-ca"])?;
+    assert!(ok, "--init-ca 应成功: {text}");
+    let (ok, text) = run_cli(dir, &["--csr", "server"])?;
+    assert!(ok, "--csr 应成功: {text}");
+    fs::create_dir_all(pki.join("csr-inbox"))?;
+    fs::copy(pki.join("server.csr"), pki.join("csr-inbox/server.csr"))?;
+    let (ok, text) = run_cli(dir, &["--approve-csrs"])?;
+    assert!(ok, "--approve-csrs 应成功: {text}");
+    assert!(text.contains("已自动回填本机证书"), "{text}");
+
+    // 客户端证书由同一本地 CA 签发（私钥留在客户端侧），模拟外部 CA 给客户端发证。
+    let ca = load_local_ca(&pki)?.context("--init-ca 后应能加载本地 CA")?;
+    let client_leaf = issue_leaf(&ca, &CertificateSpec::for_client("urn:dtsp:opcua:client"))?;
+    let client_certificate = pki.join("client.der");
+    let client_key = pki.join("client.key");
+    write_generated(&client_certificate, &client_key, &client_leaf, true)?;
+
+    let client_security = SecuritySettings {
+        policy: SecurityPolicy::Basic256Sha256,
+        mode: SecurityMode::SignAndEncrypt,
+        application_uri: "urn:dtsp:opcua:client".into(),
+        certificate: Some(client_certificate),
+        private_key: Some(client_key),
+        trust_list: Some(pki.join("trust-client")),
+        username: Some("operator".into()),
+        password: Some("secret".into()),
+        ..SecuritySettings::default()
+    };
+
+    let config_dir = dir.join("config");
+    let server_toml = config_dir.join("server.toml");
+    let points_toml = config_dir.join("points.toml");
+    let server = spawn_server_with_args(
+        dir,
+        &[
+            "--config",
+            server_toml.to_str().unwrap(),
+            "--points",
+            points_toml.to_str().unwrap(),
+        ],
+    )?;
+    let mut server = WatchedChild(Some(server));
+
+    let result = async {
+        let client = wait_connectable_with(&endpoint, &client_security).await?;
+        let ns = resolve_namespace(&client, "urn:dtsp:opcua:lab").await?;
+        let points = browse_objects(&client, ns).await?;
+        let temperature = points
+            .get("Process.Temperature")
+            .context("未找到 Process.Temperature")?
+            .clone();
+        let initial: f64 = read_typed_value(&client, &temperature).await?.parse()?;
+        assert!((initial - 25.0).abs() < 1e-6, "初值应为 25，实际 {initial}");
+        write_typed_value(&client, &temperature, "42.5").await?;
+        let written: f64 = read_typed_value(&client, &temperature).await?.parse()?;
+        assert!((written - 42.5).abs() < 1e-6, "写入未生效: {written}");
+        let _ = client.disconnect().await;
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+    server.stop()?;
+    result
 }
 
 /// `--approve-csrs --watch` 会在不重启进程的情况下处理后续投递的 CSR。

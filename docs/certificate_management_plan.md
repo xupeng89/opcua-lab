@@ -31,7 +31,7 @@
 尚未完成：
 
 - 外部 CA 侧的 CSR 审批自动化：本地 CA 的审批/签发/回填已由目录式审批队列（`--approve-csrs`）自动完成；外部 CA 的真实审批/签发仍由外部系统完成（未对接 EST/ACME/CMP）；
-- UaExpert 手工验收：服务端证书、客户端证书、证书组切换、信任链与轮换后的重连。
+- UaExpert 手工验收：服务端证书、客户端证书、证书组切换、信任链与轮换后的重连（自动化联调已覆盖：`--init-ca → --csr → --approve-csrs → 启动 Server → 安全客户端读写` 见 `apps/opcua-server/tests/csr_approval.rs`）。
 
 > 说明：`--init-security` 优先使用现有 `pki/ca` 签发服务端叶子证书，无 CA 时回退自签名；`--init-ca` 才显式创建根 CA。`trust_list` 为空时服务端仍不能启动，需要放入客户端 CA 或临时 `accept_all`。完整开发 PKI 仍可用 `scripts/gen-dev-certs.sh`。
 
@@ -289,6 +289,7 @@ pub fn set_security_paths(
 - 保留脚本路径并注明与 UI 生成的关系；
 - `cargo test --workspace`、clippy、fmt（自动化回归已通过）；
 - C7 自动化：`ca_signed_leaf_rotation_keeps_client_trust` 用本地 CA 签发客户端/服务端叶子，轮换服务端叶子后客户端仅信任根 CA 仍能自动重连读取；
+- 安全链路联调自动化：`apps/opcua-server/tests/csr_approval.rs::approved_csr_lets_server_start_and_secure_client_connect` 走真实二进制：`--init-ca` → `--csr server` → 投递 `csr-inbox` → `--approve-csrs` 自动回填 → 启动安全 Server → 独立客户端用 Basic256Sha256/SignAndEncrypt + 用户会话完成浏览/读取/写入；
 - UaExpert 手工验证：服务端证书、客户端证书、证书组切换、信任链与轮换后重连（待用户侧执行）。
 
 ## 6. 验收标准
