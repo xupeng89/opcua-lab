@@ -62,6 +62,9 @@ cargo run -p opcua-server -- --profile secure --csr server-csr
 cargo run -p opcua-server -- --profile secure --import-cert pki/server-signed.der --import-key pki/server-csr.key
 # 本地 CA 代签 CSR（请求方保留私钥；默认输出 <csr>.der，可加 --sign-out 指定）
 cargo run -p opcua-server -- --profile secure --sign-csr pki/server-csr.csr --sign-out pki/server-signed.der
+# 目录式自动审批：把 CSR 投进 config/pki/csr-inbox/，自动校验身份后签发（--watch 常驻轮询，默认 2s）
+cargo run -p opcua-server -- --profile secure --approve-csrs
+cargo run -p opcua-server -- --profile secure --approve-csrs --watch --interval 2
 # 只做安全预检，不启动 Server；列出信任证书，有错误时退出码非 0
 cargo run -p opcua-server -- --profile secure --check-security
 # 被拒的客户端证书（rejected_dir）：无 TUI 也能查看并提升信任
@@ -70,6 +73,7 @@ cargo run -p opcua-server -- --profile secure --trust config/pki/rejected/<文�
 # 显式路径：在命令后加 --config config/server.toml --points config/points.toml
 ```
 
+`--approve-csrs` 只接受能匹配到 `server.toml` 已登记安全连接（stem 等于连接 id 或 ApplicationURI 唯一匹配）的 CSR：校验自签、SAN/URI/endpoint 主机、禁止 `CA:TRUE` 请求、RSA ≥ 2048 / EC ≥ P-256、目标证书未过期（`--force` 可覆盖），通过即用本地 CA 签发到 `config/pki/csr-issued/<stem>.der`，原件归档到 `csr-processed/`，被拒的移到 `csr-rejected/` 并写 `.reason`；每次动作追加 `csr-audit.log`。签发结果若对应本机 `pki/<stem>.key`，会自动回填该连接的证书路径并写回配置（含备份）。
 初始化成功后会把证书/私钥/信任目录/`rejected_dir` 路径写回 `server.toml`（只改目标连接的 security 段，原文件留 `.bak`）。外部 CA 签发后的 `--import-cert` 会校验 Application URI、endpoint SAN、有效期、证书/私钥匹配和 CA 标记，写入前备份旧证书/私钥，失败自动恢复。Server TUI 启动时也会做安全预检：证书缺失时停在预检页，按 `i` 调用同一初始化服务；运行中按 `S` 打开安全页，查看证书信息与信任证书到期摘要、按 `a` 用本地 CA 代签 CSR、按 `i` 回填外部 CA 已签发的证书/私钥（校验 URI/SAN/密钥匹配并备份旧文件）、把 rejected 目录里的被拒证书提升为信任 CA/叶子证书（两步确认，不删原文件），或按 `R` 轮换叶子证书（有根 CA 时信任链不变，旧证书/私钥自动备份）。
 
 输出到 `config/pki/`（已被 `.gitignore` 忽略，不要入库）：
@@ -82,6 +86,7 @@ config/pki/
   trust-client/                        客户端信任目录（根 CA）
   trust-server/                        服务端信任目录（根 CA）
 ```
+目录式审批队列使用同一 `pki/` 下的 `csr-inbox/`（待审 CSR）、`csr-issued/`（签发结果）、`csr-processed/`、`csr-rejected/`（含 `.reason`）与 `csr-audit.log`（每次签发/拒绝追加一行）。
 
 证书 SAN 已包含 `localhost`、`127.0.0.1` 与对应的 Application URI。脚本每次重跑都会重建 CA 并清空信任目录，已经运行的客户端需要重启；只换服务端叶子证书用：
 

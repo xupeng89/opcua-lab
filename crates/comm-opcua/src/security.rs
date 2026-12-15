@@ -51,6 +51,12 @@ pub use rotate::{
     RotationMode, RotationOutcome, RotationPlan, plan_server_rotation, rotate_server_leaf,
 };
 
+pub mod approval;
+pub use approval::{
+    ApprovalOptions, ApprovalOutcome, ApprovalPaths, ApprovalReport, ApprovalResult,
+    RegisteredIdentity, approve_pending_csrs,
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SecurityPolicy {
     None,

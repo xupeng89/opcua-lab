@@ -7,13 +7,18 @@ use comm_modbus::{ModbusConnections, ModbusSource};
 use comm_opcua::{
     LdsServer, PointValueSource, SimulationSource, StaticSource, run_server_with_source,
     security::{
-        ServerSecurityPrecheck, TrustMode, create_local_ca, default_rejected_dir, ensure_dir_ready,
-        find_issuer_certificate, format_unix_utc_date, generate_csr,
-        initialize_server_certificates, inspect_file, list_rejected_certificates, load_local_ca,
-        sign_csr, startup_hint, suggested_trust_mode, trust_certificate,
+        ApprovalOptions, ApprovalResult, CertificateInfo, RegisteredIdentity,
+        ServerSecurityPrecheck, TrustMode, approve_pending_csrs, create_local_ca,
+        default_rejected_dir, ensure_dir_ready, find_issuer_certificate, format_unix_utc_date,
+        generate_csr, import_signed_certificate, initialize_server_certificates, inspect_file,
+        list_rejected_certificates, load_local_ca, sign_csr, startup_hint, suggested_trust_mode,
+        trust_certificate,
     },
 };
 use std::path::{Path, PathBuf};
+
+/// `--approve-csrs --watch` 的默认轮询间隔（秒）。
+const DEFAULT_APPROVAL_INTERVAL_SECS: u64 = 2;
 
 /// 数据源选择；具体实例要等配置加载后才能构造（Modbus 需要连接参数）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,6 +70,19 @@ struct Args {
     list_rejected: bool,
     trust_cert: Option<PathBuf>,
     trust_mode: TrustChoice,
+    approve_csrs: bool,
+    watch: bool,
+    interval_secs: Option<u64>,
+}
+
+/// 解析轮询秒数；0 或非数字直接报错。
+fn parse_interval(value: &str) -> Result<u64> {
+    let seconds = value
+        .trim()
+        .parse::<u64>()
+        .with_context(|| format!("--interval 需要秒数，收到: {value}"))?;
+    ensure!(seconds > 0, "--interval 必须大于 0 秒");
+    Ok(seconds)
 }
 
 /// 解析 `--source <simulation|static|modbus>`、`--profile <name>`、
@@ -87,6 +105,9 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args> {
     let mut trust_cert = None;
     let mut trust_mode = TrustChoice::Auto;
     let mut trust_mode_given = false;
+    let mut approve_csrs = false;
+    let mut watch = false;
+    let mut interval_secs = None;
     let mut args = args.peekable();
     while let Some(arg) = args.next() {
         if let Some(value) = arg.strip_prefix("--profile=") {
@@ -128,6 +149,10 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args> {
         if let Some(value) = arg.strip_prefix("--trust-mode=") {
             trust_mode = TrustChoice::parse(value)?;
             trust_mode_given = true;
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--interval=") {
+            interval_secs = Some(parse_interval(value)?);
             continue;
         }
         match arg.as_str() {
@@ -186,6 +211,18 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args> {
                 trust_mode = TrustChoice::parse(&value)?;
                 trust_mode_given = true;
             }
+            "--approve-csrs" => {
+                approve_csrs = true;
+            }
+            "--watch" => {
+                watch = true;
+            }
+            "--interval" => {
+                let Some(value) = args.next() else {
+                    bail!("--interval 需要一个秒数（必须与 --watch 一起使用）");
+                };
+                interval_secs = Some(parse_interval(&value)?);
+            }
             "--source" => {
                 let Some(value) = args.next() else {
                     bail!("--source 需要一个取值：simulation / static / modbus");
@@ -223,7 +260,8 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args> {
                      [--csr <name>] [--sign-csr <csr>] [--sign-out <cert>] \
                      [--import-cert <cert>] [--import-key <key>] [--force] \
                      [--check-security] [--list-rejected] \
-                     [--trust <cert>] [--trust-mode auto|issuer|leaf]"
+                     [--trust <cert>] [--trust-mode auto|issuer|leaf] \
+                     [--approve-csrs [--watch] [--interval <secs>]]"
                 )
             }
         }
@@ -233,6 +271,12 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args> {
     }
     if list_rejected && trust_cert.is_some() {
         bail!("--list-rejected 与 --trust 不能同时使用");
+    }
+    if watch && !approve_csrs {
+        bail!("--watch 必须与 --approve-csrs 一起使用");
+    }
+    if interval_secs.is_some() && !watch {
+        bail!("--interval 必须与 --watch 一起使用");
     }
     Ok(Args {
         source: kind,
@@ -251,7 +295,178 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args> {
         list_rejected,
         trust_cert,
         trust_mode,
+        approve_csrs,
+        watch,
+        interval_secs,
     })
+}
+
+/// 配置里启用的安全 Server 连接就是允许被本地 CA 签发的登记身份。
+fn registered_identities(connections: &OpcuaConnections) -> Vec<RegisteredIdentity> {
+    connections
+        .iter()
+        .filter(|connection| connection.opcua.security_policy != "None")
+        .map(|connection| RegisteredIdentity {
+            id: connection.id.clone(),
+            application_uri: connection.opcua.application_uri.clone(),
+            endpoint: connection.opcua.endpoint.clone(),
+        })
+        .collect()
+}
+
+/// 目录式 CSR 审批队列：一次性处理收件目录，或 `--watch` 常驻轮询。
+fn run_approval_queue(
+    server_path: &Path,
+    connections: &OpcuaConnections,
+    force: bool,
+    watch: bool,
+    interval_secs: u64,
+) -> Result<()> {
+    let pki = server_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("pki");
+    let identities = registered_identities(connections);
+    if identities.is_empty() {
+        bail!(
+            "没有启用的安全 Server 连接，无法登记 CSR 审批身份；             请先配置 security_policy 并执行 --init-ca"
+        );
+    }
+    let paths = comm_opcua::security::ApprovalPaths::for_pki(&pki);
+    loop {
+        // 每轮重新读 CA，CA 轮换后无需重启轮询进程。
+        let ca = load_local_ca(&pki)?.with_context(|| {
+            format!(
+                "未找到本地根 CA: {}；先执行 --init-ca 创建 CA",
+                pki.join("ca").display()
+            )
+        })?;
+        let report = approve_pending_csrs(&ca, &pki, &identities, &ApprovalOptions { force })?;
+        if report.outcomes.is_empty() && !watch {
+            comm_core::log_out!(
+                "[Security] CSR 收件目录为空: {}（投递 .csr 后再运行 --approve-csrs）",
+                paths.inbox.display()
+            );
+        }
+        for outcome in &report.outcomes {
+            match &outcome.result {
+                ApprovalResult::Issued {
+                    identity_id,
+                    certificate_path,
+                    info,
+                } => {
+                    comm_core::log_out!(
+                        "[Security] CSR 已签发: {} -> {}（连接 {}，CN={}）",
+                        outcome.stem,
+                        certificate_path.display(),
+                        identity_id,
+                        info.subject_common_name.as_deref().unwrap_or("<无>")
+                    );
+                    match backfill_local_certificate(
+                        server_path,
+                        connections,
+                        &pki,
+                        &outcome.stem,
+                        identity_id,
+                        certificate_path,
+                        info,
+                    ) {
+                        Ok(Some(target)) => comm_core::log_out!(
+                            "[Security] 已自动回填本机证书: {}（配置已写回）",
+                            target.display()
+                        ),
+                        Ok(None) => {}
+                        Err(error) => comm_core::log_out!(
+                            "[Security] 自动回填失败（可用 --import-cert 手动处理）: {error:#}"
+                        ),
+                    }
+                }
+                ApprovalResult::Rejected { reason } => {
+                    comm_core::log_out!(
+                        "[Security] CSR 被拒: {}：{reason}（见 {}）",
+                        outcome.stem,
+                        paths.rejected.display()
+                    );
+                }
+            }
+        }
+        if !watch {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_secs(interval_secs));
+    }
+}
+
+/// 签发结果对应的私钥就在本机 `pki/<stem>.key` 时，自动回填到该连接的证书路径并写回配置。
+///
+/// 远端请求方自持私钥时这里返回 `Ok(None)`，只保留 `pki/csr-issued/` 下的签发结果。
+fn backfill_local_certificate(
+    server_path: &Path,
+    connections: &OpcuaConnections,
+    pki: &Path,
+    stem: &str,
+    identity_id: &str,
+    certificate_path: &Path,
+    info: &CertificateInfo,
+) -> Result<Option<PathBuf>> {
+    let private_key = pki.join(format!("{stem}.key"));
+    if !private_key.is_file() {
+        return Ok(None);
+    }
+    let Some(connection) = connections.iter().find(|entry| entry.id == identity_id) else {
+        return Ok(None);
+    };
+    let security = connection.opcua.security.clone().unwrap_or_default();
+    let target_certificate = security
+        .certificate
+        .map(PathBuf::from)
+        .unwrap_or_else(|| pki.join("server.der"));
+    let target_private_key = security
+        .private_key
+        .map(PathBuf::from)
+        .unwrap_or_else(|| pki.join("server.key"));
+    let spec = comm_opcua::security::CertificateSpec::for_server(
+        &connection.opcua.endpoint,
+        &connection.opcua.application_uri,
+    )?;
+    let outcome = import_signed_certificate(
+        certificate_path,
+        &private_key,
+        &target_certificate,
+        &target_private_key,
+        &spec,
+        &connection.opcua.endpoint,
+    )?;
+    let summary = set_security_paths_full(
+        server_path,
+        &connection.id,
+        &SecurityPathUpdate {
+            certificate: Some(target_certificate.clone()),
+            private_key: Some(target_private_key.clone()),
+            ..SecurityPathUpdate::default()
+        },
+    )?;
+    comm_core::log_out!(
+        "[Security]   CN={} 签发={} SHA256={}",
+        info.subject_common_name.as_deref().unwrap_or("<无>"),
+        info.issuer_common_name.as_deref().unwrap_or("<无>"),
+        info.sha256_fingerprint
+    );
+    if let Some(backup) = outcome.certificate_backup {
+        comm_core::log_out!("[Security]   旧证书备份: {}", backup.display());
+    }
+    if summary.changed {
+        comm_core::log_out!(
+            "[Security]   已写回 {} 的 security 路径{}",
+            connection.id,
+            summary
+                .backup
+                .as_ref()
+                .map(|backup| format!("，原配置备份: {}", backup.display()))
+                .unwrap_or_default()
+        );
+    }
+    Ok(Some(outcome.certificate_path))
 }
 
 fn build_source(
@@ -750,8 +965,9 @@ fn main() -> Result<()> {
             || args.import_key.is_some()
             || args.list_rejected
             || args.trust_cert.is_some()
+            || args.approve_csrs
         {
-            bail!("--check-security 不能与初始化、CSR、导入或信任参数同时使用");
+            bail!("--check-security 不能与初始化、CSR、导入、信任或审批参数同时使用");
         }
         return check_server_security(&opcua);
     }
@@ -772,6 +988,18 @@ fn main() -> Result<()> {
     }
     if let Some(source) = args.trust_cert.as_deref() {
         return trust_certificate_cli(&opcua, source, args.trust_mode);
+    }
+    if args.approve_csrs {
+        if init_action {
+            bail!("--approve-csrs 不能与初始化、CSR 或导入参数同时使用");
+        }
+        return run_approval_queue(
+            server_path,
+            &opcua,
+            args.force,
+            args.watch,
+            args.interval_secs.unwrap_or(DEFAULT_APPROVAL_INTERVAL_SECS),
+        );
     }
 
     let points = load_points(points_path)?;
@@ -1057,6 +1285,75 @@ mod tests {
         assert_eq!(args.import_key, Some(PathBuf::from("pki/signed.key")));
         assert!(parse_args(["--import-cert"].into_iter().map(String::from)).is_err());
         assert!(parse_args(["--import-key"].into_iter().map(String::from)).is_err());
+    }
+
+    #[test]
+    fn approve_csrs_flags_are_selectable() {
+        let args = parse_args(["--approve-csrs"].into_iter().map(String::from)).unwrap();
+        assert!(args.approve_csrs);
+        assert!(!args.watch);
+        assert_eq!(args.interval_secs, None);
+
+        let args = parse_args(
+            ["--approve-csrs", "--watch", "--interval", "5"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap();
+        assert!(args.approve_csrs);
+        assert!(args.watch);
+        assert_eq!(args.interval_secs, Some(5));
+
+        let args = parse_args(
+            ["--approve-csrs", "--watch", "--interval=7"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(args.interval_secs, Some(7));
+
+        assert!(
+            parse_args(["--watch"].into_iter().map(String::from)).is_err(),
+            "--watch 必须与 --approve-csrs 一起使用"
+        );
+        assert!(
+            parse_args(
+                ["--approve-csrs", "--interval", "5"]
+                    .into_iter()
+                    .map(String::from)
+            )
+            .is_err(),
+            "--interval 必须与 --watch 一起使用"
+        );
+        assert!(
+            parse_args(["--interval=5"].into_iter().map(String::from)).is_err(),
+            "--interval 必须与 --watch 一起使用"
+        );
+        assert!(
+            parse_args(
+                ["--approve-csrs", "--watch", "--interval", "0"]
+                    .into_iter()
+                    .map(String::from)
+            )
+            .is_err(),
+            "轮询间隔必须大于 0"
+        );
+        assert!(
+            parse_args(
+                ["--approve-csrs", "--watch", "--interval=abc"]
+                    .into_iter()
+                    .map(String::from)
+            )
+            .is_err()
+        );
+        assert!(
+            parse_args(
+                ["--approve-csrs", "--interval"]
+                    .into_iter()
+                    .map(String::from)
+            )
+            .is_err()
+        );
     }
 
     #[test]

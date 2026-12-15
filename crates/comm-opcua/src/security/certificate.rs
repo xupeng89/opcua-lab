@@ -315,7 +315,7 @@ pub fn validate_endpoint_host(info: &CertificateInfo, endpoint: &str) -> Result<
     Ok(())
 }
 
-fn dns_name_matches(pattern: &str, host: &str) -> bool {
+pub(crate) fn dns_name_matches(pattern: &str, host: &str) -> bool {
     if pattern.eq_ignore_ascii_case(host) {
         return true;
     }
@@ -457,7 +457,7 @@ pub(crate) fn is_wildcard_endpoint(endpoint: &str) -> bool {
     endpoint_host(endpoint).is_ok_and(|host| matches!(host.as_str(), "0.0.0.0" | "::" | "*"))
 }
 
-fn endpoint_host(endpoint: &str) -> Result<String> {
+pub(crate) fn endpoint_host(endpoint: &str) -> Result<String> {
     let rest = endpoint
         .split_once("://")
         .map(|(_, rest)| rest)

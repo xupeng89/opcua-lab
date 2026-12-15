@@ -1,6 +1,6 @@
 # 证书管理改造计划
 
-> 状态：自动化实施完成，待 UaExpert 手工验收与外部 CA 侧审批。P0、P1 CLI、P2（服务端安全预检/rejected/写回/轮换）、客户端证书页、本地 CA/CSR 签发与 SAN/Application URI 校验已完成；P4 自动化回归（含 C7 CA 轮换重连）已通过；外部 CA 回填、客户端多证书组切换与服务端 TUI 回填、本地 CA 代签 CSR（`--sign-csr`）、无 TUI 的 rejected 列表与信任提升（`--list-rejected` / `--trust`）均已实现。
+> 状态：自动化实施完成，待 UaExpert 手工验收。P0、P1 CLI、P2（服务端安全预检/rejected/写回/轮换）、客户端证书页、本地 CA/CSR 签发与 SAN/Application URI 校验已完成；P4 自动化回归（含 C7 CA 轮换重连）已通过；外部 CA 回填、客户端多证书组切换与服务端 TUI 回填、本地 CA 代签 CSR（`--sign-csr`）、无 TUI 的 rejected 列表与信任提升（`--list-rejected` / `--trust`）、目录式 CSR 审批队列（`--approve-csrs [--watch] [--interval]`）均已实现。
 > 目标：把当前“手工跑脚本生成证书 + 配置文件填路径”的方式，改成应用内可初始化、查看、导入、信任和轮换证书；服务端优先，客户端紧随。
 > 原则：不改变现有 OPC UA 安全协议与默认单 ns 行为；证书生成必须是显式动作，不在启动时自动生成。
 
@@ -24,12 +24,13 @@
 - `--init-security` 与 Server TUI 初始化优先使用现有 `pki/ca` 签发叶子；无 CA 时仍自签名；
 - Client TUI 生成客户端证书同样优先使用本地 CA；`e` 导出客户端 CSR；`certificate_groups` + `active_certificate_group` 支持多证书组，证书页 `[` / `]` 切换并写回配置；
 - 普通启动前用 `ServerSecurityPrecheck` 一次性给出可执行错误提示（含 `--init-security`）；
-- 测试：证书生成/解析/写盘、SAN/Application URI 校验、服务端预检 URI/SAN 不匹配、服务端初始化、CLI 参数、配置写回、rejected 列表与信任提升、预检、自签名/CA 签发轮换、客户端证书页生成/备份/写回；
+- `comm_opcua::security::approval`：目录式 CSR 审批队列。`opcua-server --approve-csrs`（一次性）或 `--approve-csrs --watch --interval <秒>`（常驻轮询，默认 2s，每轮重读 `pki/ca`）处理 `pki/csr-inbox/` 下的 PEM/DER CSR：解析 + 自签验签；身份绑定按 `server.toml` 已登记的安全 Server 连接（stem 等于连接 id 优先，否则按 ApplicationURI 唯一匹配）；校验 SAN URI/endpoint 主机/`CA:TRUE`/公钥强度（RSA ≥ 2048、EC ≥ P-256）；目标 `pki/csr-issued/<stem>.der` 已存在且未过期时拒绝（`--force` 覆盖，文件无法解析或已过期可直接覆盖）；通过用本地 CA 按配置推导的 `CertificateSpec` 签发并归档到 `pki/csr-processed/`，拒绝则移到 `pki/csr-rejected/` 并写 `<stem>.reason`；每次动作追加 `pki/csr-audit.log`；本机存在 `pki/<stem>.key` 时自动回填该连接的 `certificate`/`private_key` 并写回配置（含备份）。单条被拒不影响其余，退出码 0；
+- 测试：证书生成/解析/写盘、SAN/Application URI 校验、服务端预检 URI/SAN 不匹配、服务端初始化、CLI 参数、配置写回、rejected 列表与信任提升、预检、自签名/CA 签发轮换、客户端证书页生成/备份/写回、CSR 审批队列（签发/各拒绝原因/`--force`/审计/进程级 `--approve-csrs` 与 `--watch` 端到端）；
 - P4 自动化回归：`cargo test --workspace` 全部通过；`cargo fmt --all --check` 通过；`cargo clippy --workspace --all-targets -- -D warnings` 无告警（已折叠 `collapsible_if` 并为 `RotationMode::CaSigned` 装箱）。
 
 尚未完成：
 
-- 外部 CA 侧的 CSR 审批自动化（本仓库已提供 CSR 导出、本地 CA 代签与证书回填，外部 CA 的审批/签发仍由外部系统完成）；
+- 外部 CA 侧的 CSR 审批自动化：本地 CA 的审批/签发/回填已由目录式审批队列（`--approve-csrs`）自动完成；外部 CA 的真实审批/签发仍由外部系统完成（未对接 EST/ACME/CMP）；
 - UaExpert 手工验收：服务端证书、客户端证书、证书组切换、信任链与轮换后的重连。
 
 > 说明：`--init-security` 优先使用现有 `pki/ca` 签发服务端叶子证书，无 CA 时回退自签名；`--init-ca` 才显式创建根 CA。`trust_list` 为空时服务端仍不能启动，需要放入客户端 CA 或临时 `accept_all`。完整开发 PKI 仍可用 `scripts/gen-dev-certs.sh`。
@@ -307,7 +308,7 @@ pub fn set_security_paths(
 
 ## 7. 风险与待确认
 
-1. **自签名 vs CSR/CA**：本地 CA、CSR 导出与代签已实现；外部 CA 的审批/签发仍由外部系统完成，不做自动审批。
+1. **自签名 vs CSR/CA**：本地 CA、CSR 导出、代签与目录式自动审批（`--approve-csrs`，仅本地 CA）已实现；外部 CA 的审批/签发仍由外部系统完成，不对接外部协议。
 2. **SAN 覆盖范围**：`0.0.0.0` 监听时不能自动猜网卡地址，初始化 UI 必须让用户选择实际 IP；否则 UaExpert 会报主机名不匹配。
 3. **信任对象**：现有文档要求信任目录放根 CA；自签名证书场景需要明确“信任叶子”还是“先建本地 CA 再签叶子”，实施前先定一个默认策略。
 4. **服务端热重载**：重建 UA_Server 会短暂断开会话；轮换操作必须二次确认，不能在保存配置时静默触发。
