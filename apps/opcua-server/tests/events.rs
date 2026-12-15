@@ -409,6 +409,81 @@ async fn event_history_delete_event_removes_only_target() -> Result<()> {
     Ok(())
 }
 
+/// 证明 severity 下限由服务端 WhereClause 过滤：用原始订阅回调只计数、不在客户端过滤。
+#[tokio::test]
+async fn where_clause_filters_low_severity_on_server_side() -> Result<()> {
+    use open62541::{MonitoredItemCreateRequestBuilder, MonitoredItemValue, SubscriptionBuilder};
+
+    let port = free_port()?;
+    let (endpoint, _server) = TestServer::start(port, POINTS)?;
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, NAMESPACE_URI).await?;
+    let process = ua::NodeId::string(ns, "Process");
+    let temperature = ua::NodeId::string(ns, "Temperature");
+
+    let (_, subscription) = SubscriptionBuilder::default()
+        .requested_publishing_interval(Some(Duration::from_millis(200)))
+        .create(&client)
+        .await
+        .context("创建原始事件订阅失败")?;
+    let request = MonitoredItemCreateRequestBuilder::new([process.clone()])
+        .attribute_id(ua::AttributeId::EVENTNOTIFIER)
+        .filter(comm_opcua::client::event_filter_with_min_severity(700))
+        .queue_size(16)
+        .discard_oldest(true);
+    let (tx, mut rx) = mpsc::unbounded_channel::<u16>();
+    let results = subscription
+        .create_monitored_items_callback(request, move |_| {
+            let tx = tx.clone();
+            move |value: MonitoredItemValue| {
+                // 不做任何客户端 severity 过滤：收到什么就上报什么。
+                if let Some(fields) = value.fields() {
+                    let severity = fields
+                        .get(3)
+                        .and_then(|field| field.to_scalar::<ua::UInt16>())
+                        .map(|value| value.value())
+                        .unwrap_or(0);
+                    let _unused = tx.send(severity);
+                }
+            }
+        })
+        .await
+        .context("创建原始事件监控项失败")?;
+    let mut _items = Vec::new();
+    for result in results {
+        let (_, item) = result.context("服务端拒绝带 WhereClause 的事件监控项")?;
+        _items.push(item);
+    }
+
+    // 40 越过 30 阈值触发 severity=600 事件：低于 700，服务端应直接过滤掉。
+    write_typed_value(&client, &temperature, "40").await?;
+    assert!(
+        timeout(Duration::from_millis(1500), rx.recv())
+            .await
+            .is_err(),
+        "severity 600 事件不应被服务端下发到 >=700 的监控项"
+    );
+
+    // 回落后再越限到 60：同时触发 600 与 900，只有 900 应到达。
+    write_typed_value(&client, &temperature, "25").await?;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    write_typed_value(&client, &temperature, "60").await?;
+    let severity = timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .context("等待 severity 900 事件超时")?
+        .context("事件通道关闭")?;
+    assert_eq!(severity, 900, "应只收到 >=700 的 severity 900 事件");
+    assert!(
+        timeout(Duration::from_millis(800), rx.recv())
+            .await
+            .is_err(),
+        "同一次越限的 severity 600 事件不应被下发"
+    );
+
+    disconnect(client).await;
+    Ok(())
+}
+
 #[tokio::test]
 async fn severity_below_threshold_is_filtered() -> Result<()> {
     let port = free_port()?;

@@ -63,10 +63,15 @@ message = "Temperature above 38 °C"
 min_severity = 500
 ```
 
-缺省 `0`，表示接收全部 severity。过滤在客户端回调内完成（severity 低于下限不进入通道），不依赖服务端 WhereClause。
+缺省 `0`，表示接收全部 severity。`min_severity > 0` 时把 `Severity >= min_severity` 放进监控项的
+**服务端 WhereClause**（`comm_opcua::client::event_filter_with_min_severity`），由服务端过滤，低 severity
+事件不再占用网络与服务端队列；客户端回调里仍保留 `allows()` 后置检查作为第三方服务端兜底。若服务端拒绝
+带 WhereClause 的事件监控项（不支持事件滤镜的第三方服务端），`EventSession::start` 会自动退回不带滤镜的
+订阅、改由客户端后置过滤。
 
 - `EventOptions`：发布周期、队列长度、生命周期、keepalive、`min_severity`。
-- `EventSession::start`：在事件源上创建 EventNotifier 监控项，选择标准 BaseEventType 六字段，回调转成 `EventNotification`。
+- `EventSession::start`：在事件源上创建 EventNotifier 监控项，选择标准 BaseEventType 七字段（含 EventId 等），
+  回调转成 `EventNotification`；`min_severity > 0` 时附带 `Severity >= min_severity` 的 WhereClause。
 - `discover_event_sources`：读取候选对象的 `EventNotifier` 属性，筛出可订阅源；单个节点失败不阻断整体发现。
 
 ### open62541 绑定补丁
@@ -102,11 +107,17 @@ cargo clippy --workspace --all-targets -- -D warnings
 4. 写 31 保持越限，断言不重复；
 5. 写 25 回落后再写 36，断言重新触发；
 6. severity 低于下限时不进入客户端通道，低阈值订阅仍可收到；
-7. 断开客户端后新建会话，重新发现并订阅，仍能收到新事件。
+7. 断开客户端后新建会话，重新发现并订阅，仍能收到新事件；
+8. `where_clause_filters_low_severity_on_server_side`：用 open62541 原始订阅 + `event_filter_with_min_severity(700)`，
+   回调不做任何客户端过滤、只计数；触发 severity 500 不送达，触发 900 只收到 900（证明过滤在服务端）；
+9. `event_burst_thousand_per_second_keeps_delivery_and_server_responsive`（`comm-opcua` 进程内压测）：
+   直接连续调用 `create_event`，1000 条/秒节拍持续约 2 秒，`EventSession`（100ms 发布、队列 400）接收；
+   断言发射速率 ≥ 800 条/秒、收到 ≥ 90%、消息/severity 解析正确、洪泛后普通读取仍正常。
+   本机实测：约 1024 条/秒 × 2000 条，收到 1950 条（97.5%，另有 1 条 open62541 自带审计事件），3.0 秒内收完。
 
 ## 6. 已知限制
 
-- severity 下限过滤是客户端后置过滤，不是服务端 WhereClause；大量低 severity 事件仍会占用网络与服务端队列。
-- TUI 事件面板已验证真实回调、入队与渲染；队列在 10000 条注入下保持 1024 上限并正确累计 dropped，真实网络 1000 条/秒压力未做专项压测。
-- 事件字段目前固定为标准 BaseEventType 六字段，不支持自定义 EventType 或额外字段。
+- severity 下限过滤已下推到服务端 WhereClause（客户端保留兜底；不支持事件滤镜的服务端自动回退为客户端过滤）。
+- TUI 事件面板已验证真实回调、入队与渲染；队列在 10000 条注入下保持 1024 上限并正确累计 dropped；真实网络压测见 §5 第 9 条（约 1024 条/秒，收到 97.5%）。
+- 事件字段目前固定为标准 BaseEventType 七字段，不支持自定义 EventType 或额外字段（下一轮按配置级 `[[event_types]]` 形态做）。
 - `EventNotifier` 只对配置中显式引用的事件源对象打开；未引用对象不会出现在事件源发现结果中。

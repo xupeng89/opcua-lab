@@ -57,7 +57,10 @@ pub use discovery::{
     EndpointInfo, EndpointPreference, ResolvedEndpoint, discover_endpoints,
     fetch_server_certificate, resolve_endpoint, select_endpoint,
 };
-pub use events::{EventNotification, EventOptions, EventSession, discover_event_sources};
+pub use events::{
+    EventNotification, EventOptions, EventSession, discover_event_sources,
+    event_filter_with_min_severity,
+};
 pub use history::{
     AggregateOptions, HistoryUpdateMode, ModifiedHistoryEntry, ModifiedHistoryUpdateType,
     delete_event_history, delete_raw_modified_history, event_history_filter, read_at_time_history,

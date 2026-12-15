@@ -13,7 +13,7 @@ use crate::client::{
 };
 use crate::data_source::WriteStats;
 use crate::security::SecuritySettings;
-use crate::server::address_space::configure_server;
+use crate::server::address_space::{ServerRuntime, configure_server};
 use crate::server::history::{DEFAULT_HISTORY_CAPACITY, HistoryStore};
 use crate::server::node_registry::apply_points_store;
 use comm_config::{OpcuaConfig, PointsConfig};
@@ -21,8 +21,9 @@ use comm_core::{PointQuality, PointStore, PointValue, WriteBackQueue};
 use open62541::{AsyncClient, ua};
 use open62541_sys::{
     UA_NS0ID_AGGREGATES, UA_NS0ID_ANALOGITEMTYPE, UA_NS0ID_BASEDATAVARIABLETYPE,
-    UA_NS0ID_BASEOBJECTTYPE, UA_NS0ID_DOUBLE, UA_NS0ID_EUINFORMATION, UA_NS0ID_FOLDERTYPE,
-    UA_NS0ID_HASPROPERTY, UA_NS0ID_HASSUBTYPE, UA_NS0ID_HASTYPEDEFINITION, UA_NS0ID_INT32,
+    UA_NS0ID_BASEEVENTTYPE, UA_NS0ID_BASEOBJECTTYPE, UA_NS0ID_DOUBLE, UA_NS0ID_EUINFORMATION,
+    UA_NS0ID_FOLDERTYPE, UA_NS0ID_HASPROPERTY, UA_NS0ID_HASSUBTYPE, UA_NS0ID_HASTYPEDEFINITION,
+    UA_NS0ID_INT32,
 };
 use std::{
     collections::HashSet,
@@ -116,6 +117,8 @@ fn free_port() -> u16 {
 
 /// 进程内 Server 守卫：持有取消标志与 runner 线程，drop 时兜底停机回收。
 struct InProcessServer {
+    /// 供测试直接触发事件等内部操作（`Server` 句柄是线程安全的共享引用）。
+    server: open62541::Server,
     stop: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<open62541::Result<()>>>,
     port: u16,
@@ -196,15 +199,15 @@ fn start_server_on_port(
     )
     .expect("创建 Server 失败");
 
+    let ServerRuntime { server, runner, .. } = runtime;
+    let server_handle = server.clone();
     let stop = Arc::new(AtomicBool::new(false));
     let runner_stop = Arc::clone(&stop);
-    let handle = thread::spawn(move || {
-        runtime
-            .runner
-            .run_until_cancelled(|| runner_stop.load(Ordering::Relaxed))
-    });
+    let handle =
+        thread::spawn(move || runner.run_until_cancelled(|| runner_stop.load(Ordering::Relaxed)));
 
     InProcessServer {
+        server: server_handle,
         stop,
         handle: Some(handle),
         port,
@@ -2565,6 +2568,158 @@ async fn structure_point_supports_field_level_read_and_write() {
     }
 
     let _ = tokio::time::timeout(Duration::from_secs(5), client.disconnect()).await;
+    server.shutdown();
+}
+
+const EVENT_FLOOD_POINTS_TOML: &str = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Flood Process"
+
+[[points]]
+id = "Temperature"
+parent = "Process"
+browse_name = "Temperature"
+display_name = "Temperature"
+data_type = "double"
+initial_value = 25.0
+access = "read_write"
+
+[[events]]
+id = "Never"
+display_name = "Never"
+source = "Process"
+point = "Temperature"
+condition = "above"
+threshold = 9999.0
+severity = 600
+message = "never"
+"#;
+
+/// 千条每秒事件压测：直接连续创建事件（绕过 250ms 规则轮询），验证订阅吞吐与服务端可用性。
+#[tokio::test]
+async fn event_burst_thousand_per_second_keeps_delivery_and_server_responsive() {
+    let store = PointStore::new(32);
+    let points: PointsConfig =
+        toml::from_str(EVENT_FLOOD_POINTS_TOML).expect("事件压测点位配置解析失败");
+    apply_points_store(&store, &points).expect("初始化 PointStore 失败");
+    let server = start_server_with(&store, EVENT_FLOOD_POINTS_TOML);
+    let client = wait_connectable(&server.endpoint()).await;
+    let ns = resolve_namespace(&client, NAMESPACE_URI)
+        .await
+        .expect("解析命名空间失败");
+    let process = ua::NodeId::string(ns, "Process");
+    let temperature = ua::NodeId::string(ns, "Temperature");
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let _events = crate::client::EventSession::start(
+                &client,
+                &process,
+                tx,
+                crate::client::EventOptions {
+                    publishing_interval: Duration::from_millis(100),
+                    queue_size: 400,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("事件订阅应建立成功");
+
+            const TOTAL: usize = 2000;
+            const BATCH: usize = 50;
+            let flood_done = Arc::new(AtomicBool::new(false));
+            let flood_done_thread = Arc::clone(&flood_done);
+            let flood_server = server.server.clone();
+            let source = process.clone();
+            let flood = thread::spawn(move || {
+                let message =
+                    ua::LocalizedText::new("zh-CN", "burst event").expect("构造事件消息");
+                let event_type = ua::NodeId::ns0(UA_NS0ID_BASEEVENTTYPE);
+                let started = Instant::now();
+                let mut sent = 0usize;
+                while sent < TOTAL {
+                    for _ in 0..BATCH {
+                        flood_server
+                            .create_event(&source, &event_type, 600, &message)
+                            .expect("周期事件应能创建");
+                        sent += 1;
+                    }
+                    // 50 条 + 45ms ≈ 1100 条/秒，留出调度余量仍高于 1000 条/秒。
+                    thread::sleep(Duration::from_millis(45));
+                }
+                flood_done_thread.store(true, Ordering::Relaxed);
+                (sent, started.elapsed())
+            });
+
+            let receive_started = Instant::now();
+            let mut received = 0usize;
+            // 会话建立时 open62541 会补发自带审计事件（severity 201 等），与本次洪泛无关。
+            let mut background = 0usize;
+            let mut idle_since: Option<Instant> = None;
+            loop {
+                if received >= TOTAL || receive_started.elapsed() > Duration::from_secs(12) {
+                    break;
+                }
+                match tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
+                    Ok(Some(event)) => {
+                        idle_since = None;
+                        if event.severity == 600 {
+                            assert_eq!(
+                                event.message, "burst event",
+                                "同一 severity 的洪泛事件消息不应损坏"
+                            );
+                            received += 1;
+                        } else {
+                            background += 1;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(_) => {
+                        if flood_done.load(Ordering::Relaxed) {
+                            let since = *idle_since.get_or_insert_with(Instant::now);
+                            if since.elapsed() >= Duration::from_millis(800) {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            let receive_elapsed = receive_started.elapsed();
+            let (sent, flood_elapsed) = flood.join().expect("洪泛线程异常");
+            let rate = sent as f64 / flood_elapsed.as_secs_f64();
+            println!(
+                "event burst: sent={sent} in {flood_elapsed:?} ({rate:.0}/s), received={received}, background={background}, receive_elapsed={receive_elapsed:?}"
+            );
+            assert!(
+                rate >= 800.0,
+                "事件发射速率应 >= 800 条/秒，实际 {rate:.0}/s（{sent} 条 / {flood_elapsed:?}）"
+            );
+            assert!(
+                received * 10 >= sent * 9,
+                "至少应收到 90% 的事件：sent={sent} received={received}"
+            );
+            assert!(
+                background <= 10,
+                "不应出现大量非洪泛事件：background={background}"
+            );
+            assert!(
+                receive_elapsed <= Duration::from_secs(8),
+                "洪泛 + 收完应在 8 秒内完成，实际 {receive_elapsed:?}"
+            );
+
+            // 洪泛后服务端仍能应答普通读取。
+            assert_eq!(
+                read_typed_value(&client, &temperature)
+                    .await
+                    .expect("洪泛后读取失败"),
+                "25.000"
+            );
+            let _ = client.disconnect().await;
+        })
+        .await;
     server.shutdown();
 }
 

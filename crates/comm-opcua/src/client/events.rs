@@ -117,8 +117,20 @@ pub(crate) fn event_filter() -> ua::EventFilter {
     ua::EventFilter::init().with_select_clauses(&event_select_clauses())
 }
 
-/// 事件历史过滤器：保留 `Severity >= min_severity` 的事件。
-pub(crate) fn event_filter_with_min_severity(min_severity: u16) -> ua::EventFilter {
+/// 按 severity 下限构造事件订阅滤镜：`> 0` 时把条件放进服务端 WhereClause，`0` 时不带。
+fn event_filter_for(min_severity: u16) -> ua::EventFilter {
+    if min_severity > 0 {
+        event_filter_with_min_severity(min_severity)
+    } else {
+        event_filter()
+    }
+}
+
+/// 事件过滤器：SelectClauses 为 7 个标准字段，并保留 `Severity >= min_severity` 的事件。
+///
+/// 可直接用于自建的事件监控项；[`EventSession`] 在 `min_severity > 0` 时自动使用它，
+/// 把过滤下推到服务端（服务端拒绝带 WhereClause 的监控项时回退为不带滤镜并在客户端兜底过滤）。
+pub fn event_filter_with_min_severity(min_severity: u16) -> ua::EventFilter {
     let field: Box<dyn open62541::FilterOperand> = Box::new(event_operand("Severity"));
     let threshold: Box<dyn open62541::FilterOperand> = Box::new(ua::LiteralOperand::new(
         ua::Variant::scalar(ua::UInt16::new(min_severity)),
@@ -227,6 +239,10 @@ impl EventSession {
     ///
     /// 调用方负责把源对象配置为 `EventNotifier = SubscribeToEvents`；服务端未打开时
     /// 这里会直接返回错误，不静默降级成“永远收不到事件”。
+    ///
+    /// `options.min_severity > 0` 时把 `Severity >= min_severity` 放进监控项 WhereClause，
+    /// 由服务端过滤；服务端拒绝带 WhereClause 的监控项（第三方服务端不支持事件滤镜）时，
+    /// 自动退回不带滤镜的订阅，改由客户端回调后置过滤兜底。
     pub async fn start(
         client: &AsyncClient,
         source_id: &ua::NodeId,
@@ -243,10 +259,47 @@ impl EventSession {
             .context("创建事件订阅失败")?;
 
         let keepalive_tx = tx.clone();
+        let items = match Self::create_items(
+            &subscription,
+            source_id,
+            event_filter_for(options.min_severity),
+            options,
+            tx.clone(),
+        )
+        .await
+        {
+            Ok(items) => items,
+            Err(error) if options.min_severity > 0 => {
+                // 兼容回退：服务端不支持事件 WhereClause 时改用普通滤镜 + 客户端后置过滤。
+                Self::create_items(&subscription, source_id, event_filter(), options, tx)
+                    .await
+                    .with_context(|| {
+                        format!("带 WhereClause 的事件监控项被拒绝（{error:#}），无滤镜重试也失败")
+                    })?
+            }
+            Err(error) => return Err(error),
+        };
+        anyhow::ensure!(!items.is_empty(), "事件监控项未创建成功");
+
+        Ok(Self {
+            subscription,
+            items,
+            keepalive_tx,
+        })
+    }
+
+    /// 在已有订阅上创建事件监控项；`filter` 由调用方决定是否带 WhereClause。
+    async fn create_items(
+        subscription: &AsyncSubscription,
+        source_id: &ua::NodeId,
+        filter: ua::EventFilter,
+        options: EventOptions,
+        tx: mpsc::UnboundedSender<EventNotification>,
+    ) -> Result<Vec<MonitoredItemHandle>> {
         let event_options = options;
         let request = MonitoredItemCreateRequestBuilder::new([source_id.clone()])
             .attribute_id(ua::AttributeId::EVENTNOTIFIER)
-            .filter(event_filter())
+            .filter(filter)
             .queue_size(options.queue_size)
             .discard_oldest(true);
 
@@ -258,6 +311,7 @@ impl EventSession {
                         return;
                     };
                     let event = parse_event(fields);
+                    // 客户端兜底：服务端忽略 WhereClause 或走了无滤镜回退时仍能按配置过滤。
                     if event_options.allows(event.severity) {
                         let _unused = tx.send(event);
                     }
@@ -271,13 +325,7 @@ impl EventSession {
             let (_, item) = result.context("服务端拒绝事件监控项")?;
             items.push(item);
         }
-        anyhow::ensure!(!items.is_empty(), "事件监控项未创建成功");
-
-        Ok(Self {
-            subscription,
-            items,
-            keepalive_tx,
-        })
+        Ok(items)
     }
 }
 
@@ -295,6 +343,34 @@ mod tests {
         assert!(options.allows(500));
         assert!(options.allows(600));
         assert!(EventOptions::default().allows(0));
+    }
+
+    fn raw_filter(filter: &ua::EventFilter) -> open62541_sys::UA_EventFilter {
+        // SAFETY: 只读取原始结构字段计数，不释放也不转移所有权。
+        unsafe { open62541::DataType::to_raw_copy(filter) }
+    }
+
+    #[test]
+    fn filter_selection_pushes_severity_threshold_to_server() {
+        let plain = event_filter_for(0);
+        let raw = raw_filter(&plain);
+        assert_eq!(raw.selectClausesSize, 7);
+        assert_eq!(
+            raw.whereClause.elementsSize, 0,
+            "min_severity=0 时不应附带 WhereClause"
+        );
+
+        // 原始结构只做浅拷贝：filter 必须活到断言结束。
+        let filtered = event_filter_for(700);
+        let raw = raw_filter(&filtered);
+        assert_eq!(raw.selectClausesSize, 7);
+        assert_eq!(
+            raw.whereClause.elementsSize, 1,
+            "min_severity>0 时应把 Severity >= 下限放进服务端 WhereClause"
+        );
+        // SAFETY: elementsSize 为 1，elements 指向调用期间有效的数组。
+        let element = unsafe { &*raw.whereClause.elements };
+        assert_eq!(element.filterOperandsSize, 2, "比较应为 字段 >= 字面量");
     }
 
     #[test]
