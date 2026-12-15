@@ -1351,11 +1351,10 @@ async fn points_change_restarts_server_and_keeps_values() -> Result<()> {
 
     std::fs::write(&points_file, HOT_POINTS_UPDATED)?;
 
-    let detecting =
-        wait_for_audit_line(&mut logs, "[ConfigReload]", "检测到 points.toml 变更").await?;
-    assert!(detecting.contains("重载点位配置"), "{detecting}");
-    let reloaded = wait_for_audit_line(&mut logs, "[ConfigReload]", "点位配置已重载").await?;
-    assert!(reloaded.contains("Server 已重启"), "{reloaded}");
+    // 增删点位与元数据变更走增量热更新：不重建 Server、不断开会话与订阅。
+    let applied = wait_for_audit_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
+    assert!(applied.contains("+1 "), "{applied}");
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
 
     let client = wait_connectable(&endpoint, &SecuritySettings::default()).await?;
     let pressure = ua::NodeId::string(ns, "Pressure");
@@ -1450,8 +1449,7 @@ async fn history_survives_points_reload_without_sqlite() -> Result<()> {
     history.disconnect();
 
     std::fs::write(&points_file, HISTORY_HOT_POINTS_UPDATED)?;
-    wait_for_audit_line(&mut logs, "[ConfigReload]", "检测到 points.toml 变更").await?;
-    wait_for_audit_line(&mut logs, "[ConfigReload]", "点位配置已重载").await?;
+    wait_for_audit_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
 
     let client = wait_connectable(&endpoint, &SecuritySettings::default()).await?;
     let pressure = ua::NodeId::string(ns, "Pressure");

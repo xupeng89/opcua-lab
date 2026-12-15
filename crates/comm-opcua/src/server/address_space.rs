@@ -8,7 +8,7 @@ use crate::authorization::Authorization;
 use crate::data_source::{PointDataSource, WriteStats};
 use crate::security::SecuritySettings;
 use anyhow::{Context, Result};
-use comm_config::{OpcuaConfig, PointAccess, PointDataType, PointsConfig};
+use comm_config::{OpcuaConfig, PointAccess, PointConfig, PointDataType, PointsConfig};
 use comm_core::PointStore;
 use open62541::{
     Attributes, CustomDataType, DataTypeNode, Node, ObjectNode, Server, ServerRunner, VariableNode,
@@ -30,7 +30,7 @@ use std::{
 
 use super::builder::build_server;
 use super::diagnostics::{DiagnosticsNodes, add_diagnostic_node, write_u64};
-use super::history::{self, HistoryStore};
+use super::history::{self, HistorySlot, current_store};
 use super::values::point_ua_data_type;
 use crate::data_source::StructureSpec;
 
@@ -40,11 +40,26 @@ pub(crate) struct ServerRuntime {
     pub(crate) runner: ServerRunner,
     pub(crate) diagnostics: DiagnosticsNodes,
     /// 访问控制回调在 Server 运行期间必须保持有效，不能提前释放。
-    pub(crate) _authorization: Option<Authorization>,
+    pub(crate) authorization: Option<Arc<Authorization>>,
     /// 事件规则引用到的对象 ID → 本 Server 命名空间下的 NodeId。
     pub(crate) event_sources: HashMap<String, ua::NodeId>,
     /// 历史缓冲由所有 Server 实例共享；同时用于保持原生回调上下文存活。
-    pub(crate) _history: Arc<HistoryStore>,
+    pub(crate) _history: HistorySlot,
+    /// 地址空间布局索引（命名空间、对象与类型节点映射），增量热更新复用。
+    pub(crate) layout: NodeLayout,
+}
+
+/// 地址空间布局索引：初次构建与增量热更新共用，保证两条路注册的节点形态一致。
+#[derive(Clone)]
+pub(crate) struct NodeLayout {
+    pub(crate) primary: String,
+    pub(crate) namespace_uris: Vec<String>,
+    pub(crate) ns_list: Vec<u16>,
+    pub(crate) objects: HashMap<String, (u16, ua::NodeId)>,
+    pub(crate) skipped_objects: HashSet<String>,
+    pub(crate) enum_nodes: HashMap<String, (u16, ua::NodeId, CustomDataType)>,
+    pub(crate) struct_types: HashMap<String, (u16, ua::NodeId, StructureSpec)>,
+    pub(crate) variable_types: HashMap<String, (u16, ua::NodeId)>,
 }
 /// 给业务节点挂一个只读字符串 Property 子节点（`HasProperty`）。
 ///
@@ -399,7 +414,7 @@ pub(crate) fn configure_server(
     points: &PointsConfig,
     point_store: &PointStore,
     write_stats: &Arc<WriteStats>,
-    history: &Arc<HistoryStore>,
+    history: &HistorySlot,
     write_back: Option<&comm_core::WriteBackQueue>,
 ) -> Result<ServerRuntime> {
     let endpoint = opcua.endpoint.trim();
@@ -419,9 +434,9 @@ pub(crate) fn configure_server(
     }
 
     let security = SecuritySettings::from_config(opcua)?;
-    let authorization = Authorization::from_config(&security, points)?;
-    let (server, runner) = build_server(endpoint, &security, authorization.as_ref())?;
-    if history.enabled() {
+    let authorization = Authorization::from_config(&security, points)?.map(Arc::new);
+    let (server, runner) = build_server(endpoint, &security, authorization.as_deref())?;
+    if current_store(history).enabled() {
         history::install(&server, history, authorization.is_some());
     }
 
@@ -983,198 +998,37 @@ pub(crate) fn configure_server(
         &objects,
         &skipped_objects,
         point_store,
-        authorization.as_ref(),
+        authorization.as_deref(),
         history,
     )?;
+
+    let layout = NodeLayout {
+        primary: primary.to_owned(),
+        namespace_uris: opcua.namespace_uris.clone(),
+        ns_list: ns_list.clone(),
+        objects: objects.clone(),
+        skipped_objects: skipped_objects.clone(),
+        enum_nodes: enum_nodes.clone(),
+        struct_types: struct_types.clone(),
+        variable_types: variable_types.clone(),
+    };
 
     // 创建 OPC UA Variable 节点（读写都由 PointDataSource 回调处理）
     // 注意：不要再对这类节点调用 server.write_value()，它会回调 DataSource::write，
     // 造成 PointStore.update → 回写 → update 的死循环。
     for point in &points.points {
-        let Some(ns) = resolve_node_namespace(
-            point.namespace.as_deref(),
-            primary,
-            &opcua.namespace_uris,
-            &ns_list,
-        ) else {
-            continue;
-        };
-        let Some((parent_ns, parent_node_id)) = objects.get(&point.parent) else {
-            if skipped_objects.contains(&point.parent) {
-                // 父对象所在 ns 未暴露；validator 已给出 warning。
-                continue;
-            }
-            anyhow::bail!("找不到父对象: {}", point.parent);
-        };
-        anyhow::ensure!(
-            *parent_ns == ns,
-            "Point {} 与父对象 {} 的 namespace 不一致",
-            point.id,
-            point.parent
-        );
-
-        // 枚举/结构点位的变量 DataType 指向自定义类型节点；枚举值按 Int32 编码。
-        let (data_type, enum_type, structure) = if point.data_type == PointDataType::Enum {
-            let enum_name = point
-                .enum_type
-                .as_deref()
-                .with_context(|| format!("枚举点位 {} 缺少 enum_type", point.id))?;
-            let Some((enum_ns, enum_node_id, custom_type)) = enum_nodes.get(enum_name) else {
-                // 枚举类型所在 ns 未暴露；validator 已给出 warning。
-                continue;
-            };
-            anyhow::ensure!(
-                *enum_ns == ns,
-                "Point {} 与枚举类型 {} 的 namespace 不一致",
-                point.id,
-                enum_name
-            );
-            (enum_node_id.clone(), Some(*custom_type), None)
-        } else if point.data_type == PointDataType::Structure {
-            let struct_name = point
-                .struct_type
-                .as_deref()
-                .with_context(|| format!("结构点位 {} 缺少 struct_type", point.id))?;
-            let Some((struct_ns, struct_node_id, spec)) = struct_types.get(struct_name) else {
-                // 结构类型所在 ns 未暴露；validator 已给出 warning。
-                continue;
-            };
-            anyhow::ensure!(
-                *struct_ns == ns,
-                "Point {} 与结构类型 {} 的 namespace 不一致",
-                point.id,
-                struct_name
-            );
-            (struct_node_id.clone(), None, Some(spec.clone()))
-        } else {
-            (point_ua_data_type(point.data_type), None, None)
-        };
-
-        let access = match point.access {
-            PointAccess::ReadOnly => ua::AccessLevelType::NONE.with_current_read(true),
-            PointAccess::ReadWrite => ua::AccessLevelType::NONE
-                .with_current_read(true)
-                .with_current_write(true),
-        };
-
-        let display_name = ua::LocalizedText::new("zh-CN", &point.display_name)?;
-        let point_node_id = ua::NodeId::string(ns, &point.id);
-        let value_rank = point
-            .data_type
-            .value_rank()
-            .expect("结构体已在配置层展开，不会注册为变量节点");
-
-        // 模拟量：数值标量（Double / Int32 / Int64）且配置了 limits 时按 AnalogItemType 建模，
-        // limits 同时作为标准 EURange 暴露，客户端据此知道量程而不是只做写入校验。
-        let analog = matches!(
-            point.data_type,
-            PointDataType::Double | PointDataType::Int32 | PointDataType::Int64
-        ) && point.limits.is_some();
-        let type_definition = match point.type_definition.as_deref() {
-            Some(text) => {
-                if let Some((type_ns, type_node_id)) = variable_types.get(text) {
-                    anyhow::ensure!(
-                        *type_ns == ns,
-                        "Point {} 与变量类型 {} 的 namespace 不一致",
-                        point.id,
-                        text
-                    );
-                    type_node_id.clone()
-                } else if points.variable_types.iter().any(|item| item.id == text) {
-                    // 变量类型所在 ns 未暴露（validator 已告警）：点位跳过。
-                    continue;
-                } else {
-                    text.parse().with_context(|| {
-                        format!("Point {} 的 type_definition 无法解析: {text}", point.id)
-                    })?
-                }
-            }
-            None if analog => ua::NodeId::ns0(UA_NS0ID_ANALOGITEMTYPE),
-            None => ua::NodeId::ns0(UA_NS0ID_BASEDATAVARIABLETYPE),
-        };
-
-        // ValueRank = 1 时必须给出 1 个 ArrayDimensions（0 表示维度未知），
-        // 否则 open62541 在写 ArrayDimensions 属性时返回 BadTypeMismatch。
-        let mut attributes = ua::VariableAttributes::default()
-            .with_data_type(&data_type)
-            .with_access_level(&access)
-            .with_display_name(&display_name)
-            .with_value_rank(value_rank);
-
-        if value_rank == 1 {
-            attributes = attributes.with_array_dimensions(&[0]);
-        }
-
-        server
-            .add_data_source_variable_node(
-                VariableNode {
-                    requested_new_node_id: Some(point_node_id.clone()),
-                    parent_node_id: parent_node_id.clone(),
-                    reference_type_id: ua::NodeId::ns0(UA_NS0ID_HASCOMPONENT),
-                    browse_name: ua::QualifiedName::new(ns, &point.browse_name),
-                    type_definition,
-                    attributes,
-                },
-                PointDataSource {
-                    point_id: point.id.clone(),
-                    node_id: point_node_id.clone(),
-                    store: point_store.clone(),
-                    writable: matches!(point.access, PointAccess::ReadWrite),
-                    write_stats: write_stats.clone(),
-                    write_back: write_back.cloned(),
-                    history: Arc::clone(history),
-                    enum_type,
-                    structure,
-                },
-            )
-            .with_context(|| format!("注册点位 {} 的变量节点失败", point.id))?;
-
-        view_nodes.insert(point.id.clone(), (ns, point_node_id.clone()));
-
-        // 标记 Historizing，第三方客户端才会认为该节点支持 HistoryRead。
-        // 结构点位 v1 不记录历史（值模型/HistoryRead 尚未支持 ExtensionObject 结构）。
-        if history.point_enabled(&point.id) && point.data_type != PointDataType::Structure {
-            server
-                .write_historizing(&point_node_id, true)
-                .with_context(|| format!("设置点位 {} 的 Historizing 失败", point.id))?;
-        }
-
-        // 元数据：Description / EngineeringUnits / PointKind。
-        // 直接按配置写标准 Property 子节点，客户端可读、UaExpert 可见。
-        add_text_property(
+        if let Some(node) = register_point_node(
             &server,
-            ns,
-            &point_node_id,
-            &point.id,
-            crate::PROPERTY_DESCRIPTION,
-            point.description.as_deref().unwrap_or(&point.display_name),
-        )?;
-        add_text_property(
-            &server,
-            ns,
-            &point_node_id,
-            &point.id,
-            crate::PROPERTY_POINT_KIND,
-            point.point_kind.label(),
-        )?;
-        if let Some(unit) = point.engineering_unit.as_deref() {
-            add_eu_information_property(
-                &server,
-                ns,
-                &point_node_id,
-                &point.id,
-                unit,
-                point.engineering_unit_id.unwrap_or(0),
-            )?;
-        }
-
-        // AnalogItemType 的必选组件：范围以 Range 结构暴露，客户端可读下限/上限。
-        if analog && let Some(limits) = &point.limits {
-            add_range_property(&server, ns, &point_node_id, &point.id, limits)?;
-        }
-
-        if let Some(authorization) = &authorization {
-            authorization.register_point(point_node_id, point);
+            &layout,
+            points,
+            point,
+            point_store,
+            write_stats,
+            write_back,
+            history,
+            authorization.as_deref(),
+        )? {
+            view_nodes.insert(point.id.clone(), node);
         }
     }
 
@@ -1273,15 +1127,366 @@ pub(crate) fn configure_server(
         runner,
         diagnostics: DiagnosticsNodes {
             session_count,
+            point_count,
             uptime,
             simulation_updates,
             external_writes,
             write_rejects,
         },
-        _authorization: authorization,
+        authorization,
         event_sources,
         _history: Arc::clone(history),
+        layout,
     })
+}
+
+/// 注册单个点位节点（含元数据属性、`Historizing` 与授权登记）。
+///
+/// 返回 `Ok(None)` 表示该点位在端点未暴露（命名空间或引用的类型未声明），调用方应跳过；
+/// 初次构建与增量热更新共用本函数，保证两条路注册的节点形态一致。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn register_point_node(
+    server: &Server,
+    layout: &NodeLayout,
+    points: &PointsConfig,
+    point: &PointConfig,
+    point_store: &PointStore,
+    write_stats: &Arc<WriteStats>,
+    write_back: Option<&comm_core::WriteBackQueue>,
+    history: &HistorySlot,
+    authorization: Option<&Authorization>,
+) -> Result<Option<(u16, ua::NodeId)>> {
+    let Some(ns) = resolve_node_namespace(
+        point.namespace.as_deref(),
+        &layout.primary,
+        &layout.namespace_uris,
+        &layout.ns_list,
+    ) else {
+        return Ok(None);
+    };
+    let Some((parent_ns, parent_node_id)) = layout.objects.get(&point.parent) else {
+        if layout.skipped_objects.contains(&point.parent) {
+            // 父对象所在 ns 未暴露；validator 已给出 warning。
+            return Ok(None);
+        }
+        anyhow::bail!("找不到父对象: {}", point.parent);
+    };
+    anyhow::ensure!(
+        *parent_ns == ns,
+        "Point {} 与父对象 {} 的 namespace 不一致",
+        point.id,
+        point.parent
+    );
+
+    // 枚举/结构点位的变量 DataType 指向自定义类型节点；枚举值按 Int32 编码。
+    let (data_type, enum_type, structure) = if point.data_type == PointDataType::Enum {
+        let enum_name = point
+            .enum_type
+            .as_deref()
+            .with_context(|| format!("枚举点位 {} 缺少 enum_type", point.id))?;
+        let Some((enum_ns, enum_node_id, custom_type)) = layout.enum_nodes.get(enum_name) else {
+            // 枚举类型所在 ns 未暴露；validator 已给出 warning。
+            return Ok(None);
+        };
+        anyhow::ensure!(
+            *enum_ns == ns,
+            "Point {} 与枚举类型 {} 的 namespace 不一致",
+            point.id,
+            enum_name
+        );
+        (enum_node_id.clone(), Some(*custom_type), None)
+    } else if point.data_type == PointDataType::Structure {
+        let struct_name = point
+            .struct_type
+            .as_deref()
+            .with_context(|| format!("结构点位 {} 缺少 struct_type", point.id))?;
+        let Some((struct_ns, struct_node_id, spec)) = layout.struct_types.get(struct_name) else {
+            // 结构类型所在 ns 未暴露；validator 已给出 warning。
+            return Ok(None);
+        };
+        anyhow::ensure!(
+            *struct_ns == ns,
+            "Point {} 与结构类型 {} 的 namespace 不一致",
+            point.id,
+            struct_name
+        );
+        (struct_node_id.clone(), None, Some(spec.clone()))
+    } else {
+        (point_ua_data_type(point.data_type), None, None)
+    };
+
+    let access = match point.access {
+        PointAccess::ReadOnly => ua::AccessLevelType::NONE.with_current_read(true),
+        PointAccess::ReadWrite => ua::AccessLevelType::NONE
+            .with_current_read(true)
+            .with_current_write(true),
+    };
+
+    let display_name = ua::LocalizedText::new("zh-CN", &point.display_name)?;
+    let point_node_id = ua::NodeId::string(ns, &point.id);
+    let value_rank = point
+        .data_type
+        .value_rank()
+        .expect("结构体已在配置层展开，不会注册为变量节点");
+
+    // 模拟量：数值标量（Double / Int32 / Int64）且配置了 limits 时按 AnalogItemType 建模，
+    // limits 同时作为标准 EURange 暴露，客户端据此知道量程而不是只做写入校验。
+    let analog = matches!(
+        point.data_type,
+        PointDataType::Double | PointDataType::Int32 | PointDataType::Int64
+    ) && point.limits.is_some();
+    let type_definition = match point.type_definition.as_deref() {
+        Some(text) => {
+            if let Some((type_ns, type_node_id)) = layout.variable_types.get(text) {
+                anyhow::ensure!(
+                    *type_ns == ns,
+                    "Point {} 与变量类型 {} 的 namespace 不一致",
+                    point.id,
+                    text
+                );
+                type_node_id.clone()
+            } else if points.variable_types.iter().any(|item| item.id == text) {
+                // 变量类型所在 ns 未暴露（validator 已告警）：点位跳过。
+                return Ok(None);
+            } else {
+                text.parse().with_context(|| {
+                    format!("Point {} 的 type_definition 无法解析: {text}", point.id)
+                })?
+            }
+        }
+        None if analog => ua::NodeId::ns0(UA_NS0ID_ANALOGITEMTYPE),
+        None => ua::NodeId::ns0(UA_NS0ID_BASEDATAVARIABLETYPE),
+    };
+
+    // ValueRank = 1 时必须给出 1 个 ArrayDimensions（0 表示维度未知），
+    // 否则 open62541 在写 ArrayDimensions 属性时返回 BadTypeMismatch。
+    let mut attributes = ua::VariableAttributes::default()
+        .with_data_type(&data_type)
+        .with_access_level(&access)
+        .with_display_name(&display_name)
+        .with_value_rank(value_rank);
+
+    if value_rank == 1 {
+        attributes = attributes.with_array_dimensions(&[0]);
+    }
+
+    server
+        .add_data_source_variable_node(
+            VariableNode {
+                requested_new_node_id: Some(point_node_id.clone()),
+                parent_node_id: parent_node_id.clone(),
+                reference_type_id: ua::NodeId::ns0(UA_NS0ID_HASCOMPONENT),
+                browse_name: ua::QualifiedName::new(ns, &point.browse_name),
+                type_definition,
+                attributes,
+            },
+            PointDataSource {
+                point_id: point.id.clone(),
+                node_id: point_node_id.clone(),
+                store: point_store.clone(),
+                writable: matches!(point.access, PointAccess::ReadWrite),
+                write_stats: write_stats.clone(),
+                write_back: write_back.cloned(),
+                history: Arc::clone(history),
+                enum_type,
+                structure,
+            },
+        )
+        .with_context(|| format!("注册点位 {} 的变量节点失败", point.id))?;
+
+    // 标记 Historizing，第三方客户端才会认为该节点支持 HistoryRead。
+    // 结构点位 v1 不记录历史（值模型/HistoryRead 尚未支持 ExtensionObject 结构）。
+    if current_store(history).point_enabled(&point.id)
+        && point.data_type != PointDataType::Structure
+    {
+        server
+            .write_historizing(&point_node_id, true)
+            .with_context(|| format!("设置点位 {} 的 Historizing 失败", point.id))?;
+    }
+
+    // 元数据：Description / EngineeringUnits / PointKind。
+    // 直接按配置写标准 Property 子节点，客户端可读、UaExpert 可见。
+    add_text_property(
+        server,
+        ns,
+        &point_node_id,
+        &point.id,
+        crate::PROPERTY_DESCRIPTION,
+        point.description.as_deref().unwrap_or(&point.display_name),
+    )?;
+    add_text_property(
+        server,
+        ns,
+        &point_node_id,
+        &point.id,
+        crate::PROPERTY_POINT_KIND,
+        point.point_kind.label(),
+    )?;
+    if let Some(unit) = point.engineering_unit.as_deref() {
+        add_eu_information_property(
+            server,
+            ns,
+            &point_node_id,
+            &point.id,
+            unit,
+            point.engineering_unit_id.unwrap_or(0),
+        )?;
+    }
+
+    // AnalogItemType 的必选组件：范围以 Range 结构暴露，客户端可读下限/上限。
+    if analog && let Some(limits) = &point.limits {
+        add_range_property(server, ns, &point_node_id, &point.id, limits)?;
+    }
+
+    if let Some(authorization) = authorization {
+        authorization.register_point(point_node_id.clone(), point);
+    }
+
+    Ok(Some((ns, point_node_id)))
+}
+
+/// 删除运行时点位节点及其元数据属性；点位未在本端点注册时为空操作。
+pub(crate) fn remove_point_node(
+    server: &Server,
+    layout: &NodeLayout,
+    point: &PointConfig,
+    authorization: Option<&Authorization>,
+) -> Result<()> {
+    let Some(ns) = resolve_node_namespace(
+        point.namespace.as_deref(),
+        &layout.primary,
+        &layout.namespace_uris,
+        &layout.ns_list,
+    ) else {
+        return Ok(());
+    };
+    if !layout.objects.contains_key(&point.parent) {
+        // 父对象未暴露：该点位当初就没注册。
+        return Ok(());
+    }
+    if point.data_type == PointDataType::Enum
+        && point
+            .enum_type
+            .as_deref()
+            .is_none_or(|name| !layout.enum_nodes.contains_key(name))
+    {
+        return Ok(());
+    }
+    if point.data_type == PointDataType::Structure
+        && point
+            .struct_type
+            .as_deref()
+            .is_none_or(|name| !layout.struct_types.contains_key(name))
+    {
+        return Ok(());
+    }
+
+    let node_id = ua::NodeId::string(ns, &point.id);
+    for property in [
+        crate::PROPERTY_DESCRIPTION,
+        crate::PROPERTY_POINT_KIND,
+        crate::PROPERTY_ENGINEERING_UNITS,
+        crate::PROPERTY_EURANGE,
+    ] {
+        delete_meta_property(server, ns, &point.id, property);
+    }
+    server
+        .delete_node(&node_id)
+        .with_context(|| format!("删除点位 {} 的节点失败", point.id))?;
+    if let Some(authorization) = authorization {
+        authorization.unregister_point(&node_id);
+    }
+    Ok(())
+}
+
+/// 在线更新点位元数据：`DisplayName` 属性与元数据属性子节点。
+///
+/// 只用于增量热更新允许的字段（`display_name`/`description`/`point_kind`/
+/// `engineering_unit`/`limits` 数值变化）；点位节点本身与订阅保留。
+pub(crate) fn update_point_metadata(
+    server: &Server,
+    layout: &NodeLayout,
+    before: &PointConfig,
+    after: &PointConfig,
+) -> Result<()> {
+    let Some(ns) = resolve_node_namespace(
+        after.namespace.as_deref(),
+        &layout.primary,
+        &layout.namespace_uris,
+        &layout.ns_list,
+    ) else {
+        return Ok(());
+    };
+    if !layout.objects.contains_key(&after.parent) {
+        return Ok(());
+    }
+    let node_id = ua::NodeId::string(ns, &after.id);
+
+    if before.display_name != after.display_name {
+        let display_name = ua::LocalizedText::new("zh-CN", &after.display_name)?;
+        server
+            .write_display_name(&node_id, &display_name)
+            .with_context(|| format!("更新点位 {} 的 DisplayName 失败", after.id))?;
+    }
+
+    let old_description = before
+        .description
+        .as_deref()
+        .unwrap_or(&before.display_name);
+    let new_description = after.description.as_deref().unwrap_or(&after.display_name);
+    if old_description != new_description {
+        delete_meta_property(server, ns, &after.id, crate::PROPERTY_DESCRIPTION);
+        add_text_property(
+            server,
+            ns,
+            &node_id,
+            &after.id,
+            crate::PROPERTY_DESCRIPTION,
+            new_description,
+        )?;
+    }
+
+    if before.point_kind != after.point_kind {
+        delete_meta_property(server, ns, &after.id, crate::PROPERTY_POINT_KIND);
+        add_text_property(
+            server,
+            ns,
+            &node_id,
+            &after.id,
+            crate::PROPERTY_POINT_KIND,
+            after.point_kind.label(),
+        )?;
+    }
+
+    if before.engineering_unit != after.engineering_unit
+        || before.engineering_unit_id != after.engineering_unit_id
+    {
+        delete_meta_property(server, ns, &after.id, crate::PROPERTY_ENGINEERING_UNITS);
+        if let Some(unit) = after.engineering_unit.as_deref() {
+            add_eu_information_property(
+                server,
+                ns,
+                &node_id,
+                &after.id,
+                unit,
+                after.engineering_unit_id.unwrap_or(0),
+            )?;
+        }
+    }
+
+    if before.limits != after.limits {
+        delete_meta_property(server, ns, &after.id, crate::PROPERTY_EURANGE);
+        if let Some(limits) = &after.limits {
+            add_range_property(server, ns, &node_id, &after.id, limits)?;
+        }
+    }
+    Ok(())
+}
+
+/// 删除元数据属性子节点；未配置对应字段时节点本来就不存在，忽略删除失败。
+fn delete_meta_property(server: &Server, ns: u16, owner_id: &str, property: &str) {
+    let meta = ua::NodeId::string(ns, &format!("{owner_id}.__meta.{property}"));
+    let _ = server.delete_node(&meta);
 }
 
 /// 把节点的 `namespace`（URI）解析成该端点 NamespaceArray 的索引。

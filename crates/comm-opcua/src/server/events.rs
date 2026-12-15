@@ -51,7 +51,7 @@ pub(crate) fn monitor_events(
     rules: &[EventConfig],
     source_names: &HashMap<String, String>,
     store: &PointStore,
-    history: Option<&super::history::HistoryStore>,
+    history: Option<&super::history::HistorySlot>,
     running: &AtomicBool,
 ) {
     let mut active = vec![false; rules.len()];
@@ -105,8 +105,8 @@ pub(crate) fn monitor_events(
                         &localized,
                     ) {
                         Ok(event_id) => {
-                            if !recorded && let Some(history) = history {
-                                history.record_event(
+                            if !recorded && let Some(slot) = history {
+                                super::history::current_store(slot).record_event(
                                     &rule.source,
                                     source_name,
                                     rule.severity,

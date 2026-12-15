@@ -45,7 +45,7 @@ impl PointKind {
 }
 
 /// 配置级 Structure DataType 定义（v1 仅内置标量字段）。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StructTypeConfig {
     pub id: String,
@@ -70,7 +70,7 @@ impl StructTypeConfig {
 }
 
 /// Structure DataType 的字段定义；v1 仅内置标量类型。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StructTypeFieldConfig {
     pub name: String,
@@ -80,7 +80,7 @@ pub struct StructTypeFieldConfig {
 }
 
 /// 类型节点的成员变量声明（实例声明模板）：实例化类型时作为 Mandatory 子节点复制到实例。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TypeMemberConfig {
     /// 成员 BrowseName；实例上复制出的子节点同名。
@@ -112,7 +112,7 @@ impl TypeMemberConfig {
 }
 
 /// 配置级 ObjectType 定义；`super_type` 接受 NodeId 文本（如 `i=58`）或配置内同类类型 ID。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ObjectTypeConfig {
     pub id: String,
@@ -141,7 +141,7 @@ impl ObjectTypeConfig {
 }
 
 /// 配置级 VariableType 定义；`super_type` 只接受 NodeId 文本（如 `i=63`）。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VariableTypeConfig {
     pub id: String,
@@ -174,7 +174,7 @@ impl VariableTypeConfig {
 }
 
 /// 配置级枚举类型定义；服务端注册为 `Enumeration` 子类型 DataType 节点。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EnumConfig {
     pub id: String,
@@ -222,7 +222,7 @@ impl EnumConfig {
 }
 
 /// 枚举的一个变体。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EnumVariantConfig {
     pub name: String,
@@ -236,7 +236,7 @@ pub const DEFAULT_HISTORY_CAPACITY: usize = 1024;
 pub const MAX_HISTORY_CAPACITY: usize = 1_000_000;
 
 /// 服务端历史数据配置；缺省开启，保持原有 HistoryRead 行为。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct HistoryConfig {
     /// 是否记录并暴露历史数据；关闭后不再给节点标记 `Historizing`。
@@ -263,7 +263,7 @@ impl Default for HistoryConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PointsConfig {
     #[serde(default)]
@@ -439,7 +439,7 @@ fn default_history_enabled() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ObjectConfig {
     pub id: String,
@@ -461,7 +461,7 @@ pub struct ObjectConfig {
     pub description: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PointConfig {
     pub id: String,
@@ -530,7 +530,7 @@ pub struct PointConfig {
 ///
 /// 地址一律「0 起算」：现场手册写的 40001 对应 `address = 0`（holding 区第一点），
 /// 混用 1 起算/4xxxx 编号是最常见的错值来源，所以配置里不提供任何自动偏移。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModbusAddressConfig {
     /// 从站地址；缺省用连接上的 `unit_id`。
@@ -620,14 +620,14 @@ pub enum WordOrder {
 ///
 /// 这是 OPC UA 里表达复合数据的常规做法之一；真正的 Structure DataType 需要自定义
 /// DataType 节点与 ExtensionObject 编码，当前 `open62541` 绑定没有暴露构造函数。
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StructConfig {
     #[serde(default)]
     pub fields: Vec<StructFieldConfig>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StructFieldConfig {
     /// 字段标识；展开后的点位 ID 为 `<结构体 id>.<字段 id>`。
@@ -686,14 +686,14 @@ impl PointDataType {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PointAccess {
     ReadOnly,
     ReadWrite,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SimulationConfig {
     pub enabled: bool,
@@ -704,14 +704,14 @@ pub struct SimulationConfig {
     pub max: f64,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SimulationMode {
     Increment,
 }
 
 /// 工艺限值：与 simulation 的仿真区间独立，当前用于 Double 外部写入校验。
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LimitsConfig {
     pub min: f64,

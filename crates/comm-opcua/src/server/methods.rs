@@ -28,7 +28,7 @@ use std::{
     time::Instant,
 };
 
-use super::history::HistoryStore;
+use super::history::{HistorySlot, current_store};
 
 /// 注册全部 `[[methods]]` 节点，并把方法节点登记到授权表。
 #[allow(clippy::too_many_arguments)]
@@ -42,7 +42,7 @@ pub(crate) fn register_methods(
     skipped_objects: &HashSet<String>,
     point_store: &PointStore,
     authorization: Option<&Authorization>,
-    history: &Arc<HistoryStore>,
+    history: &HistorySlot,
 ) -> Result<()> {
     let points_by_id: HashMap<&str, &PointConfig> = points
         .points
@@ -308,7 +308,7 @@ struct PointWriteMethod {
     input_arg: Option<MethodArgConfig>,
     output_arg: Option<MethodArgConfig>,
     store: PointStore,
-    history: Arc<HistoryStore>,
+    history: HistorySlot,
     /// 枚举目标点位的可选值；非枚举目标为 `None`。
     enum_choices: Option<Vec<EnumChoice>>,
 }
@@ -380,7 +380,7 @@ impl MethodCallback for PointWriteMethod {
                 return self.reject(access.as_ref(), &args, status, "point-write");
             }
         };
-        self.history.record(&self.target, &state);
+        current_store(&self.history).record(&self.target, &state);
 
         if let Some(output) = output {
             let Some(slot) = context.output_arguments_mut().first_mut() else {

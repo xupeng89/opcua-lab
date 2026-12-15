@@ -36,7 +36,7 @@ impl EventCondition {
 }
 
 /// 一条事件规则，对应 `config/points.toml` 的 `[[events]]`。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EventConfig {
     /// 规则 ID，用于日志与运行时去重；不注册成 UA 节点。

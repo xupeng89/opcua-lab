@@ -1,0 +1,301 @@
+//! 运行时在线增删点位（增量热更新）的进程级回归：
+//! 会话与订阅保持、增删点位与元数据更新生效、不兼容变更回退整代重建。
+
+mod common;
+
+use anyhow::{Context, Result};
+use comm_opcua::client::{
+    SubscriptionOptions, SubscriptionSession, read_typed_value, resolve_namespace,
+    write_typed_value,
+};
+use common::{TempConfig, free_port, wait_connectable};
+use open62541::ua;
+use std::{
+    io::{BufRead, BufReader},
+    path::Path,
+    process::{Child, Command, Stdio},
+    time::Duration,
+};
+use tokio::{sync::mpsc, time::timeout};
+
+const POINTS_INITIAL: &str = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "DTSP Process"
+
+[[points]]
+id = "Temperature"
+parent = "Process"
+browse_name = "Temperature"
+display_name = "Temperature"
+description = "old description"
+data_type = "double"
+initial_value = 25.0
+access = "read_write"
+limits = { min = 0.0, max = 100.0 }
+
+[[points]]
+id = "Valve"
+parent = "Process"
+browse_name = "Valve"
+display_name = "Valve"
+data_type = "double"
+initial_value = 50.0
+access = "read_write"
+"#;
+
+/// 增量热重载：删除 Valve、新增 Pressure（只读）、更新 Temperature 元数据。
+const POINTS_UPDATED: &str = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "DTSP Process"
+
+[[points]]
+id = "Temperature"
+parent = "Process"
+browse_name = "Temperature"
+display_name = "温度"
+description = "new description"
+engineering_unit = "°C"
+data_type = "double"
+initial_value = 25.0
+access = "read_write"
+limits = { min = -10.0, max = 120.0 }
+
+[[points]]
+id = "Pressure"
+parent = "Process"
+browse_name = "Pressure"
+display_name = "Pressure"
+data_type = "double"
+initial_value = 30.5
+access = "read_only"
+"#;
+
+fn spawn_server_capture(cwd: &Path) -> Result<(Child, mpsc::UnboundedReceiver<String>)> {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_opcua-server"))
+        .current_dir(cwd)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("启动 opcua-server 失败")?;
+    let stdout = child.stdout.take().context("读取 Server stdout 失败")?;
+    let stderr = child.stderr.take().context("读取 Server stderr 失败")?;
+    let (tx, rx) = mpsc::unbounded_channel();
+    for reader in [
+        Box::new(stdout) as Box<dyn std::io::Read + Send>,
+        Box::new(stderr),
+    ] {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(reader).lines() {
+                let Ok(line) = line else { break };
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    Ok((child, rx))
+}
+
+async fn wait_for_line(
+    logs: &mut mpsc::UnboundedReceiver<String>,
+    tag: &str,
+    expected: &str,
+) -> Result<String> {
+    let mut seen = Vec::new();
+    let result = timeout(Duration::from_secs(10), async {
+        while let Some(line) = logs.recv().await {
+            seen.push(line.clone());
+            if line.contains(tag) && line.contains(expected) {
+                return Ok(line);
+            }
+        }
+        anyhow::bail!("日志通道提前关闭")
+    })
+    .await;
+    match result {
+        Ok(Ok(line)) => Ok(line),
+        Ok(Err(error)) => {
+            anyhow::bail!("{error}; 已见日志: {}", seen.join(" | "))
+        }
+        Err(_) => anyhow::bail!(
+            "等待日志 {tag}/{expected} 超时; 已见日志: {}",
+            seen.join(" | ")
+        ),
+    }
+}
+
+#[tokio::test]
+async fn incremental_reload_keeps_subscription_and_applies_add_remove_metadata() -> Result<()> {
+    // SubscriptionSession 用 spawn_local，需要 LocalSet。
+    tokio::task::LocalSet::new()
+        .run_until(Box::pin(
+            incremental_reload_keeps_subscription_and_applies_add_remove_metadata_inner(),
+        ))
+        .await
+}
+
+async fn incremental_reload_keeps_subscription_and_applies_add_remove_metadata_inner() -> Result<()>
+{
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let config = TempConfig::write(port, &common::server_toml(port), POINTS_INITIAL)?;
+    let points_file = config.dir().join("config").join("points.toml");
+    let (mut server, mut logs) = spawn_server_capture(config.dir())?;
+
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, "urn:dtsp:opcua:lab").await?;
+    let temperature = ua::NodeId::string(ns, "Temperature");
+    let valve = ua::NodeId::string(ns, "Valve");
+    let pressure = ua::NodeId::string(ns, "Pressure");
+    assert_eq!(read_typed_value(&client, &temperature).await?, "25.000");
+    assert_eq!(read_typed_value(&client, &valve).await?, "50.000");
+
+    // 原会话上先建立对 Temperature 的订阅：增量重载后必须继续收到通知。
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let subscription = SubscriptionSession::start(
+        &client,
+        &[("Temperature".to_owned(), temperature.clone())],
+        tx,
+        SubscriptionOptions::default(),
+    )
+    .await?;
+
+    std::fs::write(&points_file, POINTS_UPDATED)?;
+
+    let applied = wait_for_line(
+        &mut logs,
+        "[ConfigReload]",
+        "点位配置已增量应用（+1 -1 ~1）",
+    )
+    .await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+
+    // 新点位可读、只读权限生效。
+    assert_eq!(
+        read_typed_value(&client, &pressure).await?,
+        "30.500",
+        "新增 Pressure 应可读"
+    );
+    assert!(
+        write_typed_value(&client, &pressure, "1.0").await.is_err(),
+        "Pressure 是 read_only，写入应被拒绝"
+    );
+
+    // 已删除点位不可读。
+    assert!(
+        read_typed_value(&client, &valve).await.is_err(),
+        "删除后的 Valve 节点应不可读"
+    );
+
+    // 元数据更新：DisplayName、Description、EngineeringUnits、EURange。
+    let display_name = client
+        .read_attribute(&temperature, ua::AttributeId::DISPLAYNAME_T)
+        .await?;
+    let display_name = display_name
+        .value()
+        .and_then(|variant| variant.to_scalar::<ua::LocalizedText>())
+        .context("DisplayName 应为 LocalizedText")?;
+    assert_eq!(
+        display_name
+            .text()
+            .as_str()
+            .context("DisplayName 文本非法")?,
+        "温度",
+        "DisplayName 应已在线更新"
+    );
+    let description_node = ua::NodeId::string(ns, "Temperature.__meta.Description");
+    assert_eq!(
+        read_typed_value(&client, &description_node).await?,
+        "new description"
+    );
+    let unit_node = ua::NodeId::string(ns, "Temperature.__meta.EngineeringUnits");
+    assert!(
+        read_typed_value(&client, &unit_node).await.is_ok(),
+        "新增的 EngineeringUnits 属性应可读"
+    );
+    let range_node = ua::NodeId::string(ns, "Temperature.__meta.EURange");
+    assert!(
+        read_typed_value(&client, &range_node).await.is_ok(),
+        "更新后的 EURange 属性应可读"
+    );
+
+    // 诊断点位数随增量更新（Temperature + Pressure = 2）。
+    let point_count = ua::NodeId::string(ns, comm_opcua::POINT_COUNT_NODE_ID);
+    assert_eq!(read_typed_value(&client, &point_count).await?, "2");
+
+    // 原会话与订阅保持：写一次 Temperature，订阅应继续收到更新（没有断线重连）。
+    write_typed_value(&client, &temperature, "42.0").await?;
+    let received = timeout(Duration::from_secs(5), async {
+        while let Some(update) = rx.recv().await {
+            if let Some(value) = update.value
+                && value.starts_with("42")
+            {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .context("等待订阅通知超时")?;
+    assert!(received, "增量重载后原订阅应继续收到 Temperature 更新");
+
+    drop(subscription);
+    let _ = client.disconnect().await;
+    let _ = server.kill();
+    let _ = server.wait();
+    Ok(())
+}
+
+#[tokio::test]
+async fn incompatible_point_change_falls_back_to_full_rebuild() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let config = TempConfig::write(port, &common::server_toml(port), POINTS_INITIAL)?;
+    let points_file = config.dir().join("config").join("points.toml");
+    let (mut server, mut logs) = spawn_server_capture(config.dir())?;
+
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, "urn:dtsp:opcua:lab").await?;
+    let valve = ua::NodeId::string(ns, "Valve");
+    assert_eq!(read_typed_value(&client, &valve).await?, "50.000");
+    let _ = client.disconnect().await;
+
+    // access 变化不能增量（数据源回调里的 writable 是构建期固化的），应回退整代重建。
+    let updated = POINTS_INITIAL.replace(
+        r#"id = "Valve"
+parent = "Process"
+browse_name = "Valve"
+display_name = "Valve"
+data_type = "double"
+initial_value = 50.0
+access = "read_write""#,
+        r#"id = "Valve"
+parent = "Process"
+browse_name = "Valve"
+display_name = "Valve"
+data_type = "double"
+initial_value = 50.0
+access = "read_only""#,
+    );
+    assert!(updated.contains("read_only"), "测试配置替换失败");
+    std::fs::write(&points_file, &updated)?;
+
+    let fallback = wait_for_line(&mut logs, "[ConfigReload]", "增量不适用，回退整代重建").await?;
+    assert!(fallback.contains("访问级别"), "{fallback}");
+    let restarted = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已重载").await?;
+    assert!(restarted.contains("Server 已重启"), "{restarted}");
+
+    let client = wait_connectable(&endpoint).await?;
+    assert_eq!(read_typed_value(&client, &valve).await?, "50.000");
+    assert!(
+        write_typed_value(&client, &valve, "1.0").await.is_err(),
+        "回退重建后 Valve 应已变为只读"
+    );
+    let _ = client.disconnect().await;
+    let _ = server.kill();
+    let _ = server.wait();
+    Ok(())
+}

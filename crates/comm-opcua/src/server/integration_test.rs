@@ -182,7 +182,9 @@ fn start_server_on_port(
     let points: PointsConfig = toml::from_str(points_toml).expect("测试点位配置解析失败");
     let opcua = test_opcua_config(format!("opc.tcp://127.0.0.1:{port}"), namespace_uris);
     let write_stats = Arc::new(WriteStats::default());
-    let history = Arc::new(HistoryStore::new(DEFAULT_HISTORY_CAPACITY));
+    let history = Arc::new(std::sync::RwLock::new(Arc::new(HistoryStore::new(
+        DEFAULT_HISTORY_CAPACITY,
+    ))));
     let runtime = configure_server(
         "test",
         &opcua,
@@ -1536,7 +1538,9 @@ fn configure_error(points_toml: &str, namespace_uris: Vec<String>) -> String {
     );
     let store = PointStore::new(16);
     let write_stats = Arc::new(WriteStats::default());
-    let history = Arc::new(HistoryStore::new(DEFAULT_HISTORY_CAPACITY));
+    let history = Arc::new(std::sync::RwLock::new(Arc::new(HistoryStore::new(
+        DEFAULT_HISTORY_CAPACITY,
+    ))));
     let error = match configure_server(
         "server-a",
         &opcua,

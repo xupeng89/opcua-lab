@@ -10,6 +10,8 @@ use open62541_sys::{UA_NS0ID_BASEDATAVARIABLETYPE, UA_NS0ID_HASCOMPONENT};
 #[derive(Clone)]
 pub(crate) struct DiagnosticsNodes {
     pub(crate) session_count: ua::NodeId,
+    /// 业务点位数；增量热更新增删点位时会同步刷新。
+    pub(crate) point_count: ua::NodeId,
     pub(crate) uptime: ua::NodeId,
     pub(crate) simulation_updates: ua::NodeId,
     pub(crate) external_writes: ua::NodeId,

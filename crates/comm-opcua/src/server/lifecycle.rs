@@ -22,7 +22,8 @@ use super::address_space::ServerRuntime;
 use super::builder::build_runtimes;
 use super::diagnostics::write_u64;
 use super::events::{EventTarget, monitor_events};
-use super::history::{HistoryPointConfig, HistoryStore};
+use super::history::{HistorySlot, HistoryStore};
+use super::hot_update::{self, IncrementalOutcome, LiveServer, history_point_configs};
 use super::node_registry::{apply_points_store, ensure_compatible_points};
 use super::reload::{Baseline, ReloadKind, wait_for_file_change_or_shutdown};
 use super::simulation::{
@@ -45,26 +46,19 @@ struct ServerContext<'a> {
     simulation_updates: &'a Arc<AtomicU64>,
     points: &'a PointsConfig,
     point_store: &'a PointStore,
-}
-
-fn history_point_configs(points: &PointsConfig) -> Vec<HistoryPointConfig> {
-    points
-        .points
-        .iter()
-        .filter(|point| point.history && point.data_type != comm_config::PointDataType::Structure)
-        .map(|point| HistoryPointConfig {
-            id: point.id.clone(),
-            sample_interval_ms: point.sample_interval_ms,
-            deadband: point.deadband,
-        })
-        .collect()
+    write_back: Option<&'a comm_core::WriteBackQueue>,
+    /// 增量热更新需要更新的共享状态：点位配置、历史槽、代次计数与历史基准目录。
+    points_config: &'a RwLock<PointsConfig>,
+    history_slot: &'a HistorySlot,
+    points_generation: &'a Arc<AtomicU64>,
+    history_base: &'a Path,
 }
 
 /// 运行一代 Server 实例，直到收到停止信号或配置文件发生变化。
 fn run_generation(
     runtimes: Vec<ServerRuntime>,
     context: &ServerContext<'_>,
-    baseline: &Baseline,
+    baseline: Baseline,
 ) -> Result<GenerationEnd> {
     let running = AtomicBool::new(true);
     let failed = AtomicBool::new(false);
@@ -103,20 +97,32 @@ fn run_generation(
                     &event_rules,
                     &event_source_names,
                     &store,
-                    event_history.as_deref(),
+                    event_history.as_ref(),
                     &running,
                 );
             }))
         };
+
+        // 主线程保留各实例句柄，用于运行中增量热更新（不重建 Server）。
+        let live_servers = runtimes
+            .iter()
+            .map(|runtime| LiveServer {
+                server: runtime.server.clone(),
+                layout: runtime.layout.clone(),
+                authorization: runtime.authorization.clone(),
+                point_count: runtime.diagnostics.point_count.clone(),
+            })
+            .collect::<Vec<_>>();
 
         for runtime in runtimes {
             let ServerRuntime {
                 runner,
                 server,
                 diagnostics,
-                _authorization: authorization,
+                authorization,
                 event_sources: _,
                 _history: _,
+                layout: _,
             } = runtime;
 
             // 每个 Server 一个诊断线程：UA_Server_getStatistics 线程安全。
@@ -179,7 +185,10 @@ fn run_generation(
             }));
         }
 
-        // 主线程轮询停止标志与文件指纹，任一变化都结束本代 Server。
+        // 主线程轮询停止标志与文件指纹；points.toml 变化先尝试增量应用（会话与订阅
+        // 保持），不适用或失败才结束本代 Server 回退整代重建。其余变更直接重建。
+        let mut current_points = context.points.clone();
+        let mut baseline = baseline;
         let mut end = GenerationEnd::Shutdown;
         while !context.shutdown.load(Ordering::Relaxed) && !failed.load(Ordering::Relaxed) {
             if let Some(kind) = baseline.changed(
@@ -187,6 +196,42 @@ fn run_generation(
                 context.points_path,
                 context.server_path,
             ) {
+                if kind == ReloadKind::Points
+                    && let Some(points_path) = context.points_path
+                {
+                    match hot_update::try_apply_points_reload(
+                        points_path,
+                        context.history_base,
+                        &current_points,
+                        context.points_config,
+                        context.history_slot,
+                        context.points_generation,
+                        context.point_store,
+                        context.write_stats,
+                        context.write_back,
+                        &live_servers,
+                    ) {
+                        IncrementalOutcome::Applied(next) => {
+                            current_points = *next;
+                            baseline = Baseline::current(
+                                context.connections,
+                                context.points_path,
+                                context.server_path,
+                            );
+                            continue;
+                        }
+                        IncrementalOutcome::NotApplicable(reason) => {
+                            comm_core::log_out!(
+                                "[ConfigReload] 增量不适用，回退整代重建: {reason}"
+                            );
+                        }
+                        IncrementalOutcome::Failed(error) => {
+                            comm_core::log_err!(
+                                "[ConfigReload] 增量应用失败，回退整代重建: {error:#}"
+                            );
+                        }
+                    }
+                }
                 end = GenerationEnd::Reload(kind);
                 break;
             }
@@ -441,16 +486,12 @@ pub fn run_server_with_source(
                     (*guard).clone()
                 };
 
-                let history = history_slot
-                    .read()
-                    .unwrap_or_else(|err| err.into_inner())
-                    .clone();
                 let runtimes = match build_runtimes(
                     &current_connections,
                     &current_points,
                     &point_store,
                     &write_stats,
-                    &history,
+                    &history_slot,
                     Some(&write_back),
                 ) {
                     Ok(runtimes) => runtimes,
@@ -499,9 +540,14 @@ pub fn run_server_with_source(
                     simulation_updates: &simulation_updates,
                     points: &current_points,
                     point_store: &point_store,
+                    write_back: Some(&write_back),
+                    points_config: points_config.as_ref(),
+                    history_slot: &history_slot,
+                    points_generation: &points_generation,
+                    history_base,
                 };
 
-                match run_generation(runtimes, &context, &baseline) {
+                match run_generation(runtimes, &context, baseline) {
                     Ok(GenerationEnd::Shutdown) => break,
                     Ok(GenerationEnd::Reload(kind)) => {
                         started = true;

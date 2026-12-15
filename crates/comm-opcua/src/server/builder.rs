@@ -16,7 +16,7 @@ use open62541::{
 use std::{net::IpAddr, sync::Arc};
 
 use super::address_space::{ServerRuntime, configure_server};
-use super::history::HistoryStore;
+use super::history::HistorySlot;
 
 /// 按配置创建 Server：启用安全策略时加载本端证书；未显式 accept_all 时用信任列表
 /// （可选 CRL）校验客户端证书。配置了用户时同时启用角色授权，否则保持默认匿名访问。
@@ -178,7 +178,7 @@ pub(crate) fn build_runtimes(
     points: &PointsConfig,
     point_store: &PointStore,
     write_stats: &Arc<WriteStats>,
-    history: &Arc<HistoryStore>,
+    history: &HistorySlot,
     write_back: Option<&comm_core::WriteBackQueue>,
 ) -> Result<Vec<ServerRuntime>> {
     let mut runtimes = Vec::new();

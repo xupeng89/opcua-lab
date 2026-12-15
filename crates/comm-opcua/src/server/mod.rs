@@ -14,6 +14,7 @@ mod builder;
 mod diagnostics;
 mod events;
 pub(crate) mod history;
+mod hot_update;
 mod lds_server;
 mod lifecycle;
 mod methods;

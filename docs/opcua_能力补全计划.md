@@ -229,7 +229,7 @@
 | TransferSubscriptions | 协议层已通（同用户转移 + `availableSequenceNumbers`）；本端恢复已改用会话重激活，不再依赖本端挂载 | 有跨会话转移需求时 |
 | GDS | 证书颁发、信任列表更新 | 对外多客户交付时 |
 | ECC 安全策略 | 需换 OpenSSL 后端，影响打包 | 客户强制 ECC 时 |
-| 运行时 NodeManagement | 在线增删点位，替代重建式热重载 | 点位频繁变更场景 |
+| 运行时 NodeManagement | 已实现点位级增量热更新（在线增删点位 + 元数据更新，保留会话与订阅）；对象/Methods/Views/类型定义仍回退整代重建 | 点位频繁变更场景 |
 
 ## 9. 里程碑
 

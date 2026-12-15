@@ -152,7 +152,7 @@ pub struct PointDataSource {
     pub write_stats: Arc<WriteStats>,
     /// 非空时，成功写入会在落库后进入回写队列，由现场设备侧下发。
     pub write_back: Option<WriteBackQueue>,
-    pub(crate) history: Arc<crate::server::history::HistoryStore>,
+    pub(crate) history: crate::server::history::HistorySlot,
     /// 枚举点位的自定义 DataType：读值/类型校验需要以该类型编码 Int32。
     pub enum_type: Option<CustomDataType>,
     /// 结构点位的编码规格：读值/写入按已注册 Structure DataType 布局编解码。
@@ -437,7 +437,7 @@ impl PointDataSource {
             .write_external(&self.point_id, value.clone())
             .map_err(Self::map_point_error)?;
         if self.structure.is_none() {
-            self.history.record(&self.point_id, &state);
+            crate::server::history::current_store(&self.history).record(&self.point_id, &state);
         }
 
         // 落库成功才下发：设备写失败时上层至少还能看到「写入已被接受」的审计与历史。

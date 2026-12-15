@@ -31,14 +31,22 @@ use std::{
     fmt, fs,
     path::{Path, PathBuf},
     ptr,
-    sync::{Arc, Condvar, Mutex},
+    sync::{Arc, Condvar, Mutex, RwLock},
     thread::{self, JoinHandle},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-/// 历史数据库回调的上下文：存储句柄 + 是否需要会话权限校验。
+/// 跨代共享的历史存储槽：热重载换入新 store 后，已安装的回调与数据源立刻看到新值。
+pub(crate) type HistorySlot = Arc<RwLock<Arc<HistoryStore>>>;
+
+/// 读取槽位里当前的 `HistoryStore`（克隆一份 Arc，调用期间不受换槽影响）。
+pub(crate) fn current_store(slot: &HistorySlot) -> Arc<HistoryStore> {
+    Arc::clone(&slot.read().unwrap_or_else(|err| err.into_inner()))
+}
+
+/// 历史数据库回调的上下文：存储槽 + 是否需要会话权限校验。
 struct HistoryContext {
-    store: Arc<HistoryStore>,
+    store: HistorySlot,
     require_auth: bool,
 }
 
@@ -2116,10 +2124,10 @@ fn update_type_from_code(code: u8) -> HistoryUpdateType {
     }
 }
 
-/// 把历史数据库挂到 Server 配置上。`store` 同时由 `ServerRuntime` 持有，保证回调上下文
-/// 在 Server 生命周期内有效。
-pub(crate) fn install(server: &Server, store: &Arc<HistoryStore>, require_auth: bool) {
-    if !store.enabled() {
+/// 把历史数据库挂到 Server 配置上。`store` 槽同时由 `ServerRuntime` 持有，保证回调上下文
+/// 在 Server 生命周期内有效；槽里的当前 store 在热重载后可替换。
+pub(crate) fn install(server: &Server, store: &HistorySlot, require_auth: bool) {
+    if !current_store(store).enabled() {
         return;
     }
     let context = Arc::new(HistoryContext {
@@ -2186,7 +2194,7 @@ unsafe extern "C" fn read_raw(
 
     // SAFETY: 参数由 open62541 在调用期间保证有效；上下文由 `install()` 持有。
     let context = unsafe { &*context.cast::<HistoryContext>() };
-    let store = &context.store;
+    let store = current_store(&context.store);
     let details = unsafe { &*details };
     // OPC UA 用 0 表示未指定时间边界。
     let start_ns = if details.startTime == 0 {
@@ -2289,7 +2297,7 @@ unsafe extern "C" fn read_modified(
 
     // SAFETY: 参数由 open62541 在调用期间保证有效；上下文由 `install()` 持有。
     let context = unsafe { &*context.cast::<HistoryContext>() };
-    let store = &context.store;
+    let store = current_store(&context.store);
     let details = unsafe { &*details };
     let start_ns = if details.startTime == 0 {
         i128::MIN
@@ -2339,7 +2347,7 @@ unsafe extern "C" fn read_modified(
             continue;
         }
 
-        let infos = match build_modification_infos(store, &point_id, &page.samples) {
+        let infos = match build_modification_infos(store.as_ref(), &point_id, &page.samples) {
             Some(infos) => infos,
             None => {
                 result.statusCode = open62541_sys::UA_STATUSCODE_BADOUTOFMEMORY;
@@ -2462,6 +2470,7 @@ unsafe extern "C" fn update_data(
     }
     // SAFETY: 参数由 open62541 在调用期间保证有效；上下文由 `install()` 持有。
     let context = unsafe { &*context.cast::<HistoryContext>() };
+    let store = current_store(&context.store);
     let details = unsafe { &*details };
     let result = unsafe { &mut *result };
 
@@ -2519,7 +2528,7 @@ unsafe extern "C" fn update_data(
         // SAFETY: `updateValues` 指向 `updateValuesSize` 个有效 DataValue。
         let status = match update_value_parts(unsafe { &*details.updateValues.add(index) }) {
             Some((timestamp_ns, value, quality)) => store_apply_update(
-                context.store.as_ref(),
+                store.as_ref(),
                 &point_id,
                 timestamp_ns,
                 value,
@@ -2552,6 +2561,7 @@ unsafe extern "C" fn delete_raw_modified(
     }
     // SAFETY: 参数由 open62541 在调用期间保证有效；上下文由 `install()` 持有。
     let context = unsafe { &*context.cast::<HistoryContext>() };
+    let store = current_store(&context.store);
     let details = unsafe { &*details };
     let result = unsafe { &mut *result };
 
@@ -2581,10 +2591,10 @@ unsafe extern "C" fn delete_raw_modified(
     };
     if details.isDeleteModified {
         result.statusCode =
-            store_delete_modified_range(context.store.as_ref(), &point_id, start_ns, end_ns);
+            store_delete_modified_range(store.as_ref(), &point_id, start_ns, end_ns);
         return;
     }
-    result.statusCode = store_delete_range(context.store.as_ref(), &point_id, start_ns, end_ns);
+    result.statusCode = store_delete_range(store.as_ref(), &point_id, start_ns, end_ns);
 }
 
 /// DeleteEvents：按 EventId（即记录时间 ReceiveTime 的 16 字节大端编码）删除事件。
@@ -2603,6 +2613,7 @@ unsafe extern "C" fn delete_event(
     }
     // SAFETY: 参数由 open62541 在调用期间保证有效；上下文由 `install()` 持有。
     let context = unsafe { &*context.cast::<HistoryContext>() };
+    let store = current_store(&context.store);
     let details = unsafe { &*details };
     let result = unsafe { &mut *result };
 
@@ -2637,7 +2648,7 @@ unsafe extern "C" fn delete_event(
         })
         .collect();
     let wanted: Vec<i128> = timestamps.iter().flatten().copied().collect();
-    let removed = context.store.delete_events(&source, &wanted);
+    let removed = store.delete_events(&source, &wanted);
 
     // SAFETY: 状态码数组由 UA_Array_new 分配，响应清理时释放。
     let statuses = unsafe {
@@ -2775,7 +2786,7 @@ unsafe extern "C" fn read_event(
 
     // SAFETY: 参数由 open62541 在调用期间保证有效；上下文由 `install()` 持有。
     let context = unsafe { &*context.cast::<HistoryContext>() };
-    let store = &context.store;
+    let store = current_store(&context.store);
     let details = unsafe { &*details };
     let start_ns = if details.startTime == 0 {
         i128::MIN
@@ -3173,7 +3184,7 @@ unsafe extern "C" fn read_processed(
 
     // SAFETY: 参数由 open62541 在调用期间保证有效；上下文由 `install()` 持有。
     let context = unsafe { &*context.cast::<HistoryContext>() };
-    let store = &context.store;
+    let store = current_store(&context.store);
     let details = unsafe { &*details };
     let start_ns = if details.startTime == 0 {
         i128::MIN
@@ -3357,7 +3368,7 @@ unsafe extern "C" fn read_at_time(
 
     // SAFETY: 参数由 open62541 在调用期间保证有效；上下文由 `install()` 持有。
     let context = unsafe { &*context.cast::<HistoryContext>() };
-    let store = &context.store;
+    let store = current_store(&context.store);
 
     for index in 0..nodes_to_read_size {
         // SAFETY: 两个数组都由 open62541 按 `nodes_to_read_size` 分配。

@@ -145,6 +145,13 @@ impl Authorization {
         }
     }
 
+    /// 运行时删除点位：注销该节点的角色规则（无角色配置的点位本就没有条目）。
+    pub fn unregister_point(&self, node_id: &ua::NodeId) {
+        if let Ok(mut policies) = self.policies.write() {
+            policies.remove(node_id);
+        }
+    }
+
     /// HistoryRead 的会话级读取校验：与普通 Read 使用同一份点位 read_roles。
     ///
     /// `session_context` 由 `login_callback` 写入，未登录/匿名会话为空指针。
@@ -971,6 +978,29 @@ mod tests {
         for context in [operator, viewer, admin] {
             drop(unsafe { Box::from_raw(context.cast::<SessionIdentity>()) });
         }
+    }
+
+    #[test]
+    fn unregister_point_removes_runtime_acl() {
+        let config = points(vec![point("Temperature", Some(&["operator"]), None)]);
+        let authorization = Authorization::from_config(&security_with_role("operator"), &config)
+            .expect("构建授权")
+            .expect("启用授权");
+        let node = ua::NodeId::string(1, "Temperature");
+        authorization.register_point(node.clone(), &config.points[0]);
+        let viewer_context = Box::into_raw(Box::new(SessionIdentity {
+            username: "viewer".into(),
+            role: "viewer".into(),
+            policies: Arc::clone(&authorization.policies),
+            method_policies: Arc::clone(&authorization.method_policies),
+        }))
+        .cast::<c_void>();
+        assert!(!Authorization::history_read_allowed(viewer_context, &node));
+
+        // 运行时删除点位：注销规则后该节点回到默认权限（无不限角色限制）。
+        authorization.unregister_point(&node);
+        assert!(Authorization::history_read_allowed(viewer_context, &node));
+        drop(unsafe { Box::from_raw(viewer_context.cast::<SessionIdentity>()) });
     }
 
     #[test]

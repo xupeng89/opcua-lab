@@ -1,0 +1,529 @@
+//! 点位配置的增量热更新：变更分类 + 在线应用（新增/删除点位与元数据更新）。
+//!
+//! 只处理能在运行中安全应用的变更；对象树、类型定义、Methods、Views、Events、
+//! `[history]` 配置与已有点位的不兼容字段变化都会返回 `NotApplicable`，由调用方
+//! 回退到整代重建。
+
+use crate::authorization::Authorization;
+use crate::data_source::WriteStats;
+use anyhow::{Result, bail};
+use comm_config::{PointConfig, PointsConfig, load_points, validate_points};
+use comm_core::{PointStore, WriteBackQueue};
+use open62541::{Server, ua};
+use std::{
+    path::Path,
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+use super::address_space::{
+    NodeLayout, register_point_node, remove_point_node, update_point_metadata,
+};
+use super::history::{HistoryPointConfig, HistorySlot, HistoryStore, current_store};
+use super::node_registry::{apply_points_store, ensure_compatible_points};
+
+/// 可增量应用的点位变更集合。
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct PointsDelta {
+    /// 需要新增的点位（新配置）。
+    pub added: Vec<PointConfig>,
+    /// 需要删除的点位（旧配置）。
+    pub removed: Vec<PointConfig>,
+    /// 需要更新元数据的点位（新配置）。
+    pub updated: Vec<PointConfig>,
+}
+
+impl PointsDelta {
+    /// 没有任何点位级变更（例如只 touch 了文件）。
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.removed.is_empty() && self.updated.is_empty()
+    }
+}
+
+/// 历史存储需要记录的点位（结构点位不记历史）。
+pub(crate) fn history_point_configs(points: &PointsConfig) -> Vec<HistoryPointConfig> {
+    points
+        .points
+        .iter()
+        .filter(|point| point.history && point.data_type != comm_config::PointDataType::Structure)
+        .map(|point| HistoryPointConfig {
+            id: point.id.clone(),
+            sample_interval_ms: point.sample_interval_ms,
+            deadband: point.deadband,
+        })
+        .collect()
+}
+
+/// 运行中的一个 Server 实例句柄：增量热更新直接操作其地址空间。
+pub(crate) struct LiveServer {
+    pub(crate) server: Server,
+    pub(crate) layout: NodeLayout,
+    pub(crate) authorization: Option<Arc<Authorization>>,
+    /// 诊断对象里的业务点位数节点，增量增删点位后同步刷新。
+    pub(crate) point_count: ua::NodeId,
+}
+
+/// 一次增量热更新的结局。
+pub(crate) enum IncrementalOutcome {
+    /// 应用成功，返回新的点位配置。
+    Applied(Box<PointsConfig>),
+    /// 变更不适合增量应用，回退整代重建（原因写入日志）。
+    NotApplicable(String),
+    /// 增量应用过程中失败，回退整代重建。
+    Failed(anyhow::Error),
+}
+
+/// 把分类好的增量应用到单个 Server 实例：先删、再加、最后更新元数据。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_points_delta(
+    server: &Server,
+    layout: &NodeLayout,
+    points_before: &PointsConfig,
+    points_after: &PointsConfig,
+    delta: &PointsDelta,
+    point_store: &PointStore,
+    write_stats: &Arc<WriteStats>,
+    write_back: Option<&WriteBackQueue>,
+    history: &HistorySlot,
+    authorization: Option<&Authorization>,
+) -> Result<()> {
+    for point in &delta.removed {
+        remove_point_node(server, layout, point, authorization)?;
+    }
+    for point in &delta.added {
+        register_point_node(
+            server,
+            layout,
+            points_after,
+            point,
+            point_store,
+            write_stats,
+            write_back,
+            history,
+            authorization,
+        )?;
+    }
+    for point in &delta.updated {
+        let Some(before) = points_before.points.iter().find(|item| item.id == point.id) else {
+            continue;
+        };
+        update_point_metadata(server, layout, before, point)?;
+    }
+    Ok(())
+}
+
+/// 尝试对运行中的 Server 做点位增量热更新（不重建 Server、不断开会话与订阅）。
+///
+/// 读取并校验磁盘上的 `points.toml`，分类后把增删改应用到所有实例、换入新的历史
+/// 存储并更新共享点位配置。返回 `NotApplicable`/`Failed` 时调用方应回退整代重建。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_apply_points_reload(
+    points_path: &Path,
+    history_base: &Path,
+    current_points: &PointsConfig,
+    points_config: &RwLock<PointsConfig>,
+    history_slot: &HistorySlot,
+    points_generation: &AtomicU64,
+    point_store: &PointStore,
+    write_stats: &Arc<WriteStats>,
+    write_back: Option<&WriteBackQueue>,
+    live_servers: &[LiveServer],
+) -> IncrementalOutcome {
+    let next = match load_points(points_path) {
+        Ok(next) => next,
+        Err(error) => return IncrementalOutcome::NotApplicable(format!("{error:#}")),
+    };
+    if let Err(error) = validate_points(&next) {
+        return IncrementalOutcome::NotApplicable(format!("{error:#}"));
+    }
+    if let Err(error) = ensure_compatible_points(current_points, &next) {
+        return IncrementalOutcome::NotApplicable(format!("{error:#}"));
+    }
+    let delta = match classify_points_delta(current_points, &next) {
+        Ok(delta) => delta,
+        Err(error) => return IncrementalOutcome::NotApplicable(format!("{error:#}")),
+    };
+
+    let next_history = match HistoryStore::from_config(
+        &next.history,
+        history_point_configs(&next),
+        history_base,
+    ) {
+        Ok(store) => Arc::new(store),
+        Err(error) => return IncrementalOutcome::Failed(error),
+    };
+    next_history.merge_from(&current_store(history_slot));
+    // 先换入新历史存储：新点位的 `Historizing` 判定与数据源回调都要看到新 store。
+    *history_slot.write().unwrap_or_else(|err| err.into_inner()) = next_history;
+
+    if let Err(error) = apply_points_store(point_store, &next) {
+        return IncrementalOutcome::Failed(error);
+    }
+
+    for live in live_servers {
+        if let Err(error) = apply_points_delta(
+            &live.server,
+            &live.layout,
+            current_points,
+            &next,
+            &delta,
+            point_store,
+            write_stats,
+            write_back,
+            history_slot,
+            live.authorization.as_deref(),
+        ) {
+            return IncrementalOutcome::Failed(error);
+        }
+        let count = u32::try_from(next.points.len()).unwrap_or(u32::MAX);
+        if let Err(error) = live.server.write_value(
+            &live.point_count,
+            &ua::Variant::scalar(ua::UInt32::new(count)),
+        ) {
+            comm_core::log_err!("[ConfigReload] 更新诊断点位数失败: {error:#}");
+        }
+    }
+
+    *points_config.write().unwrap_or_else(|err| err.into_inner()) = next.clone();
+    points_generation.fetch_add(1, Ordering::Relaxed);
+    comm_core::log_out!(
+        "[ConfigReload] 点位配置已增量应用（+{} -{} ~{}），会话与订阅保持",
+        delta.added.len(),
+        delta.removed.len(),
+        delta.updated.len()
+    );
+    IncrementalOutcome::Applied(Box::new(next))
+}
+
+/// 把 `current → next` 的点位变更分类；不能增量应用时返回不适用原因。
+pub(crate) fn classify_points_delta(
+    current: &PointsConfig,
+    next: &PointsConfig,
+) -> Result<PointsDelta> {
+    if current.objects != next.objects {
+        bail!("对象树变更需整代重建");
+    }
+    if current.enums != next.enums
+        || current.struct_types != next.struct_types
+        || current.object_types != next.object_types
+        || current.variable_types != next.variable_types
+    {
+        bail!("枚举/结构/类型定义变更需整代重建");
+    }
+    if current.methods != next.methods {
+        bail!("Methods 变更需整代重建");
+    }
+    if current.views != next.views {
+        bail!("Views 变更需整代重建");
+    }
+    if current.events != next.events {
+        bail!("Events 规则变更需整代重建");
+    }
+    if current.history != next.history {
+        bail!("[history] 配置变更需整代重建");
+    }
+
+    let mut delta = PointsDelta::default();
+    for point in &next.points {
+        let Some(old) = current.points.iter().find(|item| item.id == point.id) else {
+            delta.added.push(point.clone());
+            continue;
+        };
+        ensure_compatible_point(old, point)?;
+        if old != point {
+            delta.updated.push(point.clone());
+        }
+    }
+    for point in &current.points {
+        if !next.points.iter().any(|item| item.id == point.id) {
+            delta.removed.push(point.clone());
+        }
+    }
+    Ok(delta)
+}
+
+/// 已有点位是否允许在运行中修改（只允许元数据类字段）。
+fn ensure_compatible_point(old: &PointConfig, next: &PointConfig) -> Result<()> {
+    if old.data_type != next.data_type {
+        bail!("点位 {} 数据类型变化需要重启进程", next.id);
+    }
+    if old.access != next.access {
+        bail!("点位 {} 访问级别变化需整代重建", next.id);
+    }
+    if old.browse_name != next.browse_name {
+        bail!("点位 {} BrowseName 变化需整代重建", next.id);
+    }
+    if old.parent != next.parent {
+        bail!("点位 {} 父对象变化需整代重建", next.id);
+    }
+    if old.namespace != next.namespace {
+        bail!("点位 {} 命名空间变化需整代重建", next.id);
+    }
+    if old.type_definition != next.type_definition {
+        bail!("点位 {} 类型定义变化需整代重建", next.id);
+    }
+    if old.enum_type != next.enum_type || old.struct_type != next.struct_type {
+        bail!("点位 {} 枚举/结构类型引用变化需整代重建", next.id);
+    }
+    if old.read_roles != next.read_roles || old.write_roles != next.write_roles {
+        bail!("点位 {} 角色授权变化需整代重建", next.id);
+    }
+    if old.history != next.history
+        || old.sample_interval_ms != next.sample_interval_ms
+        || old.deadband != next.deadband
+    {
+        bail!("点位 {} 历史配置变化需整代重建", next.id);
+    }
+    if old.limits.is_some() != next.limits.is_some() {
+        bail!("点位 {} limits 有无变化会改变类型定义，需整代重建", next.id);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BASE: &str = r#"
+[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+[[objects]]
+id = "Other"
+browse_name = "Other"
+display_name = "Other"
+
+[[enums]]
+id = "Mode"
+display_name = "Mode"
+variants = [ { name = "Idle", value = 0 }, { name = "Run", value = 1 } ]
+
+[[points]]
+id = "Temperature"
+parent = "Process"
+browse_name = "Temperature"
+display_name = "Temperature"
+description = "旧描述"
+engineering_unit = "°C"
+data_type = "double"
+initial_value = 25.0
+access = "read_write"
+limits = { min = 0.0, max = 100.0 }
+
+[[points]]
+id = "Pressure"
+parent = "Process"
+browse_name = "Pressure"
+display_name = "Pressure"
+data_type = "double"
+initial_value = 1.2
+access = "read_write"
+"#;
+
+    fn parse(text: &str) -> PointsConfig {
+        toml::from_str(text).expect("测试 points 配置应可解析")
+    }
+
+    #[test]
+    fn classifies_metadata_update_add_and_remove() {
+        let current = parse(BASE);
+        // next：Temperature 更新元数据；Pressure 删除；Flow 新增。
+        let next = parse(
+            &BASE
+                .replace(
+                    r#"display_name = "Temperature""#,
+                    r#"display_name = "温度""#,
+                )
+                .replace(r#"description = "旧描述""#, r#"description = "新描述""#)
+                .replace(
+                    "limits = { min = 0.0, max = 100.0 }",
+                    "limits = { min = -10.0, max = 120.0 }",
+                )
+                .replace(
+                    r#"[[points]]
+id = "Pressure"
+parent = "Process"
+browse_name = "Pressure"
+display_name = "Pressure"
+data_type = "double"
+initial_value = 1.2
+access = "read_write""#,
+                    r#"[[points]]
+id = "Flow"
+parent = "Process"
+browse_name = "Flow"
+display_name = "Flow"
+data_type = "double"
+initial_value = 5.0
+access = "read_only""#,
+                ),
+        );
+        let delta = classify_points_delta(&current, &next).expect("应可增量应用");
+        assert_eq!(
+            delta
+                .added
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Flow"]
+        );
+        assert_eq!(
+            delta
+                .updated
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Temperature"]
+        );
+        assert_eq!(
+            delta
+                .removed
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Pressure"]
+        );
+        assert!(!delta.is_empty());
+    }
+
+    #[test]
+    fn identical_config_is_empty_delta() {
+        let current = parse(BASE);
+        let delta = classify_points_delta(&current, &parse(BASE)).expect("相同配置应为空增量");
+        assert!(delta.is_empty());
+    }
+
+    #[test]
+    fn rejects_non_point_section_changes() {
+        let current = parse(BASE);
+
+        let objects = parse(&format!(
+            "{BASE}\n[[objects]]\nid = \"Extra\"\nbrowse_name = \"Extra\"\ndisplay_name = \"Extra\"\n"
+        ));
+        assert!(err(&current, &objects).contains("对象"));
+
+        let enums = parse(&BASE.replace(
+            r#"variants = [ { name = "Idle", value = 0 }, { name = "Run", value = 1 } ]"#,
+            r#"variants = [ { name = "Idle", value = 0 }, { name = "Run", value = 1 }, { name = "Fault", value = 2 } ]"#,
+        ));
+        assert!(err(&current, &enums).contains("类型定义"));
+
+        let methods = parse(&format!(
+            "{BASE}\n[[methods]]\nid = \"Reset\"\ndisplay_name = \"Reset\"\nparent = \"Process\"\nrole = \"operator\"\ntarget = \"Temperature\"\nvalue = 0\n"
+        ));
+        assert!(err(&current, &methods).contains("Methods"));
+
+        let views = parse(&format!(
+            "{BASE}\n[[views]]\nid = \"V\"\ndisplay_name = \"V\"\nnodes = [\"Temperature\"]\n"
+        ));
+        assert!(err(&current, &views).contains("Views"));
+
+        let events = parse(&format!(
+            "{BASE}\n[[events]]\nid = \"High\"\ndisplay_name = \"High\"\nsource = \"Process\"\npoint = \"Temperature\"\ncondition = \"above\"\nthreshold = 50.0\nseverity = 600\nmessage = \"hot\"\n"
+        ));
+        assert!(err(&current, &events).contains("Events"));
+
+        let history = parse(&format!("{BASE}\n[history]\ncapacity = 16\n"));
+        assert!(err(&current, &history).contains("history"));
+    }
+
+    #[test]
+    fn rejects_incompatible_existing_point_changes() {
+        let current = parse(BASE);
+        // 在 Pressure 点位块里插入一行字段的辅助闭包。
+        let with_pressure_field = |line: &str| {
+            BASE.replace(
+                r#"id = "Pressure"
+parent = "Process"
+browse_name = "Pressure"
+display_name = "Pressure""#,
+                &format!(
+                    r#"id = "Pressure"
+parent = "Process"
+browse_name = "Pressure"
+display_name = "Pressure"
+{line}"#
+                ),
+            )
+        };
+        let cases: Vec<(&str, String)> = vec![
+            (
+                "access",
+                BASE.replace(
+                    r#"initial_value = 1.2
+access = "read_write""#,
+                    r#"initial_value = 1.2
+access = "read_only""#,
+                ),
+            ),
+            (
+                "browse_name",
+                BASE.replace(
+                    r#"browse_name = "Pressure""#,
+                    r#"browse_name = "Pressure2""#,
+                ),
+            ),
+            (
+                "parent",
+                BASE.replace(
+                    r#"id = "Pressure"
+parent = "Process""#,
+                    r#"id = "Pressure"
+parent = "Other""#,
+                ),
+            ),
+            (
+                "type_definition",
+                with_pressure_field(r#"type_definition = "i=63""#),
+            ),
+            ("history", with_pressure_field("history = false")),
+            (
+                "sample_interval_ms",
+                with_pressure_field("sample_interval_ms = 500"),
+            ),
+            ("deadband", with_pressure_field("deadband = 0.5")),
+            ("roles", with_pressure_field(r#"read_roles = ["operator"]"#)),
+            (
+                "limits",
+                BASE.replace(
+                    r#"data_type = "double"
+initial_value = 25.0
+access = "read_write"
+limits = { min = 0.0, max = 100.0 }"#,
+                    r#"data_type = "double"
+initial_value = 25.0
+access = "read_write""#,
+                ),
+            ),
+            (
+                "data_type",
+                BASE.replace(
+                    r#"browse_name = "Pressure"
+display_name = "Pressure"
+data_type = "double"
+initial_value = 1.2"#,
+                    r#"browse_name = "Pressure"
+display_name = "Pressure"
+data_type = "int32"
+initial_value = 1"#,
+                ),
+            ),
+        ];
+        for (name, text) in cases {
+            let next = parse(&text);
+            assert!(
+                classify_points_delta(&current, &next).is_err(),
+                "点位 {name} 变化不应被判定为可增量"
+            );
+        }
+    }
+
+    fn err(current: &PointsConfig, next: &PointsConfig) -> String {
+        format!("{:#}", classify_points_delta(current, next).unwrap_err())
+    }
+}
