@@ -94,7 +94,7 @@ impl NodeId {
 
     /// Creates null node ID.
     #[must_use]
-    pub(crate) fn null() -> Self {
+    pub fn null() -> Self {
         // SAFETY: Read-only access of static.
         Self::clone_raw(unsafe { &UA_NODEID_NULL })
     }

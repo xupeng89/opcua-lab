@@ -8,7 +8,7 @@ use open62541::{
     MonitoredItemCreateRequestBuilder, SubscriptionBuilder, ua,
 };
 use open62541_sys::{UA_DataChangeTrigger, UA_DeadbandType};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::sync::{
     Arc,
@@ -18,6 +18,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
+use crate::client::attributes::StructSchema;
 use crate::client::attributes::{read_data_type, read_value_rank};
 use crate::common::conversion::{status_to_quality, ua_datetime_to_systemtime, variant_to_string};
 use crate::node_mapping::NodeMapper;
@@ -230,7 +231,18 @@ impl SubscriptionSession {
         tx: mpsc::UnboundedSender<PointUpdate>,
         options: SubscriptionOptions,
     ) -> Result<Self> {
-        Self::create(client, points, tx, options).await
+        Self::create(client, points, tx, options, Arc::new(HashMap::new())).await
+    }
+
+    /// 同 [`Self::start`]，额外为结构点位提供 schema（值解码为 JSON 文本）。
+    pub async fn start_with_schemas(
+        client: &AsyncClient,
+        points: &[(String, open62541::ua::NodeId)],
+        tx: mpsc::UnboundedSender<PointUpdate>,
+        options: SubscriptionOptions,
+        schemas: HashMap<String, StructSchema>,
+    ) -> Result<Self> {
+        Self::create(client, points, tx, options, Arc::new(schemas)).await
     }
 
     /// 按远程节点身份订阅：只给 NodeId，`point_id` 由 [`PointRegistry`] 反查。
@@ -263,7 +275,7 @@ impl SubscriptionSession {
             targets.push((local_id.to_owned(), node_id.clone()));
         }
 
-        Self::create(client, &targets, tx, options).await
+        Self::create(client, &targets, tx, options, Arc::new(HashMap::new())).await
     }
 
     async fn create(
@@ -271,6 +283,7 @@ impl SubscriptionSession {
         points: &[(String, open62541::ua::NodeId)],
         tx: mpsc::UnboundedSender<PointUpdate>,
         options: SubscriptionOptions,
+        schemas: Arc<HashMap<String, StructSchema>>,
     ) -> Result<Self> {
         let (_, subscription) = SubscriptionBuilder::default()
             .requested_publishing_interval(Some(options.publishing_interval))
@@ -299,13 +312,22 @@ impl SubscriptionSession {
             let name = name.clone();
             let tx = tx.clone();
             let counters = counters.clone();
+            let schema = schemas.get(name.as_str()).cloned();
             tasks.spawn_local(async move {
                 while let Some(data_value) = monitored_item.next().await {
                     let quality = status_to_quality(data_value.status());
                     counters.record(quality);
+                    let value = data_value.value().map(|variant| {
+                        schema
+                            .as_ref()
+                            .and_then(|schema| {
+                                crate::client::structure::decode_structure_variant(variant, schema)
+                            })
+                            .unwrap_or_else(|| variant_to_string(variant))
+                    });
                     let update = PointUpdate {
                         point_id: name.clone(),
-                        value: data_value.value().map(variant_to_string),
+                        value,
                         quality,
                         source_time: data_value
                             .source_timestamp()

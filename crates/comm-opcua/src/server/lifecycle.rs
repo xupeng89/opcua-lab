@@ -51,7 +51,7 @@ fn history_point_configs(points: &PointsConfig) -> Vec<HistoryPointConfig> {
     points
         .points
         .iter()
-        .filter(|point| point.history)
+        .filter(|point| point.history && point.data_type != comm_config::PointDataType::Structure)
         .map(|point| HistoryPointConfig {
             id: point.id.clone(),
             sample_interval_ms: point.sample_interval_ms,

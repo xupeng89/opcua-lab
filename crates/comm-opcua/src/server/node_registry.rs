@@ -28,7 +28,7 @@ pub(crate) fn apply_points_store(store: &PointStore, points: &PointsConfig) -> R
                 return Err(err.into());
             }
 
-            let initial_value = point_initial_value(point, &points.enums)
+            let initial_value = point_initial_value(point, &points.enums, &points.struct_types)
                 .with_context(|| format!("点位 {} 初始值错误", point.id))?;
             store.register(point.id.clone(), initial_value)?;
         }

@@ -25,6 +25,7 @@ pub mod namespace;
 pub mod read;
 pub mod run;
 pub mod scan;
+mod structure;
 pub mod subscription;
 pub mod write;
 pub mod write_queue;
@@ -33,9 +34,9 @@ pub use crate::common::conversion::{
     data_type_name, parse_write_variant, status_to_quality, variant_to_string,
 };
 pub use attributes::{
-    EnumValue, PointMetadata, read_access_level, read_data_type, read_enum_values,
-    read_point_metadata, read_point_metadata_with_data_type, read_user_access_level,
-    read_value_rank,
+    EnumValue, PointMetadata, StructFieldKind, StructFieldMeta, StructSchema, read_access_level,
+    read_data_type, read_enum_values, read_point_metadata, read_point_metadata_with_data_type,
+    read_struct_schema, read_user_access_level, read_value_rank,
 };
 pub use browse::{
     BrowseNode, MAX_BROWSE_DEPTH, browse_objects, browse_objects_scoped, browse_tree,
@@ -63,7 +64,10 @@ pub use history::{
     update_history_data,
 };
 pub use namespace::{NamespaceBinding, NamespaceScope, strip_namespace_prefix};
-pub use read::{BatchReadItem, read_typed_value, read_values};
+pub use read::{
+    BatchReadItem, read_typed_value, read_typed_value_with_schema, read_values,
+    read_values_with_schemas,
+};
 pub use run::run_client;
 pub use scan::{DiscoveredServer, ScanReport, scan_lan, scan_target_cidr};
 pub use subscription::{

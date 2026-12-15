@@ -33,6 +33,7 @@ fn type_name(value: &PointValue) -> &'static str {
         PointValue::String(_) => "string",
         PointValue::DoubleArray(_) => "double_array",
         PointValue::Int32Array(_) => "int32_array",
+        PointValue::Structure(_) => "structure",
     }
 }
 
@@ -56,6 +57,20 @@ fn value_to_json(value: &PointValue) -> Value {
         }
         PointValue::Int32Array(values) => {
             Value::Array(values.iter().map(|value| Value::from(*value)).collect())
+        }
+        PointValue::Structure(structure) => {
+            let mut object = Map::new();
+            for field in &structure.fields {
+                let value = match &field.value {
+                    comm_core::StructureFieldValue::Boolean(v) => Value::from(*v),
+                    comm_core::StructureFieldValue::Int32(v) => Value::from(*v),
+                    comm_core::StructureFieldValue::Int64(v) => Value::from(*v),
+                    comm_core::StructureFieldValue::Double(v) => Value::from(*v),
+                    comm_core::StructureFieldValue::String(v) => Value::String(v.clone()),
+                };
+                object.insert(field.name.clone(), value);
+            }
+            Value::Object(object)
         }
     }
 }
@@ -119,6 +134,8 @@ fn convert(raw: Value, current: &PointValue) -> Result<PointValue> {
         PointValue::String(_) => PointValue::String(as_string(&raw)?),
         PointValue::DoubleArray(_) => PointValue::DoubleArray(as_array(&raw, as_f64)?),
         PointValue::Int32Array(_) => PointValue::Int32Array(as_array(&raw, as_i32)?),
+        // 结构体点位暂不支持 MQTT 下行写入（整值 JSON 语义端点未定义，避免半套解析）。
+        PointValue::Structure(_) => bail!("MQTT 下行不支持结构点位"),
     })
 }
 

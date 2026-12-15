@@ -1,11 +1,13 @@
 use crate::authorization::{take_access_context, unix_millis};
 use crate::common::conversion::systemtime_to_ua_datetime;
+use comm_config::PointDataType;
 use comm_core::{
-    PointError, PointQuality, PointState, PointStore, PointValue, PointWriteRequest, WriteBackQueue,
+    PointError, PointQuality, PointState, PointStore, PointValue, PointWriteRequest,
+    StructureField, StructureFieldValue, StructureValue, WriteBackQueue,
 };
 use open62541::{
     CustomDataType, DataSource, DataSourceError, DataSourceReadContext, DataSourceResult,
-    DataSourceWriteContext, ua,
+    DataSourceWriteContext, StructureScalar, StructureScalarKind, ua,
 };
 use std::sync::{
     Arc,
@@ -19,6 +21,129 @@ pub struct WriteStats {
     pub rejected: AtomicU64,
 }
 
+/// 结构类型在服务端侧的编码规格：已注册的自定义类型 + 字段顺序与标量类型。
+#[derive(Clone)]
+pub(crate) struct StructureSpec {
+    pub(crate) data_type: CustomDataType,
+    pub(crate) names: Vec<String>,
+    pub(crate) kinds: Vec<StructureScalarKind>,
+}
+
+/// 解析客户端发来的 ExtensionObject 结构体字节流（字段顺序与类型来自结构定义）。
+fn decode_extension_structure(
+    variant: &ua::Variant,
+    kinds: &[StructureScalarKind],
+) -> Option<Vec<StructureScalar>> {
+    let extension = variant.to_scalar::<ua::ExtensionObject>()?;
+    let (_, body) = extension.encoded_content_bytestring()?;
+    let bytes = body.as_bytes()?;
+    let mut offset = 0usize;
+    let mut values = Vec::with_capacity(kinds.len());
+    for kind in kinds {
+        let take = |offset: &mut usize, count: usize| {
+            let end = offset.checked_add(count)?;
+            let slice = bytes.get(*offset..end)?;
+            *offset = end;
+            Some(slice)
+        };
+        let value = match kind {
+            StructureScalarKind::Boolean => StructureScalar::Boolean(take(&mut offset, 1)?[0] != 0),
+            StructureScalarKind::Int32 => {
+                StructureScalar::Int32(i32::from_le_bytes(take(&mut offset, 4)?.try_into().ok()?))
+            }
+            StructureScalarKind::Int64 => {
+                StructureScalar::Int64(i64::from_le_bytes(take(&mut offset, 8)?.try_into().ok()?))
+            }
+            StructureScalarKind::Double => {
+                StructureScalar::Double(f64::from_le_bytes(take(&mut offset, 8)?.try_into().ok()?))
+            }
+            StructureScalarKind::String => {
+                let length = i32::from_le_bytes(take(&mut offset, 4)?.try_into().ok()?);
+                if length <= 0 {
+                    StructureScalar::String(String::new())
+                } else {
+                    let raw = take(&mut offset, usize::try_from(length).ok()?)?;
+                    StructureScalar::String(std::str::from_utf8(raw).ok()?.to_owned())
+                }
+            }
+        };
+        values.push(value);
+    }
+    Some(values)
+}
+
+impl StructureSpec {
+    /// 配置数据类型 → 结构标量类型；仅内置标量受支持。
+    pub(crate) fn kind_for(data_type: PointDataType) -> Option<StructureScalarKind> {
+        match data_type {
+            PointDataType::Boolean => Some(StructureScalarKind::Boolean),
+            PointDataType::Int32 => Some(StructureScalarKind::Int32),
+            PointDataType::Int64 => Some(StructureScalarKind::Int64),
+            PointDataType::Double => Some(StructureScalarKind::Double),
+            PointDataType::String => Some(StructureScalarKind::String),
+            _ => None,
+        }
+    }
+
+    /// 内部值 → 按类型定义顺序排列的标量列表；字段缺失/类型不匹配返回 `None`。
+    pub(crate) fn scalars_from_value(
+        &self,
+        value: &StructureValue,
+    ) -> Option<Vec<StructureScalar>> {
+        if value.fields.len() != self.names.len() {
+            return None;
+        }
+        self.names
+            .iter()
+            .zip(&self.kinds)
+            .map(|(name, kind)| {
+                let field = value.fields.iter().find(|field| &field.name == name)?;
+                match (kind, &field.value) {
+                    (StructureScalarKind::Boolean, StructureFieldValue::Boolean(v)) => {
+                        Some(StructureScalar::Boolean(*v))
+                    }
+                    (StructureScalarKind::Int32, StructureFieldValue::Int32(v)) => {
+                        Some(StructureScalar::Int32(*v))
+                    }
+                    (StructureScalarKind::Int64, StructureFieldValue::Int64(v)) => {
+                        Some(StructureScalar::Int64(*v))
+                    }
+                    (StructureScalarKind::Double, StructureFieldValue::Double(v)) => {
+                        Some(StructureScalar::Double(*v))
+                    }
+                    (StructureScalarKind::String, StructureFieldValue::String(v)) => {
+                        Some(StructureScalar::String(v.clone()))
+                    }
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
+    /// 标量列表 → 内部结构值（按类型定义顺序填字段名）。
+    pub(crate) fn value_from_scalars(&self, scalars: &[StructureScalar]) -> Option<StructureValue> {
+        if scalars.len() != self.names.len() {
+            return None;
+        }
+        let fields = self
+            .names
+            .iter()
+            .zip(scalars)
+            .map(|(name, scalar)| StructureField {
+                name: name.clone(),
+                value: match scalar {
+                    StructureScalar::Boolean(v) => StructureFieldValue::Boolean(*v),
+                    StructureScalar::Int32(v) => StructureFieldValue::Int32(*v),
+                    StructureScalar::Int64(v) => StructureFieldValue::Int64(*v),
+                    StructureScalar::Double(v) => StructureFieldValue::Double(*v),
+                    StructureScalar::String(v) => StructureFieldValue::String(v.clone()),
+                },
+            })
+            .collect();
+        Some(StructureValue { fields })
+    }
+}
+
 pub struct PointDataSource {
     pub point_id: String,
     pub node_id: ua::NodeId,
@@ -30,6 +155,8 @@ pub struct PointDataSource {
     pub(crate) history: Arc<crate::server::history::HistoryStore>,
     /// 枚举点位的自定义 DataType：读值/类型校验需要以该类型编码 Int32。
     pub enum_type: Option<CustomDataType>,
+    /// 结构点位的编码规格：读值/写入按已注册 Structure DataType 布局编解码。
+    pub(crate) structure: Option<StructureSpec>,
 }
 
 /// 把内部点位值转成 UA Variant；字符串含 NUL 等非法内容时返回 `None`。
@@ -56,6 +183,9 @@ pub(crate) fn point_value_variant(value: &PointValue) -> Option<ua::Variant> {
                 .collect::<Vec<_>>();
             ua::Variant::array(ua::Array::from_slice(&items))
         }
+        // 结构体需要自定义 Structure DataType 的类型布局（由 PointDataSource 的
+        // 结构类型句柄构造）；通用点值转换不处理。
+        PointValue::Structure(_) => return None,
     };
 
     Some(variant)
@@ -114,7 +244,17 @@ impl PointDataSource {
     fn to_variant(
         value: PointValue,
         enum_type: Option<CustomDataType>,
+        structure: Option<&StructureSpec>,
     ) -> Result<ua::Variant, DataSourceError> {
+        if let (Some(spec), PointValue::Structure(structure_value)) = (structure, &value) {
+            let scalars = spec
+                .scalars_from_value(structure_value)
+                .ok_or_else(|| Self::error(ua::StatusCode::BADTYPEMISMATCH))?;
+            return spec
+                .data_type
+                .structure_variant(&spec.kinds, &scalars)
+                .map_err(|_| Self::error(ua::StatusCode::BADTYPEMISMATCH));
+        }
         if let (Some(data_type), PointValue::Int32(raw)) = (enum_type, &value) {
             return Ok(data_type.int32_variant(*raw));
         }
@@ -128,8 +268,9 @@ impl PointDataSource {
     fn data_value(
         state: &PointState,
         enum_type: Option<CustomDataType>,
+        structure: Option<&StructureSpec>,
     ) -> Result<ua::DataValue, DataSourceError> {
-        let variant = Self::to_variant(state.value.clone(), enum_type)?;
+        let variant = Self::to_variant(state.value.clone(), enum_type, structure)?;
         let status = Self::quality_status(state.quality);
         let mut data_value = ua::DataValue::new(variant).with_status(&status);
 
@@ -143,6 +284,7 @@ impl PointDataSource {
     fn from_variant(
         variant: &ua::Variant,
         expected: &PointValue,
+        structure: Option<&StructureSpec>,
     ) -> Result<PointValue, DataSourceError> {
         let mismatch = || Self::error(ua::StatusCode::BADTYPEMISMATCH);
 
@@ -202,6 +344,18 @@ impl PointDataSource {
                     values.iter().map(|v| v.value()).collect::<Vec<i32>>(),
                 ))
             }
+
+            PointValue::Structure(_) => {
+                let spec = structure.ok_or_else(mismatch)?;
+                let scalars = spec
+                    .data_type
+                    .read_structure(variant, &spec.kinds)
+                    .or_else(|| decode_extension_structure(variant, &spec.kinds))
+                    .ok_or_else(mismatch)?;
+                spec.value_from_scalars(&scalars)
+                    .map(PointValue::Structure)
+                    .ok_or_else(mismatch)
+            }
         }
     }
 }
@@ -213,7 +367,11 @@ impl DataSource for PointDataSource {
             .get(&self.point_id)
             .map_err(Self::map_point_error)?;
 
-        ctx.set_value(Self::data_value(&state, self.enum_type)?);
+        ctx.set_value(Self::data_value(
+            &state,
+            self.enum_type,
+            self.structure.as_ref(),
+        )?);
 
         Ok(())
     }
@@ -271,14 +429,16 @@ impl PointDataSource {
             .value()
             .ok_or_else(|| Self::error(ua::StatusCode::BADTYPEMISMATCH))?;
 
-        let value = Self::from_variant(variant, &current.value)?;
+        let value = Self::from_variant(variant, &current.value, self.structure.as_ref())?;
         *parsed_value = Some(format!("{value:?}"));
 
         let state = self
             .store
             .write_external(&self.point_id, value.clone())
             .map_err(Self::map_point_error)?;
-        self.history.record(&self.point_id, &state);
+        if self.structure.is_none() {
+            self.history.record(&self.point_id, &state);
+        }
 
         // 落库成功才下发：设备写失败时上层至少还能看到「写入已被接受」的审计与历史。
         if let Some(queue) = &self.write_back {
@@ -309,7 +469,8 @@ mod tests {
             revision: 7,
         };
 
-        let data_value = PointDataSource::data_value(&state, None).expect("构造 DataValue 失败");
+        let data_value =
+            PointDataSource::data_value(&state, None, None).expect("构造 DataValue 失败");
         let source_timestamp = data_value.source_timestamp().expect("缺少 SourceTimestamp");
         let expected = i128::try_from(
             timestamp

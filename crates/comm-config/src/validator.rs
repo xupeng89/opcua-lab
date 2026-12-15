@@ -311,6 +311,134 @@ fn validate_type_reference(
     )
 }
 
+/// 配置级 Structure DataType 定义校验。
+fn validate_struct_types<'a>(config: &'a PointsConfig, ids: &mut HashSet<&'a str>) -> Result<()> {
+    for struct_type in &config.struct_types {
+        validate_type_definition_common(
+            "StructType",
+            &struct_type.id,
+            struct_type.namespace.as_deref(),
+            struct_type.browse_name(),
+            &struct_type.display_name,
+            struct_type.description.as_deref(),
+        )?;
+        if !ids.insert(struct_type.id.as_str()) {
+            bail!("节点 ID 重复: {}", struct_type.id);
+        }
+        if let Some(super_type) = struct_type.super_type.as_deref()
+            && (super_type.trim().is_empty() || !looks_like_node_id(super_type))
+        {
+            bail!(
+                "{}: StructType 的 super_type 仅支持 NodeId 文本（如 i=22）",
+                struct_type.id
+            );
+        }
+        if struct_type.fields.is_empty() {
+            bail!("{}: StructType fields 不能为空", struct_type.id);
+        }
+        if struct_type.fields.len() > 64 {
+            bail!("{}: StructType 字段过多（最多 64 个）", struct_type.id);
+        }
+        let mut names = HashSet::new();
+        for field in &struct_type.fields {
+            if field.name.trim().is_empty() {
+                bail!("{}: StructType 字段 name 不能为空", struct_type.id);
+            }
+            if !names.insert(field.name.as_str()) {
+                bail!("{}: StructType 字段名重复: {}", struct_type.id, field.name);
+            }
+            if !matches!(
+                field.data_type,
+                PointDataType::Boolean
+                    | PointDataType::Int32
+                    | PointDataType::Int64
+                    | PointDataType::Double
+                    | PointDataType::String
+            ) {
+                bail!(
+                    "{}: StructType 字段 {} 仅支持内置标量类型（boolean/int32/int64/double/string）",
+                    struct_type.id,
+                    field.name
+                );
+            }
+            if let Some(description) = field.description.as_deref() {
+                let trimmed = description.trim();
+                if trimmed.is_empty() {
+                    bail!(
+                        "{}: StructType 字段 {} description 不能为空白",
+                        struct_type.id,
+                        field.name
+                    );
+                }
+                if trimmed.chars().count() > 200 {
+                    bail!(
+                        "{}: StructType 字段 {} description 超过 200 字符",
+                        struct_type.id,
+                        field.name
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Structure 点位初始值：TOML 表，必须与类型字段一一对应且类型匹配。
+fn validate_structure_initial_value(
+    point: &PointConfig,
+    struct_type: &crate::StructTypeConfig,
+) -> Result<(), String> {
+    let value = point.initial_value.as_ref().ok_or("缺少 initial_value")?;
+    let table = value
+        .as_table()
+        .ok_or("Structure 初始值必须是 TOML 表（字段名 = 值）")?;
+    for field in &struct_type.fields {
+        let Some(raw) = table.get(&field.name) else {
+            return Err(format!("缺少结构字段 {} 的初始值", field.name));
+        };
+        match field.data_type {
+            PointDataType::Boolean => {
+                if raw.as_bool().is_none() {
+                    return Err(format!("结构字段 {} 必须是 true/false", field.name));
+                }
+            }
+            PointDataType::Int32 => {
+                let number = raw
+                    .as_integer()
+                    .ok_or_else(|| format!("结构字段 {} 必须是整数", field.name))?;
+                i32::try_from(number)
+                    .map_err(|_| format!("结构字段 {} 超出 Int32 范围", field.name))?;
+            }
+            PointDataType::Int64 => {
+                if raw.as_integer().is_none() {
+                    return Err(format!("结构字段 {} 必须是整数", field.name));
+                }
+            }
+            PointDataType::Double => {
+                let number = raw
+                    .as_float()
+                    .or_else(|| raw.as_integer().map(|n| n as f64))
+                    .ok_or_else(|| format!("结构字段 {} 必须是数字", field.name))?;
+                if !number.is_finite() {
+                    return Err(format!("结构字段 {} 必须是有限数", field.name));
+                }
+            }
+            PointDataType::String => {
+                if raw.as_str().is_none() {
+                    return Err(format!("结构字段 {} 必须是字符串", field.name));
+                }
+            }
+            _ => unreachable!("结构字段类型已在定义校验中限制"),
+        }
+    }
+    for key in table.keys() {
+        if !struct_type.fields.iter().any(|field| &field.name == key) {
+            return Err(format!("未知结构字段 {key}"));
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_config(config: &AppConfig) -> Result<()> {
     if config.application.config_version != 1 {
         bail!("不支持的配置版本");
@@ -741,6 +869,8 @@ pub fn validate_points(config: &PointsConfig) -> Result<()> {
             .collect::<Vec<_>>(),
     )?;
 
+    validate_struct_types(config, &mut ids)?;
+
     // 枚举类型定义：与对象/点位/方法/视图共用节点 ID 空间。
     for enum_config in &config.enums {
         if enum_config.id.trim().is_empty() {
@@ -920,26 +1050,54 @@ pub fn validate_points(config: &PointsConfig) -> Result<()> {
             validate_modbus_address(point, modbus)?;
         }
 
-        if point.data_type == PointDataType::Enum {
-            let Some(enum_name) = point.enum_type.as_deref() else {
-                bail!("{}: data_type = \"enum\" 必须配置 enum_type", point.id);
+        if point.data_type == PointDataType::Structure {
+            let Some(struct_name) = point.struct_type.as_deref() else {
+                bail!(
+                    "{}: data_type = \"structure\" 必须配置 struct_type",
+                    point.id
+                );
             };
-            let Some(enum_config) = config.enums.iter().find(|item| item.id == enum_name) else {
-                bail!("{}: 引用了不存在的枚举类型 {enum_name}", point.id);
+            let Some(struct_type) = config
+                .struct_types
+                .iter()
+                .find(|item| item.id == struct_name)
+            else {
+                bail!("{}: 引用了不存在的结构类型 {struct_name}", point.id);
             };
-            let value = point
-                .initial_value
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("{}: 缺少 initial_value", point.id))?;
-            enum_config
-                .resolve_value(value)
+            if point.enum_type.is_some() {
+                bail!("{}: structure 点位不能配置 enum_type", point.id);
+            }
+            validate_structure_initial_value(point, struct_type)
                 .map_err(|message| anyhow::anyhow!("{}: {message}", point.id))?;
         } else {
-            if point.enum_type.is_some() {
-                bail!("{}: 只有 data_type = \"enum\" 才可配置 enum_type", point.id);
+            if point.struct_type.is_some() {
+                bail!(
+                    "{}: 只有 data_type = \"structure\" 才可配置 struct_type",
+                    point.id
+                );
             }
-            if let Err(message) = validate_initial_value(point) {
-                bail!("{}: {}", point.id, message);
+            if point.data_type == PointDataType::Enum {
+                let Some(enum_name) = point.enum_type.as_deref() else {
+                    bail!("{}: data_type = \"enum\" 必须配置 enum_type", point.id);
+                };
+                let Some(enum_config) = config.enums.iter().find(|item| item.id == enum_name)
+                else {
+                    bail!("{}: 引用了不存在的枚举类型 {enum_name}", point.id);
+                };
+                let value = point
+                    .initial_value
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("{}: 缺少 initial_value", point.id))?;
+                enum_config
+                    .resolve_value(value)
+                    .map_err(|message| anyhow::anyhow!("{}: {message}", point.id))?;
+            } else {
+                if point.enum_type.is_some() {
+                    bail!("{}: 只有 data_type = \"enum\" 才可配置 enum_type", point.id);
+                }
+                if let Err(message) = validate_initial_value(point) {
+                    bail!("{}: {}", point.id, message);
+                }
             }
         }
 
@@ -1039,6 +1197,7 @@ fn validate_views(config: &PointsConfig) -> Result<()> {
         .iter()
         .map(|item| item.id.as_str())
         .chain(config.variable_types.iter().map(|item| item.id.as_str()))
+        .chain(config.struct_types.iter().map(|item| item.id.as_str()))
         .collect();
     let mut used_ids: HashSet<&str> = object_ids
         .iter()
@@ -1237,6 +1396,7 @@ fn validate_initial_value(point: &PointConfig) -> Result<(), String> {
 
         PointDataType::Struct => unreachable!("结构体在上方已拦截"),
         PointDataType::Enum => unreachable!("枚举在 validate_points 中按枚举定义单独校验"),
+        PointDataType::Structure => unreachable!("结构体在 validate_points 中按结构类型单独校验"),
     }
 
     Ok(())
@@ -1404,6 +1564,16 @@ pub fn validate_namespaces_for_endpoint(
             )
         })
         .collect();
+    let struct_type_ns: std::collections::HashMap<&str, &str> = points
+        .struct_types
+        .iter()
+        .map(|item| {
+            (
+                item.id.as_str(),
+                item.namespace.as_deref().unwrap_or(primary),
+            )
+        })
+        .collect();
 
     let mut warn_skipped = |kind: &str, id: &str, uri: &str, reason: &str| {
         warnings.push(format!(
@@ -1485,6 +1655,17 @@ pub fn validate_namespaces_for_endpoint(
         }
     }
 
+    for item in &points.struct_types {
+        let own = struct_type_ns[item.id.as_str()];
+        if !exposed.contains(own) {
+            warn_skipped(
+                "StructType",
+                &item.id,
+                own,
+                "未在该端点 namespace_uris 中暴露",
+            );
+        }
+    }
     for object in &points.objects {
         let own = object_ns[object.id.as_str()];
         if !exposed.contains(own) {
@@ -1589,6 +1770,29 @@ pub fn validate_namespaces_for_endpoint(
             if own != enum_uri {
                 bail!(
                     "端点 {endpoint_id}: Point {} 的 namespace {own} 与枚举类型 {enum_type} 的 namespace {enum_uri} 不一致",
+                    point.id
+                );
+            }
+        }
+        if let Some(struct_type) = point.struct_type.as_deref() {
+            let Some(&struct_ns) = struct_type_ns.get(struct_type) else {
+                bail!(
+                    "端点 {endpoint_id}: Point {} 引用了不存在的结构类型 {struct_type}",
+                    point.id
+                );
+            };
+            if !exposed.contains(struct_ns) {
+                warn_skipped(
+                    "Point",
+                    &point.id,
+                    own,
+                    &format!("的结构类型 {struct_type} 的 namespace {struct_ns} 未暴露"),
+                );
+                continue;
+            }
+            if own != struct_ns {
+                bail!(
+                    "端点 {endpoint_id}: Point {} 的 namespace {own} 与结构类型 {struct_type} 的 namespace {struct_ns} 不一致",
                     point.id
                 );
             }
@@ -3026,6 +3230,106 @@ engineering_unit_id = 4408652
         let error =
             validate_points(&parse(&orphan_unit_id)).expect_err("缺 engineering_unit 应报错");
         assert!(error.to_string().contains("engineering_unit_id"), "{error}");
+    }
+
+    const STRUCTURE_POINTS: &str = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+[[struct_types]]
+id = "PidParam"
+display_name = "PID 参数"
+fields = [
+  { name = "Kp", data_type = "double" },
+  { name = "Enabled", data_type = "boolean" },
+  { name = "Name", data_type = "string" },
+]
+
+[[points]]
+id = "Pid"
+parent = "Process"
+browse_name = "Pid"
+display_name = "PID"
+data_type = "structure"
+struct_type = "PidParam"
+initial_value = { Kp = 1.0, Enabled = true, Name = "pid-1" }
+access = "read_write"
+"#;
+
+    #[test]
+    fn struct_types_and_structure_points_validate() {
+        validate_points(&parse(STRUCTURE_POINTS)).expect("合法 Structure 配置应通过校验");
+
+        let missing_type = STRUCTURE_POINTS.replace("struct_type = \"PidParam\"\n", "");
+        let error = validate_points(&parse(&missing_type)).expect_err("缺 struct_type 应报错");
+        assert!(error.to_string().contains("struct_type"), "{error}");
+
+        let unknown_type =
+            STRUCTURE_POINTS.replace("struct_type = \"PidParam\"", "struct_type = \"Nope\"");
+        let error = validate_points(&parse(&unknown_type)).expect_err("未知结构类型应报错");
+        assert!(error.to_string().contains("Nope"), "{error}");
+
+        let missing_field = STRUCTURE_POINTS.replace(
+            "initial_value = { Kp = 1.0, Enabled = true, Name = \"pid-1\" }",
+            "initial_value = { Kp = 1.0, Enabled = true }",
+        );
+        let error = validate_points(&parse(&missing_field)).expect_err("缺字段初始值应报错");
+        assert!(error.to_string().contains("Name"), "{error}");
+
+        let unknown_field = STRUCTURE_POINTS.replace(
+            "initial_value = { Kp = 1.0, Enabled = true, Name = \"pid-1\" }",
+            "initial_value = { Kp = 1.0, Enabled = true, Name = \"pid-1\", Extra = 1 }",
+        );
+        let error = validate_points(&parse(&unknown_field)).expect_err("未知字段应报错");
+        assert!(error.to_string().contains("未知结构字段"), "{error}");
+
+        let wrong_type = STRUCTURE_POINTS.replace("Kp = 1.0", "Kp = \"bad\"");
+        let error = validate_points(&parse(&wrong_type)).expect_err("字段类型不符应报错");
+        assert!(error.to_string().contains("Kp"), "{error}");
+
+        let unsupported_field = STRUCTURE_POINTS.replace(
+            "{ name = \"Name\", data_type = \"string\" }",
+            "{ name = \"Name\", data_type = \"enum\" }",
+        );
+        let error = validate_points(&parse(&unsupported_field)).expect_err("字段 enum 应报错");
+        assert!(error.to_string().contains("仅支持内置标量"), "{error}");
+
+        let collision = STRUCTURE_POINTS.replace("id = \"PidParam\"", "id = \"Pid\"");
+        let error = validate_points(&parse(&collision)).expect_err("结构类型 ID 冲突应报错");
+        assert!(error.to_string().contains("节点 ID 重复"), "{error}");
+
+        let stray_struct_type = STRUCTURE_POINTS
+            .replace("data_type = \"structure\"\nstruct_type = \"PidParam\"\ninitial_value = { Kp = 1.0, Enabled = true, Name = \"pid-1\" }", "data_type = \"int32\"\nstruct_type = \"PidParam\"\ninitial_value = 1");
+        let error = validate_points(&parse(&stray_struct_type))
+            .expect_err("非 structure 点位不应带 struct_type");
+        assert!(error.to_string().contains("struct_type"), "{error}");
+    }
+
+    #[test]
+    fn structure_type_namespace_and_method_target_are_checked() {
+        let cross = STRUCTURE_POINTS.replace(
+            "[[struct_types]]\nid = \"PidParam\"",
+            "[[struct_types]]\nid = \"PidParam\"\nnamespace = \"urn:other\"",
+        );
+        let config = parse(&cross);
+        validate_points(&config).expect("points 校验不解析默认主命名空间");
+        let error = validate_namespaces_for_endpoint(
+            &config,
+            &["urn:dtsp:opcua:lab".to_string(), "urn:other".to_string()],
+            "opcua-main",
+        )
+        .expect_err("跨命名空间引用结构类型应报错");
+        assert!(error.to_string().contains("结构类型"), "{error}");
+
+        let method_target = format!(
+            "{STRUCTURE_POINTS}\n[[methods]]\nid = \"SetPid\"\ndisplay_name = \"SetPid\"\nparent = \"Process\"\nrole = \"operator\"\ntarget = \"Pid\"\nvalue = 1\n"
+        );
+        let error = validate_points(&parse(&method_target)).expect_err("方法写结构点位应报错");
+        assert!(
+            error.to_string().contains("不支持 Methods 写结构体"),
+            "{error}"
+        );
     }
 
     fn event_points(event_extra: &str) -> String {

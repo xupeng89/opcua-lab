@@ -7,7 +7,8 @@ use anyhow::{Context, Result};
 use open62541::{AsyncClient, DataType as _, ua};
 
 use crate::client::attributes::{
-    EnumValue, read_data_type, read_enum_values, read_user_access_level, read_value_rank,
+    EnumValue, read_data_type, read_enum_values, read_struct_schema, read_user_access_level,
+    read_value_rank,
 };
 use crate::common::conversion::parse_write_variant_by_rank;
 
@@ -90,7 +91,10 @@ pub async fn prepare_typed_write(
     // 自定义枚举：接受枚举标签或定义的整数值，线上仍按 Int32 写入。
     let variant = match read_enum_values(client, &data_type).await? {
         Some(values) => parse_enum_variant(&values, input)?,
-        None => parse_write_variant_by_rank(&data_type, rank, input)?,
+        None => match read_struct_schema(client, &data_type).await? {
+            Some(schema) => crate::client::structure::encode_structure_variant(input, &schema)?,
+            None => parse_write_variant_by_rank(&data_type, rank, input)?,
+        },
     };
     let value = ua::DataValue::new(variant);
     Ok(PreparedWrite {

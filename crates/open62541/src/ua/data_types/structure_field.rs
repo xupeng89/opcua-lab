@@ -3,6 +3,30 @@ use crate::{DataType, ua};
 crate::data_type!(StructureField);
 
 impl StructureField {
+    /// Creates a scalar structure field.
+    ///
+    /// # Errors
+    ///
+    /// The strings must not contain any NUL bytes.
+    pub fn new(name: &str, data_type: &ua::NodeId, description: &str) -> crate::Result<Self> {
+        let name = ua::String::new(name)?;
+        let description = ua::LocalizedText::new("zh-CN", description)?;
+        // SAFETY: `UA_StructureField` owns its name/description/dataType; ownership moves into the
+        // wrapper which releases it again with `UA_clear()` on drop.
+        Ok(unsafe {
+            <Self as crate::DataType>::from_raw(open62541_sys::UA_StructureField {
+                name: crate::DataType::into_raw(name),
+                description: crate::DataType::into_raw(description),
+                dataType: crate::DataType::into_raw(data_type.clone()),
+                valueRank: -1,
+                arrayDimensionsSize: 0,
+                arrayDimensions: std::ptr::null_mut(),
+                maxStringLength: 0,
+                isOptional: false,
+            })
+        })
+    }
+
     #[must_use]
     pub fn name(&self) -> &ua::String {
         ua::String::raw_ref(&self.0.name)

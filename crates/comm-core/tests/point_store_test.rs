@@ -146,3 +146,44 @@ fn write_external_enforces_limits_for_integer_scalars() {
         Err(PointError::OutOfRange { .. })
     ));
 }
+
+#[test]
+fn structure_value_round_trips_and_skips_numeric_limits() {
+    let value = comm_core::PointValue::Structure(comm_core::StructureValue {
+        fields: vec![
+            comm_core::StructureField {
+                name: "Kp".into(),
+                value: comm_core::StructureFieldValue::Double(1.5),
+            },
+            comm_core::StructureField {
+                name: "Enabled".into(),
+                value: comm_core::StructureFieldValue::Boolean(true),
+            },
+            comm_core::StructureField {
+                name: "Name".into(),
+                value: comm_core::StructureFieldValue::String("pid".into()),
+            },
+        ],
+    });
+    let json = serde_json::to_string(&value).expect("序列化结构值失败");
+    let decoded: comm_core::PointValue = serde_json::from_str(&json).expect("反序列化结构值失败");
+    assert_eq!(decoded, value);
+
+    let store = PointStore::new(8);
+    store.register("Pid", value.clone()).unwrap();
+    store
+        .register_metadata(
+            "Pid".into(),
+            comm_core::PointMetadata {
+                writable: true,
+                min: Some(0.0),
+                max: Some(1.0),
+            },
+        )
+        .unwrap();
+    // 结构值不走数值 limits 比较（limits 仅约束 Double/Int32/Int64 标量）。
+    assert_eq!(
+        store.write_external("Pid", value.clone()).unwrap().value,
+        value
+    );
+}

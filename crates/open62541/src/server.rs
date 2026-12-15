@@ -464,6 +464,49 @@ pub struct Server {
     state: Arc<RunnerState>,
 }
 
+/// Scalar field kinds supported for structure values (v1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StructureScalarKind {
+    Boolean,
+    Int32,
+    Int64,
+    Double,
+    String,
+}
+
+impl StructureScalarKind {
+    fn type_index(self) -> usize {
+        match self {
+            Self::Boolean => open62541_sys::UA_TYPES_BOOLEAN as usize,
+            Self::Int32 => open62541_sys::UA_TYPES_INT32 as usize,
+            Self::Int64 => open62541_sys::UA_TYPES_INT64 as usize,
+            Self::Double => open62541_sys::UA_TYPES_DOUBLE as usize,
+            Self::String => open62541_sys::UA_TYPES_STRING as usize,
+        }
+    }
+
+    fn matches(self, value: &StructureScalar) -> bool {
+        matches!(
+            (self, value),
+            (Self::Boolean, StructureScalar::Boolean(_))
+                | (Self::Int32, StructureScalar::Int32(_))
+                | (Self::Int64, StructureScalar::Int64(_))
+                | (Self::Double, StructureScalar::Double(_))
+                | (Self::String, StructureScalar::String(_))
+        )
+    }
+}
+
+/// Scalar field value of a structure (v1).
+#[derive(Clone, Debug, PartialEq)]
+pub enum StructureScalar {
+    Boolean(bool),
+    Int32(i32),
+    Int64(i64),
+    Double(f64),
+    String(String),
+}
+
 /// Handle to a custom `UA_DataType` registered with a [`Server`].
 ///
 /// The pointer stays valid for the lifetime of the server that registered it.
@@ -471,6 +514,159 @@ pub struct Server {
 pub struct CustomDataType(*const open62541_sys::UA_DataType);
 
 impl CustomDataType {
+    /// Verifies the registered structure layout matches the expected scalar kinds and returns
+    /// the byte offsets of each field.
+    fn structure_offsets(
+        self,
+        kinds: &[StructureScalarKind],
+    ) -> Option<Vec<usize>> {
+        // SAFETY: `self.0` points to a valid UA_DataType owned by the server.
+        unsafe {
+            let data_type = &*self.0;
+            if data_type.typeKind()
+                != open62541_sys::UA_DataTypeKind::UA_DATATYPEKIND_STRUCTURE.0
+                || data_type.membersSize() as usize != kinds.len()
+            {
+                return None;
+            }
+            let mut offsets = Vec::with_capacity(kinds.len());
+            let mut offset = 0usize;
+            for (index, kind) in kinds.iter().enumerate() {
+                let member = &*data_type.members.add(index);
+                if member.isArray() != 0 || member.isOptional() != 0 {
+                    return None;
+                }
+                let expected: *const open62541_sys::UA_DataType = &raw const open62541_sys::UA_TYPES
+                    [kind.type_index()];
+                if member.memberType != expected {
+                    return None;
+                }
+                offset += member.padding() as usize;
+                offsets.push(offset);
+                offset += (*member.memberType).memSize() as usize;
+            }
+            (offset <= data_type.memSize() as usize).then_some(offsets)
+        }
+    }
+
+    /// Builds a scalar variant carrying a structure value with the given scalar fields.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the field kinds do not match the registered structure layout or a string field
+    /// contains a NUL byte.
+    pub fn structure_variant(
+        self,
+        kinds: &[StructureScalarKind],
+        values: &[StructureScalar],
+    ) -> crate::Result<ua::Variant> {
+        if kinds.len() != values.len()
+            || !kinds
+                .iter()
+                .zip(values)
+                .all(|(kind, value)| kind.matches(value))
+        {
+            return Err(crate::Error::internal("structure field mismatch"));
+        }
+        let Some(offsets) = self.structure_offsets(kinds) else {
+            return Err(crate::Error::internal("structure layout mismatch"));
+        };
+        // Pre-build all strings so no fallible step remains after allocation.
+        let mut owned_strings: Vec<Option<ua::String>> = Vec::with_capacity(values.len());
+        for value in values {
+            match value {
+                StructureScalar::String(text) => owned_strings.push(Some(ua::String::new(text)?)),
+                _ => owned_strings.push(None),
+            }
+        }
+        // SAFETY: `UA_new` allocates and initializes memory matching the registered type.
+        let ptr = unsafe { open62541_sys::UA_new(self.0) };
+        if ptr.is_null() {
+            return Err(crate::Error::internal("structure allocation failed"));
+        }
+        // SAFETY: We verified the layout above and write initialized, owned values into each
+        // member offset; `UA_Variant_setScalar` transfers ownership to the variant.
+        unsafe {
+            let base = ptr.cast::<u8>();
+            for (index, (value, offset)) in values.iter().zip(offsets.iter()).enumerate() {
+                let field = base.add(*offset);
+                match value {
+                    StructureScalar::Boolean(value) => std::ptr::write(
+                        field.cast::<open62541_sys::UA_Boolean>(),
+                        *value,
+                    ),
+                    StructureScalar::Int32(value) => {
+                        std::ptr::write(field.cast::<open62541_sys::UA_Int32>(), *value)
+                    }
+                    StructureScalar::Int64(value) => {
+                        std::ptr::write(field.cast::<open62541_sys::UA_Int64>(), *value)
+                    }
+                    StructureScalar::Double(value) => {
+                        std::ptr::write(field.cast::<open62541_sys::UA_Double>(), *value)
+                    }
+                    StructureScalar::String(_) => {
+                        let owned = owned_strings[index]
+                            .take()
+                            .expect("string value prebuilt above");
+                        std::ptr::write(
+                            field.cast::<open62541_sys::UA_String>(),
+                            crate::DataType::into_raw(owned),
+                        );
+                    }
+                }
+            }
+            let mut variant = ua::Variant::init();
+            open62541_sys::UA_Variant_setScalar(variant.as_mut_ptr(), ptr, self.0);
+            Ok(variant)
+        }
+    }
+
+    /// Reads a scalar structure variant with the expected scalar field kinds.
+    ///
+    /// Returns `None` when the variant is not typed as this structure or the layout differs.
+    #[must_use]
+    pub fn read_structure(
+        self,
+        variant: &ua::Variant,
+        kinds: &[StructureScalarKind],
+    ) -> Option<Vec<StructureScalar>> {
+        let offsets = self.structure_offsets(kinds)?;
+        // SAFETY: Only reads the variant header and structure memory after checking its type
+        // pointer and scalar layout.
+        let raw = unsafe { &*variant.as_ptr() };
+        if raw.type_ != self.0 || raw.arrayLength != 0 || raw.data.is_null() {
+            return None;
+        }
+        let base = raw.data.cast::<u8>();
+        let mut values = Vec::with_capacity(kinds.len());
+        for (kind, offset) in kinds.iter().zip(offsets) {
+            let field = unsafe { base.add(offset) };
+            let value = match kind {
+                StructureScalarKind::Boolean => StructureScalar::Boolean(unsafe {
+                    std::ptr::read(field.cast::<open62541_sys::UA_Boolean>())
+                }),
+                StructureScalarKind::Int32 => StructureScalar::Int32(unsafe {
+                    std::ptr::read(field.cast::<open62541_sys::UA_Int32>())
+                }),
+                StructureScalarKind::Int64 => StructureScalar::Int64(unsafe {
+                    std::ptr::read(field.cast::<open62541_sys::UA_Int64>())
+                }),
+                StructureScalarKind::Double => StructureScalar::Double(unsafe {
+                    std::ptr::read(field.cast::<open62541_sys::UA_Double>())
+                }),
+                StructureScalarKind::String => {
+                    // SAFETY: The layout check above guarantees a UA_String at this offset.
+                    let string = unsafe {
+                        ua::String::raw_ref(&*field.cast::<open62541_sys::UA_String>())
+                    };
+                    StructureScalar::String(string.as_str().unwrap_or_default().to_owned())
+                }
+            };
+            values.push(value);
+        }
+        Some(values)
+    }
+
     /// Creates an Int32 scalar variant typed as this custom DataType.
     ///
     /// Enumeration types are stored as 4-byte integers internally and encoded

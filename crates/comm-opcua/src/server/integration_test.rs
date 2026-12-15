@@ -2228,3 +2228,244 @@ async fn configured_types_instantiate_members_and_resolve_super_type() {
     let _ = tokio::time::timeout(Duration::from_secs(5), client.disconnect()).await;
     server.shutdown();
 }
+
+const STRUCTURE_POINTS_TOML: &str = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+[[struct_types]]
+id = "PidParam"
+display_name = "PID 参数"
+fields = [
+  { name = "Kp", data_type = "double" },
+  { name = "Ki", data_type = "double" },
+  { name = "Enabled", data_type = "boolean" },
+  { name = "Name", data_type = "string" },
+  { name = "Mode", data_type = "int32" },
+  { name = "Count", data_type = "int64" },
+]
+
+[[points]]
+id = "Pid"
+parent = "Process"
+browse_name = "Pid"
+display_name = "PID"
+data_type = "structure"
+struct_type = "PidParam"
+initial_value = { Kp = 1.0, Ki = 0.1, Enabled = true, Name = "pid-1", Mode = 2, Count = 10000000000 }
+access = "read_write"
+"#;
+
+/// 自定义 Structure DataType：整值读写（JSON 文本交互），结构点不记历史。
+#[tokio::test]
+async fn structure_point_round_trips_via_json_and_extension_object() {
+    let store = PointStore::new(32);
+    let points: PointsConfig = toml::from_str(STRUCTURE_POINTS_TOML).expect("结构点位配置解析失败");
+    apply_points_store(&store, &points).expect("初始化 PointStore 失败");
+    let initial = store.get("Pid").expect("结构点位应注册").value;
+    let PointValue::Structure(structure) = &initial else {
+        panic!("初始值应为 Structure: {initial:?}");
+    };
+    assert_eq!(
+        structure
+            .fields
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Kp", "Ki", "Enabled", "Name", "Mode", "Count"]
+    );
+
+    let server = start_server_with(&store, STRUCTURE_POINTS_TOML);
+    let client = wait_connectable(&server.endpoint()).await;
+    let ns = resolve_namespace(&client, NAMESPACE_URI)
+        .await
+        .expect("解析命名空间失败");
+
+    let pid = ua::NodeId::string(ns, "Pid");
+    assert_eq!(
+        read_data_type(&client, &pid)
+            .await
+            .expect("读取结构点位 DataType 失败"),
+        ua::NodeId::string(ns, "PidParam")
+    );
+
+    let metadata = read_point_metadata(&client, &pid)
+        .await
+        .expect("读取结构元数据失败");
+    let schema = metadata
+        .struct_schema
+        .as_ref()
+        .expect("结构点位应带 struct_schema");
+    assert_eq!(
+        schema
+            .fields
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Kp", "Ki", "Enabled", "Name", "Mode", "Count"]
+    );
+    assert_eq!(
+        schema.encoding_id,
+        Some(ua::NodeId::string(ns, "PidParam__Encoding_DefaultBinary"))
+    );
+
+    // 原始 Variant 经 metadata 格式化为 JSON。
+    let raw = client.read_value(&pid).await.expect("读取结构点位失败");
+    let json: serde_json::Value =
+        serde_json::from_str(&metadata.format_variant(raw.value().expect("结构值缺失")))
+            .expect("结构值应解码为 JSON");
+    assert_eq!(json["Kp"], serde_json::json!(1.0));
+    assert_eq!(json["Ki"], serde_json::json!(0.1));
+    assert_eq!(json["Enabled"], serde_json::json!(true));
+    assert_eq!(json["Name"], serde_json::json!("pid-1"));
+    assert_eq!(json["Mode"], serde_json::json!(2));
+    assert_eq!(json["Count"], serde_json::json!(10000000000i64));
+
+    // 带 schema 的读取与整值 JSON 写入。
+    let text = crate::client::read_typed_value_with_schema(&client, &pid, Some(schema))
+        .await
+        .expect("按 schema 读取失败");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&text).expect("读取结果应为 JSON")["Name"],
+        serde_json::json!("pid-1")
+    );
+
+    write_typed_value(
+        &client,
+        &pid,
+        r#"{"Kp":2.5,"Ki":0.2,"Enabled":false,"Name":"pid-2","Mode":7,"Count":-5}"#,
+    )
+    .await
+    .expect("JSON 写入结构点位失败");
+    let updated = store.get("Pid").expect("结构点位应仍在").value;
+    let PointValue::Structure(structure) = &updated else {
+        panic!("写入后仍应为 Structure: {updated:?}");
+    };
+    assert_eq!(
+        structure.field("Kp"),
+        Some(&comm_core::StructureFieldValue::Double(2.5))
+    );
+    assert_eq!(
+        structure.field("Name"),
+        Some(&comm_core::StructureFieldValue::String("pid-2".into()))
+    );
+    assert_eq!(
+        structure.field("Mode"),
+        Some(&comm_core::StructureFieldValue::Int32(7))
+    );
+    assert_eq!(
+        structure.field("Count"),
+        Some(&comm_core::StructureFieldValue::Int64(-5))
+    );
+
+    // 非法 JSON / 缺字段 / 未知字段 / 类型不符都应被客户端拒绝，值不变。
+    for invalid in [
+        "not-json",
+        r#"{"Kp":1.0}"#,
+        r#"{"Kp":1.0,"Ki":0.1,"Enabled":true,"Name":"x","Mode":1,"Count":1,"Extra":1}"#,
+        r#"{"Kp":"bad","Ki":0.1,"Enabled":true,"Name":"x","Mode":1,"Count":1}"#,
+    ] {
+        assert!(
+            write_typed_value(&client, &pid, invalid).await.is_err(),
+            "非法结构写入应被拒绝: {invalid}"
+        );
+    }
+    assert_eq!(
+        store.get("Pid").expect("结构点位应仍在").value,
+        updated,
+        "被拒绝的写入不应改变值"
+    );
+
+    // 结构点位 v1 不记录历史（未标记 Historizing）。
+    let historizing = client
+        .read_attribute(&pid, ua::AttributeId::HISTORIZING_T)
+        .await
+        .expect("读取 Historizing 失败");
+    assert_eq!(
+        historizing
+            .value()
+            .and_then(|variant| variant.to_scalar::<ua::Boolean>())
+            .map(|value| value.value()),
+        Some(false)
+    );
+
+    let _ = tokio::time::timeout(Duration::from_secs(5), client.disconnect()).await;
+    server.shutdown();
+}
+
+/// 结构点位订阅：带 schema 的订阅把结构值解码成 JSON 文本。
+#[tokio::test]
+async fn structure_subscription_decodes_json_updates() {
+    let store = PointStore::new(32);
+    let points: PointsConfig = toml::from_str(STRUCTURE_POINTS_TOML).expect("结构点位配置解析失败");
+    apply_points_store(&store, &points).expect("初始化 PointStore 失败");
+    let server = start_server_with(&store, STRUCTURE_POINTS_TOML);
+    let client = wait_connectable(&server.endpoint()).await;
+    let ns = resolve_namespace(&client, NAMESPACE_URI)
+        .await
+        .expect("解析命名空间失败");
+    let pid = ua::NodeId::string(ns, "Pid");
+    let schema = read_point_metadata(&client, &pid)
+        .await
+        .expect("读取元数据失败")
+        .struct_schema
+        .expect("结构点位应有 schema");
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let _subscription = crate::client::SubscriptionSession::start_with_schemas(
+                &client,
+                &[("Pid".into(), pid.clone())],
+                tx,
+                crate::client::SubscriptionOptions::default(),
+                [(("Pid".to_owned()), schema)].into_iter().collect(),
+            )
+            .await
+            .expect("结构点位订阅应建立成功");
+
+            let mut first_payload = None;
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while first_payload.is_none() {
+                    let update = rx.recv().await.expect("订阅通道关闭");
+                    if let Some(value) = update.value
+                        && let Ok(json) = serde_json::from_str::<serde_json::Value>(&value)
+                    {
+                        first_payload = Some(json);
+                    }
+                }
+            })
+            .await
+            .expect("等待结构初始值超时");
+            assert_eq!(
+                first_payload.expect("初始值")["Name"],
+                serde_json::json!("pid-1")
+            );
+
+            write_typed_value(
+                &client,
+                &pid,
+                r#"{"Kp":3.0,"Ki":0.3,"Enabled":true,"Name":"pid-3","Mode":1,"Count":3}"#,
+            )
+            .await
+            .expect("写入结构点位失败");
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let update = rx.recv().await.expect("订阅通道关闭");
+                    if let Some(value) = update.value
+                        && value.contains("pid-3")
+                    {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("等待结构订阅更新超时");
+        })
+        .await;
+
+    let _ = tokio::time::timeout(Duration::from_secs(5), client.disconnect()).await;
+    server.shutdown();
+}

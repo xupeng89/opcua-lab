@@ -44,6 +44,41 @@ impl PointKind {
     }
 }
 
+/// 配置级 Structure DataType 定义（v1 仅内置标量字段）。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StructTypeConfig {
+    pub id: String,
+    #[serde(default)]
+    pub namespace: Option<String>,
+    #[serde(default)]
+    pub browse_name: Option<String>,
+    pub display_name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    /// 父类型 NodeId 文本；缺省 Structure（`i=22`）。
+    #[serde(default)]
+    pub super_type: Option<String>,
+    pub fields: Vec<StructTypeFieldConfig>,
+}
+
+impl StructTypeConfig {
+    /// BrowseName 缺省回退 ID。
+    pub fn browse_name(&self) -> &str {
+        self.browse_name.as_deref().unwrap_or(&self.id)
+    }
+}
+
+/// Structure DataType 的字段定义；v1 仅内置标量类型。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StructTypeFieldConfig {
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    pub data_type: PointDataType,
+}
+
 /// 类型节点的成员变量声明（实例声明模板）：实例化类型时作为 Mandatory 子节点复制到实例。
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -261,6 +296,10 @@ pub struct PointsConfig {
     #[serde(default)]
     pub variable_types: Vec<VariableTypeConfig>,
 
+    /// 配置级 Structure DataType 定义（v1 仅内置标量字段，整值读写）。
+    #[serde(default)]
+    pub struct_types: Vec<StructTypeConfig>,
+
     /// 服务端历史数据；缺省开启，容量 1024，不按时间淘汰。
     #[serde(default)]
     pub history: HistoryConfig,
@@ -345,6 +384,7 @@ impl PointsConfig {
                     engineering_unit_id: field.engineering_unit_id,
                     data_type: field.data_type,
                     enum_type: field.enum_type.clone(),
+                    struct_type: None,
                     type_definition: None,
                     initial_value: Some(field.initial_value.clone()),
                     access: field.access.clone(),
@@ -449,6 +489,9 @@ pub struct PointConfig {
     /// 枚举类型 ID；仅 `data_type = "enum"` 时必填。
     #[serde(default)]
     pub enum_type: Option<String>,
+    /// 结构体类型 ID；仅 `data_type = "structure"` 时必填。
+    #[serde(default)]
+    pub struct_type: Option<String>,
     /// 变量类型：NodeId 文本（如 `i=2368`）或配置的 `[[variable_types]]` 的 `id`；
     /// 缺省按数据类型选择（Double + limits 用 AnalogItemType，其余 BaseDataVariableType）。
     #[serde(default)]
@@ -628,6 +671,8 @@ pub enum PointDataType {
     Struct,
     /// 配置级枚举：值按 Int32 存储，地址空间 DataType 指向自定义 Enumeration 节点。
     Enum,
+    /// 配置级 Structure DataType：整值读写，值存 `StructureValue`。
+    Structure,
 }
 
 impl PointDataType {

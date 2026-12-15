@@ -8,6 +8,9 @@ mod freshness;
 mod model;
 
 pub use freshness::{DataFreshness, FreshnessPolicy};
-pub use model::{PointMetadata, PointQuality, PointState, PointValue};
+pub use model::{
+    PointMetadata, PointQuality, PointState, PointValue, StructureField, StructureFieldValue,
+    StructureValue,
+};
 
 pub use crate::event::{PointEvent, RuntimeEvent};

@@ -22,6 +22,7 @@ pub use event::{PointEvent, RuntimeEvent};
 pub use identity::{ExternalIdentity, PointRegistry, RemotePointMapping};
 pub use point::{
     DataFreshness, FreshnessPolicy, PointMetadata, PointQuality, PointState, PointValue,
+    StructureField, StructureFieldValue, StructureValue,
 };
 pub mod source;
 pub mod write_back;

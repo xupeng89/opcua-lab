@@ -213,6 +213,13 @@ pub fn validate_methods(config: &PointsConfig) -> anyhow::Result<()> {
         };
         // 目标点位与方法 ns 的一致性由端点校验负责（未暴露时跳过）。
 
+        if target.data_type == PointDataType::Structure {
+            anyhow::bail!(
+                "方法 {} 的目标点位 {} 是结构类型，v1 不支持 Methods 写结构体",
+                method.id,
+                method.target
+            );
+        }
         if !matches!(
             target.data_type,
             PointDataType::Boolean
@@ -357,6 +364,7 @@ fn point_type_label(point: PointDataType) -> &'static str {
         PointDataType::Int32Array => "Int32[]",
         PointDataType::Struct => "Struct",
         PointDataType::Enum => "Enum",
+        PointDataType::Structure => "Structure",
     }
 }
 

@@ -11,12 +11,13 @@ use comm_opcua::{
     DiscoveryConfig, DiscoveryScanConfig, SERVER_STATUS_STATE_NODE_ID,
     client::{
         DEFAULT_CALL_TIMEOUT, EventOptions, EventSession, MAX_BROWSE_DEPTH, MethodCallError,
-        NamespaceScope, PointUpdate, QueuedWrite, ScanReport, SubscriptionOptions,
+        NamespaceScope, PointUpdate, QueuedWrite, ScanReport, StructSchema, SubscriptionOptions,
         SubscriptionSession, WriteFailureKind, WriteQueueOutcome, browse_objects_scoped,
         browse_tree_scoped, call_method, classify_write_error, connect_with_discovery,
         data_type_name, discover_event_sources, flush_one, prepare_typed_write,
-        read_method_arguments, read_server_metrics, read_typed_value, read_values,
-        resolve_namespaces, scan_lan, scan_target_cidr, unavailable_updates, write_prepared,
+        read_method_arguments, read_server_metrics, read_typed_value, read_typed_value_with_schema,
+        read_values_with_schemas, resolve_namespaces, scan_lan, scan_target_cidr,
+        unavailable_updates, write_prepared,
     },
     common::conversion::variant_to_string,
     reliability::{ConnectionStateMachine, ReliabilitySettings, RetryPolicy},
@@ -60,6 +61,25 @@ async fn next_server_log(
         Some(receiver) => receiver.recv().await,
         None => std::future::pending().await,
     }
+}
+
+/// 节点对应的结构 schema（来自 Browse 时读到的点位元数据）。
+fn schema_for_node(app: &App, node_id: &ua::NodeId) -> Option<StructSchema> {
+    app.entries
+        .iter()
+        .find(|entry| &entry.node_id == node_id)
+        .and_then(|entry| entry.metadata.struct_schema.clone())
+}
+
+/// 订阅目标点位对应的结构 schema 表（键为订阅点位名）。
+fn struct_schemas(app: &App, points: &[(String, ua::NodeId)]) -> HashMap<String, StructSchema> {
+    let mut schemas = HashMap::new();
+    for (name, node_id) in points {
+        if let Some(schema) = schema_for_node(app, node_id) {
+            schemas.insert(name.clone(), schema);
+        }
+    }
+    schemas
 }
 
 /// 落一条点位更新；没有值的更新只降质量并记日志。
@@ -276,8 +296,14 @@ async fn session<U: SessionUi>(
     // 分组选择在会话内保留：重连后仍按当前范围重建订阅。
     let (subscribed_points, missing) = points_for_subscription(app, &points);
     log_missing_points(app, &missing);
-    let mut subscription =
-        SubscriptionSession::start(client, &subscribed_points, tx, *subscription_options).await?;
+    let mut subscription = SubscriptionSession::start_with_schemas(
+        client,
+        &subscribed_points,
+        tx,
+        *subscription_options,
+        struct_schemas(app, &subscribed_points),
+    )
+    .await?;
     app.subscription = Some(subscription.snapshot());
     app.scope_actual = (!app.subscribe_all).then_some(subscribed_points.len());
     app.capture_scope();
@@ -357,7 +383,13 @@ async fn session<U: SessionUi>(
                 if let Some(command) = handle_key(app, key) {
                     match command {
                         Command::Read(name, id) => {
-                            match tokio::time::timeout(settings.heartbeat_timeout, read_typed_value(client, &id)).await {
+                            let schema = schema_for_node(app, &id);
+                            match tokio::time::timeout(
+                                settings.heartbeat_timeout,
+                                read_typed_value_with_schema(client, &id, schema.as_ref()),
+                            )
+                            .await
+                            {
                                 Ok(Ok(value)) => {
                                     app.values.insert(
                                         name.clone(),
@@ -374,7 +406,16 @@ async fn session<U: SessionUi>(
                         }
                         Command::ReadVisible(points) => {
                             let ids = points.iter().map(|(_, id)| id.clone()).collect::<Vec<_>>();
-                            match tokio::time::timeout(settings.heartbeat_timeout, read_values(client, &ids)).await {
+                            let schemas = ids
+                                .iter()
+                                .map(|id| schema_for_node(app, id))
+                                .collect::<Vec<_>>();
+                            match tokio::time::timeout(
+                                settings.heartbeat_timeout,
+                                read_values_with_schemas(client, &ids, &schemas),
+                            )
+                            .await
+                            {
                                 Ok(Ok(items)) => {
                                     let mut good = 0;
                                     let mut bad = 0;
@@ -413,11 +454,12 @@ async fn session<U: SessionUi>(
                             } else {
                                 subscription_options.publishing_interval = next;
                                 let (new_tx, new_rx) = mpsc::unbounded_channel::<PointUpdate>();
-                                match SubscriptionSession::start(
+                                match SubscriptionSession::start_with_schemas(
                                     client,
                                     &target,
                                     new_tx,
                                     *subscription_options,
+                                    struct_schemas(app, &target),
                                 )
                                 .await
                                 {
@@ -471,7 +513,15 @@ async fn session<U: SessionUi>(
                             let (target, missing) = points_for_subscription(app, &points);
                             log_missing_points(app, &missing);
                             let (new_tx, new_rx) = mpsc::unbounded_channel::<PointUpdate>();
-                            match SubscriptionSession::start(client, &target, new_tx, *subscription_options).await {
+                            match SubscriptionSession::start_with_schemas(
+                                client,
+                                &target,
+                                new_tx,
+                                *subscription_options,
+                                struct_schemas(app, &target),
+                            )
+                            .await
+                            {
                                 Ok(new_subscription) => {
                                     // 旧订阅 Drop 即删除监控项；随后替换事件通道。
                                     subscription = new_subscription;

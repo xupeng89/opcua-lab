@@ -248,6 +248,7 @@ pub use self::{
     server::{
         AccessControl, DataSource, DataSourceError, DataSourceReadContext, DataSourceResult,
         CustomDataType, DataSourceWriteContext, DataTypeNode, DefaultAccessControl,
+        StructureScalar, StructureScalarKind,
         DefaultAccessControlWithLoginCallback, MethodCallback, MethodCallbackContext,
         MethodCallbackError, MethodCallbackResult, MethodNode, Node, ObjectNode, Server,
         ServerBuilder, ServerRunner, VariableNode,

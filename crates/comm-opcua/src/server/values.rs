@@ -3,8 +3,8 @@
 //! 不依赖 Server 实例与回调，可独立测试。
 
 use anyhow::{Context, Result};
-use comm_config::{EnumConfig, PointConfig, PointDataType};
-use comm_core::PointValue;
+use comm_config::{EnumConfig, PointConfig, PointDataType, StructTypeConfig};
+use comm_core::{PointValue, StructureField, StructureFieldValue, StructureValue};
 use open62541::ua;
 use open62541_sys::{
     UA_NS0ID_BOOLEAN, UA_NS0ID_DOUBLE, UA_NS0ID_INT32, UA_NS0ID_INT64, UA_NS0ID_STRING,
@@ -25,7 +25,11 @@ pub(crate) fn write_limits(point: &PointConfig) -> (Option<f64>, Option<f64>) {
         .unwrap_or((None, None))
 }
 
-pub(crate) fn point_initial_value(point: &PointConfig, enums: &[EnumConfig]) -> Result<PointValue> {
+pub(crate) fn point_initial_value(
+    point: &PointConfig,
+    enums: &[EnumConfig],
+    struct_types: &[StructTypeConfig],
+) -> Result<PointValue> {
     let value = point
         .initial_value
         .as_ref()
@@ -112,6 +116,63 @@ pub(crate) fn point_initial_value(point: &PointConfig, enums: &[EnumConfig]) -> 
                 .map_err(anyhow::Error::msg)?;
             PointValue::Int32(resolved)
         }
+
+        // 结构体：TOML 表按类型定义字段顺序解析为标量字段值。
+        PointDataType::Structure => {
+            let struct_name = point
+                .struct_type
+                .as_deref()
+                .with_context(|| format!("结构点位 {} 缺少 struct_type", point.id))?;
+            let struct_type = struct_types
+                .iter()
+                .find(|item| item.id == struct_name)
+                .with_context(|| format!("找不到结构类型 {struct_name}"))?;
+            let table = value.as_table().context("Structure 初始值必须是 TOML 表")?;
+            let mut fields = Vec::with_capacity(struct_type.fields.len());
+            for field in &struct_type.fields {
+                let raw = table
+                    .get(&field.name)
+                    .with_context(|| format!("结构字段 {} 缺少初始值", field.name))?;
+                let value = match field.data_type {
+                    PointDataType::Boolean => {
+                        StructureFieldValue::Boolean(raw.as_bool().with_context(|| {
+                            format!("结构字段 {} 必须是 true/false", field.name)
+                        })?)
+                    }
+                    PointDataType::Int32 => StructureFieldValue::Int32(i32::try_from(
+                        raw.as_integer()
+                            .with_context(|| format!("结构字段 {} 必须是整数", field.name))?,
+                    )?),
+                    PointDataType::Int64 => StructureFieldValue::Int64(
+                        raw.as_integer()
+                            .with_context(|| format!("结构字段 {} 必须是整数", field.name))?,
+                    ),
+                    PointDataType::Double => {
+                        let number = raw
+                            .as_float()
+                            .or_else(|| raw.as_integer().map(|n| n as f64))
+                            .with_context(|| format!("结构字段 {} 必须是数字", field.name))?;
+                        anyhow::ensure!(
+                            number.is_finite(),
+                            "结构字段 {} 不能是 NaN/Infinity",
+                            field.name
+                        );
+                        StructureFieldValue::Double(number)
+                    }
+                    PointDataType::String => StructureFieldValue::String(
+                        raw.as_str()
+                            .with_context(|| format!("结构字段 {} 必须是字符串", field.name))?
+                            .to_owned(),
+                    ),
+                    _ => anyhow::bail!("结构字段 {} 类型不受支持", field.name),
+                };
+                fields.push(StructureField {
+                    name: field.name.clone(),
+                    value,
+                });
+            }
+            PointValue::Structure(StructureValue { fields })
+        }
     };
 
     Ok(result)
@@ -128,6 +189,8 @@ pub(crate) fn point_ua_data_type(data_type: PointDataType) -> ua::NodeId {
         PointDataType::Struct => UA_NS0ID_STRING,
         // 枚举变量在注册时会替换成自定义枚举 DataType 节点；线上编码仍为 Int32。
         PointDataType::Enum => UA_NS0ID_INT32,
+        // 仅占位；结构变量注册时会替换成自定义 Structure DataType 节点。
+        PointDataType::Structure => open62541_sys::UA_NS0ID_STRUCTURE,
     };
 
     ua::NodeId::ns0(id)
@@ -164,7 +227,7 @@ display_name = "P"
             "id = \"Trend\"\ndata_type = \"double_array\"\ninitial_value = [1.0, 2, 3.5]\naccess = \"read_only\"\n",
         );
         assert_eq!(
-            point_initial_value(&point, &[]).unwrap(),
+            point_initial_value(&point, &[], &[]).unwrap(),
             PointValue::DoubleArray(vec![1.0, 2.0, 3.5])
         );
 
@@ -172,7 +235,7 @@ display_name = "P"
             "id = \"Counts\"\ndata_type = \"int32_array\"\ninitial_value = [1, 2, -3]\naccess = \"read_only\"\n",
         );
         assert_eq!(
-            point_initial_value(&point, &[]).unwrap(),
+            point_initial_value(&point, &[], &[]).unwrap(),
             PointValue::Int32Array(vec![1, 2, -3])
         );
     }
@@ -182,14 +245,14 @@ display_name = "P"
         let point = single_point(
             "id = \"Bad\"\ndata_type = \"int32_array\"\ninitial_value = [1.5]\naccess = \"read_only\"\n",
         );
-        assert!(point_initial_value(&point, &[]).is_err());
+        assert!(point_initial_value(&point, &[], &[]).is_err());
 
         let point = single_point(
             "id = \"Empty\"\ndata_type = \"double_array\"\ninitial_value = []\naccess = \"read_only\"\n",
         );
         // 空数组在 UA 里是合法的空值，但配置层要求至少一个元素以免模型含糊。
         assert_eq!(
-            point_initial_value(&point, &[]).unwrap(),
+            point_initial_value(&point, &[], &[]).unwrap(),
             PointValue::DoubleArray(vec![])
         );
     }

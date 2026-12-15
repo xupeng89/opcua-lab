@@ -1,12 +1,30 @@
 use std::ffi::c_void;
 
-use open62541_sys::{UA_ExtensionObject_setValueCopy, UA_ExtensionObjectEncoding};
+use open62541_sys::{UA_ExtensionObjectEncoding, UA_ExtensionObject_setValueCopy};
 
 use crate::{DataType, ua};
 
 crate::data_type!(ExtensionObject);
 
 impl ExtensionObject {
+    /// Creates an extension object whose binary body is already encoded.
+    ///
+    /// `type_id` is the binary encoding node ID of the structured DataType.
+    #[must_use]
+    pub fn from_encoded(type_id: &ua::NodeId, body: &[u8]) -> Self {
+        let mut value = Self::init();
+        value.0.encoding = UA_ExtensionObjectEncoding::UA_EXTENSIONOBJECT_ENCODED_BYTESTRING;
+        // SAFETY: `encoding` selects the `encoded` union variant; writing it initializes the
+        // union storage with owned NodeId/ByteString values that `UA_clear()` will release.
+        unsafe {
+            let encoded = value.0.content.encoded.as_mut();
+            // 深拷贝：该值归 ExtensionObject 所有，会在 UA_clear 时释放。
+            encoded.typeId = crate::DataType::into_raw(type_id.clone());
+            encoded.body = crate::DataType::into_raw(ua::ByteString::new(body));
+        }
+        value
+    }
+
     /// Creates extension object from value.
     #[must_use]
     pub fn new<T: DataType>(value: &T) -> Self {

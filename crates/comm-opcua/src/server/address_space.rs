@@ -16,10 +16,11 @@ use open62541::{
 };
 use open62541_sys::{
     UA_NS0ID_ANALOGITEMTYPE, UA_NS0ID_BASEDATATYPE, UA_NS0ID_BASEDATAVARIABLETYPE,
-    UA_NS0ID_BASEOBJECTTYPE, UA_NS0ID_ENUMERATION, UA_NS0ID_ENUMVALUETYPE, UA_NS0ID_EUINFORMATION,
-    UA_NS0ID_HASCOMPONENT, UA_NS0ID_HASMODELLINGRULE, UA_NS0ID_HASPROPERTY, UA_NS0ID_HASSUBTYPE,
-    UA_NS0ID_LOCALIZEDTEXT, UA_NS0ID_MODELLINGRULE_MANDATORY, UA_NS0ID_OBJECTSFOLDER,
-    UA_NS0ID_ORGANIZES, UA_NS0ID_PROPERTYTYPE, UA_NS0ID_RANGE, UA_NS0ID_STRING, UA_NS0ID_UINT32,
+    UA_NS0ID_BASEOBJECTTYPE, UA_NS0ID_DATATYPEENCODINGTYPE, UA_NS0ID_ENUMERATION,
+    UA_NS0ID_ENUMVALUETYPE, UA_NS0ID_EUINFORMATION, UA_NS0ID_HASCOMPONENT, UA_NS0ID_HASENCODING,
+    UA_NS0ID_HASMODELLINGRULE, UA_NS0ID_HASPROPERTY, UA_NS0ID_HASSUBTYPE, UA_NS0ID_LOCALIZEDTEXT,
+    UA_NS0ID_MODELLINGRULE_MANDATORY, UA_NS0ID_OBJECTSFOLDER, UA_NS0ID_ORGANIZES,
+    UA_NS0ID_PROPERTYTYPE, UA_NS0ID_RANGE, UA_NS0ID_STRING, UA_NS0ID_STRUCTURE, UA_NS0ID_UINT32,
     UA_NS0ID_UINT64, UA_NS0ID_VIEWSFOLDER,
 };
 use std::{
@@ -31,6 +32,7 @@ use super::builder::build_server;
 use super::diagnostics::{DiagnosticsNodes, add_diagnostic_node, write_u64};
 use super::history::{self, HistoryStore};
 use super::values::point_ua_data_type;
+use crate::data_source::StructureSpec;
 
 /// 单个已配置完成、等待启动的 Server 实例。
 pub(crate) struct ServerRuntime {
@@ -576,6 +578,111 @@ pub(crate) fn configure_server(
         enum_nodes.insert(enum_config.id.clone(), (ns, node_id, custom_type));
     }
 
+    // 配置级 Structure DataType：DataType 节点 + 默认二进制编码节点 + StructureDescription 注册。
+    // 所属 namespace 未暴露时跳过（validator 已输出 warning）。
+    let mut struct_types: HashMap<String, (u16, ua::NodeId, StructureSpec)> = HashMap::new();
+    for struct_type in &points.struct_types {
+        let Some(ns) = resolve_node_namespace(
+            struct_type.namespace.as_deref(),
+            primary,
+            &opcua.namespace_uris,
+            &ns_list,
+        ) else {
+            continue;
+        };
+        let super_type = match struct_type.super_type.as_deref() {
+            Some(text) => text.parse::<ua::NodeId>().with_context(|| {
+                format!(
+                    "StructType {} 的 super_type 无法解析: {text}",
+                    struct_type.id
+                )
+            })?,
+            None => ua::NodeId::ns0(UA_NS0ID_STRUCTURE),
+        };
+        let node_id = ua::NodeId::string(ns, &struct_type.id);
+        let display_name = ua::LocalizedText::new("zh-CN", &struct_type.display_name)?;
+        let mut attributes = ua::DataTypeAttributes::default().with_display_name(&display_name);
+        if let Some(description) = struct_type.description.as_deref() {
+            attributes =
+                attributes.with_description(&ua::LocalizedText::new("zh-CN", description)?);
+        }
+        server
+            .add_data_type_node(DataTypeNode {
+                requested_new_node_id: Some(node_id.clone()),
+                parent_node_id: super_type,
+                reference_type_id: ua::NodeId::ns0(UA_NS0ID_HASSUBTYPE),
+                browse_name: ua::QualifiedName::new(ns, struct_type.browse_name()),
+                attributes,
+            })
+            .with_context(|| format!("注册结构类型 {} 失败", struct_type.id))?;
+
+        // 默认二进制编码节点：无层级父节点（与标准 NodeSet 一致），
+        // 只通过 DataType --HasEncoding--> Encoding 引用关联。
+        let encoding_id = format!("{}__Encoding_DefaultBinary", struct_type.id);
+        let encoding_node_id = ua::NodeId::string(ns, &encoding_id);
+        let encoding_display = ua::LocalizedText::new("zh-CN", "Default Binary")?;
+        server
+            .add_object_node(ObjectNode {
+                requested_new_node_id: Some(encoding_node_id.clone()),
+                parent_node_id: ua::NodeId::null(),
+                reference_type_id: ua::NodeId::null(),
+                browse_name: ua::QualifiedName::new(0, "Default Binary"),
+                type_definition: ua::NodeId::ns0(UA_NS0ID_DATATYPEENCODINGTYPE),
+                attributes: ua::ObjectAttributes::default().with_display_name(&encoding_display),
+            })
+            .with_context(|| format!("注册结构类型 {} 的编码节点失败", struct_type.id))?;
+        server
+            .add_reference(
+                &node_id,
+                &ua::NodeId::ns0(UA_NS0ID_HASENCODING),
+                &ua::ExpandedNodeId::from(encoding_node_id.clone()),
+                true,
+            )
+            .with_context(|| format!("关联结构类型 {} 的编码节点失败", struct_type.id))?;
+
+        let mut field_nodes = Vec::with_capacity(struct_type.fields.len());
+        let mut names = Vec::with_capacity(struct_type.fields.len());
+        let mut kinds = Vec::with_capacity(struct_type.fields.len());
+        for field in &struct_type.fields {
+            let kind = StructureSpec::kind_for(field.data_type).with_context(|| {
+                format!(
+                    "结构类型 {} 字段 {} 的类型不受支持",
+                    struct_type.id, field.name
+                )
+            })?;
+            let data_type_node = point_ua_data_type(field.data_type);
+            let description = field.description.as_deref().unwrap_or(&field.name);
+            field_nodes.push(
+                ua::StructureField::new(&field.name, &data_type_node, description)
+                    .with_context(|| format!("构造结构字段 {} 失败", field.name))?,
+            );
+            names.push(field.name.clone());
+            kinds.push(kind);
+        }
+        let definition = ua::StructureDefinition::new(
+            ua::Array::from_slice(&field_nodes),
+            encoding_node_id.clone(),
+            ua::NodeId::ns0(UA_NS0ID_STRUCTURE),
+        );
+        let description = ua::StructureDescription::new_structure(
+            node_id.clone(),
+            ua::QualifiedName::new(ns, struct_type.browse_name()),
+            definition,
+        );
+        server
+            .add_data_type_from_description(&ua::ExtensionObject::new(&description))
+            .with_context(|| format!("注册结构类型 {} 的自定义类型失败", struct_type.id))?;
+        let custom_type = server
+            .find_custom_data_type(&node_id)
+            .with_context(|| format!("注册后找不到结构类型 {} 的 UA_DataType", struct_type.id))?;
+        let spec = StructureSpec {
+            data_type: custom_type,
+            names,
+            kinds,
+        };
+        struct_types.insert(struct_type.id.clone(), (ns, node_id, spec));
+    }
+
     // 配置级类型定义：ObjectType / VariableType 节点挂在各自 super_type 下（HasSubtype）。
     // super_type 可引用配置内同类类型，按依赖顺序创建；所属 namespace 未暴露时跳过
     // （validator 已输出 warning），引用它的对象/点位在下面也会被跳过。
@@ -906,8 +1013,8 @@ pub(crate) fn configure_server(
             point.parent
         );
 
-        // 枚举点位的变量 DataType 指向自定义枚举节点；值仍按 Int32 编码。
-        let (data_type, enum_type) = if point.data_type == PointDataType::Enum {
+        // 枚举/结构点位的变量 DataType 指向自定义类型节点；枚举值按 Int32 编码。
+        let (data_type, enum_type, structure) = if point.data_type == PointDataType::Enum {
             let enum_name = point
                 .enum_type
                 .as_deref()
@@ -922,9 +1029,25 @@ pub(crate) fn configure_server(
                 point.id,
                 enum_name
             );
-            (enum_node_id.clone(), Some(*custom_type))
+            (enum_node_id.clone(), Some(*custom_type), None)
+        } else if point.data_type == PointDataType::Structure {
+            let struct_name = point
+                .struct_type
+                .as_deref()
+                .with_context(|| format!("结构点位 {} 缺少 struct_type", point.id))?;
+            let Some((struct_ns, struct_node_id, spec)) = struct_types.get(struct_name) else {
+                // 结构类型所在 ns 未暴露；validator 已给出 warning。
+                continue;
+            };
+            anyhow::ensure!(
+                *struct_ns == ns,
+                "Point {} 与结构类型 {} 的 namespace 不一致",
+                point.id,
+                struct_name
+            );
+            (struct_node_id.clone(), None, Some(spec.clone()))
         } else {
-            (point_ua_data_type(point.data_type), None)
+            (point_ua_data_type(point.data_type), None, None)
         };
 
         let access = match point.access {
@@ -1001,6 +1124,7 @@ pub(crate) fn configure_server(
                     write_back: write_back.cloned(),
                     history: Arc::clone(history),
                     enum_type,
+                    structure,
                 },
             )
             .with_context(|| format!("注册点位 {} 的变量节点失败", point.id))?;
@@ -1008,7 +1132,8 @@ pub(crate) fn configure_server(
         view_nodes.insert(point.id.clone(), (ns, point_node_id.clone()));
 
         // 标记 Historizing，第三方客户端才会认为该节点支持 HistoryRead。
-        if history.point_enabled(&point.id) {
+        // 结构点位 v1 不记录历史（值模型/HistoryRead 尚未支持 ExtensionObject 结构）。
+        if history.point_enabled(&point.id) && point.data_type != PointDataType::Structure {
             server
                 .write_historizing(&point_node_id, true)
                 .with_context(|| format!("设置点位 {} 的 Historizing 失败", point.id))?;

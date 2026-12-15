@@ -17,6 +17,43 @@ pub enum PointValue {
     DoubleArray(Vec<f64>),
     /// Int32 数组；对应 UA 的 ValueRank = 1 变量。
     Int32Array(Vec<i32>),
+    /// 自定义 Structure DataType 的整值（v1 仅内置标量字段）。
+    Structure(StructureValue),
+}
+
+/// 结构体字段的标量值（v1 仅内置标量类型）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+pub enum StructureFieldValue {
+    Boolean(bool),
+    Int32(i32),
+    Int64(i64),
+    Double(f64),
+    String(String),
+}
+
+/// 结构体字段（名字 + 标量值），顺序与类型定义一致。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StructureField {
+    pub name: String,
+    pub value: StructureFieldValue,
+}
+
+/// 结构体整值。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StructureValue {
+    pub fields: Vec<StructureField>,
+}
+
+impl StructureValue {
+    /// 按字段名取值；不存在返回 `None`。
+    #[must_use]
+    pub fn field(&self, name: &str) -> Option<&StructureFieldValue> {
+        self.fields
+            .iter()
+            .find(|field| field.name == name)
+            .map(|field| &field.value)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

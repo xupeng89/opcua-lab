@@ -6,6 +6,31 @@ use open62541_sys::UA_NS0ID_HASPROPERTY;
 
 use crate::common::conversion::variant_to_string;
 
+/// 结构部字段的标量类型（v1 与服务器支持范围一致）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StructFieldKind {
+    Boolean,
+    Int32,
+    Int64,
+    Double,
+    String,
+}
+
+/// 结构字段元数据（名字 + 标量类型）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StructFieldMeta {
+    pub name: String,
+    pub kind: StructFieldKind,
+}
+
+/// 自定义 Structure DataType 的字段结构（来自服务器 `DataTypeDefinition` 属性）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StructSchema {
+    pub fields: Vec<StructFieldMeta>,
+    /// 默认二进制编码节点（`HasEncoding`）；写入时作为 ExtensionObject 的 typeId。
+    pub encoding_id: Option<ua::NodeId>,
+}
+
 /// 一个枚举取值（数值 + 展示标签），来自自定义枚举 DataType 的 `EnumValues`/`EnumStrings`。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnumValue {
@@ -26,6 +51,8 @@ pub struct PointMetadata {
     pub point_kind: Option<String>,
     /// 枚举取值与标签（自定义枚举 DataType 的 `EnumValues` / `EnumStrings`）；非枚举点位为 `None`。
     pub enum_values: Option<Vec<EnumValue>>,
+    /// 结构字段定义（自定义 Structure DataType）；非结构点位为 `None`。
+    pub struct_schema: Option<StructSchema>,
     pub namespace_index: u16,
 }
 
@@ -38,6 +65,17 @@ impl PointMetadata {
             .iter()
             .find(|entry| entry.value == value)
             .map(|entry| entry.label.as_str())
+    }
+
+    /// 格式化一个读到的 Variant：结构点解码为 JSON，其余走通用文本格式。
+    #[must_use]
+    pub fn format_variant(&self, variant: &ua::Variant) -> String {
+        if let Some(schema) = &self.struct_schema
+            && let Some(json) = super::structure::decode_structure_variant(variant, schema)
+        {
+            return json;
+        }
+        variant_to_string(variant)
     }
 
     /// 把点位数值文本按枚举标签格式化，例如 `10` → `警告 (10)`；非枚举点位原样返回。
@@ -111,14 +149,77 @@ pub async fn read_point_metadata_with_data_type(
         }
     }
 
-    // 自定义枚举 DataType：读 EnumStrings 属性，供展示与写入解析使用。
+    // 自定义枚举 DataType：读 EnumValues / EnumStrings 属性，供展示与写入解析使用。
+    // 自定义 Structure DataType：读 DataTypeDefinition 属性与二进制编码节点。
     if let Some(data_type) = data_type
         && data_type.namespace_index() != 0
     {
         metadata.enum_values = read_enum_values(client, data_type).await.ok().flatten();
+        metadata.struct_schema = read_struct_schema(client, data_type).await.ok().flatten();
     }
 
     Ok(metadata)
+}
+
+/// 读取自定义 Structure DataType 的字段定义与默认二进制编码节点。
+///
+/// 非结构类型（DataTypeDefinition 不是 StructureDefinition，或字段不在支持的标量范围）
+/// 返回 `Ok(None)`；ns0 内置类型直接跳过。
+pub async fn read_struct_schema(
+    client: &AsyncClient,
+    type_node_id: &ua::NodeId,
+) -> Result<Option<StructSchema>> {
+    if type_node_id.namespace_index() == 0 {
+        return Ok(None);
+    }
+    let definition = client
+        .read_attribute(type_node_id, &ua::AttributeId::DATATYPEDEFINITION)
+        .await?;
+    let Some(variant) = definition.value() else {
+        return Ok(None);
+    };
+    let Some(definition) = variant.to_scalar::<ua::StructureDefinition>() else {
+        return Ok(None);
+    };
+    let mut fields = Vec::new();
+    for field in definition.cloned_fields() {
+        if field.value_rank() != -1 {
+            return Ok(None);
+        }
+        let data_type = field.data_type();
+        let kind = match data_type.as_ns0() {
+            Some(open62541_sys::UA_NS0ID_BOOLEAN) => StructFieldKind::Boolean,
+            Some(open62541_sys::UA_NS0ID_INT32) => StructFieldKind::Int32,
+            Some(open62541_sys::UA_NS0ID_INT64) => StructFieldKind::Int64,
+            Some(open62541_sys::UA_NS0ID_DOUBLE) => StructFieldKind::Double,
+            Some(open62541_sys::UA_NS0ID_STRING) => StructFieldKind::String,
+            _ => return Ok(None),
+        };
+        let Some(name) = field.name().as_str() else {
+            return Ok(None);
+        };
+        fields.push(StructFieldMeta {
+            name: name.to_owned(),
+            kind,
+        });
+    }
+    if fields.is_empty() {
+        return Ok(None);
+    }
+
+    // 默认二进制编码节点：DataType --HasEncoding--> Encoding。
+    let browse = ua::BrowseDescription::default()
+        .with_node_id(type_node_id)
+        .with_reference_type_id(&ua::NodeId::ns0(open62541_sys::UA_NS0ID_HASENCODING));
+    let (references, _) = client.browse(&browse).await?;
+    let encoding_id = references
+        .first()
+        .map(|reference| reference.node_id().node_id().clone());
+
+    Ok(Some(StructSchema {
+        fields,
+        encoding_id,
+    }))
 }
 
 /// 读取自定义枚举 DataType 的取值与标签。
