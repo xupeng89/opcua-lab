@@ -26,6 +26,9 @@ pub mod read;
 pub mod run;
 pub mod scan;
 mod structure;
+pub use structure::{
+    prepare_struct_field_write, read_struct_field, struct_field_display_from_json,
+};
 pub mod subscription;
 pub mod write;
 pub mod write_queue;

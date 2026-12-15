@@ -1,11 +1,19 @@
-//! 自定义 Structure DataType 的 JSON ↔ 二进制 ExtensionObject 编解码（客户端侧）。
+//! 自定义 Structure DataType 的 JSON ↔ 二进制 ExtensionObject 编解码（客户端侧），
+//! 以及按字段读写（读整值取字段；写字段走读-改-写）。
 //!
-//! v1 仅支持内置标量字段（boolean/int32/int64/double/string），字段顺序由服务器
+//! 仅支持内置标量字段（boolean/int32/int64/double/string），字段顺序由服务器
 //! `StructureDefinition` 提供；线上编码为 OPC UA 二进制（小端）。
+//!
+//! 按字段写入是**读-改-写**：OPC UA 的写服务只能整值覆盖，协议层没有字段级写或
+//! CAS，并发写同一结构点时后写会覆盖先写，调用方需自行接受这一语义。
 
-use super::attributes::{StructFieldKind, StructSchema};
-use anyhow::{Context, Result, bail};
-use open62541::ua;
+use super::attributes::{
+    StructFieldKind, StructSchema, read_data_type, read_struct_schema, read_user_access_level,
+    read_value_rank,
+};
+use super::write::PreparedWrite;
+use anyhow::{Context, Result, bail, ensure};
+use open62541::{AsyncClient, ua};
 use serde_json::{Map, Value};
 
 /// 把收到的 ExtensionObject 结构值解码成 JSON 字符串。
@@ -52,6 +60,71 @@ fn decode_scalar(bytes: &[u8], offset: &mut usize, kind: StructFieldKind) -> Opt
             let text = std::str::from_utf8(raw).ok()?;
             Some(Value::String(text.to_owned()))
         }
+    }
+}
+
+/// 把用户输入的字段文本按字段类型解析成 JSON 值。
+///
+/// boolean 接受大小写不敏感的 true/false；int32/int64 需在取值范围内；
+/// double 必须是有限数字；string 保留原文（不剥引号、不裁剪空白）。
+pub(crate) fn parse_field_input(kind: StructFieldKind, input: &str) -> Result<Value> {
+    let trimmed = input.trim();
+    match kind {
+        StructFieldKind::Boolean => match trimmed.to_ascii_lowercase().as_str() {
+            "true" => Ok(Value::Bool(true)),
+            "false" => Ok(Value::Bool(false)),
+            _ => bail!("字段值必须是 true/false，收到: {trimmed}"),
+        },
+        StructFieldKind::Int32 => {
+            let number = trimmed.parse::<i32>().context("字段值必须是 Int32 整数")?;
+            Ok(Value::from(number))
+        }
+        StructFieldKind::Int64 => {
+            let number = trimmed.parse::<i64>().context("字段值必须是 Int64 整数")?;
+            Ok(Value::from(number))
+        }
+        StructFieldKind::Double => {
+            let number = trimmed.parse::<f64>().context("字段值必须是数字")?;
+            anyhow::ensure!(number.is_finite(), "字段值不能是 NaN/Infinity");
+            Ok(Value::from(number))
+        }
+        StructFieldKind::String => Ok(Value::String(input.to_owned())),
+    }
+}
+
+/// JSON 字段值 → 输入/展示文本：字符串返回原文，其余返回 JSON 文本。
+pub(crate) fn field_text(kind: StructFieldKind, value: &Value) -> String {
+    match (kind, value) {
+        (StructFieldKind::String, Value::String(text)) => text.clone(),
+        _ => value.to_string(),
+    }
+}
+
+/// 把解码后的 JSON 文本转回字段表，供按字段读写合并使用。
+pub(crate) fn decode_struct_object(
+    variant: &ua::Variant,
+    schema: &StructSchema,
+) -> Result<Map<String, Value>> {
+    let json = decode_structure_variant(variant, schema)
+        .context("结构值无法解码（节点值不是自定义结构 ExtensionObject）")?;
+    let value: Value =
+        serde_json::from_str(&json).with_context(|| format!("结构值 JSON 解析失败: {json}"))?;
+    match value {
+        Value::Object(object) => Ok(object),
+        _ => bail!("结构值解码结果不是 JSON 对象: {json}"),
+    }
+}
+
+/// 从整值 JSON 文本里取某字段的展示文本（TUI 预填/展示用）；解析失败或缺字段返回 `None`。
+///
+/// 字符串字段返回原文（不带引号），数值/布尔返回 JSON 文本。
+pub fn struct_field_display_from_json(json: &str, field: &str) -> Option<String> {
+    let Value::Object(map) = serde_json::from_str::<Value>(json).ok()? else {
+        return None;
+    };
+    match map.get(field)? {
+        Value::String(text) => Some(text.clone()),
+        other => Some(other.to_string()),
     }
 }
 
@@ -118,11 +191,95 @@ fn encode_scalar(raw: &Value, kind: StructFieldKind, bytes: &mut Vec<u8>) -> Res
     Ok(())
 }
 
+/// 解析节点 DataType 对应的自定义结构 schema；非结构节点报错。
+async fn struct_schema_of(client: &AsyncClient, node_id: &ua::NodeId) -> Result<StructSchema> {
+    let data_type = read_data_type(client, node_id).await?;
+    read_struct_schema(client, &data_type)
+        .await?
+        .with_context(|| format!("节点 {node_id} 不是自定义结构类型（DataType={data_type}）"))
+}
+
+fn field_meta<'a>(
+    schema: &'a StructSchema,
+    field: &str,
+) -> Result<&'a super::attributes::StructFieldMeta> {
+    schema
+        .fields
+        .iter()
+        .find(|meta| meta.name == field)
+        .with_context(|| {
+            format!(
+                "未知结构字段 {field}；可选: {}",
+                schema
+                    .fields
+                    .iter()
+                    .map(|meta| meta.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        })
+}
+
+/// 按字段读：读整值并解码为 JSON，返回指定字段的展示文本。
+///
+/// 字符串字段返回原文（不带引号），数值/布尔返回文本；节点不是自定义结构或
+/// 字段不存在时报错。
+pub async fn read_struct_field(
+    client: &AsyncClient,
+    node_id: &ua::NodeId,
+    field: &str,
+) -> Result<String> {
+    let schema = struct_schema_of(client, node_id).await?;
+    let meta = field_meta(&schema, field)?;
+    let value = client.read_value(node_id).await?;
+    let variant = value.value().context("节点 Value 为空")?;
+    let object = decode_struct_object(variant, &schema)?;
+    let raw = object
+        .get(field)
+        .with_context(|| format!("结构值缺少字段 {field}"))?;
+    Ok(field_text(meta.kind, raw))
+}
+
+/// 按字段写的预检与编码：返回可直接提交（或进重连写入队列）的 [`PreparedWrite`]。
+///
+/// 读-改-写：先读当前整值解码为 JSON，只替换目标字段，其余字段原样保留，再按
+/// 服务端 schema 重新编码为整值 ExtensionObject。协议层没有 CAS，并发写同一结构
+/// 点时后写覆盖先写。
+pub async fn prepare_struct_field_write(
+    client: &AsyncClient,
+    node_id: &ua::NodeId,
+    field: &str,
+    input: &str,
+) -> Result<PreparedWrite> {
+    let access = read_user_access_level(client, node_id).await?;
+    ensure!(access & 0x02 != 0, "当前用户没有写权限");
+    let rank = read_value_rank(client, node_id).await?;
+    ensure!(rank == -1, "结构点位只支持标量写入，ValueRank={rank}");
+    let schema = struct_schema_of(client, node_id).await?;
+    let meta = field_meta(&schema, field)?;
+    let parsed = parse_field_input(meta.kind, input)
+        .with_context(|| format!("结构字段 {field} 类型不匹配"))?;
+
+    let value = client.read_value(node_id).await?;
+    let variant = value.value().context("节点 Value 为空")?;
+    let mut object = decode_struct_object(variant, &schema)?;
+    object.insert(field.to_owned(), parsed);
+    let variant = encode_structure_variant(&Value::Object(object).to_string(), &schema)
+        .with_context(|| format!("编码结构字段 {field} 失败"))?;
+    Ok(PreparedWrite {
+        node_id: node_id.clone(),
+        value: ua::DataValue::new(variant),
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{decode_structure_variant, encode_structure_variant};
+    use super::{
+        decode_structure_variant, encode_structure_variant, field_text, parse_field_input,
+    };
     use crate::client::attributes::{StructFieldKind, StructFieldMeta, StructSchema};
     use open62541::ua;
+    use serde_json::Value;
 
     fn schema() -> StructSchema {
         StructSchema {
@@ -161,6 +318,66 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&json).unwrap(),
             serde_json::from_str::<serde_json::Value>(input).unwrap()
+        );
+    }
+
+    #[test]
+    fn field_input_parses_per_kind_and_formats_display_text() {
+        assert_eq!(
+            parse_field_input(StructFieldKind::Boolean, "TRUE").unwrap(),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            parse_field_input(StructFieldKind::Boolean, " false ").unwrap(),
+            Value::Bool(false)
+        );
+        assert!(parse_field_input(StructFieldKind::Boolean, "yes").is_err());
+
+        assert_eq!(
+            parse_field_input(StructFieldKind::Int32, " -7 ").unwrap(),
+            Value::from(-7i32)
+        );
+        assert!(
+            parse_field_input(StructFieldKind::Int32, "2147483648").is_err(),
+            "超出 Int32 范围应报错"
+        );
+
+        assert_eq!(
+            parse_field_input(StructFieldKind::Int64, "10000000000").unwrap(),
+            Value::from(10000000000i64)
+        );
+        assert!(parse_field_input(StructFieldKind::Int64, "abc").is_err());
+
+        assert_eq!(
+            parse_field_input(StructFieldKind::Double, "2.5").unwrap(),
+            Value::from(2.5f64)
+        );
+        assert!(
+            parse_field_input(StructFieldKind::Double, "NaN").is_err(),
+            "NaN 应被拒绝"
+        );
+        assert!(parse_field_input(StructFieldKind::Double, "inf").is_err());
+
+        // 字符串保持原文（包括空格），展示文本不带 JSON 引号。
+        assert_eq!(
+            parse_field_input(StructFieldKind::String, " pid 1 ").unwrap(),
+            Value::String(" pid 1 ".into())
+        );
+        assert_eq!(
+            field_text(StructFieldKind::String, &Value::String("pid-1".into())),
+            "pid-1"
+        );
+        assert_eq!(
+            field_text(StructFieldKind::Double, &Value::from(1.5)),
+            "1.5"
+        );
+        assert_eq!(
+            field_text(StructFieldKind::Int64, &Value::from(12i64)),
+            "12"
+        );
+        assert_eq!(
+            field_text(StructFieldKind::Boolean, &Value::Bool(true)),
+            "true"
         );
     }
 

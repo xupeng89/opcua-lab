@@ -11,11 +11,12 @@ use comm_opcua::{
     DiscoveryConfig, DiscoveryScanConfig, SERVER_STATUS_STATE_NODE_ID,
     client::{
         DEFAULT_CALL_TIMEOUT, EventOptions, EventSession, MAX_BROWSE_DEPTH, MethodCallError,
-        NamespaceScope, PointUpdate, QueuedWrite, ScanReport, StructSchema, SubscriptionOptions,
-        SubscriptionSession, WriteFailureKind, WriteQueueOutcome, browse_objects_scoped,
-        browse_tree_scoped, call_method, classify_write_error, connect_with_discovery,
-        data_type_name, discover_event_sources, flush_one, prepare_typed_write,
-        read_method_arguments, read_server_metrics, read_typed_value, read_typed_value_with_schema,
+        NamespaceScope, PointUpdate, PreparedWrite, QueuedWrite, ScanReport, StructSchema,
+        SubscriptionOptions, SubscriptionSession, WriteFailureKind, WriteQueueOutcome,
+        browse_objects_scoped, browse_tree_scoped, call_method, classify_write_error,
+        connect_with_discovery, data_type_name, discover_event_sources, flush_one,
+        prepare_struct_field_write, prepare_typed_write, read_method_arguments,
+        read_server_metrics, read_typed_value, read_typed_value_with_schema,
         read_values_with_schemas, resolve_namespaces, scan_lan, scan_target_cidr,
         unavailable_updates, write_prepared,
     },
@@ -241,6 +242,47 @@ async fn flush_queued_write(client: &AsyncClient, app: &mut App, timeout: Durati
                 app.log(format!("Queued write waiting: {label}: {reason}"));
             }
         }
+    }
+}
+
+/// 提交已预检的写入（整值或结构字段）：成功记日志；Retryable 进重连队列；
+/// Unknown/Rejected 不重放，与整值写入同一失败分类语义。
+async fn commit_prepared_write(
+    app: &mut App,
+    client: &AsyncClient,
+    timeout: Duration,
+    prepared: PreparedWrite,
+    target: String,
+    value: String,
+) {
+    match tokio::time::timeout(timeout, write_prepared(client, &prepared)).await {
+        Ok(Ok(())) => app.log(format!("Write requested: {target} = {value}")),
+        Ok(Err(error)) => match classify_write_error(&error) {
+            WriteFailureKind::Retryable => {
+                let label = format!("{target} = {value}");
+                if app.write_queue.push(QueuedWrite {
+                    label,
+                    write: prepared,
+                }) {
+                    app.log(format!(
+                        "Write {target} queued for retry after reconnect: {error:#}"
+                    ));
+                } else {
+                    app.log(format!(
+                        "Write {target} failed and queue is full; dropped: {error:#}"
+                    ));
+                }
+            }
+            WriteFailureKind::Unknown => app.log(format!(
+                "Write {target} result unknown; not retried: {error:#}"
+            )),
+            WriteFailureKind::Rejected => {
+                app.log(format!("Write {target} rejected/failed: {error:#}"))
+            }
+        },
+        Err(_) => app.log(format!(
+            "Write {target} timed out; result may be unknown, not retried"
+        )),
     }
 }
 
@@ -667,40 +709,50 @@ async fn session<U: SessionUi>(
                             let Some(prepared) = prepared else {
                                 continue;
                             };
-                            match tokio::time::timeout(
+                            commit_prepared_write(
+                                app,
+                                client,
                                 settings.heartbeat_timeout,
-                                write_prepared(client, &prepared),
+                                prepared,
+                                name,
+                                value,
+                            )
+                            .await;
+                        }
+                        Command::WriteStructField(name, id, field, value) => {
+                            // 结构点位按字段写：预检阶段读整值并合并单字段（读-改-写）。
+                            let target = format!("{name}.{field}");
+                            let prepared = match tokio::time::timeout(
+                                settings.heartbeat_timeout,
+                                prepare_struct_field_write(client, &id, &field, &value),
                             )
                             .await
                             {
-                                Ok(Ok(())) => app.log(format!("Write requested: {name} = {value}")),
-                                Ok(Err(error)) => match classify_write_error(&error) {
-                                    WriteFailureKind::Retryable => {
-                                        let label = format!("{name} = {value}");
-                                        if app.write_queue.push(QueuedWrite {
-                                            label,
-                                            write: prepared,
-                                        }) {
-                                            app.log(format!(
-                                                "Write {name} queued for retry after reconnect: {error:#}"
-                                            ));
-                                        } else {
-                                            app.log(format!(
-                                                "Write {name} failed and queue is full; dropped: {error:#}"
-                                            ));
-                                        }
-                                    }
-                                    WriteFailureKind::Unknown => app.log(format!(
-                                        "Write {name} result unknown; not retried: {error:#}"
-                                    )),
-                                    WriteFailureKind::Rejected => app.log(format!(
-                                        "Write {name} rejected/failed: {error:#}"
-                                    )),
-                                },
-                                Err(_) => app.log(format!(
-                                    "Write {name} timed out; result may be unknown, not retried"
-                                )),
-                            }
+                                Ok(Ok(prepared)) => Some(prepared),
+                                Ok(Err(error)) => {
+                                    app.log(format!("Write {target} rejected/failed: {error:#}"));
+                                    None
+                                }
+                                Err(_) => {
+                                    app.log(format!(
+                                        "Write {target} preparation timed out; not queued"
+                                    ));
+                                    None
+                                }
+                            };
+
+                            let Some(prepared) = prepared else {
+                                continue;
+                            };
+                            commit_prepared_write(
+                                app,
+                                client,
+                                settings.heartbeat_timeout,
+                                prepared,
+                                target,
+                                value,
+                            )
+                            .await;
                         }
                         Command::BrowseRoot(root) => {
                             let label = root.label();

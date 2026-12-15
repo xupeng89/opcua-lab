@@ -960,10 +960,16 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
         vertical[event_index],
     );
     let help = match (&app.pending_write, &app.pending_call, &app.input) {
-        (Some(pending), _, _) => format!(
-            "Confirm write {} = {}?   [y] commit / other key cancel",
-            pending.name, pending.value
-        ),
+        (Some(pending), _, _) => match &pending.field {
+            Some(field) => format!(
+                "Confirm write {}.{field} = {}?   [y] commit / other key cancel",
+                pending.name, pending.value
+            ),
+            None => format!(
+                "Confirm write {} = {}?   [y] commit / other key cancel",
+                pending.name, pending.value
+            ),
+        },
         (None, Some(pending), None) => format!(
             "Confirm method {}?   [y] call / other key cancel",
             pending.name
@@ -979,6 +985,9 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
         (_, _, Some(InputMode::Write(text))) => {
             format!("Write value: {text}█   [Enter] next [Esc] cancel")
         }
+        (_, _, Some(InputMode::StructField { field, text })) => {
+            format!("Write field {field}: {text}█   [Enter] next [Esc] cancel")
+        }
         (_, _, Some(InputMode::Device(text))) => {
             format!("Add device: {text}█   [Enter] add host:port [Esc] cancel")
         }
@@ -991,6 +1000,9 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
             } else {
                 "↑↓/jk select | Tab events/logs | x clear | Esc close | q quit".into()
             }
+        }
+        (None, None, None) if app.struct_write_panel => {
+            "↑↓/jk select | Enter edit | Esc close".into()
         }
         (None, None, None) if app.batch_panel => {
             "↑↓/jk select | Space toggle | a all | n none | Enter read selected | b/Esc close"
@@ -1034,6 +1046,65 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
     if app.batch_panel {
         draw_batch_panel(frame, app);
     }
+    if app.struct_write_panel {
+        draw_struct_write_panel(frame, app);
+    }
+}
+
+/// 结构点位写入的字段选择面板：首行整值 JSON，之后各字段 + 当前值。
+fn draw_struct_write_panel(frame: &mut Frame, app: &App) {
+    let area = frame.area();
+    let width = area.width.saturating_mul(3) / 4;
+    let width = width.max(40).min(area.width);
+    let rows = app.struct_write_fields.len() + 1;
+    let height = (rows as u16 + 2)
+        .max(6)
+        .min(area.height.saturating_mul(4) / 5);
+    let popup = Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 2,
+        width,
+        height,
+    );
+    frame.render_widget(Clear, popup);
+
+    let point = app.selected_entry().map(|entry| entry.name.clone());
+    let list_height = usize::from(popup.height.saturating_sub(2));
+    let (start, end) = visible_window(rows, app.struct_write_selected, list_height);
+    let items: Vec<ListItem> = (start..end)
+        .map(|index| {
+            if index == 0 {
+                return ListItem::new("* whole value (JSON)");
+            }
+            let field = &app.struct_write_fields[index - 1];
+            let current = point
+                .as_deref()
+                .and_then(|name| app.values.get(name))
+                .and_then(|live| live.value.as_deref())
+                .and_then(|value| comm_opcua::client::struct_field_display_from_json(value, field))
+                .unwrap_or_else(|| "-".into());
+            ListItem::new(format!("{field} = {current}"))
+        })
+        .collect();
+    let mut state = ListState::default();
+    if end > start {
+        state.select(Some(app.struct_write_selected - start));
+    }
+    let title = point
+        .map(|name| format!(" Write struct · {name} "))
+        .unwrap_or_else(|| " Write struct ".into());
+    frame.render_stateful_widget(
+        List::new(items)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::Cyan))
+                    .title(title),
+            )
+            .highlight_style(Style::default().fg(Color::Black).bg(Color::Cyan)),
+        popup,
+        &mut state,
+    );
 }
 
 /// 批量读取面板：覆盖式弹窗，列出打开面板时的可读点位与勾选状态。

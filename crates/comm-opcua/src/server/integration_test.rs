@@ -7,8 +7,9 @@
 
 use crate::client::{
     EnumValue, NamespaceScope, PointMetadata, browse_objects, browse_objects_scoped,
-    connect_checked, read_data_type, read_point_metadata, read_typed_value, resolve_namespace,
-    resolve_namespaces, write_typed_value, write_values,
+    connect_checked, prepare_struct_field_write, read_data_type, read_point_metadata,
+    read_struct_field, read_typed_value, resolve_namespace, resolve_namespaces, write_prepared,
+    write_typed_value, write_values,
 };
 use crate::data_source::WriteStats;
 use crate::security::SecuritySettings;
@@ -2389,6 +2390,175 @@ async fn structure_point_round_trips_via_json_and_extension_object() {
             .map(|value| value.value()),
         Some(false)
     );
+
+    let _ = tokio::time::timeout(Duration::from_secs(5), client.disconnect()).await;
+    server.shutdown();
+}
+
+const STRUCTURE_FIELD_POINTS_TOML: &str = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+[[struct_types]]
+id = "PidParam"
+display_name = "PID 参数"
+fields = [
+  { name = "Kp", data_type = "double" },
+  { name = "Ki", data_type = "double" },
+  { name = "Enabled", data_type = "boolean" },
+  { name = "Name", data_type = "string" },
+  { name = "Mode", data_type = "int32" },
+  { name = "Count", data_type = "int64" },
+]
+
+[[points]]
+id = "Pid"
+parent = "Process"
+browse_name = "Pid"
+display_name = "PID"
+data_type = "structure"
+struct_type = "PidParam"
+initial_value = { Kp = 1.0, Ki = 0.1, Enabled = true, Name = "pid-1", Mode = 2, Count = 10000000000 }
+access = "read_write"
+
+[[points]]
+id = "PidReadOnly"
+parent = "Process"
+browse_name = "PidReadOnly"
+display_name = "PID (read-only)"
+data_type = "structure"
+struct_type = "PidParam"
+initial_value = { Kp = 1.0, Ki = 0.1, Enabled = true, Name = "ro", Mode = 2, Count = 1 }
+access = "read_only"
+
+[[points]]
+id = "Setpoint"
+parent = "Process"
+browse_name = "Setpoint"
+display_name = "Setpoint"
+data_type = "double"
+initial_value = 25.0
+access = "read_write"
+"#;
+
+/// 结构点位按字段读写：读整值取字段；写字段是读-改-写，其余字段保持不变。
+#[tokio::test]
+async fn structure_point_supports_field_level_read_and_write() {
+    let store = PointStore::new(32);
+    let points: PointsConfig =
+        toml::from_str(STRUCTURE_FIELD_POINTS_TOML).expect("结构点位配置解析失败");
+    apply_points_store(&store, &points).expect("初始化 PointStore 失败");
+    let server = start_server_with(&store, STRUCTURE_FIELD_POINTS_TOML);
+    let client = wait_connectable(&server.endpoint()).await;
+    let ns = resolve_namespace(&client, NAMESPACE_URI)
+        .await
+        .expect("解析命名空间失败");
+    let pid = ua::NodeId::string(ns, "Pid");
+    let readonly = ua::NodeId::string(ns, "PidReadOnly");
+    let scalar = ua::NodeId::string(ns, "Setpoint");
+
+    // 按字段读：字符串返回原文，数值/布尔返回文本。
+    assert_eq!(
+        read_struct_field(&client, &pid, "Name")
+            .await
+            .expect("读字段 Name 失败"),
+        "pid-1"
+    );
+    assert_eq!(read_struct_field(&client, &pid, "Kp").await.unwrap(), "1.0");
+    assert_eq!(
+        read_struct_field(&client, &pid, "Enabled").await.unwrap(),
+        "true"
+    );
+    assert_eq!(
+        read_struct_field(&client, &pid, "Count").await.unwrap(),
+        "10000000000"
+    );
+    let error = read_struct_field(&client, &pid, "Missing")
+        .await
+        .unwrap_err();
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("Missing") && message.contains("Kp"),
+        "{message}"
+    );
+
+    // 按字段写 Kp：只改 Kp，其余字段保持。
+    let prepared = prepare_struct_field_write(&client, &pid, "Kp", "2.5")
+        .await
+        .expect("准备字段写入失败");
+    write_prepared(&client, &prepared)
+        .await
+        .expect("提交字段写入失败");
+    let PointValue::Structure(structure) = store.get("Pid").expect("结构点位应仍在").value
+    else {
+        panic!("写入后应为 Structure");
+    };
+    assert_eq!(
+        structure.field("Kp"),
+        Some(&comm_core::StructureFieldValue::Double(2.5))
+    );
+    assert_eq!(
+        structure.field("Ki"),
+        Some(&comm_core::StructureFieldValue::Double(0.1)),
+        "其它字段必须保持不变"
+    );
+    assert_eq!(
+        structure.field("Name"),
+        Some(&comm_core::StructureFieldValue::String("pid-1".into()))
+    );
+    assert_eq!(read_struct_field(&client, &pid, "Kp").await.unwrap(), "2.5");
+
+    // 字符串字段保留原文（含空格）。
+    let prepared = prepare_struct_field_write(&client, &pid, "Name", " pid 2 ")
+        .await
+        .expect("准备字符串字段写入失败");
+    write_prepared(&client, &prepared).await.unwrap();
+    assert_eq!(
+        read_struct_field(&client, &pid, "Name").await.unwrap(),
+        " pid 2 "
+    );
+
+    // 布尔字段大小写不敏感。
+    let prepared = prepare_struct_field_write(&client, &pid, "Enabled", "FALSE")
+        .await
+        .unwrap();
+    write_prepared(&client, &prepared).await.unwrap();
+    assert_eq!(
+        read_struct_field(&client, &pid, "Enabled").await.unwrap(),
+        "false"
+    );
+
+    let before = store.get("Pid").expect("结构点位应仍在").value;
+
+    // 只读点位拒绝（权限校验先于读写）。
+    let error = prepare_struct_field_write(&client, &readonly, "Kp", "1.0")
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("写权限"), "{error:#}");
+
+    // 非结构节点拒绝。
+    let error = prepare_struct_field_write(&client, &scalar, "Kp", "1.0")
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("结构"), "{error:#}");
+
+    // 未知字段、类型不符都拒绝且不改值。
+    for (field, input) in [("Missing", "1.0"), ("Mode", "abc"), ("Kp", "NaN")] {
+        let error = prepare_struct_field_write(&client, &pid, field, input)
+            .await
+            .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains(field) || message.contains("字段"),
+            "{message}"
+        );
+        assert_eq!(
+            store.get("Pid").expect("结构点位应仍在").value,
+            before,
+            "被拒绝的字段写入不应改变值"
+        );
+    }
 
     let _ = tokio::time::timeout(Duration::from_secs(5), client.disconnect()).await;
     server.shutdown();

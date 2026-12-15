@@ -77,6 +77,8 @@ pub enum Command {
     /// 循环发布间隔（`p`）：按预设档位重建订阅。
     CyclePublishInterval,
     Write(String, ua::NodeId, String),
+    /// 结构点位按字段写：点位名、NodeId、字段名、值（客户端读-改-写）。
+    WriteStructField(String, ua::NodeId, String, String),
     /// 局域网探测发现：把扫描放到后台执行，结果并回 `App::devices`。
     Scan,
     /// 标准 mDNS 浏览：抓 `_opcua-tcp._tcp.local.` 服务列表。
@@ -128,12 +130,20 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
     // 写入确认：只有 y 提交，其他任意键取消。
     if let Some(pending) = app.pending_write.take() {
         if matches!(key.code, KeyCode::Char('y' | 'Y')) {
-            return Some(Command::Write(pending.name, pending.node_id, pending.value));
+            return Some(match pending.field {
+                Some(field) => {
+                    Command::WriteStructField(pending.name, pending.node_id, field, pending.value)
+                }
+                None => Command::Write(pending.name, pending.node_id, pending.value),
+            });
         }
-        app.log(format!(
-            "Write cancelled: {} = {}",
-            pending.name, pending.value
-        ));
+        app.log(match &pending.field {
+            Some(field) => format!(
+                "Write cancelled: {}.{field} = {}",
+                pending.name, pending.value
+            ),
+            None => format!("Write cancelled: {} = {}", pending.name, pending.value),
+        });
         return None;
     }
 
@@ -295,6 +305,7 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
                             name: entry.name.clone(),
                             node_id: entry.node_id.clone(),
                             value: text,
+                            field: None,
                         });
                     }
                     None => app.log("No node selected"),
@@ -309,6 +320,71 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
                 }
                 _ => app.input = Some(InputMode::Write(text)),
             },
+            InputMode::StructField { field, mut text } => match key.code {
+                KeyCode::Esc => app.log("Write cancelled"),
+                KeyCode::Enter => match app.selected_entry() {
+                    Some(entry) => {
+                        app.pending_write = Some(PendingWrite {
+                            name: entry.name.clone(),
+                            node_id: entry.node_id.clone(),
+                            value: text,
+                            field: Some(field),
+                        });
+                    }
+                    None => app.log("No node selected"),
+                },
+                KeyCode::Backspace => {
+                    text.pop();
+                    app.input = Some(InputMode::StructField { field, text });
+                }
+                KeyCode::Char(c) => {
+                    text.push(c);
+                    app.input = Some(InputMode::StructField { field, text });
+                }
+                _ => app.input = Some(InputMode::StructField { field, text }),
+            },
+        }
+        return None;
+    }
+
+    // 结构字段选择面板：模态，按键先归面板。
+    if app.struct_write_panel {
+        let rows = app.struct_write_fields.len() + 1;
+        match key.code {
+            KeyCode::Esc => {
+                app.struct_write_panel = false;
+                app.struct_write_fields.clear();
+                app.struct_write_selected = 0;
+                app.log("Write cancelled");
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                app.struct_write_selected = app.struct_write_selected.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                app.struct_write_selected = (app.struct_write_selected + 1).min(rows - 1);
+            }
+            KeyCode::Enter => {
+                let selected = app.struct_write_selected;
+                let fields = std::mem::take(&mut app.struct_write_fields);
+                app.struct_write_panel = false;
+                app.struct_write_selected = 0;
+                if selected == 0 {
+                    // 首行：保留原有整值 JSON 写入。
+                    app.input = Some(InputMode::Write(String::new()));
+                } else if let Some(field) = fields.get(selected - 1).cloned() {
+                    let entry = app.selected_entry().cloned();
+                    let text = entry
+                        .as_ref()
+                        .and_then(|entry| {
+                            let live = app.values.get(&entry.name)?;
+                            let value = live.value.as_deref()?;
+                            comm_opcua::client::struct_field_display_from_json(value, &field)
+                        })
+                        .unwrap_or_default();
+                    app.input = Some(InputMode::StructField { field, text });
+                }
+            }
+            _ => {}
         }
         return None;
     }
@@ -678,7 +754,18 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
         KeyCode::Char('w') => {
             if let Some(e) = app.selected_entry() {
                 if e.writable && app.connected {
-                    app.input = Some(InputMode::Write(String::new()));
+                    if let Some(schema) = e.metadata.struct_schema.as_ref() {
+                        // 结构点位：先选整值或某个字段，再做二次确认。
+                        app.struct_write_fields = schema
+                            .fields
+                            .iter()
+                            .map(|field| field.name.clone())
+                            .collect();
+                        app.struct_write_selected = 0;
+                        app.struct_write_panel = true;
+                    } else {
+                        app.input = Some(InputMode::Write(String::new()));
+                    }
                 } else {
                     app.log("Selected node is read-only or disconnected");
                 }
@@ -969,6 +1056,152 @@ mod tests {
             command,
             Some(Command::Write(name, _, value))
                 if name == "Temperature" && value == "42"
+        ));
+    }
+
+    fn struct_schema() -> comm_opcua::client::StructSchema {
+        use comm_opcua::client::{StructFieldKind, StructFieldMeta, StructSchema};
+        StructSchema {
+            fields: vec![
+                StructFieldMeta {
+                    name: "Kp".into(),
+                    kind: StructFieldKind::Double,
+                },
+                StructFieldMeta {
+                    name: "Name".into(),
+                    kind: StructFieldKind::String,
+                },
+            ],
+            encoding_id: Some(ua::NodeId::string(1, "PidParam__Encoding_DefaultBinary")),
+        }
+    }
+
+    fn app_with_struct_point() -> App {
+        let mut app = app_with(&[("Process.Pid", true)]);
+        app.entries[0].metadata.struct_schema = Some(struct_schema());
+        app.browse_entries = app.entries.clone();
+        app.values.insert(
+            "Process.Pid".into(),
+            crate::state::LiveValue::new(
+                Some(r#"{"Kp":1.0,"Name":"pid-1"}"#.into()),
+                comm_core::PointQuality::Good,
+            ),
+        );
+        app
+    }
+
+    #[test]
+    fn struct_point_write_opens_field_panel_and_commits_field() {
+        let mut app = app_with_struct_point();
+        assert!(handle_key(&mut app, key(KeyCode::Char('w'))).is_none());
+        assert!(app.struct_write_panel, "结构点位按 w 应先开字段面板");
+        assert_eq!(
+            app.struct_write_fields,
+            vec!["Kp".to_owned(), "Name".to_owned()]
+        );
+        assert!(app.input.is_none());
+        assert_eq!(app.struct_write_selected, 0);
+
+        // 首行是整值 JSON；下移选到 Kp。
+        handle_key(&mut app, key(KeyCode::Down));
+        assert_eq!(app.struct_write_selected, 1);
+        handle_key(&mut app, key(KeyCode::Enter));
+        assert!(!app.struct_write_panel);
+        let Some(InputMode::StructField { field, text }) = app.input.clone() else {
+            panic!("字段行应进入 StructField 输入");
+        };
+        assert_eq!(field, "Kp");
+        assert_eq!(text, "1.0", "输入框应预填当前字段值");
+
+        // 清空预填再输入 2.5。
+        for _ in 0..3 {
+            handle_key(&mut app, key(KeyCode::Backspace));
+        }
+        for c in "2.5".chars() {
+            handle_key(&mut app, key(KeyCode::Char(c)));
+        }
+        handle_key(&mut app, key(KeyCode::Enter));
+        let pending = app.pending_write.as_ref().expect("应进入二次确认");
+        assert_eq!(pending.name, "Process.Pid");
+        assert_eq!(pending.field.as_deref(), Some("Kp"));
+        assert_eq!(pending.value, "2.5");
+
+        // 非 y 取消。
+        assert!(handle_key(&mut app, key(KeyCode::Char('x'))).is_none());
+        assert!(app.pending_write.is_none());
+
+        // 重新走一遍并用 y 提交。
+        handle_key(&mut app, key(KeyCode::Char('w')));
+        handle_key(&mut app, key(KeyCode::Down));
+        handle_key(&mut app, key(KeyCode::Enter));
+        for _ in 0..3 {
+            handle_key(&mut app, key(KeyCode::Backspace));
+        }
+        for c in "2.5".chars() {
+            handle_key(&mut app, key(KeyCode::Char(c)));
+        }
+        handle_key(&mut app, key(KeyCode::Enter));
+        let command = handle_key(&mut app, key(KeyCode::Char('y')));
+        assert!(matches!(
+            command,
+            Some(Command::WriteStructField(name, _, field, value))
+                if name == "Process.Pid" && field == "Kp" && value == "2.5"
+        ));
+    }
+
+    #[test]
+    fn struct_panel_first_row_keeps_whole_value_write_and_esc_cancels() {
+        let mut app = app_with_struct_point();
+        handle_key(&mut app, key(KeyCode::Char('w')));
+        assert!(app.struct_write_panel);
+        handle_key(&mut app, key(KeyCode::Enter)); // 第 0 行：整值 JSON
+        assert!(!app.struct_write_panel);
+        assert!(matches!(
+            app.input,
+            Some(InputMode::Write(ref text)) if text.is_empty()
+        ));
+        for c in r#"{"Kp":3.0,"Name":"n"}"#.chars() {
+            handle_key(&mut app, key(KeyCode::Char(c)));
+        }
+        handle_key(&mut app, key(KeyCode::Enter));
+        let command = handle_key(&mut app, key(KeyCode::Char('y')));
+        assert!(matches!(
+            command,
+            Some(Command::Write(name, _, value))
+                if name == "Process.Pid" && value.contains(r#""Kp":3.0"#)
+        ));
+
+        // Esc 关闭面板，不写、不进输入。
+        handle_key(&mut app, key(KeyCode::Char('w')));
+        handle_key(&mut app, key(KeyCode::Down));
+        handle_key(&mut app, key(KeyCode::Esc));
+        assert!(!app.struct_write_panel);
+        assert!(app.input.is_none());
+        assert!(app.pending_write.is_none());
+    }
+
+    #[test]
+    fn struct_field_input_prefills_string_and_non_struct_write_stays_whole() {
+        let mut app = app_with_struct_point();
+        handle_key(&mut app, key(KeyCode::Char('w')));
+        handle_key(&mut app, key(KeyCode::Down));
+        handle_key(&mut app, key(KeyCode::Down));
+        handle_key(&mut app, key(KeyCode::Enter));
+        let Some(InputMode::StructField { field, text }) = app.input.clone() else {
+            panic!("字段行应进入 StructField 输入");
+        };
+        assert_eq!(field, "Name");
+        assert_eq!(text, "pid-1", "字符串字段预填原文（不带引号）");
+        handle_key(&mut app, key(KeyCode::Esc));
+        assert!(app.input.is_none());
+
+        // 非结构点位：w 仍然直接进整值输入，不开面板。
+        let mut plain = app_with(&[("Temperature", true)]);
+        handle_key(&mut plain, key(KeyCode::Char('w')));
+        assert!(!plain.struct_write_panel);
+        assert!(matches!(
+            plain.input,
+            Some(InputMode::Write(ref text)) if text.is_empty()
         ));
     }
 

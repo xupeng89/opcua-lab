@@ -150,6 +150,11 @@ impl BrowseMode {
 pub enum InputMode {
     Filter(String),
     Write(String),
+    /// 结构字段写入：字段名 + 输入文本（打开时预填当前字段值）。
+    StructField {
+        field: String,
+        text: String,
+    },
     /// 方法参数：按方法签名的顺序输入逗号分隔值。
     MethodArgs(String),
     /// 手动添加设备：输入 `host` 或 `host:port`。
@@ -221,6 +226,8 @@ pub struct PendingWrite {
     pub name: String,
     pub node_id: ua::NodeId,
     pub value: String,
+    /// `Some(字段名)` 表示结构点位按字段写（客户端读-改-写）；`None` 表示整值写。
+    pub field: Option<String>,
 }
 
 /// Events 面板里的一条 UA 事件及其本地到达时间。
@@ -377,6 +384,12 @@ pub struct App {
     /// 正在往哪个分组里勾选点位（`None` 表示未在编辑）。
     pub active_group: Option<usize>,
     /// 批量读取面板是否打开。
+    /// 结构点位写入的字段选择面板（模态）；第 0 行是整值 JSON，之后是各字段。
+    pub struct_write_panel: bool,
+    /// 字段面板选中行：0 = 整值 JSON，1..=N 对应 `struct_write_fields`。
+    pub struct_write_selected: usize,
+    /// 打开面板时记录的字段名（来自选中节点的结构 schema）。
+    pub struct_write_fields: Vec<String>,
     pub batch_panel: bool,
     /// 面板打开时当前视图可读点位的快照。
     pub batch_points: Vec<(String, ua::NodeId)>,
@@ -453,6 +466,9 @@ impl App {
             group_panel: false,
             group_selected: 0,
             active_group: None,
+            struct_write_panel: false,
+            struct_write_selected: 0,
+            struct_write_fields: Vec::new(),
             batch_panel: false,
             batch_points: Vec::new(),
             batch_selected: HashSet::new(),
