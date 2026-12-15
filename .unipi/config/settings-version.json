@@ -1,0 +1,19 @@
+{
+  "migrated_version": "3.0.0",
+  "finalized": false,
+  "appliedAt": "2026-12-14T09:03:22.188Z",
+  "log": [
+    {
+      "action": "skipped:missing",
+      "from": "/Users/xupeng/Documents/rustWorkspace/opcua-lab/.unipi/config/compactor.json"
+    },
+    {
+      "action": "skipped:missing",
+      "from": "/Users/xupeng/Documents/rustWorkspace/opcua-lab/.unipi/fusion-preset.json"
+    },
+    {
+      "action": "skipped:missing",
+      "from": "/Users/xupeng/Documents/rustWorkspace/opcua-lab/.unipi/config/background-tasks.json"
+    }
+  ]
+}
