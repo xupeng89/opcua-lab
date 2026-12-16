@@ -204,7 +204,7 @@ ASYNCUA_PYTHON=/tmp/opcua-lab-asyncua/bin/python \
 
 服务端 TUI 通过**本地 OPC UA 监控客户端**访问 Server，读写均走正常 OPC UA 路径和权限校验；不是直接调用服务端 `PointStore`。Server TUI 顶部 Connected 表示**监控连接正常**。
 
-服务端在 `urn:dtsp:opcua:lab` 命名空间下创建 `ServerDiagnostics` 对象（NodeId `server_diagnostics`），其下发布诊断变量：`server_session_count`（当前会话数）、`server_uptime_seconds`、`server_point_count`（业务点位数）、`server_simulation_updates`、`server_external_writes`、`server_write_rejects`，每秒刷新（点位数仅启动时写入）。该对象子树不参与业务点位发现和订阅，需按固定 NodeId 读取。
+服务端在 `urn:dtsp:opcua:lab` 命名空间下创建 `ServerDiagnostics` 对象（NodeId `server_diagnostics`），其下发布诊断变量：`server_session_count`（当前会话数）、`server_uptime_seconds`、`server_point_count`（业务点位数）、`server_simulation_updates`、`server_external_writes`、`server_write_rejects`、`server_method_calls`（成功执行的方法回调数）、`server_method_rejects`（被拒绝的方法回调数）、`server_event_triggers`（成功触发的事件数），每秒刷新（点位数在增量增删点位时同步刷新）。该对象子树不参与业务点位发现和订阅，需按固定 NodeId 读取。
 
 Server TUI 顶部是 `Server overview`：第一行显示实例 ID 与 endpoint，第二行是连接状态、`Sessions`、`Points` 与当前 Browse 方式，第三行是 Good/Uncertain/Bad/Stale 与最近更新时间。宽屏再追加 Uptime、Sim updates、Writes、Rejects 以及进程 CPU/RSS；终端高度不足 30 行时进入 compact，只保留前三行。`Sessions` 已扣除本 TUI 自身的监控连接，表示**其他客户端数量**；连接状态绿色表示存在外部客户端，仅有自身监控连接时为黄色。
 

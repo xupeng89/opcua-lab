@@ -570,6 +570,30 @@ pub(crate) fn configure_server(
         "WriteRejects",
         UA_NS0ID_UINT64,
     )?;
+    let method_calls = add_diagnostic_node(
+        &server,
+        main_ns,
+        &diagnostics_parent,
+        crate::METHOD_CALLS_NODE_ID,
+        "MethodCalls",
+        UA_NS0ID_UINT64,
+    )?;
+    let method_rejects = add_diagnostic_node(
+        &server,
+        main_ns,
+        &diagnostics_parent,
+        crate::METHOD_REJECTS_NODE_ID,
+        "MethodRejects",
+        UA_NS0ID_UINT64,
+    )?;
+    let event_triggers = add_diagnostic_node(
+        &server,
+        main_ns,
+        &diagnostics_parent,
+        crate::EVENT_TRIGGERS_NODE_ID,
+        "EventTriggers",
+        UA_NS0ID_UINT64,
+    )?;
 
     // 点位数在启动后不变，只写一次；其余指标由诊断线程刷新。
     server.write_value(
@@ -584,6 +608,9 @@ pub(crate) fn configure_server(
         &simulation_updates,
         &external_writes,
         &write_rejects,
+        &method_calls,
+        &method_rejects,
+        &event_triggers,
     ] {
         write_u64(&server, node, 0);
     }
@@ -1237,6 +1264,9 @@ pub(crate) fn configure_server(
             simulation_updates,
             external_writes,
             write_rejects,
+            method_calls,
+            method_rejects,
+            event_triggers,
         },
         authorization,
         event_sources,

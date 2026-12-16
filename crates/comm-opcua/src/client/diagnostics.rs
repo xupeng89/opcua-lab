@@ -6,8 +6,8 @@
 
 use super::read::read_values;
 use crate::{
-    EXTERNAL_WRITES_NODE_ID, POINT_COUNT_NODE_ID, SIMULATION_UPDATES_NODE_ID, UPTIME_NODE_ID,
-    WRITE_REJECTS_NODE_ID,
+    EVENT_TRIGGERS_NODE_ID, EXTERNAL_WRITES_NODE_ID, METHOD_CALLS_NODE_ID, METHOD_REJECTS_NODE_ID,
+    POINT_COUNT_NODE_ID, SIMULATION_UPDATES_NODE_ID, UPTIME_NODE_ID, WRITE_REJECTS_NODE_ID,
 };
 use open62541::{AsyncClient, ua};
 use std::time::Duration;
@@ -20,6 +20,9 @@ pub struct ServerMetrics {
     pub simulation_updates: u64,
     pub external_writes: u64,
     pub write_rejects: u64,
+    pub method_calls: u64,
+    pub method_rejects: u64,
+    pub event_triggers: u64,
 }
 
 /// 读取本仓库 Server 暴露的诊断指标；任一节点缺失或类型不可解析返回 `None`。
@@ -34,6 +37,9 @@ pub async fn read_server_metrics(
         SIMULATION_UPDATES_NODE_ID,
         EXTERNAL_WRITES_NODE_ID,
         WRITE_REJECTS_NODE_ID,
+        METHOD_CALLS_NODE_ID,
+        METHOD_REJECTS_NODE_ID,
+        EVENT_TRIGGERS_NODE_ID,
     ]
     .map(|id| ua::NodeId::string(ns, id));
     let values = tokio::time::timeout(timeout_duration, read_values(client, &nodes))
@@ -49,7 +55,10 @@ pub async fn read_server_metrics(
         simulation_updates,
         external_writes,
         write_rejects,
-    ] = <[u64; 5]>::try_from(values).ok()?;
+        method_calls,
+        method_rejects,
+        event_triggers,
+    ] = <[u64; 8]>::try_from(values).ok()?;
 
     Some(ServerMetrics {
         uptime_seconds,
@@ -57,6 +66,9 @@ pub async fn read_server_metrics(
         simulation_updates,
         external_writes,
         write_rejects,
+        method_calls,
+        method_rejects,
+        event_triggers,
     })
 }
 
@@ -72,5 +84,8 @@ mod tests {
         assert_eq!(metrics.simulation_updates, 0);
         assert_eq!(metrics.external_writes, 0);
         assert_eq!(metrics.write_rejects, 0);
+        assert_eq!(metrics.method_calls, 0);
+        assert_eq!(metrics.method_rejects, 0);
+        assert_eq!(metrics.event_triggers, 0);
     }
 }

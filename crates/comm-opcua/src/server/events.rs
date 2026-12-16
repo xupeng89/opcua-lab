@@ -3,6 +3,7 @@
 //! 事件源对象必须显式设置 `EventNotifier = SubscribeToEvents`；open62541-rs 的
 //! `ObjectAttributes` 没有对应 builder，这里在 `init()` 之后受控写入 POD 字段。
 
+use crate::data_source::WriteStats;
 use comm_config::{EventConfig, EventFieldValue, EventTypeConfig};
 use comm_core::{PointQuality, PointStore, PointValue};
 use open62541::{DataType as _, Server, ua};
@@ -86,6 +87,7 @@ pub(crate) fn monitor_events(
     source_names: &HashMap<String, String>,
     store: &PointStore,
     history: Option<&super::history::HistorySlot>,
+    stats: &WriteStats,
     running: &AtomicBool,
 ) {
     let mut active = vec![false; rules.len()];
@@ -182,6 +184,7 @@ pub(crate) fn monitor_events(
                     };
                     match triggered {
                         Ok(event_id) => {
+                            stats.event_triggers.fetch_add(1, Ordering::Relaxed);
                             if !recorded && let Some(slot) = history {
                                 super::history::current_store(slot).record_event(
                                     &rule.source,

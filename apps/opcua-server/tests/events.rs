@@ -7,7 +7,7 @@ use comm_opcua::{
     client::{
         EventOptions, EventSession, connect_sync, delete_event_history, discover_event_sources,
         event_history_filter, read_event_history, read_event_history_with_filter,
-        resolve_namespace, write_typed_value,
+        read_server_metrics, resolve_namespace, write_typed_value,
     },
     security::SecuritySettings,
 };
@@ -181,6 +181,15 @@ async fn custom_event_type_is_created_and_fields_selected() -> Result<()> {
         event.summary().contains("Point=Temperature"),
         "{}",
         event.summary()
+    );
+
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let metrics = read_server_metrics(&client, ns, Duration::from_secs(3))
+        .await
+        .context("读取事件指标失败")?;
+    assert!(
+        metrics.event_triggers >= 1,
+        "自定义事件触发计数应增加: {metrics:?}"
     );
 
     disconnect(client).await;

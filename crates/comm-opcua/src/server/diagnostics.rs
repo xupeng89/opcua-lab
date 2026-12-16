@@ -16,6 +16,9 @@ pub(crate) struct DiagnosticsNodes {
     pub(crate) simulation_updates: ua::NodeId,
     pub(crate) external_writes: ua::NodeId,
     pub(crate) write_rejects: ua::NodeId,
+    pub(crate) method_calls: ua::NodeId,
+    pub(crate) method_rejects: ua::NodeId,
+    pub(crate) event_triggers: ua::NodeId,
 }
 pub(crate) fn write_u64(server: &Server, node: &ua::NodeId, value: u64) {
     if let Err(err) = server.write_value(node, &ua::Variant::scalar(ua::UInt64::new(value))) {

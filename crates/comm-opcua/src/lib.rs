@@ -62,3 +62,9 @@ pub const EXTERNAL_WRITES_NODE_ID: &str = "server_external_writes";
 
 /// 外部写入被拒绝次数（UInt64，权限/范围/类型等错误）。
 pub const WRITE_REJECTS_NODE_ID: &str = "server_write_rejects";
+/// 成功执行的方法回调总数（跨连接累计）。
+pub const METHOD_CALLS_NODE_ID: &str = "server_method_calls";
+/// 被拒绝的方法回调总数（参数错误、权限/可写性/limits 校验失败等）。
+pub const METHOD_REJECTS_NODE_ID: &str = "server_method_rejects";
+/// 服务端成功触发的 OPC UA 事件总数。
+pub const EVENT_TRIGGERS_NODE_ID: &str = "server_event_triggers";

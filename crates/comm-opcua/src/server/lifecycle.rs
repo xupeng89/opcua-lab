@@ -92,6 +92,7 @@ fn run_generation(
             None
         } else {
             let store = context.point_store.clone();
+            let event_stats = Arc::clone(context.write_stats);
             let running = Arc::clone(&event_running);
             Some(scope.spawn(move || {
                 monitor_events(
@@ -101,6 +102,7 @@ fn run_generation(
                     &event_source_names,
                     &store,
                     event_history.as_ref(),
+                    &event_stats,
                     &running,
                 );
             }))
@@ -172,6 +174,21 @@ fn run_generation(
                         &stats_server,
                         &diagnostics.write_rejects,
                         stats_write_stats.rejected.load(Ordering::Relaxed),
+                    );
+                    write_u64(
+                        &stats_server,
+                        &diagnostics.method_calls,
+                        stats_write_stats.method_accepted.load(Ordering::Relaxed),
+                    );
+                    write_u64(
+                        &stats_server,
+                        &diagnostics.method_rejects,
+                        stats_write_stats.method_rejected.load(Ordering::Relaxed),
+                    );
+                    write_u64(
+                        &stats_server,
+                        &diagnostics.event_triggers,
+                        stats_write_stats.event_triggers.load(Ordering::Relaxed),
                     );
                 }
             }));

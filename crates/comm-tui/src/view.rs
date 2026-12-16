@@ -202,12 +202,15 @@ fn process_line(app: &App) -> Option<String> {
 
 fn server_metrics_line(metrics: &ServerMetrics) -> String {
     format!(
-        "Server  |  Uptime {}s  |  Points {}  |  Sim updates {}  |  Writes {}  |  Rejects {}",
+        "Server  |  Uptime {}s  |  Points {}  |  Sim updates {}  |  Writes {}  |  Rejects {}  |  Methods {}  |  Method rejects {}  |  Events {}",
         metrics.uptime_seconds,
         metrics.points,
         metrics.simulation_updates,
         metrics.external_writes,
-        metrics.write_rejects
+        metrics.write_rejects,
+        metrics.method_calls,
+        metrics.method_rejects,
+        metrics.event_triggers
     )
 }
 
@@ -1441,6 +1444,9 @@ mod tests {
             simulation_updates: 345,
             external_writes: 7,
             write_rejects: 2,
+            method_calls: 3,
+            method_rejects: 1,
+            event_triggers: 4,
         });
         app.process_cpu = Some(1.5);
 
@@ -1463,6 +1469,9 @@ mod tests {
             simulation_updates: 345,
             external_writes: 7,
             write_rejects: 2,
+            method_calls: 3,
+            method_rejects: 1,
+            event_triggers: 4,
         };
         let line = server_metrics_line(&metrics);
 
@@ -1471,6 +1480,9 @@ mod tests {
         assert!(line.contains("Sim updates 345"));
         assert!(line.contains("Writes 7"));
         assert!(line.contains("Rejects 2"));
+        assert!(line.contains("Methods 3"));
+        assert!(line.contains("Method rejects 1"));
+        assert!(line.contains("Events 4"));
     }
 
     #[test]
@@ -1905,6 +1917,9 @@ mod tests {
             simulation_updates: 345,
             external_writes: 7,
             write_rejects: 2,
+            method_calls: 3,
+            method_rejects: 1,
+            event_triggers: 4,
         });
         app.process_cpu = Some(1.5);
         app.process_rss = Some(64 * 1024 * 1024);

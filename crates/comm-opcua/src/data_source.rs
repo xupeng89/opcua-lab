@@ -14,11 +14,15 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
-/// 外部写入计数，由同一进程内所有 Server 实例共享（它们也共享 PointStore）。
+/// 运行计数（外部写入、方法执行与事件触发），由同一进程内所有 Server 实例共享
+/// （它们也共享 PointStore）。
 #[derive(Default)]
 pub struct WriteStats {
     pub accepted: AtomicU64,
     pub rejected: AtomicU64,
+    pub method_accepted: AtomicU64,
+    pub method_rejected: AtomicU64,
+    pub event_triggers: AtomicU64,
 }
 
 /// 结构类型在服务端侧的编码规格：已注册的自定义类型 + 字段顺序与标量类型。

@@ -4,8 +4,8 @@ mod common;
 
 use anyhow::{Context, Result, ensure};
 use comm_opcua::{
-    EXTERNAL_WRITES_NODE_ID, POINT_COUNT_NODE_ID, SIMULATION_UPDATES_NODE_ID, UPTIME_NODE_ID,
-    WRITE_REJECTS_NODE_ID,
+    EVENT_TRIGGERS_NODE_ID, EXTERNAL_WRITES_NODE_ID, METHOD_CALLS_NODE_ID, METHOD_REJECTS_NODE_ID,
+    POINT_COUNT_NODE_ID, SIMULATION_UPDATES_NODE_ID, UPTIME_NODE_ID, WRITE_REJECTS_NODE_ID,
     client::{
         browse_objects, read_server_metrics, read_typed_value, resolve_namespace, write_typed_value,
     },
@@ -108,6 +108,18 @@ async fn diagnostics_expose_internal_metrics_without_polluting_points() -> Resul
     ensure!(metrics.simulation_updates > 0, "仿真更新数应大于 0");
     ensure!(metrics.external_writes >= 1, "外部写入数应至少 1");
     ensure!(metrics.write_rejects >= 1, "写入拒绝数应至少 1");
+    // 新增的方法/事件指标节点在诊断对象下可读（本测试配置未启用法/事件，初值为 0）。
+    for id in [
+        METHOD_CALLS_NODE_ID,
+        METHOD_REJECTS_NODE_ID,
+        EVENT_TRIGGERS_NODE_ID,
+    ] {
+        let node = ua::NodeId::string(ns, id);
+        ensure!(
+            read_u64(&client, &node).await? == 0,
+            "新指标 {id} 初值应为 0"
+        );
+    }
 
     let _ = server.kill();
     Ok(())

@@ -512,6 +512,19 @@ async fn methods_enforce_target_limits() -> Result<()> {
         Some(50.0)
     );
 
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let metrics = comm_opcua::client::read_server_metrics(&client, ns, CALL_TIMEOUT)
+        .await
+        .context("读取方法指标失败")?;
+    assert!(
+        metrics.method_calls >= 1,
+        "成功方法调用计数应增加: {metrics:?}"
+    );
+    assert!(
+        metrics.method_rejects >= 1,
+        "被拒绝的方法调用计数应增加: {metrics:?}"
+    );
+
     Ok(())
 }
 

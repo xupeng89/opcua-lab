@@ -109,7 +109,7 @@
 
 ### 9. 诊断指标读取聚合
 
-五项内部指标（uptime / 点位数量 / 仿真更新 / 外部写入 / 写入拒绝）的 NodeId、批量读取与类型解析统一收口到 `client/diagnostics.rs`。TUI 不再维护第二套字段定义与解析逻辑；`metrics.rs` 端到端测试额外用 `read_server_metrics` 校验五项口径。审计日志仍是独立文本输出，未并入指标快照。
+八项内部指标（uptime / 点位数量 / 仿真更新 / 外部写入 / 写入拒绝 / 方法调用 / 方法拒绝 / 事件触发）的 NodeId、批量读取与类型解析统一收口到 `client/diagnostics.rs`。TUI 不再维护第二套字段定义与解析逻辑；`metrics.rs` 端到端测试额外用 `read_server_metrics` 校验这些指标口径，方法与事件计数分别在 `methods.rs`、`events.rs` 集成测试中验证递增。审计日志仍是独立文本输出，未并入指标快照。
 
 ## 三、剩余缺口
 

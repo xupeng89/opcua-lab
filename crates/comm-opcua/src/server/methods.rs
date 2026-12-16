@@ -505,6 +505,9 @@ impl MethodCallback for PointWriteMethod {
 
 impl PointWriteMethod {
     fn accept(&self, access: Option<&MethodAccessContext>, args: &str) {
+        self.write_stats
+            .method_accepted
+            .fetch_add(1, Ordering::Relaxed);
         log_audit(access, &self.method_id, args, "accepted", "-");
     }
 
@@ -515,6 +518,9 @@ impl PointWriteMethod {
         status: ua::StatusCode,
         reason: &str,
     ) -> Result<(), MethodCallbackError> {
+        self.write_stats
+            .method_rejected
+            .fetch_add(1, Ordering::Relaxed);
         log_audit(
             access,
             &self.method_id,
