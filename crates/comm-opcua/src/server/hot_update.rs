@@ -496,9 +496,6 @@ fn ensure_compatible_point(old: &PointConfig, next: &PointConfig) -> Result<()> 
     if old.data_type != next.data_type {
         bail!("点位 {} 数据类型变化需要重启进程", next.id);
     }
-    if old.access != next.access {
-        bail!("点位 {} 访问级别变化需整代重建", next.id);
-    }
     if old.browse_name != next.browse_name {
         bail!("点位 {} BrowseName 变化需整代重建", next.id);
     }
@@ -785,6 +782,16 @@ parent = "Other""#,
         let delta = classify_points_delta(&current, &parse(&roles)).expect("点位角色变化应可增量");
         assert_eq!(delta.updated.len(), 1);
 
+        let readonly = BASE.replace(
+            r#"initial_value = 1.2
+access = "read_write""#,
+            r#"initial_value = 1.2
+access = "read_only""#,
+        );
+        let delta =
+            classify_points_delta(&current, &parse(&readonly)).expect("点位 access 变化应可增量");
+        assert_eq!(delta.updated.len(), 1);
+
         let no_limits = current.clone();
         let text = BASE.replace("limits = { min = 0.0, max = 100.0 }\n", "");
         let delta =
@@ -796,15 +803,6 @@ parent = "Other""#,
     fn rejects_incompatible_existing_point_changes() {
         let current = parse(BASE);
         let cases: Vec<(&str, String)> = vec![
-            (
-                "access",
-                BASE.replace(
-                    r#"initial_value = 1.2
-access = "read_write""#,
-                    r#"initial_value = 1.2
-access = "read_only""#,
-                ),
-            ),
             (
                 "browse_name",
                 BASE.replace(

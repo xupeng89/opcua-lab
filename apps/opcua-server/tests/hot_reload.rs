@@ -771,7 +771,7 @@ async fn incremental_reload_keeps_subscription_and_applies_add_remove_metadata_i
     // 去掉 Temperature 的 limits：EURange 属性移除、默认类型切回 BaseDataVariableType，订阅保持。
     let without_limits = POINTS_UPDATED.replace("limits = { min = -10.0, max = 120.0 }\n", "");
     assert!(!without_limits.contains("limits ="), "测试配置替换失败");
-    std::fs::write(&points_file, without_limits)?;
+    std::fs::write(&points_file, &without_limits)?;
     let applied = wait_for_line(
         &mut logs,
         "[ConfigReload]",
@@ -810,6 +810,63 @@ async fn incremental_reload_keeps_subscription_and_applies_add_remove_metadata_i
     .context("等待订阅通知超时")?;
     assert!(received, "limits 变更后原订阅应继续收到 Temperature 更新");
 
+    // 再改 Pressure 的 access：read_only → read_write，在线生效且无重建。
+    let writable_pressure = without_limits.replace(
+        r#"id = "Pressure"
+parent = "Process"
+browse_name = "Pressure"
+display_name = "Pressure"
+data_type = "double"
+initial_value = 30.5
+access = "read_only""#,
+        r#"id = "Pressure"
+parent = "Process"
+browse_name = "Pressure"
+display_name = "Pressure"
+data_type = "double"
+initial_value = 30.5
+access = "read_write""#,
+    );
+    assert!(
+        writable_pressure.contains("access = \"read_write\""),
+        "测试配置替换失败"
+    );
+    std::fs::write(&points_file, writable_pressure)?;
+    let applied = wait_for_line(
+        &mut logs,
+        "[ConfigReload]",
+        "点位配置已增量应用（+0 -0 ~1）",
+    )
+    .await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+    assert!(
+        write_typed_value(&client, &pressure, "31.5").await.is_ok(),
+        "access 在线改为 read_write 后应可写"
+    );
+    assert_eq!(read_typed_value(&client, &pressure).await?, "31.500");
+    let access_level = client
+        .read_attribute(&pressure, ua::AttributeId::ACCESSLEVEL_T)
+        .await?;
+    assert_eq!(
+        access_level
+            .value()
+            .and_then(|variant| variant.to_scalar::<ua::Byte>())
+            .map(|value| value.value()),
+        Some(3),
+        "AccessLevel 属性应在线更新为读+写"
+    );
+    let user_access_level = client
+        .read_attribute(&pressure, ua::AttributeId::USERACCESSLEVEL_T)
+        .await?;
+    assert_eq!(
+        user_access_level
+            .value()
+            .and_then(|variant| variant.to_scalar::<ua::Byte>())
+            .map(|value| value.value()),
+        Some(3),
+        "UserAccessLevel 属性应同步更新为读+写"
+    );
+
     drop(subscription);
     let _ = client.disconnect().await;
     let _ = server.kill();
@@ -831,36 +888,28 @@ async fn incompatible_point_change_falls_back_to_full_rebuild() -> Result<()> {
     assert_eq!(read_typed_value(&client, &valve).await?, "50.000");
     let _ = client.disconnect().await;
 
-    // access 变化不能增量（数据源回调里的 writable 是构建期固化的），应回退整代重建。
+    // browse_name 变化会改变浏览约束，不能增量，应回退整代重建。
     let updated = POINTS_INITIAL.replace(
         r#"id = "Valve"
 parent = "Process"
-browse_name = "Valve"
-display_name = "Valve"
-data_type = "double"
-initial_value = 50.0
-access = "read_write""#,
+browse_name = "Valve""#,
         r#"id = "Valve"
 parent = "Process"
-browse_name = "Valve"
-display_name = "Valve"
-data_type = "double"
-initial_value = 50.0
-access = "read_only""#,
+browse_name = "Valve2""#,
     );
-    assert!(updated.contains("read_only"), "测试配置替换失败");
+    assert!(updated.contains("Valve2"), "测试配置替换失败");
     std::fs::write(&points_file, &updated)?;
 
     let fallback = wait_for_line(&mut logs, "[ConfigReload]", "增量不适用，回退整代重建").await?;
-    assert!(fallback.contains("访问级别"), "{fallback}");
+    assert!(fallback.contains("BrowseName"), "{fallback}");
     let restarted = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已重载").await?;
     assert!(restarted.contains("Server 已重启"), "{restarted}");
 
     let client = wait_connectable(&endpoint).await?;
     assert_eq!(read_typed_value(&client, &valve).await?, "50.000");
     assert!(
-        write_typed_value(&client, &valve, "1.0").await.is_err(),
-        "回退重建后 Valve 应已变为只读"
+        write_typed_value(&client, &valve, "1.0").await.is_ok(),
+        "回退重建后 Valve 仍应可写"
     );
     let _ = client.disconnect().await;
     let _ = server.kill();

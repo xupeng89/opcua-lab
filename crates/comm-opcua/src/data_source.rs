@@ -152,7 +152,6 @@ pub struct PointDataSource {
     pub point_id: String,
     pub node_id: ua::NodeId,
     pub store: PointStore,
-    pub writable: bool,
     pub write_stats: Arc<WriteStats>,
     /// 非空时，成功写入会在落库后进入回写队列，由现场设备侧下发。
     pub write_back: Option<WriteBackQueue>,
@@ -419,10 +418,6 @@ impl PointDataSource {
         ctx: &mut DataSourceWriteContext,
         parsed_value: &mut Option<String>,
     ) -> DataSourceResult {
-        if !self.writable {
-            return Err(Self::error(ua::StatusCode::BADNOTWRITABLE));
-        }
-
         let current = self
             .store
             .get(&self.point_id)

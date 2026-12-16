@@ -1658,7 +1658,6 @@ pub(crate) fn register_point_node(
                 point_id: point.id.clone(),
                 node_id: point_node_id.clone(),
                 store: point_store.clone(),
-                writable: matches!(point.access, PointAccess::ReadWrite),
                 write_stats: write_stats.clone(),
                 write_back: write_back.cloned(),
                 history: Arc::clone(history),
@@ -1941,6 +1940,18 @@ pub(crate) fn update_point_metadata(
         if let Some(limits) = &after.limits {
             add_range_property(server, ns, &node_id, &after.id, limits)?;
         }
+    }
+
+    if before.access != after.access {
+        let access = match after.access {
+            PointAccess::ReadOnly => ua::AccessLevelType::NONE.with_current_read(true),
+            PointAccess::ReadWrite => ua::AccessLevelType::NONE
+                .with_current_read(true)
+                .with_current_write(true),
+        };
+        server
+            .write_access_level(&node_id, &access)
+            .with_context(|| format!("更新点位 {} 的 AccessLevel 失败", after.id))?;
     }
 
     if before.history != after.history {

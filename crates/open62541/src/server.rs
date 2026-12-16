@@ -24,7 +24,7 @@ use open62541_sys::{
     UA_NodeId_clear, UA_NodeId_copy, UA_Server_getNamespaceByIndex, UA_Server_getNamespaceByName,
     UA_Server_getStatistics,
     UA_Server_read, UA_Server_readObjectProperty, UA_Server_run_iterate, UA_Server_run_shutdown,
-    UA_Server_writeDisplayName, UA_Server_writeHistorizing,
+    UA_Server_writeAccessLevel, UA_Server_writeDisplayName, UA_Server_writeHistorizing,
     UA_Server_run_startup, UA_Server_runUntilInterrupt, UA_Server_translateBrowsePathToNodeIds,
     UA_Server_writeDataValue, UA_Server_writeObjectProperty, UA_Server_writeValue, UA_ServerConfig,
     UA_Server_addRepeatedCallback, UA_Server_removeCallback,
@@ -759,6 +759,39 @@ impl Server {
             )
         });
         // SAFETY: `UA_Server_writeHistorizing` does not take ownership of the node ID.
+        unsafe {
+            UA_NodeId_clear(&mut raw_node_id);
+        }
+
+        Error::verify_good(&status_code)
+    }
+
+    /// Writes the `AccessLevel` attribute of a variable node.
+    ///
+    /// # Errors
+    ///
+    /// This fails when the node does not exist or its access level cannot be written.
+    pub fn write_access_level(&self, node_id: &ua::NodeId, access: &ua::AccessLevelType) -> Result<()> {
+        let mut raw_node_id = node_id.clone().into_raw();
+        let mut call_node_id = open62541_sys::UA_NodeId::default();
+        // SAFETY: both node IDs are stack-owned; `UA_NodeId_copy` deep-copies the identifier.
+        let copied = unsafe { UA_NodeId_copy(&raw_node_id, &mut call_node_id) };
+        if copied != open62541_sys::UA_STATUSCODE_GOOD {
+            unsafe {
+                UA_NodeId_clear(&mut raw_node_id);
+            }
+            return Err(Error::internal("failed to copy node ID"));
+        }
+
+        // SAFETY: `call_node_id` is a deep copy; `UA_Server_writeAccessLevel` only inspects it.
+        let status_code = ua::StatusCode::new(unsafe {
+            UA_Server_writeAccessLevel(
+                self.as_mut_ptr(),
+                call_node_id,
+                access.as_u8(),
+            )
+        });
+        // SAFETY: `UA_Server_writeAccessLevel` does not take ownership of the node ID.
         unsafe {
             UA_NodeId_clear(&mut raw_node_id);
         }
