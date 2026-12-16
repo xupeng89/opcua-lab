@@ -768,6 +768,48 @@ async fn incremental_reload_keeps_subscription_and_applies_add_remove_metadata_i
     .context("等待订阅通知超时")?;
     assert!(received, "增量重载后原订阅应继续收到 Temperature 更新");
 
+    // 去掉 Temperature 的 limits：EURange 属性移除、默认类型切回 BaseDataVariableType，订阅保持。
+    let without_limits = POINTS_UPDATED.replace("limits = { min = -10.0, max = 120.0 }\n", "");
+    assert!(!without_limits.contains("limits ="), "测试配置替换失败");
+    std::fs::write(&points_file, without_limits)?;
+    let applied = wait_for_line(
+        &mut logs,
+        "[ConfigReload]",
+        "点位配置已增量应用（+0 -0 ~1）",
+    )
+    .await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+    assert!(
+        read_typed_value(&client, &range_node).await.is_err(),
+        "去掉 limits 后 EURange 属性不应还可读"
+    );
+    let (references, _) = client
+        .browse(
+            &ua::BrowseDescription::default()
+                .with_node_id(&temperature)
+                .with_reference_type_id(&ua::NodeId::ns0(UA_NS0ID_HASTYPEDEFINITION)),
+        )
+        .await?;
+    assert_eq!(
+        references[0].node_id().node_id().clone(),
+        ua::NodeId::ns0(open62541_sys::UA_NS0ID_BASEDATAVARIABLETYPE),
+        "去掉 limits 后默认类型应回到 BaseDataVariableType"
+    );
+    write_typed_value(&client, &temperature, "43.0").await?;
+    let received = timeout(Duration::from_secs(5), async {
+        while let Some(update) = rx.recv().await {
+            if let Some(value) = update.value
+                && value.starts_with("43")
+            {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .context("等待订阅通知超时")?;
+    assert!(received, "limits 变更后原订阅应继续收到 Temperature 更新");
+
     drop(subscription);
     let _ = client.disconnect().await;
     let _ = server.kill();

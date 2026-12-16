@@ -1981,11 +1981,12 @@ pub(crate) fn update_point_metadata(
             .with_context(|| format!("添加点位 {} 的新父引用失败", after.id))?;
     }
 
-    if before.type_definition != after.type_definition {
-        let old_type = resolve_point_type_node(layout, points, before, ns)?
-            .with_context(|| format!("点位 {} 的旧类型定义未注册", after.id))?;
-        let new_type = resolve_point_type_node(layout, points, after, ns)?
-            .with_context(|| format!("点位 {} 的新类型定义未注册或已跳过", after.id))?;
+    // 实际类型定义可能随显式 type_definition 或 limits 有无（默认 AnalogItemType/BaseDataVariableType）变化。
+    let old_type = resolve_point_type_node(layout, points, before, ns)?
+        .with_context(|| format!("点位 {} 的旧类型定义未注册", after.id))?;
+    let new_type = resolve_point_type_node(layout, points, after, ns)?
+        .with_context(|| format!("点位 {} 的新类型定义未注册或已跳过", after.id))?;
+    if old_type != new_type {
         server
             .delete_reference(
                 &node_id,

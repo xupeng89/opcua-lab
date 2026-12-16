@@ -508,9 +508,6 @@ fn ensure_compatible_point(old: &PointConfig, next: &PointConfig) -> Result<()> 
     if old.enum_type != next.enum_type || old.struct_type != next.struct_type {
         bail!("点位 {} 枚举/结构类型引用变化需整代重建", next.id);
     }
-    if old.limits.is_some() != next.limits.is_some() {
-        bail!("点位 {} limits 有无变化会改变类型定义，需整代重建", next.id);
-    }
     Ok(())
 }
 
@@ -787,6 +784,12 @@ parent = "Other""#,
         let roles = with_pressure_field("read_roles = [\"operator\"]");
         let delta = classify_points_delta(&current, &parse(&roles)).expect("点位角色变化应可增量");
         assert_eq!(delta.updated.len(), 1);
+
+        let no_limits = current.clone();
+        let text = BASE.replace("limits = { min = 0.0, max = 100.0 }\n", "");
+        let delta =
+            classify_points_delta(&no_limits, &parse(&text)).expect("点位 limits 有无变化应可增量");
+        assert_eq!(delta.updated.len(), 1);
     }
 
     #[test]
@@ -807,18 +810,6 @@ access = "read_only""#,
                 BASE.replace(
                     r#"browse_name = "Pressure""#,
                     r#"browse_name = "Pressure2""#,
-                ),
-            ),
-            (
-                "limits",
-                BASE.replace(
-                    r#"data_type = "double"
-initial_value = 25.0
-access = "read_write"
-limits = { min = 0.0, max = 100.0 }"#,
-                    r#"data_type = "double"
-initial_value = 25.0
-access = "read_write""#,
                 ),
             ),
             (
