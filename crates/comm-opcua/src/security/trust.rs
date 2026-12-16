@@ -184,18 +184,19 @@ pub fn count_certificate_files(dir: &Path) -> usize {
         .unwrap_or(0)
 }
 
-/// 在候选目录里找一张主题等于 `issuer_common_name` 的证书。
+/// 在候选目录里找真正签发 `leaf_certificate` 的 CA 证书。
 ///
-/// 典型布局是 `config/pki/ca/ca.der` 或已经放进信任目录的 CA。自签名证书也参与
-/// 匹配，但会排除指纹相同的那张——被拒证书自己不能当自己的签发 CA。
+/// 典型布局是 `config/pki/ca/ca.der` 或已经放进信任目录的 CA。只按 CN 同名匹配
+/// 会把同名的无关证书误当成签发者（例如客户端证书与 UaExpert 证书都叫 `client`），
+/// 因此候选必须同时满足：是 CA、主题等于叶子的签发者、且能用其公钥验过叶子签名。
+/// 自签证书也排除指纹相同的那张——被拒证书自己不能当自己的签发 CA。
 pub fn find_issuer_certificate(
-    rejected: &CertificateInfo,
+    leaf_certificate: &[u8],
     search_dirs: &[PathBuf],
 ) -> Option<(PathBuf, CertificateInfo)> {
-    let issuer = rejected.issuer_common_name.as_deref()?;
-    if issuer.is_empty() {
-        return None;
-    }
+    let leaf_der = certificate_der(leaf_certificate).ok()?;
+    let info = inspect(&leaf_der).ok()?;
+    let (_, leaf) = X509Certificate::from_der(&leaf_der).ok()?;
 
     for dir in search_dirs {
         let Ok(entries) = fs::read_dir(dir) else {
@@ -207,15 +208,25 @@ pub fn find_issuer_certificate(
             .collect::<Vec<_>>();
         paths.sort();
         for path in paths {
-            let Ok(bytes) = fs::read(&path) else { continue };
-            let Ok(candidate) = inspect(&bytes) else {
+            let Ok(candidate_der) = der_bytes(&path) else {
                 continue;
             };
-            if candidate.sha256_fingerprint == rejected.sha256_fingerprint {
+            let Ok(candidate_info) = inspect(&candidate_der) else {
+                continue;
+            };
+            if candidate_info.sha256_fingerprint == info.sha256_fingerprint {
                 continue;
             }
-            if candidate.subject_common_name.as_deref() == Some(issuer) {
-                return Some((path, candidate));
+            let Ok((_, candidate)) = X509Certificate::from_der(&candidate_der) else {
+                continue;
+            };
+            if candidate.is_ca()
+                && leaf.issuer() == candidate.subject()
+                && leaf
+                    .verify_signature(Some(&candidate.tbs_certificate.subject_pki))
+                    .is_ok()
+            {
+                return Some((path, candidate_info));
             }
         }
     }
@@ -301,10 +312,10 @@ pub fn trust_certificate(
 
 /// 供 TUI 展示的提升建议：有签发 CA 时用 `Issuer`，否则只能 `Leaf`。
 pub fn suggested_trust_mode(
-    rejected: &CertificateInfo,
+    leaf_certificate: &[u8],
     search_dirs: &[PathBuf],
 ) -> (TrustMode, Option<(PathBuf, CertificateInfo)>) {
-    match find_issuer_certificate(rejected, search_dirs) {
+    match find_issuer_certificate(leaf_certificate, search_dirs) {
         Some(candidate) => (TrustMode::Issuer, Some(candidate)),
         None => (TrustMode::Leaf, None),
     }
@@ -490,28 +501,52 @@ mod tests {
     }
 
     #[test]
-    fn issuer_candidate_matches_subject_and_skips_self() {
+    fn issuer_candidate_requires_valid_signature_not_just_same_cn() {
+        if std::process::Command::new("openssl")
+            .arg("version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
         let directory = temp_dir("issuer");
-        let ca = generated("ca");
-        let leaf = generated("client");
+        let pki = directory.join("pki");
+        let ca = create_local_ca(&pki, "Issuer Test CA", "DTSP", "CN", 365).unwrap();
+        let leaf = issue_leaf(&ca, &CertificateSpec::for_client("urn:test:leaf")).unwrap();
+
+        // 一张与签发 CA 同名、但不是真正签发者的自签证书：只按 CN 匹配会误选它。
+        let mut fake_spec = CertificateSpec::for_client("urn:test:fake");
+        fake_spec.common_name = "Issuer Test CA".into();
+        let fake = generate_self_signed(&fake_spec).unwrap();
+
         let candidates_dir = directory.join("candidates");
         fs::create_dir_all(&candidates_dir).unwrap();
-        let ca_path = candidates_dir.join("ca.der");
-        let leaf_path = candidates_dir.join("client.der");
-        fs::write(&ca_path, &ca.certificate_der).unwrap();
-        fs::write(&leaf_path, &leaf.certificate_der).unwrap();
+        let fake_path = candidates_dir.join("a-fake.der");
+        fs::write(&fake_path, &fake.certificate_der).unwrap();
+        let ca_path = candidates_dir.join("z-ca.der");
+        fs::copy(&ca.certificate_path, &ca_path).unwrap();
 
-        // 测试用的证书都是自签名；手工把签发者改成 CA 的 CN 来模拟 CA 签发的叶子。
-        let mut leaf_info = inspect(&leaf.certificate_der).unwrap();
-        leaf_info.issuer_common_name = Some("ca".into());
-        let candidates = vec![candidates_dir];
-        // 指纹相同的证书不能被当成自己的签发 CA。
-        let (mode, found) = suggested_trust_mode(&leaf_info, &candidates);
+        let candidates = vec![candidates_dir.clone()];
+        let (mode, found) = suggested_trust_mode(&leaf.certificate_der, &candidates);
         assert_eq!(mode, TrustMode::Issuer);
-        assert_eq!(found.unwrap().0, ca_path);
+        assert_eq!(found.expect("应找到真正签发 CA").0, ca_path);
 
-        let promotion = trust_certificate(&ca_path, &directory.join("trust"), mode).unwrap();
-        assert_eq!(promotion.info.subject_common_name.as_deref(), Some("ca"));
+        // 只有同名假证书时不能认定为签发 CA，必须退回叶子信任。
+        fs::remove_file(&ca_path).unwrap();
+        let (mode, found) = suggested_trust_mode(&leaf.certificate_der, &candidates);
+        assert_eq!(mode, TrustMode::Leaf);
+        assert!(found.is_none());
+
+        let promotion = trust_certificate(
+            &ca.certificate_path,
+            &directory.join("trust"),
+            TrustMode::Issuer,
+        )
+        .unwrap();
+        assert_eq!(
+            promotion.info.subject_common_name.as_deref(),
+            Some("Issuer Test CA")
+        );
 
         let _ = fs::remove_dir_all(directory);
     }

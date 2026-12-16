@@ -767,14 +767,15 @@ fn trust_certificate_cli(
 
     let source = source.to_path_buf();
     ensure!(source.is_file(), "证书文件不存在: {}", source.display());
-    let info =
-        inspect_file(&source).with_context(|| format!("解析证书失败: {}", source.display()))?;
+    inspect_file(&source).with_context(|| format!("解析证书失败: {}", source.display()))?;
+    let source_bytes =
+        std::fs::read(&source).with_context(|| format!("读取证书失败: {}", source.display()))?;
     let candidate_dirs = trust_candidate_dirs(&trust_dir);
 
     let (mode, target) = match choice {
         TrustChoice::Leaf => (TrustMode::Leaf, source.clone()),
         TrustChoice::Auto => {
-            let (mode, candidate) = suggested_trust_mode(&info, &candidate_dirs);
+            let (mode, candidate) = suggested_trust_mode(&source_bytes, &candidate_dirs);
             (
                 mode,
                 candidate
@@ -783,7 +784,7 @@ fn trust_certificate_cli(
             )
         }
         TrustChoice::Issuer => {
-            let (path, _) = find_issuer_certificate(&info, &candidate_dirs).with_context(|| {
+            let (path, _) = find_issuer_certificate(&source_bytes, &candidate_dirs).with_context(|| {
                 format!(
                     "找不到 {} 的签发 CA（搜索: {}）；把 CA 的 DER 放进这些目录，或改用 --trust-mode leaf",
                     source.display(),

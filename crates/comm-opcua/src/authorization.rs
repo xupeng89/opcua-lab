@@ -219,6 +219,18 @@ impl Authorization {
         }
     }
 
+    /// 方法节点删除或替换时移除可调用角色登记。
+    pub fn unregister_method(&self, node_id: &ua::NodeId) {
+        if let Ok(mut policies) = self.method_policies.write() {
+            policies.remove(node_id);
+        }
+    }
+
+    /// 运行中新增方法前校验其角色已配置（admin 始终允许）。
+    pub(crate) fn method_role_allowed(&self, role: &str) -> bool {
+        role == ADMIN_ROLE || self.users.iter().any(|user| user.role == role)
+    }
+
     pub(crate) fn access_control(&self) -> RoleBasedAccessControl {
         RoleBasedAccessControl {
             users: self.users.clone(),
@@ -905,6 +917,7 @@ mod tests {
             points,
             methods: Vec::new(),
             events: Vec::new(),
+            event_types: Vec::new(),
             views: Vec::new(),
             enums: Vec::new(),
             object_types: Vec::new(),

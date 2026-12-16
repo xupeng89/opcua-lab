@@ -5,8 +5,8 @@ mod common;
 
 use anyhow::{Context, Result};
 use comm_opcua::client::{
-    SubscriptionOptions, SubscriptionSession, read_typed_value, resolve_namespace,
-    write_typed_value,
+    MAX_BROWSE_DEPTH, SubscriptionOptions, SubscriptionSession, browse_tree, read_typed_value,
+    resolve_namespace, write_typed_value,
 };
 use common::{TempConfig, free_port, wait_connectable};
 use open62541::ua;
@@ -125,6 +125,88 @@ async fn wait_for_line(
             seen.join(" | ")
         ),
     }
+}
+
+/// View 配置增量热重载：新增/修改/删除 View 不重建 Server，目标点位节点不受影响。
+#[tokio::test]
+async fn views_change_hot_reloads_incrementally() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let base = format!(
+        r#"{POINTS_INITIAL}
+
+[[views]]
+id = "DataAccess"
+display_name = "Data Access"
+description = "温度"
+nodes = ["Temperature"]
+"#
+    );
+    let updated = format!(
+        r#"{POINTS_INITIAL}
+
+[[views]]
+id = "DataAccess"
+display_name = "Data Access"
+description = "温度与阀门"
+nodes = ["Temperature", "Valve"]
+
+[[views]]
+id = "ValveOnly"
+display_name = "Valve Only"
+nodes = ["Valve"]
+"#
+    );
+    let config = TempConfig::write(port, &common::server_toml(port), &base)?;
+    let points_file = config.dir().join("config").join("points.toml");
+    let (mut server, mut logs) = spawn_server_capture(config.dir())?;
+
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, "urn:dtsp:opcua:lab").await?;
+    let temperature = ua::NodeId::string(ns, "Temperature");
+    let valve = ua::NodeId::string(ns, "Valve");
+
+    let find_view = |tree: &[comm_opcua::client::BrowseNode], id: &str| {
+        tree.iter()
+            .find(|node| node.browse_name.ends_with(id))
+            .cloned()
+    };
+    let views = browse_tree(&client, ua::NodeId::ns0(87), ns, MAX_BROWSE_DEPTH).await?;
+    let view = find_view(&views, "DataAccess").context("初始 DataAccess View 应存在")?;
+    assert_eq!(view.children.len(), 1);
+
+    // 修改 + 新增 View：同一会话直接浏览新结构。
+    std::fs::write(&points_file, &updated)?;
+    let applied = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+
+    let views = browse_tree(&client, ua::NodeId::ns0(87), ns, MAX_BROWSE_DEPTH).await?;
+    let view = find_view(&views, "DataAccess").context("修改后 DataAccess View 应存在")?;
+    assert_eq!(
+        view.children.len(),
+        2,
+        "DataAccess 应引用 Temperature 与 Valve"
+    );
+    let v2 = find_view(&views, "ValveOnly").context("新增 ValveOnly View 应存在")?;
+    assert_eq!(v2.children.len(), 1);
+    // 删除旧 View 节点时不能误删目标点位。
+    assert_eq!(read_typed_value(&client, &temperature).await?, "25.000");
+    assert_eq!(read_typed_value(&client, &valve).await?, "50.000");
+
+    // 删除全部 View：View 节点消失，点位仍可读。
+    std::fs::write(&points_file, POINTS_INITIAL)?;
+    wait_for_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
+    let views = browse_tree(&client, ua::NodeId::ns0(87), ns, MAX_BROWSE_DEPTH).await?;
+    assert!(
+        find_view(&views, "DataAccess").is_none(),
+        "删除后的 View 不应还在"
+    );
+    assert!(find_view(&views, "ValveOnly").is_none());
+    assert_eq!(read_typed_value(&client, &temperature).await?, "25.000");
+
+    let _ = server.kill();
+    let _ = server.wait();
+    Ok(())
 }
 
 #[tokio::test]

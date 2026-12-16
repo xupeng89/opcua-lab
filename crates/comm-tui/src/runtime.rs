@@ -373,7 +373,7 @@ async fn session<U: SessionUi>(
     let (event_tx, mut events) = mpsc::unbounded_channel();
     let mut event_sessions = Vec::new();
     for source in &event_sources {
-        match EventSession::start(client, source, event_tx.clone(), event_options).await {
+        match EventSession::start(client, source, event_tx.clone(), event_options.clone()).await {
             Ok(session) => event_sessions.push(session),
             Err(error) => app.log(format!(
                 "Event subscription for {source:?} failed: {error:#}"
@@ -1343,7 +1343,7 @@ pub async fn run<U: SessionUi>(
                     ui,
                     &mut connection,
                     &mut subscription_options,
-                    event_options,
+                    event_options.clone(),
                     settings,
                     &security,
                     &mut server_logs,

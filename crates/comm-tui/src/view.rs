@@ -1871,6 +1871,7 @@ mod tests {
             time: None,
             receive_time: None,
             message: "Temperature over limit".into(),
+            extra_fields: Vec::new(),
             raw_fields: vec!["event-1".into()],
         });
         app.toggle_event_focus();

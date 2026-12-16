@@ -291,11 +291,13 @@ impl LdsServerConfig {
 }
 
 /// 客户端事件订阅参数。
-#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct EventSubscriptionConfig {
     /// severity 下限（0..=1000）；低于该值的通知在客户端丢弃。
     pub min_severity: u16,
+    /// 额外选择的自定义事件字段名（按 ns0 BrowseName 匹配）；缺省只收标准字段。
+    pub extra_fields: Vec<String>,
 }
 
 /// 连接前的端点发现与选择策略。

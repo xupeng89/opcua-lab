@@ -1,13 +1,15 @@
-//! 点位配置的增量热更新：变更分类 + 在线应用（新增/删除点位与元数据更新）。
+//! 点位配置的增量热更新：变更分类 + 在线应用（点位增删/元数据更新与 Methods 增删改）。
 //!
-//! 只处理能在运行中安全应用的变更；对象树、类型定义、Methods、Views、Events、
+//! 只处理能在运行中安全应用的变更；对象树、类型定义、Events、
 //! `[history]` 配置与已有点位的不兼容字段变化都会返回 `NotApplicable`，由调用方
 //! 回退到整代重建。
 
 use crate::authorization::Authorization;
 use crate::data_source::WriteStats;
-use anyhow::{Result, bail};
-use comm_config::{PointConfig, PointsConfig, load_points, validate_points};
+use anyhow::{Context, Result, bail};
+use comm_config::{
+    MethodConfig, PointConfig, PointsConfig, ViewConfig, load_points, validate_points,
+};
 use comm_core::{PointStore, WriteBackQueue};
 use open62541::{Server, ua};
 use std::{
@@ -21,7 +23,9 @@ use std::{
 use super::address_space::{
     NodeLayout, register_point_node, remove_point_node, update_point_metadata,
 };
+use super::address_space::{register_view_node, remove_view_node};
 use super::history::{HistoryPointConfig, HistorySlot, HistoryStore, current_store};
+use super::methods::{register_method_node, remove_method_node};
 use super::node_registry::{apply_points_store, ensure_compatible_points};
 
 /// 可增量应用的点位变更集合。
@@ -33,13 +37,27 @@ pub(crate) struct PointsDelta {
     pub removed: Vec<PointConfig>,
     /// 需要更新元数据的点位（新配置）。
     pub updated: Vec<PointConfig>,
+    /// 需要删除或替换的旧方法（删除与修改都会先移除旧节点）。
+    pub methods_removed: Vec<MethodConfig>,
+    /// 需要新增或替换的新方法。
+    pub methods_added: Vec<MethodConfig>,
+    /// 需要删除或替换的旧 View（删除与修改都会先移除旧节点）。
+    pub views_removed: Vec<ViewConfig>,
+    /// 需要新增或替换的新 View。
+    pub views_added: Vec<ViewConfig>,
 }
 
 impl PointsDelta {
     /// 没有任何点位级变更（例如只 touch 了文件）。
     #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
-        self.added.is_empty() && self.removed.is_empty() && self.updated.is_empty()
+        self.added.is_empty()
+            && self.removed.is_empty()
+            && self.updated.is_empty()
+            && self.methods_removed.is_empty()
+            && self.methods_added.is_empty()
+            && self.views_removed.is_empty()
+            && self.views_added.is_empty()
     }
 }
 
@@ -90,6 +108,21 @@ pub(crate) fn apply_points_delta(
     history: &HistorySlot,
     authorization: Option<&Authorization>,
 ) -> Result<()> {
+    // View 与 Methods 都依赖点位/对象节点：先移除旧 View，再移除旧方法，
+    // 然后增删点位，最后注册新方法和新 View。
+    for view in &delta.views_removed {
+        remove_view_node(server, layout, view)
+            .with_context(|| format!("删除 View {} 失败", view.id))?;
+    }
+    for method in &delta.methods_removed {
+        remove_method_node(
+            server,
+            method,
+            &layout.objects,
+            &layout.skipped_objects,
+            authorization,
+        )?;
+    }
     for point in &delta.removed {
         remove_point_node(server, layout, point, authorization)?;
     }
@@ -105,6 +138,25 @@ pub(crate) fn apply_points_delta(
             history,
             authorization,
         )?;
+    }
+    for method in &delta.methods_added {
+        register_method_node(
+            server,
+            &layout.namespace_uris,
+            &layout.ns_list,
+            method,
+            points_after,
+            &layout.objects,
+            &layout.skipped_objects,
+            point_store,
+            write_stats,
+            write_back,
+            authorization,
+            history,
+        )?;
+    }
+    for view in &delta.views_added {
+        register_view_node(server, layout, view, points_after)?;
     }
     for point in &delta.updated {
         let Some(before) = points_before.points.iter().find(|item| item.id == point.id) else {
@@ -213,12 +265,6 @@ pub(crate) fn classify_points_delta(
     {
         bail!("枚举/结构/类型定义变更需整代重建");
     }
-    if current.methods != next.methods {
-        bail!("Methods 变更需整代重建");
-    }
-    if current.views != next.views {
-        bail!("Views 变更需整代重建");
-    }
     if current.events != next.events {
         bail!("Events 规则变更需整代重建");
     }
@@ -240,6 +286,38 @@ pub(crate) fn classify_points_delta(
     for point in &current.points {
         if !next.points.iter().any(|item| item.id == point.id) {
             delta.removed.push(point.clone());
+        }
+    }
+    // 方法节点 ID 全局唯一；同 ID 配置变化按“删旧建新”替换节点。
+    for method in &next.methods {
+        match current.methods.iter().find(|item| item.id == method.id) {
+            None => delta.methods_added.push(method.clone()),
+            Some(old) if old != method => {
+                delta.methods_removed.push(old.clone());
+                delta.methods_added.push(method.clone());
+            }
+            Some(_) => {}
+        }
+    }
+    for method in &current.methods {
+        if !next.methods.iter().any(|item| item.id == method.id) {
+            delta.methods_removed.push(method.clone());
+        }
+    }
+    // View 节点同 ID 配置变化同样按“删旧建新”替换。
+    for view in &next.views {
+        match current.views.iter().find(|item| item.id == view.id) {
+            None => delta.views_added.push(view.clone()),
+            Some(old) if old != view => {
+                delta.views_removed.push(old.clone());
+                delta.views_added.push(view.clone());
+            }
+            Some(_) => {}
+        }
+    }
+    for view in &current.views {
+        if !next.views.iter().any(|item| item.id == view.id) {
+            delta.views_removed.push(view.clone());
         }
     }
     Ok(delta)
@@ -413,16 +491,6 @@ access = "read_only""#,
         ));
         assert!(err(&current, &enums).contains("类型定义"));
 
-        let methods = parse(&format!(
-            "{BASE}\n[[methods]]\nid = \"Reset\"\ndisplay_name = \"Reset\"\nparent = \"Process\"\nrole = \"operator\"\ntarget = \"Temperature\"\nvalue = 0\n"
-        ));
-        assert!(err(&current, &methods).contains("Methods"));
-
-        let views = parse(&format!(
-            "{BASE}\n[[views]]\nid = \"V\"\ndisplay_name = \"V\"\nnodes = [\"Temperature\"]\n"
-        ));
-        assert!(err(&current, &views).contains("Views"));
-
         let events = parse(&format!(
             "{BASE}\n[[events]]\nid = \"High\"\ndisplay_name = \"High\"\nsource = \"Process\"\npoint = \"Temperature\"\ncondition = \"above\"\nthreshold = 50.0\nseverity = 600\nmessage = \"hot\"\n"
         ));
@@ -430,6 +498,74 @@ access = "read_only""#,
 
         let history = parse(&format!("{BASE}\n[history]\ncapacity = 16\n"));
         assert!(err(&current, &history).contains("history"));
+    }
+
+    #[test]
+    fn classifies_method_add_update_and_remove() {
+        let base = parse(&format!(
+            "{BASE}\n[[methods]]\nid = \"Reset\"\ndisplay_name = \"Reset\"\nparent = \"Process\"\nrole = \"operator\"\ntarget = \"Temperature\"\nvalue = 0\n"
+        ));
+        let with_second = parse(&format!(
+            "{BASE}\n[[methods]]\nid = \"Reset\"\ndisplay_name = \"Reset\"\nparent = \"Process\"\nrole = \"operator\"\ntarget = \"Temperature\"\nvalue = 0\n\n[[methods]]\nid = \"SetPressure\"\ndisplay_name = \"Set Pressure\"\nparent = \"Process\"\nrole = \"operator\"\ntarget = \"Pressure\"\ninput_args = [{{ name = \"Value\", type = \"double\" }}]\n"
+        ));
+        let delta = classify_points_delta(&base, &with_second).expect("新增方法应可增量应用");
+        assert!(delta.added.is_empty() && delta.removed.is_empty() && delta.updated.is_empty());
+        assert_eq!(delta.methods_added.len(), 1);
+        assert_eq!(delta.methods_added[0].id, "SetPressure");
+        assert!(delta.methods_removed.is_empty());
+
+        let updated = parse(&format!(
+            "{BASE}\n[[methods]]\nid = \"Reset\"\ndisplay_name = \"Reset\"\nparent = \"Process\"\nrole = \"operator\"\ntarget = \"Temperature\"\nvalue = 1\n"
+        ));
+        let delta = classify_points_delta(&base, &updated).expect("修改方法应可增量应用");
+        assert_eq!(delta.methods_removed.len(), 1);
+        assert_eq!(
+            delta.methods_removed[0]
+                .value
+                .as_ref()
+                .and_then(|v| v.as_integer()),
+            Some(0)
+        );
+        assert_eq!(delta.methods_added.len(), 1);
+        assert_eq!(
+            delta.methods_added[0]
+                .value
+                .as_ref()
+                .and_then(|v| v.as_integer()),
+            Some(1)
+        );
+
+        let delta = classify_points_delta(&base, &parse(BASE)).expect("删除方法应可增量应用");
+        assert_eq!(delta.methods_removed.len(), 1);
+        assert_eq!(delta.methods_removed[0].id, "Reset");
+        assert!(delta.methods_added.is_empty());
+    }
+
+    #[test]
+    fn classifies_view_add_update_and_remove() {
+        let base = parse(&format!(
+            "{BASE}\n[[views]]\nid = \"V\"\ndisplay_name = \"V\"\nnodes = [\"Temperature\"]\n"
+        ));
+        let with_second = parse(&format!(
+            "{BASE}\n[[views]]\nid = \"V\"\ndisplay_name = \"V\"\nnodes = [\"Temperature\"]\n\n[[views]]\nid = \"V2\"\ndisplay_name = \"V2\"\nnodes = [\"Pressure\"]\n"
+        ));
+        let delta = classify_points_delta(&base, &with_second).expect("新增 View 应可增量应用");
+        assert_eq!(delta.views_added.len(), 1);
+        assert_eq!(delta.views_added[0].id, "V2");
+        assert!(delta.views_removed.is_empty());
+
+        let updated = parse(&format!(
+            "{BASE}\n[[views]]\nid = \"V\"\ndisplay_name = \"V\"\nnodes = [\"Temperature\", \"Pressure\"]\n"
+        ));
+        let delta = classify_points_delta(&base, &updated).expect("修改 View 应可增量应用");
+        assert_eq!(delta.views_removed.len(), 1);
+        assert_eq!(delta.views_added.len(), 1);
+        assert_eq!(delta.views_added[0].nodes.len(), 2);
+
+        let delta = classify_points_delta(&base, &parse(BASE)).expect("删除 View 应可增量应用");
+        assert_eq!(delta.views_removed.len(), 1);
+        assert_eq!(delta.views_removed[0].id, "V");
+        assert!(delta.views_added.is_empty());
     }
 
     #[test]

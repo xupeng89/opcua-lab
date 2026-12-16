@@ -589,6 +589,15 @@ pub fn validate_config(config: &AppConfig) -> Result<()> {
                             events.min_severity
                         );
                     }
+                    let mut extra_names = HashSet::new();
+                    for name in &events.extra_fields {
+                        if name.trim().is_empty() {
+                            bail!("{id}: events.extra_fields 字段名不能为空");
+                        }
+                        if !extra_names.insert(name.as_str()) {
+                            bail!("{id}: events.extra_fields 字段名重复: {name}");
+                        }
+                    }
                 }
 
                 let policy_supported = matches!(
@@ -870,6 +879,7 @@ pub fn validate_points(config: &PointsConfig) -> Result<()> {
     )?;
 
     validate_struct_types(config, &mut ids)?;
+    validate_event_types(config, &mut ids)?;
 
     // 枚举类型定义：与对象/点位/方法/视图共用节点 ID 空间。
     for enum_config in &config.enums {
@@ -1198,6 +1208,7 @@ fn validate_views(config: &PointsConfig) -> Result<()> {
         .map(|item| item.id.as_str())
         .chain(config.variable_types.iter().map(|item| item.id.as_str()))
         .chain(config.struct_types.iter().map(|item| item.id.as_str()))
+        .chain(config.event_types.iter().map(|item| item.id.as_str()))
         .collect();
     let mut used_ids: HashSet<&str> = object_ids
         .iter()
@@ -1262,6 +1273,63 @@ fn validate_views(config: &PointsConfig) -> Result<()> {
 }
 
 /// 事件规则校验：事件源对象、数值点位与阈值必须在启动前闭合。
+fn validate_event_types<'a>(config: &'a PointsConfig, ids: &mut HashSet<&'a str>) -> Result<()> {
+    for event_type in &config.event_types {
+        validate_type_definition_common(
+            "EventType",
+            &event_type.id,
+            event_type.namespace.as_deref(),
+            event_type.browse_name(),
+            &event_type.display_name,
+            event_type.description.as_deref(),
+        )?;
+        if !ids.insert(event_type.id.as_str()) {
+            bail!("节点 ID 重复: {}", event_type.id);
+        }
+        if let Some(super_type) = event_type.super_type.as_deref()
+            && (super_type.trim().is_empty() || !looks_like_node_id(super_type))
+        {
+            bail!(
+                "{}: EventType 的 super_type 必须是 NodeId 文本（如 i=2041）: {super_type}",
+                event_type.id
+            );
+        }
+        if event_type.fields.is_empty() {
+            bail!("{}: EventType 的 fields 不能为空", event_type.id);
+        }
+        if event_type.fields.len() > 32 {
+            bail!("{}: EventType 的 fields 不能超过 32 个", event_type.id);
+        }
+        let mut names = HashSet::new();
+        for field in &event_type.fields {
+            if field.name.trim().is_empty() {
+                bail!("{}: EventType 字段名不能为空", event_type.id);
+            }
+            if !names.insert(field.name.as_str()) {
+                bail!("{}: EventType 字段名重复: {}", event_type.id, field.name);
+            }
+            if let Some(description) = field.description.as_deref() {
+                let trimmed = description.trim();
+                if trimmed.is_empty() {
+                    bail!(
+                        "{}: EventType 字段 {} description 不能为空白",
+                        event_type.id,
+                        field.name
+                    );
+                }
+                if trimmed.chars().count() > 200 {
+                    bail!(
+                        "{}: EventType 字段 {} description 超过 200 字符",
+                        event_type.id,
+                        field.name
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_events(config: &PointsConfig) -> Result<()> {
     let object_ids: HashSet<&str> = config
         .objects
@@ -1318,6 +1386,32 @@ fn validate_events(config: &PointsConfig) -> Result<()> {
                 event.id,
                 event.point
             );
+        }
+
+        match event.event_type.as_deref() {
+            None => {
+                if !event.fields.is_empty() {
+                    bail!("{}: 未配置 event_type 时不能配置 fields", event.id);
+                }
+            }
+            Some(type_id) => {
+                let Some(type_def) = config.event_types.iter().find(|item| item.id == type_id)
+                else {
+                    bail!("{}: 引用了不存在的 event_type: {}", event.id, type_id);
+                };
+                for (name, raw) in &event.fields {
+                    let Some(field) = type_def.field(name) else {
+                        bail!(
+                            "{}: 字段 {} 未在 event_type {} 中声明",
+                            event.id,
+                            name,
+                            type_id
+                        );
+                    };
+                    crate::events::resolve_event_field(event, field, raw, event.threshold)
+                        .with_context(|| format!("{}: 字段 {} 取值无效", event.id, name))?;
+                }
+            }
         }
     }
 
@@ -3396,6 +3490,86 @@ severity = 500
         let bad_severity = event_points("").replace("severity = 600", "severity = 0");
         let error = validate_points(&parse(&bad_severity)).expect_err("severity 越界应报错");
         assert!(error.to_string().contains("severity"));
+    }
+
+    fn custom_event_points(fields: &str) -> String {
+        event_points("")
+            .replace(
+                "[[events]]",
+                r#"[[event_types]]
+id = "Process.HighTemperature"
+display_name = "High Temperature"
+fields = [
+  { name = "CurrentValue", data_type = "double" },
+  { name = "Point", data_type = "string" },
+]
+
+[[events]]"#,
+            )
+            .replace(
+                "severity = 600",
+                &format!("severity = 600\nevent_type = \"Process.HighTemperature\"\n{fields}"),
+            )
+    }
+
+    #[test]
+    fn custom_event_type_fields_are_validated() {
+        validate_points(&parse(&custom_event_points(
+            r#"fields = { CurrentValue = "{value}", Point = "{point}" }"#,
+        )))
+        .expect("合法自定义事件字段应通过校验");
+
+        let unknown = validate_points(&parse(&custom_event_points(r#"fields = { Missing = 1 }"#)))
+            .expect_err("未声明字段应报错");
+        assert!(unknown.to_string().contains("未在 event_type"), "{unknown}");
+
+        let bad_type = validate_points(&parse(&custom_event_points(
+            r#"fields = { CurrentValue = "{point}" }"#,
+        )))
+        .expect_err("模板展开后类型不匹配应报错");
+        assert!(bad_type.to_string().contains("取值无效"), "{bad_type}");
+
+        let missing_type = validate_points(&parse(&event_points(r#"event_type = "Missing""#)))
+            .expect_err("不存在的 event_type 应报错");
+        assert!(
+            missing_type.to_string().contains("不存在的 event_type"),
+            "{missing_type}"
+        );
+
+        let fields_without_type =
+            validate_points(&parse(&event_points("fields = { CurrentValue = 1 }")))
+                .expect_err("未配置 event_type 时 fields 应报错");
+        assert!(
+            fields_without_type.to_string().contains("不能配置 fields"),
+            "{fields_without_type}"
+        );
+    }
+
+    #[test]
+    fn event_types_reject_duplicate_ids_and_empty_fields() {
+        let duplicate = event_points("").replace(
+            "[[events]]",
+            r#"[[event_types]]
+id = "Temperature"
+display_name = "Clash"
+fields = [{ name = "F", data_type = "double" }]
+
+[[events]]"#,
+        );
+        let error = validate_points(&parse(&duplicate)).expect_err("事件类型 ID 与点位冲突应报错");
+        assert!(error.to_string().contains("节点 ID 重复"), "{error}");
+
+        let empty = event_points("").replace(
+            "[[events]]",
+            r#"[[event_types]]
+id = "Process.HighTemperature"
+display_name = "High"
+fields = []
+
+[[events]]"#,
+        );
+        let error = validate_points(&parse(&empty)).expect_err("空字段表应报错");
+        assert!(error.to_string().contains("fields 不能为空"), "{error}");
     }
 
     #[test]

@@ -42,6 +42,42 @@ message = "Temperature above 38 °C"
 - `message`：可选，最大 200 字符。
 - `enabled`：默认 `true`。
 
+### 自定义事件类型（`[[event_types]]`）
+
+默认事件类型是 `BaseEventType`；如需下发设备专有字段，可在 `points.toml` 声明 `[[event_types]]`，并在规则上用 `event_type` 引用：
+
+```toml
+[[event_types]]
+id = "Process.HighTemperature"
+display_name = "High Temperature"
+description = "温度越限事件"
+super_type = "i=2041"                  # 可选，默认 BaseEventType
+fields = [
+  { name = "CurrentValue", data_type = "double", description = "当前值" },
+  { name = "Threshold", data_type = "double" },
+  { name = "Point", data_type = "string" },
+  { name = "Active", data_type = "boolean" },
+]
+
+[[events]]
+id = "CustomTemperatureHigh"
+display_name = "Custom Temperature High"
+source = "Process"
+point = "Temperature"
+condition = "above"
+threshold = 30.0
+severity = 700
+message = "Custom temperature alarm"
+event_type = "Process.HighTemperature"
+fields = { CurrentValue = "{value}", Threshold = 30.0, Point = "{point}", Active = true }
+```
+
+- 字段类型白名单：`boolean` / `int32` / `int64` / `double` / `string`；字段名不可重复，最多 32 个。
+- 服务端把 EventType 建成 `super_type` 的 `HasSubtype` 对象类型，每个字段是 ns0 BrowseName 的 `HasProperty` 属性节点（`PropertyType` + `Mandatory`）。
+- `fields` 的键必须已在 `event_type` 中声明；取值可以是字面量，或含占位符的模板：`{value}`（当前值，三位小数）、`{threshold}`（阈值，三位小数）、`{point}`（点位 ID）、`{source}`（事件源对象 ID）。模板展开后按声明类型解析，配置校验期就会拒绝非法值。
+- 触发时通过 `UA_Server_createEvent` 的 `eventFields` 传入 `QualifiedName(0, "/<字段名>")`，未配置 `event_type` 的规则仍走 `BaseEventType`。
+- 自定义类型所在 namespace 未在当前端点暴露时，仅跳过引用它的规则并记录错误日志。
+
 ## 2. 服务端
 
 - 地址空间创建对象时，仅对事件规则引用的 `source` 写 `EventNotifier`；`specifiedAttributes` 必须置位，否则 open62541 不会保留该属性。
@@ -56,11 +92,12 @@ message = "Temperature above 38 °C"
 
 `comm-opcua/src/client/events.rs`：
 
-客户端 `config/client.toml` 可选配置 severity 下限：
+客户端 `config/client.toml` 可选配置 severity 下限与额外选择的自定义字段：
 
 ```toml
 [connections.opcua.events]
 min_severity = 500
+extra_fields = ["CurrentValue", "Threshold", "Point", "Active"]
 ```
 
 缺省 `0`，表示接收全部 severity。`min_severity > 0` 时把 `Severity >= min_severity` 放进监控项的
@@ -69,9 +106,8 @@ min_severity = 500
 带 WhereClause 的事件监控项（不支持事件滤镜的第三方服务端），`EventSession::start` 会自动退回不带滤镜的
 订阅、改由客户端后置过滤。
 
-- `EventOptions`：发布周期、队列长度、生命周期、keepalive、`min_severity`。
-- `EventSession::start`：在事件源上创建 EventNotifier 监控项，选择标准 BaseEventType 七字段（含 EventId 等），
-  回调转成 `EventNotification`；`min_severity > 0` 时附带 `Severity >= min_severity` 的 WhereClause。
+- `EventOptions`：发布周期、队列长度、生命周期、keepalive、`min_severity`、`extra_fields`。
+- `EventSession::start`：在事件源上创建 EventNotifier 监控项，SelectClauses 为标准 BaseEventType 七字段（含 EventId 等）+ `extra_fields` 声明的自定义字段（按 ns0 BrowseName 匹配）；回调转成 `EventNotification`，自定义字段按声明顺序存入 `extra_fields` 并在 `summary()` 末尾以 `| Name=Value, ...` 展示；`min_severity > 0` 时附带 `Severity >= min_severity` 的 WhereClause。
 - `discover_event_sources`：读取候选对象的 `EventNotifier` 属性，筛出可订阅源；单个节点失败不阻断整体发现。
 
 ### open62541 绑定补丁
@@ -108,9 +144,10 @@ cargo clippy --workspace --all-targets -- -D warnings
 5. 写 25 回落后再写 36，断言重新触发；
 6. severity 低于下限时不进入客户端通道，低阈值订阅仍可收到；
 7. 断开客户端后新建会话，重新发现并订阅，仍能收到新事件；
-8. `where_clause_filters_low_severity_on_server_side`：用 open62541 原始订阅 + `event_filter_with_min_severity(700)`，
+8. `custom_event_type_is_created_and_fields_selected`：声明 `[[event_types]]` + 规则 `fields`，订阅带 `extra_fields`，断言事件类型、模板生成字段与自定义字段值；
+9. `where_clause_filters_low_severity_on_server_side`：用 open62541 原始订阅 + `event_filter_with_min_severity(700)`，
    回调不做任何客户端过滤、只计数；触发 severity 500 不送达，触发 900 只收到 900（证明过滤在服务端）；
-9. `event_burst_thousand_per_second_keeps_delivery_and_server_responsive`（`comm-opcua` 进程内压测）：
+10. `event_burst_thousand_per_second_keeps_delivery_and_server_responsive`（`comm-opcua` 进程内压测）：
    直接连续调用 `create_event`，1000 条/秒节拍持续约 2 秒，`EventSession`（100ms 发布、队列 400）接收；
    断言发射速率 ≥ 800 条/秒、收到 ≥ 90%、消息/severity 解析正确、洪泛后普通读取仍正常。
    本机实测：约 1024 条/秒 × 2000 条，收到 1950 条（97.5%，另有 1 条 open62541 自带审计事件），3.0 秒内收完。
@@ -119,5 +156,5 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 - severity 下限过滤已下推到服务端 WhereClause（客户端保留兜底；不支持事件滤镜的服务端自动回退为客户端过滤）。
 - TUI 事件面板已验证真实回调、入队与渲染；队列在 10000 条注入下保持 1024 上限并正确累计 dropped；真实网络压测见 §5 第 9 条（约 1024 条/秒，收到 97.5%）。
-- 事件字段目前固定为标准 BaseEventType 七字段，不支持自定义 EventType 或额外字段（下一轮按配置级 `[[event_types]]` 形态做）。
+- 自定义 EventType 仅支持配置内定义与 NodeId 文本 `super_type`（不支持继承另一个配置内自定义 EventType）；字段仅标量类型；历史事件（`read_event_history`）仍只解析标准七字段。
 - `EventNotifier` 只对配置中显式引用的事件源对象打开；未引用对象不会出现在事件源发现结果中。

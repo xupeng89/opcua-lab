@@ -47,6 +47,10 @@ data_type = "double"
 initial_value = 25.0
 access = "read_write"
 
+[points.limits]
+min = 0.0
+max = 100.0
+
 [[methods]]
 id = "ResetCounter"
 display_name = "Reset Counter"
@@ -65,6 +69,15 @@ role = "operator"
 target = "Counter"
 input_args = [{ name = "Value", type = "uint32" }]
 output_args = [{ name = "Current", type = "uint32" }]
+
+[[methods]]
+id = "SetTemperature"
+display_name = "Set Temperature"
+parent = "Process"
+role = "operator"
+target = "Temperature"
+input_args = [{ name = "Value", type = "double" }]
+output_args = [{ name = "Current", type = "double" }]
 "#;
 
 struct TestServer {
@@ -335,7 +348,8 @@ async fn wait_log(logs: &mut mpsc::UnboundedReceiver<String>, expected: &str) ->
     }
 }
 
-/// Methods 配置变更随点位热重载生效：新增方法无需重启进程即可浏览并调用。
+/// Methods 配置变更随点位热重载增量生效：新增/修改/删除方法无需重建 Server，
+/// 已有客户端会话与订阅保持。
 #[tokio::test]
 async fn methods_change_hot_reloads_without_process_restart() -> Result<()> {
     let port = free_port()?;
@@ -350,35 +364,35 @@ async fn methods_change_hot_reloads_without_process_restart() -> Result<()> {
     };
 
     let client = wait_connectable(&endpoint, &settings[0]).await?;
-    let _ = resolve_namespace(&client, NAMESPACE_URI).await?;
+    let ns = resolve_namespace(&client, NAMESPACE_URI).await?;
+    let process = ua::NodeId::string(ns, "Process");
+    let reset_all = ua::NodeId::string(ns, "ResetAll");
+    let counter = ua::NodeId::string(ns, "Counter");
 
-    let reloaded_points = format!(
-        r#"{POINTS}
-
+    // 1) 新增方法：增量应用，不重启 Server、不重建会话。
+    let method_config = |value: i64| {
+        format!(
+            r#"
 [[methods]]
 id = "ResetAll"
 display_name = "Reset All"
 parent = "Process"
 role = "operator"
 target = "Counter"
-value = 7
+value = {value}
 output_args = [{{ name = "Current", type = "int64" }}]
 idempotent = true
 "#
-    );
-    std::fs::write(&points_file, reloaded_points)?;
+        )
+    };
+    std::fs::write(&points_file, format!("{POINTS}\n{}", method_config(7)))?;
 
-    let reloaded = wait_log(&mut logs, "点位配置已重载").await?;
-    assert!(reloaded.contains("Server 已重启"), "{reloaded}");
+    let reloaded = wait_log(&mut logs, "点位配置已增量应用").await?;
+    assert!(reloaded.contains("点位配置已增量应用"), "{reloaded}");
     assert!(
         server.child.try_wait()?.is_none(),
         "热重载不应退出 Server 进程"
     );
-
-    let client = wait_connectable(&endpoint, &settings[0]).await?;
-    let ns = resolve_namespace(&client, NAMESPACE_URI).await?;
-    let process = ua::NodeId::string(ns, "Process");
-    let reset_all = ua::NodeId::string(ns, "ResetAll");
 
     let outputs = call_method(&client, &process, &reset_all, &[], CALL_TIMEOUT)
         .await
@@ -389,8 +403,6 @@ idempotent = true
             .map(|value| value.value()),
         Some(7)
     );
-
-    let counter = ua::NodeId::string(ns, "Counter");
     let value = client.read_value(&counter).await?;
     assert_eq!(
         value
@@ -399,6 +411,105 @@ idempotent = true
             .map(|value| value.value()),
         Some(7),
         "新方法写入应落到 PointStore"
+    );
+
+    // 2) 修改已有方法：替换节点后同一个客户端会话仍可直接调用新实现。
+    std::fs::write(&points_file, format!("{POINTS}\n{}", method_config(8)))?;
+    wait_log(&mut logs, "点位配置已增量应用").await?;
+    let outputs = call_method(&client, &process, &reset_all, &[], CALL_TIMEOUT)
+        .await
+        .context("方法修改后应沿用同一会话直接调用")?;
+    assert_eq!(
+        outputs[0]
+            .to_scalar::<ua::Int64>()
+            .map(|value| value.value()),
+        Some(8)
+    );
+
+    // 3) 删除方法：节点从地址空间消失，调用失败。
+    std::fs::write(&points_file, POINTS)?;
+    wait_log(&mut logs, "点位配置已增量应用").await?;
+    let removed = call_method(&client, &process, &reset_all, &[], CALL_TIMEOUT)
+        .await
+        .expect_err("已删除的方法不应还能调用");
+    assert!(
+        matches!(removed, MethodCallError::Rejected { .. }),
+        "{removed:?}"
+    );
+
+    Ok(())
+}
+
+/// 方法写入与外部 Write 共用 limits 校验：越界拒绝且不落库，合法值才写入。
+#[tokio::test]
+async fn methods_enforce_target_limits() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let (config, settings) =
+        prepare_secure_config(port, &[("operator", "secret", "operator")], POINTS)?;
+    let (child, _logs) = spawn_capture(config.dir())?;
+    let _server = TestServer {
+        child,
+        _config: config,
+    };
+    let client = wait_connectable(&endpoint, &settings[0]).await?;
+    let ns = resolve_namespace(&client, NAMESPACE_URI).await?;
+    let process = ua::NodeId::string(ns, "Process");
+    let set_temperature = ua::NodeId::string(ns, "SetTemperature");
+
+    let rejected = call_method(
+        &client,
+        &process,
+        &set_temperature,
+        &[ua::Variant::scalar(ua::Double::new(120.0))],
+        CALL_TIMEOUT,
+    )
+    .await
+    .expect_err("超出 limits 的写入应被拒绝");
+    assert!(
+        matches!(
+            rejected,
+            MethodCallError::Rejected {
+                failure: MethodCallFailure::OutOfRange,
+                ..
+            }
+        ),
+        "{rejected:?}"
+    );
+
+    let temperature = ua::NodeId::string(ns, "Temperature");
+    let value = client.read_value(&temperature).await?;
+    assert_eq!(
+        value
+            .value()
+            .and_then(|variant| variant.to_scalar::<ua::Double>())
+            .map(|value| value.value()),
+        Some(25.0),
+        "被拒绝的方法写入不应改变点位值"
+    );
+
+    let outputs = call_method(
+        &client,
+        &process,
+        &set_temperature,
+        &[ua::Variant::scalar(ua::Double::new(50.0))],
+        CALL_TIMEOUT,
+    )
+    .await
+    .context("limits 内的写入应成功")?;
+    assert_eq!(
+        outputs[0]
+            .to_scalar::<ua::Double>()
+            .map(|value| value.value()),
+        Some(50.0)
+    );
+    let value = client.read_value(&temperature).await?;
+    assert_eq!(
+        value
+            .value()
+            .and_then(|variant| variant.to_scalar::<ua::Double>())
+            .map(|value| value.value()),
+        Some(50.0)
     );
 
     Ok(())

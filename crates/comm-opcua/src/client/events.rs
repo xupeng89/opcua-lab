@@ -28,6 +28,8 @@ pub struct EventNotification {
     /// 服务端接收/记录事件的时间；历史读取时与 Time（事件发生时间）区分。
     pub receive_time: Option<SystemTime>,
     pub message: String,
+    /// 订阅时通过 `EventOptions::extra_fields` 声明的自定义字段（按声明顺序，展示文本）。
+    pub extra_fields: Vec<(String, String)>,
     /// 原始字段文本，排查自定义事件类型时保留；标准字段已解析到上面的结构体。
     pub raw_fields: Vec<String>,
 }
@@ -50,15 +52,26 @@ impl EventNotification {
                 )
             })
             .unwrap_or_else(|| "--:--:--".into());
-        format!(
+        let base = format!(
             "[{time}] {} {} (severity {})",
             self.source_name, self.message, self.severity
-        )
+        );
+        if self.extra_fields.is_empty() {
+            base
+        } else {
+            let extras = self
+                .extra_fields
+                .iter()
+                .map(|(name, value)| format!("{name}={value}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{base} | {extras}")
+        }
     }
 }
 
 /// 事件订阅参数。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventOptions {
     pub publishing_interval: Duration,
     pub queue_size: u32,
@@ -66,6 +79,8 @@ pub struct EventOptions {
     pub max_keep_alive_count: NonZeroU32,
     /// 事件 severity 下限；低于该值的通知在客户端丢弃，0 表示不过滤。
     pub min_severity: u16,
+    /// 额外选择的自定义事件字段名（按 ns0 BrowseName 匹配）；缺省只选择标准字段。
+    pub extra_fields: Vec<String>,
 }
 
 impl Default for EventOptions {
@@ -76,6 +91,7 @@ impl Default for EventOptions {
             lifetime_count: 10_000,
             max_keep_alive_count: NonZeroU32::new(10).expect("10 非零"),
             min_severity: 0,
+            extra_fields: Vec::new(),
         }
     }
 }
@@ -107,9 +123,15 @@ fn event_operand(name: &str) -> ua::SimpleAttributeOperand {
 }
 
 pub(crate) fn event_select_clauses() -> Vec<ua::SimpleAttributeOperand> {
+    select_clauses_for(&[])
+}
+
+/// 标准 7 字段 + 当前订阅声明的自定义字段。
+fn select_clauses_for(extra_fields: &[String]) -> Vec<ua::SimpleAttributeOperand> {
     EVENT_FIELDS
         .iter()
         .map(|name| event_operand(name))
+        .chain(extra_fields.iter().map(|name| event_operand(name)))
         .collect()
 }
 
@@ -117,20 +139,12 @@ pub(crate) fn event_filter() -> ua::EventFilter {
     ua::EventFilter::init().with_select_clauses(&event_select_clauses())
 }
 
-/// 按 severity 下限构造事件订阅滤镜：`> 0` 时把条件放进服务端 WhereClause，`0` 时不带。
-fn event_filter_for(min_severity: u16) -> ua::EventFilter {
-    if min_severity > 0 {
-        event_filter_with_min_severity(min_severity)
-    } else {
-        event_filter()
+/// 按 severity 下限与额外字段构造事件滤镜：`min_severity > 0` 时带 WhereClause。
+fn event_filter_with_fields(min_severity: u16, extra_fields: &[String]) -> ua::EventFilter {
+    let clauses = select_clauses_for(extra_fields);
+    if min_severity == 0 {
+        return ua::EventFilter::init().with_select_clauses(&clauses);
     }
-}
-
-/// 事件过滤器：SelectClauses 为 7 个标准字段，并保留 `Severity >= min_severity` 的事件。
-///
-/// 可直接用于自建的事件监控项；[`EventSession`] 在 `min_severity > 0` 时自动使用它，
-/// 把过滤下推到服务端（服务端拒绝带 WhereClause 的监控项时回退为不带滤镜并在客户端兜底过滤）。
-pub fn event_filter_with_min_severity(min_severity: u16) -> ua::EventFilter {
     let field: Box<dyn open62541::FilterOperand> = Box::new(event_operand("Severity"));
     let threshold: Box<dyn open62541::FilterOperand> = Box::new(ua::LiteralOperand::new(
         ua::Variant::scalar(ua::UInt16::new(min_severity)),
@@ -139,8 +153,16 @@ pub fn event_filter_with_min_severity(min_severity: u16) -> ua::EventFilter {
         .with_filter_operator(ua::FilterOperator::GREATERTHANOREQUAL)
         .with_filter_operands(&[field, threshold]);
     ua::EventFilter::init()
-        .with_select_clauses(&event_select_clauses())
+        .with_select_clauses(&clauses)
         .with_where_clause(ua::ContentFilter::init().with_elements(&[element]))
+}
+
+/// 事件过滤器：SelectClauses 为 7 个标准字段，并保留 `Severity >= min_severity` 的事件。
+///
+/// 可直接用于自建的事件监控项；[`EventSession`] 在 `min_severity > 0` 时自动使用它，
+/// 把过滤下推到服务端（服务端拒绝带 WhereClause 的监控项时回退为不带滤镜并在客户端兜底过滤）。
+pub fn event_filter_with_min_severity(min_severity: u16) -> ua::EventFilter {
+    event_filter_with_fields(min_severity, &[])
 }
 
 fn localized_text(value: &ua::Variant) -> Option<String> {
@@ -150,6 +172,13 @@ fn localized_text(value: &ua::Variant) -> Option<String> {
 }
 
 pub(crate) fn parse_event(fields: &[ua::Variant]) -> EventNotification {
+    parse_event_with_fields(fields, &[])
+}
+
+pub(crate) fn parse_event_with_fields(
+    fields: &[ua::Variant],
+    extra_names: &[String],
+) -> EventNotification {
     let field = |index: usize| fields.get(index);
     let event_id = field(0).map(variant_to_string).unwrap_or_default();
     let event_id_bytes = field(0)
@@ -176,6 +205,17 @@ pub(crate) fn parse_event(fields: &[ua::Variant]) -> EventNotification {
         .and_then(|value| value.to_scalar::<ua::DateTime>())
         .and_then(|time| ua_datetime_to_systemtime(&time));
 
+    let extra_fields = extra_names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| {
+            let value = field(EVENT_FIELDS.len() + index)
+                .map(variant_to_string)
+                .unwrap_or_default();
+            (name.clone(), value)
+        })
+        .collect();
+
     EventNotification {
         event_id,
         event_id_bytes,
@@ -185,6 +225,7 @@ pub(crate) fn parse_event(fields: &[ua::Variant]) -> EventNotification {
         time,
         receive_time,
         message,
+        extra_fields,
         raw_fields: fields.iter().map(variant_to_string).collect(),
     }
 }
@@ -262,8 +303,8 @@ impl EventSession {
         let items = match Self::create_items(
             &subscription,
             source_id,
-            event_filter_for(options.min_severity),
-            options,
+            event_filter_with_fields(options.min_severity, &options.extra_fields),
+            options.clone(),
             tx.clone(),
         )
         .await
@@ -271,11 +312,17 @@ impl EventSession {
             Ok(items) => items,
             Err(error) if options.min_severity > 0 => {
                 // 兼容回退：服务端不支持事件 WhereClause 时改用普通滤镜 + 客户端后置过滤。
-                Self::create_items(&subscription, source_id, event_filter(), options, tx)
-                    .await
-                    .with_context(|| {
-                        format!("带 WhereClause 的事件监控项被拒绝（{error:#}），无滤镜重试也失败")
-                    })?
+                Self::create_items(
+                    &subscription,
+                    source_id,
+                    event_filter_with_fields(0, &options.extra_fields),
+                    options,
+                    tx,
+                )
+                .await
+                .with_context(|| {
+                    format!("带 WhereClause 的事件监控项被拒绝（{error:#}），无滤镜重试也失败")
+                })?
             }
             Err(error) => return Err(error),
         };
@@ -296,7 +343,7 @@ impl EventSession {
         options: EventOptions,
         tx: mpsc::UnboundedSender<EventNotification>,
     ) -> Result<Vec<MonitoredItemHandle>> {
-        let event_options = options;
+        let event_options = options.clone();
         let request = MonitoredItemCreateRequestBuilder::new([source_id.clone()])
             .attribute_id(ua::AttributeId::EVENTNOTIFIER)
             .filter(filter)
@@ -306,11 +353,12 @@ impl EventSession {
         let results = subscription
             .create_monitored_items_callback(request, move |_| {
                 let tx = tx.clone();
+                let event_options = event_options.clone();
                 move |value: MonitoredItemValue| {
                     let Some(fields) = value.fields() else {
                         return;
                     };
-                    let event = parse_event(fields);
+                    let event = parse_event_with_fields(fields, &event_options.extra_fields);
                     // 客户端兜底：服务端忽略 WhereClause 或走了无滤镜回退时仍能按配置过滤。
                     if event_options.allows(event.severity) {
                         let _unused = tx.send(event);
@@ -352,7 +400,7 @@ mod tests {
 
     #[test]
     fn filter_selection_pushes_severity_threshold_to_server() {
-        let plain = event_filter_for(0);
+        let plain = event_filter_with_fields(0, &[]);
         let raw = raw_filter(&plain);
         assert_eq!(raw.selectClausesSize, 7);
         assert_eq!(
@@ -361,7 +409,7 @@ mod tests {
         );
 
         // 原始结构只做浅拷贝：filter 必须活到断言结束。
-        let filtered = event_filter_for(700);
+        let filtered = event_filter_with_fields(700, &[]);
         let raw = raw_filter(&filtered);
         assert_eq!(raw.selectClausesSize, 7);
         assert_eq!(
@@ -384,10 +432,43 @@ mod tests {
     }
 
     #[test]
+    fn filter_adds_extra_select_clauses() {
+        let filtered =
+            event_filter_with_fields(500, &["CurrentValue".to_owned(), "Threshold".to_owned()]);
+        let raw = raw_filter(&filtered);
+        assert_eq!(raw.selectClausesSize, 9);
+    }
+
+    #[test]
     fn parse_event_handles_missing_and_text_fields() {
         let event = parse_event(&[]);
         assert_eq!(event.severity, 0);
         assert_eq!(event.message, "");
+        assert!(event.extra_fields.is_empty());
         assert!(event.summary().contains("--:--:--"));
+    }
+
+    #[test]
+    fn parse_event_reads_extra_fields_and_summary() {
+        let mut fields = Vec::new();
+        for _ in 0..EVENT_FIELDS.len() {
+            fields.push(ua::Variant::scalar(ua::String::new("").unwrap()));
+        }
+        fields.push(ua::Variant::scalar(ua::Double::new(42.5)));
+        fields.push(ua::Variant::scalar(ua::String::new("abc").unwrap()));
+        let event =
+            parse_event_with_fields(&fields, &["CurrentValue".to_owned(), "Point".to_owned()]);
+        assert_eq!(
+            event.extra_fields,
+            vec![
+                ("CurrentValue".to_owned(), "42.500".to_owned()),
+                ("Point".to_owned(), "abc".to_owned())
+            ]
+        );
+        let summary = event.summary();
+        assert!(
+            summary.contains("| CurrentValue=42.500, Point=abc"),
+            "{summary}"
+        );
     }
 }

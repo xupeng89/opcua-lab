@@ -24,6 +24,8 @@ pub enum MethodCallFailure {
     OutOfRange,
     /// 当前角色不可调用该方法。
     AccessDenied,
+    /// 目标点位只读，方法拒绝写入。
+    NotWritable,
     /// 方法不存在或不可执行。
     NotExecutable,
     /// 服务端内部错误。
@@ -204,6 +206,8 @@ fn classify(error: Error) -> MethodCallError {
         MethodCallFailure::OutOfRange
     } else if status == ua::StatusCode::BADUSERACCESSDENIED {
         MethodCallFailure::AccessDenied
+    } else if status == ua::StatusCode::BADNOTWRITABLE {
+        MethodCallFailure::NotWritable
     } else if status == ua::StatusCode::BADNOTEXECUTABLE
         || status == ua::StatusCode::BADMETHODINVALID
     {

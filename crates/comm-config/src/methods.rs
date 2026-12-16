@@ -4,7 +4,7 @@
 //! 值作为唯一输出参数返回。方法节点本身不带业务逻辑，执行仍由 Server 侧完成；
 //! 这样配置可以独立校验，客户端也能通过 `InputArguments` 读到完整签名。
 
-use crate::points::{PointConfig, PointDataType, PointsConfig};
+use crate::points::{PointAccess, PointConfig, PointDataType, PointsConfig};
 use open62541_sys::{
     UA_NS0ID_BOOLEAN, UA_NS0ID_DOUBLE, UA_NS0ID_INT32, UA_NS0ID_INT64, UA_NS0ID_STRING,
     UA_NS0ID_UINT32,
@@ -213,6 +213,13 @@ pub fn validate_methods(config: &PointsConfig) -> anyhow::Result<()> {
         };
         // 目标点位与方法 ns 的一致性由端点校验负责（未暴露时跳过）。
 
+        if target.access != PointAccess::ReadWrite {
+            anyhow::bail!(
+                "方法 {} 的目标点位 {} 是只读（access = read_only），不能作为写入目标",
+                method.id,
+                method.target
+            );
+        }
         if target.data_type == PointDataType::Structure {
             anyhow::bail!(
                 "方法 {} 的目标点位 {} 是结构类型，v1 不支持 Methods 写结构体",
@@ -626,6 +633,33 @@ target = "Counter"
             error.to_string().contains("必须配置一个 input_args"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn method_target_must_be_writable() {
+        let config = parse(
+            r#"
+[[points]]
+id = "ReadOnlyValue"
+parent = "Process"
+browse_name = "ReadOnlyValue"
+display_name = "ReadOnlyValue"
+data_type = "int64"
+initial_value = 0
+access = "read_only"
+
+[[methods]]
+id = "ResetReadOnly"
+display_name = "Reset ReadOnly"
+parent = "Process"
+role = "operator"
+target = "ReadOnlyValue"
+value = 0
+"#,
+        );
+
+        let error = validate_points(&config).expect_err("只读点位不能作为方法写入目标");
+        assert!(error.to_string().contains("只读"), "{error}");
     }
 
     #[test]

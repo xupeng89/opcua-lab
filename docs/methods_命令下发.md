@@ -1,6 +1,6 @@
 # Methods 命令下发（P1）
 
-> 状态：服务端 + 客户端调用已落地；TUI 调用入口待接入。
+> 状态：服务端 + 客户端调用 + Client TUI 调用入口均已落地。
 > 范围：只做“同步短动作 + 写点位”，不做长任务、异步回调、数组/结构体参数。
 
 ## 1. 配置契约
@@ -49,9 +49,10 @@ idempotent = true
 1. 有固定 `value`：忽略输入参数，把固定值写入 `target`；
 2. 无固定 `value`：必须配置一个输入参数，把参数写入 `target`；
 3. 配置输出参数：先检查目标值能否用输出类型表示，再写入，最后返回写入后的值；
-4. 写入走 `PointStore::update`（内部更新入口），不经过外部写入的 `writable/limits` 校验；方法本身由 `role` 控制。
+4. 写入与外部 OPC UA Write 共用 `PointStore::write_external`：校验点位 `access = read_write` 与 `limits` 范围，写入成功后记录历史、入 `WriteBackQueue`（配置了下游回写时与普通 Write 一样下发到 Modbus/PLC），并累加 `WriteStats` 的 `accepted` / `rejected`；
+5. 失败状态码：目标只读 → `BadNotWritable`，目标点位不存在 → `BadNodeIdUnknown`，超出 `limits` → `BadOutOfRange`，类型不符 → `BadTypeMismatch`，非法值（如未知枚举标签）→ `BadInvalidArgument`。
 
-固定值与输入参数不能同时存在；`target` 必须是标量点位（Boolean/Int32/Int64/Double/String）。
+固定值与输入参数不能同时存在；`target` 必须是 `access = read_write` 的标量点位（Boolean/Int32/Int64/Double/String/Enum），只读点位会在配置校验期直接报错。
 
 ## 2. 权限与安全
 
@@ -76,7 +77,8 @@ idempotent = true
 | --- | --- | --- |
 | `BadArgumentsMissing` | `ArgumentsMissing` | 参数个数不足 |
 | `BadInvalidArgument` / `BadTypeMismatch` | `TypeMismatch` | 参数类型不符（open62541 在回调前预检，通常返回前者） |
-| `BadOutOfRange` | `OutOfRange` | 数值越界或 UInt32 收窄失败 |
+| `BadOutOfRange` | `OutOfRange` | 超出点位 `limits`、枚举值未定义或 UInt32 收窄失败 |
+| `BadNotWritable` | `NotWritable` | 目标点位只读（通常已被配置校验拦截） |
 | `BadUserAccessDenied` | `AccessDenied` | 角色不足 |
 | `BadNotExecutable` / `BadMethodInvalid` | `NotExecutable` | 方法不存在/不可执行 |
 | `BadInternalError` | `Internal` | 服务端内部错误 |
@@ -115,11 +117,11 @@ cargo test -p comm-tui
 
 TUI pty 冒烟：`/` 过滤 `SetValve` → `c` → 输入 `75` → `Enter` → `y`，Events 输出 `Method Process.SetValveOpening(75.000) accepted -> 75.000`。
 
-集成测试覆盖：方法节点浏览、`InputArguments` 读取、固定值调用、带参数调用、输出参数、PointStore 落库、缺参/类型错误、viewer 角色拒绝、审计行，以及修改 `points.toml` 新增方法后的热重载调用（`methods_change_hot_reloads_without_process_restart`）。TUI 单测覆盖方法节点标记、父对象解析、参数解析与 `y` 确认。
+集成测试覆盖：方法节点浏览、`InputArguments` 读取、固定值调用、带参数调用、输出参数、PointStore 落库、缺参/类型错误、viewer 角色拒绝、审计行、目标 `limits` 越界拒绝且不落库（`methods_enforce_target_limits`），以及修改 `points.toml` 后新增、修改、删除方法的增量热重载与同一会话直接调用（`methods_change_hot_reloads_without_process_restart`）。TUI 单测覆盖方法节点标记、父对象解析、参数解析与 `y` 确认。
 
 ## 7. 已知边界
 
-- Methods 配置变更随 `points.toml` 热重载生效：整代 Server 重建，方法和点位一起刷新，会话与订阅会短暂中断后自动重连；不需要重启进程；
+- Methods 配置变更随 `points.toml` 热重载增量生效：新增方法在线注册节点；修改同名方法先删除旧节点（含 InputArguments/OutputArguments 子节点）再按新配置注册；删除方法移除节点并注销授权；整个过程不重建 Server，会话与订阅保持；对象树/类型定义变化仍回退整代重建；
 - 回调运行在 open62541 服务线程，禁止 await、持有 tokio 锁或长阻塞；超过 100ms 会输出 slow 审计行；
 - open62541-rs 的 `MethodCallbackContext::input_arguments()` 在“0 个参数且底层指针不是空数组哨兵”时会触发内部断言，当前无参数方法不调用该访问器；有参数方法的类型/个数由 open62541 在回调前预检；
 - 不支持方法级自定义属性、数组参数、结构体参数与异步任务编排；

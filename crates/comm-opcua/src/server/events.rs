@@ -3,7 +3,7 @@
 //! 事件源对象必须显式设置 `EventNotifier = SubscribeToEvents`；open62541-rs 的
 //! `ObjectAttributes` 没有对应 builder，这里在 `init()` 之后受控写入 POD 字段。
 
-use comm_config::EventConfig;
+use comm_config::{EventConfig, EventFieldValue, EventTypeConfig};
 use comm_core::{PointQuality, PointStore, PointValue};
 use open62541::{DataType as _, Server, ua};
 use open62541_sys::{UA_EVENTNOTIFIERTYPE_SUBSCRIBETOEVENTS, UA_NS0ID_BASEEVENTTYPE};
@@ -31,6 +31,7 @@ pub(crate) fn with_event_notifier(mut attributes: ua::ObjectAttributes) -> ua::O
 pub(crate) struct EventTarget {
     pub server: Server,
     pub sources: HashMap<String, ua::NodeId>,
+    pub event_types: HashMap<String, ua::NodeId>,
 }
 
 /// 把点位值转成阈值比较用的 f64；只接受配置校验允许的标量数值类型。
@@ -46,9 +47,42 @@ fn numeric_value(value: &PointValue) -> Option<f64> {
 /// 事件监控线程：按固定节拍检查 PointStore，越限上升沿触发一次事件。
 ///
 /// 上升沿而不是每次采样都触发：阈值持续越限只报一次，回落后再次越限才重新报。
+/// 按规则 fields 构造 `KeyValueMap`；无字段配置时返回 `None`（走普通 create_event）。
+fn build_event_fields(
+    rule: &EventConfig,
+    type_def: &EventTypeConfig,
+    value: f64,
+) -> anyhow::Result<Option<ua::KeyValueMap>> {
+    let mut pairs = Vec::new();
+    for (name, raw) in &rule.fields {
+        let Some(field) = type_def.field(name) else {
+            continue;
+        };
+        let resolved = comm_config::resolve_event_field(rule, field, raw, value)?;
+        let variant = match resolved {
+            EventFieldValue::Boolean(flag) => ua::Variant::scalar(ua::Boolean::new(flag)),
+            EventFieldValue::Int32(number) => ua::Variant::scalar(ua::Int32::new(number)),
+            EventFieldValue::Int64(number) => ua::Variant::scalar(ua::Int64::new(number)),
+            EventFieldValue::Double(number) => ua::Variant::scalar(ua::Double::new(number)),
+            EventFieldValue::String(text) => ua::Variant::scalar(ua::String::new(&text)?),
+        };
+        pairs.push((ua::QualifiedName::new(0, &format!("/{name}")), variant));
+    }
+    if pairs.is_empty() {
+        return Ok(None);
+    }
+    let refs = pairs
+        .iter()
+        .map(|(key, value)| (key, value))
+        .collect::<Vec<_>>();
+    Ok(Some(ua::KeyValueMap::from_slice(&refs)))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn monitor_events(
     targets: &[EventTarget],
     rules: &[EventConfig],
+    event_type_defs: &[EventTypeConfig],
     source_names: &HashMap<String, String>,
     store: &PointStore,
     history: Option<&super::history::HistorySlot>,
@@ -98,12 +132,55 @@ pub(crate) fn monitor_events(
                         );
                         continue;
                     };
-                    match target.server.create_event(
-                        source,
-                        &ua::NodeId::ns0(UA_NS0ID_BASEEVENTTYPE),
-                        rule.severity,
-                        &localized,
-                    ) {
+                    let (event_type_id, fields) = match rule.event_type.as_deref() {
+                        None => (ua::NodeId::ns0(UA_NS0ID_BASEEVENTTYPE), None),
+                        Some(type_id) => {
+                            let Some(type_def) =
+                                event_type_defs.iter().find(|item| item.id == type_id)
+                            else {
+                                comm_core::log_err!(
+                                    "[Event:{}] 自定义事件类型不存在: {}",
+                                    rule.id,
+                                    type_id
+                                );
+                                continue;
+                            };
+                            let Some(type_node) = target.event_types.get(type_id) else {
+                                comm_core::log_err!(
+                                    "[Event:{}] 自定义事件类型 {} 未在该 Server 命名空间暴露，跳过",
+                                    rule.id,
+                                    type_id
+                                );
+                                continue;
+                            };
+                            match build_event_fields(rule, type_def, value) {
+                                Ok(fields) => (type_node.clone(), fields),
+                                Err(error) => {
+                                    comm_core::log_err!(
+                                        "[Event:{}] 生成自定义字段失败: {error:#}",
+                                        rule.id
+                                    );
+                                    continue;
+                                }
+                            }
+                        }
+                    };
+                    let triggered = match &fields {
+                        Some(fields) => target.server.create_event_with_fields(
+                            source,
+                            &event_type_id,
+                            rule.severity,
+                            &localized,
+                            fields,
+                        ),
+                        None => target.server.create_event(
+                            source,
+                            &event_type_id,
+                            rule.severity,
+                            &localized,
+                        ),
+                    };
+                    match triggered {
                         Ok(event_id) => {
                             if !recorded && let Some(slot) = history {
                                 super::history::current_store(slot).record_event(

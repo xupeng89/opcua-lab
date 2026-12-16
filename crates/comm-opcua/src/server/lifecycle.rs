@@ -69,6 +69,7 @@ fn run_generation(
 
         // 事件监控线程与 Server 同代：配置重载后 rules/source 映射一起重建。
         let event_rules = context.points.events.clone();
+        let event_type_defs = context.points.event_types.clone();
         let event_source_names: std::collections::HashMap<String, String> = context
             .points
             .objects
@@ -80,6 +81,7 @@ fn run_generation(
             .map(|runtime| EventTarget {
                 server: runtime.server.clone(),
                 sources: runtime.event_sources.clone(),
+                event_types: runtime.event_types.clone(),
             })
             .collect();
         let event_running = Arc::new(AtomicBool::new(true));
@@ -95,6 +97,7 @@ fn run_generation(
                 monitor_events(
                     &event_targets,
                     &event_rules,
+                    &event_type_defs,
                     &event_source_names,
                     &store,
                     event_history.as_ref(),
@@ -121,6 +124,7 @@ fn run_generation(
                 diagnostics,
                 authorization,
                 event_sources: _,
+                event_types: _,
                 _history: _,
                 layout: _,
             } = runtime;

@@ -8,7 +8,10 @@ use crate::authorization::Authorization;
 use crate::data_source::{PointDataSource, WriteStats};
 use crate::security::SecuritySettings;
 use anyhow::{Context, Result};
-use comm_config::{OpcuaConfig, PointAccess, PointConfig, PointDataType, PointsConfig};
+use comm_config::{
+    EventFieldType, EventTypeConfig, OpcuaConfig, PointAccess, PointConfig, PointDataType,
+    PointsConfig, ViewConfig,
+};
 use comm_core::PointStore;
 use open62541::{
     Attributes, CustomDataType, DataTypeNode, Node, ObjectNode, Server, ServerRunner, VariableNode,
@@ -16,12 +19,13 @@ use open62541::{
 };
 use open62541_sys::{
     UA_NS0ID_ANALOGITEMTYPE, UA_NS0ID_BASEDATATYPE, UA_NS0ID_BASEDATAVARIABLETYPE,
-    UA_NS0ID_BASEOBJECTTYPE, UA_NS0ID_DATATYPEENCODINGTYPE, UA_NS0ID_ENUMERATION,
-    UA_NS0ID_ENUMVALUETYPE, UA_NS0ID_EUINFORMATION, UA_NS0ID_HASCOMPONENT, UA_NS0ID_HASENCODING,
-    UA_NS0ID_HASMODELLINGRULE, UA_NS0ID_HASPROPERTY, UA_NS0ID_HASSUBTYPE, UA_NS0ID_LOCALIZEDTEXT,
-    UA_NS0ID_MODELLINGRULE_MANDATORY, UA_NS0ID_OBJECTSFOLDER, UA_NS0ID_ORGANIZES,
-    UA_NS0ID_PROPERTYTYPE, UA_NS0ID_RANGE, UA_NS0ID_STRING, UA_NS0ID_STRUCTURE, UA_NS0ID_UINT32,
-    UA_NS0ID_UINT64, UA_NS0ID_VIEWSFOLDER,
+    UA_NS0ID_BASEEVENTTYPE, UA_NS0ID_BASEOBJECTTYPE, UA_NS0ID_BOOLEAN,
+    UA_NS0ID_DATATYPEENCODINGTYPE, UA_NS0ID_DOUBLE, UA_NS0ID_ENUMERATION, UA_NS0ID_ENUMVALUETYPE,
+    UA_NS0ID_EUINFORMATION, UA_NS0ID_HASCOMPONENT, UA_NS0ID_HASENCODING, UA_NS0ID_HASMODELLINGRULE,
+    UA_NS0ID_HASPROPERTY, UA_NS0ID_HASSUBTYPE, UA_NS0ID_INT32, UA_NS0ID_INT64,
+    UA_NS0ID_LOCALIZEDTEXT, UA_NS0ID_MODELLINGRULE_MANDATORY, UA_NS0ID_OBJECTSFOLDER,
+    UA_NS0ID_ORGANIZES, UA_NS0ID_PROPERTYTYPE, UA_NS0ID_RANGE, UA_NS0ID_STRING, UA_NS0ID_STRUCTURE,
+    UA_NS0ID_UINT32, UA_NS0ID_UINT64, UA_NS0ID_VIEWSFOLDER,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -43,6 +47,8 @@ pub(crate) struct ServerRuntime {
     pub(crate) authorization: Option<Arc<Authorization>>,
     /// 事件规则引用到的对象 ID → 本 Server 命名空间下的 NodeId。
     pub(crate) event_sources: HashMap<String, ua::NodeId>,
+    /// 已暴露的自定义事件类型 ID → EventType 节点 NodeId。
+    pub(crate) event_types: HashMap<String, ua::NodeId>,
     /// 历史缓冲由所有 Server 实例共享；同时用于保持原生回调上下文存活。
     pub(crate) _history: HistorySlot,
     /// 地址空间布局索引（命名空间、对象与类型节点映射），增量热更新复用。
@@ -399,6 +405,61 @@ fn add_type_member(
                 format!(
                     "为类型 {owner_id} 成员 {} 的 EngineeringUnits 添加 ModellingRule 失败",
                     member.browse_name
+                )
+            })?;
+    }
+    Ok(())
+}
+
+/// 为自定义 EventType 添加字段属性节点（HasProperty + Mandatory 建模规则）。
+fn add_event_type_fields(
+    server: &Server,
+    ns: u16,
+    type_node_id: &ua::NodeId,
+    event_type: &EventTypeConfig,
+) -> Result<()> {
+    for field in &event_type.fields {
+        let data_type = ua::NodeId::ns0(match field.data_type {
+            EventFieldType::Boolean => UA_NS0ID_BOOLEAN,
+            EventFieldType::Int32 => UA_NS0ID_INT32,
+            EventFieldType::Int64 => UA_NS0ID_INT64,
+            EventFieldType::Double => UA_NS0ID_DOUBLE,
+            EventFieldType::String => UA_NS0ID_STRING,
+        });
+        let display_name = ua::LocalizedText::new("zh-CN", &field.name)?;
+        let mut attributes = ua::VariableAttributes::default()
+            .with_data_type(&data_type)
+            .with_value_rank(-1)
+            .with_access_level(&ua::AccessLevelType::NONE.with_current_read(true))
+            .with_display_name(&display_name);
+        if let Some(description) = field.description.as_deref() {
+            attributes =
+                attributes.with_description(&ua::LocalizedText::new("zh-CN", description)?);
+        }
+        let field_node_id = ua::NodeId::string(ns, &format!("{}.{}", event_type.id, field.name));
+        let added = server
+            .add_variable_node(VariableNode {
+                requested_new_node_id: Some(field_node_id),
+                parent_node_id: type_node_id.clone(),
+                reference_type_id: ua::NodeId::ns0(UA_NS0ID_HASPROPERTY),
+                browse_name: ua::QualifiedName::new(0, &field.name),
+                type_definition: ua::NodeId::ns0(UA_NS0ID_PROPERTYTYPE),
+                attributes,
+            })
+            .with_context(|| {
+                format!("注册 EventType {} 字段 {} 失败", event_type.id, field.name)
+            })?;
+        server
+            .add_reference(
+                &added,
+                &ua::NodeId::ns0(UA_NS0ID_HASMODELLINGRULE),
+                &ua::ExpandedNodeId::numeric(0, UA_NS0ID_MODELLINGRULE_MANDATORY),
+                true,
+            )
+            .with_context(|| {
+                format!(
+                    "添加 EventType {} 字段 {} 的 ModellingRule 失败",
+                    event_type.id, field.name
                 )
             })?;
     }
@@ -781,6 +842,48 @@ pub(crate) fn configure_server(
         pending_types = unresolved;
     }
 
+    // 配置级自定义 EventType：挂在 super_type（缺省 BaseEventType）下的 HasSubtype，
+    // 每个字段是 ns0 BrowseName 的 HasProperty 属性节点并带 Mandatory 规则。
+    let mut event_types: HashMap<String, ua::NodeId> = HashMap::new();
+    for event_type in &points.event_types {
+        let Some(ns) = resolve_node_namespace(
+            event_type.namespace.as_deref(),
+            primary,
+            &opcua.namespace_uris,
+            &ns_list,
+        ) else {
+            continue;
+        };
+        let super_type = match event_type.super_type.as_deref() {
+            None => ua::NodeId::ns0(UA_NS0ID_BASEEVENTTYPE),
+            Some(text) => text.parse::<ua::NodeId>().with_context(|| {
+                format!("EventType {} 的 super_type 无法解析: {text}", event_type.id)
+            })?,
+        };
+        let node_id = ua::NodeId::string(ns, &event_type.id);
+        let display_name = ua::LocalizedText::new("zh-CN", &event_type.display_name)?;
+        let mut attributes = ua::ObjectTypeAttributes::default()
+            .with_display_name(&display_name)
+            .with_is_abstract(false);
+        if let Some(description) = event_type.description.as_deref() {
+            attributes =
+                attributes.with_description(&ua::LocalizedText::new("zh-CN", description)?);
+        }
+        server
+            .add_node(
+                Node::new(
+                    super_type,
+                    ua::NodeId::ns0(UA_NS0ID_HASSUBTYPE),
+                    ua::QualifiedName::new(ns, event_type.browse_name()),
+                    attributes,
+                )
+                .with_requested_new_node_id(node_id.clone()),
+            )
+            .with_context(|| format!("注册 EventType {} 失败", event_type.id))?;
+        add_event_type_fields(&server, ns, &node_id, event_type)?;
+        event_types.insert(event_type.id.clone(), node_id);
+    }
+
     let mut variable_types: HashMap<String, (u16, ua::NodeId)> = HashMap::new();
     let mut skipped_variable_types: HashSet<String> = HashSet::new();
     let mut pending_types: Vec<&comm_config::VariableTypeConfig> =
@@ -988,7 +1091,7 @@ pub(crate) fn configure_server(
     // 自定义 View 不改变节点原有父子关系，只额外加一条 Organizes 引用。
     let mut view_nodes: HashMap<String, (u16, ua::NodeId)> = objects.clone();
 
-    // Methods 挂在对象下，先于点位变量注册；回调直接写 PointStore。
+    // Methods 挂在对象下，先于点位变量注册；回调经 write_external 写 PointStore。
     super::methods::register_methods(
         &server,
         &opcua.namespace_uris,
@@ -998,6 +1101,8 @@ pub(crate) fn configure_server(
         &objects,
         &skipped_objects,
         point_store,
+        write_stats,
+        write_back,
         authorization.as_deref(),
         history,
     )?;
@@ -1135,6 +1240,7 @@ pub(crate) fn configure_server(
         },
         authorization,
         event_sources,
+        event_types,
         _history: Arc::clone(history),
         layout,
     })
@@ -1481,6 +1587,147 @@ pub(crate) fn update_point_metadata(
         }
     }
     Ok(())
+}
+
+/// 解析 View 引用的目标节点（对象或点位）；未注册/被跳过时返回 None。
+fn view_target_node(
+    layout: &NodeLayout,
+    points: &PointsConfig,
+    target: &str,
+) -> Option<(u16, ua::NodeId)> {
+    if let Some(node) = layout.objects.get(target) {
+        return Some(node.clone());
+    }
+    let point = points.points.iter().find(|item| item.id == target)?;
+    if !layout.objects.contains_key(&point.parent) {
+        return None;
+    }
+    if point.data_type == PointDataType::Enum
+        && point
+            .enum_type
+            .as_deref()
+            .is_none_or(|name| !layout.enum_nodes.contains_key(name))
+    {
+        return None;
+    }
+    if point.data_type == PointDataType::Structure
+        && point
+            .struct_type
+            .as_deref()
+            .is_none_or(|name| !layout.struct_types.contains_key(name))
+    {
+        return None;
+    }
+    let ns = resolve_node_namespace(
+        point.namespace.as_deref(),
+        &layout.primary,
+        &layout.namespace_uris,
+        &layout.ns_list,
+    )?;
+    Some((ns, ua::NodeId::string(ns, &point.id)))
+}
+
+/// 在线注册单个 View 节点及其 Organizes 引用与 Description 属性（增量热更新使用）。
+pub(crate) fn register_view_node(
+    server: &Server,
+    layout: &NodeLayout,
+    view: &ViewConfig,
+    points: &PointsConfig,
+) -> Result<()> {
+    let Some(ns) = resolve_node_namespace(
+        view.namespace.as_deref(),
+        &layout.primary,
+        &layout.namespace_uris,
+        &layout.ns_list,
+    ) else {
+        return Ok(());
+    };
+    let targets = view
+        .nodes
+        .iter()
+        .filter_map(|target| view_target_node(layout, points, target).map(|node| (target, node)))
+        .collect::<Vec<_>>();
+    if targets.is_empty() {
+        return Ok(());
+    }
+    for (target, (target_ns, _)) in &targets {
+        anyhow::ensure!(
+            *target_ns == ns,
+            "View {} 与目标节点 {} 的 namespace 不一致（{} != {}）",
+            view.id,
+            target,
+            target_ns,
+            ns
+        );
+    }
+
+    let view_node_id = ua::NodeId::string(ns, &view.id);
+    let display_name = ua::LocalizedText::new("zh-CN", &view.display_name)?;
+    let attributes = ua::ViewAttributes::default().with_display_name(&display_name);
+    let node = Node::new(
+        ua::NodeId::ns0(UA_NS0ID_VIEWSFOLDER),
+        ua::NodeId::ns0(UA_NS0ID_ORGANIZES),
+        ua::QualifiedName::new(ns, view.browse_name()),
+        attributes,
+    )
+    .with_requested_new_node_id(view_node_id.clone());
+
+    let added = server
+        .add_node(node)
+        .with_context(|| format!("注册 View {} 失败", view.id))?;
+    for (target, (_, target_node)) in &targets {
+        server
+            .add_reference(
+                &added,
+                &ua::NodeId::ns0(UA_NS0ID_ORGANIZES),
+                &target_node.clone().into(),
+                true,
+            )
+            .with_context(|| format!("View {} 添加引用 {} 失败", view.id, target))?;
+    }
+    if let Some(description) = view.description.as_deref() {
+        add_text_property(
+            server,
+            ns,
+            &view_node_id,
+            &view.id,
+            "Description",
+            description,
+        )?;
+    }
+    Ok(())
+}
+
+/// 在线删除单个 View 节点：只删除它的属性子节点和 View 节点本身，目标节点不受影响。
+pub(crate) fn remove_view_node(
+    server: &Server,
+    layout: &NodeLayout,
+    view: &ViewConfig,
+) -> Result<()> {
+    let Some(ns) = resolve_node_namespace(
+        view.namespace.as_deref(),
+        &layout.primary,
+        &layout.namespace_uris,
+        &layout.ns_list,
+    ) else {
+        return Ok(());
+    };
+    let node_id = ua::NodeId::string(ns, &view.id);
+    // 只按 HasProperty 找子节点：View 的 Organizes 引用指向目标节点，不能误删。
+    if let Ok((references, _)) = server.browse(
+        64,
+        &ua::BrowseDescription::default()
+            .with_node_id(&node_id)
+            .with_reference_type_id(&ua::NodeId::ns0(UA_NS0ID_HASPROPERTY))
+            .with_include_subtypes(true),
+    ) {
+        for reference in references {
+            let child = reference.node_id().node_id().clone();
+            let _ = server.delete_node(&child);
+        }
+    }
+    let deleted = server.delete_node(&node_id);
+    deleted.with_context(|| format!("删除 View {} 的节点失败", view.id))
 }
 
 /// 删除元数据属性子节点；未配置对应字段时节点本来就不存在，忽略删除失败。

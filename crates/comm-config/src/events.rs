@@ -4,6 +4,7 @@
 //! 服务端按当前 PointStore 值做上升沿检测，避免阈值持续越限时每个采样周期都刷事件。
 
 use serde::Deserialize;
+use std::collections::BTreeMap;
 
 /// 阈值方向；只支持数值点位的简单越限，复杂条件交给采集侧或后续版本。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -35,6 +36,159 @@ impl EventCondition {
     }
 }
 
+/// 自定义事件字段支持的数据类型（标量白名单）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EventFieldType {
+    Boolean,
+    Int32,
+    Int64,
+    Double,
+    String,
+}
+
+/// 自定义事件类型下的一个字段声明。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EventFieldConfig {
+    pub name: String,
+    pub data_type: EventFieldType,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+/// 配置级自定义 EventType，对应 `config/points.toml` 的 `[[event_types]]`。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EventTypeConfig {
+    pub id: String,
+    #[serde(default)]
+    pub namespace: Option<String>,
+    #[serde(default)]
+    pub browse_name: Option<String>,
+    pub display_name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    /// 父类型 NodeId 文本；缺省 BaseEventType（i=2041）。
+    #[serde(default)]
+    pub super_type: Option<String>,
+    pub fields: Vec<EventFieldConfig>,
+}
+
+impl EventTypeConfig {
+    /// BrowseName 缺省回退 id。
+    pub fn browse_name(&self) -> &str {
+        self.browse_name.as_deref().unwrap_or(&self.id)
+    }
+
+    /// 按字段名查找声明。
+    pub fn field(&self, name: &str) -> Option<&EventFieldConfig> {
+        self.fields.iter().find(|field| field.name == name)
+    }
+}
+
+/// 字段模板替换后的值；服务端按此编码为 UA Variant。
+#[derive(Debug, Clone, PartialEq)]
+pub enum EventFieldValue {
+    Boolean(bool),
+    Int32(i32),
+    Int64(i64),
+    Double(f64),
+    String(String),
+}
+
+/// 替换模板占位符：`{value}`（当前值三位小数）、`{threshold}`（阈值三位小数）、
+/// `{point}`（点位 ID）、`{source}`（事件源对象 ID）。
+pub fn expand_event_template(template: &str, rule: &EventConfig, value: f64) -> String {
+    template
+        .replace("{value}", &format_number(value))
+        .replace("{threshold}", &format_number(rule.threshold))
+        .replace("{point}", &rule.point)
+        .replace("{source}", &rule.source)
+}
+
+/// 把规则的字段配置值解析为声明的字段类型。
+///
+/// `raw` 为 TOML 值：字符串按模板展开后再按类型解析；其他字面量直接按类型校验。
+pub fn resolve_event_field(
+    rule: &EventConfig,
+    field: &EventFieldConfig,
+    raw: &toml::Value,
+    value: f64,
+) -> anyhow::Result<EventFieldValue> {
+    let text = match raw {
+        toml::Value::String(template) => Some(expand_event_template(template, rule, value)),
+        _ => None,
+    };
+    match field.data_type {
+        EventFieldType::Boolean => {
+            let flag = match raw {
+                toml::Value::Boolean(flag) => *flag,
+                toml::Value::String(_) => match text.as_deref().unwrap_or("").trim() {
+                    "true" => true,
+                    "false" => false,
+                    other => anyhow::bail!(
+                        "字段 {} 需要布尔值（true/false），实际为 \"{other}\"",
+                        field.name
+                    ),
+                },
+                _ => anyhow::bail!("字段 {} 需要布尔值", field.name),
+            };
+            Ok(EventFieldValue::Boolean(flag))
+        }
+        EventFieldType::Int32 => {
+            let number = match raw {
+                toml::Value::Integer(number) => i32::try_from(*number)
+                    .map_err(|_| anyhow::anyhow!("字段 {} 超出 Int32 范围", field.name))?,
+                toml::Value::String(_) => text
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim()
+                    .parse::<i32>()
+                    .map_err(|_| anyhow::anyhow!("字段 {} 无法解析为 Int32", field.name))?,
+                _ => anyhow::bail!("字段 {} 需要 Int32 整数", field.name),
+            };
+            Ok(EventFieldValue::Int32(number))
+        }
+        EventFieldType::Int64 => {
+            let number = match raw {
+                toml::Value::Integer(number) => *number,
+                toml::Value::String(_) => text
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim()
+                    .parse::<i64>()
+                    .map_err(|_| anyhow::anyhow!("字段 {} 无法解析为 Int64", field.name))?,
+                _ => anyhow::bail!("字段 {} 需要 Int64 整数", field.name),
+            };
+            Ok(EventFieldValue::Int64(number))
+        }
+        EventFieldType::Double => {
+            let number = match raw {
+                toml::Value::Float(number) => *number,
+                toml::Value::Integer(number) => *number as f64,
+                toml::Value::String(_) => text
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim()
+                    .parse::<f64>()
+                    .map_err(|_| anyhow::anyhow!("字段 {} 无法解析为 Double", field.name))?,
+                _ => anyhow::bail!("字段 {} 需要 Double 数值", field.name),
+            };
+            anyhow::ensure!(
+                number.is_finite(),
+                "字段 {} 的 Double 值必须是有限数",
+                field.name
+            );
+            Ok(EventFieldValue::Double(number))
+        }
+        EventFieldType::String => match raw {
+            toml::Value::String(_) => Ok(EventFieldValue::String(text.unwrap_or_default())),
+            _ => anyhow::bail!("字段 {} 需要字符串", field.name),
+        },
+    }
+}
+
 /// 一条事件规则，对应 `config/points.toml` 的 `[[events]]`。
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -55,6 +209,12 @@ pub struct EventConfig {
     /// 事件消息；缺省用 display_name + 当前值生成。
     #[serde(default)]
     pub message: Option<String>,
+    /// 自定义事件类型 ID（引用 `[[event_types]]`）；缺省为 BaseEventType。
+    #[serde(default)]
+    pub event_type: Option<String>,
+    /// 自定义字段取值表；键必须是 `event_type` 声明的字段名。
+    #[serde(default)]
+    pub fields: BTreeMap<String, toml::Value>,
     /// 关闭后规则不参与运行，等价于删除但保留配置便于现场临时停用。
     #[serde(default = "default_enabled")]
     pub enabled: bool,
@@ -103,6 +263,8 @@ mod tests {
             threshold,
             severity: 500,
             message: None,
+            event_type: None,
+            fields: BTreeMap::new(),
             enabled: true,
         }
     }
@@ -117,6 +279,46 @@ mod tests {
         let below = rule(EventCondition::Below, 10.0);
         assert!(below.condition.matches(9.9, below.threshold));
         assert!(!below.condition.matches(f64::NAN, below.threshold));
+    }
+
+    #[test]
+    fn template_expansion_and_field_types() {
+        let rule = rule(EventCondition::Above, 30.0);
+        let field = |data_type| EventFieldConfig {
+            name: "F".into(),
+            data_type,
+            description: None,
+        };
+        let raw = toml::Value::String("{point}={value}/{threshold}@{source}".into());
+        assert_eq!(
+            resolve_event_field(&rule, &field(EventFieldType::String), &raw, 35.5).unwrap(),
+            EventFieldValue::String("Process.Value=35.500/30.000@Process".into())
+        );
+        assert_eq!(expand_event_template("{value}", &rule, 35.5), "35.500");
+        let numeric = toml::Value::String("{value}".into());
+        assert_eq!(
+            resolve_event_field(&rule, &field(EventFieldType::Double), &numeric, 35.5).unwrap(),
+            EventFieldValue::Double(35.5)
+        );
+        assert!(
+            resolve_event_field(
+                &rule,
+                &field(EventFieldType::Int32),
+                &toml::Value::String("{point}".into()),
+                35.5
+            )
+            .is_err()
+        );
+        assert_eq!(
+            resolve_event_field(
+                &rule,
+                &field(EventFieldType::Boolean),
+                &toml::Value::Boolean(true),
+                0.0
+            )
+            .unwrap(),
+            EventFieldValue::Boolean(true)
+        );
     }
 
     #[test]

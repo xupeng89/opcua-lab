@@ -97,6 +97,96 @@ async fn wait_event(
         .context("事件通道关闭")
 }
 
+const CUSTOM_EVENT_POINTS: &str = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "DTSP Process"
+
+[[points]]
+id = "Temperature"
+parent = "Process"
+browse_name = "Temperature"
+display_name = "Temperature"
+data_type = "double"
+initial_value = 25.0
+access = "read_write"
+
+[[event_types]]
+id = "Process.HighTemperature"
+display_name = "High Temperature"
+description = "温度越限事件"
+fields = [
+  { name = "CurrentValue", data_type = "double", description = "当前值" },
+  { name = "Threshold", data_type = "double" },
+  { name = "Point", data_type = "string" },
+  { name = "Active", data_type = "boolean" },
+]
+
+[[events]]
+id = "CustomTemperatureHigh"
+display_name = "Custom Temperature High"
+source = "Process"
+point = "Temperature"
+condition = "above"
+threshold = 30.0
+severity = 700
+message = "Custom temperature alarm"
+event_type = "Process.HighTemperature"
+fields = { CurrentValue = "{value}", Threshold = 30.0, Point = "{point}", Active = true }
+"#;
+
+#[tokio::test]
+async fn custom_event_type_is_created_and_fields_selected() -> Result<()> {
+    let port = free_port()?;
+    let (endpoint, _server) = TestServer::start(port, CUSTOM_EVENT_POINTS)?;
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, NAMESPACE_URI).await?;
+    let process = ua::NodeId::string(ns, "Process");
+    let temperature = ua::NodeId::string(ns, "Temperature");
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let options = EventOptions {
+        extra_fields: vec![
+            "CurrentValue".into(),
+            "Threshold".into(),
+            "Point".into(),
+            "Active".into(),
+        ],
+        ..EventOptions::default()
+    };
+    let _events = EventSession::start(&client, &process, tx, options).await?;
+
+    write_typed_value(&client, &temperature, "40").await?;
+    let event = wait_event(&mut rx).await?;
+    assert_eq!(event.severity, 700);
+    assert_eq!(event.message, "Custom temperature alarm");
+    assert!(
+        event.event_type.contains("Process.HighTemperature"),
+        "事件类型应为自定义类型: {:?}",
+        event.event_type
+    );
+    let extras = event
+        .extra_fields
+        .iter()
+        .cloned()
+        .collect::<std::collections::HashMap<_, _>>();
+    assert_eq!(extras.get("Point").map(String::as_str), Some("Temperature"));
+    assert_eq!(extras.get("Active").map(String::as_str), Some("true"));
+    let current = extras.get("CurrentValue").map(String::as_str).unwrap_or("");
+    assert!(
+        current.starts_with("40"),
+        "CurrentValue 应由模板 {{value}} 生成: {current:?}"
+    );
+    assert!(
+        event.summary().contains("Point=Temperature"),
+        "{}",
+        event.summary()
+    );
+
+    disconnect(client).await;
+    Ok(())
+}
+
 #[tokio::test]
 async fn threshold_event_is_triggered_once_per_rising_edge() -> Result<()> {
     let port = free_port()?;

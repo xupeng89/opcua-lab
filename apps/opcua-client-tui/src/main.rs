@@ -61,8 +61,10 @@ fn client_spec(
     let subscription_options = SubscriptionOptions::from_config(opcua.subscription.as_ref())?;
     let event_options = opcua
         .events
+        .as_ref()
         .map_or_else(EventOptions::default, |events| EventOptions {
             min_severity: events.min_severity,
+            extra_fields: events.extra_fields.clone(),
             ..EventOptions::default()
         });
     let reliability = ReliabilitySettings::from_config(opcua.reliability.as_ref())?;

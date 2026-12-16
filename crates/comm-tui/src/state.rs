@@ -992,6 +992,7 @@ mod tests {
             time: None,
             receive_time: None,
             message: "Temperature high".into(),
+            extra_fields: Vec::new(),
             raw_fields: Vec::new(),
         }
     }

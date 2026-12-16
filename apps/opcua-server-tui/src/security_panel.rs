@@ -527,13 +527,13 @@ impl SecurityPanel {
             self.status = "没有选中的被拒证书".into();
             return;
         };
-        let Some(info) = entry.info.as_ref() else {
+        if entry.info.is_none() {
             self.status = format!(
                 "证书无法解析，不能提升信任: {}",
                 entry.error.as_deref().unwrap_or("未知错误")
             );
             return;
-        };
+        }
         let Some(trust_dir) = self.security.trust_list.clone() else {
             self.status = "未配置 trust_list，不能提升信任".into();
             return;
@@ -543,7 +543,11 @@ impl SecurityPanel {
             return;
         }
 
-        let (mode, candidate) = suggested_trust_mode(info, &self.candidate_dirs());
+        let Ok(certificate_bytes) = std::fs::read(&entry.path) else {
+            self.status = format!("读取被拒证书失败: {}", entry.path.display());
+            return;
+        };
+        let (mode, candidate) = suggested_trust_mode(&certificate_bytes, &self.candidate_dirs());
         let source = candidate
             .map(|(path, _)| path)
             .unwrap_or_else(|| entry.path.clone());

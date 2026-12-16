@@ -1,8 +1,10 @@
 //! Methods 节点注册与“写点位”回调。
 //!
-//! 每个方法节点对应一个 [`PointWriteMethod`]：同步校验参数、写入 `PointStore`，
-//! 并在配置了输出参数时返回写入后的值。回调直接运行在 open62541 服务线程，
-//! 只做内存写入，不 await、不持 tokio 锁。
+//! 每个方法节点对应一个 [`PointWriteMethod`]：同步校验参数、通过
+//! `PointStore::write_external` 写入目标点位（与外部 Write 共用可写性/limits 校验），
+//! 并在配置了输出参数时返回写入后的值。配置了 `WriteBackQueue` 时，写入成功后会
+//! 像普通 OPC UA 写一样入队，供 Modbus/PLC 下游下发。回调直接运行在 open62541
+//! 服务线程，只做内存写入，不 await、不持 tokio 锁。
 //!
 //! 角色控制在 `authorization::get_user_executable_on_object` 中完成；本模块只负责
 //! 业务动作与审计。
@@ -11,20 +13,21 @@ use crate::authorization::{
     Authorization, MethodAccessContext, method_audit_line, take_method_access_context,
 };
 use crate::common::conversion::variant_to_string;
+use crate::data_source::WriteStats;
 use anyhow::{Context, Result};
 use comm_config::{
     EnumConfig, MethodArgConfig, MethodArgType, MethodConfig, PointConfig, PointDataType,
     PointsConfig,
 };
-use comm_core::{PointStore, PointValue};
+use comm_core::{PointStore, PointValue, WriteBackQueue};
 use open62541::{
     Attributes, DataType as _, MethodCallback, MethodCallbackContext, MethodCallbackError,
     MethodNode, Server, ua,
 };
-use open62541_sys::UA_NS0ID_HASCOMPONENT;
+use open62541_sys::{UA_NS0ID_HASCOMPONENT, UA_NS0ID_HASPROPERTY};
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{Arc, atomic::Ordering},
     time::Instant,
 };
 
@@ -41,6 +44,43 @@ pub(crate) fn register_methods(
     objects: &HashMap<String, (u16, ua::NodeId)>,
     skipped_objects: &HashSet<String>,
     point_store: &PointStore,
+    write_stats: &Arc<WriteStats>,
+    write_back: Option<&WriteBackQueue>,
+    authorization: Option<&Authorization>,
+    history: &HistorySlot,
+) -> Result<()> {
+    for method in methods {
+        register_method_node(
+            server,
+            namespace_uris,
+            ns_list,
+            method,
+            points,
+            objects,
+            skipped_objects,
+            point_store,
+            write_stats,
+            write_back,
+            authorization,
+            history,
+        )?;
+    }
+    Ok(())
+}
+
+/// 注册单个方法节点（启动装配与增量热更新共用）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn register_method_node(
+    server: &Server,
+    namespace_uris: &[String],
+    ns_list: &[u16],
+    method: &MethodConfig,
+    points: &PointsConfig,
+    objects: &HashMap<String, (u16, ua::NodeId)>,
+    skipped_objects: &HashSet<String>,
+    point_store: &PointStore,
+    write_stats: &Arc<WriteStats>,
+    write_back: Option<&WriteBackQueue>,
     authorization: Option<&Authorization>,
     history: &HistorySlot,
 ) -> Result<()> {
@@ -51,101 +91,144 @@ pub(crate) fn register_methods(
         .collect();
     let primary_ns = ns_list[0];
 
-    for method in methods {
-        let Some((parent_ns, parent_node_id)) = objects.get(&method.parent) else {
-            if skipped_objects.contains(&method.parent) {
-                // 父对象 ns 未暴露；validator 已输出 warning。
-                continue;
-            }
-            anyhow::bail!("找不到方法 {} 的父对象: {}", method.id, method.parent);
-        };
-        // 方法节点随父对象命名空间注册；不单独声明 ns。
-        let ns = *parent_ns;
-        let target = points_by_id
-            .get(method.target.as_str())
-            .with_context(|| format!("找不到方法 {} 的目标点位: {}", method.id, method.target))?;
-        if skipped_objects.contains(&target.parent) {
-            // 目标点位的父对象未暴露，点位本身也不会注册；方法一并跳过。
-            continue;
+    let Some((parent_ns, parent_node_id)) = objects.get(&method.parent) else {
+        if skipped_objects.contains(&method.parent) {
+            // 父对象 ns 未暴露；validator 已输出 warning。
+            return Ok(());
         }
-        if !objects.contains_key(&target.parent) {
-            anyhow::bail!(
-                "找不到方法 {} 目标点位 {} 的父对象: {}",
-                method.id,
-                method.target,
-                target.parent
-            );
-        }
-        let target_ns = resolve_method_namespace(
-            target.namespace.as_deref(),
-            primary_ns,
-            namespace_uris,
-            ns_list,
+        anyhow::bail!("找不到方法 {} 的父对象: {}", method.id, method.parent);
+    };
+    // 方法节点随父对象命名空间注册；不单独声明 ns。
+    let ns = *parent_ns;
+    let target = points_by_id
+        .get(method.target.as_str())
+        .with_context(|| format!("找不到方法 {} 的目标点位: {}", method.id, method.target))?;
+    if skipped_objects.contains(&target.parent) {
+        // 目标点位的父对象未暴露，点位本身也不会注册；方法一并跳过。
+        return Ok(());
+    }
+    if !objects.contains_key(&target.parent) {
+        anyhow::bail!(
+            "找不到方法 {} 目标点位 {} 的父对象: {}",
+            method.id,
+            method.target,
+            target.parent
         );
-        match target_ns {
-            Some(target_ns) => anyhow::ensure!(
-                target_ns == ns,
-                "方法 {} 与目标点位 {} 的 namespace 不一致",
-                method.id,
-                method.target
-            ),
-            None => {
-                // 目标点位 ns 未暴露；validator 已输出 warning。
-                continue;
-            }
-        }
-
-        let input_arguments = build_arguments(&method.input_args)
-            .with_context(|| format!("构建方法 {} 输入参数失败", method.id))?;
-        let output_arguments = build_arguments(&method.output_args)
-            .with_context(|| format!("构建方法 {} 输出参数失败", method.id))?;
-        let enum_choices = if target.data_type == PointDataType::Enum {
-            Some(enum_choices(target, &points.enums)?)
-        } else {
-            None
-        };
-        let fixed_value = method
-            .value
-            .as_ref()
-            .map(|_| fixed_point_value(method, target, &points.enums))
-            .transpose()?;
-
-        let display_name = ua::LocalizedText::new("zh-CN", &method.display_name)?;
-        let node_id = ua::NodeId::string(ns, &method.id);
-        let (actual_node_id, _) = server
-            .add_method_node(
-                MethodNode {
-                    requested_new_node_id: Some(node_id.clone()),
-                    parent_node_id: parent_node_id.clone(),
-                    reference_type_id: ua::NodeId::ns0(UA_NS0ID_HASCOMPONENT),
-                    browse_name: ua::QualifiedName::new(ns, method.browse_name()),
-                    attributes: ua::MethodAttributes::default().with_display_name(&display_name),
-                    input_arguments,
-                    input_arguments_requested_new_node_id: None,
-                    output_arguments,
-                    output_arguments_requested_new_node_id: None,
-                },
-                PointWriteMethod {
-                    method_id: method.id.clone(),
-                    node_id: actual_node_id_for_callback(ns, &method.id),
-                    target: method.target.clone(),
-                    target_type: target.data_type,
-                    fixed_value,
-                    input_arg: method.input_arg().cloned(),
-                    output_arg: method.output_arg().cloned(),
-                    store: point_store.clone(),
-                    history: Arc::clone(history),
-                    enum_choices,
-                },
-            )
-            .with_context(|| format!("注册方法 {} 失败", method.id))?;
-
-        if let Some(authorization) = authorization {
-            authorization.register_method(actual_node_id, method);
+    }
+    let target_ns = resolve_method_namespace(
+        target.namespace.as_deref(),
+        primary_ns,
+        namespace_uris,
+        ns_list,
+    );
+    match target_ns {
+        Some(target_ns) => anyhow::ensure!(
+            target_ns == ns,
+            "方法 {} 与目标点位 {} 的 namespace 不一致",
+            method.id,
+            method.target
+        ),
+        None => {
+            // 目标点位 ns 未暴露；validator 已输出 warning。
+            return Ok(());
         }
     }
 
+    let input_arguments = build_arguments(&method.input_args)
+        .with_context(|| format!("构建方法 {} 输入参数失败", method.id))?;
+    let output_arguments = build_arguments(&method.output_args)
+        .with_context(|| format!("构建方法 {} 输出参数失败", method.id))?;
+    let enum_choices = if target.data_type == PointDataType::Enum {
+        Some(enum_choices(target, &points.enums)?)
+    } else {
+        None
+    };
+    let fixed_value = method
+        .value
+        .as_ref()
+        .map(|_| fixed_point_value(method, target, &points.enums))
+        .transpose()?;
+
+    if let Some(authorization) = authorization {
+        anyhow::ensure!(
+            authorization.method_role_allowed(&method.role),
+            "方法 {} 引用了未配置的角色: {}",
+            method.id,
+            method.role
+        );
+    }
+
+    let display_name = ua::LocalizedText::new("zh-CN", &method.display_name)?;
+    let node_id = ua::NodeId::string(ns, &method.id);
+    let (actual_node_id, _) = server
+        .add_method_node(
+            MethodNode {
+                requested_new_node_id: Some(node_id.clone()),
+                parent_node_id: parent_node_id.clone(),
+                reference_type_id: ua::NodeId::ns0(UA_NS0ID_HASCOMPONENT),
+                browse_name: ua::QualifiedName::new(ns, method.browse_name()),
+                attributes: ua::MethodAttributes::default().with_display_name(&display_name),
+                input_arguments,
+                input_arguments_requested_new_node_id: None,
+                output_arguments,
+                output_arguments_requested_new_node_id: None,
+            },
+            PointWriteMethod {
+                method_id: method.id.clone(),
+                node_id: actual_node_id_for_callback(ns, &method.id),
+                target: method.target.clone(),
+                target_type: target.data_type,
+                fixed_value,
+                input_arg: method.input_arg().cloned(),
+                output_arg: method.output_arg().cloned(),
+                store: point_store.clone(),
+                write_stats: Arc::clone(write_stats),
+                write_back: write_back.cloned(),
+                history: Arc::clone(history),
+                enum_choices,
+            },
+        )
+        .with_context(|| format!("注册方法 {} 失败", method.id))?;
+
+    if let Some(authorization) = authorization {
+        authorization.register_method(actual_node_id, method);
+    }
     Ok(())
+}
+
+/// 删除一个方法节点及其 InputArguments / OutputArguments 属性子节点。
+pub(crate) fn remove_method_node(
+    server: &Server,
+    method: &MethodConfig,
+    objects: &HashMap<String, (u16, ua::NodeId)>,
+    skipped_objects: &HashSet<String>,
+    authorization: Option<&Authorization>,
+) -> Result<()> {
+    let Some((ns, _)) = objects.get(&method.parent) else {
+        return Ok(());
+    };
+    if skipped_objects.contains(&method.parent) {
+        return Ok(());
+    }
+    let node_id = ua::NodeId::string(*ns, &method.id);
+    // 只删方法节点的属性子节点（InputArguments/OutputArguments），不碰其他引用。
+    if let Ok((references, _)) = server.browse(
+        64,
+        &ua::BrowseDescription::default()
+            .with_node_id(&node_id)
+            .with_reference_type_id(&ua::NodeId::ns0(UA_NS0ID_HASPROPERTY))
+            .with_include_subtypes(true),
+    ) {
+        for reference in references {
+            let child = reference.node_id().node_id().clone();
+            let _ = server.delete_node(&child);
+        }
+    }
+    let deleted = server.delete_node(&node_id);
+    if let Some(authorization) = authorization {
+        authorization.unregister_method(&node_id);
+    }
+    deleted.with_context(|| format!("删除方法 {} 的节点失败", method.id))
 }
 
 /// 方法节点所属命名空间的索引；None 表示该 URI 未在端点声明。
@@ -308,6 +391,8 @@ struct PointWriteMethod {
     input_arg: Option<MethodArgConfig>,
     output_arg: Option<MethodArgConfig>,
     store: PointStore,
+    write_stats: Arc<WriteStats>,
+    write_back: Option<WriteBackQueue>,
     history: HistorySlot,
     /// 枚举目标点位的可选值；非枚举目标为 `None`。
     enum_choices: Option<Vec<EnumChoice>>,
@@ -373,14 +458,24 @@ impl MethodCallback for PointWriteMethod {
             None => None,
         };
 
-        let state = match self.store.update(&self.target, value) {
-            Ok(state) => state,
+        let state = match self.store.write_external(&self.target, value) {
+            Ok(state) => {
+                self.write_stats.accepted.fetch_add(1, Ordering::Relaxed);
+                state
+            }
             Err(error) => {
+                self.write_stats.rejected.fetch_add(1, Ordering::Relaxed);
                 let status = point_error_status(&error);
                 return self.reject(access.as_ref(), &args, status, "point-write");
             }
         };
         current_store(&self.history).record(&self.target, &state);
+        if let Some(queue) = &self.write_back {
+            queue.push(comm_core::PointWriteRequest {
+                point_id: self.target.clone(),
+                value: state.value.clone(),
+            });
+        }
 
         if let Some(output) = output {
             let Some(slot) = context.output_arguments_mut().first_mut() else {
@@ -553,13 +648,11 @@ fn output_variant(
 fn point_error_status(error: &comm_core::PointError) -> ua::StatusCode {
     use comm_core::PointError;
     match error {
-        PointError::NotFound(_) | PointError::LockPoisoned | PointError::NotWritable(_) => {
-            ua::StatusCode::BADINTERNALERROR
-        }
+        PointError::NotFound(_) => ua::StatusCode::BADNODEIDUNKNOWN,
+        PointError::NotWritable(_) => ua::StatusCode::BADNOTWRITABLE,
         PointError::TypeMismatch(_) => ua::StatusCode::BADTYPEMISMATCH,
-        PointError::OutOfRange { .. } | PointError::InvalidValue(_) => {
-            ua::StatusCode::BADOUTOFRANGE
-        }
+        PointError::OutOfRange { .. } => ua::StatusCode::BADOUTOFRANGE,
+        PointError::InvalidValue(_) => ua::StatusCode::BADINVALIDARGUMENT,
         _ => ua::StatusCode::BADINTERNALERROR,
     }
 }

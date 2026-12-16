@@ -1538,6 +1538,41 @@ impl Server {
         Ok(event_id)
     }
 
+    /// 创建带自定义字段的事件：`event_fields` 的键为 `QualifiedName(0, "/<字段名>")` 的
+    /// 标准事件字段写法，open62541 在创建时复制对应字段值到事件实例。
+    pub fn create_event_with_fields(
+        &self,
+        origin_id: &ua::NodeId,
+        event_type: &ua::NodeId,
+        event_severity: u16,
+        event_message: &ua::LocalizedText,
+        event_fields: &ua::KeyValueMap,
+    ) -> Result<ua::EventId> {
+        let mut out_event_id = ua::ByteString::init();
+        let status_code = ua::StatusCode::new(unsafe {
+            UA_Server_createEvent(
+                // SAFETY: Cast to `mut` pointer, function is marked `UA_THREADSAFE`.
+                self.as_mut_ptr(),
+                // SAFETY: Passing as value is okay here, as the variables are only used for the
+                // scope of the function and do not get modified.
+                DataType::to_raw_copy(origin_id),
+                DataType::to_raw_copy(event_type),
+                event_severity,
+                DataType::to_raw_copy(event_message),
+                event_fields.as_ptr(),
+                ptr::null(),
+                out_event_id.as_mut_ptr(),
+            )
+        });
+        Error::verify_good(&status_code)?;
+        let Some(event_id) = ua::EventId::new(out_event_id) else {
+            return Err(Error::internal(
+                "UA_Server_createEvent should return event ID",
+            ));
+        };
+        Ok(event_id)
+    }
+
     /// Browses specific node.
     ///
     /// Use [`ua::BrowseDescription::default()`](ua::BrowseDescription) to set sensible defaults to
