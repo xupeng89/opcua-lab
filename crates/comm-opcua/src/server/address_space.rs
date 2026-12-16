@@ -1627,27 +1627,9 @@ pub(crate) fn register_point_node(
         point.data_type,
         PointDataType::Double | PointDataType::Int32 | PointDataType::Int64
     ) && point.limits.is_some();
-    let type_definition = match point.type_definition.as_deref() {
-        Some(text) => {
-            if let Some((type_ns, type_node_id)) = layout.variable_types.get(text) {
-                anyhow::ensure!(
-                    *type_ns == ns,
-                    "Point {} 与变量类型 {} 的 namespace 不一致",
-                    point.id,
-                    text
-                );
-                type_node_id.clone()
-            } else if points.variable_types.iter().any(|item| item.id == text) {
-                // 变量类型所在 ns 未暴露（validator 已告警）：点位跳过。
-                return Ok(None);
-            } else {
-                text.parse().with_context(|| {
-                    format!("Point {} 的 type_definition 无法解析: {text}", point.id)
-                })?
-            }
-        }
-        None if analog => ua::NodeId::ns0(UA_NS0ID_ANALOGITEMTYPE),
-        None => ua::NodeId::ns0(UA_NS0ID_BASEDATAVARIABLETYPE),
+    let Some(type_definition) = resolve_point_type_node(layout, points, point, ns)? else {
+        // 变量类型所在 ns 未暴露（validator 已告警）：点位跳过。
+        return Ok(None);
     };
 
     // ValueRank = 1 时必须给出 1 个 ArrayDimensions（0 表示维度未知），
@@ -1791,16 +1773,90 @@ pub(crate) fn remove_point_node(
     Ok(())
 }
 
-/// 在线更新点位元数据：`DisplayName` 属性、元数据属性子节点与 `Historizing`。
+/// 点位是否会在当前地址空间里注册节点（与 `register_point_node` 的跳过条件一致）。
+fn point_node_registered(layout: &NodeLayout, points: &PointsConfig, point: &PointConfig) -> bool {
+    let Some(ns) = resolve_node_namespace(
+        point.namespace.as_deref(),
+        &layout.primary,
+        &layout.namespace_uris,
+        &layout.ns_list,
+    ) else {
+        return false;
+    };
+    let Some((parent_ns, _)) = layout.objects.get(&point.parent) else {
+        return false;
+    };
+    if *parent_ns != ns {
+        return false;
+    }
+    match point.data_type {
+        PointDataType::Enum => point
+            .enum_type
+            .as_deref()
+            .and_then(|name| layout.enum_nodes.get(name))
+            .is_some_and(|(enum_ns, _, _)| *enum_ns == ns),
+        PointDataType::Structure => point
+            .struct_type
+            .as_deref()
+            .and_then(|name| layout.struct_types.get(name))
+            .is_some_and(|(struct_ns, _, _)| *struct_ns == ns),
+        _ => resolve_point_type_node(layout, points, point, ns)
+            .map(|node| node.is_some())
+            .unwrap_or(false),
+    }
+}
+
+/// 解析点位 `type_definition` 对应的变量类型节点；None 表示引用的自定义 VariableType 被跳过。
+fn resolve_point_type_node(
+    layout: &NodeLayout,
+    points: &PointsConfig,
+    point: &PointConfig,
+    point_ns: u16,
+) -> Result<Option<ua::NodeId>> {
+    match point.type_definition.as_deref() {
+        Some(text) => {
+            if let Some((type_ns, type_node_id)) = layout.variable_types.get(text) {
+                anyhow::ensure!(
+                    *type_ns == point_ns,
+                    "Point {} 与变量类型 {} 的 namespace 不一致",
+                    point.id,
+                    text
+                );
+                Ok(Some(type_node_id.clone()))
+            } else if points.variable_types.iter().any(|item| item.id == text) {
+                Ok(None)
+            } else {
+                Ok(Some(text.parse().with_context(|| {
+                    format!("Point {} 的 type_definition 无法解析: {text}", point.id)
+                })?))
+            }
+        }
+        None => {
+            let analog = matches!(
+                point.data_type,
+                PointDataType::Double | PointDataType::Int32 | PointDataType::Int64
+            ) && point.limits.is_some();
+            Ok(Some(ua::NodeId::ns0(if analog {
+                UA_NS0ID_ANALOGITEMTYPE
+            } else {
+                UA_NS0ID_BASEDATAVARIABLETYPE
+            })))
+        }
+    }
+}
+
+/// 在线更新点位元数据：`DisplayName` 属性、元数据属性子节点、`Historizing`、父引用、类型引用与角色授权。
 ///
 /// 只用于增量热更新允许的字段（`display_name`/`description`/`point_kind`/
 /// `engineering_unit`/`limits` 数值变化、历史开关变化）；点位节点本身与订阅保留。
 pub(crate) fn update_point_metadata(
     server: &Server,
     layout: &NodeLayout,
+    points: &PointsConfig,
     before: &PointConfig,
     after: &PointConfig,
     history_enabled: bool,
+    authorization: Option<&Authorization>,
 ) -> Result<()> {
     let Some(ns) = resolve_node_namespace(
         after.namespace.as_deref(),
@@ -1810,9 +1866,22 @@ pub(crate) fn update_point_metadata(
     ) else {
         return Ok(());
     };
-    if !layout.objects.contains_key(&after.parent) {
+    let before_registered = point_node_registered(layout, points, before);
+    let after_registered = point_node_registered(layout, points, after);
+    if !before_registered {
+        if after_registered {
+            anyhow::bail!(
+                "点位 {} 之前被跳过，配置变更后需要整代重建以注册节点",
+                after.id
+            );
+        }
         return Ok(());
     }
+    anyhow::ensure!(
+        after_registered,
+        "点位 {} 更新后将被跳过，需整代重建",
+        after.id
+    );
     let node_id = ua::NodeId::string(ns, &after.id);
 
     if before.display_name != after.display_name {
@@ -1880,6 +1949,67 @@ pub(crate) fn update_point_metadata(
         server
             .write_historizing(&node_id, historizing)
             .with_context(|| format!("更新点位 {} 的 Historizing 失败", after.id))?;
+    }
+
+    if before.parent != after.parent {
+        let (old_parent_ns, old_parent_node) = layout
+            .objects
+            .get(&before.parent)
+            .with_context(|| format!("找不到点位 {} 的旧父对象 {}", after.id, before.parent))?;
+        anyhow::ensure!(*old_parent_ns == ns, "旧父对象与点位的 namespace 不一致");
+        let (new_parent_ns, new_parent_node) = layout
+            .objects
+            .get(&after.parent)
+            .with_context(|| format!("找不到点位 {} 的新父对象 {}", after.id, after.parent))?;
+        anyhow::ensure!(*new_parent_ns == ns, "新父对象与点位的 namespace 不一致");
+        server
+            .delete_reference(
+                old_parent_node,
+                &ua::NodeId::ns0(UA_NS0ID_HASCOMPONENT),
+                &node_id.clone().into(),
+                true,
+                true,
+            )
+            .with_context(|| format!("移除点位 {} 的旧父引用失败", after.id))?;
+        server
+            .add_reference(
+                new_parent_node,
+                &ua::NodeId::ns0(UA_NS0ID_HASCOMPONENT),
+                &node_id.clone().into(),
+                true,
+            )
+            .with_context(|| format!("添加点位 {} 的新父引用失败", after.id))?;
+    }
+
+    if before.type_definition != after.type_definition {
+        let old_type = resolve_point_type_node(layout, points, before, ns)?
+            .with_context(|| format!("点位 {} 的旧类型定义未注册", after.id))?;
+        let new_type = resolve_point_type_node(layout, points, after, ns)?
+            .with_context(|| format!("点位 {} 的新类型定义未注册或已跳过", after.id))?;
+        server
+            .delete_reference(
+                &node_id,
+                &ua::NodeId::ns0(UA_NS0ID_HASTYPEDEFINITION),
+                &old_type.into(),
+                true,
+                true,
+            )
+            .with_context(|| format!("移除点位 {} 的旧类型定义引用失败", after.id))?;
+        server
+            .add_reference(
+                &node_id,
+                &ua::NodeId::ns0(UA_NS0ID_HASTYPEDEFINITION),
+                &new_type.into(),
+                true,
+            )
+            .with_context(|| format!("添加点位 {} 的新类型定义引用失败", after.id))?;
+    }
+
+    if (before.read_roles != after.read_roles || before.write_roles != after.write_roles)
+        && let Some(authorization) = authorization
+    {
+        authorization.unregister_point(&node_id);
+        authorization.register_point(node_id, after);
     }
     Ok(())
 }

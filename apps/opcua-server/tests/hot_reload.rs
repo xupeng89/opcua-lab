@@ -210,6 +210,121 @@ nodes = ["Valve"]
     Ok(())
 }
 
+/// 点位增量热重载：父对象引用与类型定义引用在线更新，节点与订阅保持。
+#[tokio::test]
+async fn point_parent_and_type_hot_reloads_incrementally() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let initial = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "DTSP Process"
+
+[[objects]]
+id = "Other"
+browse_name = "Other"
+display_name = "Other"
+
+[[variable_types]]
+id = "TemperatureType"
+display_name = "TemperatureType"
+data_type = "double"
+
+[[points]]
+id = "Temperature"
+parent = "Process"
+browse_name = "Temperature"
+display_name = "Temperature"
+data_type = "double"
+initial_value = 25.0
+access = "read_write"
+"#;
+    let updated = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "DTSP Process"
+
+[[objects]]
+id = "Other"
+browse_name = "Other"
+display_name = "Other"
+
+[[variable_types]]
+id = "TemperatureType"
+display_name = "TemperatureType"
+data_type = "double"
+
+[[points]]
+id = "Temperature"
+parent = "Other"
+type_definition = "TemperatureType"
+browse_name = "Temperature"
+display_name = "Temperature"
+data_type = "double"
+initial_value = 25.0
+access = "read_write"
+"#;
+    let config = TempConfig::write(port, &common::server_toml(port), initial)?;
+    let points_file = config.dir().join("config").join("points.toml");
+    let (mut server, mut logs) = spawn_server_capture(config.dir())?;
+
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, "urn:dtsp:opcua:lab").await?;
+    let temperature = ua::NodeId::string(ns, "Temperature");
+
+    std::fs::write(&points_file, updated)?;
+    let applied = wait_for_line(
+        &mut logs,
+        "[ConfigReload]",
+        "点位配置已增量应用（+0 -0 ~1）",
+    )
+    .await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+
+    let tree = browse_tree(&client, ua::NodeId::ns0(85), ns, MAX_BROWSE_DEPTH).await?;
+    let process = tree
+        .iter()
+        .find(|node| node.browse_name.ends_with("Process"))
+        .context("Process 对象应存在")?;
+    assert!(
+        !process
+            .children
+            .iter()
+            .any(|node| node.browse_name.ends_with("Temperature")),
+        "Temperature 应已移出 Process"
+    );
+    let other = tree
+        .iter()
+        .find(|node| node.browse_name.ends_with("Other"))
+        .context("Other 对象应存在")?;
+    assert!(
+        other
+            .children
+            .iter()
+            .any(|node| node.browse_name.ends_with("Temperature")),
+        "Temperature 应已移到 Other 下"
+    );
+    assert_eq!(read_typed_value(&client, &temperature).await?, "25.000");
+
+    let (references, _) = client
+        .browse(
+            &ua::BrowseDescription::default()
+                .with_node_id(&temperature)
+                .with_reference_type_id(&ua::NodeId::ns0(UA_NS0ID_HASTYPEDEFINITION)),
+        )
+        .await?;
+    assert_eq!(references.len(), 1, "点位应只有一条 TypeDefinition 引用");
+    assert_eq!(
+        references[0].node_id().node_id().clone(),
+        ua::NodeId::string(ns, "TemperatureType"),
+        "TypeDefinition 应已更新为 TemperatureType"
+    );
+
+    let _ = server.kill();
+    let _ = server.wait();
+    Ok(())
+}
+
 /// 历史配置增量热重载：点位历史开关、全局容量/保留参数在线生效且历史数据保留。
 #[tokio::test]
 async fn history_config_hot_reloads_incrementally() -> Result<()> {

@@ -213,7 +213,15 @@ pub(crate) fn apply_points_delta(
         let Some(before) = points_before.points.iter().find(|item| item.id == point.id) else {
             continue;
         };
-        update_point_metadata(server, layout, before, point, points_after.history.enabled)?;
+        update_point_metadata(
+            server,
+            layout,
+            points_after,
+            before,
+            point,
+            points_after.history.enabled,
+            authorization,
+        )?;
     }
     Ok(())
 }
@@ -231,6 +239,32 @@ fn object_type_declares_members(points: &PointsConfig, type_id: &str) -> bool {
         }
         match definition.super_type.as_deref() {
             Some(super_type) if points.object_types.iter().any(|item| item.id == super_type) => {
+                current = super_type;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// 自定义 VariableType 及其配置内父类型是否声明了成员（启动时这些成员会实例化到点位下）。
+fn variable_type_declares_members(points: &PointsConfig, type_id: &str) -> bool {
+    let mut current = type_id;
+    let mut visited = std::collections::HashSet::new();
+    while visited.insert(current.to_owned()) {
+        let Some(definition) = points.variable_types.iter().find(|item| item.id == current) else {
+            return false;
+        };
+        if !definition.members.is_empty() {
+            return true;
+        }
+        match definition.super_type.as_deref() {
+            Some(super_type)
+                if points
+                    .variable_types
+                    .iter()
+                    .any(|item| item.id == super_type) =>
+            {
                 current = super_type;
             }
             _ => return false,
@@ -401,6 +435,18 @@ pub(crate) fn classify_points_delta(
             continue;
         };
         ensure_compatible_point(old, point)?;
+        if old.type_definition != point.type_definition
+            && (old
+                .type_definition
+                .as_deref()
+                .is_some_and(|text| variable_type_declares_members(current, text))
+                || point
+                    .type_definition
+                    .as_deref()
+                    .is_some_and(|text| variable_type_declares_members(next, text)))
+        {
+            bail!("点位 {} 的类型定义涉及成员实例化，需整代重建", point.id);
+        }
         if old != point {
             delta.updated.push(point.clone());
         }
@@ -456,20 +502,11 @@ fn ensure_compatible_point(old: &PointConfig, next: &PointConfig) -> Result<()> 
     if old.browse_name != next.browse_name {
         bail!("点位 {} BrowseName 变化需整代重建", next.id);
     }
-    if old.parent != next.parent {
-        bail!("点位 {} 父对象变化需整代重建", next.id);
-    }
     if old.namespace != next.namespace {
         bail!("点位 {} 命名空间变化需整代重建", next.id);
     }
-    if old.type_definition != next.type_definition {
-        bail!("点位 {} 类型定义变化需整代重建", next.id);
-    }
     if old.enum_type != next.enum_type || old.struct_type != next.struct_type {
         bail!("点位 {} 枚举/结构类型引用变化需整代重建", next.id);
-    }
-    if old.read_roles != next.read_roles || old.write_roles != next.write_roles {
-        bail!("点位 {} 角色授权变化需整代重建", next.id);
     }
     if old.limits.is_some() != next.limits.is_some() {
         bail!("点位 {} limits 有无变化会改变类型定义，需整代重建", next.id);
@@ -521,6 +558,23 @@ access = "read_write"
 
     fn parse(text: &str) -> PointsConfig {
         toml::from_str(text).expect("测试 points 配置应可解析")
+    }
+
+    /// 在 Pressure 点位块里插入一行字段。
+    fn with_pressure_field(line: &str) -> String {
+        BASE.replace(
+            r#"id = "Pressure"
+parent = "Process"
+browse_name = "Pressure"
+display_name = "Pressure""#,
+            &format!(
+                r#"id = "Pressure"
+parent = "Process"
+browse_name = "Pressure"
+display_name = "Pressure"
+{line}"#
+            ),
+        )
     }
 
     #[test]
@@ -707,24 +761,37 @@ access = "read_only""#,
     }
 
     #[test]
+    fn classifies_point_reference_and_role_updates() {
+        let current = parse(BASE);
+        let moved = BASE.replace(
+            r#"id = "Pressure"
+parent = "Process""#,
+            r#"id = "Pressure"
+parent = "Other""#,
+        );
+        let delta =
+            classify_points_delta(&current, &parse(&moved)).expect("点位父对象变化应可增量");
+        assert_eq!(
+            delta
+                .updated
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Pressure"]
+        );
+
+        let typed = with_pressure_field("type_definition = \"i=63\"");
+        let delta = classify_points_delta(&current, &parse(&typed)).expect("点位类型引用应可增量");
+        assert_eq!(delta.updated.len(), 1);
+
+        let roles = with_pressure_field("read_roles = [\"operator\"]");
+        let delta = classify_points_delta(&current, &parse(&roles)).expect("点位角色变化应可增量");
+        assert_eq!(delta.updated.len(), 1);
+    }
+
+    #[test]
     fn rejects_incompatible_existing_point_changes() {
         let current = parse(BASE);
-        // 在 Pressure 点位块里插入一行字段的辅助闭包。
-        let with_pressure_field = |line: &str| {
-            BASE.replace(
-                r#"id = "Pressure"
-parent = "Process"
-browse_name = "Pressure"
-display_name = "Pressure""#,
-                &format!(
-                    r#"id = "Pressure"
-parent = "Process"
-browse_name = "Pressure"
-display_name = "Pressure"
-{line}"#
-                ),
-            )
-        };
         let cases: Vec<(&str, String)> = vec![
             (
                 "access",
@@ -742,20 +809,6 @@ access = "read_only""#,
                     r#"browse_name = "Pressure2""#,
                 ),
             ),
-            (
-                "parent",
-                BASE.replace(
-                    r#"id = "Pressure"
-parent = "Process""#,
-                    r#"id = "Pressure"
-parent = "Other""#,
-                ),
-            ),
-            (
-                "type_definition",
-                with_pressure_field(r#"type_definition = "i=63""#),
-            ),
-            ("roles", with_pressure_field(r#"read_roles = ["operator"]"#)),
             (
                 "limits",
                 BASE.replace(
