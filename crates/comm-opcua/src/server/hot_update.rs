@@ -1,14 +1,14 @@
-//! 点位配置的增量热更新：变更分类 + 在线应用（点位增删/元数据更新与 Methods 增删改）。
+//! 点位配置的增量热更新：变更分类 + 在线应用（点位/对象增删、元数据更新与 Methods、Views 增删改）。
 //!
-//! 只处理能在运行中安全应用的变更；对象树、类型定义、Events、
-//! `[history]` 配置与已有点位的不兼容字段变化都会返回 `NotApplicable`，由调用方
-//! 回退到整代重建。
+//! 只处理能在运行中安全应用的变更；已有对象的 BrowseName/namespace/成员类型定义
+//! 变更、独立类型定义、Events、`[history]` 配置与已有点位的不兼容字段变化都会返回
+//! `NotApplicable`，由调用方回退到整代重建。
 
 use crate::authorization::Authorization;
 use crate::data_source::WriteStats;
 use anyhow::{Context, Result, bail};
 use comm_config::{
-    MethodConfig, PointConfig, PointsConfig, ViewConfig, load_points, validate_points,
+    MethodConfig, ObjectConfig, PointConfig, PointsConfig, ViewConfig, load_points, validate_points,
 };
 use comm_core::{PointStore, WriteBackQueue};
 use open62541::{Server, ua};
@@ -21,7 +21,8 @@ use std::{
 };
 
 use super::address_space::{
-    NodeLayout, register_point_node, remove_point_node, update_point_metadata,
+    NodeLayout, register_object_node, register_point_node, remove_object_node, remove_point_node,
+    update_object_node, update_point_metadata,
 };
 use super::address_space::{register_view_node, remove_view_node};
 use super::history::{HistoryPointConfig, HistorySlot, HistoryStore, current_store};
@@ -45,6 +46,12 @@ pub(crate) struct PointsDelta {
     pub views_removed: Vec<ViewConfig>,
     /// 需要新增或替换的新 View。
     pub views_added: Vec<ViewConfig>,
+    /// 需要删除的旧对象（其子点位/方法/View 须同时被删除）。
+    pub objects_removed: Vec<ObjectConfig>,
+    /// 需要新增的对象（按父子依赖分层注册）。
+    pub objects_added: Vec<ObjectConfig>,
+    /// 需要在线更新元数据/父引用/类型定义引用的对象（新配置）。
+    pub objects_updated: Vec<ObjectConfig>,
 }
 
 impl PointsDelta {
@@ -58,6 +65,9 @@ impl PointsDelta {
             && self.methods_added.is_empty()
             && self.views_removed.is_empty()
             && self.views_added.is_empty()
+            && self.objects_removed.is_empty()
+            && self.objects_added.is_empty()
+            && self.objects_updated.is_empty()
     }
 }
 
@@ -98,7 +108,7 @@ pub(crate) enum IncrementalOutcome {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_points_delta(
     server: &Server,
-    layout: &NodeLayout,
+    layout: &mut NodeLayout,
     points_before: &PointsConfig,
     points_after: &PointsConfig,
     delta: &PointsDelta,
@@ -125,6 +135,47 @@ pub(crate) fn apply_points_delta(
     }
     for point in &delta.removed {
         remove_point_node(server, layout, point, authorization)?;
+    }
+    // 删除对象按子先父后排序：open62541 deleteNode 可能级联删除子节点。
+    let mut removed_objects = delta.objects_removed.iter().collect::<Vec<_>>();
+    removed_objects.sort_by_key(|object| std::cmp::Reverse(object_depth(object, points_before)));
+    for object in removed_objects {
+        remove_object_node(server, layout, &object.id)?;
+    }
+    // 新增对象按父子依赖分层注册（父对象可能也在本次新增集合中）。
+    let mut pending: Vec<&ObjectConfig> = delta.objects_added.iter().collect();
+    while !pending.is_empty() {
+        let before = pending.len();
+        let mut unresolved = Vec::new();
+        for object in pending {
+            let parent_ready = match object.parent.as_deref() {
+                None => true,
+                Some(parent) => {
+                    layout.objects.contains_key(parent) || layout.skipped_objects.contains(parent)
+                }
+            };
+            if parent_ready {
+                register_object_node(server, layout, object, points_after)
+                    .with_context(|| format!("注册 Object {} 失败", object.id))?;
+            } else {
+                unresolved.push(object);
+            }
+        }
+        anyhow::ensure!(
+            unresolved.len() < before,
+            "新增对象的父对象无法解析：父对象缺失或存在循环依赖"
+        );
+        pending = unresolved;
+    }
+    for object in &delta.objects_updated {
+        let Some(before) = points_before
+            .objects
+            .iter()
+            .find(|item| item.id == object.id)
+        else {
+            continue;
+        };
+        update_object_node(server, layout, before, object, points_after)?;
     }
     for point in &delta.added {
         register_point_node(
@@ -167,6 +218,44 @@ pub(crate) fn apply_points_delta(
     Ok(())
 }
 
+/// 自定义 ObjectType 及其配置内父类型是否声明了成员（启动时这些成员会实例化到对象下）。
+fn object_type_declares_members(points: &PointsConfig, type_id: &str) -> bool {
+    let mut current = type_id;
+    let mut visited = std::collections::HashSet::new();
+    while visited.insert(current.to_owned()) {
+        let Some(definition) = points.object_types.iter().find(|item| item.id == current) else {
+            return false;
+        };
+        if !definition.members.is_empty() {
+            return true;
+        }
+        match definition.super_type.as_deref() {
+            Some(super_type) if points.object_types.iter().any(|item| item.id == super_type) => {
+                current = super_type;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// 对象在配置树中的深度（根对象为 0），用于对象删除顺序排序。
+fn object_depth(object: &ObjectConfig, points: &PointsConfig) -> usize {
+    let mut depth = 0usize;
+    let mut current = object;
+    while let Some(parent_id) = current.parent.as_deref() {
+        let Some(parent) = points.objects.iter().find(|item| item.id == parent_id) else {
+            break;
+        };
+        depth += 1;
+        if depth > points.objects.len() {
+            break;
+        }
+        current = parent;
+    }
+    depth
+}
+
 /// 尝试对运行中的 Server 做点位增量热更新（不重建 Server、不断开会话与订阅）。
 ///
 /// 读取并校验磁盘上的 `points.toml`，分类后把增删改应用到所有实例、换入新的历史
@@ -182,7 +271,7 @@ pub(crate) fn try_apply_points_reload(
     point_store: &PointStore,
     write_stats: &Arc<WriteStats>,
     write_back: Option<&WriteBackQueue>,
-    live_servers: &[LiveServer],
+    live_servers: &mut [LiveServer],
 ) -> IncrementalOutcome {
     let next = match load_points(points_path) {
         Ok(next) => next,
@@ -218,7 +307,7 @@ pub(crate) fn try_apply_points_reload(
     for live in live_servers {
         if let Err(error) = apply_points_delta(
             &live.server,
-            &live.layout,
+            &mut live.layout,
             current_points,
             &next,
             &delta,
@@ -242,10 +331,13 @@ pub(crate) fn try_apply_points_reload(
     *points_config.write().unwrap_or_else(|err| err.into_inner()) = next.clone();
     points_generation.fetch_add(1, Ordering::Relaxed);
     comm_core::log_out!(
-        "[ConfigReload] 点位配置已增量应用（+{} -{} ~{}），会话与订阅保持",
+        "[ConfigReload] 点位配置已增量应用（+{} -{} ~{}），对象 +{} -{} ~{}，会话与订阅保持",
         delta.added.len(),
         delta.removed.len(),
-        delta.updated.len()
+        delta.updated.len(),
+        delta.objects_added.len(),
+        delta.objects_removed.len(),
+        delta.objects_updated.len()
     );
     IncrementalOutcome::Applied(Box::new(next))
 }
@@ -255,8 +347,38 @@ pub(crate) fn classify_points_delta(
     current: &PointsConfig,
     next: &PointsConfig,
 ) -> Result<PointsDelta> {
-    if current.objects != next.objects {
-        bail!("对象树变更需整代重建");
+    let mut delta = PointsDelta::default();
+    for object in &next.objects {
+        match current.objects.iter().find(|item| item.id == object.id) {
+            None => delta.objects_added.push(object.clone()),
+            Some(old) if old != object => {
+                if old.browse_name != object.browse_name {
+                    bail!("对象 {} 的 BrowseName 变更需整代重建", object.id);
+                }
+                if old.namespace != object.namespace {
+                    bail!("对象 {} 的 namespace 变更需整代重建", object.id);
+                }
+                if old.type_definition != object.type_definition
+                    && (old
+                        .type_definition
+                        .as_deref()
+                        .is_some_and(|text| object_type_declares_members(current, text))
+                        || object
+                            .type_definition
+                            .as_deref()
+                            .is_some_and(|text| object_type_declares_members(next, text)))
+                {
+                    bail!("对象 {} 的类型定义涉及成员实例化，需整代重建", object.id);
+                }
+                delta.objects_updated.push(object.clone());
+            }
+            Some(_) => {}
+        }
+    }
+    for object in &current.objects {
+        if !next.objects.iter().any(|item| item.id == object.id) {
+            delta.objects_removed.push(object.clone());
+        }
     }
     if current.enums != next.enums
         || current.struct_types != next.struct_types
@@ -272,7 +394,6 @@ pub(crate) fn classify_points_delta(
         bail!("[history] 配置变更需整代重建");
     }
 
-    let mut delta = PointsDelta::default();
     for point in &next.points {
         let Some(old) = current.points.iter().find(|item| item.id == point.id) else {
             delta.added.push(point.clone());
@@ -483,7 +604,26 @@ access = "read_only""#,
         let objects = parse(&format!(
             "{BASE}\n[[objects]]\nid = \"Extra\"\nbrowse_name = \"Extra\"\ndisplay_name = \"Extra\"\n"
         ));
-        assert!(err(&current, &objects).contains("对象"));
+        let delta = classify_points_delta(&current, &objects).expect("新增对象应可增量");
+        assert_eq!(delta.objects_added.len(), 1);
+        assert_eq!(delta.objects_added[0].id, "Extra");
+        assert!(delta.objects_removed.is_empty());
+
+        let renamed = parse(&format!(
+            "{BASE}\n[[objects]]\nid = \"Extra\"\nbrowse_name = \"Extra\"\ndisplay_name = \"Extra2\"\ndescription = \"更新\"\n"
+        ));
+        let delta = classify_points_delta(&objects, &renamed).expect("对象元数据应可增量");
+        assert_eq!(delta.objects_updated.len(), 1);
+        assert_eq!(delta.objects_updated[0].display_name, "Extra2");
+        assert_eq!(
+            delta.objects_updated[0].description.as_deref(),
+            Some("更新")
+        );
+
+        let rebrowsed = parse(&format!(
+            "{BASE}\n[[objects]]\nid = \"Extra\"\nbrowse_name = \"Extra2\"\ndisplay_name = \"Extra\"\n"
+        ));
+        assert!(err(&objects, &rebrowsed).contains("BrowseName"));
 
         let enums = parse(&BASE.replace(
             r#"variants = [ { name = "Idle", value = 0 }, { name = "Run", value = 1 } ]"#,

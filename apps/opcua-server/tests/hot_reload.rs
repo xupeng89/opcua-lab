@@ -10,6 +10,7 @@ use comm_opcua::client::{
 };
 use common::{TempConfig, free_port, wait_connectable};
 use open62541::ua;
+use open62541_sys::{UA_NS0ID_FOLDERTYPE, UA_NS0ID_HASTYPEDEFINITION};
 use std::{
     io::{BufRead, BufReader},
     path::Path,
@@ -202,6 +203,211 @@ nodes = ["Valve"]
         "删除后的 View 不应还在"
     );
     assert!(find_view(&views, "ValveOnly").is_none());
+    assert_eq!(read_typed_value(&client, &temperature).await?, "25.000");
+
+    let _ = server.kill();
+    let _ = server.wait();
+    Ok(())
+}
+
+/// 已有对象增量热重载：DisplayName/Description、父对象引用与类型定义引用在线更新。
+#[tokio::test]
+async fn object_metadata_and_parent_update_hot_reloads_incrementally() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let initial = format!(
+        r#"{POINTS_INITIAL}
+
+[[objects]]
+id = "Other"
+browse_name = "Other"
+display_name = "Other"
+"#
+    );
+    let updated = format!(
+        r#"{POINTS_INITIAL}
+
+[[objects]]
+id = "Other"
+browse_name = "Other"
+display_name = "Other"
+
+[[objects]]
+id = "Process"
+parent = "Other"
+type_definition = "i=61"
+browse_name = "Process"
+display_name = "主流程"
+description = "更新后的描述"
+"#
+    );
+    // POINTS_INITIAL 自带同 ID 的 Process 定义，先构造不含旧定义的新配置。
+    let updated = updated.replace(
+        r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "DTSP Process"
+"#,
+        "",
+    );
+    let config = TempConfig::write(port, &common::server_toml(port), &initial)?;
+    let points_file = config.dir().join("config").join("points.toml");
+    let (mut server, mut logs) = spawn_server_capture(config.dir())?;
+
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, "urn:dtsp:opcua:lab").await?;
+    let process = ua::NodeId::string(ns, "Process");
+    let temperature = ua::NodeId::string(ns, "Temperature");
+
+    std::fs::write(&points_file, &updated)?;
+    let applied = wait_for_line(&mut logs, "[ConfigReload]", "对象 +0 -0 ~1").await?;
+    assert!(applied.contains("（+0 -0 ~0）"), "{applied}");
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+
+    let display_name = client
+        .read_attribute(&process, ua::AttributeId::DISPLAYNAME_T)
+        .await?
+        .value()
+        .and_then(|variant| variant.to_scalar::<ua::LocalizedText>())
+        .context("DisplayName 应为 LocalizedText")?
+        .text()
+        .as_str()
+        .context("DisplayName 文本非法")?
+        .to_owned();
+    assert_eq!(display_name, "主流程");
+    let description_node = ua::NodeId::string(ns, "Process.__meta.Description");
+    assert_eq!(
+        read_typed_value(&client, &description_node).await?,
+        "更新后的描述"
+    );
+
+    let tree = browse_tree(&client, ua::NodeId::ns0(85), ns, MAX_BROWSE_DEPTH).await?;
+    assert!(
+        !tree
+            .iter()
+            .any(|node| node.browse_name.ends_with("Process")),
+        "Process 应已移到 Other 下"
+    );
+    let other = tree
+        .iter()
+        .find(|node| node.browse_name.ends_with("Other"))
+        .context("Other 对象应存在")?;
+    let moved = other
+        .children
+        .iter()
+        .find(|node| node.browse_name.ends_with("Process"))
+        .context("Other 下应挂载 Process")?;
+    assert!(
+        moved
+            .children
+            .iter()
+            .any(|c| c.browse_name.ends_with("Temperature")),
+        "移动父对象后子点位关系应保留"
+    );
+    assert_eq!(read_typed_value(&client, &temperature).await?, "25.000");
+
+    let (references, _) = client
+        .browse(
+            &ua::BrowseDescription::default()
+                .with_node_id(&process)
+                .with_reference_type_id(&ua::NodeId::ns0(UA_NS0ID_HASTYPEDEFINITION)),
+        )
+        .await?;
+    assert_eq!(references.len(), 1, "对象应只有一条 TypeDefinition 引用");
+    assert_eq!(
+        references[0].node_id().node_id().clone(),
+        ua::NodeId::ns0(UA_NS0ID_FOLDERTYPE),
+        "TypeDefinition 应已更新为 FolderType"
+    );
+
+    let _ = server.kill();
+    let _ = server.wait();
+    Ok(())
+}
+
+/// 对象树增量热重载：新增父子对象及其点位、删除对象时同步移除子节点，会话保持。
+#[tokio::test]
+async fn objects_change_hot_reloads_incrementally() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let added = format!(
+        r#"{POINTS_INITIAL}
+
+[[objects]]
+id = "Line"
+browse_name = "Line"
+display_name = "Line 1"
+description = "生产线"
+
+[[objects]]
+id = "Stage"
+parent = "Line"
+browse_name = "Stage"
+display_name = "Stage 1"
+
+[[points]]
+id = "Feed"
+parent = "Stage"
+browse_name = "Feed"
+display_name = "Feed"
+data_type = "double"
+initial_value = 12.5
+access = "read_write"
+"#
+    );
+    let config = TempConfig::write(port, &common::server_toml(port), POINTS_INITIAL)?;
+    let points_file = config.dir().join("config").join("points.toml");
+    let (mut server, mut logs) = spawn_server_capture(config.dir())?;
+
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, "urn:dtsp:opcua:lab").await?;
+    let temperature = ua::NodeId::string(ns, "Temperature");
+    let line = ua::NodeId::string(ns, "Line");
+    let stage = ua::NodeId::string(ns, "Stage");
+    let feed = ua::NodeId::string(ns, "Feed");
+
+    // 新增父子对象 + 点位：同一会话直接可见。
+    std::fs::write(&points_file, &added)?;
+    let applied = wait_for_line(&mut logs, "[ConfigReload]", "对象 +2 -0").await?;
+    assert!(applied.contains("（+1 -0 ~0）"), "{applied}");
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+
+    let tree = browse_tree(&client, ua::NodeId::ns0(85), ns, MAX_BROWSE_DEPTH).await?;
+    let line_node = tree
+        .iter()
+        .find(|node| node.browse_name.ends_with("Line"))
+        .context("新增 Line 对象应存在")?;
+    assert!(
+        line_node
+            .children
+            .iter()
+            .any(|c| c.browse_name.ends_with("Stage")),
+        "Line 下应挂载 Stage 子对象"
+    );
+    assert_eq!(read_typed_value(&client, &feed).await?, "12.500");
+    assert_eq!(read_typed_value(&client, &temperature).await?, "25.000");
+
+    // 删除新增对象及点位：对象节点与子点位消失，原有 Process 不受影响。
+    std::fs::write(&points_file, POINTS_INITIAL)?;
+    let applied = wait_for_line(&mut logs, "[ConfigReload]", "对象 +0 -2").await?;
+    assert!(applied.contains("（+0 -1 ~0）"), "{applied}");
+    let tree = browse_tree(&client, ua::NodeId::ns0(85), ns, MAX_BROWSE_DEPTH).await?;
+    assert!(
+        !tree.iter().any(|node| node.browse_name.ends_with("Line")),
+        "删除后的 Line 不应还在"
+    );
+    assert!(
+        read_typed_value(&client, &line).await.is_err(),
+        "删除后的 Line 节点应不可读"
+    );
+    assert!(
+        read_typed_value(&client, &stage).await.is_err(),
+        "删除后的 Stage 节点应不可读"
+    );
+    assert!(
+        read_typed_value(&client, &feed).await.is_err(),
+        "删除后的 Feed 点位应不可读"
+    );
     assert_eq!(read_typed_value(&client, &temperature).await?, "25.000");
 
     let _ = server.kill();

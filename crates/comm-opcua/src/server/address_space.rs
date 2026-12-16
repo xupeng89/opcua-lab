@@ -9,8 +9,8 @@ use crate::data_source::{PointDataSource, WriteStats};
 use crate::security::SecuritySettings;
 use anyhow::{Context, Result};
 use comm_config::{
-    EventFieldType, EventTypeConfig, OpcuaConfig, PointAccess, PointConfig, PointDataType,
-    PointsConfig, ViewConfig,
+    EventFieldType, EventTypeConfig, ObjectConfig, OpcuaConfig, PointAccess, PointConfig,
+    PointDataType, PointsConfig, ViewConfig,
 };
 use comm_core::PointStore;
 use open62541::{
@@ -22,10 +22,10 @@ use open62541_sys::{
     UA_NS0ID_BASEEVENTTYPE, UA_NS0ID_BASEOBJECTTYPE, UA_NS0ID_BOOLEAN,
     UA_NS0ID_DATATYPEENCODINGTYPE, UA_NS0ID_DOUBLE, UA_NS0ID_ENUMERATION, UA_NS0ID_ENUMVALUETYPE,
     UA_NS0ID_EUINFORMATION, UA_NS0ID_HASCOMPONENT, UA_NS0ID_HASENCODING, UA_NS0ID_HASMODELLINGRULE,
-    UA_NS0ID_HASPROPERTY, UA_NS0ID_HASSUBTYPE, UA_NS0ID_INT32, UA_NS0ID_INT64,
-    UA_NS0ID_LOCALIZEDTEXT, UA_NS0ID_MODELLINGRULE_MANDATORY, UA_NS0ID_OBJECTSFOLDER,
-    UA_NS0ID_ORGANIZES, UA_NS0ID_PROPERTYTYPE, UA_NS0ID_RANGE, UA_NS0ID_STRING, UA_NS0ID_STRUCTURE,
-    UA_NS0ID_UINT32, UA_NS0ID_UINT64, UA_NS0ID_VIEWSFOLDER,
+    UA_NS0ID_HASPROPERTY, UA_NS0ID_HASSUBTYPE, UA_NS0ID_HASTYPEDEFINITION, UA_NS0ID_INT32,
+    UA_NS0ID_INT64, UA_NS0ID_LOCALIZEDTEXT, UA_NS0ID_MODELLINGRULE_MANDATORY,
+    UA_NS0ID_OBJECTSFOLDER, UA_NS0ID_ORGANIZES, UA_NS0ID_PROPERTYTYPE, UA_NS0ID_RANGE,
+    UA_NS0ID_STRING, UA_NS0ID_STRUCTURE, UA_NS0ID_UINT32, UA_NS0ID_UINT64, UA_NS0ID_VIEWSFOLDER,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -66,6 +66,7 @@ pub(crate) struct NodeLayout {
     pub(crate) enum_nodes: HashMap<String, (u16, ua::NodeId, CustomDataType)>,
     pub(crate) struct_types: HashMap<String, (u16, ua::NodeId, StructureSpec)>,
     pub(crate) variable_types: HashMap<String, (u16, ua::NodeId)>,
+    pub(crate) object_types: HashMap<String, (u16, ua::NodeId)>,
 }
 /// 给业务节点挂一个只读字符串 Property 子节点（`HasProperty`）。
 ///
@@ -1143,6 +1144,7 @@ pub(crate) fn configure_server(
         enum_nodes: enum_nodes.clone(),
         struct_types: struct_types.clone(),
         variable_types: variable_types.clone(),
+        object_types: object_types.clone(),
     };
 
     // 创建 OPC UA Variable 节点（读写都由 PointDataSource 回调处理）
@@ -1274,6 +1276,260 @@ pub(crate) fn configure_server(
         _history: Arc::clone(history),
         layout,
     })
+}
+
+/// 在线注册单个 Object 节点及其 Description 属性（增量热更新使用）。
+///
+/// 父对象必须已经在 `layout.objects` 中，或父对象在 `skipped_objects` 中（子对象一并跳过）。
+pub(crate) fn register_object_node(
+    server: &Server,
+    layout: &mut NodeLayout,
+    object: &ObjectConfig,
+    points: &PointsConfig,
+) -> Result<()> {
+    if layout.skipped_objects.contains(&object.id) {
+        return Ok(());
+    }
+    let Some(ns) = resolve_node_namespace(
+        object.namespace.as_deref(),
+        &layout.primary,
+        &layout.namespace_uris,
+        &layout.ns_list,
+    ) else {
+        layout.skipped_objects.insert(object.id.clone());
+        return Ok(());
+    };
+    let parent_node_id = match object.parent.as_deref() {
+        None => ua::NodeId::ns0(UA_NS0ID_OBJECTSFOLDER),
+        Some(parent) => match layout.objects.get(parent) {
+            Some((parent_ns, node_id)) => {
+                anyhow::ensure!(
+                    *parent_ns == ns,
+                    "Object {} 与父对象 {} 的 namespace 不一致",
+                    object.id,
+                    parent
+                );
+                node_id.clone()
+            }
+            None if layout.skipped_objects.contains(parent) => {
+                layout.skipped_objects.insert(object.id.clone());
+                return Ok(());
+            }
+            None => anyhow::bail!("Object {} 的父对象 {} 尚未注册", object.id, parent),
+        },
+    };
+    let Some(type_definition) = resolve_object_type_node(layout, points, object, ns)? else {
+        layout.skipped_objects.insert(object.id.clone());
+        return Ok(());
+    };
+    let display_name = ua::LocalizedText::new("zh-CN", &object.display_name)?;
+    let mut attributes = ua::ObjectAttributes::default().with_display_name(&display_name);
+    if points.events.iter().any(|event| event.source == object.id) {
+        attributes = super::events::with_event_notifier(attributes);
+    }
+    let node_id = server
+        .add_object_node(ObjectNode {
+            requested_new_node_id: Some(ua::NodeId::string(ns, &object.id)),
+            parent_node_id,
+            reference_type_id: ua::NodeId::ns0(UA_NS0ID_ORGANIZES),
+            browse_name: ua::QualifiedName::new(ns, &object.browse_name),
+            type_definition,
+            attributes,
+        })
+        .with_context(|| format!("注册 Object {} 失败", object.id))?;
+    if let Some(description) = object.description.as_deref() {
+        add_text_property(
+            server,
+            ns,
+            &node_id,
+            &object.id,
+            crate::PROPERTY_DESCRIPTION,
+            description,
+        )?;
+    }
+    layout.objects.insert(object.id.clone(), (ns, node_id));
+    Ok(())
+}
+
+/// 解析对象 `type_definition` 对应的类型节点；None 表示引用的自定义 ObjectType 被跳过。
+fn resolve_object_type_node(
+    layout: &NodeLayout,
+    points: &PointsConfig,
+    object: &ObjectConfig,
+    object_ns: u16,
+) -> Result<Option<ua::NodeId>> {
+    match object.type_definition.as_deref() {
+        None => Ok(Some(ua::NodeId::ns0(UA_NS0ID_BASEOBJECTTYPE))),
+        Some(text) => {
+            if let Some((type_ns, type_node_id)) = layout.object_types.get(text) {
+                anyhow::ensure!(
+                    *type_ns == object_ns,
+                    "Object {} 与类型 {} 的 namespace 不一致",
+                    object.id,
+                    text
+                );
+                Ok(Some(type_node_id.clone()))
+            } else if points.object_types.iter().any(|item| item.id == text) {
+                Ok(None)
+            } else {
+                Ok(Some(text.parse().with_context(|| {
+                    format!("Object {} 的 type_definition 无法解析: {text}", object.id)
+                })?))
+            }
+        }
+    }
+}
+
+fn resolve_object_parent_node(
+    layout: &NodeLayout,
+    object: &ObjectConfig,
+    object_ns: u16,
+) -> Result<ua::NodeId> {
+    match object.parent.as_deref() {
+        None => Ok(ua::NodeId::ns0(UA_NS0ID_OBJECTSFOLDER)),
+        Some(parent) => match layout.objects.get(parent) {
+            Some((parent_ns, node_id)) => {
+                anyhow::ensure!(
+                    *parent_ns == object_ns,
+                    "Object {} 与父对象 {} 的 namespace 不一致",
+                    object.id,
+                    parent
+                );
+                Ok(node_id.clone())
+            }
+            None if layout.skipped_objects.contains(parent) => {
+                anyhow::bail!("Object {} 的父对象 {} 已被跳过", object.id, parent)
+            }
+            None => anyhow::bail!("Object {} 的父对象 {} 尚未注册", object.id, parent),
+        },
+    }
+}
+
+/// 在线更新已注册 Object 的元数据、父对象引用或类型定义引用。
+///
+/// `browse_name` / `namespace` 变化会改变 NodeId 或浏览约束，配置分类阶段已拒绝，
+/// 交给整代重建；这里只处理节点身份不变的属性与引用修改。
+pub(crate) fn update_object_node(
+    server: &Server,
+    layout: &NodeLayout,
+    before: &ObjectConfig,
+    after: &ObjectConfig,
+    points: &PointsConfig,
+) -> Result<()> {
+    let Some(ns) = resolve_node_namespace(
+        after.namespace.as_deref(),
+        &layout.primary,
+        &layout.namespace_uris,
+        &layout.ns_list,
+    ) else {
+        return Ok(());
+    };
+    let Some((object_ns, node_id)) = layout.objects.get(&after.id).cloned() else {
+        // 被跳过的对象没有节点；纯元数据变化无需操作，结构变化需整代重建重新判定。
+        if before.parent == after.parent && before.type_definition == after.type_definition {
+            return Ok(());
+        }
+        anyhow::bail!(
+            "Object {} 当前未注册，无法增量修改父对象或类型定义",
+            after.id
+        );
+    };
+    anyhow::ensure!(object_ns == ns, "Object {} 的命名空间索引变化", after.id);
+
+    if before.display_name != after.display_name {
+        let display_name = ua::LocalizedText::new("zh-CN", &after.display_name)?;
+        server
+            .write_display_name(&node_id, &display_name)
+            .with_context(|| format!("更新 Object {} 的 DisplayName 失败", after.id))?;
+    }
+
+    if before.description != after.description {
+        delete_meta_property(server, ns, &after.id, crate::PROPERTY_DESCRIPTION);
+        if let Some(description) = after.description.as_deref() {
+            add_text_property(
+                server,
+                ns,
+                &node_id,
+                &after.id,
+                crate::PROPERTY_DESCRIPTION,
+                description,
+            )?;
+        }
+    }
+
+    if before.parent != after.parent {
+        let old_parent = resolve_object_parent_node(layout, before, ns)?;
+        let new_parent = resolve_object_parent_node(layout, after, ns)?;
+        server
+            .delete_reference(
+                &old_parent,
+                &ua::NodeId::ns0(UA_NS0ID_ORGANIZES),
+                &node_id.clone().into(),
+                true,
+                true,
+            )
+            .with_context(|| format!("移除 Object {} 的旧父引用失败", after.id))?;
+        server
+            .add_reference(
+                &new_parent,
+                &ua::NodeId::ns0(UA_NS0ID_ORGANIZES),
+                &node_id.clone().into(),
+                true,
+            )
+            .with_context(|| format!("添加 Object {} 的新父引用失败", after.id))?;
+    }
+
+    if before.type_definition != after.type_definition {
+        let old_type = resolve_object_type_node(layout, points, before, ns)?
+            .with_context(|| format!("Object {} 的旧类型定义未注册", after.id))?;
+        let new_type = resolve_object_type_node(layout, points, after, ns)?
+            .with_context(|| format!("Object {} 的新类型定义未注册或已跳过", after.id))?;
+        server
+            .delete_reference(
+                &node_id,
+                &ua::NodeId::ns0(UA_NS0ID_HASTYPEDEFINITION),
+                &old_type.into(),
+                true,
+                true,
+            )
+            .with_context(|| format!("移除 Object {} 的旧类型定义引用失败", after.id))?;
+        server
+            .add_reference(
+                &node_id,
+                &ua::NodeId::ns0(UA_NS0ID_HASTYPEDEFINITION),
+                &new_type.into(),
+                true,
+            )
+            .with_context(|| format!("添加 Object {} 的新类型定义引用失败", after.id))?;
+    }
+    Ok(())
+}
+
+/// 在线删除单个 Object 节点及其 Description 属性子节点（子点位/方法/View 需先移除）。
+pub(crate) fn remove_object_node(
+    server: &Server,
+    layout: &mut NodeLayout,
+    object_id: &str,
+) -> Result<()> {
+    if let Some((_, node_id)) = layout.objects.remove(object_id) {
+        if let Ok((references, _)) = server.browse(
+            64,
+            &ua::BrowseDescription::default()
+                .with_node_id(&node_id)
+                .with_reference_type_id(&ua::NodeId::ns0(UA_NS0ID_HASPROPERTY))
+                .with_include_subtypes(true),
+        ) {
+            for reference in references {
+                let child = reference.node_id().node_id().clone();
+                let _ = server.delete_node(&child);
+            }
+        }
+        server
+            .delete_node(&node_id)
+            .with_context(|| format!("删除 Object {object_id} 的节点失败"))?;
+    }
+    layout.skipped_objects.remove(object_id);
+    Ok(())
 }
 
 /// 注册单个点位节点（含元数据属性、`Historizing` 与授权登记）。

@@ -109,7 +109,7 @@ fn run_generation(
         };
 
         // 主线程保留各实例句柄，用于运行中增量热更新（不重建 Server）。
-        let live_servers = runtimes
+        let mut live_servers = runtimes
             .iter()
             .map(|runtime| LiveServer {
                 server: runtime.server.clone(),
@@ -230,7 +230,7 @@ fn run_generation(
                         context.point_store,
                         context.write_stats,
                         context.write_back,
-                        &live_servers,
+                        &mut live_servers,
                     ) {
                         IncrementalOutcome::Applied(next) => {
                             current_points = *next;
