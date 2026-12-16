@@ -1,8 +1,8 @@
 //! 点位配置的增量热更新：变更分类 + 在线应用（点位/对象增删、元数据更新与 Methods、Views 增删改）。
 //!
 //! 只处理能在运行中安全应用的变更；已有对象的 BrowseName/namespace/成员类型定义
-//! 变更、独立类型定义、Events、`[history]` 配置与已有点位的不兼容字段变化都会返回
-//! `NotApplicable`，由调用方回退到整代重建。
+//! 变更、独立类型定义、Events、`[history].enabled` 开关与已有点位的不兼容字段变化都会
+//! 返回 `NotApplicable`，由调用方回退到整代重建。
 
 use crate::authorization::Authorization;
 use crate::data_source::WriteStats;
@@ -213,7 +213,7 @@ pub(crate) fn apply_points_delta(
         let Some(before) = points_before.points.iter().find(|item| item.id == point.id) else {
             continue;
         };
-        update_point_metadata(server, layout, before, point)?;
+        update_point_metadata(server, layout, before, point, points_after.history.enabled)?;
     }
     Ok(())
 }
@@ -390,8 +390,9 @@ pub(crate) fn classify_points_delta(
     if current.events != next.events {
         bail!("Events 规则变更需整代重建");
     }
-    if current.history != next.history {
-        bail!("[history] 配置变更需整代重建");
+    if current.history.enabled != next.history.enabled {
+        // 关闭→开启需要在 Server 上安装历史数据库回调；开启→关闭要卸载回调，均需整代重建。
+        bail!("[history] enabled 开关变更需整代重建");
     }
 
     for point in &next.points {
@@ -469,12 +470,6 @@ fn ensure_compatible_point(old: &PointConfig, next: &PointConfig) -> Result<()> 
     }
     if old.read_roles != next.read_roles || old.write_roles != next.write_roles {
         bail!("点位 {} 角色授权变化需整代重建", next.id);
-    }
-    if old.history != next.history
-        || old.sample_interval_ms != next.sample_interval_ms
-        || old.deadband != next.deadband
-    {
-        bail!("点位 {} 历史配置变化需整代重建", next.id);
     }
     if old.limits.is_some() != next.limits.is_some() {
         bail!("点位 {} limits 有无变化会改变类型定义，需整代重建", next.id);
@@ -637,7 +632,10 @@ access = "read_only""#,
         assert!(err(&current, &events).contains("Events"));
 
         let history = parse(&format!("{BASE}\n[history]\ncapacity = 16\n"));
-        assert!(err(&current, &history).contains("history"));
+        let delta = classify_points_delta(&current, &history).expect("history 容量变化应可增量");
+        assert!(delta.is_empty());
+        let history_toggle = parse(&format!("{BASE}\n[history]\nenabled = false\n"));
+        assert!(err(&current, &history_toggle).contains("enabled"));
     }
 
     #[test]
@@ -757,12 +755,6 @@ parent = "Other""#,
                 "type_definition",
                 with_pressure_field(r#"type_definition = "i=63""#),
             ),
-            ("history", with_pressure_field("history = false")),
-            (
-                "sample_interval_ms",
-                with_pressure_field("sample_interval_ms = 500"),
-            ),
-            ("deadband", with_pressure_field("deadband = 0.5")),
             ("roles", with_pressure_field(r#"read_roles = ["operator"]"#)),
             (
                 "limits",

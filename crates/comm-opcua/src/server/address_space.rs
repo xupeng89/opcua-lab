@@ -1791,15 +1791,16 @@ pub(crate) fn remove_point_node(
     Ok(())
 }
 
-/// 在线更新点位元数据：`DisplayName` 属性与元数据属性子节点。
+/// 在线更新点位元数据：`DisplayName` 属性、元数据属性子节点与 `Historizing`。
 ///
 /// 只用于增量热更新允许的字段（`display_name`/`description`/`point_kind`/
-/// `engineering_unit`/`limits` 数值变化）；点位节点本身与订阅保留。
+/// `engineering_unit`/`limits` 数值变化、历史开关变化）；点位节点本身与订阅保留。
 pub(crate) fn update_point_metadata(
     server: &Server,
     layout: &NodeLayout,
     before: &PointConfig,
     after: &PointConfig,
+    history_enabled: bool,
 ) -> Result<()> {
     let Some(ns) = resolve_node_namespace(
         after.namespace.as_deref(),
@@ -1871,6 +1872,14 @@ pub(crate) fn update_point_metadata(
         if let Some(limits) = &after.limits {
             add_range_property(server, ns, &node_id, &after.id, limits)?;
         }
+    }
+
+    if before.history != after.history {
+        let historizing =
+            history_enabled && after.history && after.data_type != PointDataType::Structure;
+        server
+            .write_historizing(&node_id, historizing)
+            .with_context(|| format!("更新点位 {} 的 Historizing 失败", after.id))?;
     }
     Ok(())
 }

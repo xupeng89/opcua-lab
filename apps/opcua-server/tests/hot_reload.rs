@@ -5,8 +5,8 @@ mod common;
 
 use anyhow::{Context, Result};
 use comm_opcua::client::{
-    MAX_BROWSE_DEPTH, SubscriptionOptions, SubscriptionSession, browse_tree, read_typed_value,
-    resolve_namespace, write_typed_value,
+    MAX_BROWSE_DEPTH, SubscriptionOptions, SubscriptionSession, browse_tree, read_raw_history,
+    read_typed_value, resolve_namespace, write_typed_value,
 };
 use common::{TempConfig, free_port, wait_connectable};
 use open62541::ua;
@@ -15,7 +15,7 @@ use std::{
     io::{BufRead, BufReader},
     path::Path,
     process::{Child, Command, Stdio},
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{sync::mpsc, time::timeout};
 
@@ -204,6 +204,129 @@ nodes = ["Valve"]
     );
     assert!(find_view(&views, "ValveOnly").is_none());
     assert_eq!(read_typed_value(&client, &temperature).await?, "25.000");
+
+    let _ = server.kill();
+    let _ = server.wait();
+    Ok(())
+}
+
+/// 历史配置增量热重载：点位历史开关、全局容量/保留参数在线生效且历史数据保留。
+#[tokio::test]
+async fn history_config_hot_reloads_incrementally() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let initial = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "DTSP Process"
+
+[[points]]
+id = "Temperature"
+parent = "Process"
+browse_name = "Temperature"
+display_name = "Temperature"
+data_type = "double"
+initial_value = 25.0
+access = "read_write"
+history = false
+
+[history]
+capacity = 8
+"#;
+    let updated = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "DTSP Process"
+
+[[points]]
+id = "Temperature"
+parent = "Process"
+browse_name = "Temperature"
+display_name = "Temperature"
+data_type = "double"
+initial_value = 25.0
+access = "read_write"
+history = true
+
+[history]
+capacity = 16
+retention_secs = 3600
+"#;
+    let config = TempConfig::write(port, &common::server_toml(port), initial)?;
+    let points_file = config.dir().join("config").join("points.toml");
+    let (mut server, mut logs) = spawn_server_capture(config.dir())?;
+
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, "urn:dtsp:opcua:lab").await?;
+    let temperature = ua::NodeId::string(ns, "Temperature");
+    let initial_attr = client
+        .read_attribute(&temperature, ua::AttributeId::HISTORIZING_T)
+        .await?;
+    assert_eq!(
+        initial_attr
+            .value()
+            .and_then(|variant| variant.to_scalar::<ua::Boolean>())
+            .map(|value| value.value()),
+        Some(false),
+        "初始不记录历史"
+    );
+
+    std::fs::write(&points_file, updated)?;
+    let applied = wait_for_line(
+        &mut logs,
+        "[ConfigReload]",
+        "点位配置已增量应用（+0 -0 ~1）",
+    )
+    .await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+
+    let attr = client
+        .read_attribute(&temperature, ua::AttributeId::HISTORIZING_T)
+        .await?;
+    assert_eq!(
+        attr.value()
+            .and_then(|variant| variant.to_scalar::<ua::Boolean>())
+            .map(|value| value.value()),
+        Some(true),
+        "开启历史后 Historizing 应在线变为 true"
+    );
+
+    write_typed_value(&client, &temperature, "31").await?;
+    write_typed_value(&client, &temperature, "32").await?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .context("系统时间早于 epoch")?
+        .as_nanos() as i128;
+    let start = ua::DateTime::try_from_unix_timestamp_nanos(now - 60_000_000_000)
+        .context("构造 HistoryRead 起始时间失败")?;
+    let end = ua::DateTime::try_from_unix_timestamp_nanos(now + 60_000_000_000)
+        .context("构造 HistoryRead 结束时间失败")?;
+    let mut history_client = open62541::Client::new(&endpoint)?;
+    let values = read_raw_history(&mut history_client, &temperature, &start, &end, 0)?;
+    history_client.disconnect();
+    let doubles: Vec<f64> = values
+        .iter()
+        .filter_map(|value| value.value())
+        .filter_map(|variant| variant.to_scalar::<ua::Double>())
+        .map(|value| value.value())
+        .collect();
+    assert!(
+        doubles.ends_with(&[31.0, 32.0]),
+        "开启历史后的写入应可读回: {doubles:?}"
+    );
+
+    // 仅调整全局历史参数：增量应用不重建，已有历史窗口保留。
+    let adjusted = updated.replace("capacity = 16", "capacity = 24");
+    std::fs::write(&points_file, adjusted)?;
+    let applied = wait_for_line(
+        &mut logs,
+        "[ConfigReload]",
+        "点位配置已增量应用（+0 -0 ~0）",
+    )
+    .await?;
+    assert!(applied.contains("对象 +0 -0 ~0"), "{applied}");
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+    assert_eq!(read_typed_value(&client, &temperature).await?, "32.000");
 
     let _ = server.kill();
     let _ = server.wait();
