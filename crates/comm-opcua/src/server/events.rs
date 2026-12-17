@@ -64,12 +64,13 @@ fn numeric_value(value: &PointValue) -> Option<f64> {
 /// 按规则 fields 构造 `KeyValueMap`；无字段配置时返回 `None`（走普通 create_event）。
 fn build_event_fields(
     rule: &EventConfig,
-    type_def: &EventTypeConfig,
+    type_id: &str,
+    event_type_defs: &[EventTypeConfig],
     value: f64,
 ) -> anyhow::Result<Option<ua::KeyValueMap>> {
     let mut pairs = Vec::new();
     for (name, raw) in &rule.fields {
-        let Some(field) = type_def.field(name) else {
+        let Some(field) = comm_config::event_type_field(event_type_defs, type_id, name) else {
             continue;
         };
         let resolved = comm_config::resolve_event_field(rule, field, raw, value)?;
@@ -177,16 +178,14 @@ pub(crate) fn monitor_events(
                     let (event_type_id, fields) = match rule.event_type.as_deref() {
                         None => (ua::NodeId::ns0(UA_NS0ID_BASEEVENTTYPE), None),
                         Some(type_id) => {
-                            let Some(type_def) =
-                                event_type_defs.iter().find(|item| item.id == type_id)
-                            else {
+                            if !event_type_defs.iter().any(|item| item.id == type_id) {
                                 comm_core::log_err!(
                                     "[Event:{}] 自定义事件类型不存在: {}",
                                     rule.id,
                                     type_id
                                 );
                                 continue;
-                            };
+                            }
                             let Some(type_node) = target
                                 .event_types
                                 .read()
@@ -201,7 +200,7 @@ pub(crate) fn monitor_events(
                                 );
                                 continue;
                             };
-                            match build_event_fields(rule, type_def, value) {
+                            match build_event_fields(rule, type_id, event_type_defs, value) {
                                 Ok(fields) => (type_node, fields),
                                 Err(error) => {
                                     comm_core::log_err!(

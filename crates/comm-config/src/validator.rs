@@ -1298,6 +1298,11 @@ fn validate_views(config: &PointsConfig) -> Result<()> {
 
 /// 事件规则校验：事件源对象、数值点位与阈值必须在启动前闭合。
 fn validate_event_types<'a>(config: &'a PointsConfig, ids: &mut HashSet<&'a str>) -> Result<()> {
+    let event_type_ids: HashSet<&str> = config
+        .event_types
+        .iter()
+        .map(|item| item.id.as_str())
+        .collect();
     for event_type in &config.event_types {
         validate_type_definition_common(
             "EventType",
@@ -1310,19 +1315,8 @@ fn validate_event_types<'a>(config: &'a PointsConfig, ids: &mut HashSet<&'a str>
         if !ids.insert(event_type.id.as_str()) {
             bail!("节点 ID 重复: {}", event_type.id);
         }
-        if let Some(super_type) = event_type.super_type.as_deref()
-            && (super_type.trim().is_empty() || !looks_like_node_id(super_type))
-        {
-            bail!(
-                "{}: EventType 的 super_type 必须是 NodeId 文本（如 i=2041）: {super_type}",
-                event_type.id
-            );
-        }
-        if event_type.fields.is_empty() {
-            bail!("{}: EventType 的 fields 不能为空", event_type.id);
-        }
-        if event_type.fields.len() > 32 {
-            bail!("{}: EventType 的 fields 不能超过 32 个", event_type.id);
+        if let Some(super_type) = event_type.super_type.as_deref() {
+            validate_super_type("EventType", &event_type.id, super_type, &event_type_ids)?;
         }
         let mut names = HashSet::new();
         for field in &event_type.fields {
@@ -1348,6 +1342,33 @@ fn validate_event_types<'a>(config: &'a PointsConfig, ids: &mut HashSet<&'a str>
                         field.name
                     );
                 }
+            }
+        }
+    }
+    validate_super_type_cycles(
+        "EventType",
+        &config
+            .event_types
+            .iter()
+            .map(|item| (item.id.as_str(), item.super_type.as_deref()))
+            .collect::<Vec<_>>(),
+    )?;
+    for event_type in &config.event_types {
+        let effective = crate::events::event_type_fields(&config.event_types, &event_type.id);
+        if effective.is_empty() {
+            bail!("{}: EventType 的 fields 不能为空", event_type.id);
+        }
+        if effective.len() > 32 {
+            bail!("{}: EventType 的 fields 不能超过 32 个", event_type.id);
+        }
+        let mut names = HashSet::new();
+        for field in effective {
+            if !names.insert(field.name.as_str()) {
+                bail!(
+                    "{}: EventType 字段名重复（含继承字段）: {}",
+                    event_type.id,
+                    field.name
+                );
             }
         }
     }
@@ -1419,12 +1440,13 @@ fn validate_events(config: &PointsConfig) -> Result<()> {
                 }
             }
             Some(type_id) => {
-                let Some(type_def) = config.event_types.iter().find(|item| item.id == type_id)
-                else {
+                if !config.event_types.iter().any(|item| item.id == type_id) {
                     bail!("{}: 引用了不存在的 event_type: {}", event.id, type_id);
-                };
+                }
                 for (name, raw) in &event.fields {
-                    let Some(field) = type_def.field(name) else {
+                    let Some(field) =
+                        crate::events::event_type_field(&config.event_types, type_id, name)
+                    else {
                         bail!(
                             "{}: 字段 {} 未在 event_type {} 中声明",
                             event.id,
@@ -1699,6 +1721,16 @@ pub fn validate_namespaces_for_endpoint(
             )
         })
         .collect();
+    let event_type_ns: std::collections::HashMap<&str, &str> = points
+        .event_types
+        .iter()
+        .map(|item| {
+            (
+                item.id.as_str(),
+                item.namespace.as_deref().unwrap_or(primary),
+            )
+        })
+        .collect();
 
     let mut warn_skipped = |kind: &str, id: &str, uri: &str, reason: &str| {
         warnings.push(format!(
@@ -1789,6 +1821,37 @@ pub fn validate_namespaces_for_endpoint(
                 own,
                 "未在该端点 namespace_uris 中暴露",
             );
+        }
+    }
+    for item in &points.event_types {
+        let own = event_type_ns[item.id.as_str()];
+        if !exposed.contains(own) {
+            warn_skipped(
+                "EventType",
+                &item.id,
+                own,
+                "未在该端点 namespace_uris 中暴露",
+            );
+            continue;
+        }
+        if let Some(super_type) = item.super_type.as_deref()
+            && let Some(&super_ns) = event_type_ns.get(super_type)
+        {
+            if !exposed.contains(super_ns) {
+                warn_skipped(
+                    "EventType",
+                    &item.id,
+                    own,
+                    &format!("的父类型 {super_type} 的 namespace {super_ns} 未暴露"),
+                );
+                continue;
+            }
+            if own != super_ns {
+                bail!(
+                    "端点 {endpoint_id}: EventType {} 的 namespace {own} 与父类型 {super_type} 的 namespace {super_ns} 不一致",
+                    item.id
+                );
+            }
         }
     }
     for object in &points.objects {
@@ -3617,6 +3680,97 @@ fields = [
             fields_without_type.to_string().contains("不能配置 fields"),
             "{fields_without_type}"
         );
+    }
+
+    #[test]
+    fn custom_event_type_inherits_fields_from_configured_parent() {
+        let parent = r#"[[event_types]]
+id = "Process.BaseAlarm"
+display_name = "Base Alarm"
+fields = [
+  { name = "CurrentValue", data_type = "double" },
+  { name = "Point", data_type = "string" },
+]
+"#;
+        // 子类型排在父类型之前，且自身不声明字段，全部依赖继承。
+        let child = r#"[[event_types]]
+id = "Process.HighTemperature"
+super_type = "Process.BaseAlarm"
+display_name = "High Temperature"
+fields = []
+"#;
+        let inherited = event_points("")
+            .replace("[[events]]", &format!("{child}\n{parent}\n[[events]]"))
+            .replace(
+                "severity = 600",
+                r#"severity = 600
+event_type = "Process.HighTemperature"
+fields = { CurrentValue = "{value}", Point = "{point}" }"#,
+            );
+        validate_points(&parse(&inherited)).expect("继承父类型字段应通过校验");
+
+        let duplicate = event_points("").replace(
+            "[[events]]",
+            r#"[[event_types]]
+id = "Process.BaseAlarm"
+display_name = "Base Alarm"
+fields = [{ name = "CurrentValue", data_type = "double" }]
+
+[[event_types]]
+id = "Process.HighTemperature"
+super_type = "Process.BaseAlarm"
+display_name = "High Temperature"
+fields = [{ name = "CurrentValue", data_type = "double" }]
+
+[[events]]"#,
+        );
+        let error = validate_points(&parse(&duplicate)).expect_err("继承链字段重名应报错");
+        assert!(error.to_string().contains("含继承字段"), "{error}");
+
+        let unknown = event_points("").replace(
+            "[[events]]",
+            r#"[[event_types]]
+id = "Process.HighTemperature"
+super_type = "Process.Missing"
+display_name = "High Temperature"
+fields = [{ name = "CurrentValue", data_type = "double" }]
+
+[[events]]"#,
+        );
+        let error = validate_points(&parse(&unknown)).expect_err("未知父类型应报错");
+        assert!(error.to_string().contains("super_type"), "{error}");
+
+        let self_ref = event_points("").replace(
+            "[[events]]",
+            r#"[[event_types]]
+id = "Process.HighTemperature"
+super_type = "Process.HighTemperature"
+display_name = "High Temperature"
+fields = [{ name = "CurrentValue", data_type = "double" }]
+
+[[events]]"#,
+        );
+        let error = validate_points(&parse(&self_ref)).expect_err("自引用应报错");
+        assert!(error.to_string().contains("不能指向自身"), "{error}");
+
+        let cycle = event_points("").replace(
+            "[[events]]",
+            r#"[[event_types]]
+id = "Process.AlarmA"
+super_type = "Process.AlarmB"
+display_name = "A"
+fields = [{ name = "AValue", data_type = "double" }]
+
+[[event_types]]
+id = "Process.AlarmB"
+super_type = "Process.AlarmA"
+display_name = "B"
+fields = [{ name = "BValue", data_type = "double" }]
+
+[[events]]"#,
+        );
+        let error = validate_points(&parse(&cycle)).expect_err("循环继承应报错");
+        assert!(error.to_string().contains("循环依赖"), "{error}");
     }
 
     #[test]

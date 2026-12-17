@@ -23,7 +23,7 @@ use std::{
 };
 
 use super::address_space::{
-    NodeLayout, register_enum_node, register_event_type_node, register_object_node,
+    NodeLayout, register_enum_node, register_event_types_added, register_object_node,
     register_object_types, register_point_node, register_struct_node, register_variable_types,
     remove_enum_node, remove_event_type_node, remove_object_node, remove_object_type_node,
     remove_point_node, remove_struct_node, remove_variable_type_node, sync_object_type_instances,
@@ -367,9 +367,7 @@ pub(crate) fn apply_points_delta(
     for event_type in &delta.event_types_removed {
         remove_event_type_node(server, layout, event_type)?;
     }
-    for event_type in &delta.event_types_added {
-        register_event_type_node(server, layout, event_type)?;
-    }
+    register_event_types_added(server, layout, &delta.event_types_added)?;
     for event_type in &delta.event_types_updated {
         let Some(before) = points_before
             .event_types

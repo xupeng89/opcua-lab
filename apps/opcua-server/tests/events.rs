@@ -135,6 +135,115 @@ event_type = "Process.HighTemperature"
 fields = { CurrentValue = "{value}", Threshold = 30.0, Point = "{point}", Active = true }
 "#;
 
+const INHERITED_EVENT_POINTS: &str = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "DTSP Process"
+
+[[points]]
+id = "Temperature"
+parent = "Process"
+browse_name = "Temperature"
+display_name = "Temperature"
+data_type = "double"
+initial_value = 25.0
+access = "read_write"
+
+[[event_types]]
+id = "Process.HighTemperatureDerived"
+super_type = "Process.BaseAlarm"
+display_name = "Derived High Temperature"
+description = "继承 BaseAlarm 字段"
+fields = []
+
+[[event_types]]
+id = "Process.BaseAlarm"
+display_name = "Base Alarm"
+description = "基础报警字段"
+fields = [
+  { name = "CurrentValue", data_type = "double", description = "当前值" },
+  { name = "Point", data_type = "string" },
+  { name = "LimitLabel", data_type = "string" },
+]
+
+[[events]]
+id = "DerivedTemperatureHigh"
+display_name = "Derived Temperature High"
+source = "Process"
+point = "Temperature"
+condition = "above"
+threshold = 30.0
+severity = 700
+message = "Derived temperature alarm"
+event_type = "Process.HighTemperatureDerived"
+fields = { CurrentValue = "{value}", Point = "{point}", LimitLabel = "inherited-parent" }
+"#;
+
+#[tokio::test]
+async fn custom_event_type_inherits_configured_parent_fields() -> Result<()> {
+    let port = free_port()?;
+    let (endpoint, _server) = TestServer::start(port, INHERITED_EVENT_POINTS)?;
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, NAMESPACE_URI).await?;
+    let process = ua::NodeId::string(ns, "Process");
+    let temperature = ua::NodeId::string(ns, "Temperature");
+    let child_node = ua::NodeId::string(ns, "Process.HighTemperatureDerived");
+    let parent_node = ua::NodeId::string(ns, "Process.BaseAlarm");
+
+    let (parents, _) = client
+        .browse(
+            &ua::BrowseDescription::default()
+                .with_node_id(&child_node)
+                .with_reference_type_id(&ua::NodeId::ns0(open62541_sys::UA_NS0ID_HASSUBTYPE))
+                .with_browse_direction(&ua::BrowseDirection::INVERSE)
+                .with_include_subtypes(true),
+        )
+        .await?;
+    let parent_ids = parents
+        .iter()
+        .map(|reference| reference.node_id().node_id().clone())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        parent_ids,
+        vec![parent_node],
+        "子 EventType 的 HasSubtype 父引用应指向配置内父类型"
+    );
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let options = EventOptions {
+        extra_fields: vec!["CurrentValue".into(), "Point".into(), "LimitLabel".into()],
+        ..EventOptions::default()
+    };
+    let _events = EventSession::start(&client, &process, tx, options).await?;
+
+    write_typed_value(&client, &temperature, "41").await?;
+    let event = wait_event(&mut rx).await?;
+    assert_eq!(event.severity, 700);
+    assert!(
+        event.event_type.contains("Process.HighTemperatureDerived"),
+        "事件类型应为子类型: {:?}",
+        event.event_type
+    );
+    let extras = event
+        .extra_fields
+        .iter()
+        .cloned()
+        .collect::<std::collections::HashMap<_, _>>();
+    assert_eq!(extras.get("Point").map(String::as_str), Some("Temperature"));
+    assert_eq!(
+        extras.get("LimitLabel").map(String::as_str),
+        Some("inherited-parent")
+    );
+    let current = extras.get("CurrentValue").map(String::as_str).unwrap_or("");
+    assert!(
+        current.starts_with("41"),
+        "继承字段 CurrentValue 应由模板生成: {current:?}"
+    );
+
+    disconnect(client).await;
+    Ok(())
+}
+
 #[tokio::test]
 async fn custom_event_type_is_created_and_fields_selected() -> Result<()> {
     let port = free_port()?;

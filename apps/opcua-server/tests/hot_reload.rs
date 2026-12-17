@@ -949,6 +949,166 @@ fields = {{ CurrentValue = "{{value}}"{rule_extra} }}
     Ok(())
 }
 
+/// 自定义 EventType 继承配置内父类型：子类型先于父类型新增、在线切换父类型均增量应用。
+#[tokio::test]
+async fn inherited_event_type_hot_reloads_incrementally() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let parent_config = |id: &str, tag_field: &str| {
+        format!(
+            r#"[[event_types]]
+id = "{id}"
+display_name = "{id}"
+fields = [
+  {{ name = "CurrentValue", data_type = "double" }},
+  {{ name = "{tag_field}", data_type = "string" }},
+]
+"#
+        )
+    };
+    let with_inheritance = |secondary: bool, tag_field: &str, tag_value: &str| {
+        let secondary_block = if secondary {
+            parent_config("Process.SecondaryAlarm", "Region")
+        } else {
+            String::new()
+        };
+        let parent = if secondary {
+            "Process.SecondaryAlarm"
+        } else {
+            "Process.BaseAlarm"
+        };
+        format!(
+            r#"{POINTS_INITIAL}
+
+[[event_types]]
+id = "Process.Derived"
+super_type = "{parent}"
+display_name = "Derived"
+fields = []
+
+{base}
+{secondary_block}
+[[events]]
+id = "DerivedTemperatureHigh"
+display_name = "Derived Temperature High"
+source = "Process"
+point = "Temperature"
+condition = "above"
+threshold = 30.0
+severity = 700
+message = "Derived temperature alarm"
+event_type = "Process.Derived"
+fields = {{ CurrentValue = "{{value}}", {tag_field} = "{tag_value}" }}
+"#,
+            base = parent_config("Process.BaseAlarm", "BaseTag"),
+        )
+    };
+    let v1 = with_inheritance(false, "BaseTag", "base");
+    let v2 = with_inheritance(true, "Region", "secondary");
+    let config = TempConfig::write(port, &common::server_toml(port), POINTS_INITIAL)?;
+    let points_file = config.dir().join("config").join("points.toml");
+    let (mut server, mut logs) = spawn_server_capture(config.dir())?;
+
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, "urn:dtsp:opcua:lab").await?;
+    let process = ua::NodeId::string(ns, "Process");
+    let temperature = ua::NodeId::string(ns, "Temperature");
+    let child_node = ua::NodeId::string(ns, "Process.Derived");
+    let base_node = ua::NodeId::string(ns, "Process.BaseAlarm");
+    let secondary_node = ua::NodeId::string(ns, "Process.SecondaryAlarm");
+
+    // 子类型配置排在父类型之前，在线新增时仍应按依赖先注册父类型。
+    std::fs::write(&points_file, &v1)?;
+    let applied = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+
+    let (parents, _) = client
+        .browse(
+            &ua::BrowseDescription::default()
+                .with_node_id(&child_node)
+                .with_reference_type_id(&ua::NodeId::ns0(UA_NS0ID_HASSUBTYPE))
+                .with_browse_direction(&ua::BrowseDirection::INVERSE)
+                .with_include_subtypes(true),
+        )
+        .await?;
+    assert_eq!(
+        parents
+            .iter()
+            .map(|reference| reference.node_id().node_id().clone())
+            .collect::<Vec<_>>(),
+        vec![base_node.clone()]
+    );
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let options = EventOptions {
+        extra_fields: vec!["CurrentValue".into(), "BaseTag".into()],
+        ..EventOptions::default()
+    };
+    let events = EventSession::start(&client, &process, tx, options).await?;
+    write_typed_value(&client, &temperature, "42").await?;
+    let event = timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .context("等待继承事件超时")?
+        .context("事件通道关闭")?;
+    let extras: std::collections::HashMap<_, _> = event.extra_fields.iter().cloned().collect();
+    assert_eq!(extras.get("BaseTag").map(String::as_str), Some("base"));
+    assert!(
+        extras
+            .get("CurrentValue")
+            .is_some_and(|value| value.starts_with("42")),
+        "继承字段 CurrentValue 应携带模板值: {extras:?}"
+    );
+
+    // 在线新增另一个父类型并把子类型切换过去，父引用与继承字段同步更新。
+    std::fs::write(&points_file, &v2)?;
+    let applied = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+    let (parents, _) = client
+        .browse(
+            &ua::BrowseDescription::default()
+                .with_node_id(&child_node)
+                .with_reference_type_id(&ua::NodeId::ns0(UA_NS0ID_HASSUBTYPE))
+                .with_browse_direction(&ua::BrowseDirection::INVERSE)
+                .with_include_subtypes(true),
+        )
+        .await?;
+    assert_eq!(
+        parents
+            .iter()
+            .map(|reference| reference.node_id().node_id().clone())
+            .collect::<Vec<_>>(),
+        vec![secondary_node]
+    );
+
+    drop(events);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let options = EventOptions {
+        extra_fields: vec!["CurrentValue".into(), "Region".into()],
+        ..EventOptions::default()
+    };
+    let _events = EventSession::start(&client, &process, tx, options).await?;
+    write_typed_value(&client, &temperature, "25").await?;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    write_typed_value(&client, &temperature, "45").await?;
+    let event = timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .context("等待切换父类型后事件超时")?
+        .context("事件通道关闭")?;
+    let extras: std::collections::HashMap<_, _> = event.extra_fields.iter().cloned().collect();
+    assert_eq!(extras.get("Region").map(String::as_str), Some("secondary"));
+    assert!(
+        extras
+            .get("CurrentValue")
+            .is_some_and(|value| value.starts_with("45")),
+        "切换父类型后继承字段应生效: {extras:?}"
+    );
+
+    let _ = client.disconnect().await;
+    let _ = server.kill();
+    let _ = server.wait();
+    Ok(())
+}
+
 /// `[history].enabled` 开关增量热重载：在线开启/关闭历史并刷新点位 Historizing，不重建。
 #[tokio::test]
 async fn history_enabled_toggle_hot_reloads_incrementally() -> Result<()> {

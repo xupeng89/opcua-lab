@@ -419,20 +419,10 @@ fn add_type_member(
 /// 注册单个自定义 EventType 节点及其字段属性；命名空间未在端点暴露时返回 `Ok(None)`。
 fn add_event_type_registered(
     server: &Server,
-    primary: &str,
-    namespace_uris: &[String],
-    ns_list: &[u16],
+    ns: u16,
+    super_type: ua::NodeId,
     event_type: &EventTypeConfig,
-) -> Result<Option<(u16, ua::NodeId)>> {
-    let Some(ns) = resolve_node_namespace(
-        event_type.namespace.as_deref(),
-        primary,
-        namespace_uris,
-        ns_list,
-    ) else {
-        return Ok(None);
-    };
-    let super_type = event_type_super_node(event_type)?;
+) -> Result<()> {
     let node_id = ua::NodeId::string(ns, &event_type.id);
     let display_name = ua::LocalizedText::new("zh-CN", &event_type.display_name)?;
     let mut attributes = ua::ObjectTypeAttributes::default()
@@ -453,16 +443,25 @@ fn add_event_type_registered(
         )
         .with_context(|| format!("注册 EventType {} 失败", event_type.id))?;
     add_event_type_fields(server, ns, &node_id, event_type)?;
-    Ok(Some((ns, node_id)))
+    Ok(())
 }
 
-/// 解析 EventType 的父类型节点；未配置时使用标准 BaseEventType。
-fn event_type_super_node(event_type: &EventTypeConfig) -> Result<ua::NodeId> {
+/// 解析 EventType 的父类型节点：配置内 EventType ID 优先查已注册索引，
+/// 否则按 NodeId 文本解析；未配置时使用标准 BaseEventType。
+fn event_type_super_node(
+    event_types: &HashMap<String, (u16, ua::NodeId)>,
+    event_type: &EventTypeConfig,
+) -> Result<ua::NodeId> {
     match event_type.super_type.as_deref() {
         None => Ok(ua::NodeId::ns0(UA_NS0ID_BASEEVENTTYPE)),
-        Some(text) => text
-            .parse::<ua::NodeId>()
-            .with_context(|| format!("EventType {} 的 super_type 无法解析: {text}", event_type.id)),
+        Some(text) => {
+            if let Some((_, node_id)) = event_types.get(text) {
+                return Ok(node_id.clone());
+            }
+            text.parse::<ua::NodeId>().with_context(|| {
+                format!("EventType {} 的 super_type 无法解析: {text}", event_type.id)
+            })
+        }
     }
 }
 
@@ -472,16 +471,79 @@ pub(crate) fn register_event_type_node(
     layout: &mut NodeLayout,
     event_type: &EventTypeConfig,
 ) -> Result<()> {
-    if let Some((ns, node_id)) = add_event_type_registered(
-        server,
+    let Some(ns) = resolve_node_namespace(
+        event_type.namespace.as_deref(),
         &layout.primary,
         &layout.namespace_uris,
         &layout.ns_list,
-        event_type,
-    )? {
-        layout
-            .event_types
-            .insert(event_type.id.clone(), (ns, node_id));
+    ) else {
+        return Ok(());
+    };
+    if let Some(super_type) = event_type.super_type.as_deref()
+        && let Some((super_ns, _)) = layout.event_types.get(super_type)
+    {
+        anyhow::ensure!(
+            *super_ns == ns,
+            "EventType {} 与父类型 {} 的 namespace 不一致",
+            event_type.id,
+            super_type
+        );
+    }
+    let super_type = event_type_super_node(&layout.event_types, event_type)?;
+    let node_id = ua::NodeId::string(ns, &event_type.id);
+    add_event_type_registered(server, ns, super_type, event_type)?;
+    layout
+        .event_types
+        .insert(event_type.id.clone(), (ns, node_id));
+    Ok(())
+}
+
+/// 按父子依赖分批在线注册新增的 EventType，避免配置顺序把子类型排在父类型之前。
+pub(crate) fn register_event_types_added(
+    server: &Server,
+    layout: &mut NodeLayout,
+    added: &[EventTypeConfig],
+) -> Result<()> {
+    let mut pending: Vec<&EventTypeConfig> = added.iter().collect();
+    let known_ids: HashSet<&str> = added.iter().map(|item| item.id.as_str()).collect();
+    let mut skipped: HashSet<String> = HashSet::new();
+    while !pending.is_empty() {
+        let before = pending.len();
+        let mut unresolved = Vec::new();
+        for event_type in pending {
+            if skipped.contains(&event_type.id) {
+                continue;
+            }
+            if let Some(super_type) = event_type.super_type.as_deref()
+                && known_ids.contains(super_type)
+            {
+                if skipped.contains(super_type) {
+                    skipped.insert(event_type.id.clone());
+                    continue;
+                }
+                if !layout.event_types.contains_key(super_type) {
+                    unresolved.push(event_type);
+                    continue;
+                }
+            }
+            if resolve_node_namespace(
+                event_type.namespace.as_deref(),
+                &layout.primary,
+                &layout.namespace_uris,
+                &layout.ns_list,
+            )
+            .is_none()
+            {
+                skipped.insert(event_type.id.clone());
+                continue;
+            }
+            register_event_type_node(server, layout, event_type)?;
+        }
+        anyhow::ensure!(
+            unresolved.len() < before,
+            "EventType super_type 无法解析：父类型不存在或存在循环依赖"
+        );
+        pending = unresolved;
     }
     Ok(())
 }
@@ -624,8 +686,8 @@ pub(crate) fn update_event_type_node(
             .with_context(|| format!("更新 EventType {} 的 Description 失败", after.id))?;
     }
     if before.super_type != after.super_type {
-        let old_super = event_type_super_node(before)?;
-        let new_super = event_type_super_node(after)?;
+        let old_super = event_type_super_node(&layout.event_types, before)?;
+        let new_super = event_type_super_node(&layout.event_types, after)?;
         if old_super != new_super {
             server
                 .delete_reference(
@@ -1117,17 +1179,60 @@ pub(crate) fn configure_server(
     // 每个字段是 ns0 BrowseName 的 HasProperty 属性节点并带 Mandatory 规则。
     let mut event_type_nodes: HashMap<String, (u16, ua::NodeId)> = HashMap::new();
     let mut event_types: HashMap<String, ua::NodeId> = HashMap::new();
-    for event_type in &points.event_types {
-        if let Some((ns, node_id)) = add_event_type_registered(
-            &server,
-            primary,
-            &opcua.namespace_uris,
-            &ns_list,
-            event_type,
-        )? {
+    let mut skipped_event_types: HashSet<String> = HashSet::new();
+    let mut pending_event_types: Vec<&comm_config::EventTypeConfig> =
+        points.event_types.iter().collect();
+    while !pending_event_types.is_empty() {
+        let before = pending_event_types.len();
+        let mut unresolved = Vec::new();
+        for event_type in pending_event_types {
+            if skipped_event_types.contains(&event_type.id) {
+                continue;
+            }
+            let Some(ns) = resolve_node_namespace(
+                event_type.namespace.as_deref(),
+                primary,
+                &opcua.namespace_uris,
+                &ns_list,
+            ) else {
+                skipped_event_types.insert(event_type.id.clone());
+                continue;
+            };
+            let super_type = match event_type.super_type.as_deref() {
+                None => ua::NodeId::ns0(UA_NS0ID_BASEEVENTTYPE),
+                Some(text) => {
+                    if let Some((super_ns, super_node)) = event_type_nodes.get(text) {
+                        anyhow::ensure!(
+                            *super_ns == ns,
+                            "EventType {} 与父类型 {} 的 namespace 不一致",
+                            event_type.id,
+                            text
+                        );
+                        super_node.clone()
+                    } else if points.event_types.iter().any(|item| item.id == text) {
+                        if skipped_event_types.contains(text) {
+                            skipped_event_types.insert(event_type.id.clone());
+                            continue;
+                        }
+                        unresolved.push(event_type);
+                        continue;
+                    } else {
+                        text.parse::<ua::NodeId>().with_context(|| {
+                            format!("EventType {} 的 super_type 无法解析: {text}", event_type.id)
+                        })?
+                    }
+                }
+            };
+            let node_id = ua::NodeId::string(ns, &event_type.id);
+            add_event_type_registered(&server, ns, super_type, event_type)?;
             event_type_nodes.insert(event_type.id.clone(), (ns, node_id.clone()));
             event_types.insert(event_type.id.clone(), node_id);
         }
+        anyhow::ensure!(
+            unresolved.len() < before,
+            "EventType super_type 无法解析：父类型不存在或存在循环依赖"
+        );
+        pending_event_types = unresolved;
     }
 
     let mut variable_types: HashMap<String, (u16, ua::NodeId)> = HashMap::new();

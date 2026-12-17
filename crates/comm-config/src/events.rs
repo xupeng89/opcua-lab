@@ -4,7 +4,7 @@
 //! 服务端按当前 PointStore 值做上升沿检测，避免阈值持续越限时每个采样周期都刷事件。
 
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 /// 阈值方向；只支持数值点位的简单越限，复杂条件交给采集侧或后续版本。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -78,9 +78,10 @@ pub struct EventTypeConfig {
     pub display_name: String,
     #[serde(default)]
     pub description: Option<String>,
-    /// 父类型 NodeId 文本；缺省 BaseEventType（i=2041）。
+    /// 父类型 NodeId 文本或配置内另一个 EventType ID；缺省 BaseEventType（i=2041）。
     #[serde(default)]
     pub super_type: Option<String>,
+    /// 本类型声明的字段；实例/规则可使用继承链上的全部字段。
     pub fields: Vec<EventFieldConfig>,
 }
 
@@ -90,10 +91,55 @@ impl EventTypeConfig {
         self.browse_name.as_deref().unwrap_or(&self.id)
     }
 
-    /// 按字段名查找声明。
+    /// 按字段名查找本类型自身声明的字段。
     pub fn field(&self, name: &str) -> Option<&EventFieldConfig> {
         self.fields.iter().find(|field| field.name == name)
     }
+}
+
+/// 汇总某个 EventType 的有效字段（父类型字段在前，自身字段在后）。
+///
+/// `super_type` 为配置内 EventType ID 时递归继承；为 NodeId 文本时仅包含自身字段。
+/// 遇到缺失父类型或循环引用时返回当前能收集到的字段，配置校验阶段会拦截非法继承链。
+pub fn event_type_fields<'a>(
+    types: &'a [EventTypeConfig],
+    type_id: &str,
+) -> Vec<&'a EventFieldConfig> {
+    fn collect<'a>(
+        types: &'a [EventTypeConfig],
+        type_id: &str,
+        visited: &mut HashSet<String>,
+        out: &mut Vec<&'a EventFieldConfig>,
+    ) {
+        if !visited.insert(type_id.to_owned()) {
+            return;
+        }
+        let Some(type_def) = types.iter().find(|item| item.id == type_id) else {
+            return;
+        };
+        if let Some(super_type) = type_def.super_type.as_deref()
+            && types.iter().any(|item| item.id == super_type)
+        {
+            collect(types, super_type, visited, out);
+        }
+        out.extend(type_def.fields.iter());
+    }
+
+    let mut fields = Vec::new();
+    let mut visited = HashSet::new();
+    collect(types, type_id, &mut visited, &mut fields);
+    fields
+}
+
+/// 在 EventType 继承链上按字段名查找声明。
+pub fn event_type_field<'a>(
+    types: &'a [EventTypeConfig],
+    type_id: &str,
+    name: &str,
+) -> Option<&'a EventFieldConfig> {
+    event_type_fields(types, type_id)
+        .into_iter()
+        .find(|field| field.name == name)
 }
 
 /// 字段模板替换后的值；服务端按此编码为 UA Variant。
