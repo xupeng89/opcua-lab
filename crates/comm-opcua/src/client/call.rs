@@ -118,7 +118,10 @@ pub async fn read_method_arguments(
         .collect())
 }
 
-/// 把 TUI 的逗号分隔文本解析为方法输入参数；个数/类型由 `MethodArgument` 约束。
+/// 把 TUI 的输入文本解析为方法输入参数；个数/类型由 `MethodArgument` 约束。
+///
+/// 标量参数用逗号分隔；数组参数可写 `[1, 2]` 或 `1, 2`。仅有一个数组参数时，
+/// 整段输入都视为该参数的值，不再按顶层逗号拆分。
 pub fn parse_method_arguments(
     input: &str,
     arguments: &[MethodArgument],
@@ -127,11 +130,15 @@ pub fn parse_method_arguments(
         return Ok(Vec::new());
     }
 
-    let items: Vec<&str> = input
-        .split(',')
-        .map(str::trim)
-        .filter(|item| !item.is_empty())
-        .collect();
+    let items = if arguments.len() == 1 && arguments[0].value_rank == 1 {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            bail!("需要 1 个参数（{}），实际 0 个", arguments[0].name.as_str());
+        }
+        vec![trimmed]
+    } else {
+        split_method_arguments(input)
+    };
     if items.len() != arguments.len() {
         bail!(
             "需要 {} 个参数（{}），实际 {} 个",
@@ -149,10 +156,43 @@ pub fn parse_method_arguments(
         .iter()
         .zip(items)
         .map(|(argument, item)| {
-            crate::common::conversion::parse_write_variant(&argument.data_type, item)
-                .with_context(|| format!("参数 {} 解析失败", argument.name))
+            crate::common::conversion::parse_write_variant_by_rank(
+                &argument.data_type,
+                argument.value_rank,
+                item,
+            )
+            .with_context(|| format!("参数 {} 解析失败", argument.name))
         })
         .collect()
+}
+
+/// 按顶层逗号拆分多个参数，忽略方括号与引号内的逗号。
+fn split_method_arguments(input: &str) -> Vec<&str> {
+    let mut items = Vec::new();
+    let mut start = 0;
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+
+    for (index, character) in input.char_indices() {
+        if let Some(active) = quote {
+            if character == active {
+                quote = None;
+            }
+            continue;
+        }
+        match character {
+            '"' | '\'' => quote = Some(character),
+            '[' => depth += 1,
+            ']' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                items.push(input[start..index].trim());
+                start = index + character.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    items.push(input[start..].trim());
+    items.into_iter().filter(|item| !item.is_empty()).collect()
 }
 
 /// 调用方法并返回输出参数；超时返回 [`MethodCallError::Timeout`]。
@@ -292,6 +332,55 @@ mod tests {
         assert!(parse_method_arguments("42", &arguments).is_err());
         assert!(parse_method_arguments("42,hello,extra", &arguments).is_err());
         assert!(parse_method_arguments("", &arguments).is_err());
+    }
+
+    #[test]
+    fn method_array_argument_parses_brackets_and_bare_list() {
+        let arguments = vec![MethodArgument {
+            name: "Values".into(),
+            data_type: ua::NodeId::ns0(11),
+            value_rank: 1,
+        }];
+
+        for input in ["[1.5, -2]", "1.5, -2"] {
+            let values = parse_method_arguments(input, &arguments).unwrap();
+            assert_eq!(values.len(), 1);
+            let array = values[0].to_array::<ua::Double>().unwrap();
+            let numbers = array.iter().map(|value| value.value()).collect::<Vec<_>>();
+            assert_eq!(numbers, vec![1.5, -2.0]);
+        }
+        assert!(parse_method_arguments("", &arguments).is_err());
+        assert!(parse_method_arguments("[1.5, NaN]", &arguments).is_err());
+
+        let two = vec![
+            MethodArgument {
+                name: "Label".into(),
+                data_type: ua::NodeId::ns0(12),
+                value_rank: -1,
+            },
+            MethodArgument {
+                name: "Values".into(),
+                data_type: ua::NodeId::ns0(11),
+                value_rank: 1,
+            },
+        ];
+        let values = parse_method_arguments("hello, [1, 2]", &two).unwrap();
+        assert_eq!(values.len(), 2);
+        assert_eq!(
+            values[0]
+                .to_scalar::<ua::String>()
+                .and_then(|value| value.as_str().map(str::to_owned)),
+            Some("hello".to_owned())
+        );
+        assert_eq!(
+            values[1]
+                .to_array::<ua::Double>()
+                .unwrap()
+                .iter()
+                .map(|value| value.value())
+                .collect::<Vec<_>>(),
+            vec![1.0, 2.0]
+        );
     }
 
     #[test]

@@ -1,7 +1,7 @@
 # Methods 命令下发（P1）
 
 > 状态：服务端 + 客户端调用 + Client TUI 调用入口均已落地。
-> 范围：只做“同步短动作 + 写点位”，不做长任务、异步回调、数组/结构体参数。
+> 范围：只做“同步短动作 + 写点位”，不做长任务、异步回调与结构体参数；数组仅支持一维 `Double[]` / `Int32[]`。
 
 ## 1. 配置契约
 
@@ -38,9 +38,11 @@ idempotent = true
 
 ### 参数类型
 
-`Boolean`、`Int32`、`UInt32`、`Int64`、`Double`、`String`。v1 最多一个输入参数、一个输出参数；数组与结构体不支持。
+`Boolean`、`Int32`、`UInt32`、`Int64`、`Double`、`String`、`Double[]`（`double_array`）、`Int32[]`（`int32_array`）。最多一个输入参数、一个输出参数；结构体与嵌套/多维数组不支持。
 
-`UInt32` 没有对应的 `PointValue` 变体，落库时映射到 `Int64` 目标点位，并在输出时做 `0..=u32::MAX` 收窄。其他参数类型必须与目标点位类型一致。
+`UInt32` 没有对应的 `PointValue` 变体，落库时映射到 `Int64` 目标点位，并在输出时做 `0..=u32::MAX` 收窄。其他参数类型必须与目标点位类型一致；数组参数只能写同类型的一维数组点位，`Double[]` 元素拒绝 NaN/Infinity。
+
+数组参数在 `InputArguments` 中按 `valueRank = 1` 声明；固定值同样支持 TOML 数组，例如 `value = [1, -2, 3]`。Client TUI 输入数组时可用 `[1.5, -2]` 或 `1.5, -2`（仅一个数组参数时整段输入都作为该数组）。
 
 **枚举目标点位**（`data_type = "enum"`）：枚举在 PointStore 内按 `Int32` 存储，Methods 支持三种写法——固定 `value` 写变体名或枚举值（配置期按枚举定义校验）；`Int32` 输入参数写枚举值（运行期校验必须存在于定义中，否则 `BadOutOfRange`）；`String` 输入参数写变体名或 `display_name`（大小写不敏感，未知标签返回 `BadInvalidArgument`）。输出参数只支持 `Int32`，返回写入后的枚举值。
 
@@ -52,7 +54,7 @@ idempotent = true
 4. 写入与外部 OPC UA Write 共用 `PointStore::write_external`：校验点位 `access = read_write` 与 `limits` 范围，写入成功后记录历史、入 `WriteBackQueue`（配置了下游回写时与普通 Write 一样下发到 Modbus/PLC），并累加 `WriteStats` 的 `accepted` / `rejected`；
 5. 失败状态码：目标只读 → `BadNotWritable`，目标点位不存在 → `BadNodeIdUnknown`，超出 `limits` → `BadOutOfRange`，类型不符 → `BadTypeMismatch`，非法值（如未知枚举标签）→ `BadInvalidArgument`。
 
-固定值与输入参数不能同时存在；`target` 必须是 `access = read_write` 的标量点位（Boolean/Int32/Int64/Double/String/Enum），只读点位会在配置校验期直接报错。
+固定值与输入参数不能同时存在；`target` 必须是 `access = read_write` 的标量或一维数组点位（Boolean/Int32/Int64/Double/String/Enum/Double[]/Int32[]），只读或类型不匹配会在配置校验期直接报错。
 
 ## 2. 权限与安全
 
@@ -117,12 +119,12 @@ cargo test -p comm-tui
 
 TUI pty 冒烟：`/` 过滤 `SetValve` → `c` → 输入 `75` → `Enter` → `y`，Events 输出 `Method Process.SetValveOpening(75.000) accepted -> 75.000`。
 
-集成测试覆盖：方法节点浏览、`InputArguments` 读取、固定值调用、带参数调用、输出参数、PointStore 落库、缺参/类型错误、viewer 角色拒绝、审计行、目标 `limits` 越界拒绝且不落库（`methods_enforce_target_limits`），以及修改 `points.toml` 后新增、修改、删除方法的增量热重载与同一会话直接调用（`methods_change_hot_reloads_without_process_restart`）。TUI 单测覆盖方法节点标记、父对象解析、参数解析与 `y` 确认。
+集成测试覆盖：方法节点浏览、`InputArguments` 读取、固定值调用、带参数调用、输出参数、PointStore 落库、缺参/类型错误、viewer 角色拒绝、审计行、目标 `limits` 越界拒绝且不落库（`methods_enforce_target_limits`）、一维数组点位/参数与 `valueRank = 1` 签名（`methods_support_array_points_and_arguments`），以及修改 `points.toml` 后新增、修改、删除方法的增量热重载与同一会话直接调用（`methods_change_hot_reloads_without_process_restart`）。TUI 单测覆盖方法节点标记、父对象解析、参数解析与 `y` 确认。
 
 ## 7. 已知边界
 
 - Methods 配置变更随 `points.toml` 热重载增量生效：新增方法在线注册节点；修改同名方法先删除旧节点（含 InputArguments/OutputArguments 子节点）再按新配置注册；删除方法移除节点并注销授权；整个过程不重建 Server，会话与订阅保持；对象树/类型定义变化仍回退整代重建；
 - 回调运行在 open62541 服务线程，禁止 await、持有 tokio 锁或长阻塞；超过 100ms 会输出 slow 审计行；
 - open62541-rs 的 `MethodCallbackContext::input_arguments()` 在“0 个参数且底层指针不是空数组哨兵”时会触发内部断言，当前无参数方法不调用该访问器；有参数方法的类型/个数由 open62541 在回调前预检；
-- 不支持方法级自定义属性、数组参数、结构体参数与异步任务编排；
+- 不支持方法级自定义属性、结构体参数、嵌套/多维数组与异步任务编排；
 - 枚举点位的输出参数只支持 `Int32`（不支持返回枚举标签字符串）。

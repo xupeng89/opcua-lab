@@ -261,7 +261,7 @@ fn build_arguments(args: &[MethodArgConfig]) -> Result<ua::Array<ua::Argument>> 
         let mut argument = ua::Argument::init()
             .with_name(&name)
             .with_data_type(&ua::NodeId::ns0(arg.data_type.ua_data_type_id()))
-            .with_value_rank(-1);
+            .with_value_rank(arg.data_type.value_rank());
 
         if let Some(description) = arg.description.as_deref() {
             let description = ua::LocalizedText::new("zh-CN", description)?;
@@ -354,6 +354,39 @@ fn fixed_point_value(
             .as_str()
             .map(|text| PointValue::String(text.to_owned()))
             .with_context(|| format!("{}: value 必须是 String", method.id))?,
+        PointDataType::DoubleArray => {
+            let items = value
+                .as_array()
+                .with_context(|| format!("{}: value 必须是 Double[]", method.id))?;
+            let mut numbers = Vec::with_capacity(items.len());
+            for item in items {
+                let number = item
+                    .as_float()
+                    .or_else(|| item.as_integer().map(|number| number as f64))
+                    .with_context(|| format!("{}: value 元素必须是 Double", method.id))?;
+                anyhow::ensure!(
+                    number.is_finite(),
+                    "{}: value 不能包含 NaN/Infinity",
+                    method.id
+                );
+                numbers.push(number);
+            }
+            PointValue::DoubleArray(numbers)
+        }
+        PointDataType::Int32Array => {
+            let items = value
+                .as_array()
+                .with_context(|| format!("{}: value 必须是 Int32[]", method.id))?;
+            let mut numbers = Vec::with_capacity(items.len());
+            for item in items {
+                let number = item
+                    .as_integer()
+                    .and_then(|number| i32::try_from(number).ok())
+                    .with_context(|| format!("{}: value 元素超出 Int32 范围", method.id))?;
+                numbers.push(number);
+            }
+            PointValue::Int32Array(numbers)
+        }
         PointDataType::Enum => {
             let enum_name = target
                 .enum_type
@@ -619,6 +652,24 @@ fn input_point_value(
             }
             Ok(PointValue::String(text))
         }
+        MethodArgType::DoubleArray => {
+            let values = variant
+                .to_array::<ua::Double>()
+                .ok_or(ua::StatusCode::BADTYPEMISMATCH)?;
+            let numbers = values.iter().map(|value| value.value()).collect::<Vec<_>>();
+            if numbers.iter().any(|value| !value.is_finite()) {
+                return Err(ua::StatusCode::BADOUTOFRANGE);
+            }
+            Ok(PointValue::DoubleArray(numbers))
+        }
+        MethodArgType::Int32Array => {
+            let values = variant
+                .to_array::<ua::Int32>()
+                .ok_or(ua::StatusCode::BADTYPEMISMATCH)?;
+            Ok(PointValue::Int32Array(
+                values.iter().map(|value| value.value()).collect(),
+            ))
+        }
     }
 }
 
@@ -647,6 +698,20 @@ fn output_variant(
         (MethodArgType::String, PointValue::String(value)) => ua::String::new(value)
             .map(ua::Variant::scalar)
             .map_err(|_| ua::StatusCode::BADINTERNALERROR),
+        (MethodArgType::DoubleArray, PointValue::DoubleArray(values)) => {
+            let values = values
+                .iter()
+                .map(|value| ua::Double::new(*value))
+                .collect::<Vec<_>>();
+            Ok(ua::Variant::array(ua::Array::from_slice(&values)))
+        }
+        (MethodArgType::Int32Array, PointValue::Int32Array(values)) => {
+            let values = values
+                .iter()
+                .map(|value| ua::Int32::new(*value))
+                .collect::<Vec<_>>();
+            Ok(ua::Variant::array(ua::Array::from_slice(&values)))
+        }
         _ => Err(ua::StatusCode::BADTYPEMISMATCH),
     }
 }

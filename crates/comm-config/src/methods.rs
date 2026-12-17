@@ -1,7 +1,8 @@
 //! OPC UA Methods 配置：方法节点签名与“写点位”动作。
 //!
-//! v1 只提供一种动作：把固定值或唯一输入参数写入 `target` 点位，并把写入后的
-//! 值作为唯一输出参数返回。方法节点本身不带业务逻辑，执行仍由 Server 侧完成；
+//! 只提供一种动作：把固定值或唯一输入参数写入 `target` 点位，并把写入后的
+//! 值作为唯一输出参数返回。参数支持内置标量与一维数组（Double[] / Int32[]，
+//! 数组目标仅支持对应类型）；方法节点本身不带业务逻辑，执行仍由 Server 侧完成；
 //! 这样配置可以独立校验，客户端也能通过 `InputArguments` 读到完整签名。
 
 use crate::points::{PointAccess, PointConfig, PointDataType, PointsConfig};
@@ -12,7 +13,7 @@ use open62541_sys::{
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 
-/// 方法参数类型；仅覆盖 P1 冻结的标量集合。
+/// 方法参数类型；覆盖内置标量与一维 Double[] / Int32[] 数组。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MethodArgType {
@@ -23,6 +24,8 @@ pub enum MethodArgType {
     Int64,
     Double,
     String,
+    DoubleArray,
+    Int32Array,
 }
 
 impl MethodArgType {
@@ -33,9 +36,20 @@ impl MethodArgType {
             Self::Int32 => UA_NS0ID_INT32,
             Self::UInt32 => UA_NS0ID_UINT32,
             Self::Int64 => UA_NS0ID_INT64,
-            Self::Double => UA_NS0ID_DOUBLE,
+            Self::Double | Self::DoubleArray => UA_NS0ID_DOUBLE,
             Self::String => UA_NS0ID_STRING,
+            Self::Int32Array => UA_NS0ID_INT32,
         }
+    }
+
+    /// 参数是否为数组类型（Argument.valueRank 为 1；标量为 -1）。
+    pub const fn is_array(self) -> bool {
+        matches!(self, Self::DoubleArray | Self::Int32Array)
+    }
+
+    /// 写入 `ua::Argument.value_rank` 的值。
+    pub const fn value_rank(self) -> i32 {
+        if self.is_array() { 1 } else { -1 }
     }
 
     /// 配置里展示的类型名；与方法签名、错误信息保持一致。
@@ -47,6 +61,8 @@ impl MethodArgType {
             Self::Int64 => "Int64",
             Self::Double => "Double",
             Self::String => "String",
+            Self::DoubleArray => "Double[]",
+            Self::Int32Array => "Int32[]",
         }
     }
 
@@ -65,6 +81,8 @@ impl MethodArgType {
                 | (Self::Double, PointDataType::Double)
                 | (Self::String, PointDataType::String)
                 | (Self::String, PointDataType::Enum)
+                | (Self::DoubleArray, PointDataType::DoubleArray)
+                | (Self::Int32Array, PointDataType::Int32Array)
         )
     }
 
@@ -79,6 +97,8 @@ impl MethodArgType {
                 | (PointDataType::Int64, Self::Int64)
                 | (PointDataType::Double, Self::Double)
                 | (PointDataType::String, Self::String)
+                | (PointDataType::DoubleArray, Self::DoubleArray)
+                | (PointDataType::Int32Array, Self::Int32Array)
         )
     }
 }
@@ -144,7 +164,7 @@ impl MethodConfig {
 
 /// 校验 `[[methods]]`；由 [`crate::validate_points`] 统一调用。
 ///
-/// 节点 ID 与对象、点位共用命名空间；父节点必须是对象，目标必须是标量点位。
+/// 节点 ID 与对象、点位共用命名空间；父节点必须是对象，目标必须是标量或一维数组点位。
 pub fn validate_methods(config: &PointsConfig) -> anyhow::Result<()> {
     let object_ids: HashSet<&str> = config
         .objects
@@ -235,9 +255,11 @@ pub fn validate_methods(config: &PointsConfig) -> anyhow::Result<()> {
                 | PointDataType::Double
                 | PointDataType::String
                 | PointDataType::Enum
+                | PointDataType::DoubleArray
+                | PointDataType::Int32Array
         ) {
             anyhow::bail!(
-                "方法 {} 的目标点位 {} 必须是标量（Boolean/Int32/Int64/Double/String/Enum）",
+                "方法 {} 的目标点位 {} 必须是标量或一维数组（Boolean/Int32/Int64/Double/String/Enum/Double[]/Int32[]）",
                 method.id,
                 method.target
             );
@@ -346,6 +368,20 @@ fn validate_fixed_value(
             .or_else(|| value.as_integer().map(|number| number as f64))
             .is_some_and(f64::is_finite),
         PointDataType::String => value.as_str().is_some(),
+        PointDataType::DoubleArray => value.as_array().is_some_and(|items| {
+            items.iter().all(|item| {
+                item.as_float()
+                    .or_else(|| item.as_integer().map(|number| number as f64))
+                    .is_some_and(f64::is_finite)
+            })
+        }),
+        PointDataType::Int32Array => value.as_array().is_some_and(|items| {
+            items.iter().all(|item| {
+                item.as_integer()
+                    .and_then(|number| i32::try_from(number).ok())
+                    .is_some()
+            })
+        }),
         _ => false,
     };
 
@@ -725,8 +761,138 @@ value = 0
             MethodArgType::String.ua_data_type_id(),
             open62541_sys::UA_NS0ID_STRING
         );
+        assert_eq!(
+            MethodArgType::DoubleArray.ua_data_type_id(),
+            open62541_sys::UA_NS0ID_DOUBLE
+        );
+        assert_eq!(
+            MethodArgType::Int32Array.ua_data_type_id(),
+            open62541_sys::UA_NS0ID_INT32
+        );
+        assert_eq!(MethodArgType::DoubleArray.value_rank(), 1);
+        assert_eq!(MethodArgType::Int32Array.value_rank(), 1);
+        assert_eq!(MethodArgType::Double.value_rank(), -1);
 
         // label 本身是给人看的，这里只做一个防呆检查
         assert_eq!(MethodArgType::Boolean.label(), "Boolean");
+        assert_eq!(MethodArgType::DoubleArray.label(), "Double[]");
+        assert_eq!(MethodArgType::Int32Array.label(), "Int32[]");
+    }
+
+    const ARRAY_METHOD_POINTS: &str = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+[[points]]
+id = "Samples"
+parent = "Process"
+browse_name = "Samples"
+display_name = "Samples"
+data_type = "double_array"
+initial_value = [0.0]
+access = "read_write"
+
+[[points]]
+id = "Levels"
+parent = "Process"
+browse_name = "Levels"
+display_name = "Levels"
+data_type = "int32_array"
+initial_value = [0]
+access = "read_write"
+"#;
+
+    fn parse_array(methods: &str) -> Result<PointsConfig, toml::de::Error> {
+        toml::from_str(&format!("{ARRAY_METHOD_POINTS}{methods}"))
+    }
+
+    #[test]
+    fn array_method_accepts_input_output_and_fixed_value() {
+        let input_output = parse_array(
+            r#"
+[[methods]]
+id = "SetSamples"
+display_name = "Set Samples"
+parent = "Process"
+role = "operator"
+target = "Samples"
+input_args = [{ name = "Values", type = "double_array" }]
+output_args = [{ name = "Current", type = "double_array" }]
+"#,
+        )
+        .expect("解析数组方法配置失败");
+        validate_points(&input_output).expect("Double[] 输入输出应可写 Double[] 点位");
+        assert_eq!(
+            input_output.methods[0]
+                .input_arg()
+                .unwrap()
+                .data_type
+                .value_rank(),
+            1
+        );
+
+        let fixed = parse_array(
+            r#"
+[[methods]]
+id = "ResetLevels"
+display_name = "Reset Levels"
+parent = "Process"
+role = "operator"
+target = "Levels"
+value = [1, -2, 3]
+output_args = [{ name = "Current", type = "int32_array" }]
+"#,
+        )
+        .expect("解析固定数组方法配置失败");
+        validate_points(&fixed).expect("固定 Int32[] 值应可写 Int32[] 点位");
+    }
+
+    #[test]
+    fn array_method_rejects_mismatched_or_invalid_values() {
+        let scalar_to_array = parse_array(
+            r#"
+[[methods]]
+id = "BadScalar"
+display_name = "Bad Scalar"
+parent = "Process"
+role = "operator"
+target = "Samples"
+input_args = [{ name = "Value", type = "double" }]
+"#,
+        )
+        .expect("解析方法配置失败");
+        let error = validate_points(&scalar_to_array).expect_err("标量参数不能写数组点位");
+        assert!(error.to_string().contains("无法写入"), "{error}");
+
+        let wrong_array = parse_array(
+            r#"
+[[methods]]
+id = "BadArrayKind"
+display_name = "Bad Array Kind"
+parent = "Process"
+role = "operator"
+target = "Levels"
+input_args = [{ name = "Values", type = "double_array" }]
+"#,
+        )
+        .expect("解析方法配置失败");
+        let error = validate_points(&wrong_array).expect_err("Double[] 不能写 Int32[] 点位");
+        assert!(error.to_string().contains("无法写入"), "{error}");
+
+        let bad_fixed = parse_array(
+            r#"
+[[methods]]
+id = "BadFixed"
+display_name = "Bad Fixed"
+parent = "Process"
+role = "operator"
+target = "Levels"
+value = [1, 3000000000]
+"#,
+        )
+        .expect("解析方法配置失败");
+        let error = validate_points(&bad_fixed).expect_err("超出 Int32 范围的固定数组应报错");
+        assert!(error.to_string().contains("value 与目标点位"), "{error}");
     }
 }

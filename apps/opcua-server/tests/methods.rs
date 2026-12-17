@@ -703,3 +703,151 @@ async fn methods_write_enum_target_by_value_or_label() -> Result<()> {
 
     Ok(())
 }
+
+const ARRAY_POINTS: &str = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "DTSP Process"
+
+[[points]]
+id = "Samples"
+parent = "Process"
+browse_name = "Samples"
+display_name = "Samples"
+data_type = "double_array"
+initial_value = [0.0]
+access = "read_write"
+
+[[points]]
+id = "Levels"
+parent = "Process"
+browse_name = "Levels"
+display_name = "Levels"
+data_type = "int32_array"
+initial_value = [0]
+access = "read_write"
+
+[[methods]]
+id = "SetSamples"
+display_name = "Set Samples"
+parent = "Process"
+role = "operator"
+target = "Samples"
+input_args = [{ name = "Values", type = "double_array" }]
+output_args = [{ name = "Current", type = "double_array" }]
+
+[[methods]]
+id = "ResetLevels"
+display_name = "Reset Levels"
+parent = "Process"
+role = "operator"
+target = "Levels"
+value = [1, -2, 3]
+output_args = [{ name = "Current", type = "int32_array" }]
+"#;
+
+/// 一维数组点位：方法签名带 valueRank=1，支持数组输入/输出与固定数组值。
+#[tokio::test]
+async fn methods_support_array_points_and_arguments() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let (config, settings) =
+        prepare_secure_config(port, &[("operator", "secret", "operator")], ARRAY_POINTS)?;
+    let (child, _logs) = spawn_capture(config.dir())?;
+    let _server = TestServer {
+        child,
+        _config: config,
+    };
+    let client = wait_connectable(&endpoint, &settings[0]).await?;
+    let ns = resolve_namespace(&client, NAMESPACE_URI).await?;
+    let process = ua::NodeId::string(ns, "Process");
+    let samples = ua::NodeId::string(ns, "Samples");
+    let levels = ua::NodeId::string(ns, "Levels");
+    let set_samples = ua::NodeId::string(ns, "SetSamples");
+    let reset_levels = ua::NodeId::string(ns, "ResetLevels");
+
+    let arguments = read_method_arguments(&client, &set_samples).await?;
+    assert_eq!(arguments.len(), 1);
+    assert_eq!(arguments[0].value_rank, 1, "Double[] 参数 valueRank 应为 1");
+    assert_eq!(arguments[0].data_type, ua::NodeId::ns0(11));
+
+    let input = ua::Variant::array(ua::Array::from_slice(&[
+        ua::Double::new(1.5),
+        ua::Double::new(-2.0),
+        ua::Double::new(3.25),
+    ]));
+    let outputs = call_method(&client, &process, &set_samples, &[input], CALL_TIMEOUT)
+        .await
+        .context("SetSamples 调用失败")?;
+    let output = outputs[0]
+        .to_array::<ua::Double>()
+        .context("SetSamples 输出不是 Double[]")?;
+    let numbers = output.iter().map(|value| value.value()).collect::<Vec<_>>();
+    assert_eq!(numbers, vec![1.5, -2.0, 3.25]);
+
+    let value = client.read_value(&samples).await?;
+    let stored = value
+        .value()
+        .and_then(|variant| variant.to_array::<ua::Double>())
+        .context("Samples 点位值不是 Double[]")?
+        .iter()
+        .map(|value| value.value())
+        .collect::<Vec<_>>();
+    assert_eq!(stored, vec![1.5, -2.0, 3.25]);
+
+    // 固定数组值写入 Int32[] 点位并作为数组输出返回。
+    let outputs = call_method(&client, &process, &reset_levels, &[], CALL_TIMEOUT)
+        .await
+        .context("ResetLevels 调用失败")?;
+    let output = outputs[0]
+        .to_array::<ua::Int32>()
+        .context("ResetLevels 输出不是 Int32[]")?;
+    let numbers = output.iter().map(|value| value.value()).collect::<Vec<_>>();
+    assert_eq!(numbers, vec![1, -2, 3]);
+    let value = client.read_value(&levels).await?;
+    let stored = value
+        .value()
+        .and_then(|variant| variant.to_array::<ua::Int32>())
+        .context("Levels 点位值不是 Int32[]")?
+        .iter()
+        .map(|value| value.value())
+        .collect::<Vec<_>>();
+    assert_eq!(stored, vec![1, -2, 3]);
+
+    // 标量参数不能写入数组方法；含 NaN 的数组输入应返回 OutOfRange 且不落库。
+    let rejected = call_method(
+        &client,
+        &process,
+        &set_samples,
+        &[ua::Variant::scalar(ua::Double::new(9.0))],
+        CALL_TIMEOUT,
+    )
+    .await
+    .expect_err("标量参数应被数组签名拒绝");
+    assert_eq!(rejected.failure(), MethodCallFailure::TypeMismatch);
+
+    let rejected = call_method(
+        &client,
+        &process,
+        &set_samples,
+        &[ua::Variant::array(ua::Array::from_slice(&[
+            ua::Double::new(7.0),
+            ua::Double::new(f64::NAN),
+        ]))],
+        CALL_TIMEOUT,
+    )
+    .await
+    .expect_err("含 NaN 的数组输入应被拒绝");
+    assert_eq!(rejected.failure(), MethodCallFailure::OutOfRange);
+    let value = client.read_value(&samples).await?;
+    let stored = value
+        .value()
+        .and_then(|variant| variant.to_array::<ua::Double>())
+        .context("Samples 点位值不是 Double[]")?
+        .iter()
+        .map(|value| value.value())
+        .collect::<Vec<_>>();
+    assert_eq!(stored, vec![1.5, -2.0, 3.25], "被拒绝的写入不应改变点位值");
+
+    Ok(())
+}
