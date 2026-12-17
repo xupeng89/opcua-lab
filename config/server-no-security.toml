@@ -18,7 +18,7 @@ role = "server"
 enabled = true
 
 [connections.opcua]
-# 默认回环地址，保证本机开箱可连；跨机 UaExpert 联调时改成局域网 IP。
+# 0.0.0.0 监听所有网卡，mDNS/LDS 注册时自动换成本机局域网 IP；本机也可用 127.0.0.1 连接。
 endpoint = "opc.tcp://0.0.0.0:8840"
 application_uri = "urn:dtsp:opcua:server"
 # 单命名空间旧写法（等价于 namespace_uris = ["urn:dtsp:opcua:lab"]）。
@@ -32,16 +32,17 @@ security_mode = "None"
 [connections.opcua.discovery.mdns]
 enabled = true
 
-# 内置 LDS：监听所有网卡的 4850；注册 URL 会按 endpoint 的局域网 IP 生成。
-# 不用标准 4840：本机 opcua-python/server.py 已占用 4840。
+# 内置 LDS：监听所有网卡的 4840（OPC UA LDS 标准端口，便于 UaExpert 本机发现）；
+# 注册 URL 会按 endpoint 的局域网 IP 生成。若本机已有其他服务占用 4840，需先停掉
+# 或改用其他端口（并同步改 discovery.lds.url）。
 [connections.opcua.lds_server]
 enabled = true
-port = 4850
+port = 4840
 cleanup_timeout_secs = 3600
 
 # 主 Server 注册到内置 LDS。本机注册走回环即可，LDS 本身监听所有网卡。
 [connections.opcua.discovery.lds]
 enabled = true
-url = "opc.tcp://0.0.0.0:4850"
+url = "opc.tcp://127.0.0.1:4840"
 timeout_ms = 3000
 register_interval_secs = 30

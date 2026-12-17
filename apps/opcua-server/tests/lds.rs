@@ -46,6 +46,99 @@ async fn register(url: String, info: LdsRegistrationInfo) -> Result<()> {
         .context("RegisterServer 任务异常退出")?
 }
 
+/// 模拟 UaExpert 等标准客户端：FindServers 请求里带上 `endpointUrl`。
+/// 返回 `(serverUri, discoveryUrls)` 列表。
+fn find_servers_with_endpoint(lds_url: &str) -> Result<Vec<(String, Vec<String>)>> {
+    use open62541_sys as sys;
+    use std::ffi::{CString, c_void};
+
+    struct Context {
+        done: bool,
+        servers: *mut sys::UA_ApplicationDescription,
+        size: usize,
+    }
+    unsafe extern "C" fn callback(
+        _client: *mut sys::UA_Client,
+        userdata: *mut c_void,
+        _request_id: sys::UA_UInt32,
+        response: *mut c_void,
+    ) {
+        let context = unsafe { &mut *userdata.cast::<Context>() };
+        let response = unsafe { &mut *response.cast::<sys::UA_FindServersResponse>() };
+        context.servers = response.servers;
+        context.size = response.serversSize;
+        response.servers = std::ptr::null_mut();
+        response.serversSize = 0;
+        context.done = true;
+    }
+
+    unsafe {
+        let client = sys::UA_Client_new();
+        sys::UA_ClientConfig_setDefault(sys::UA_Client_getConfig(client));
+        let url = CString::new(lds_url)?;
+        let status = sys::UA_Client_connectSecureChannel(client, url.as_ptr());
+        anyhow::ensure!(
+            status == sys::UA_STATUSCODE_GOOD,
+            "连接 LDS {lds_url} 失败: {status:#x}"
+        );
+        let mut request: sys::UA_FindServersRequest = std::mem::zeroed();
+        sys::UA_FindServersRequest_init(&mut request);
+        request.endpointUrl = sys::UA_String_fromChars(url.as_ptr());
+        let mut context = Context {
+            done: false,
+            servers: std::ptr::null_mut(),
+            size: 0,
+        };
+        let mut request_id = 0;
+        let status = sys::__UA_Client_AsyncService(
+            client,
+            (&request as *const sys::UA_FindServersRequest).cast(),
+            &sys::UA_TYPES[sys::UA_TYPES_FINDSERVERSREQUEST as usize],
+            Some(callback),
+            &sys::UA_TYPES[sys::UA_TYPES_FINDSERVERSRESPONSE as usize],
+            (&mut context as *mut Context).cast(),
+            &mut request_id,
+        );
+        anyhow::ensure!(
+            status == sys::UA_STATUSCODE_GOOD,
+            "发送 FindServers 失败: {status:#x}"
+        );
+        let deadline = std::time::Instant::now() + TIMEOUT;
+        while !context.done && std::time::Instant::now() < deadline {
+            sys::UA_Client_run_iterate(client, 50);
+        }
+        anyhow::ensure!(context.done, "FindServers 超时");
+        let mut result = Vec::new();
+        if !context.servers.is_null() {
+            for index in 0..context.size {
+                let server = &*context.servers.add(index);
+                let text = |value: &sys::UA_String| -> String {
+                    if value.length == 0 || value.data.is_null() {
+                        return String::new();
+                    }
+                    String::from_utf8_lossy(std::slice::from_raw_parts(value.data, value.length))
+                        .into_owned()
+                };
+                let urls =
+                    std::slice::from_raw_parts(server.discoveryUrls, server.discoveryUrlsSize)
+                        .iter()
+                        .map(text)
+                        .collect();
+                result.push((text(&server.applicationUri), urls));
+            }
+            sys::UA_Array_delete(
+                context.servers.cast(),
+                context.size,
+                &sys::UA_TYPES[sys::UA_TYPES_APPLICATIONDESCRIPTION as usize],
+            );
+        }
+        sys::UA_FindServersRequest_clear(&mut request);
+        sys::UA_Client_disconnect(client);
+        sys::UA_Client_delete(client);
+        Ok(result)
+    }
+}
+
 /// FindServers 至少返回 LDS 自身；注册进来的服务器随后出现、注销后消失。
 #[tokio::test]
 async fn register_then_find_then_unregister_roundtrip() -> Result<()> {
@@ -240,5 +333,34 @@ cleanup_timeout_secs = 60
             }
         }
     }
+
+    // 标准客户端会在 FindServers 里带 endpointUrl；注册记录的 discoveryUrls 不能被覆盖成 LDS 端口。
+    let found = tokio::task::spawn_blocking(move || find_servers_with_endpoint(&lds_endpoint))
+        .await
+        .context("FindServers 任务异常退出")??;
+    let server_uri = "urn:dtsp:opcua:server";
+    let (_, urls) = found
+        .iter()
+        .find(|(uri, _)| uri == server_uri)
+        .context("带 endpointUrl 的 FindServers 应包含主 Server")?;
+    assert!(
+        urls.iter()
+            .any(|url| url == &format!("opc.tcp://127.0.0.1:{server_port}")),
+        "主 Server discoveryUrl 应保持业务端口 {server_port}: {urls:?}"
+    );
+    assert!(
+        urls.iter()
+            .all(|url| !url.contains(&format!(":{lds_port}"))),
+        "主 Server discoveryUrl 不应被覆盖成 LDS 端口 {lds_port}: {urls:?}"
+    );
+    let (_, lds_urls) = found
+        .iter()
+        .find(|(uri, _)| uri == "urn:test:builtin-lds")
+        .or_else(|| found.iter().find(|(uri, _)| uri == "urn:dtsp:opcua:lds"))
+        .context("带 endpointUrl 的 FindServers 应包含 LDS 自身")?;
+    assert!(
+        lds_urls.iter().all(|url| !url.contains(".local")),
+        "LDS 自身不应向远端宣告 .local 主机名: {lds_urls:?}"
+    );
     Ok(())
 }
