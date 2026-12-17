@@ -234,6 +234,15 @@ id = "Process"
 browse_name = "Process"
 display_name = "DTSP Process"
 
+[[enums]]
+id = "ProcessMode"
+browse_name = "ProcessMode"
+display_name = "过程模式"
+variants = [
+  { name = "Idle", value = 0 },
+  { name = "Run", value = 1 },
+]
+
 [[object_types]]
 id = "TankType"
 display_name = "储罐类型"
@@ -275,6 +284,7 @@ id = "TankType2"
 display_name = "储罐类型 2"
 members = [
   {{ browse_name = "Flow", display_name = "流量", data_type = "double" }},
+  {{ browse_name = "Mode", display_name = "模式", data_type = "enum", enum_type = "ProcessMode" }},
 ]
 
 [[variable_types]]
@@ -329,9 +339,34 @@ members = [
     tank_children.sort();
     assert_eq!(
         tank_children,
-        vec!["Flow".to_owned()],
-        "切换 TankType2 后应只保留 Flow 成员"
+        vec!["Flow".to_owned(), "Mode".to_owned()],
+        "切换 TankType2 后应只保留 Flow 与枚举成员 Mode"
     );
+    {
+        let (references, _) = client
+            .browse(
+                &ua::BrowseDescription::default()
+                    .with_node_id(&tank)
+                    .with_reference_type_id(&ua::NodeId::ns0(open62541_sys::UA_NS0ID_AGGREGATES))
+                    .with_include_subtypes(true),
+            )
+            .await?;
+        let mode = references
+            .iter()
+            .find(|reference| reference.browse_name().name().as_str() == Some("Mode"))
+            .map(|reference| reference.node_id().node_id().clone())
+            .expect("Tank1 应同步枚举成员 Mode");
+        let value = client
+            .read_attribute(&mode, ua::AttributeId::DATATYPE_T)
+            .await?;
+        assert_eq!(
+            value
+                .value()
+                .and_then(|variant| variant.to_scalar::<ua::NodeId>()),
+            Some(ua::NodeId::string(ns, "ProcessMode")),
+            "增量同步的枚举成员 DataType 应指向配置内枚举节点"
+        );
+    }
     let mut point_children = child_names(&client, &temperature).await?;
     point_children.sort();
     assert_eq!(

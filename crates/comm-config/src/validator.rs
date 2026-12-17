@@ -201,8 +201,14 @@ fn validate_super_type(
     bail!("{id}: {kind} 的 super_type 必须是 NodeId 文本或已定义的同类类型 ID（现为 {super_type}）")
 }
 
-/// 成员变量声明校验（类型定义内嵌）。
-fn validate_type_members(kind: &str, id: &str, members: &[crate::TypeMemberConfig]) -> Result<()> {
+/// 成员变量声明校验（类型定义内嵌）；支持内置标量/数组与配置内枚举，不支持结构体。
+fn validate_type_members(
+    kind: &str,
+    id: &str,
+    members: &[crate::TypeMemberConfig],
+    enums: &[crate::EnumConfig],
+) -> Result<()> {
+    let enum_ids: HashSet<&str> = enums.iter().map(|item| item.id.as_str()).collect();
     let mut names = HashSet::new();
     for member in members {
         if member.browse_name.trim().is_empty() {
@@ -217,14 +223,40 @@ fn validate_type_members(kind: &str, id: &str, members: &[crate::TypeMemberConfi
                 member.browse_name
             );
         }
-        if matches!(
-            member.data_type,
-            PointDataType::Struct | PointDataType::Enum
-        ) {
+        if member.data_type == PointDataType::Struct {
             bail!(
-                "{id}: {kind} 成员 {} 的 data_type 仅支持内置标量/数组类型",
+                "{id}: {kind} 成员 {} 的 data_type 不支持 struct（仅支持内置标量/数组及 enum）",
                 member.browse_name
             );
+        }
+        match (member.data_type, member.enum_type.as_deref()) {
+            (PointDataType::Enum, None) => {
+                bail!(
+                    "{id}: {kind} 成员 {} 设置 data_type = \"enum\" 时必须配置 enum_type",
+                    member.browse_name
+                );
+            }
+            (PointDataType::Enum, Some(enum_name)) => {
+                if enum_name.trim().is_empty() {
+                    bail!(
+                        "{id}: {kind} 成员 {} 的 enum_type 不能为空白",
+                        member.browse_name
+                    );
+                }
+                if !enum_ids.contains(enum_name) {
+                    bail!(
+                        "{id}: {kind} 成员 {} 引用了不存在的枚举类型: {enum_name}",
+                        member.browse_name
+                    );
+                }
+            }
+            (_, Some(_)) => {
+                bail!(
+                    "{id}: {kind} 成员 {} 只有 data_type = \"enum\" 才能配置 enum_type",
+                    member.browse_name
+                );
+            }
+            _ => {}
         }
         if let Some(description) = member.description.as_deref() {
             let trimmed = description.trim();
@@ -829,7 +861,12 @@ pub fn validate_points(config: &PointsConfig) -> Result<()> {
         if let Some(super_type) = object_type.super_type.as_deref() {
             validate_super_type("ObjectType", &object_type.id, super_type, &object_type_ids)?;
         }
-        validate_type_members("ObjectType", &object_type.id, &object_type.members)?;
+        validate_type_members(
+            "ObjectType",
+            &object_type.id,
+            &object_type.members,
+            &config.enums,
+        )?;
     }
     validate_super_type_cycles(
         "ObjectType",
@@ -867,7 +904,12 @@ pub fn validate_points(config: &PointsConfig) -> Result<()> {
                 variable_type.id
             );
         }
-        validate_type_members("VariableType", &variable_type.id, &variable_type.members)?;
+        validate_type_members(
+            "VariableType",
+            &variable_type.id,
+            &variable_type.members,
+            &config.enums,
+        )?;
     }
     validate_super_type_cycles(
         "VariableType",
@@ -1644,6 +1686,43 @@ fn validate_modbus_address(point: &PointConfig, modbus: &ModbusAddressConfig) ->
     Ok(())
 }
 
+/// 校验类型成员引用枚举时的端点 namespace 一致性与可见性。
+#[allow(clippy::too_many_arguments)]
+fn validate_member_enum_endpoint(
+    endpoint_id: &str,
+    kind: &str,
+    type_id: &str,
+    own_ns: &str,
+    members: &[crate::TypeMemberConfig],
+    enum_ns: &std::collections::HashMap<&str, &str>,
+    exposed: &HashSet<&str>,
+) -> Result<()> {
+    for member in members {
+        let Some(enum_type) = member.enum_type.as_deref() else {
+            continue;
+        };
+        let Some(&enum_uri) = enum_ns.get(enum_type) else {
+            bail!(
+                "端点 {endpoint_id}: {kind} {type_id} 成员 {} 引用了不存在的枚举类型 {enum_type}",
+                member.browse_name
+            );
+        };
+        if !exposed.contains(enum_uri) {
+            bail!(
+                "端点 {endpoint_id}: {kind} {type_id} 成员 {} 的枚举类型 {enum_type} 的 namespace {enum_uri} 未在该端点 namespace_uris 中暴露",
+                member.browse_name
+            );
+        }
+        if own_ns != enum_uri {
+            bail!(
+                "端点 {endpoint_id}: {kind} {type_id} 成员 {} 的 namespace {own_ns} 与枚举类型 {enum_type} 的 namespace {enum_uri} 不一致",
+                member.browse_name
+            );
+        }
+    }
+    Ok(())
+}
+
 /// 端点视角的命名空间校验：检查父子/方法/View 的 ns 一致性，并返回「节点 ns
 /// 未在该端点暴露、将被跳过」的 warning。
 ///
@@ -1779,6 +1858,15 @@ pub fn validate_namespaces_for_endpoint(
                 );
             }
         }
+        validate_member_enum_endpoint(
+            endpoint_id,
+            "ObjectType",
+            &item.id,
+            own,
+            &item.members,
+            &enum_ns,
+            &exposed,
+        )?;
     }
     for item in &points.variable_types {
         let own = variable_type_ns[item.id.as_str()];
@@ -1810,6 +1898,15 @@ pub fn validate_namespaces_for_endpoint(
                 );
             }
         }
+        validate_member_enum_endpoint(
+            endpoint_id,
+            "VariableType",
+            &item.id,
+            own,
+            &item.members,
+            &enum_ns,
+            &exposed,
+        )?;
     }
 
     for item in &points.struct_types {
@@ -3418,6 +3515,14 @@ id = "Process"
 browse_name = "Process"
 display_name = "Process"
 
+[[enums]]
+id = "ProcessMode"
+display_name = "过程模式"
+variants = [
+  { name = "Idle", value = 0 },
+  { name = "Run", value = 1 },
+]
+
 [[object_types]]
 id = "TankType"
 display_name = "储罐类型"
@@ -3435,8 +3540,14 @@ data_type = "double"
 property = true
 engineering_unit = "°C"
 engineering_unit_id = 4408652
+
+[[object_types.members]]
+browse_name = "Mode"
+display_name = "模式"
+data_type = "enum"
+enum_type = "ProcessMode"
 "#;
-        validate_points(&parse(valid)).expect("合法成员声明应通过校验");
+        validate_points(&parse(valid)).expect("合法成员声明（含枚举成员）应通过校验");
 
         let duplicate = format!(
             "{valid}\n[[object_types.members]]\nbrowse_name = \"Setpoint\"\ndisplay_name = \"重复\"\ndata_type = \"double\"\n"
@@ -3444,15 +3555,35 @@ engineering_unit_id = 4408652
         let error = validate_points(&parse(&duplicate)).expect_err("成员 BrowseName 重复应报错");
         assert!(error.to_string().contains("重复"), "{error}");
 
-        let bad_type = valid.replace(
-            "browse_name = \"Setpoint\"\ndisplay_name = \"设定值\"\ndata_type = \"double\"",
-            "browse_name = \"Setpoint\"\ndisplay_name = \"设定值\"\ndata_type = \"enum\"",
+        let missing_enum = valid.replace(
+            "data_type = \"enum\"\nenum_type = \"ProcessMode\"",
+            "data_type = \"enum\"",
         );
-        let error = validate_points(&parse(&bad_type)).expect_err("成员 enum 类型应报错");
+        let error =
+            validate_points(&parse(&missing_enum)).expect_err("enum 成员缺 enum_type 应报错");
+        assert!(error.to_string().contains("必须配置 enum_type"), "{error}");
+
+        let unknown_enum = valid.replace("enum_type = \"ProcessMode\"", "enum_type = \"Nope\"");
+        let error = validate_points(&parse(&unknown_enum)).expect_err("未知枚举成员类型应报错");
+        assert!(error.to_string().contains("不存在的枚举类型"), "{error}");
+
+        let stray_enum = valid.replace(
+            "data_type = \"double\"\naccess = \"read_write\"",
+            "data_type = \"double\"\nenum_type = \"ProcessMode\"\naccess = \"read_write\"",
+        );
+        let error =
+            validate_points(&parse(&stray_enum)).expect_err("非 enum 成员带 enum_type 应报错");
         assert!(
-            error.to_string().contains("仅支持内置标量/数组类型"),
+            error.to_string().contains("只有 data_type = \"enum\""),
             "{error}"
         );
+
+        let struct_member = valid.replace(
+            "data_type = \"double\"\naccess = \"read_write\"",
+            "data_type = \"struct\"\naccess = \"read_write\"",
+        );
+        let error = validate_points(&parse(&struct_member)).expect_err("成员 struct 类型应报错");
+        assert!(error.to_string().contains("不支持 struct"), "{error}");
 
         let orphan_unit_id = valid.replace(
             "engineering_unit = \"°C\"\nengineering_unit_id = 4408652",

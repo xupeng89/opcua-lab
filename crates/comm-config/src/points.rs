@@ -90,8 +90,11 @@ pub struct TypeMemberConfig {
     pub display_name: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
-    /// 仅支持内置标量/数组数据类型（boolean/int32/int64/double/string/*_array）。
+    /// 支持内置标量/数组类型（boolean/int32/int64/double/string/*_array）及 `enum`。
     pub data_type: PointDataType,
+    /// `data_type = "enum"` 时必填，指向配置内 `[[enums]]` 的 id。
+    #[serde(default)]
+    pub enum_type: Option<String>,
     /// 成员节点访问级别；缺省 read_only。
     #[serde(default)]
     pub access: Option<PointAccess>,

@@ -2063,6 +2063,15 @@ id = "Process"
 browse_name = "Process"
 display_name = "Process"
 
+[[enums]]
+id = "ProcessMode"
+browse_name = "ProcessMode"
+display_name = "过程模式"
+variants = [
+  { name = "Idle", value = 0 },
+  { name = "Run", value = 1 },
+]
+
 [[object_types]]
 id = "TankBase"
 display_name = "储罐基类"
@@ -2077,6 +2086,7 @@ super_type = "TankBase"
 members = [
   { browse_name = "Setpoint", display_name = "设定值", data_type = "double", access = "read_write" },
   { browse_name = "AlarmThreshold", display_name = "报警阈值", data_type = "double", property = true, engineering_unit = "°C", engineering_unit_id = 4408652 },
+  { browse_name = "Mode", display_name = "模式", data_type = "enum", enum_type = "ProcessMode" },
 ]
 
 [[objects]]
@@ -2093,6 +2103,7 @@ super_type = "i=63"
 data_type = "double"
 members = [
   { browse_name = "AlarmLevel", display_name = "报警等级", data_type = "int32", property = true },
+  { browse_name = "RunMode", display_name = "运行模式", data_type = "enum", enum_type = "ProcessMode", property = true },
 ]
 
 [[points]]
@@ -2174,6 +2185,15 @@ async fn configured_types_instantiate_members_and_resolve_super_type() {
             .expect("读取 Setpoint DataType 失败"),
         ua::NodeId::ns0(UA_NS0ID_DOUBLE)
     );
+    let enum_node = ua::NodeId::string(ns, "ProcessMode");
+    let mode = find(&tank_children, "Mode").expect("Tank1 应实例化枚举成员 Mode");
+    assert_eq!(
+        read_data_type(&client, &mode)
+            .await
+            .expect("读取 Mode DataType 失败"),
+        enum_node,
+        "枚举成员的 DataType 应指向配置内枚举节点"
+    );
 
     // read_write 成员可写并读回；默认值 0.0。
     let initial = client
@@ -2231,6 +2251,13 @@ async fn configured_types_instantiate_members_and_resolve_super_type() {
             .await
             .expect("读取 AlarmLevel DataType 失败"),
         ua::NodeId::ns0(UA_NS0ID_INT32)
+    );
+    let run_mode = find(&point_children, "RunMode").expect("Temperature 应实例化枚举成员 RunMode");
+    assert_eq!(
+        read_data_type(&client, &run_mode)
+            .await
+            .expect("读取 RunMode DataType 失败"),
+        ua::NodeId::string(ns, "ProcessMode")
     );
 
     let _ = tokio::time::timeout(Duration::from_secs(5), client.disconnect()).await;
