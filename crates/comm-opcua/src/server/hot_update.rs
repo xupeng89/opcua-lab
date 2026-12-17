@@ -1,8 +1,8 @@
 //! 点位配置的增量热更新：变更分类 + 在线应用（点位/对象增删、元数据更新与 Methods、Views 增删改）。
 //!
 //! 只处理能在运行中安全应用的变更；已有对象/点位/类型的 BrowseName/namespace 变更、
-//! 自定义类型的结构（枚举变体、结构字段、类型成员/父类型）变更与已有点位的不兼容字段
-//! 变化都会返回 `NotApplicable`，由调用方回退到整代重建。
+//! 自定义枚举变体/结构字段与已有点位的不兼容字段变化会返回 `NotApplicable`，由调用方
+//! 回退到整代重建。
 
 use crate::authorization::Authorization;
 use crate::data_source::WriteStats;
@@ -26,8 +26,10 @@ use super::address_space::{
     NodeLayout, register_enum_node, register_event_type_node, register_object_node,
     register_object_types, register_point_node, register_struct_node, register_variable_types,
     remove_enum_node, remove_event_type_node, remove_object_node, remove_object_type_node,
-    remove_point_node, remove_struct_node, remove_variable_type_node, update_all_historizing,
-    update_event_type_node, update_object_node, update_point_metadata, update_type_metadata,
+    remove_point_node, remove_struct_node, remove_variable_type_node, sync_object_type_instances,
+    sync_variable_type_instances, update_all_historizing, update_event_type_node,
+    update_object_node, update_object_type_node, update_point_metadata, update_type_metadata,
+    update_variable_type_node,
 };
 use super::address_space::{register_view_node, remove_view_node};
 use super::events::EventConfigSlot;
@@ -231,6 +233,7 @@ pub(crate) fn apply_points_delta(
             (&item.display_name, item.description.as_deref()),
         )?;
     }
+    let mut object_membership_changed = false;
     for item in &delta.object_types_updated {
         let Some(before) = points_before
             .object_types
@@ -239,17 +242,12 @@ pub(crate) fn apply_points_delta(
         else {
             continue;
         };
-        let Some((_, node_id)) = layout.object_types.get(&item.id) else {
-            continue;
-        };
-        update_type_metadata(
-            server,
-            node_id,
-            &item.id,
-            (&before.display_name, before.description.as_deref()),
-            (&item.display_name, item.description.as_deref()),
-        )?;
+        if before.members != item.members || before.super_type != item.super_type {
+            object_membership_changed = true;
+        }
+        update_object_type_node(server, layout, before, item)?;
     }
+    let mut variable_membership_changed = false;
     for item in &delta.variable_types_updated {
         let Some(before) = points_before
             .variable_types
@@ -258,16 +256,16 @@ pub(crate) fn apply_points_delta(
         else {
             continue;
         };
-        let Some((_, node_id)) = layout.variable_types.get(&item.id) else {
-            continue;
-        };
-        update_type_metadata(
-            server,
-            node_id,
-            &item.id,
-            (&before.display_name, before.description.as_deref()),
-            (&item.display_name, item.description.as_deref()),
-        )?;
+        if before.members != item.members || before.super_type != item.super_type {
+            variable_membership_changed = true;
+        }
+        update_variable_type_node(server, layout, before, item)?;
+    }
+    if object_membership_changed {
+        sync_object_type_instances(server, layout, points_before, points_after)?;
+    }
+    if variable_membership_changed {
+        sync_variable_type_instances(server, layout, points_before, points_after)?;
     }
 
     // 新增对象按父子依赖分层注册（父对象可能也在本次新增集合中）。
@@ -586,9 +584,6 @@ pub(crate) fn classify_points_delta(
                 if old.namespace != event_type.namespace {
                     bail!("EventType {} 的 namespace 变更需整代重建", event_type.id);
                 }
-                if old.super_type != event_type.super_type {
-                    bail!("EventType {} 的 super_type 变更需整代重建", event_type.id);
-                }
                 delta.event_types_updated.push(event_type.clone());
             }
             Some(_) => {}
@@ -651,8 +646,68 @@ pub(crate) fn classify_points_delta(
     Ok(delta)
 }
 
-/// 已有点位是否允许在运行中修改（只允许元数据类字段）。
-/// 自定义类型定义增量分类：支持新增、删除与仅显示名/描述更新；结构/变体/父类型变化回退。
+/// 自定义类型定义增量分类：支持增删、元数据更新与 ObjectType/VariableType 成员/父类型/属性变化；
+/// 未被引用的 VariableType 可更新 data_type；枚举变体、结构字段及 BrowseName/namespace 变化仍需整代重建。
+/// 判断 VariableType 的父类型链是否包含目标类型。
+fn variable_type_chain_contains(
+    types: &[VariableTypeConfig],
+    start: Option<&str>,
+    target: &str,
+) -> bool {
+    let mut current = start;
+    let mut depth = 0usize;
+    while let Some(id) = current {
+        if id == target {
+            return true;
+        }
+        depth += 1;
+        if depth > types.len() + 1 {
+            break;
+        }
+        current = types
+            .iter()
+            .find(|item| item.id == id)
+            .and_then(|item| item.super_type.as_deref());
+    }
+    false
+}
+
+/// open62541 不允许修改仍有子类型或实例的 VariableType 的 DataType：
+/// 只有该类型当前/下一份配置都没有派生类型，且当前配置中没有继续存在的点位引用它时才可在线更新。
+fn variable_type_data_type_change_is_safe(
+    current: &PointsConfig,
+    next: &PointsConfig,
+    type_id: &str,
+) -> bool {
+    let has_subtype = current.variable_types.iter().any(|item| {
+        item.id != type_id
+            && variable_type_chain_contains(
+                &current.variable_types,
+                item.super_type.as_deref(),
+                type_id,
+            )
+    }) || next.variable_types.iter().any(|item| {
+        item.id != type_id
+            && variable_type_chain_contains(
+                &next.variable_types,
+                item.super_type.as_deref(),
+                type_id,
+            )
+    });
+    if has_subtype {
+        return false;
+    }
+    let has_existing_instance = current.points.iter().any(|point| {
+        next.points.iter().any(|item| item.id == point.id)
+            && variable_type_chain_contains(
+                &current.variable_types,
+                point.type_definition.as_deref(),
+                type_id,
+            )
+    });
+    !has_existing_instance
+}
+
 fn classify_custom_types(
     current: &PointsConfig,
     next: &PointsConfig,
@@ -705,15 +760,6 @@ fn classify_custom_types(
         match current.object_types.iter().find(|old| old.id == item.id) {
             None => delta.object_types_added.push(item.clone()),
             Some(old) if old != item => {
-                if old.members != item.members
-                    || old.super_type != item.super_type
-                    || old.is_abstract != item.is_abstract
-                {
-                    bail!(
-                        "ObjectType {} 的成员/父类型/abstract 变更需整代重建",
-                        item.id
-                    );
-                }
                 if old.browse_name() != item.browse_name() || old.namespace != item.namespace {
                     bail!(
                         "ObjectType {} 的 BrowseName/namespace 变更需整代重建",
@@ -734,13 +780,11 @@ fn classify_custom_types(
         match current.variable_types.iter().find(|old| old.id == item.id) {
             None => delta.variable_types_added.push(item.clone()),
             Some(old) if old != item => {
-                if old.members != item.members
-                    || old.super_type != item.super_type
-                    || old.is_abstract != item.is_abstract
-                    || old.data_type != item.data_type
+                if old.data_type != item.data_type
+                    && !variable_type_data_type_change_is_safe(current, next, &item.id)
                 {
                     bail!(
-                        "VariableType {} 的成员/父类型/abstract/数据类型变更需整代重建",
+                        "VariableType {} 仍被实例或子类型引用，数据类型变更需整代重建",
                         item.id
                     );
                 }

@@ -158,3 +158,4 @@ cargo clippy --workspace --all-targets -- -D warnings
 - TUI 事件面板已验证真实回调、入队与渲染；队列在 10000 条注入下保持 1024 上限并正确累计 dropped；真实网络压测见 §5 第 9 条（约 1024 条/秒，收到 97.5%）。
 - 自定义 EventType 仅支持配置内定义与 NodeId 文本 `super_type`（不支持继承另一个配置内自定义 EventType）；字段仅标量类型；历史事件（`read_event_history`）仍只解析标准七字段。
 - 启动与新建对象时 `EventNotifier` 只对配置中显式引用的事件源对象打开；增量热更新新增事件源时会在线打开，移除规则后属性保持为真（不产生事件，避免在已有事件订阅时修改该属性触发 open62541 断言）。
+- 自定义 EventType 自身支持增量热更新：DisplayName/Description、字段集合随配置在线增删，`super_type` 变化时切换 HasSubtype 父类型引用；仅 `browse_name`/`namespace` 变化需回退整代重建。

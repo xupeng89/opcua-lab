@@ -173,7 +173,7 @@ impl ModbusPlan {
 
             let raw = modbus.raw.unwrap_or(match point.data_type {
                 PointDataType::Boolean => ModbusRawType::Bool,
-                PointDataType::Int32 => ModbusRawType::I32,
+                PointDataType::Int32 | PointDataType::Enum => ModbusRawType::I32,
                 _ => ModbusRawType::F32,
             });
 
@@ -259,7 +259,8 @@ fn group_blocks(bindings: Vec<PointBinding>) -> Result<Vec<ReadBlock>> {
 mod tests {
     use super::{ModbusConnections, ModbusPlan};
     use comm_config::{
-        AppConfig, ApplicationConfig, ConnectionConfig, ModbusConfig, ModbusRole, PointsConfig,
+        AppConfig, ApplicationConfig, ConnectionConfig, ModbusConfig, ModbusRawType, ModbusRole,
+        PointDataType, PointsConfig,
     };
 
     fn app(role: ModbusRole, bind: &str, enabled: bool) -> AppConfig {
@@ -398,6 +399,40 @@ access = "read_only"
         let plan = ModbusPlan::from_points(&config, 1).unwrap();
         assert!(plan.blocks.is_empty());
         assert_eq!(plan.skipped, 1);
+    }
+
+    #[test]
+    fn enum_point_binds_as_i32_register() {
+        let config = points(&format!(
+            r#"{OBJECT}
+[[enums]]
+id = "ProcessMode"
+display_name = "模式"
+variants = [
+  {{ name = "Idle", value = 0 }},
+  {{ name = "Running", value = 1 }},
+]
+
+[[points]]
+id = "Mode"
+parent = "Process"
+browse_name = "Mode"
+display_name = "模式"
+data_type = "enum"
+enum_type = "ProcessMode"
+access = "read_write"
+[points.modbus]
+address = 100
+"#
+        ));
+        let plan = ModbusPlan::from_points(&config, 1).unwrap();
+        assert_eq!(plan.skipped, 0);
+        assert_eq!(plan.blocks.len(), 1);
+        let block = &plan.blocks[0];
+        assert_eq!(block.start, 100);
+        assert_eq!(block.count, 2, "枚举按 int32 占 2 个寄存器");
+        assert_eq!(block.bindings[0].raw, ModbusRawType::I32);
+        assert_eq!(block.bindings[0].data_type, PointDataType::Enum);
     }
 
     #[test]

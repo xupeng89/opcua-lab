@@ -10,7 +10,10 @@ use comm_opcua::client::{
 };
 use common::{TempConfig, free_port, wait_connectable};
 use open62541::ua;
-use open62541_sys::{UA_NS0ID_AGGREGATES, UA_NS0ID_FOLDERTYPE, UA_NS0ID_HASTYPEDEFINITION};
+use open62541_sys::{
+    UA_NS0ID_AGGREGATES, UA_NS0ID_AUDITEVENTTYPE, UA_NS0ID_FOLDERTYPE, UA_NS0ID_HASSUBTYPE,
+    UA_NS0ID_HASTYPEDEFINITION, UA_NS0ID_INT32,
+};
 use std::{
     io::{BufRead, BufReader},
     path::Path,
@@ -395,6 +398,25 @@ async fn child_names(client: &open62541::AsyncClient, node_id: &ua::NodeId) -> R
         .collect())
 }
 
+async fn subtype_parents(
+    client: &open62541::AsyncClient,
+    node_id: &ua::NodeId,
+) -> Result<Vec<ua::NodeId>> {
+    let (parents, _) = client
+        .browse(
+            &ua::BrowseDescription::default()
+                .with_node_id(node_id)
+                .with_reference_type_id(&ua::NodeId::ns0(UA_NS0ID_HASSUBTYPE))
+                .with_browse_direction(&ua::BrowseDirection::INVERSE)
+                .with_include_subtypes(true),
+        )
+        .await?;
+    Ok(parents
+        .iter()
+        .map(|reference| reference.node_id().node_id().clone())
+        .collect())
+}
+
 /// 自定义类型定义（枚举/结构/ObjectType/VariableType）增量增删与元数据更新。
 #[tokio::test]
 async fn custom_type_definitions_hot_reload_incrementally() -> Result<()> {
@@ -421,10 +443,21 @@ fields = [
 [[object_types]]
 id = "TankType"
 display_name = "储罐类型"
+members = [
+  {{ browse_name = "Level", display_name = "液位", data_type = "double", access = "read_write" }},
+]
 
 [[variable_types]]
 id = "TemperatureType"
 display_name = "温度类型"
+data_type = "double"
+members = [
+  {{ browse_name = "Offset", display_name = "偏移", data_type = "double" }},
+]
+
+[[variable_types]]
+id = "UnusedVarType"
+display_name = "未引用变量类型"
 data_type = "double"
 
 [[objects]]
@@ -544,6 +577,21 @@ type_definition = "TemperatureType"
             .and_then(|variant| variant.to_scalar::<ua::NodeId>()),
         Some(ua::NodeId::string(ns, "PidParam"))
     );
+    assert_eq!(
+        child_names(&client, &ua::NodeId::string(ns, "Tank1")).await?,
+        vec!["Level".to_owned()]
+    );
+    let mut typed_temp_children =
+        child_names(&client, &ua::NodeId::string(ns, "TypedTemp")).await?;
+    typed_temp_children.sort();
+    assert_eq!(
+        typed_temp_children,
+        vec![
+            "Description".to_owned(),
+            "Offset".to_owned(),
+            "PointKind".to_owned()
+        ]
+    );
 
     // 仅修改显示名/描述走元数据在线更新。
     std::fs::write(&points_file, &v2)?;
@@ -566,6 +614,143 @@ type_definition = "TemperatureType"
         Some("温度类型 v2".to_owned())
     );
 
+    // 结构变更：父类型、abstract、成员与实例成员同步在线更新。
+    let v3 = format!(
+        r#"{v2}
+
+[[object_types]]
+id = "BaseTankType"
+display_name = "基础储罐类型"
+is_abstract = true
+members = [
+  {{ browse_name = "Volume", display_name = "容积", data_type = "double" }},
+]
+
+[[variable_types]]
+id = "BaseTemperatureType"
+display_name = "基础温度类型"
+data_type = "double"
+members = [
+  {{ browse_name = "BaseBias", display_name = "基础偏置", data_type = "double" }},
+]
+"#
+    )
+    .replace(
+        "[[object_types]]\nid = \"TankType\"\ndisplay_name = \"储罐类型 v2\"",
+        "[[object_types]]\nid = \"TankType\"\ndisplay_name = \"储罐类型 v3\"\nsuper_type = \"BaseTankType\"",
+    )
+    .replace(
+        "{ browse_name = \"Level\", display_name = \"液位\", data_type = \"double\", access = \"read_write\" }",
+        "{ browse_name = \"LevelPct\", display_name = \"液位百分比\", data_type = \"double\", access = \"read_write\" }",
+    )
+    .replace(
+        "[[variable_types]]\nid = \"TemperatureType\"\ndisplay_name = \"温度类型 v2\"\ndata_type = \"double\"\nmembers = [\n  { browse_name = \"Offset\", display_name = \"偏移\", data_type = \"double\" },\n]",
+        "[[variable_types]]\nid = \"TemperatureType\"\ndisplay_name = \"温度类型 v3\"\nsuper_type = \"BaseTemperatureType\"\ndata_type = \"double\"\nmembers = [\n  { browse_name = \"Scale\", display_name = \"比例\", data_type = \"double\" },\n]",
+    );
+    assert!(
+        v3.contains("super_type = \"BaseTankType\""),
+        "v3 应替换 TankType 结构"
+    );
+    assert!(
+        v3.contains("super_type = \"BaseTemperatureType\""),
+        "v3 应替换 TemperatureType 结构"
+    );
+    let v3 = v3.replace(
+        "[[variable_types]]\nid = \"UnusedVarType\"\ndisplay_name = \"未引用变量类型\"\ndata_type = \"double\"",
+        "[[variable_types]]\nid = \"UnusedVarType\"\ndisplay_name = \"未引用变量类型\"\ndata_type = \"int32\"\nis_abstract = true",
+    );
+    assert!(
+        v3.contains("data_type = \"int32\""),
+        "v3 应替换 UnusedVarType 的数据类型"
+    );
+    std::fs::write(&points_file, &v3)?;
+    let applied = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+
+    let tank_type = ua::NodeId::string(ns, "TankType");
+    let base_tank_type = ua::NodeId::string(ns, "BaseTankType");
+    assert_eq!(
+        subtype_parents(&client, &tank_type).await?,
+        vec![base_tank_type.clone()],
+        "TankType 父类型应在线切换到 BaseTankType"
+    );
+    assert_eq!(
+        child_names(&client, &tank_type).await?,
+        vec!["LevelPct".to_owned()]
+    );
+    assert_eq!(
+        child_names(&client, &base_tank_type).await?,
+        vec!["Volume".to_owned()]
+    );
+    let mut tank1_children = child_names(&client, &ua::NodeId::string(ns, "Tank1")).await?;
+    tank1_children.sort();
+    assert_eq!(
+        tank1_children,
+        vec!["LevelPct".to_owned(), "Volume".to_owned()],
+        "Tank1 应同步移除旧成员并继承新父类型成员"
+    );
+
+    let temperature_type = ua::NodeId::string(ns, "TemperatureType");
+    let base_temperature_type = ua::NodeId::string(ns, "BaseTemperatureType");
+    assert_eq!(
+        subtype_parents(&client, &temperature_type).await?,
+        vec![base_temperature_type.clone()],
+        "TemperatureType 父类型应在线切换到 BaseTemperatureType"
+    );
+    assert_eq!(
+        child_names(&client, &temperature_type).await?,
+        vec!["Scale".to_owned()]
+    );
+    let mut typed_temp_children =
+        child_names(&client, &ua::NodeId::string(ns, "TypedTemp")).await?;
+    typed_temp_children.sort();
+    assert_eq!(
+        typed_temp_children,
+        vec![
+            "BaseBias".to_owned(),
+            "Description".to_owned(),
+            "PointKind".to_owned(),
+            "Scale".to_owned()
+        ],
+        "TypedTemp 应同步移除旧成员并继承新父类型成员"
+    );
+
+    // 未被点位/子类型引用的 VariableType 可在线上更新数据类型与 ValueRank。
+    let unused_type = ua::NodeId::string(ns, "UnusedVarType");
+    let unused_dt = client
+        .read_attribute(&unused_type, ua::AttributeId::DATATYPE_T)
+        .await?;
+    assert_eq!(
+        unused_dt
+            .value()
+            .and_then(|variant| variant.to_scalar::<ua::NodeId>()),
+        Some(ua::NodeId::ns0(UA_NS0ID_INT32)),
+        "UnusedVarType DataType 应在线更新为 Int32"
+    );
+    let unused_rank = client
+        .read_attribute(&unused_type, ua::AttributeId::VALUERANK_T)
+        .await?;
+    assert_eq!(
+        unused_rank
+            .value()
+            .and_then(|variant| variant.to_scalar::<ua::Int32>())
+            .map(|value| value.value()),
+        Some(-1),
+        "UnusedVarType ValueRank 应保持 -1"
+    );
+
+    let unused_abstract = client
+        .read_attribute(&unused_type, ua::AttributeId::ISABSTRACT_T)
+        .await?;
+    assert_eq!(
+        unused_abstract
+            .value()
+            .and_then(|variant| variant.to_scalar::<ua::Boolean>())
+            .map(|value| value.value()),
+        Some(true),
+        "UnusedVarType IsAbstract 应在线更新"
+    );
+
     // 删除引用后在线删除四类类型节点。
     std::fs::write(&points_file, POINTS_INITIAL)?;
     let applied = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
@@ -574,7 +759,10 @@ type_definition = "TemperatureType"
         ua::NodeId::string(ns, "ProcessMode"),
         ua::NodeId::string(ns, "PidParam"),
         ua::NodeId::string(ns, "TankType"),
+        ua::NodeId::string(ns, "BaseTankType"),
         ua::NodeId::string(ns, "TemperatureType"),
+        ua::NodeId::string(ns, "BaseTemperatureType"),
+        ua::NodeId::string(ns, "UnusedVarType"),
     ] {
         let attr = client
             .read_attribute(&node, ua::AttributeId::DISPLAYNAME_T)
@@ -610,12 +798,13 @@ async fn read_display_text(
 async fn custom_event_type_hot_reloads_incrementally() -> Result<()> {
     let port = free_port()?;
     let endpoint = format!("opc.tcp://127.0.0.1:{port}");
-    let with_type = |display: &str, field_line: &str, rule_extra: &str| {
+    let with_type = |display: &str, field_line: &str, rule_extra: &str, super_line: &str| {
         format!(
             r#"{POINTS_INITIAL}
 
 [[event_types]]
 id = "Process.HighTemperature"
+{super_line}
 display_name = "{display}"
 description = "温度越限事件"
 fields = [
@@ -640,12 +829,14 @@ fields = {{ CurrentValue = "{{value}}"{rule_extra} }}
         "High Temperature",
         r#"{ name = "CurrentValue", data_type = "double", description = "当前值" }"#,
         "",
+        "",
     );
     let v2 = with_type(
         "High Temperature v2",
         r#"{ name = "CurrentValue", data_type = "double", description = "当前值" },
   { name = "LimitLabel", data_type = "string", description = "标签" }"#,
         r#", LimitLabel = "hot""#,
+        "super_type = \"i=2052\"",
     );
     let config = TempConfig::write(port, &common::server_toml(port), POINTS_INITIAL)?;
     let points_file = config.dir().join("config").join("points.toml");
@@ -699,6 +890,24 @@ fields = {{ CurrentValue = "{{value}}"{rule_extra} }}
             .and_then(|value| value.text().as_str().map(str::to_owned)),
         Some("High Temperature v2".to_owned()),
         "EventType DisplayName 应在线更新"
+    );
+    let (parents, _) = client
+        .browse(
+            &ua::BrowseDescription::default()
+                .with_node_id(&event_type_node)
+                .with_reference_type_id(&ua::NodeId::ns0(UA_NS0ID_HASSUBTYPE))
+                .with_browse_direction(&ua::BrowseDirection::INVERSE)
+                .with_include_subtypes(true),
+        )
+        .await?;
+    let parent_ids = parents
+        .iter()
+        .map(|reference| reference.node_id().node_id().clone())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        parent_ids,
+        vec![ua::NodeId::ns0(UA_NS0ID_AUDITEVENTTYPE)],
+        "EventType 父类型引用应在线切换到 AuditEventType"
     );
     drop(events);
     let (tx, mut rx) = mpsc::unbounded_channel();

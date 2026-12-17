@@ -951,6 +951,18 @@ pub fn validate_points(config: &PointsConfig) -> Result<()> {
 
         if let Some(type_definition) = object.type_definition.as_deref() {
             validate_type_reference("Object", &object.id, type_definition, &object_type_ids)?;
+            if let Some(object_type) = config
+                .object_types
+                .iter()
+                .find(|item| item.id == type_definition)
+                && object_type.is_abstract
+            {
+                bail!(
+                    "对象 {} 不能实例化抽象 ObjectType {}",
+                    object.id,
+                    type_definition
+                );
+            }
         }
 
         if !ids.insert(object.id.as_str()) {
@@ -1044,6 +1056,18 @@ pub fn validate_points(config: &PointsConfig) -> Result<()> {
 
         if let Some(type_definition) = point.type_definition.as_deref() {
             validate_type_reference("Point", &point.id, type_definition, &variable_type_ids)?;
+            if let Some(variable_type) = config
+                .variable_types
+                .iter()
+                .find(|item| item.id == type_definition)
+                && variable_type.is_abstract
+            {
+                bail!(
+                    "点位 {} 不能实例化抽象 VariableType {}",
+                    point.id,
+                    type_definition
+                );
+            }
         }
 
         if !ids.insert(point.id.as_str()) {
@@ -1505,20 +1529,23 @@ fn validate_modbus_address(point: &PointConfig, modbus: &ModbusAddressConfig) ->
 
     // 目标类型决定了能承载什么：字符串/数组/结构体在 Modbus 单值寄存器里没有对应编码。
     match point.data_type {
-        PointDataType::Boolean | PointDataType::Int32 | PointDataType::Double => {}
+        PointDataType::Boolean
+        | PointDataType::Int32
+        | PointDataType::Enum
+        | PointDataType::Double => {}
         PointDataType::Int64 => bail!(
             "{}: Int64 在 Modbus 里需要 4 个寄存器，当前实现不支持（请用 double + scale 拆分）",
             point.id
         ),
         other => bail!(
-            "{}: Modbus 采集不支持 data_type = {other:?}（仅 boolean / int32 / double）",
+            "{}: Modbus 采集不支持 data_type = {other:?}（仅 boolean / int32 / enum / double）",
             point.id
         ),
     }
 
     let raw = modbus.raw.unwrap_or(match point.data_type {
         PointDataType::Boolean => ModbusRawType::Bool,
-        PointDataType::Int32 => ModbusRawType::I32,
+        PointDataType::Int32 | PointDataType::Enum => ModbusRawType::I32,
         // double 默认按 32 位浮点读；整数寄存器 + scale 要显式写 raw。
         _ => ModbusRawType::F32,
     });
@@ -1552,10 +1579,14 @@ fn validate_modbus_address(point: &PointConfig, modbus: &ModbusAddressConfig) ->
         );
     }
 
-    if point.data_type == PointDataType::Int32
+    if matches!(point.data_type, PointDataType::Int32 | PointDataType::Enum)
         && matches!(raw, ModbusRawType::F32 | ModbusRawType::Bool)
     {
-        bail!("{}: int32 点位不能用 raw = {}", point.id, raw.as_str());
+        bail!(
+            "{}: int32 / enum 点位不能用 raw = {}",
+            point.id,
+            raw.as_str()
+        );
     }
 
     if let Some(scale) = modbus.scale
@@ -3067,6 +3098,27 @@ access = "read_write"
     }
 
     #[test]
+    fn enum_point_accepts_modbus_integer_register_and_rejects_mismatches() {
+        let with_modbus =
+            format!("{ENUM_POINTS}\n[points.modbus]\nregister = \"holding\"\naddress = 100\n");
+        validate_points(&parse(&with_modbus)).expect("枚举点位默认按 int32 寄存器绑定应通过");
+
+        let with_i16 =
+            with_modbus.replace("address = 100", "address = 100\nraw = \"i16\"\nscale = 1.0");
+        validate_points(&parse(&with_i16)).expect("枚举点位允许 int16 原始寄存器编码");
+
+        let with_f32 = with_modbus.replace("address = 100", "address = 100\nraw = \"f32\"");
+        let error = validate_points(&parse(&with_f32)).expect_err("枚举点位不能用 f32 编码");
+        assert!(error.to_string().contains("int32 / enum"), "{error}");
+
+        let with_coil = with_modbus
+            .replace("register = \"holding\"", "register = \"coil\"")
+            .replace("address = 100", "address = 100\nraw = \"bool\"");
+        let error = validate_points(&parse(&with_coil)).expect_err("枚举点位不能落在线圈区");
+        assert!(error.to_string().contains("int32 / enum"), "{error}");
+    }
+
+    #[test]
     fn enum_definition_rejects_duplicates_and_id_collisions() {
         let duplicate_values = ENUM_POINTS.replace(
             "{ name = \"Running\", value = 1",
@@ -3168,6 +3220,28 @@ type_definition = "TemperatureType"
             "type_definition = \"i=2368\"",
         );
         validate_points(&parse(&node_id_text)).expect("NodeId 文本 type_definition 应通过");
+    }
+
+    #[test]
+    fn abstract_types_cannot_be_instantiated() {
+        let abstract_object_type = TYPE_POINTS.replace(
+            "id = \"TankType\"\ndisplay_name = \"储罐类型\"",
+            "id = \"TankType\"\ndisplay_name = \"储罐类型\"\nis_abstract = true",
+        );
+        let with_object = format!(
+            "{abstract_object_type}\n[[objects]]\nid = \"Tank1\"\nbrowse_name = \"Tank1\"\ndisplay_name = \"1 号罐\"\nparent = \"Process\"\ntype_definition = \"TankType\"\n"
+        );
+        let error =
+            validate_points(&parse(&with_object)).expect_err("抽象 ObjectType 不应可实例化");
+        assert!(error.to_string().contains("抽象 ObjectType"), "{error}");
+
+        let abstract_variable_type = TYPE_POINTS.replace(
+            "super_type = \"i=63\"\ndata_type = \"double\"",
+            "super_type = \"i=63\"\ndata_type = \"double\"\nis_abstract = true",
+        );
+        let error = validate_points(&parse(&abstract_variable_type))
+            .expect_err("抽象 VariableType 不应可实例化");
+        assert!(error.to_string().contains("抽象 VariableType"), "{error}");
     }
 
     #[test]

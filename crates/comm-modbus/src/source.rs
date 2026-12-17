@@ -300,10 +300,10 @@ fn coil_run(
 fn encode_binding(binding: &PointBinding, value: &PointValue) -> Result<Vec<u16>> {
     let numeric = match (binding.data_type, value) {
         (PointDataType::Double, PointValue::Double(value)) => *value,
-        (PointDataType::Int32, PointValue::Int32(value)) => f64::from(*value),
+        (PointDataType::Int32 | PointDataType::Enum, PointValue::Int32(value)) => f64::from(*value),
         // 现场偶有「double 点位配 int32 编码」的混用，跨类型只做一次宽化，不拒绝。
         (PointDataType::Double, PointValue::Int32(value)) => f64::from(*value),
-        (PointDataType::Int32, PointValue::Double(value)) => *value,
+        (PointDataType::Int32 | PointDataType::Enum, PointValue::Double(value)) => *value,
         _ => bail!(
             "{} 的写入类型 {:?} 与点位类型 {:?} 不匹配",
             binding.point_id,
@@ -483,12 +483,12 @@ pub(crate) fn decode_binding(
 
     Ok(match binding.data_type {
         PointDataType::Double => PointValue::Double(numeric * binding.scale + binding.offset),
-        PointDataType::Int32 => {
+        PointDataType::Int32 | PointDataType::Enum => {
             let scaled = numeric * binding.scale + binding.offset;
             PointValue::Int32(scaled.round() as i32)
         }
         other => bail!(
-            "{} 的采集目标类型 {:?} 不受支持（仅 double / int32 / boolean）",
+            "{} 的采集目标类型 {:?} 不受支持（仅 double / int32 / enum / boolean）",
             binding.point_id,
             other
         ),
@@ -650,6 +650,21 @@ mod tests {
             encode_binding(&u16, &PointValue::Double(42.4)).unwrap(),
             vec![42],
             "u16 按四舍五入落寄存器"
+        );
+    }
+
+    #[test]
+    fn enum_binding_round_trips_as_int32() {
+        let mode = binding(ModbusRawType::I32, PointDataType::Enum, WordOrder::Big);
+        let words = encode_binding(&mode, &PointValue::Int32(7)).unwrap();
+        assert_eq!(
+            decode_binding(&mode, 0, &BlockValues::Words(words)).unwrap(),
+            PointValue::Int32(7)
+        );
+        // 兼容现场把枚举当普通数值写回的场景：int32 绑定与枚举绑定互相可写。
+        assert_eq!(
+            encode_binding(&mode, &PointValue::Double(2.0)).unwrap(),
+            vec![0, 2]
         );
     }
 

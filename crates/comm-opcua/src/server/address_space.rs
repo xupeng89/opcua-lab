@@ -432,12 +432,7 @@ fn add_event_type_registered(
     ) else {
         return Ok(None);
     };
-    let super_type = match event_type.super_type.as_deref() {
-        None => ua::NodeId::ns0(UA_NS0ID_BASEEVENTTYPE),
-        Some(text) => text.parse::<ua::NodeId>().with_context(|| {
-            format!("EventType {} 的 super_type 无法解析: {text}", event_type.id)
-        })?,
-    };
+    let super_type = event_type_super_node(event_type)?;
     let node_id = ua::NodeId::string(ns, &event_type.id);
     let display_name = ua::LocalizedText::new("zh-CN", &event_type.display_name)?;
     let mut attributes = ua::ObjectTypeAttributes::default()
@@ -461,6 +456,16 @@ fn add_event_type_registered(
     Ok(Some((ns, node_id)))
 }
 
+/// 解析 EventType 的父类型节点；未配置时使用标准 BaseEventType。
+fn event_type_super_node(event_type: &EventTypeConfig) -> Result<ua::NodeId> {
+    match event_type.super_type.as_deref() {
+        None => Ok(ua::NodeId::ns0(UA_NS0ID_BASEEVENTTYPE)),
+        Some(text) => text
+            .parse::<ua::NodeId>()
+            .with_context(|| format!("EventType {} 的 super_type 无法解析: {text}", event_type.id)),
+    }
+}
+
 /// 在线新增自定义 EventType 节点并登记到布局索引。
 pub(crate) fn register_event_type_node(
     server: &Server,
@@ -479,6 +484,89 @@ pub(crate) fn register_event_type_node(
             .insert(event_type.id.clone(), (ns, node_id));
     }
     Ok(())
+}
+
+/// 递归删除节点及其聚合子节点，避免类型成员上的 EngineeringUnits 等属性残留为孤儿。
+fn delete_node_tree(server: &Server, node_id: &ua::NodeId) -> Result<()> {
+    if let Ok((references, _)) = server.browse(
+        64,
+        &ua::BrowseDescription::default()
+            .with_node_id(node_id)
+            .with_reference_type_id(&ua::NodeId::ns0(UA_NS0ID_AGGREGATES))
+            .with_include_subtypes(true),
+    ) {
+        for reference in references {
+            delete_node_tree(server, reference.node_id().node_id())?;
+        }
+    }
+    server.delete_node(node_id)?;
+    Ok(())
+}
+
+/// 删除类型节点下的全部聚合子节点（HasProperty / HasComponent 成员声明）。
+fn variable_type_attributes(
+    variable_type: &VariableTypeConfig,
+) -> Result<ua::VariableTypeAttributes> {
+    let display_name = ua::LocalizedText::new("zh-CN", &variable_type.display_name)?;
+    let data_type = variable_type
+        .data_type
+        .map(point_ua_data_type)
+        .unwrap_or_else(|| ua::NodeId::ns0(UA_NS0ID_BASEDATATYPE));
+    let value_rank = variable_type
+        .data_type
+        .and_then(PointDataType::value_rank)
+        .unwrap_or(-1);
+    let mut attributes = ua::VariableTypeAttributes::default()
+        .with_display_name(&display_name)
+        .with_data_type(&data_type)
+        .with_value_rank(value_rank)
+        .with_is_abstract(variable_type.is_abstract);
+    if value_rank == 1 {
+        attributes = attributes.with_array_dimensions(&[0]);
+    }
+    if let Some(description) = variable_type.description.as_deref() {
+        attributes = attributes.with_description(&ua::LocalizedText::new("zh-CN", description)?);
+    }
+    Ok(attributes)
+}
+
+fn add_variable_type_node(
+    server: &Server,
+    ns: u16,
+    super_type: ua::NodeId,
+    variable_type: &VariableTypeConfig,
+) -> Result<()> {
+    let attributes = variable_type_attributes(variable_type)?;
+    let node_id = ua::NodeId::string(ns, &variable_type.id);
+    server
+        .add_node(
+            Node::new(
+                super_type,
+                ua::NodeId::ns0(UA_NS0ID_HASSUBTYPE),
+                ua::QualifiedName::new(ns, variable_type.browse_name()),
+                attributes,
+            )
+            .with_requested_new_node_id(node_id.clone()),
+        )
+        .with_context(|| format!("注册 VariableType {} 失败", variable_type.id))?;
+    for member in &variable_type.members {
+        add_type_member(server, ns, &node_id, &variable_type.id, member)?;
+    }
+    Ok(())
+}
+
+fn delete_aggregate_children(server: &Server, type_node_id: &ua::NodeId) {
+    if let Ok((references, _)) = server.browse(
+        64,
+        &ua::BrowseDescription::default()
+            .with_node_id(type_node_id)
+            .with_reference_type_id(&ua::NodeId::ns0(UA_NS0ID_AGGREGATES))
+            .with_include_subtypes(true),
+    ) {
+        for reference in references {
+            let _ = delete_node_tree(server, reference.node_id().node_id());
+        }
+    }
 }
 
 /// 删除 HasProperty 子节点（EventType 字段）。
@@ -534,6 +622,29 @@ pub(crate) fn update_event_type_node(
         server
             .write_description(&node_id, &description)
             .with_context(|| format!("更新 EventType {} 的 Description 失败", after.id))?;
+    }
+    if before.super_type != after.super_type {
+        let old_super = event_type_super_node(before)?;
+        let new_super = event_type_super_node(after)?;
+        if old_super != new_super {
+            server
+                .delete_reference(
+                    &old_super,
+                    &ua::NodeId::ns0(UA_NS0ID_HASSUBTYPE),
+                    &node_id.clone().into(),
+                    true,
+                    true,
+                )
+                .with_context(|| format!("移除 EventType {} 的旧父类型引用失败", after.id))?;
+            server
+                .add_reference(
+                    &new_super,
+                    &ua::NodeId::ns0(UA_NS0ID_HASSUBTYPE),
+                    &node_id.clone().into(),
+                    true,
+                )
+                .with_context(|| format!("添加 EventType {} 的新父类型引用失败", after.id))?;
+        }
     }
     if before.fields != after.fields {
         delete_has_property_children(server, &node_id);
@@ -1063,42 +1174,8 @@ pub(crate) fn configure_server(
                     }
                 }
             };
-            let display_name = ua::LocalizedText::new("zh-CN", &variable_type.display_name)?;
-            let data_type = variable_type
-                .data_type
-                .map(point_ua_data_type)
-                .unwrap_or_else(|| ua::NodeId::ns0(UA_NS0ID_BASEDATATYPE));
-            let value_rank = variable_type
-                .data_type
-                .and_then(PointDataType::value_rank)
-                .unwrap_or(-1);
-            let mut attributes = ua::VariableTypeAttributes::default()
-                .with_display_name(&display_name)
-                .with_data_type(&data_type)
-                .with_value_rank(value_rank)
-                .with_is_abstract(variable_type.is_abstract);
-            if value_rank == 1 {
-                attributes = attributes.with_array_dimensions(&[0]);
-            }
-            if let Some(description) = variable_type.description.as_deref() {
-                attributes =
-                    attributes.with_description(&ua::LocalizedText::new("zh-CN", description)?);
-            }
             let node_id = ua::NodeId::string(ns, &variable_type.id);
-            server
-                .add_node(
-                    Node::new(
-                        super_type,
-                        ua::NodeId::ns0(UA_NS0ID_HASSUBTYPE),
-                        ua::QualifiedName::new(ns, variable_type.browse_name()),
-                        attributes,
-                    )
-                    .with_requested_new_node_id(node_id.clone()),
-                )
-                .with_context(|| format!("注册 VariableType {} 失败", variable_type.id))?;
-            for member in &variable_type.members {
-                add_type_member(&server, ns, &node_id, &variable_type.id, member)?;
-            }
+            add_variable_type_node(&server, ns, super_type, variable_type)?;
             variable_types.insert(variable_type.id.clone(), (ns, node_id));
         }
         anyhow::ensure!(
@@ -2632,7 +2709,7 @@ pub(crate) fn remove_object_type_node(
     id: &str,
 ) -> Result<()> {
     if let Some((_, node_id)) = layout.object_types.remove(id) {
-        delete_has_property_children(server, &node_id);
+        delete_aggregate_children(server, &node_id);
         server
             .delete_node(&node_id)
             .with_context(|| format!("删除 ObjectType {id} 的节点失败"))?;
@@ -2704,42 +2781,8 @@ pub(crate) fn register_variable_types(
                     }
                 }
             };
-            let display_name = ua::LocalizedText::new("zh-CN", &variable_type.display_name)?;
-            let data_type = variable_type
-                .data_type
-                .map(point_ua_data_type)
-                .unwrap_or_else(|| ua::NodeId::ns0(UA_NS0ID_BASEDATATYPE));
-            let value_rank = variable_type
-                .data_type
-                .and_then(PointDataType::value_rank)
-                .unwrap_or(-1);
-            let mut attributes = ua::VariableTypeAttributes::default()
-                .with_display_name(&display_name)
-                .with_data_type(&data_type)
-                .with_value_rank(value_rank)
-                .with_is_abstract(variable_type.is_abstract);
-            if value_rank == 1 {
-                attributes = attributes.with_array_dimensions(&[0]);
-            }
-            if let Some(description) = variable_type.description.as_deref() {
-                attributes =
-                    attributes.with_description(&ua::LocalizedText::new("zh-CN", description)?);
-            }
             let node_id = ua::NodeId::string(ns, &variable_type.id);
-            server
-                .add_node(
-                    Node::new(
-                        super_type,
-                        ua::NodeId::ns0(UA_NS0ID_HASSUBTYPE),
-                        ua::QualifiedName::new(ns, variable_type.browse_name()),
-                        attributes,
-                    )
-                    .with_requested_new_node_id(node_id.clone()),
-                )
-                .with_context(|| format!("注册 VariableType {} 失败", variable_type.id))?;
-            for member in &variable_type.members {
-                add_type_member(server, ns, &node_id, &variable_type.id, member)?;
-            }
+            add_variable_type_node(server, ns, super_type, variable_type)?;
             layout
                 .variable_types
                 .insert(variable_type.id.clone(), (ns, node_id));
@@ -2759,7 +2802,7 @@ pub(crate) fn remove_variable_type_node(
     id: &str,
 ) -> Result<()> {
     if let Some((_, node_id)) = layout.variable_types.remove(id) {
-        delete_has_property_children(server, &node_id);
+        delete_aggregate_children(server, &node_id);
         server
             .delete_node(&node_id)
             .with_context(|| format!("删除 VariableType {id} 的节点失败"))?;
@@ -2786,6 +2829,245 @@ pub(crate) fn update_type_metadata(
         server
             .write_description(node_id, &description)
             .with_context(|| format!("更新自定义类型 {label} 的 Description 失败"))?;
+    }
+    Ok(())
+}
+
+/// 解析 ObjectType 的父类型节点：配置内自定义类型优先，否则按 NodeId 解析。
+fn object_type_super_node(
+    layout: &NodeLayout,
+    ns: u16,
+    super_type: Option<&str>,
+    owner_id: &str,
+) -> Result<ua::NodeId> {
+    match super_type {
+        None => Ok(ua::NodeId::ns0(UA_NS0ID_BASEOBJECTTYPE)),
+        Some(text) => {
+            if let Some((super_ns, super_node)) = layout.object_types.get(text) {
+                anyhow::ensure!(
+                    *super_ns == ns,
+                    "ObjectType {owner_id} 与父类型 {text} 的 namespace 不一致"
+                );
+                Ok(super_node.clone())
+            } else {
+                text.parse::<ua::NodeId>().with_context(|| {
+                    format!("ObjectType {owner_id} 的 super_type 无法解析: {text}")
+                })
+            }
+        }
+    }
+}
+
+/// 解析 VariableType 的父类型节点：配置内自定义类型优先，否则按 NodeId 解析。
+fn variable_type_super_node(
+    layout: &NodeLayout,
+    ns: u16,
+    super_type: Option<&str>,
+    owner_id: &str,
+) -> Result<ua::NodeId> {
+    match super_type {
+        None => Ok(ua::NodeId::ns0(UA_NS0ID_BASEDATAVARIABLETYPE)),
+        Some(text) => {
+            if let Some((super_ns, super_node)) = layout.variable_types.get(text) {
+                anyhow::ensure!(
+                    *super_ns == ns,
+                    "VariableType {owner_id} 与父类型 {text} 的 namespace 不一致"
+                );
+                Ok(super_node.clone())
+            } else {
+                text.parse::<ua::NodeId>().with_context(|| {
+                    format!("VariableType {owner_id} 的 super_type 无法解析: {text}")
+                })
+            }
+        }
+    }
+}
+
+/// 在线更新 ObjectType：元数据、abstract、父类型与成员声明；已有实例成员由外部同步。
+pub(crate) fn update_object_type_node(
+    server: &Server,
+    layout: &NodeLayout,
+    before: &ObjectTypeConfig,
+    after: &ObjectTypeConfig,
+) -> Result<()> {
+    let Some((ns, node_id)) = layout.object_types.get(&after.id).cloned() else {
+        return Ok(());
+    };
+    update_type_metadata(
+        server,
+        &node_id,
+        &after.id,
+        (&before.display_name, before.description.as_deref()),
+        (&after.display_name, after.description.as_deref()),
+    )?;
+    if before.is_abstract != after.is_abstract {
+        server
+            .write_is_abstract(&node_id, after.is_abstract)
+            .with_context(|| format!("更新 ObjectType {} 的 IsAbstract 失败", after.id))?;
+    }
+    if before.super_type != after.super_type {
+        let old_super =
+            object_type_super_node(layout, ns, before.super_type.as_deref(), &after.id)?;
+        let new_super = object_type_super_node(layout, ns, after.super_type.as_deref(), &after.id)?;
+        if old_super != new_super {
+            server
+                .delete_reference(
+                    &old_super,
+                    &ua::NodeId::ns0(UA_NS0ID_HASSUBTYPE),
+                    &node_id.clone().into(),
+                    true,
+                    true,
+                )
+                .with_context(|| format!("移除 ObjectType {} 的旧父类型引用失败", after.id))?;
+            server
+                .add_reference(
+                    &new_super,
+                    &ua::NodeId::ns0(UA_NS0ID_HASSUBTYPE),
+                    &node_id.clone().into(),
+                    true,
+                )
+                .with_context(|| format!("添加 ObjectType {} 的新父类型引用失败", after.id))?;
+        }
+    }
+    if before.members != after.members {
+        delete_aggregate_children(server, &node_id);
+        for member in &after.members {
+            add_type_member(server, ns, &node_id, &after.id, member)?;
+        }
+    }
+    Ok(())
+}
+
+/// 在线更新 VariableType：元数据、abstract、父类型、成员声明与数据类型属性。
+pub(crate) fn update_variable_type_node(
+    server: &Server,
+    layout: &NodeLayout,
+    before: &VariableTypeConfig,
+    after: &VariableTypeConfig,
+) -> Result<()> {
+    let Some((ns, node_id)) = layout.variable_types.get(&after.id).cloned() else {
+        return Ok(());
+    };
+    if before.data_type != after.data_type {
+        // open62541 拒绝直接修改 VariableType 的 DataType（且类型节点默认值按旧类型校验）。
+        // 该类型已确认无子类型和仍存在的实例引用，删除后按新属性重建同 NodeId 的类型节点即可。
+        let super_type =
+            variable_type_super_node(layout, ns, after.super_type.as_deref(), &after.id)?;
+        delete_aggregate_children(server, &node_id);
+        server
+            .delete_node(&node_id)
+            .with_context(|| format!("重建 VariableType {} 前删除旧节点失败", after.id))?;
+        add_variable_type_node(server, ns, super_type, after)?;
+        return Ok(());
+    }
+    update_type_metadata(
+        server,
+        &node_id,
+        &after.id,
+        (&before.display_name, before.description.as_deref()),
+        (&after.display_name, after.description.as_deref()),
+    )?;
+    if before.is_abstract != after.is_abstract {
+        server
+            .write_is_abstract(&node_id, after.is_abstract)
+            .with_context(|| format!("更新 VariableType {} 的 IsAbstract 失败", after.id))?;
+    }
+    if before.super_type != after.super_type {
+        let old_super =
+            variable_type_super_node(layout, ns, before.super_type.as_deref(), &after.id)?;
+        let new_super =
+            variable_type_super_node(layout, ns, after.super_type.as_deref(), &after.id)?;
+        if old_super != new_super {
+            server
+                .delete_reference(
+                    &old_super,
+                    &ua::NodeId::ns0(UA_NS0ID_HASSUBTYPE),
+                    &node_id.clone().into(),
+                    true,
+                    true,
+                )
+                .with_context(|| format!("移除 VariableType {} 的旧父类型引用失败", after.id))?;
+            server
+                .add_reference(
+                    &new_super,
+                    &ua::NodeId::ns0(UA_NS0ID_HASSUBTYPE),
+                    &node_id.clone().into(),
+                    true,
+                )
+                .with_context(|| format!("添加 VariableType {} 的新父类型引用失败", after.id))?;
+        }
+    }
+    if before.members != after.members {
+        delete_aggregate_children(server, &node_id);
+        for member in &after.members {
+            add_type_member(server, ns, &node_id, &after.id, member)?;
+        }
+    }
+    Ok(())
+}
+
+/// 类型成员变化后同步仍使用同一类型定义的对象实例成员。
+pub(crate) fn sync_object_type_instances(
+    server: &Server,
+    layout: &NodeLayout,
+    points_before: &PointsConfig,
+    points_after: &PointsConfig,
+) -> Result<()> {
+    for object in &points_after.objects {
+        let Some(before) = points_before
+            .objects
+            .iter()
+            .find(|item| item.id == object.id)
+        else {
+            continue;
+        };
+        // 类型定义本身变化的实例由对象更新路径统一替换成员，避免重复操作。
+        if before.type_definition != object.type_definition {
+            continue;
+        }
+        let Some((ns, node_id)) = layout.objects.get(&object.id) else {
+            continue;
+        };
+        let old_members =
+            collect_object_type_members(points_before, before.type_definition.as_deref());
+        let new_members =
+            collect_object_type_members(points_after, object.type_definition.as_deref());
+        replace_type_members(server, *ns, node_id, &object.id, &old_members, &new_members)?;
+    }
+    Ok(())
+}
+
+/// 类型成员变化后同步仍使用同一类型定义的点位实例成员。
+pub(crate) fn sync_variable_type_instances(
+    server: &Server,
+    layout: &NodeLayout,
+    points_before: &PointsConfig,
+    points_after: &PointsConfig,
+) -> Result<()> {
+    for point in &points_after.points {
+        let Some(before) = points_before.points.iter().find(|item| item.id == point.id) else {
+            continue;
+        };
+        if before.type_definition != point.type_definition {
+            continue;
+        }
+        if !point_node_registered(layout, points_after, point) {
+            continue;
+        }
+        let Some(ns) = resolve_node_namespace(
+            point.namespace.as_deref(),
+            &layout.primary,
+            &layout.namespace_uris,
+            &layout.ns_list,
+        ) else {
+            continue;
+        };
+        let node_id = ua::NodeId::string(ns, &point.id);
+        let old_members =
+            collect_variable_type_members(points_before, before.type_definition.as_deref());
+        let new_members =
+            collect_variable_type_members(points_after, point.type_definition.as_deref());
+        replace_type_members(server, ns, &node_id, &point.id, &old_members, &new_members)?;
     }
     Ok(())
 }
@@ -2894,7 +3176,7 @@ fn replace_type_members(
                 .any(|member| child_name == Some(member.browse_name.as_str()))
             {
                 let child = reference.node_id().node_id().clone();
-                server.delete_node(&child).with_context(|| {
+                delete_node_tree(server, &child).with_context(|| {
                     format!(
                         "删除实例 {owner_id} 的旧类型成员 {} 失败",
                         child_name.unwrap_or("<unnamed>")

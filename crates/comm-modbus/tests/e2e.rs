@@ -51,7 +51,7 @@ impl Harness {
             // 初始值类型必须和点位类型一致，否则后续 update 会类型不匹配。
             let initial = match point.data_type {
                 PointDataType::Boolean => PointValue::Boolean(false),
-                PointDataType::Int32 => PointValue::Int32(0),
+                PointDataType::Int32 | PointDataType::Enum => PointValue::Int32(0),
                 _ => PointValue::Double(0.0),
             };
             store.register(point.id.clone(), initial).unwrap();
@@ -556,5 +556,96 @@ raw = "f32"
     );
     assert!(read_back, "回读值与回写值不一致");
 
+    harness.stop();
+}
+
+#[test]
+fn enum_point_reads_and_writes_as_int32_registers() {
+    let slave = spawn_fake_slave();
+    // 原始 i32 = 2（ProcessMode::Running），高字在前
+    slave.set_register(300, 0x0000);
+    slave.set_register(301, 0x0002);
+
+    let points = points_config(&format!(
+        r#"{OBJECT}
+[[enums]]
+id = "ProcessMode"
+display_name = "模式"
+variants = [
+  {{ name = "Idle", value = 0 }},
+  {{ name = "Running", value = 1 }},
+  {{ name = "Fault", value = 2 }},
+]
+
+[[points]]
+id = "Mode"
+parent = "Process"
+browse_name = "Mode"
+display_name = "Mode"
+data_type = "enum"
+enum_type = "ProcessMode"
+access = "read_write"
+[points.modbus]
+address = 300
+"#
+    ));
+
+    let mut harness = Harness::start_with_write_back(points, &slave);
+    assert!(
+        wait_until(
+            || harness
+                .store
+                .get("Mode")
+                .is_ok_and(|state| state.value == PointValue::Int32(2)
+                    && state.quality == PointQuality::Good),
+            Duration::from_secs(3),
+        ),
+        "枚举点位应把 holding 寄存器读成 Int32: {:?}",
+        harness.store.get("Mode").ok().map(|state| state.value)
+    );
+
+    harness
+        .store
+        .register_metadata(
+            "Mode".into(),
+            PointMetadata {
+                writable: true,
+                min: None,
+                max: None,
+            },
+        )
+        .expect("注册元信息失败");
+    harness
+        .store
+        .write_external("Mode", PointValue::Int32(1))
+        .expect("写入枚举 Int32 失败");
+    harness
+        .write_back
+        .as_ref()
+        .expect("缺少回写队列")
+        .push(PointWriteRequest {
+            point_id: "Mode".into(),
+            value: PointValue::Int32(1),
+        });
+
+    assert!(
+        wait_until(
+            || slave.register(300) == Some(0) && slave.register(301) == Some(1),
+            Duration::from_secs(2),
+        ),
+        "从站寄存器未收到枚举回写 i32=1: {:?}/{:?}",
+        slave.register(300),
+        slave.register(301)
+    );
+    assert!(
+        wait_until(
+            || harness
+                .store
+                .get("Mode")
+                .is_ok_and(|state| state.value == PointValue::Int32(1)),
+            Duration::from_secs(2),
+        ),
+        "回读值与枚举回写值不一致"
+    );
     harness.stop();
 }

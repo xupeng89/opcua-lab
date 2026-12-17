@@ -19,7 +19,7 @@ enabled = true
 
 [connections.opcua]
 # 0.0.0.0 监听所有网卡，mDNS/LDS 注册时自动换成本机局域网 IP；本机也可用 127.0.0.1 连接。
-endpoint = "opc.tcp://0.0.0.0:8840"
+endpoint = "opc.tcp://0.0.0.0:8850"
 application_uri = "urn:dtsp:opcua:server"
 # 单命名空间旧写法（等价于 namespace_uris = ["urn:dtsp:opcua:lab"]）。
 # 多命名空间改用 namespace_uris = ["urn:dtsp:opcua:lab", "urn:dtsp:opcua:process"]；
