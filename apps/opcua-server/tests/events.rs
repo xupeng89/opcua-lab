@@ -594,6 +594,190 @@ async fn event_history_persists_custom_event_fields_and_filters() -> Result<()> 
             "AND/OR/NOT + ElementOperand 组合应命中事件: {logic_hits:?}"
         );
     }
+
+    // Between / InList，以及通过 NOT(Equals) 表达布尔与数组的非等值比较。
+    {
+        use open62541::{DataType, FilterOperand};
+        let operand = |name: &str| {
+            ua::SimpleAttributeOperand::init()
+                .with_type_definition_id(ua::NodeId::ns0(open62541_sys::UA_NS0ID_BASEEVENTTYPE))
+                .with_browse_path(&[ua::QualifiedName::new(0, name)])
+                .with_attribute_id(&ua::AttributeId::VALUE)
+        };
+        let num_literal = |value: f64| -> Box<dyn FilterOperand> {
+            Box::new(ua::LiteralOperand::new(ua::Variant::scalar(
+                ua::Double::new(value),
+            )))
+        };
+        let mut query = |filter: ua::EventFilter| {
+            read_event_history_with_filter_and_fields(
+                &mut history,
+                &process,
+                &start,
+                &end,
+                0,
+                &filter,
+                &extra_names,
+            )
+        };
+        let hit = |events: &[comm_opcua::client::EventNotification]| {
+            events
+                .iter()
+                .any(|event| event.message.contains("Derived temperature alarm"))
+        };
+
+        // Between 闭区间（3 个操作数：字段、下界、上界）。
+        let between_hit = ua::ContentFilterElement::init()
+            .with_filter_operator(ua::FilterOperator::BETWEEN)
+            .with_filter_operands(&[
+                Box::new(operand("CurrentValue")) as Box<dyn FilterOperand>,
+                num_literal(41.0),
+                num_literal(41.0),
+            ]);
+        let hits = query(
+            event_history_filter_with_fields(0, &extra_names)
+                .with_where_clause(ua::ContentFilter::init().with_elements(&[between_hit])),
+        )?;
+        assert!(
+            hit(&hits),
+            "Between 闭区间 41..41 应命中 CurrentValue=41: {hits:?}"
+        );
+
+        let between_miss = ua::ContentFilterElement::init()
+            .with_filter_operator(ua::FilterOperator::BETWEEN)
+            .with_filter_operands(&[
+                Box::new(operand("CurrentValue")) as Box<dyn FilterOperand>,
+                num_literal(42.0),
+                num_literal(50.0),
+            ]);
+        let hits = query(
+            event_history_filter_with_fields(0, &extra_names)
+                .with_where_clause(ua::ContentFilter::init().with_elements(&[between_miss])),
+        )?;
+        assert!(
+            hits.is_empty(),
+            "Between 42..50 不应命中 CurrentValue=41: {hits:?}"
+        );
+
+        // InList：数值候选与字符串候选。
+        let inlist_num_hit = ua::ContentFilterElement::init()
+            .with_filter_operator(ua::FilterOperator::INLIST)
+            .with_filter_operands(&[
+                Box::new(operand("CurrentValue")) as Box<dyn FilterOperand>,
+                num_literal(39.0),
+                num_literal(41.0),
+            ]);
+        let hits = query(
+            event_history_filter_with_fields(0, &extra_names)
+                .with_where_clause(ua::ContentFilter::init().with_elements(&[inlist_num_hit])),
+        )?;
+        assert!(
+            hit(&hits),
+            "InList 数值候选应命中 CurrentValue=41: {hits:?}"
+        );
+
+        let inlist_num_miss = ua::ContentFilterElement::init()
+            .with_filter_operator(ua::FilterOperator::INLIST)
+            .with_filter_operands(&[
+                Box::new(operand("CurrentValue")) as Box<dyn FilterOperand>,
+                num_literal(39.0),
+                num_literal(42.0),
+            ]);
+        let hits = query(
+            event_history_filter_with_fields(0, &extra_names)
+                .with_where_clause(ua::ContentFilter::init().with_elements(&[inlist_num_miss])),
+        )?;
+        assert!(
+            hits.is_empty(),
+            "InList 数值候选不应命中 CurrentValue=41: {hits:?}"
+        );
+
+        let inlist_text_hit = ua::ContentFilterElement::init()
+            .with_filter_operator(ua::FilterOperator::INLIST)
+            .with_filter_operands(&[
+                Box::new(operand("Point")) as Box<dyn FilterOperand>,
+                Box::new(ua::LiteralOperand::new(ua::Variant::scalar(
+                    ua::String::new("Other")?,
+                ))),
+                Box::new(ua::LiteralOperand::new(ua::Variant::scalar(
+                    ua::String::new("Temperature")?,
+                ))),
+            ]);
+        let hits = query(
+            event_history_filter_with_fields(0, &extra_names)
+                .with_where_clause(ua::ContentFilter::init().with_elements(&[inlist_text_hit])),
+        )?;
+        assert!(
+            hit(&hits),
+            "InList 字符串候选应命中 Point=Temperature: {hits:?}"
+        );
+
+        let inlist_text_miss = ua::ContentFilterElement::init()
+            .with_filter_operator(ua::FilterOperator::INLIST)
+            .with_filter_operands(&[
+                Box::new(operand("Point")) as Box<dyn FilterOperand>,
+                Box::new(ua::LiteralOperand::new(ua::Variant::scalar(
+                    ua::String::new("Other")?,
+                ))),
+                Box::new(ua::LiteralOperand::new(ua::Variant::scalar(
+                    ua::String::new("Missing")?,
+                ))),
+            ]);
+        let hits = query(
+            event_history_filter_with_fields(0, &extra_names)
+                .with_where_clause(ua::ContentFilter::init().with_elements(&[inlist_text_miss])),
+        )?;
+        assert!(
+            hits.is_empty(),
+            "InList 字符串候选不应命中 Point=Temperature: {hits:?}"
+        );
+
+        // NOT(Equals) 表达布尔/数组非等值。
+        let reference = |index: u32| -> Box<dyn FilterOperand> {
+            Box::new(ua::ElementOperand::init().with_index(index))
+        };
+        let not_root = ua::ContentFilterElement::init()
+            .with_filter_operator(ua::FilterOperator::NOT)
+            .with_filter_operands(&[reference(1)]);
+        let active_true = ua::ContentFilterElement::init()
+            .with_filter_operator(ua::FilterOperator::EQUALS)
+            .with_filter_operands(&[
+                Box::new(operand("Active")) as Box<dyn FilterOperand>,
+                Box::new(ua::LiteralOperand::new(ua::Variant::scalar(
+                    ua::Boolean::new(true),
+                ))),
+            ]);
+        let hits = query(
+            event_history_filter_with_fields(0, &extra_names).with_where_clause(
+                ua::ContentFilter::init().with_elements(&[not_root, active_true]),
+            ),
+        )?;
+        assert!(
+            hits.is_empty(),
+            "NOT(Active=true) 不应命中 Active=true 的事件: {hits:?}"
+        );
+
+        let not_root = ua::ContentFilterElement::init()
+            .with_filter_operator(ua::FilterOperator::NOT)
+            .with_filter_operands(&[reference(1)]);
+        let samples_wrong = ua::ContentFilterElement::init()
+            .with_filter_operator(ua::FilterOperator::EQUALS)
+            .with_filter_operands(&[
+                Box::new(operand("Samples")) as Box<dyn FilterOperand>,
+                Box::new(ua::LiteralOperand::new(ua::Variant::array(
+                    ua::Array::from_slice(&[ua::Double::new(41.0), ua::Double::new(2.0)]),
+                ))),
+            ]);
+        let hits = query(
+            event_history_filter_with_fields(0, &extra_names).with_where_clause(
+                ua::ContentFilter::init().with_elements(&[not_root, samples_wrong]),
+            ),
+        )?;
+        assert!(
+            hit(&hits),
+            "NOT(Samples=[41.0,2.0]) 应命中 Samples=[41.0,2.5] 的事件: {hits:?}"
+        );
+    }
     history.disconnect();
 
     // 重启后从 SQLite 读回的事件仍保留自定义字段。

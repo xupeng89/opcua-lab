@@ -430,8 +430,8 @@ struct HistoryEventPage {
     next_offset: Option<usize>,
 }
 
-/// `whereClause` 的受支持子集：标量比较、布尔/数组等值、字符串 Like，
-/// 以及基于 ElementOperand 的 AND / OR / NOT 组合。
+/// `whereClause` 的受支持子集：标量比较、布尔/数组等值、字符串 Like、
+/// 数值 Between、多值 InList，以及基于 ElementOperand 的 AND / OR / NOT 组合。
 #[derive(Debug)]
 struct EventWhereClause {
     root: FilterExpr,
@@ -495,6 +495,21 @@ struct EventFilterClause {
 
 impl EventFilterClause {
     fn matches(&self, record: &HistoryEventRecord) -> bool {
+        match &self.value {
+            EventFilterValue::Range(min, max) => {
+                let Some(actual) = event_numeric_field(record, &self.field) else {
+                    return false;
+                };
+                *min <= actual && actual <= *max
+            }
+            EventFilterValue::List(candidates) => candidates
+                .iter()
+                .any(|candidate| event_field_equals(record, &self.field, candidate)),
+            _ => self.matches_scalar(record),
+        }
+    }
+
+    fn matches_scalar(&self, record: &HistoryEventRecord) -> bool {
         match (self.field.as_str(), &self.value) {
             ("Severity", EventFilterValue::Number(expected)) => {
                 compare_numbers(f64::from(record.severity), self.operator, *expected)
@@ -551,7 +566,55 @@ impl EventFilterClause {
                         Some(EventFieldValue::Int32Array(actual)) if actual == expected
                     )
             }
+            _ => false,
         }
+    }
+}
+
+fn event_numeric_field(record: &HistoryEventRecord, field: &str) -> Option<f64> {
+    if field == "Severity" {
+        return Some(f64::from(record.severity));
+    }
+    match record.extra_fields.get(field) {
+        Some(EventFieldValue::Int32(value)) => Some(f64::from(*value)),
+        Some(EventFieldValue::Int64(value)) => Some(*value as f64),
+        Some(EventFieldValue::Double(value)) => Some(*value),
+        _ => None,
+    }
+}
+
+fn event_field_equals(
+    record: &HistoryEventRecord,
+    field: &str,
+    expected: &EventFilterValue,
+) -> bool {
+    match (field, expected) {
+        ("Severity", EventFilterValue::Number(expected)) => f64::from(record.severity) == *expected,
+        ("SourceName", EventFilterValue::Text(expected)) => {
+            record.effective_source_name() == *expected
+        }
+        ("Message", EventFilterValue::Text(expected)) => record.message == *expected,
+        (field, EventFilterValue::Number(expected)) => {
+            event_numeric_field(record, field) == Some(*expected)
+        }
+        (field, EventFilterValue::Text(expected)) => matches!(
+            record.extra_fields.get(field),
+            Some(EventFieldValue::String(actual)) if actual == expected
+        ),
+        (field, EventFilterValue::Boolean(expected)) => matches!(
+            record.extra_fields.get(field),
+            Some(EventFieldValue::Boolean(actual)) if actual == expected
+        ),
+        (field, EventFilterValue::DoubleArray(expected)) => matches!(
+            record.extra_fields.get(field),
+            Some(EventFieldValue::DoubleArray(actual))
+                if actual.len() == expected.len() && actual == expected
+        ),
+        (field, EventFilterValue::Int32Array(expected)) => matches!(
+            record.extra_fields.get(field),
+            Some(EventFieldValue::Int32Array(actual)) if actual == expected
+        ),
+        _ => false,
     }
 }
 
@@ -563,6 +626,8 @@ enum EventFilterOp {
     LessThan,
     LessThanOrEqual,
     Like,
+    Between,
+    InList,
 }
 
 #[derive(Debug, Clone)]
@@ -573,6 +638,10 @@ enum EventFilterValue {
     Boolean(bool),
     DoubleArray(Vec<f64>),
     Int32Array(Vec<i32>),
+    /// Between 的闭区间上下界（[min, max]）。
+    Range(f64, f64),
+    /// InList 的候选值列表。
+    List(Vec<EventFilterValue>),
 }
 
 /// OPC UA `Like` 通配符模式：`%` 任意长度、`_` 单字符、`\` 转义、
@@ -720,7 +789,7 @@ fn compare_numbers(actual: f64, operator: EventFilterOp, expected: f64) -> bool 
         EventFilterOp::GreaterThanOrEqual => actual >= expected,
         EventFilterOp::LessThan => actual < expected,
         EventFilterOp::LessThanOrEqual => actual <= expected,
-        EventFilterOp::Like => false,
+        EventFilterOp::Like | EventFilterOp::Between | EventFilterOp::InList => false,
     }
 }
 
@@ -3382,15 +3451,12 @@ fn event_filter_operand(
 }
 
 fn event_filter_clause(element: &UA_ContentFilterElement) -> Option<EventFilterClause> {
-    if element.filterOperandsSize != 2 || element.filterOperands.is_null() {
+    if element.filterOperandsSize == 0 || element.filterOperands.is_null() {
         return None;
     }
     // SAFETY: open62541 保证 filterOperands 按 filterOperandsSize 指向有效数组。
     let operands =
         unsafe { std::slice::from_raw_parts(element.filterOperands, element.filterOperandsSize) };
-    // SAFETY: 两个操作数都由调用期间有效的过滤器持有。
-    let field = unsafe { event_filter_field(&operands[0]) }?;
-    let raw_value = unsafe { event_filter_value(&operands[1]) }?;
     let operator = match element.filterOperator {
         UA_FilterOperator::UA_FILTEROPERATOR_EQUALS => EventFilterOp::Equal,
         UA_FilterOperator::UA_FILTEROPERATOR_GREATERTHAN => EventFilterOp::GreaterThan,
@@ -3400,8 +3466,69 @@ fn event_filter_clause(element: &UA_ContentFilterElement) -> Option<EventFilterC
         UA_FilterOperator::UA_FILTEROPERATOR_LESSTHAN => EventFilterOp::LessThan,
         UA_FilterOperator::UA_FILTEROPERATOR_LESSTHANOREQUAL => EventFilterOp::LessThanOrEqual,
         UA_FilterOperator::UA_FILTEROPERATOR_LIKE => EventFilterOp::Like,
+        UA_FilterOperator::UA_FILTEROPERATOR_BETWEEN => EventFilterOp::Between,
+        UA_FilterOperator::UA_FILTEROPERATOR_INLIST => EventFilterOp::InList,
         _ => return None,
     };
+
+    if operator == EventFilterOp::Between {
+        if operands.len() != 3 {
+            return None;
+        }
+        // SAFETY: 三个操作数都由调用期间有效的过滤器持有。
+        let field = unsafe { event_filter_field(&operands[0]) }?;
+        if matches!(field.as_str(), "SourceName" | "Message") {
+            return None;
+        }
+        // SAFETY: 操作数由调用期间有效的过滤器持有。
+        let min = match unsafe { event_filter_value(&operands[1]) }? {
+            EventFilterValue::Number(value) => value,
+            _ => return None,
+        };
+        // SAFETY: 操作数由调用期间有效的过滤器持有。
+        let max = match unsafe { event_filter_value(&operands[2]) }? {
+            EventFilterValue::Number(value) => value,
+            _ => return None,
+        };
+        return Some(EventFilterClause {
+            field,
+            operator,
+            value: EventFilterValue::Range(min, max),
+        });
+    }
+
+    if operator == EventFilterOp::InList {
+        if operands.len() < 2 {
+            return None;
+        }
+        // SAFETY: 操作数由调用期间有效的过滤器持有。
+        let field = unsafe { event_filter_field(&operands[0]) }?;
+        let mut candidates = Vec::with_capacity(operands.len() - 1);
+        for operand in &operands[1..] {
+            // SAFETY: 操作数由调用期间有效的过滤器持有。
+            let value = unsafe { event_filter_value(operand) }?;
+            match (field.as_str(), &value) {
+                ("Severity", EventFilterValue::Number(_)) => {}
+                ("Severity", _) => return None,
+                ("SourceName" | "Message", EventFilterValue::Text(_)) => {}
+                ("SourceName" | "Message", _) => return None,
+                _ => {}
+            }
+            candidates.push(value);
+        }
+        return Some(EventFilterClause {
+            field,
+            operator,
+            value: EventFilterValue::List(candidates),
+        });
+    }
+
+    if operands.len() != 2 {
+        return None;
+    }
+    // SAFETY: 两个操作数都由调用期间有效的过滤器持有。
+    let field = unsafe { event_filter_field(&operands[0]) }?;
+    let raw_value = unsafe { event_filter_value(&operands[1]) }?;
 
     let value = match (operator, raw_value) {
         (EventFilterOp::Like, EventFilterValue::Text(pattern)) => {
