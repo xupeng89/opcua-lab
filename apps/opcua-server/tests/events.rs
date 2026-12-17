@@ -663,3 +663,73 @@ async fn event_subscription_recovers_after_client_reconnect() -> Result<()> {
     disconnect(second).await;
     Ok(())
 }
+
+const ARRAY_EVENT_POINTS: &str = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "DTSP Process"
+
+[[points]]
+id = "Temperature"
+parent = "Process"
+browse_name = "Temperature"
+display_name = "Temperature"
+data_type = "double"
+initial_value = 25.0
+access = "read_write"
+
+[[event_types]]
+id = "Process.ArrayAlarm"
+display_name = "Array Alarm"
+fields = [
+  { name = "Samples", data_type = "double_array" },
+  { name = "Levels", data_type = "int32_array" },
+]
+
+[[events]]
+id = "ArrayTemperatureHigh"
+display_name = "Array Temperature High"
+source = "Process"
+point = "Temperature"
+condition = "above"
+threshold = 30.0
+severity = 650
+message = "Array temperature alarm"
+event_type = "Process.ArrayAlarm"
+fields = { Samples = "[{value}, 2.5]", Levels = [1, 2, 3] }
+"#;
+
+#[tokio::test]
+async fn custom_event_type_supports_array_fields() -> Result<()> {
+    let port = free_port()?;
+    let (endpoint, _server) = TestServer::start(port, ARRAY_EVENT_POINTS)?;
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, NAMESPACE_URI).await?;
+    let process = ua::NodeId::string(ns, "Process");
+    let temperature = ua::NodeId::string(ns, "Temperature");
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let options = EventOptions {
+        extra_fields: vec!["Samples".into(), "Levels".into()],
+        ..EventOptions::default()
+    };
+    let _events = EventSession::start(&client, &process, tx, options).await?;
+
+    write_typed_value(&client, &temperature, "40").await?;
+    let event = wait_event(&mut rx).await?;
+    assert_eq!(event.severity, 650);
+    assert_eq!(event.message, "Array temperature alarm");
+    let extras = event
+        .extra_fields
+        .iter()
+        .cloned()
+        .collect::<std::collections::HashMap<_, _>>();
+    assert_eq!(
+        extras.get("Samples").map(String::as_str),
+        Some("[40.000, 2.500]")
+    );
+    assert_eq!(extras.get("Levels").map(String::as_str), Some("[1, 2, 3]"));
+
+    disconnect(client).await;
+    Ok(())
+}

@@ -36,7 +36,7 @@ impl EventCondition {
     }
 }
 
-/// 自定义事件字段支持的数据类型（标量白名单）。
+/// 自定义事件字段支持的数据类型（标量与一维数值数组白名单）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EventFieldType {
@@ -45,6 +45,15 @@ pub enum EventFieldType {
     Int64,
     Double,
     String,
+    DoubleArray,
+    Int32Array,
+}
+
+impl EventFieldType {
+    /// 字段是否为数组（EventType 字段属性 valueRank = 1）。
+    pub const fn is_array(self) -> bool {
+        matches!(self, Self::DoubleArray | Self::Int32Array)
+    }
 }
 
 /// 自定义事件类型下的一个字段声明。
@@ -95,6 +104,8 @@ pub enum EventFieldValue {
     Int64(i64),
     Double(f64),
     String(String),
+    DoubleArray(Vec<f64>),
+    Int32Array(Vec<i32>),
 }
 
 /// 替换模板占位符：`{value}`（当前值三位小数）、`{threshold}`（阈值三位小数）、
@@ -186,6 +197,70 @@ pub fn resolve_event_field(
             toml::Value::String(_) => Ok(EventFieldValue::String(text.unwrap_or_default())),
             _ => anyhow::bail!("字段 {} 需要字符串", field.name),
         },
+        EventFieldType::DoubleArray => {
+            let numbers = resolve_array_items(rule, field, raw, value, |item| {
+                let number = item
+                    .parse::<f64>()
+                    .map_err(|_| anyhow::anyhow!("字段 {} 无法解析为 Double[]", field.name))?;
+                anyhow::ensure!(
+                    number.is_finite(),
+                    "字段 {} 的 Double[] 元素必须是有限数",
+                    field.name
+                );
+                Ok(number)
+            })?;
+            Ok(EventFieldValue::DoubleArray(numbers))
+        }
+        EventFieldType::Int32Array => {
+            let numbers = resolve_array_items(rule, field, raw, value, |item| {
+                item.parse::<i32>()
+                    .map_err(|_| anyhow::anyhow!("字段 {} 无法解析为 Int32[]", field.name))
+            })?;
+            Ok(EventFieldValue::Int32Array(numbers))
+        }
+    }
+}
+
+/// 解析数组字段：支持 TOML 数组（元素可为字面量或模板字符串）与整段模板字符串
+/// （如 `"[{value}, 1.0]"` 或 `"{value}, 1.0"`）。
+fn resolve_array_items<T>(
+    rule: &EventConfig,
+    field: &EventFieldConfig,
+    raw: &toml::Value,
+    value: f64,
+    parse: impl Fn(&str) -> anyhow::Result<T>,
+) -> anyhow::Result<Vec<T>> {
+    match raw {
+        toml::Value::Array(items) => items
+            .iter()
+            .map(|item| {
+                let text = match item {
+                    toml::Value::String(template) => expand_event_template(template, rule, value),
+                    toml::Value::Integer(number) => number.to_string(),
+                    toml::Value::Float(number) => number.to_string(),
+                    _ => anyhow::bail!("字段 {} 的数组元素必须是数值或模板字符串", field.name),
+                };
+                parse(text.trim())
+            })
+            .collect(),
+        toml::Value::String(template) => {
+            let expanded = expand_event_template(template, rule, value);
+            let trimmed = expanded
+                .trim()
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .trim();
+            if trimmed.is_empty() {
+                return Ok(Vec::new());
+            }
+            trimmed
+                .split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(parse)
+                .collect()
+        }
+        _ => anyhow::bail!("字段 {} 需要数组或数组模板字符串", field.name),
     }
 }
 
@@ -319,6 +394,44 @@ mod tests {
             .unwrap(),
             EventFieldValue::Boolean(true)
         );
+    }
+
+    #[test]
+    fn array_fields_resolve_literals_and_templates() {
+        let rule = rule(EventCondition::Above, 30.0);
+        let double_array = EventFieldConfig {
+            name: "Samples".into(),
+            data_type: EventFieldType::DoubleArray,
+            description: None,
+        };
+        let raw = toml::Value::String("[{value}, 1.5]".into());
+        assert_eq!(
+            resolve_event_field(&rule, &double_array, &raw, 35.5).unwrap(),
+            EventFieldValue::DoubleArray(vec![35.5, 1.5])
+        );
+        let raw = toml::Value::Array(vec![
+            toml::Value::String("{value}".into()),
+            toml::Value::Integer(2),
+        ]);
+        assert_eq!(
+            resolve_event_field(&rule, &double_array, &raw, 35.5).unwrap(),
+            EventFieldValue::DoubleArray(vec![35.5, 2.0])
+        );
+        let bad = toml::Value::String("[{value}, NaN]".into());
+        assert!(resolve_event_field(&rule, &double_array, &bad, 35.5).is_err());
+
+        let int_array = EventFieldConfig {
+            name: "Ids".into(),
+            data_type: EventFieldType::Int32Array,
+            description: None,
+        };
+        let raw = toml::Value::String("[7, 2, 3]".into());
+        assert_eq!(
+            resolve_event_field(&rule, &int_array, &raw, 35.0).unwrap(),
+            EventFieldValue::Int32Array(vec![7, 2, 3])
+        );
+        let bad = toml::Value::Array(vec![toml::Value::Integer(3_000_000_000)]);
+        assert!(resolve_event_field(&rule, &int_array, &bad, 35.0).is_err());
     }
 
     #[test]

@@ -662,17 +662,21 @@ fn add_event_type_fields(
     for field in &event_type.fields {
         let data_type = ua::NodeId::ns0(match field.data_type {
             EventFieldType::Boolean => UA_NS0ID_BOOLEAN,
-            EventFieldType::Int32 => UA_NS0ID_INT32,
+            EventFieldType::Int32 | EventFieldType::Int32Array => UA_NS0ID_INT32,
             EventFieldType::Int64 => UA_NS0ID_INT64,
-            EventFieldType::Double => UA_NS0ID_DOUBLE,
+            EventFieldType::Double | EventFieldType::DoubleArray => UA_NS0ID_DOUBLE,
             EventFieldType::String => UA_NS0ID_STRING,
         });
+        let value_rank = if field.data_type.is_array() { 1 } else { -1 };
         let display_name = ua::LocalizedText::new("zh-CN", &field.name)?;
         let mut attributes = ua::VariableAttributes::default()
             .with_data_type(&data_type)
-            .with_value_rank(-1)
+            .with_value_rank(value_rank)
             .with_access_level(&ua::AccessLevelType::NONE.with_current_read(true))
             .with_display_name(&display_name);
+        if value_rank == 1 {
+            attributes = attributes.with_array_dimensions(&[0]);
+        }
         if let Some(description) = field.description.as_deref() {
             attributes =
                 attributes.with_description(&ua::LocalizedText::new("zh-CN", description)?);

@@ -79,6 +79,20 @@ fn build_event_fields(
             EventFieldValue::Int64(number) => ua::Variant::scalar(ua::Int64::new(number)),
             EventFieldValue::Double(number) => ua::Variant::scalar(ua::Double::new(number)),
             EventFieldValue::String(text) => ua::Variant::scalar(ua::String::new(&text)?),
+            EventFieldValue::DoubleArray(numbers) => {
+                let values = numbers
+                    .iter()
+                    .map(|number| ua::Double::new(*number))
+                    .collect::<Vec<_>>();
+                ua::Variant::array(ua::Array::from_slice(&values))
+            }
+            EventFieldValue::Int32Array(numbers) => {
+                let values = numbers
+                    .iter()
+                    .map(|number| ua::Int32::new(*number))
+                    .collect::<Vec<_>>();
+                ua::Variant::array(ua::Array::from_slice(&values))
+            }
         };
         pairs.push((ua::QualifiedName::new(0, &format!("/{name}")), variant));
     }

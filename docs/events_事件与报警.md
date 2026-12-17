@@ -72,9 +72,9 @@ event_type = "Process.HighTemperature"
 fields = { CurrentValue = "{value}", Threshold = 30.0, Point = "{point}", Active = true }
 ```
 
-- 字段类型白名单：`boolean` / `int32` / `int64` / `double` / `string`；字段名不可重复，最多 32 个。
+- 字段类型白名单：`boolean` / `int32` / `int64` / `double` / `string` / `double_array` / `int32_array`；字段名不可重复，最多 32 个。数组字段在一维 `Double[]` / `Int32[]` 中声明（`valueRank = 1`），取值支持 TOML 数组（元素可为字面量或模板字符串）或整段数组模板字符串（如 `"[{value}, 2.5]"`）。
 - 服务端把 EventType 建成 `super_type` 的 `HasSubtype` 对象类型，每个字段是 ns0 BrowseName 的 `HasProperty` 属性节点（`PropertyType` + `Mandatory`）。
-- `fields` 的键必须已在 `event_type` 中声明；取值可以是字面量，或含占位符的模板：`{value}`（当前值，三位小数）、`{threshold}`（阈值，三位小数）、`{point}`（点位 ID）、`{source}`（事件源对象 ID）。模板展开后按声明类型解析，配置校验期就会拒绝非法值。
+- `fields` 的键必须已在 `event_type` 中声明；取值可以是字面量，或含占位符的模板：`{value}`（当前值，三位小数）、`{threshold}`（阈值，三位小数）、`{point}`（点位 ID）、`{source}`（事件源对象 ID）。模板展开后按声明类型解析，配置校验期就会拒绝非法值；数组字段的字符串元素同样支持模板，元素需满足 Double 有限性与 Int32 范围校验。
 - 触发时通过 `UA_Server_createEvent` 的 `eventFields` 传入 `QualifiedName(0, "/<字段名>")`，未配置 `event_type` 的规则仍走 `BaseEventType`。
 - 自定义类型所在 namespace 未在当前端点暴露时，仅跳过引用它的规则并记录错误日志。
 
@@ -144,7 +144,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 5. 写 25 回落后再写 36，断言重新触发；
 6. severity 低于下限时不进入客户端通道，低阈值订阅仍可收到；
 7. 断开客户端后新建会话，重新发现并订阅，仍能收到新事件；
-8. `custom_event_type_is_created_and_fields_selected`：声明 `[[event_types]]` + 规则 `fields`，订阅带 `extra_fields`，断言事件类型、模板生成字段与自定义字段值；
+8. `custom_event_type_is_created_and_fields_selected`：声明 `[[event_types]]` + 规则 `fields`，订阅带 `extra_fields`，断言事件类型、模板生成字段与自定义字段值；`custom_event_type_supports_array_fields` 覆盖 `double_array` / `int32_array` 字段的数组模板与客户端展示；
 9. `where_clause_filters_low_severity_on_server_side`：用 open62541 原始订阅 + `event_filter_with_min_severity(700)`，
    回调不做任何客户端过滤、只计数；触发 severity 500 不送达，触发 900 只收到 900（证明过滤在服务端）；
 10. `event_burst_thousand_per_second_keeps_delivery_and_server_responsive`（`comm-opcua` 进程内压测）：
@@ -156,6 +156,6 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 - severity 下限过滤已下推到服务端 WhereClause（客户端保留兜底；不支持事件滤镜的服务端自动回退为客户端过滤）。
 - TUI 事件面板已验证真实回调、入队与渲染；队列在 10000 条注入下保持 1024 上限并正确累计 dropped；真实网络压测见 §5 第 9 条（约 1024 条/秒，收到 97.5%）。
-- 自定义 EventType 仅支持配置内定义与 NodeId 文本 `super_type`（不支持继承另一个配置内自定义 EventType）；字段仅标量类型；历史事件（`read_event_history`）仍只解析标准七字段。
+- 自定义 EventType 仅支持配置内定义与 NodeId 文本 `super_type`（不支持继承另一个配置内自定义 EventType）；字段支持标量与一维 `Double[]` / `Int32[]`，不支持结构体字段；历史事件（`read_event_history`）仍只解析标准七字段。
 - 启动与新建对象时 `EventNotifier` 只对配置中显式引用的事件源对象打开；增量热更新新增事件源时会在线打开，移除规则后属性保持为真（不产生事件，避免在已有事件订阅时修改该属性触发 open62541 断言）。
 - 自定义 EventType 自身支持增量热更新：DisplayName/Description、字段集合随配置在线增删，`super_type` 变化时切换 HasSubtype 父类型引用；仅 `browse_name`/`namespace` 变化需回退整代重建。
