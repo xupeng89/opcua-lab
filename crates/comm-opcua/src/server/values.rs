@@ -165,6 +165,21 @@ pub(crate) fn point_initial_value(
                             .with_context(|| format!("结构字段 {} 必须是字符串", field.name))?
                             .to_owned(),
                     ),
+                    PointDataType::Enum => {
+                        let enum_name = field
+                            .enum_type
+                            .as_deref()
+                            .with_context(|| format!("结构字段 {} 缺少 enum_type", field.name))?;
+                        let enum_config = enums
+                            .iter()
+                            .find(|item| item.id == enum_name)
+                            .with_context(|| {
+                                format!("结构字段 {} 找不到枚举类型 {enum_name}", field.name)
+                            })?;
+                        let resolved =
+                            enum_config.resolve_value(raw).map_err(anyhow::Error::msg)?;
+                        StructureFieldValue::Int32(resolved)
+                    }
                     _ => anyhow::bail!("结构字段 {} 类型不受支持", field.name),
                 };
                 fields.push(StructureField {

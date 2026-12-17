@@ -6,7 +6,7 @@ use open62541_sys::UA_NS0ID_HASPROPERTY;
 
 use crate::common::conversion::variant_to_string;
 
-/// 结构部字段的标量类型（v1 与服务器支持范围一致）。
+/// 结构部字段的标量类型（与服务器支持范围一致；枚举字段按 Int32 数值编解码）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StructFieldKind {
     Boolean,
@@ -14,6 +14,7 @@ pub enum StructFieldKind {
     Int64,
     Double,
     String,
+    Enum,
 }
 
 /// 结构字段元数据（名字 + 标量类型）。
@@ -193,6 +194,11 @@ pub async fn read_struct_schema(
             Some(open62541_sys::UA_NS0ID_INT64) => StructFieldKind::Int64,
             Some(open62541_sys::UA_NS0ID_DOUBLE) => StructFieldKind::Double,
             Some(open62541_sys::UA_NS0ID_STRING) => StructFieldKind::String,
+            _ if data_type.namespace_index() != 0
+                && read_enum_values(client, data_type).await?.is_some() =>
+            {
+                StructFieldKind::Enum
+            }
             _ => return Ok(None),
         };
         let Some(name) = field.name().as_str() else {

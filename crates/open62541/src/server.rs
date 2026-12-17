@@ -474,6 +474,8 @@ pub enum StructureScalarKind {
     Int64,
     Double,
     String,
+    /// 自定义枚举字段：内存与线上均为 4 字节 Int32，成员类型为枚举 UA_DataType。
+    Enum,
 }
 
 impl StructureScalarKind {
@@ -484,6 +486,7 @@ impl StructureScalarKind {
             Self::Int64 => open62541_sys::UA_TYPES_INT64 as usize,
             Self::Double => open62541_sys::UA_TYPES_DOUBLE as usize,
             Self::String => open62541_sys::UA_TYPES_STRING as usize,
+            Self::Enum => open62541_sys::UA_TYPES_INT32 as usize,
         }
     }
 
@@ -495,6 +498,7 @@ impl StructureScalarKind {
                 | (Self::Int64, StructureScalar::Int64(_))
                 | (Self::Double, StructureScalar::Double(_))
                 | (Self::String, StructureScalar::String(_))
+                | (Self::Enum, StructureScalar::Int32(_))
         )
     }
 }
@@ -538,14 +542,27 @@ impl CustomDataType {
                 if member.isArray() != 0 || member.isOptional() != 0 {
                     return None;
                 }
-                let expected: *const open62541_sys::UA_DataType = &raw const open62541_sys::UA_TYPES
-                    [kind.type_index()];
-                if member.memberType != expected {
+                if member.memberType.is_null() {
                     return None;
+                }
+                let member_type = &*member.memberType;
+                if matches!(kind, StructureScalarKind::Enum) {
+                    if member_type.typeKind()
+                        != open62541_sys::UA_DataTypeKind::UA_DATATYPEKIND_ENUM.0
+                        || member_type.memSize() != 4
+                    {
+                        return None;
+                    }
+                } else {
+                    let expected: *const open62541_sys::UA_DataType =
+                        &raw const open62541_sys::UA_TYPES[kind.type_index()];
+                    if member.memberType != expected {
+                        return None;
+                    }
                 }
                 offset += member.padding() as usize;
                 offsets.push(offset);
-                offset += (*member.memberType).memSize() as usize;
+                offset += member_type.memSize() as usize;
             }
             (offset <= data_type.memSize() as usize).then_some(offsets)
         }
@@ -655,6 +672,9 @@ impl CustomDataType {
                 }),
                 StructureScalarKind::Double => StructureScalar::Double(unsafe {
                     std::ptr::read(field.cast::<open62541_sys::UA_Double>())
+                }),
+                StructureScalarKind::Enum => StructureScalar::Int32(unsafe {
+                    std::ptr::read(field.cast::<open62541_sys::UA_Int32>())
                 }),
                 StructureScalarKind::String => {
                     // SAFETY: The layout check above guarantees a UA_String at this offset.

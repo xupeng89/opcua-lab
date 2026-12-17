@@ -42,7 +42,7 @@ fn decode_scalar(bytes: &[u8], offset: &mut usize, kind: StructFieldKind) -> Opt
     };
     match kind {
         StructFieldKind::Boolean => Some(Value::Bool(take(offset, 1)?[0] != 0)),
-        StructFieldKind::Int32 => Some(Value::from(i32::from_le_bytes(
+        StructFieldKind::Int32 | StructFieldKind::Enum => Some(Value::from(i32::from_le_bytes(
             take(offset, 4)?.try_into().ok()?,
         ))),
         StructFieldKind::Int64 => Some(Value::from(i64::from_le_bytes(
@@ -77,6 +77,12 @@ pub(crate) fn parse_field_input(kind: StructFieldKind, input: &str) -> Result<Va
         },
         StructFieldKind::Int32 => {
             let number = trimmed.parse::<i32>().context("字段值必须是 Int32 整数")?;
+            Ok(Value::from(number))
+        }
+        StructFieldKind::Enum => {
+            let number = trimmed
+                .parse::<i32>()
+                .context("枚举字段值必须是 Int32 枚举数值")?;
             Ok(Value::from(number))
         }
         StructFieldKind::Int64 => {
@@ -164,7 +170,7 @@ fn encode_scalar(raw: &Value, kind: StructFieldKind, bytes: &mut Vec<u8>) -> Res
             let value = raw.as_bool().context("必须是 true/false")?;
             bytes.push(u8::from(value));
         }
-        StructFieldKind::Int32 => {
+        StructFieldKind::Int32 | StructFieldKind::Enum => {
             let number = raw.as_i64().context("必须是整数")?;
             let value = i32::try_from(number).context("超出 Int32 范围")?;
             bytes.extend_from_slice(&value.to_le_bytes());

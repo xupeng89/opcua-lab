@@ -52,7 +52,7 @@ fn decode_extension_structure(
         };
         let value = match kind {
             StructureScalarKind::Boolean => StructureScalar::Boolean(take(&mut offset, 1)?[0] != 0),
-            StructureScalarKind::Int32 => {
+            StructureScalarKind::Int32 | StructureScalarKind::Enum => {
                 StructureScalar::Int32(i32::from_le_bytes(take(&mut offset, 4)?.try_into().ok()?))
             }
             StructureScalarKind::Int64 => {
@@ -77,7 +77,7 @@ fn decode_extension_structure(
 }
 
 impl StructureSpec {
-    /// 配置数据类型 → 结构标量类型；仅内置标量受支持。
+    /// 配置数据类型 → 结构标量类型；支持内置标量与配置内枚举（按 Int32 编码）。
     pub(crate) fn kind_for(data_type: PointDataType) -> Option<StructureScalarKind> {
         match data_type {
             PointDataType::Boolean => Some(StructureScalarKind::Boolean),
@@ -85,6 +85,7 @@ impl StructureSpec {
             PointDataType::Int64 => Some(StructureScalarKind::Int64),
             PointDataType::Double => Some(StructureScalarKind::Double),
             PointDataType::String => Some(StructureScalarKind::String),
+            PointDataType::Enum => Some(StructureScalarKind::Enum),
             _ => None,
         }
     }
@@ -117,6 +118,9 @@ impl StructureSpec {
                     }
                     (StructureScalarKind::String, StructureFieldValue::String(v)) => {
                         Some(StructureScalar::String(v.clone()))
+                    }
+                    (StructureScalarKind::Enum, StructureFieldValue::Int32(v)) => {
+                        Some(StructureScalar::Int32(*v))
                     }
                     _ => None,
                 }

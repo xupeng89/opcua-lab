@@ -2371,6 +2371,14 @@ id = "Process"
 browse_name = "Process"
 display_name = "Process"
 
+[[enums]]
+id = "ProcessMode"
+display_name = "过程模式"
+variants = [
+  { name = "Idle", value = 0 },
+  { name = "Run", value = 1 },
+]
+
 [[struct_types]]
 id = "PidParam"
 display_name = "PID 参数"
@@ -2381,6 +2389,7 @@ fields = [
   { name = "Name", data_type = "string" },
   { name = "Mode", data_type = "int32" },
   { name = "Count", data_type = "int64" },
+  { name = "ModeSwitch", data_type = "enum", enum_type = "ProcessMode" },
 ]
 
 [[points]]
@@ -2390,7 +2399,7 @@ browse_name = "Pid"
 display_name = "PID"
 data_type = "structure"
 struct_type = "PidParam"
-initial_value = { Kp = 1.0, Ki = 0.1, Enabled = true, Name = "pid-1", Mode = 2, Count = 10000000000 }
+initial_value = { Kp = 1.0, Ki = 0.1, Enabled = true, Name = "pid-1", Mode = 2, Count = 10000000000, ModeSwitch = "Run" }
 access = "read_write"
 "#;
 
@@ -2410,7 +2419,7 @@ async fn structure_point_round_trips_via_json_and_extension_object() {
             .iter()
             .map(|f| f.name.as_str())
             .collect::<Vec<_>>(),
-        vec!["Kp", "Ki", "Enabled", "Name", "Mode", "Count"]
+        vec!["Kp", "Ki", "Enabled", "Name", "Mode", "Count", "ModeSwitch"]
     );
 
     let server = start_server_with(&store, STRUCTURE_POINTS_TOML);
@@ -2440,7 +2449,16 @@ async fn structure_point_round_trips_via_json_and_extension_object() {
             .iter()
             .map(|f| f.name.as_str())
             .collect::<Vec<_>>(),
-        vec!["Kp", "Ki", "Enabled", "Name", "Mode", "Count"]
+        vec!["Kp", "Ki", "Enabled", "Name", "Mode", "Count", "ModeSwitch"]
+    );
+    assert_eq!(
+        schema
+            .fields
+            .iter()
+            .find(|f| f.name == "ModeSwitch")
+            .map(|f| f.kind),
+        Some(crate::client::StructFieldKind::Enum),
+        "枚举字段应识别为 StructFieldKind::Enum"
     );
     assert_eq!(
         schema.encoding_id,
@@ -2458,6 +2476,7 @@ async fn structure_point_round_trips_via_json_and_extension_object() {
     assert_eq!(json["Name"], serde_json::json!("pid-1"));
     assert_eq!(json["Mode"], serde_json::json!(2));
     assert_eq!(json["Count"], serde_json::json!(10000000000i64));
+    assert_eq!(json["ModeSwitch"], serde_json::json!(1));
 
     // 带 schema 的读取与整值 JSON 写入。
     let text = crate::client::read_typed_value_with_schema(&client, &pid, Some(schema))
@@ -2468,10 +2487,16 @@ async fn structure_point_round_trips_via_json_and_extension_object() {
         serde_json::json!("pid-1")
     );
 
+    assert_eq!(
+        read_struct_field(&client, &pid, "ModeSwitch")
+            .await
+            .expect("读取枚举结构字段失败"),
+        "1"
+    );
     write_typed_value(
         &client,
         &pid,
-        r#"{"Kp":2.5,"Ki":0.2,"Enabled":false,"Name":"pid-2","Mode":7,"Count":-5}"#,
+        r#"{"Kp":2.5,"Ki":0.2,"Enabled":false,"Name":"pid-2","Mode":7,"Count":-5,"ModeSwitch":0}"#,
     )
     .await
     .expect("JSON 写入结构点位失败");
@@ -2495,13 +2520,18 @@ async fn structure_point_round_trips_via_json_and_extension_object() {
         structure.field("Count"),
         Some(&comm_core::StructureFieldValue::Int64(-5))
     );
+    assert_eq!(
+        structure.field("ModeSwitch"),
+        Some(&comm_core::StructureFieldValue::Int32(0))
+    );
 
     // 非法 JSON / 缺字段 / 未知字段 / 类型不符都应被客户端拒绝，值不变。
     for invalid in [
         "not-json",
         r#"{"Kp":1.0}"#,
-        r#"{"Kp":1.0,"Ki":0.1,"Enabled":true,"Name":"x","Mode":1,"Count":1,"Extra":1}"#,
-        r#"{"Kp":"bad","Ki":0.1,"Enabled":true,"Name":"x","Mode":1,"Count":1}"#,
+        r#"{"Kp":1.0,"Ki":0.1,"Enabled":true,"Name":"x","Mode":1,"Count":1,"ModeSwitch":1,"Extra":1}"#,
+        r#"{"Kp":"bad","Ki":0.1,"Enabled":true,"Name":"x","Mode":1,"Count":1,"ModeSwitch":1}"#,
+        r#"{"Kp":1.0,"Ki":0.1,"Enabled":true,"Name":"x","Mode":1,"Count":1,"ModeSwitch":"Run"}"#,
     ] {
         assert!(
             write_typed_value(&client, &pid, invalid).await.is_err(),
@@ -2512,6 +2542,29 @@ async fn structure_point_round_trips_via_json_and_extension_object() {
         store.get("Pid").expect("结构点位应仍在").value,
         updated,
         "被拒绝的写入不应改变值"
+    );
+
+    // 按字段写入枚举字段（数值）并校验非法输入。
+    let prepared = prepare_struct_field_write(&client, &pid, "ModeSwitch", "1")
+        .await
+        .expect("准备枚举字段写入失败");
+    write_prepared(&client, &prepared)
+        .await
+        .expect("写入枚举字段失败");
+    let PointValue::Structure(structure) = &store.get("Pid").expect("结构点位应仍在").value
+    else {
+        panic!("写入后仍应为 Structure");
+    };
+    assert_eq!(
+        structure.field("ModeSwitch"),
+        Some(&comm_core::StructureFieldValue::Int32(1))
+    );
+    let error = prepare_struct_field_write(&client, &pid, "ModeSwitch", "Run")
+        .await
+        .expect_err("枚举字段不接受变体名文本");
+    assert!(
+        format!("{error:#}").contains("枚举字段值必须是 Int32 枚举数值"),
+        "{error:#}"
     );
 
     // 结构点位 v1 不记录历史（未标记 Historizing）。
@@ -2905,7 +2958,7 @@ async fn structure_subscription_decodes_json_updates() {
             write_typed_value(
                 &client,
                 &pid,
-                r#"{"Kp":3.0,"Ki":0.3,"Enabled":true,"Name":"pid-3","Mode":1,"Count":3}"#,
+                r#"{"Kp":3.0,"Ki":0.3,"Enabled":true,"Name":"pid-3","Mode":1,"Count":3,"ModeSwitch":1}"#,
             )
             .await
             .expect("写入结构点位失败");

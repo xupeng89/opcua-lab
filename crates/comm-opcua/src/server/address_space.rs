@@ -169,6 +169,42 @@ impl TypeMemberResolver<'_> {
     }
 }
 
+/// 解析结构字段的标量类型与 UA DataType 节点：枚举字段指向配置内枚举节点。
+fn struct_field_ua_type(
+    ns: u16,
+    struct_type_id: &str,
+    field: &comm_config::StructTypeFieldConfig,
+    enum_nodes: &EnumNodeIndex,
+) -> Result<(open62541::StructureScalarKind, ua::NodeId)> {
+    let kind = StructureSpec::kind_for(field.data_type).with_context(|| {
+        format!(
+            "结构类型 {struct_type_id} 字段 {} 的类型不受支持",
+            field.name
+        )
+    })?;
+    if field.data_type != PointDataType::Enum {
+        return Ok((kind, point_ua_data_type(field.data_type)));
+    }
+    let enum_type = field.enum_type.as_deref().with_context(|| {
+        format!(
+            "结构类型 {struct_type_id} 字段 {} 设置 data_type = enum 但缺少 enum_type",
+            field.name
+        )
+    })?;
+    let Some((enum_ns, node_id, _)) = enum_nodes.get(enum_type) else {
+        anyhow::bail!(
+            "结构类型 {struct_type_id} 字段 {} 引用的枚举类型 {enum_type} 未在当前端点注册",
+            field.name
+        );
+    };
+    anyhow::ensure!(
+        *enum_ns == ns,
+        "结构类型 {struct_type_id} 字段 {} 与其枚举类型 {enum_type} 的 namespace 不一致",
+        field.name
+    );
+    Ok((kind, node_id.clone()))
+}
+
 fn layout_member_resolver(layout: &NodeLayout) -> TypeMemberResolver<'_> {
     TypeMemberResolver {
         enum_nodes: &layout.enum_nodes,
@@ -1202,13 +1238,8 @@ pub(crate) fn configure_server(
         let mut names = Vec::with_capacity(struct_type.fields.len());
         let mut kinds = Vec::with_capacity(struct_type.fields.len());
         for field in &struct_type.fields {
-            let kind = StructureSpec::kind_for(field.data_type).with_context(|| {
-                format!(
-                    "结构类型 {} 字段 {} 的类型不受支持",
-                    struct_type.id, field.name
-                )
-            })?;
-            let data_type_node = point_ua_data_type(field.data_type);
+            let (kind, data_type_node) =
+                struct_field_ua_type(ns, &struct_type.id, field, &enum_nodes)?;
             let description = field.description.as_deref().unwrap_or(&field.name);
             field_nodes.push(
                 ua::StructureField::new(&field.name, &data_type_node, description)
@@ -2852,13 +2883,8 @@ pub(crate) fn register_struct_node(
     let mut names = Vec::with_capacity(struct_type.fields.len());
     let mut kinds = Vec::with_capacity(struct_type.fields.len());
     for field in &struct_type.fields {
-        let kind = StructureSpec::kind_for(field.data_type).with_context(|| {
-            format!(
-                "结构类型 {} 字段 {} 的类型不受支持",
-                struct_type.id, field.name
-            )
-        })?;
-        let data_type_node = point_ua_data_type(field.data_type);
+        let (kind, data_type_node) =
+            struct_field_ua_type(ns, &struct_type.id, field, &layout.enum_nodes)?;
         let description = field.description.as_deref().unwrap_or(&field.name);
         field_nodes.push(
             ua::StructureField::new(&field.name, &data_type_node, description)
