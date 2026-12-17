@@ -164,9 +164,15 @@ pub struct VariableTypeConfig {
     #[serde(default)]
     pub is_abstract: bool,
     /// 该变量类型的 DataType；缺省 BaseDataType（`i=24`，不限类型）。
-    /// 仅支持标量/数组内置类型（boolean/int32/int64/double/string/*_array）。
+    /// 支持内置标量/数组、`enum`（需 `enum_type`）与 `structure`（需 `struct_type`）。
     #[serde(default)]
     pub data_type: Option<PointDataType>,
+    /// `data_type = "enum"` 时必填，指向配置内 `[[enums]]` 的 id。
+    #[serde(default)]
+    pub enum_type: Option<String>,
+    /// `data_type = "structure"` 时必填，指向配置内 `[[struct_types]]` 的 id。
+    #[serde(default)]
+    pub struct_type: Option<String>,
     /// 成员变量声明（Mandatory 实例声明模板）。
     #[serde(default)]
     pub members: Vec<TypeMemberConfig>,

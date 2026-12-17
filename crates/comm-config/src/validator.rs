@@ -993,13 +993,80 @@ pub fn validate_points(config: &PointsConfig) -> Result<()> {
                 &variable_type_ids,
             )?;
         }
-        if let Some(data_type) = variable_type.data_type
-            && matches!(data_type, PointDataType::Struct | PointDataType::Enum)
-        {
-            bail!(
-                "{}: VariableType 的 data_type 仅支持内置标量/数组类型",
-                variable_type.id
-            );
+        match variable_type.data_type {
+            Some(PointDataType::Struct) => {
+                bail!(
+                    "{}: VariableType 的 data_type 不支持 struct（请使用 structure）",
+                    variable_type.id
+                );
+            }
+            Some(PointDataType::Enum) => {
+                if variable_type.struct_type.is_some() {
+                    bail!(
+                        "{}: VariableType 只有 data_type = \"structure\" 才能配置 struct_type",
+                        variable_type.id
+                    );
+                }
+                let Some(enum_name) = variable_type.enum_type.as_deref() else {
+                    bail!(
+                        "{}: VariableType 设置 data_type = \"enum\" 时必须配置 enum_type",
+                        variable_type.id
+                    );
+                };
+                if enum_name.trim().is_empty() {
+                    bail!("{}: VariableType 的 enum_type 不能为空白", variable_type.id);
+                }
+                if !config.enums.iter().any(|item| item.id == enum_name) {
+                    bail!(
+                        "{}: VariableType 引用了不存在的枚举类型: {enum_name}",
+                        variable_type.id
+                    );
+                }
+            }
+            Some(PointDataType::Structure) => {
+                if variable_type.enum_type.is_some() {
+                    bail!(
+                        "{}: VariableType 只有 data_type = \"enum\" 才能配置 enum_type",
+                        variable_type.id
+                    );
+                }
+                let Some(struct_name) = variable_type.struct_type.as_deref() else {
+                    bail!(
+                        "{}: VariableType 设置 data_type = \"structure\" 时必须配置 struct_type",
+                        variable_type.id
+                    );
+                };
+                if struct_name.trim().is_empty() {
+                    bail!(
+                        "{}: VariableType 的 struct_type 不能为空白",
+                        variable_type.id
+                    );
+                }
+                if !config
+                    .struct_types
+                    .iter()
+                    .any(|item| item.id == struct_name)
+                {
+                    bail!(
+                        "{}: VariableType 引用了不存在的结构类型: {struct_name}",
+                        variable_type.id
+                    );
+                }
+            }
+            _ => {
+                if variable_type.enum_type.is_some() {
+                    bail!(
+                        "{}: VariableType 只有 data_type = \"enum\" 才能配置 enum_type",
+                        variable_type.id
+                    );
+                }
+                if variable_type.struct_type.is_some() {
+                    bail!(
+                        "{}: VariableType 只有 data_type = \"structure\" 才能配置 struct_type",
+                        variable_type.id
+                    );
+                }
+            }
         }
         validate_type_members(
             "VariableType",
@@ -1783,6 +1850,73 @@ fn validate_modbus_address(point: &PointConfig, modbus: &ModbusAddressConfig) ->
     Ok(())
 }
 
+/// 校验 VariableType 自身 `data_type` 引用枚举/结构类型时的端点 namespace 一致性与可见性。
+fn validate_variable_type_data_type_endpoint(
+    endpoint_id: &str,
+    variable_type: &crate::VariableTypeConfig,
+    own_ns: &str,
+    enum_ns: &std::collections::HashMap<&str, &str>,
+    struct_type_ns: &std::collections::HashMap<&str, &str>,
+    exposed: &HashSet<&str>,
+) -> Result<()> {
+    match variable_type.data_type {
+        Some(PointDataType::Enum) => {
+            let Some(enum_type) = variable_type.enum_type.as_deref() else {
+                bail!(
+                    "端点 {endpoint_id}: VariableType {} 设置 data_type = \"enum\" 但缺少 enum_type",
+                    variable_type.id
+                );
+            };
+            let Some(&enum_uri) = enum_ns.get(enum_type) else {
+                bail!(
+                    "端点 {endpoint_id}: VariableType {} 引用了不存在的枚举类型 {enum_type}",
+                    variable_type.id
+                );
+            };
+            if !exposed.contains(enum_uri) {
+                bail!(
+                    "端点 {endpoint_id}: VariableType {} 的枚举类型 {enum_type} 的 namespace {enum_uri} 未在该端点 namespace_uris 中暴露",
+                    variable_type.id
+                );
+            }
+            if own_ns != enum_uri {
+                bail!(
+                    "端点 {endpoint_id}: VariableType {} 的 namespace {own_ns} 与枚举类型 {enum_type} 的 namespace {enum_uri} 不一致",
+                    variable_type.id
+                );
+            }
+        }
+        Some(PointDataType::Structure) => {
+            let Some(struct_type) = variable_type.struct_type.as_deref() else {
+                bail!(
+                    "端点 {endpoint_id}: VariableType {} 设置 data_type = \"structure\" 但缺少 struct_type",
+                    variable_type.id
+                );
+            };
+            let Some(&struct_uri) = struct_type_ns.get(struct_type) else {
+                bail!(
+                    "端点 {endpoint_id}: VariableType {} 引用了不存在的结构类型 {struct_type}",
+                    variable_type.id
+                );
+            };
+            if !exposed.contains(struct_uri) {
+                bail!(
+                    "端点 {endpoint_id}: VariableType {} 的结构类型 {struct_type} 的 namespace {struct_uri} 未在该端点 namespace_uris 中暴露",
+                    variable_type.id
+                );
+            }
+            if own_ns != struct_uri {
+                bail!(
+                    "端点 {endpoint_id}: VariableType {} 的 namespace {own_ns} 与结构类型 {struct_type} 的 namespace {struct_uri} 不一致",
+                    variable_type.id
+                );
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// 校验类型成员引用枚举时的端点 namespace 一致性与可见性。
 #[allow(clippy::too_many_arguments)]
 fn validate_member_enum_endpoint(
@@ -2002,6 +2136,14 @@ pub fn validate_namespaces_for_endpoint(
             own,
             &item.members,
             &enum_ns,
+            &exposed,
+        )?;
+        validate_variable_type_data_type_endpoint(
+            endpoint_id,
+            item,
+            own,
+            &enum_ns,
+            &struct_type_ns,
             &exposed,
         )?;
     }
@@ -3532,6 +3674,119 @@ type_definition = "TemperatureType"
         let collision = TYPE_POINTS.replace("id = \"TemperatureType\"", "id = \"Process\"");
         let error = validate_points(&parse(&collision)).expect_err("类型 ID 与对象 ID 冲突应报错");
         assert!(error.to_string().contains("节点 ID 重复"), "{error}");
+    }
+
+    const VARIABLE_TYPE_CUSTOM_DATA_TOML: &str = r#"
+[[enums]]
+id = "Mode"
+display_name = "模式"
+variants = [
+  { name = "Idle", value = 0 },
+  { name = "Run", value = 1 },
+]
+
+[[struct_types]]
+id = "PidParam"
+display_name = "PID 参数"
+fields = [
+  { name = "Kp", data_type = "double" },
+]
+
+[[variable_types]]
+id = "ModeType"
+display_name = "模式类型"
+data_type = "enum"
+enum_type = "Mode"
+
+[[variable_types]]
+id = "ParamType"
+display_name = "参数类型"
+data_type = "structure"
+struct_type = "PidParam"
+"#;
+
+    #[test]
+    fn variable_type_data_type_supports_enum_and_structure() {
+        let config = parse(VARIABLE_TYPE_CUSTOM_DATA_TOML);
+        validate_points(&config).expect("VariableType 引用枚举/结构类型应通过校验");
+
+        let missing_enum = VARIABLE_TYPE_CUSTOM_DATA_TOML.replace("enum_type = \"Mode\"\n", "");
+        let error = validate_points(&parse(&missing_enum))
+            .expect_err("枚举 VariableType 缺 enum_type 应报错");
+        assert!(error.to_string().contains("必须配置 enum_type"), "{error}");
+
+        let unknown_enum = VARIABLE_TYPE_CUSTOM_DATA_TOML
+            .replace("enum_type = \"Mode\"", "enum_type = \"Missing\"");
+        let error = validate_points(&parse(&unknown_enum)).expect_err("未知 enum_type 应报错");
+        assert!(error.to_string().contains("不存在的枚举类型"), "{error}");
+
+        let missing_struct = VARIABLE_TYPE_CUSTOM_DATA_TOML.replace(
+            "data_type = \"structure\"\nstruct_type = \"PidParam\"",
+            "data_type = \"structure\"",
+        );
+        let error = validate_points(&parse(&missing_struct))
+            .expect_err("结构 VariableType 缺 struct_type 应报错");
+        assert!(
+            error.to_string().contains("必须配置 struct_type"),
+            "{error}"
+        );
+
+        let unknown_struct = VARIABLE_TYPE_CUSTOM_DATA_TOML
+            .replace("struct_type = \"PidParam\"", "struct_type = \"Missing\"");
+        let error = validate_points(&parse(&unknown_struct)).expect_err("未知 struct_type 应报错");
+        assert!(error.to_string().contains("不存在的结构类型"), "{error}");
+
+        let stray_enum = VARIABLE_TYPE_CUSTOM_DATA_TOML.replace(
+            "enum_type = \"Mode\"",
+            "enum_type = \"Mode\"\nstruct_type = \"PidParam\"",
+        );
+        let error =
+            validate_points(&parse(&stray_enum)).expect_err("enum VariableType 不应带 struct_type");
+        assert!(error.to_string().contains("struct_type"), "{error}");
+
+        let stray_struct = VARIABLE_TYPE_CUSTOM_DATA_TOML.replace(
+            "data_type = \"structure\"\nstruct_type = \"PidParam\"",
+            "data_type = \"structure\"\nenum_type = \"Mode\"\nstruct_type = \"PidParam\"",
+        );
+        let error = validate_points(&parse(&stray_struct))
+            .expect_err("structure VariableType 不应带 enum_type");
+        assert!(error.to_string().contains("enum_type"), "{error}");
+
+        let plain_enum_ref = VARIABLE_TYPE_CUSTOM_DATA_TOML.replace(
+            "display_name = \"参数类型\"\ndata_type = \"structure\"\nstruct_type = \"PidParam\"",
+            "display_name = \"参数类型\"\ndata_type = \"double\"\nenum_type = \"Mode\"",
+        );
+        let error = validate_points(&parse(&plain_enum_ref))
+            .expect_err("非 enum VariableType 不应带 enum_type");
+        assert!(error.to_string().contains("才能配置 enum_type"), "{error}");
+
+        let cross_enum = VARIABLE_TYPE_CUSTOM_DATA_TOML.replace(
+            "id = \"ModeType\"\ndisplay_name = \"模式类型\"",
+            "id = \"ModeType\"\nnamespace = \"urn:other\"\ndisplay_name = \"模式类型\"",
+        );
+        let config = parse(&cross_enum);
+        validate_points(&config).expect("points 校验不解析默认主命名空间");
+        let error = validate_namespaces_for_endpoint(
+            &config,
+            &["urn:dtsp:opcua:lab".to_string(), "urn:other".to_string()],
+            "opcua-main",
+        )
+        .expect_err("VariableType 与其枚举类型跨 namespace 应报错");
+        assert!(error.to_string().contains("枚举类型 Mode"), "{error}");
+
+        let cross_struct = VARIABLE_TYPE_CUSTOM_DATA_TOML.replace(
+            "id = \"ParamType\"\ndisplay_name = \"参数类型\"",
+            "id = \"ParamType\"\nnamespace = \"urn:other\"\ndisplay_name = \"参数类型\"",
+        );
+        let config = parse(&cross_struct);
+        validate_points(&config).expect("points 校验不解析默认主命名空间");
+        let error = validate_namespaces_for_endpoint(
+            &config,
+            &["urn:dtsp:opcua:lab".to_string(), "urn:other".to_string()],
+            "opcua-main",
+        )
+        .expect_err("VariableType 与其结构类型跨 namespace 应报错");
+        assert!(error.to_string().contains("结构类型 PidParam"), "{error}");
     }
 
     #[test]

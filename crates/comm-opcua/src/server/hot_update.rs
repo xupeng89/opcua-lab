@@ -645,7 +645,7 @@ pub(crate) fn classify_points_delta(
 }
 
 /// 自定义类型定义增量分类：支持增删、元数据更新与 ObjectType/VariableType 成员/父类型/属性变化；
-/// 未被引用的 VariableType 可更新 data_type；枚举变体、结构字段及 BrowseName/namespace 变化仍需整代重建。
+/// 未被引用的 VariableType 可更新 data_type（含枚举/结构类型引用）；枚举变体、结构字段及 BrowseName/namespace 变化仍需整代重建。
 /// 判断 VariableType 的父类型链是否包含目标类型。
 fn variable_type_chain_contains(
     types: &[VariableTypeConfig],
@@ -778,7 +778,9 @@ fn classify_custom_types(
         match current.variable_types.iter().find(|old| old.id == item.id) {
             None => delta.variable_types_added.push(item.clone()),
             Some(old) if old != item => {
-                if old.data_type != item.data_type
+                if (old.data_type != item.data_type
+                    || old.enum_type != item.enum_type
+                    || old.struct_type != item.struct_type)
                     && !variable_type_data_type_change_is_safe(current, next, &item.id)
                 {
                     bail!(

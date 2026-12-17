@@ -518,6 +518,12 @@ id = "UnusedVarType"
 display_name = "未引用变量类型"
 data_type = "double"
 
+[[variable_types]]
+id = "UnusedEnumType"
+display_name = "未引用枚举类型"
+data_type = "enum"
+enum_type = "ProcessMode"
+
 [[objects]]
 id = "Tank1"
 parent = "Process"
@@ -717,6 +723,14 @@ members = [
         "[[variable_types]]\nid = \"UnusedVarType\"\ndisplay_name = \"未引用变量类型\"\ndata_type = \"double\"",
         "[[variable_types]]\nid = \"UnusedVarType\"\ndisplay_name = \"未引用变量类型\"\ndata_type = \"int32\"\nis_abstract = true",
     );
+    let v3 = v3.replace(
+        "[[variable_types]]\nid = \"UnusedEnumType\"\ndisplay_name = \"未引用枚举类型\"\ndata_type = \"enum\"\nenum_type = \"ProcessMode\"",
+        "[[variable_types]]\nid = \"UnusedEnumType\"\ndisplay_name = \"未引用枚举类型\"\ndata_type = \"structure\"\nstruct_type = \"PidParam\"",
+    );
+    assert!(
+        v3.contains("struct_type = \"PidParam\""),
+        "v3 应将 UnusedEnumType 的 DataType 切换到结构类型"
+    );
     assert!(
         v3.contains("data_type = \"int32\""),
         "v3 应替换 UnusedVarType 的数据类型"
@@ -797,6 +811,17 @@ members = [
         "UnusedVarType ValueRank 应保持 -1"
     );
 
+    let unused_enum_type = ua::NodeId::string(ns, "UnusedEnumType");
+    let unused_enum_dt = client
+        .read_attribute(&unused_enum_type, ua::AttributeId::DATATYPE_T)
+        .await?;
+    assert_eq!(
+        unused_enum_dt
+            .value()
+            .and_then(|variant| variant.to_scalar::<ua::NodeId>()),
+        Some(ua::NodeId::string(ns, "PidParam")),
+        "UnusedEnumType DataType 应在线从枚举切换为结构类型节点"
+    );
     let unused_abstract = client
         .read_attribute(&unused_type, ua::AttributeId::ISABSTRACT_T)
         .await?;

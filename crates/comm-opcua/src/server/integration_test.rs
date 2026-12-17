@@ -1858,6 +1858,35 @@ display_name = "温度类型"
 super_type = "i=63"
 data_type = "double"
 
+[[enums]]
+id = "ProcessMode"
+display_name = "过程模式"
+variants = [
+  { name = "Idle", value = 0 },
+  { name = "Run", value = 1 },
+]
+
+[[struct_types]]
+id = "PidParam"
+display_name = "PID 参数"
+fields = [
+  { name = "Kp", data_type = "double" },
+]
+
+[[variable_types]]
+id = "ModeType"
+display_name = "模式类型"
+super_type = "i=63"
+data_type = "enum"
+enum_type = "ProcessMode"
+
+[[variable_types]]
+id = "PidParamType"
+display_name = "参数类型"
+super_type = "i=63"
+data_type = "structure"
+struct_type = "PidParam"
+
 [[points]]
 id = "Temperature"
 parent = "Process"
@@ -1867,6 +1896,17 @@ data_type = "double"
 initial_value = 25.0
 access = "read_only"
 type_definition = "TemperatureType"
+
+[[points]]
+id = "ModeValue"
+parent = "Process"
+browse_name = "ModeValue"
+display_name = "模式值"
+data_type = "enum"
+enum_type = "ProcessMode"
+initial_value = "Run"
+access = "read_only"
+type_definition = "ModeType"
 "#;
 
 /// 配置级 ObjectType / VariableType：创建 HasSubtype 子类型节点，并可被对象/点位引用。
@@ -1931,6 +1971,22 @@ async fn configured_type_definitions_are_registered_and_referenced() {
         Some(-1)
     );
 
+    // 自定义 VariableType 的 DataType 可指向配置内枚举或结构类型节点。
+    let mode_type = ua::NodeId::string(ns, "ModeType");
+    assert_eq!(
+        read_data_type(&client, &mode_type)
+            .await
+            .expect("读取 ModeType DataType 失败"),
+        ua::NodeId::string(ns, "ProcessMode")
+    );
+    let pid_param_type = ua::NodeId::string(ns, "PidParamType");
+    assert_eq!(
+        read_data_type(&client, &pid_param_type)
+            .await
+            .expect("读取 PidParamType DataType 失败"),
+        ua::NodeId::string(ns, "PidParam")
+    );
+
     // 对象与点位都引用到配置内的自定义类型。
     let type_of = async |node_id: ua::NodeId| {
         let browse = ua::BrowseDescription::default()
@@ -1949,8 +2005,23 @@ async fn configured_type_definitions_are_registered_and_referenced() {
         type_of(ua::NodeId::string(ns, "Temperature")).await,
         variable_type
     );
+    assert_eq!(
+        type_of(ua::NodeId::string(ns, "ModeValue")).await,
+        mode_type
+    );
 
     // 引用自定义 VariableType 的点位仍可正常读写。
+    let mode_value = client
+        .read_value(&ua::NodeId::string(ns, "ModeValue"))
+        .await
+        .expect("读取枚举点位值失败");
+    assert_eq!(
+        mode_value
+            .value()
+            .and_then(|variant| variant.to_scalar::<ua::Int32>())
+            .map(|value| value.value()),
+        Some(1)
+    );
     let temperature = ua::NodeId::string(ns, "Temperature");
     let value = client
         .read_value(&temperature)

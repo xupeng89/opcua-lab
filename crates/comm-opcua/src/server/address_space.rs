@@ -47,6 +47,7 @@ type EnumNodeIndex = HashMap<String, (u16, ua::NodeId, CustomDataType)>;
 struct TypeMemberResolver<'a> {
     enum_nodes: &'a EnumNodeIndex,
     enum_configs: &'a HashMap<String, EnumConfig>,
+    struct_types: &'a HashMap<String, (u16, ua::NodeId, StructureSpec)>,
 }
 
 impl TypeMemberResolver<'_> {
@@ -73,6 +74,62 @@ impl TypeMemberResolver<'_> {
             member.browse_name
         );
         Ok(node_id.clone())
+    }
+
+    /// VariableType 自身的 DataType：内置类型直接映射，枚举/结构类型查已注册节点。
+    fn variable_type_data_type(
+        &self,
+        ns: u16,
+        variable_type: &VariableTypeConfig,
+    ) -> Result<ua::NodeId> {
+        match variable_type.data_type {
+            None => Ok(ua::NodeId::ns0(UA_NS0ID_BASEDATATYPE)),
+            Some(PointDataType::Enum) => {
+                let enum_type = variable_type.enum_type.as_deref().with_context(|| {
+                    format!(
+                        "VariableType {} 设置 data_type = enum 但缺少 enum_type",
+                        variable_type.id
+                    )
+                })?;
+                let Some((enum_ns, node_id, _)) = self.enum_nodes.get(enum_type) else {
+                    anyhow::bail!(
+                        "VariableType {} 引用的枚举类型 {enum_type} 未在当前端点注册",
+                        variable_type.id
+                    );
+                };
+                anyhow::ensure!(
+                    *enum_ns == ns,
+                    "VariableType {} 与其枚举类型 {enum_type} 的 namespace 不一致",
+                    variable_type.id
+                );
+                Ok(node_id.clone())
+            }
+            Some(PointDataType::Structure) => {
+                let struct_type = variable_type.struct_type.as_deref().with_context(|| {
+                    format!(
+                        "VariableType {} 设置 data_type = structure 但缺少 struct_type",
+                        variable_type.id
+                    )
+                })?;
+                let Some((struct_ns, node_id, _)) = self.struct_types.get(struct_type) else {
+                    anyhow::bail!(
+                        "VariableType {} 引用的结构类型 {struct_type} 未在当前端点注册",
+                        variable_type.id
+                    );
+                };
+                anyhow::ensure!(
+                    *struct_ns == ns,
+                    "VariableType {} 与其结构类型 {struct_type} 的 namespace 不一致",
+                    variable_type.id
+                );
+                Ok(node_id.clone())
+            }
+            Some(PointDataType::Struct) => anyhow::bail!(
+                "VariableType {} 的 data_type 不支持 struct（请使用 structure）",
+                variable_type.id
+            ),
+            Some(data_type) => Ok(point_ua_data_type(data_type)),
+        }
     }
 
     /// 成员可选 initial_value 对应的 UA Variant；枚举按自定义枚举类型编码。
@@ -116,6 +173,7 @@ fn layout_member_resolver(layout: &NodeLayout) -> TypeMemberResolver<'_> {
     TypeMemberResolver {
         enum_nodes: &layout.enum_nodes,
         enum_configs: &layout.enum_configs,
+        struct_types: &layout.struct_types,
     }
 }
 
@@ -658,13 +716,12 @@ fn delete_node_tree(server: &Server, node_id: &ua::NodeId) -> Result<()> {
 
 /// 删除类型节点下的全部聚合子节点（HasProperty / HasComponent 成员声明）。
 fn variable_type_attributes(
+    ns: u16,
     variable_type: &VariableTypeConfig,
+    resolver: &TypeMemberResolver<'_>,
 ) -> Result<ua::VariableTypeAttributes> {
     let display_name = ua::LocalizedText::new("zh-CN", &variable_type.display_name)?;
-    let data_type = variable_type
-        .data_type
-        .map(point_ua_data_type)
-        .unwrap_or_else(|| ua::NodeId::ns0(UA_NS0ID_BASEDATATYPE));
+    let data_type = resolver.variable_type_data_type(ns, variable_type)?;
     let value_rank = variable_type
         .data_type
         .and_then(PointDataType::value_rank)
@@ -690,7 +747,7 @@ fn add_variable_type_node(
     variable_type: &VariableTypeConfig,
     resolver: &TypeMemberResolver<'_>,
 ) -> Result<()> {
-    let attributes = variable_type_attributes(variable_type)?;
+    let attributes = variable_type_attributes(ns, variable_type, resolver)?;
     let node_id = ua::NodeId::string(ns, &variable_type.id);
     server
         .add_node(
@@ -1192,6 +1249,7 @@ pub(crate) fn configure_server(
     let type_member_resolver = TypeMemberResolver {
         enum_nodes: &enum_nodes,
         enum_configs: &enum_configs,
+        struct_types: &struct_types,
     };
 
     // 配置级类型定义：ObjectType / VariableType 节点挂在各自 super_type 下（HasSubtype）。
@@ -3213,7 +3271,10 @@ pub(crate) fn update_variable_type_node(
     let Some((ns, node_id)) = layout.variable_types.get(&after.id).cloned() else {
         return Ok(());
     };
-    if before.data_type != after.data_type {
+    if before.data_type != after.data_type
+        || before.enum_type != after.enum_type
+        || before.struct_type != after.struct_type
+    {
         // open62541 拒绝直接修改 VariableType 的 DataType（且类型节点默认值按旧类型校验）。
         // 该类型已确认无子类型和仍存在的实例引用，删除后按新属性重建同 NodeId 的类型节点即可。
         let super_type =
