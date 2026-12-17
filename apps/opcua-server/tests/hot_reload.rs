@@ -100,6 +100,17 @@ fn spawn_server_capture(cwd: &Path) -> Result<(Child, mpsc::UnboundedReceiver<St
     Ok((child, rx))
 }
 
+async fn read_historizing(client: &open62541::AsyncClient, node: &ua::NodeId) -> Result<bool> {
+    let attr = client
+        .read_attribute(node, ua::AttributeId::HISTORIZING_T)
+        .await?;
+    Ok(attr
+        .value()
+        .and_then(|variant| variant.to_scalar::<ua::Boolean>())
+        .map(|value| value.value())
+        .unwrap_or(false))
+}
+
 async fn wait_for_line(
     logs: &mut mpsc::UnboundedReceiver<String>,
     tag: &str,
@@ -205,6 +216,118 @@ nodes = ["Valve"]
     assert!(find_view(&views, "ValveOnly").is_none());
     assert_eq!(read_typed_value(&client, &temperature).await?, "25.000");
 
+    let _ = server.kill();
+    let _ = server.wait();
+    Ok(())
+}
+
+/// `[history].enabled` 开关增量热重载：在线开启/关闭历史并刷新点位 Historizing，不重建。
+#[tokio::test]
+async fn history_enabled_toggle_hot_reloads_incrementally() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let disabled = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "DTSP Process"
+
+[[points]]
+id = "Temperature"
+parent = "Process"
+browse_name = "Temperature"
+display_name = "Temperature"
+data_type = "double"
+initial_value = 25.0
+access = "read_write"
+history = true
+
+[history]
+enabled = false
+capacity = 8
+"#;
+    let enabled = disabled.replace("enabled = false", "enabled = true");
+    let config = TempConfig::write(port, &common::server_toml(port), disabled)?;
+    let points_file = config.dir().join("config").join("points.toml");
+    let (mut server, mut logs) = spawn_server_capture(config.dir())?;
+
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, "urn:dtsp:opcua:lab").await?;
+    let temperature = ua::NodeId::string(ns, "Temperature");
+    assert!(
+        !read_historizing(&client, &temperature).await?,
+        "初始 [history].enabled = false 时不应标记 Historizing"
+    );
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .context("系统时间早于 epoch")?
+        .as_nanos() as i128;
+    let start = ua::DateTime::try_from_unix_timestamp_nanos(now - 60_000_000_000)
+        .context("构造 HistoryRead 起始时间失败")?;
+    let end = ua::DateTime::try_from_unix_timestamp_nanos(now + 60_000_000_000)
+        .context("构造 HistoryRead 结束时间失败")?;
+    {
+        let mut history_client = open62541::Client::new(&endpoint)?;
+        assert!(
+            read_raw_history(&mut history_client, &temperature, &start, &end, 0).is_err(),
+            "关闭历史时 HistoryRead 应返回错误"
+        );
+        history_client.disconnect();
+    }
+
+    // 关闭 → 开启：不重建 Server，Historizing 在线变为 true，后续写入可读回。
+    std::fs::write(&points_file, &enabled)?;
+    let applied = wait_for_line(
+        &mut logs,
+        "[ConfigReload]",
+        "点位配置已增量应用（+0 -0 ~0）",
+    )
+    .await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+    assert!(
+        read_historizing(&client, &temperature).await?,
+        "开启历史后 Historizing 应在线变为 true"
+    );
+    write_typed_value(&client, &temperature, "31").await?;
+    write_typed_value(&client, &temperature, "32").await?;
+    {
+        let mut history_client = open62541::Client::new(&endpoint)?;
+        let values = read_raw_history(&mut history_client, &temperature, &start, &end, 0)?;
+        let doubles: Vec<f64> = values
+            .iter()
+            .filter_map(|value| value.value())
+            .filter_map(|variant| variant.to_scalar::<ua::Double>())
+            .map(|value| value.value())
+            .collect();
+        assert!(
+            doubles.ends_with(&[31.0, 32.0]),
+            "在线开启历史后的写入应可读回: {doubles:?}"
+        );
+        history_client.disconnect();
+    }
+
+    // 开启 → 关闭：在线关闭后 Historizing 变为 false，HistoryRead 恢复不支持。
+    std::fs::write(&points_file, disabled)?;
+    let applied = wait_for_line(
+        &mut logs,
+        "[ConfigReload]",
+        "点位配置已增量应用（+0 -0 ~0）",
+    )
+    .await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+    assert!(
+        !read_historizing(&client, &temperature).await?,
+        "关闭历史后 Historizing 应在线变为 false"
+    );
+    {
+        let mut history_client = open62541::Client::new(&endpoint)?;
+        assert!(
+            read_raw_history(&mut history_client, &temperature, &start, &end, 0).is_err(),
+            "在线关闭历史后 HistoryRead 应返回错误"
+        );
+        history_client.disconnect();
+    }
+
+    let _ = client.disconnect().await;
     let _ = server.kill();
     let _ = server.wait();
     Ok(())

@@ -23,7 +23,7 @@ use std::{
 
 use super::address_space::{
     NodeLayout, register_object_node, register_point_node, remove_object_node, remove_point_node,
-    update_object_node, update_point_metadata,
+    update_all_historizing, update_object_node, update_point_metadata,
 };
 use super::address_space::{register_view_node, remove_view_node};
 use super::events::EventConfigSlot;
@@ -227,6 +227,9 @@ pub(crate) fn apply_points_delta(
             points_after.history.enabled,
             authorization,
         )?;
+    }
+    if points_before.history.enabled != points_after.history.enabled {
+        update_all_historizing(server, layout, points_after, points_after.history.enabled)?;
     }
     // 事件源对象集合变化时在线切换 EventNotifier（新增/删除对象节点的 notifier
     // 已由注册逻辑处理，这里对仍存在的对象补齐属性写入）。
@@ -476,10 +479,6 @@ pub(crate) fn classify_points_delta(
     }
     if current.event_types != next.event_types {
         bail!("自定义事件类型变更需整代重建");
-    }
-    if current.history.enabled != next.history.enabled {
-        // 关闭→开启需要在 Server 上安装历史数据库回调；开启→关闭要卸载回调，均需整代重建。
-        bail!("[history] enabled 开关变更需整代重建");
     }
 
     for point in &next.points {
@@ -736,7 +735,8 @@ access = "read_only""#,
         let delta = classify_points_delta(&current, &history).expect("history 容量变化应可增量");
         assert!(delta.is_empty());
         let history_toggle = parse(&format!("{BASE}\n[history]\nenabled = false\n"));
-        assert!(err(&current, &history_toggle).contains("enabled"));
+        classify_points_delta(&current, &history_toggle)
+            .expect("history enabled 开关应走增量热更新");
     }
 
     #[test]

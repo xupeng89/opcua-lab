@@ -2127,9 +2127,6 @@ fn update_type_from_code(code: u8) -> HistoryUpdateType {
 /// 把历史数据库挂到 Server 配置上。`store` 槽同时由 `ServerRuntime` 持有，保证回调上下文
 /// 在 Server 生命周期内有效；槽里的当前 store 在热重载后可替换。
 pub(crate) fn install(server: &Server, store: &HistorySlot, require_auth: bool) {
-    if !current_store(store).enabled() {
-        return;
-    }
     let context = Arc::new(HistoryContext {
         store: Arc::clone(store),
         require_auth,
@@ -2152,6 +2149,23 @@ pub(crate) fn install(server: &Server, store: &HistorySlot, require_auth: bool) 
     unsafe {
         server.set_history_database(database);
     }
+}
+
+/// 历史被配置关闭时拒绝所有历史读写回调，保持“关闭即不支持历史”的外部语义。
+unsafe fn reject_read_when_disabled(
+    response: *mut UA_HistoryReadResponse,
+    nodes_to_read_size: usize,
+    store: &HistoryStore,
+) -> bool {
+    if store.enabled() {
+        return false;
+    }
+    for index in 0..nodes_to_read_size {
+        // SAFETY: 结果数组由 open62541 按 `nodes_to_read_size` 分配。
+        let result = unsafe { &mut *(*response).results.add(index) };
+        result.statusCode = open62541_sys::UA_STATUSCODE_BADHISTORYOPERATIONUNSUPPORTED;
+    }
+    true
 }
 
 unsafe extern "C" fn clear(database: *mut UA_HistoryDatabase) {
@@ -2195,6 +2209,9 @@ unsafe extern "C" fn read_raw(
     // SAFETY: 参数由 open62541 在调用期间保证有效；上下文由 `install()` 持有。
     let context = unsafe { &*context.cast::<HistoryContext>() };
     let store = current_store(&context.store);
+    if unsafe { reject_read_when_disabled(response, nodes_to_read_size, store.as_ref()) } {
+        return;
+    }
     let details = unsafe { &*details };
     // OPC UA 用 0 表示未指定时间边界。
     let start_ns = if details.startTime == 0 {
@@ -2298,6 +2315,9 @@ unsafe extern "C" fn read_modified(
     // SAFETY: 参数由 open62541 在调用期间保证有效；上下文由 `install()` 持有。
     let context = unsafe { &*context.cast::<HistoryContext>() };
     let store = current_store(&context.store);
+    if unsafe { reject_read_when_disabled(response, nodes_to_read_size, store.as_ref()) } {
+        return;
+    }
     let details = unsafe { &*details };
     let start_ns = if details.startTime == 0 {
         i128::MIN
@@ -2473,6 +2493,10 @@ unsafe extern "C" fn update_data(
     let store = current_store(&context.store);
     let details = unsafe { &*details };
     let result = unsafe { &mut *result };
+    if !store.enabled() {
+        result.statusCode = open62541_sys::UA_STATUSCODE_BADHISTORYOPERATIONUNSUPPORTED;
+        return;
+    }
 
     if context.require_auth
         && !Authorization::history_update_allowed(
@@ -2564,6 +2588,10 @@ unsafe extern "C" fn delete_raw_modified(
     let store = current_store(&context.store);
     let details = unsafe { &*details };
     let result = unsafe { &mut *result };
+    if !store.enabled() {
+        result.statusCode = open62541_sys::UA_STATUSCODE_BADHISTORYOPERATIONUNSUPPORTED;
+        return;
+    }
 
     if context.require_auth
         && !Authorization::history_update_allowed(
@@ -2616,6 +2644,10 @@ unsafe extern "C" fn delete_event(
     let store = current_store(&context.store);
     let details = unsafe { &*details };
     let result = unsafe { &mut *result };
+    if !store.enabled() {
+        result.statusCode = open62541_sys::UA_STATUSCODE_BADHISTORYOPERATIONUNSUPPORTED;
+        return;
+    }
 
     if context.require_auth
         && !Authorization::history_update_allowed(
@@ -2787,6 +2819,9 @@ unsafe extern "C" fn read_event(
     // SAFETY: 参数由 open62541 在调用期间保证有效；上下文由 `install()` 持有。
     let context = unsafe { &*context.cast::<HistoryContext>() };
     let store = current_store(&context.store);
+    if unsafe { reject_read_when_disabled(response, nodes_to_read_size, store.as_ref()) } {
+        return;
+    }
     let details = unsafe { &*details };
     let start_ns = if details.startTime == 0 {
         i128::MIN
@@ -3185,6 +3220,9 @@ unsafe extern "C" fn read_processed(
     // SAFETY: 参数由 open62541 在调用期间保证有效；上下文由 `install()` 持有。
     let context = unsafe { &*context.cast::<HistoryContext>() };
     let store = current_store(&context.store);
+    if unsafe { reject_read_when_disabled(response, nodes_to_read_size, store.as_ref()) } {
+        return;
+    }
     let details = unsafe { &*details };
     let start_ns = if details.startTime == 0 {
         i128::MIN
@@ -3369,6 +3407,9 @@ unsafe extern "C" fn read_at_time(
     // SAFETY: 参数由 open62541 在调用期间保证有效；上下文由 `install()` 持有。
     let context = unsafe { &*context.cast::<HistoryContext>() };
     let store = current_store(&context.store);
+    if unsafe { reject_read_when_disabled(response, nodes_to_read_size, store.as_ref()) } {
+        return;
+    }
 
     for index in 0..nodes_to_read_size {
         // SAFETY: 两个数组都由 open62541 按 `nodes_to_read_size` 分配。

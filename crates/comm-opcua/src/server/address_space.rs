@@ -498,9 +498,8 @@ pub(crate) fn configure_server(
     let security = SecuritySettings::from_config(opcua)?;
     let authorization = Authorization::from_config(&security, points)?.map(Arc::new);
     let (server, runner) = build_server(endpoint, &security, authorization.as_deref())?;
-    if current_store(history).enabled() {
-        history::install(&server, history, authorization.is_some());
-    }
+    // 始终安装历史回调：关闭时回调返回不支持，开启/关闭可在热重载中在线切换。
+    history::install(&server, history, authorization.is_some());
 
     // 注册全部声明命名空间；首项是主命名空间，诊断节点固定挂主 ns。
     let ns_list: Vec<u16> = opcua
@@ -1768,6 +1767,35 @@ pub(crate) fn remove_point_node(
         .with_context(|| format!("删除点位 {} 的节点失败", point.id))?;
     if let Some(authorization) = authorization {
         authorization.unregister_point(&node_id);
+    }
+    Ok(())
+}
+
+/// 全局 `[history].enabled` 切换时，批量刷新所有已注册点位节点的 `Historizing` 属性。
+pub(crate) fn update_all_historizing(
+    server: &Server,
+    layout: &NodeLayout,
+    points: &PointsConfig,
+    history_enabled: bool,
+) -> Result<()> {
+    for point in &points.points {
+        if !point_node_registered(layout, points, point) {
+            continue;
+        }
+        let Some(ns) = resolve_node_namespace(
+            point.namespace.as_deref(),
+            &layout.primary,
+            &layout.namespace_uris,
+            &layout.ns_list,
+        ) else {
+            continue;
+        };
+        let node_id = ua::NodeId::string(ns, &point.id);
+        let historizing =
+            history_enabled && point.history && point.data_type != PointDataType::Structure;
+        server
+            .write_historizing(&node_id, historizing)
+            .with_context(|| format!("更新点位 {} 的 Historizing 失败", point.id))?;
     }
     Ok(())
 }

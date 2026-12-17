@@ -40,7 +40,7 @@
   - 所有 Server 实例共享同一个 `HistoryStore`；
   - 启动时按 `PointsConfig.history` 构造存储。
 - `crates/comm-opcua/src/server/address_space.rs`
-  - History 开启时创建变量节点后写 `Historizing = true`；关闭时不注册历史数据库。
+  - History 开启时创建变量节点后写 `Historizing = true`；关闭时仍安装历史回调但返回不支持，且不写 `Historizing`，因此可在热重载中在线开关。
 - `crates/comm-opcua/src/client/history.rs`
   - `read_raw_history()`：调用 `UA_Client_HistoryRead_raw`，回调内深拷贝 `UA_DataValue`；
   - `read_processed_average_history()`：手工构造 `UA_ReadProcessedDetails` + `UA_HistoryReadRequest`，请求 Average 聚合；
@@ -110,7 +110,7 @@ capacity = 1024
 # sqlite_path = "data/history.sqlite3"
 ```
 
-- `enabled` 缺省 `true`，保持旧配置行为；关闭后不注册历史数据库，也不写 `Historizing`。
+- `enabled` 缺省 `true`，保持旧配置行为；关闭后历史回调返回 `BadHistoryOperationUnsupported`，也不写 `Historizing`；支持在线切换。
 - `capacity` 缺省 1024，校验范围 `1..=1_000_000`；样本按点位、事件按事件源分别计数，总内存上限约为 `capacity × 点位数`（样本）与 `capacity × 事件源数`（事件）。
 - `retention_secs` 省略表示不按时间淘汰；设置后不能为 0。
 - `sample_interval_ms` 是全局最小采样间隔；省略表示记录每次更新，设置后不能为 0。点位可用同名 `sample_interval_ms` 覆盖全局值。
