@@ -221,6 +221,216 @@ nodes = ["Valve"]
     Ok(())
 }
 
+/// 自定义类型定义（枚举/结构/ObjectType/VariableType）增量增删与元数据更新。
+#[tokio::test]
+async fn custom_type_definitions_hot_reload_incrementally() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let v1 = format!(
+        r#"{POINTS_INITIAL}
+
+[[enums]]
+id = "ProcessMode"
+display_name = "过程模式"
+variants = [
+  {{ name = "Idle", value = 0 }},
+  {{ name = "Running", value = 1 }},
+]
+
+[[struct_types]]
+id = "PidParam"
+display_name = "PID 参数"
+fields = [
+  {{ name = "Kp", data_type = "double" }},
+]
+
+[[object_types]]
+id = "TankType"
+display_name = "储罐类型"
+
+[[variable_types]]
+id = "TemperatureType"
+display_name = "温度类型"
+data_type = "double"
+
+[[objects]]
+id = "Tank1"
+parent = "Process"
+browse_name = "Tank1"
+display_name = "1 号罐"
+type_definition = "TankType"
+
+[[points]]
+id = "Mode"
+parent = "Process"
+browse_name = "Mode"
+display_name = "模式"
+data_type = "enum"
+enum_type = "ProcessMode"
+initial_value = "Running"
+access = "read_write"
+
+[[points]]
+id = "Pid"
+parent = "Process"
+browse_name = "Pid"
+display_name = "PID"
+data_type = "structure"
+struct_type = "PidParam"
+initial_value = {{ Kp = 1.0 }}
+access = "read_only"
+
+[[points]]
+id = "TypedTemp"
+parent = "Process"
+browse_name = "TypedTemp"
+display_name = "类型化温度"
+data_type = "double"
+initial_value = 27.0
+access = "read_only"
+type_definition = "TemperatureType"
+"#
+    );
+    let v2 = v1
+        .replace(
+            "display_name = \"过程模式\"",
+            "display_name = \"过程模式 v2\"",
+        )
+        .replace(
+            "display_name = \"PID 参数\"",
+            "display_name = \"PID 参数 v2\"",
+        )
+        .replace(
+            "display_name = \"储罐类型\"",
+            "display_name = \"储罐类型 v2\"",
+        )
+        .replace(
+            "display_name = \"温度类型\"",
+            "display_name = \"温度类型 v2\"",
+        );
+    let config = TempConfig::write(port, &common::server_toml(port), POINTS_INITIAL)?;
+    let points_file = config.dir().join("config").join("points.toml");
+    let (mut server, mut logs) = spawn_server_capture(config.dir())?;
+
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, "urn:dtsp:opcua:lab").await?;
+
+    // 在线新增四类自定义类型，并在同一次重载中新增引用它们的对象与点位。
+    std::fs::write(&points_file, &v1)?;
+    let applied = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+    assert_eq!(
+        read_display_text(&client, &ua::NodeId::string(ns, "ProcessMode")).await?,
+        Some("过程模式".to_owned())
+    );
+    assert_eq!(
+        read_display_text(&client, &ua::NodeId::string(ns, "PidParam")).await?,
+        Some("PID 参数".to_owned())
+    );
+    assert_eq!(
+        read_display_text(&client, &ua::NodeId::string(ns, "TankType")).await?,
+        Some("储罐类型".to_owned())
+    );
+    assert_eq!(
+        read_display_text(&client, &ua::NodeId::string(ns, "TemperatureType")).await?,
+        Some("温度类型".to_owned())
+    );
+    let mode = ua::NodeId::string(ns, "Mode");
+    let mode_value = client.read_value(&mode).await?;
+    assert_eq!(
+        mode_value
+            .value()
+            .and_then(|variant| variant.to_scalar::<ua::Int32>())
+            .map(|value| value.value()),
+        Some(1),
+        "新增枚举点位应使用新枚举初始值"
+    );
+    let mode_dt = client
+        .read_attribute(&mode, ua::AttributeId::DATATYPE_T)
+        .await?;
+    assert_eq!(
+        mode_dt
+            .value()
+            .and_then(|variant| variant.to_scalar::<ua::NodeId>()),
+        Some(ua::NodeId::string(ns, "ProcessMode"))
+    );
+    let pid = ua::NodeId::string(ns, "Pid");
+    let pid_value = client.read_value(&pid).await?;
+    assert!(
+        pid_value.status().is_none_or(|status| status.is_good()),
+        "新增结构点位应可读: {:?}",
+        pid_value.status()
+    );
+    let pid_dt = client
+        .read_attribute(&pid, ua::AttributeId::DATATYPE_T)
+        .await?;
+    assert_eq!(
+        pid_dt
+            .value()
+            .and_then(|variant| variant.to_scalar::<ua::NodeId>()),
+        Some(ua::NodeId::string(ns, "PidParam"))
+    );
+
+    // 仅修改显示名/描述走元数据在线更新。
+    std::fs::write(&points_file, &v2)?;
+    let applied = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+    assert_eq!(
+        read_display_text(&client, &ua::NodeId::string(ns, "ProcessMode")).await?,
+        Some("过程模式 v2".to_owned())
+    );
+    assert_eq!(
+        read_display_text(&client, &ua::NodeId::string(ns, "PidParam")).await?,
+        Some("PID 参数 v2".to_owned())
+    );
+    assert_eq!(
+        read_display_text(&client, &ua::NodeId::string(ns, "TankType")).await?,
+        Some("储罐类型 v2".to_owned())
+    );
+    assert_eq!(
+        read_display_text(&client, &ua::NodeId::string(ns, "TemperatureType")).await?,
+        Some("温度类型 v2".to_owned())
+    );
+
+    // 删除引用后在线删除四类类型节点。
+    std::fs::write(&points_file, POINTS_INITIAL)?;
+    let applied = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+    for node in [
+        ua::NodeId::string(ns, "ProcessMode"),
+        ua::NodeId::string(ns, "PidParam"),
+        ua::NodeId::string(ns, "TankType"),
+        ua::NodeId::string(ns, "TemperatureType"),
+    ] {
+        let attr = client
+            .read_attribute(&node, ua::AttributeId::DISPLAYNAME_T)
+            .await?;
+        assert!(
+            attr.status().is_some_and(|status| !status.is_good()),
+            "删除自定义类型后节点应不存在: {node:?} status={:?}",
+            attr.status()
+        );
+    }
+
+    let _ = client.disconnect().await;
+    let _ = server.kill();
+    let _ = server.wait();
+    Ok(())
+}
+
+async fn read_display_text(
+    client: &open62541::AsyncClient,
+    node_id: &ua::NodeId,
+) -> Result<Option<String>> {
+    let attr = client
+        .read_attribute(node_id, ua::AttributeId::DISPLAYNAME_T)
+        .await?;
+    Ok(attr
+        .value()
+        .and_then(|variant| variant.to_scalar::<ua::LocalizedText>())
+        .and_then(|value| value.text().as_str().map(str::to_owned)))
+}
+
 /// 自定义 EventType 增量热重载：在线新增/改字段/删除类型，规则与订阅不重建。
 #[tokio::test]
 async fn custom_event_type_hot_reloads_incrementally() -> Result<()> {

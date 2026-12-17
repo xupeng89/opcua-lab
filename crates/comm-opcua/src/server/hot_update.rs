@@ -1,15 +1,15 @@
 //! 点位配置的增量热更新：变更分类 + 在线应用（点位/对象增删、元数据更新与 Methods、Views 增删改）。
 //!
-//! 只处理能在运行中安全应用的变更；已有对象的 BrowseName/namespace/成员类型定义
-//! 变更、独立类型定义、`[history].enabled` 开关与已有点位的不兼容字段变化都会
-//! 返回 `NotApplicable`，由调用方回退到整代重建。
+//! 只处理能在运行中安全应用的变更；已有对象/点位/类型的 BrowseName/namespace 变更、
+//! 自定义类型的结构（枚举变体、结构字段、类型成员/父类型）变更与已有点位的不兼容字段
+//! 变化都会返回 `NotApplicable`，由调用方回退到整代重建。
 
 use crate::authorization::Authorization;
 use crate::data_source::WriteStats;
 use anyhow::{Context, Result, bail};
 use comm_config::{
-    EventTypeConfig, MethodConfig, ObjectConfig, PointConfig, PointsConfig, ViewConfig,
-    load_points, validate_points,
+    EnumConfig, EventTypeConfig, MethodConfig, ObjectConfig, ObjectTypeConfig, PointConfig,
+    PointsConfig, StructTypeConfig, VariableTypeConfig, ViewConfig, load_points, validate_points,
 };
 use comm_core::{PointStore, WriteBackQueue};
 use open62541::{Server, ua};
@@ -23,9 +23,11 @@ use std::{
 };
 
 use super::address_space::{
-    NodeLayout, register_event_type_node, register_object_node, register_point_node,
-    remove_event_type_node, remove_object_node, remove_point_node, update_all_historizing,
-    update_event_type_node, update_object_node, update_point_metadata,
+    NodeLayout, register_enum_node, register_event_type_node, register_object_node,
+    register_object_types, register_point_node, register_struct_node, register_variable_types,
+    remove_enum_node, remove_event_type_node, remove_object_node, remove_object_type_node,
+    remove_point_node, remove_struct_node, remove_variable_type_node, update_all_historizing,
+    update_event_type_node, update_object_node, update_point_metadata, update_type_metadata,
 };
 use super::address_space::{register_view_node, remove_view_node};
 use super::events::EventConfigSlot;
@@ -62,6 +64,19 @@ pub(crate) struct PointsDelta {
     pub event_types_added: Vec<EventTypeConfig>,
     /// 需要在线更新显示名/描述/字段的自定义 EventType（新配置）。
     pub event_types_updated: Vec<EventTypeConfig>,
+    /// 新增/删除/仅元数据更新的自定义枚举、结构、ObjectType、VariableType。
+    pub enums_removed: Vec<EnumConfig>,
+    pub enums_added: Vec<EnumConfig>,
+    pub enums_updated: Vec<EnumConfig>,
+    pub structs_removed: Vec<StructTypeConfig>,
+    pub structs_added: Vec<StructTypeConfig>,
+    pub structs_updated: Vec<StructTypeConfig>,
+    pub object_types_removed: Vec<ObjectTypeConfig>,
+    pub object_types_added: Vec<ObjectTypeConfig>,
+    pub object_types_updated: Vec<ObjectTypeConfig>,
+    pub variable_types_removed: Vec<VariableTypeConfig>,
+    pub variable_types_added: Vec<VariableTypeConfig>,
+    pub variable_types_updated: Vec<VariableTypeConfig>,
 }
 
 impl PointsDelta {
@@ -81,6 +96,18 @@ impl PointsDelta {
             && self.event_types_removed.is_empty()
             && self.event_types_added.is_empty()
             && self.event_types_updated.is_empty()
+            && self.enums_removed.is_empty()
+            && self.enums_added.is_empty()
+            && self.enums_updated.is_empty()
+            && self.structs_removed.is_empty()
+            && self.structs_added.is_empty()
+            && self.structs_updated.is_empty()
+            && self.object_types_removed.is_empty()
+            && self.object_types_added.is_empty()
+            && self.object_types_updated.is_empty()
+            && self.variable_types_removed.is_empty()
+            && self.variable_types_added.is_empty()
+            && self.variable_types_updated.is_empty()
     }
 }
 
@@ -161,6 +188,88 @@ pub(crate) fn apply_points_delta(
     for object in removed_objects {
         remove_object_node(server, layout, &object.id)?;
     }
+    // 自定义类型先于对象/点位注册：新增类型可在同一次重载中被新节点引用。
+    for enum_config in &delta.enums_added {
+        register_enum_node(server, layout, enum_config)?;
+    }
+    for struct_type in &delta.structs_added {
+        register_struct_node(server, layout, struct_type)?;
+    }
+    register_object_types(server, layout, points_after, &delta.object_types_added)?;
+    register_variable_types(server, layout, points_after, &delta.variable_types_added)?;
+    for item in &delta.enums_updated {
+        let Some(before) = points_before.enums.iter().find(|old| old.id == item.id) else {
+            continue;
+        };
+        let Some((_, node_id, _)) = layout.enum_nodes.get(&item.id) else {
+            continue;
+        };
+        update_type_metadata(
+            server,
+            node_id,
+            &item.id,
+            (&before.display_name, before.description.as_deref()),
+            (&item.display_name, item.description.as_deref()),
+        )?;
+    }
+    for item in &delta.structs_updated {
+        let Some(before) = points_before
+            .struct_types
+            .iter()
+            .find(|old| old.id == item.id)
+        else {
+            continue;
+        };
+        let Some((_, node_id, _)) = layout.struct_types.get(&item.id) else {
+            continue;
+        };
+        update_type_metadata(
+            server,
+            node_id,
+            &item.id,
+            (&before.display_name, before.description.as_deref()),
+            (&item.display_name, item.description.as_deref()),
+        )?;
+    }
+    for item in &delta.object_types_updated {
+        let Some(before) = points_before
+            .object_types
+            .iter()
+            .find(|old| old.id == item.id)
+        else {
+            continue;
+        };
+        let Some((_, node_id)) = layout.object_types.get(&item.id) else {
+            continue;
+        };
+        update_type_metadata(
+            server,
+            node_id,
+            &item.id,
+            (&before.display_name, before.description.as_deref()),
+            (&item.display_name, item.description.as_deref()),
+        )?;
+    }
+    for item in &delta.variable_types_updated {
+        let Some(before) = points_before
+            .variable_types
+            .iter()
+            .find(|old| old.id == item.id)
+        else {
+            continue;
+        };
+        let Some((_, node_id)) = layout.variable_types.get(&item.id) else {
+            continue;
+        };
+        update_type_metadata(
+            server,
+            node_id,
+            &item.id,
+            (&before.display_name, before.description.as_deref()),
+            (&item.display_name, item.description.as_deref()),
+        )?;
+    }
+
     // 新增对象按父子依赖分层注册（父对象可能也在本次新增集合中）。
     let mut pending: Vec<&ObjectConfig> = delta.objects_added.iter().collect();
     while !pending.is_empty() {
@@ -241,6 +350,18 @@ pub(crate) fn apply_points_delta(
             points_after.history.enabled,
             authorization,
         )?;
+    }
+    for item in &delta.enums_removed {
+        remove_enum_node(server, layout, &item.id)?;
+    }
+    for item in &delta.structs_removed {
+        remove_struct_node(server, layout, &item.id)?;
+    }
+    for item in &delta.object_types_removed {
+        remove_object_type_node(server, layout, &item.id)?;
+    }
+    for item in &delta.variable_types_removed {
+        remove_variable_type_node(server, layout, &item.id)?;
     }
     if points_before.history.enabled != points_after.history.enabled {
         update_all_historizing(server, layout, points_after, points_after.history.enabled)?;
@@ -537,13 +658,7 @@ pub(crate) fn classify_points_delta(
             delta.event_types_removed.push(event_type.clone());
         }
     }
-    if current.enums != next.enums
-        || current.struct_types != next.struct_types
-        || current.object_types != next.object_types
-        || current.variable_types != next.variable_types
-    {
-        bail!("枚举/结构/类型定义变更需整代重建");
-    }
+    classify_custom_types(current, next, &mut delta)?;
 
     for point in &next.points {
         let Some(old) = current.points.iter().find(|item| item.id == point.id) else {
@@ -608,6 +723,117 @@ pub(crate) fn classify_points_delta(
 }
 
 /// 已有点位是否允许在运行中修改（只允许元数据类字段）。
+/// 自定义类型定义增量分类：支持新增、删除与仅显示名/描述更新；结构/变体/父类型变化回退。
+fn classify_custom_types(
+    current: &PointsConfig,
+    next: &PointsConfig,
+    delta: &mut PointsDelta,
+) -> Result<()> {
+    for item in &next.enums {
+        match current.enums.iter().find(|old| old.id == item.id) {
+            None => delta.enums_added.push(item.clone()),
+            Some(old) if old != item => {
+                if old.variants != item.variants {
+                    bail!("枚举 {} 的变体变更需整代重建", item.id);
+                }
+                if old.browse_name() != item.browse_name() || old.namespace != item.namespace {
+                    bail!("枚举 {} 的 BrowseName/namespace 变更需整代重建", item.id);
+                }
+                delta.enums_updated.push(item.clone());
+            }
+            Some(_) => {}
+        }
+    }
+    for old in &current.enums {
+        if !next.enums.iter().any(|item| item.id == old.id) {
+            delta.enums_removed.push(old.clone());
+        }
+    }
+    for item in &next.struct_types {
+        match current.struct_types.iter().find(|old| old.id == item.id) {
+            None => delta.structs_added.push(item.clone()),
+            Some(old) if old != item => {
+                if old.fields != item.fields || old.super_type != item.super_type {
+                    bail!("结构类型 {} 的字段/父类型变更需整代重建", item.id);
+                }
+                if old.browse_name() != item.browse_name() || old.namespace != item.namespace {
+                    bail!(
+                        "结构类型 {} 的 BrowseName/namespace 变更需整代重建",
+                        item.id
+                    );
+                }
+                delta.structs_updated.push(item.clone());
+            }
+            Some(_) => {}
+        }
+    }
+    for old in &current.struct_types {
+        if !next.struct_types.iter().any(|item| item.id == old.id) {
+            delta.structs_removed.push(old.clone());
+        }
+    }
+    for item in &next.object_types {
+        match current.object_types.iter().find(|old| old.id == item.id) {
+            None => delta.object_types_added.push(item.clone()),
+            Some(old) if old != item => {
+                if old.members != item.members
+                    || old.super_type != item.super_type
+                    || old.is_abstract != item.is_abstract
+                {
+                    bail!(
+                        "ObjectType {} 的成员/父类型/abstract 变更需整代重建",
+                        item.id
+                    );
+                }
+                if old.browse_name() != item.browse_name() || old.namespace != item.namespace {
+                    bail!(
+                        "ObjectType {} 的 BrowseName/namespace 变更需整代重建",
+                        item.id
+                    );
+                }
+                delta.object_types_updated.push(item.clone());
+            }
+            Some(_) => {}
+        }
+    }
+    for old in &current.object_types {
+        if !next.object_types.iter().any(|item| item.id == old.id) {
+            delta.object_types_removed.push(old.clone());
+        }
+    }
+    for item in &next.variable_types {
+        match current.variable_types.iter().find(|old| old.id == item.id) {
+            None => delta.variable_types_added.push(item.clone()),
+            Some(old) if old != item => {
+                if old.members != item.members
+                    || old.super_type != item.super_type
+                    || old.is_abstract != item.is_abstract
+                    || old.data_type != item.data_type
+                {
+                    bail!(
+                        "VariableType {} 的成员/父类型/abstract/数据类型变更需整代重建",
+                        item.id
+                    );
+                }
+                if old.browse_name() != item.browse_name() || old.namespace != item.namespace {
+                    bail!(
+                        "VariableType {} 的 BrowseName/namespace 变更需整代重建",
+                        item.id
+                    );
+                }
+                delta.variable_types_updated.push(item.clone());
+            }
+            Some(_) => {}
+        }
+    }
+    for old in &current.variable_types {
+        if !next.variable_types.iter().any(|item| item.id == old.id) {
+            delta.variable_types_removed.push(old.clone());
+        }
+    }
+    Ok(())
+}
+
 fn ensure_compatible_point(old: &PointConfig, next: &PointConfig) -> Result<()> {
     if old.data_type != next.data_type {
         bail!("点位 {} 数据类型变化需要重启进程", next.id);
@@ -788,7 +1014,7 @@ access = "read_only""#,
             r#"variants = [ { name = "Idle", value = 0 }, { name = "Run", value = 1 } ]"#,
             r#"variants = [ { name = "Idle", value = 0 }, { name = "Run", value = 1 }, { name = "Fault", value = 2 } ]"#,
         ));
-        assert!(err(&current, &enums).contains("类型定义"));
+        assert!(err(&current, &enums).contains("变体"));
 
         let events = parse(&format!(
             "{BASE}\n[[events]]\nid = \"High\"\ndisplay_name = \"High\"\nsource = \"Process\"\npoint = \"Temperature\"\ncondition = \"above\"\nthreshold = 50.0\nseverity = 600\nmessage = \"hot\"\n"

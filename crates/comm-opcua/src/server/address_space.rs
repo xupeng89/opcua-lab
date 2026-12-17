@@ -9,8 +9,9 @@ use crate::data_source::{PointDataSource, WriteStats};
 use crate::security::SecuritySettings;
 use anyhow::{Context, Result};
 use comm_config::{
-    EventFieldType, EventTypeConfig, ObjectConfig, OpcuaConfig, PointAccess, PointConfig,
-    PointDataType, PointsConfig, ViewConfig,
+    EnumConfig, EventFieldType, EventTypeConfig, ObjectConfig, ObjectTypeConfig, OpcuaConfig,
+    PointAccess, PointConfig, PointDataType, PointsConfig, StructTypeConfig, VariableTypeConfig,
+    ViewConfig,
 };
 use comm_core::PointStore;
 use open62541::{
@@ -480,7 +481,7 @@ pub(crate) fn register_event_type_node(
 }
 
 /// 删除 HasProperty 子节点（EventType 字段）。
-fn delete_event_fields(server: &Server, type_node_id: &ua::NodeId) {
+fn delete_has_property_children(server: &Server, type_node_id: &ua::NodeId) {
     if let Ok((references, _)) = server.browse(
         64,
         &ua::BrowseDescription::default()
@@ -502,7 +503,7 @@ pub(crate) fn remove_event_type_node(
     event_type: &EventTypeConfig,
 ) -> Result<()> {
     if let Some((_, node_id)) = layout.event_types.remove(&event_type.id) {
-        delete_event_fields(server, &node_id);
+        delete_has_property_children(server, &node_id);
         server
             .delete_node(&node_id)
             .with_context(|| format!("删除 EventType {} 的节点失败", event_type.id))?;
@@ -534,7 +535,7 @@ pub(crate) fn update_event_type_node(
             .with_context(|| format!("更新 EventType {} 的 Description 失败", after.id))?;
     }
     if before.fields != after.fields {
-        delete_event_fields(server, &node_id);
+        delete_has_property_children(server, &node_id);
         add_event_type_fields(server, ns, &node_id, after)?;
     }
     Ok(())
@@ -2317,4 +2318,459 @@ fn resolve_node_namespace(
         .iter()
         .position(|candidate| candidate == uri)
         .map(|index| ns_list[index])
+}
+
+/// 在线注册枚举类型节点、EnumValues/EnumStrings 与自定义 UA_DataType。
+pub(crate) fn register_enum_node(
+    server: &Server,
+    layout: &mut NodeLayout,
+    enum_config: &EnumConfig,
+) -> Result<()> {
+    let Some(ns) = resolve_node_namespace(
+        enum_config.namespace.as_deref(),
+        &layout.primary,
+        &layout.namespace_uris,
+        &layout.ns_list,
+    ) else {
+        return Ok(());
+    };
+    let node_id = ua::NodeId::string(ns, &enum_config.id);
+    let display_name = ua::LocalizedText::new("zh-CN", &enum_config.display_name)?;
+    let attributes = ua::DataTypeAttributes::default()
+        .with_display_name(&display_name)
+        .with_description(&ua::LocalizedText::new(
+            "zh-CN",
+            enum_config.description.as_deref().unwrap_or_default(),
+        )?);
+    server
+        .add_data_type_node(DataTypeNode {
+            requested_new_node_id: Some(node_id.clone()),
+            parent_node_id: ua::NodeId::ns0(UA_NS0ID_ENUMERATION),
+            reference_type_id: ua::NodeId::ns0(UA_NS0ID_HASSUBTYPE),
+            browse_name: ua::QualifiedName::new(ns, enum_config.browse_name()),
+            attributes,
+        })
+        .with_context(|| format!("注册枚举类型 {} 失败", enum_config.id))?;
+    let mut ordered: Vec<&comm_config::EnumVariantConfig> = enum_config.variants.iter().collect();
+    ordered.sort_by_key(|variant| variant.value);
+    let fields = ordered
+        .iter()
+        .map(|variant| {
+            let label = variant.display_name.as_deref().unwrap_or(&variant.name);
+            ua::EnumField::new(&variant.name, variant.value, label, label)
+                .with_context(|| format!("构造枚举 {} 的字段失败", enum_config.id))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let definition = ua::EnumDefinition::new(ua::Array::from_slice(&fields));
+    let description = ua::EnumDescription::new_enumeration(
+        node_id.clone(),
+        ua::QualifiedName::new(ns, enum_config.browse_name()),
+        definition,
+    );
+    server
+        .add_data_type_from_description(&ua::ExtensionObject::new(&description))
+        .with_context(|| format!("注册枚举类型 {} 的自定义类型失败", enum_config.id))?;
+    let custom_type = server
+        .find_custom_data_type(&node_id)
+        .with_context(|| format!("注册后找不到枚举类型 {} 的 UA_DataType", enum_config.id))?;
+    add_enum_values_property(server, ns, &node_id, &enum_config.id, &ordered)?;
+    if enum_values_are_contiguous(&ordered) {
+        add_enum_strings_property(server, ns, &node_id, &enum_config.id, &ordered)?;
+    }
+    layout
+        .enum_nodes
+        .insert(enum_config.id.clone(), (ns, node_id, custom_type));
+    Ok(())
+}
+
+/// 在线删除枚举类型节点及其 EnumValues/EnumStrings 属性节点。
+pub(crate) fn remove_enum_node(server: &Server, layout: &mut NodeLayout, id: &str) -> Result<()> {
+    if let Some((_, node_id, _)) = layout.enum_nodes.remove(id) {
+        delete_has_property_children(server, &node_id);
+        server
+            .delete_node(&node_id)
+            .with_context(|| format!("删除枚举类型 {id} 的节点失败"))?;
+    }
+    Ok(())
+}
+
+/// 在线注册 Structure DataType 节点、默认二进制编码与自定义 UA_DataType。
+pub(crate) fn register_struct_node(
+    server: &Server,
+    layout: &mut NodeLayout,
+    struct_type: &StructTypeConfig,
+) -> Result<()> {
+    let Some(ns) = resolve_node_namespace(
+        struct_type.namespace.as_deref(),
+        &layout.primary,
+        &layout.namespace_uris,
+        &layout.ns_list,
+    ) else {
+        return Ok(());
+    };
+    let super_type = match struct_type.super_type.as_deref() {
+        Some(text) => text.parse::<ua::NodeId>().with_context(|| {
+            format!(
+                "StructType {} 的 super_type 无法解析: {text}",
+                struct_type.id
+            )
+        })?,
+        None => ua::NodeId::ns0(UA_NS0ID_STRUCTURE),
+    };
+    let node_id = ua::NodeId::string(ns, &struct_type.id);
+    let display_name = ua::LocalizedText::new("zh-CN", &struct_type.display_name)?;
+    let mut attributes = ua::DataTypeAttributes::default().with_display_name(&display_name);
+    if let Some(description) = struct_type.description.as_deref() {
+        attributes = attributes.with_description(&ua::LocalizedText::new("zh-CN", description)?);
+    }
+    server
+        .add_data_type_node(DataTypeNode {
+            requested_new_node_id: Some(node_id.clone()),
+            parent_node_id: super_type,
+            reference_type_id: ua::NodeId::ns0(UA_NS0ID_HASSUBTYPE),
+            browse_name: ua::QualifiedName::new(ns, struct_type.browse_name()),
+            attributes,
+        })
+        .with_context(|| format!("注册结构类型 {} 失败", struct_type.id))?;
+    let encoding_id = format!("{}__Encoding_DefaultBinary", struct_type.id);
+    let encoding_node_id = ua::NodeId::string(ns, &encoding_id);
+    let encoding_display = ua::LocalizedText::new("zh-CN", "Default Binary")?;
+    server
+        .add_object_node(ObjectNode {
+            requested_new_node_id: Some(encoding_node_id.clone()),
+            parent_node_id: ua::NodeId::null(),
+            reference_type_id: ua::NodeId::null(),
+            browse_name: ua::QualifiedName::new(0, "Default Binary"),
+            type_definition: ua::NodeId::ns0(UA_NS0ID_DATATYPEENCODINGTYPE),
+            attributes: ua::ObjectAttributes::default().with_display_name(&encoding_display),
+        })
+        .with_context(|| format!("注册结构类型 {} 的编码节点失败", struct_type.id))?;
+    server
+        .add_reference(
+            &node_id,
+            &ua::NodeId::ns0(UA_NS0ID_HASENCODING),
+            &ua::ExpandedNodeId::from(encoding_node_id.clone()),
+            true,
+        )
+        .with_context(|| format!("关联结构类型 {} 的编码节点失败", struct_type.id))?;
+    let mut field_nodes = Vec::with_capacity(struct_type.fields.len());
+    let mut names = Vec::with_capacity(struct_type.fields.len());
+    let mut kinds = Vec::with_capacity(struct_type.fields.len());
+    for field in &struct_type.fields {
+        let kind = StructureSpec::kind_for(field.data_type).with_context(|| {
+            format!(
+                "结构类型 {} 字段 {} 的类型不受支持",
+                struct_type.id, field.name
+            )
+        })?;
+        let data_type_node = point_ua_data_type(field.data_type);
+        let description = field.description.as_deref().unwrap_or(&field.name);
+        field_nodes.push(
+            ua::StructureField::new(&field.name, &data_type_node, description)
+                .with_context(|| format!("构造结构字段 {} 失败", field.name))?,
+        );
+        names.push(field.name.clone());
+        kinds.push(kind);
+    }
+    let definition = ua::StructureDefinition::new(
+        ua::Array::from_slice(&field_nodes),
+        encoding_node_id,
+        ua::NodeId::ns0(UA_NS0ID_STRUCTURE),
+    );
+    let description = ua::StructureDescription::new_structure(
+        node_id.clone(),
+        ua::QualifiedName::new(ns, struct_type.browse_name()),
+        definition,
+    );
+    server
+        .add_data_type_from_description(&ua::ExtensionObject::new(&description))
+        .with_context(|| format!("注册结构类型 {} 的自定义类型失败", struct_type.id))?;
+    let custom_type = server
+        .find_custom_data_type(&node_id)
+        .with_context(|| format!("注册后找不到结构类型 {} 的 UA_DataType", struct_type.id))?;
+    let spec = StructureSpec {
+        data_type: custom_type,
+        names,
+        kinds,
+    };
+    layout
+        .struct_types
+        .insert(struct_type.id.clone(), (ns, node_id, spec));
+    Ok(())
+}
+
+/// 在线删除结构类型节点与默认二进制编码节点。
+pub(crate) fn remove_struct_node(server: &Server, layout: &mut NodeLayout, id: &str) -> Result<()> {
+    if let Some((ns, node_id, _)) = layout.struct_types.remove(id) {
+        let encoding_node_id = ua::NodeId::string(ns, &format!("{id}__Encoding_DefaultBinary"));
+        let _ = server.delete_node(&encoding_node_id);
+        server
+            .delete_node(&node_id)
+            .with_context(|| format!("删除结构类型 {id} 的节点失败"))?;
+    }
+    Ok(())
+}
+
+/// 在线补注册新增的 ObjectType（支持配置内父子依赖分层）。
+pub(crate) fn register_object_types(
+    server: &Server,
+    layout: &mut NodeLayout,
+    all_points: &PointsConfig,
+    added: &[ObjectTypeConfig],
+) -> Result<()> {
+    let mut skipped: HashSet<String> = all_points
+        .object_types
+        .iter()
+        .filter(|item| {
+            !layout.object_types.contains_key(&item.id)
+                && !added.iter().any(|new_item| new_item.id == item.id)
+        })
+        .map(|item| item.id.clone())
+        .collect();
+    let mut pending: Vec<&ObjectTypeConfig> = added
+        .iter()
+        .filter(|item| !layout.object_types.contains_key(&item.id))
+        .collect();
+    while !pending.is_empty() {
+        let before = pending.len();
+        let mut unresolved = Vec::new();
+        for object_type in pending {
+            if skipped.contains(&object_type.id) {
+                continue;
+            }
+            let Some(ns) = resolve_node_namespace(
+                object_type.namespace.as_deref(),
+                &layout.primary,
+                &layout.namespace_uris,
+                &layout.ns_list,
+            ) else {
+                skipped.insert(object_type.id.clone());
+                continue;
+            };
+            let super_type = match object_type.super_type.as_deref() {
+                None => ua::NodeId::ns0(UA_NS0ID_BASEOBJECTTYPE),
+                Some(text) => {
+                    if let Some((super_ns, super_node)) = layout.object_types.get(text) {
+                        anyhow::ensure!(
+                            *super_ns == ns,
+                            "ObjectType {} 与父类型 {} 的 namespace 不一致",
+                            object_type.id,
+                            text
+                        );
+                        super_node.clone()
+                    } else if all_points.object_types.iter().any(|item| item.id == text) {
+                        if skipped.contains(text) {
+                            skipped.insert(object_type.id.clone());
+                            continue;
+                        }
+                        unresolved.push(object_type);
+                        continue;
+                    } else {
+                        text.parse::<ua::NodeId>().with_context(|| {
+                            format!(
+                                "ObjectType {} 的 super_type 无法解析: {text}",
+                                object_type.id
+                            )
+                        })?
+                    }
+                }
+            };
+            let display_name = ua::LocalizedText::new("zh-CN", &object_type.display_name)?;
+            let mut attributes = ua::ObjectTypeAttributes::default()
+                .with_display_name(&display_name)
+                .with_is_abstract(object_type.is_abstract);
+            if let Some(description) = object_type.description.as_deref() {
+                attributes =
+                    attributes.with_description(&ua::LocalizedText::new("zh-CN", description)?);
+            }
+            let node_id = ua::NodeId::string(ns, &object_type.id);
+            server
+                .add_node(
+                    Node::new(
+                        super_type,
+                        ua::NodeId::ns0(UA_NS0ID_HASSUBTYPE),
+                        ua::QualifiedName::new(ns, object_type.browse_name()),
+                        attributes,
+                    )
+                    .with_requested_new_node_id(node_id.clone()),
+                )
+                .with_context(|| format!("注册 ObjectType {} 失败", object_type.id))?;
+            for member in &object_type.members {
+                add_type_member(server, ns, &node_id, &object_type.id, member)?;
+            }
+            layout
+                .object_types
+                .insert(object_type.id.clone(), (ns, node_id));
+        }
+        anyhow::ensure!(
+            unresolved.len() < before,
+            "ObjectType super_type 无法解析：父类型不存在或存在循环依赖"
+        );
+        pending = unresolved;
+    }
+    Ok(())
+}
+
+pub(crate) fn remove_object_type_node(
+    server: &Server,
+    layout: &mut NodeLayout,
+    id: &str,
+) -> Result<()> {
+    if let Some((_, node_id)) = layout.object_types.remove(id) {
+        delete_has_property_children(server, &node_id);
+        server
+            .delete_node(&node_id)
+            .with_context(|| format!("删除 ObjectType {id} 的节点失败"))?;
+    }
+    Ok(())
+}
+
+/// 在线补注册新增的 VariableType（支持配置内父子依赖分层）。
+pub(crate) fn register_variable_types(
+    server: &Server,
+    layout: &mut NodeLayout,
+    all_points: &PointsConfig,
+    added: &[VariableTypeConfig],
+) -> Result<()> {
+    let mut skipped: HashSet<String> = all_points
+        .variable_types
+        .iter()
+        .filter(|item| {
+            !layout.variable_types.contains_key(&item.id)
+                && !added.iter().any(|new_item| new_item.id == item.id)
+        })
+        .map(|item| item.id.clone())
+        .collect();
+    let mut pending: Vec<&VariableTypeConfig> = added
+        .iter()
+        .filter(|item| !layout.variable_types.contains_key(&item.id))
+        .collect();
+    while !pending.is_empty() {
+        let before = pending.len();
+        let mut unresolved = Vec::new();
+        for variable_type in pending {
+            if skipped.contains(&variable_type.id) {
+                continue;
+            }
+            let Some(ns) = resolve_node_namespace(
+                variable_type.namespace.as_deref(),
+                &layout.primary,
+                &layout.namespace_uris,
+                &layout.ns_list,
+            ) else {
+                skipped.insert(variable_type.id.clone());
+                continue;
+            };
+            let super_type = match variable_type.super_type.as_deref() {
+                None => ua::NodeId::ns0(UA_NS0ID_BASEDATAVARIABLETYPE),
+                Some(text) => {
+                    if let Some((super_ns, super_node)) = layout.variable_types.get(text) {
+                        anyhow::ensure!(
+                            *super_ns == ns,
+                            "VariableType {} 与父类型 {} 的 namespace 不一致",
+                            variable_type.id,
+                            text
+                        );
+                        super_node.clone()
+                    } else if all_points.variable_types.iter().any(|item| item.id == text) {
+                        if skipped.contains(text) {
+                            skipped.insert(variable_type.id.clone());
+                            continue;
+                        }
+                        unresolved.push(variable_type);
+                        continue;
+                    } else {
+                        text.parse::<ua::NodeId>().with_context(|| {
+                            format!(
+                                "VariableType {} 的 super_type 无法解析: {text}",
+                                variable_type.id
+                            )
+                        })?
+                    }
+                }
+            };
+            let display_name = ua::LocalizedText::new("zh-CN", &variable_type.display_name)?;
+            let data_type = variable_type
+                .data_type
+                .map(point_ua_data_type)
+                .unwrap_or_else(|| ua::NodeId::ns0(UA_NS0ID_BASEDATATYPE));
+            let value_rank = variable_type
+                .data_type
+                .and_then(PointDataType::value_rank)
+                .unwrap_or(-1);
+            let mut attributes = ua::VariableTypeAttributes::default()
+                .with_display_name(&display_name)
+                .with_data_type(&data_type)
+                .with_value_rank(value_rank)
+                .with_is_abstract(variable_type.is_abstract);
+            if value_rank == 1 {
+                attributes = attributes.with_array_dimensions(&[0]);
+            }
+            if let Some(description) = variable_type.description.as_deref() {
+                attributes =
+                    attributes.with_description(&ua::LocalizedText::new("zh-CN", description)?);
+            }
+            let node_id = ua::NodeId::string(ns, &variable_type.id);
+            server
+                .add_node(
+                    Node::new(
+                        super_type,
+                        ua::NodeId::ns0(UA_NS0ID_HASSUBTYPE),
+                        ua::QualifiedName::new(ns, variable_type.browse_name()),
+                        attributes,
+                    )
+                    .with_requested_new_node_id(node_id.clone()),
+                )
+                .with_context(|| format!("注册 VariableType {} 失败", variable_type.id))?;
+            for member in &variable_type.members {
+                add_type_member(server, ns, &node_id, &variable_type.id, member)?;
+            }
+            layout
+                .variable_types
+                .insert(variable_type.id.clone(), (ns, node_id));
+        }
+        anyhow::ensure!(
+            unresolved.len() < before,
+            "VariableType super_type 无法解析：父类型不存在或存在循环依赖"
+        );
+        pending = unresolved;
+    }
+    Ok(())
+}
+
+pub(crate) fn remove_variable_type_node(
+    server: &Server,
+    layout: &mut NodeLayout,
+    id: &str,
+) -> Result<()> {
+    if let Some((_, node_id)) = layout.variable_types.remove(id) {
+        delete_has_property_children(server, &node_id);
+        server
+            .delete_node(&node_id)
+            .with_context(|| format!("删除 VariableType {id} 的节点失败"))?;
+    }
+    Ok(())
+}
+
+/// 更新自定义类型节点的 DisplayName / Description（仅元数据，不重建类型结构）。
+pub(crate) fn update_type_metadata(
+    server: &Server,
+    node_id: &ua::NodeId,
+    label: &str,
+    before: (&str, Option<&str>),
+    after: (&str, Option<&str>),
+) -> Result<()> {
+    if before.0 != after.0 {
+        let display_name = ua::LocalizedText::new("zh-CN", after.0)?;
+        server
+            .write_display_name(node_id, &display_name)
+            .with_context(|| format!("更新自定义类型 {label} 的 DisplayName 失败"))?;
+    }
+    if before.1 != after.1 {
+        let description = ua::LocalizedText::new("zh-CN", after.1.unwrap_or_default())?;
+        server
+            .write_description(node_id, &description)
+            .with_context(|| format!("更新自定义类型 {label} 的 Description 失败"))?;
+    }
+    Ok(())
 }
