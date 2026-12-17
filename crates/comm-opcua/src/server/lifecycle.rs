@@ -21,7 +21,7 @@ use std::{
 use super::address_space::ServerRuntime;
 use super::builder::build_runtimes;
 use super::diagnostics::write_u64;
-use super::events::{EventTarget, monitor_events};
+use super::events::{EventConfigSlot, EventMonitorConfig, EventTarget, monitor_events};
 use super::history::{HistorySlot, HistoryStore};
 use super::hot_update::{self, IncrementalOutcome, LiveServer, history_point_configs};
 use super::node_registry::{apply_points_store, ensure_compatible_points};
@@ -67,55 +67,60 @@ fn run_generation(
         let mut stats_handles = Vec::new();
         let mut runner_handles = Vec::new();
 
-        // 事件监控线程与 Server 同代：配置重载后 rules/source 映射一起重建。
-        let event_rules = context.points.events.clone();
-        let event_type_defs = context.points.event_types.clone();
-        let event_source_names: std::collections::HashMap<String, String> = context
-            .points
-            .objects
+        // 事件监控线程与 Server 同代；规则与事件源映射可通过共享槽在线替换。
+        let event_source_slots = runtimes
             .iter()
-            .map(|object| (object.id.clone(), object.display_name.clone()))
-            .collect();
+            .map(|runtime| Arc::new(RwLock::new(runtime.event_sources.clone())))
+            .collect::<Vec<_>>();
         let event_targets: Vec<EventTarget> = runtimes
             .iter()
-            .map(|runtime| EventTarget {
+            .zip(&event_source_slots)
+            .map(|(runtime, sources)| EventTarget {
                 server: runtime.server.clone(),
-                sources: runtime.event_sources.clone(),
+                sources: Arc::clone(sources),
                 event_types: runtime.event_types.clone(),
             })
             .collect();
+        let event_config: EventConfigSlot = Arc::new(RwLock::new(EventMonitorConfig {
+            rules: context.points.events.clone(),
+            event_type_defs: context.points.event_types.clone(),
+            source_names: context
+                .points
+                .objects
+                .iter()
+                .map(|object| (object.id.clone(), object.display_name.clone()))
+                .collect(),
+            version: 0,
+        }));
         let event_running = Arc::new(AtomicBool::new(true));
         let event_history = runtimes
             .first()
             .map(|runtime| Arc::clone(&runtime._history));
-        let event_monitor = if event_rules.is_empty() {
-            None
-        } else {
-            let store = context.point_store.clone();
-            let event_stats = Arc::clone(context.write_stats);
-            let running = Arc::clone(&event_running);
-            Some(scope.spawn(move || {
-                monitor_events(
-                    &event_targets,
-                    &event_rules,
-                    &event_type_defs,
-                    &event_source_names,
-                    &store,
-                    event_history.as_ref(),
-                    &event_stats,
-                    &running,
-                );
-            }))
-        };
+        let store = context.point_store.clone();
+        let event_stats = Arc::clone(context.write_stats);
+        let running_for_events = Arc::clone(&event_running);
+        let monitor_config = Arc::clone(&event_config);
+        let event_monitor = scope.spawn(move || {
+            monitor_events(
+                &event_targets,
+                &monitor_config,
+                &store,
+                event_history.as_ref(),
+                &event_stats,
+                &running_for_events,
+            );
+        });
 
         // 主线程保留各实例句柄，用于运行中增量热更新（不重建 Server）。
         let mut live_servers = runtimes
             .iter()
-            .map(|runtime| LiveServer {
+            .zip(event_source_slots)
+            .map(|(runtime, event_sources)| LiveServer {
                 server: runtime.server.clone(),
                 layout: runtime.layout.clone(),
                 authorization: runtime.authorization.clone(),
                 point_count: runtime.diagnostics.point_count.clone(),
+                event_sources,
             })
             .collect::<Vec<_>>();
 
@@ -231,6 +236,7 @@ fn run_generation(
                         context.write_stats,
                         context.write_back,
                         &mut live_servers,
+                        &event_config,
                     ) {
                         IncrementalOutcome::Applied(next) => {
                             current_points = *next;
@@ -261,9 +267,7 @@ fn run_generation(
         running.store(false, Ordering::Relaxed);
         event_running.store(false, Ordering::Relaxed);
 
-        if let Some(handle) = event_monitor {
-            handle.join().expect("Event 线程异常");
-        }
+        event_monitor.join().expect("Event 线程异常");
 
         for handle in stats_handles {
             handle.join().expect("Diagnostics 线程异常");

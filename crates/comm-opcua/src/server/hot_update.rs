@@ -1,7 +1,7 @@
 //! 点位配置的增量热更新：变更分类 + 在线应用（点位/对象增删、元数据更新与 Methods、Views 增删改）。
 //!
 //! 只处理能在运行中安全应用的变更；已有对象的 BrowseName/namespace/成员类型定义
-//! 变更、独立类型定义、Events、`[history].enabled` 开关与已有点位的不兼容字段变化都会
+//! 变更、独立类型定义、`[history].enabled` 开关与已有点位的不兼容字段变化都会
 //! 返回 `NotApplicable`，由调用方回退到整代重建。
 
 use crate::authorization::Authorization;
@@ -13,6 +13,7 @@ use comm_config::{
 use comm_core::{PointStore, WriteBackQueue};
 use open62541::{Server, ua};
 use std::{
+    collections::{HashMap, HashSet},
     path::Path,
     sync::{
         Arc, RwLock,
@@ -25,6 +26,7 @@ use super::address_space::{
     update_object_node, update_point_metadata,
 };
 use super::address_space::{register_view_node, remove_view_node};
+use super::events::EventConfigSlot;
 use super::history::{HistoryPointConfig, HistorySlot, HistoryStore, current_store};
 use super::methods::{register_method_node, remove_method_node};
 use super::node_registry::{apply_points_store, ensure_compatible_points};
@@ -92,6 +94,8 @@ pub(crate) struct LiveServer {
     pub(crate) authorization: Option<Arc<Authorization>>,
     /// 诊断对象里的业务点位数节点，增量增删点位后同步刷新。
     pub(crate) point_count: ua::NodeId,
+    /// 事件源映射共享给事件监控线程，增量事件规则变更后同步替换。
+    pub(crate) event_sources: Arc<RwLock<HashMap<String, ua::NodeId>>>,
 }
 
 /// 一次增量热更新的结局。
@@ -117,6 +121,7 @@ pub(crate) fn apply_points_delta(
     write_back: Option<&WriteBackQueue>,
     history: &HistorySlot,
     authorization: Option<&Authorization>,
+    event_sources: &RwLock<HashMap<String, ua::NodeId>>,
 ) -> Result<()> {
     // View 与 Methods 都依赖点位/对象节点：先移除旧 View，再移除旧方法，
     // 然后增删点位，最后注册新方法和新 View。
@@ -223,6 +228,38 @@ pub(crate) fn apply_points_delta(
             authorization,
         )?;
     }
+    // 事件源对象集合变化时在线切换 EventNotifier（新增/删除对象节点的 notifier
+    // 已由注册逻辑处理，这里对仍存在的对象补齐属性写入）。
+    let old_event_sources = points_before
+        .events
+        .iter()
+        .map(|event| event.source.as_str())
+        .collect::<HashSet<_>>();
+    let new_event_sources = points_after
+        .events
+        .iter()
+        .map(|event| event.source.as_str())
+        .collect::<HashSet<_>>();
+    for source_id in old_event_sources.symmetric_difference(&new_event_sources) {
+        let Some((_, node_id)) = layout.objects.get(*source_id) else {
+            continue;
+        };
+        let enabled = new_event_sources.contains(*source_id);
+        server
+            .write_event_notifier(node_id, enabled)
+            .with_context(|| format!("更新事件源对象 {source_id} 的 EventNotifier 失败"))?;
+    }
+    let next_sources = points_after
+        .events
+        .iter()
+        .filter_map(|event| {
+            layout
+                .objects
+                .get(&event.source)
+                .map(|(_, node_id)| (event.source.clone(), node_id.clone()))
+        })
+        .collect();
+    *event_sources.write().unwrap_or_else(|err| err.into_inner()) = next_sources;
     Ok(())
 }
 
@@ -306,6 +343,7 @@ pub(crate) fn try_apply_points_reload(
     write_stats: &Arc<WriteStats>,
     write_back: Option<&WriteBackQueue>,
     live_servers: &mut [LiveServer],
+    event_config: &EventConfigSlot,
 ) -> IncrementalOutcome {
     let next = match load_points(points_path) {
         Ok(next) => next,
@@ -350,6 +388,7 @@ pub(crate) fn try_apply_points_reload(
             write_back,
             history_slot,
             live.authorization.as_deref(),
+            &live.event_sources,
         ) {
             return IncrementalOutcome::Failed(error);
         }
@@ -362,6 +401,20 @@ pub(crate) fn try_apply_points_reload(
         }
     }
 
+    let events_changed = current_points.events != next.events;
+    {
+        let mut config = event_config.write().unwrap_or_else(|err| err.into_inner());
+        config.rules = next.events.clone();
+        config.event_type_defs = next.event_types.clone();
+        config.source_names = next
+            .objects
+            .iter()
+            .map(|object| (object.id.clone(), object.display_name.clone()))
+            .collect();
+        if events_changed {
+            config.version = config.version.wrapping_add(1);
+        }
+    }
     *points_config.write().unwrap_or_else(|err| err.into_inner()) = next.clone();
     points_generation.fetch_add(1, Ordering::Relaxed);
     comm_core::log_out!(
@@ -421,8 +474,8 @@ pub(crate) fn classify_points_delta(
     {
         bail!("枚举/结构/类型定义变更需整代重建");
     }
-    if current.events != next.events {
-        bail!("Events 规则变更需整代重建");
+    if current.event_types != next.event_types {
+        bail!("自定义事件类型变更需整代重建");
     }
     if current.history.enabled != next.history.enabled {
         // 关闭→开启需要在 Server 上安装历史数据库回调；开启→关闭要卸载回调，均需整代重建。
@@ -677,7 +730,7 @@ access = "read_only""#,
         let events = parse(&format!(
             "{BASE}\n[[events]]\nid = \"High\"\ndisplay_name = \"High\"\nsource = \"Process\"\npoint = \"Temperature\"\ncondition = \"above\"\nthreshold = 50.0\nseverity = 600\nmessage = \"hot\"\n"
         ));
-        assert!(err(&current, &events).contains("Events"));
+        classify_points_delta(&current, &events).expect("新增 Events 规则应走增量热更新");
 
         let history = parse(&format!("{BASE}\n[history]\ncapacity = 16\n"));
         let delta = classify_points_delta(&current, &history).expect("history 容量变化应可增量");

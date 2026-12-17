@@ -24,7 +24,8 @@ use open62541_sys::{
     UA_NodeId_clear, UA_NodeId_copy, UA_Server_getNamespaceByIndex, UA_Server_getNamespaceByName,
     UA_Server_getStatistics,
     UA_Server_read, UA_Server_readObjectProperty, UA_Server_run_iterate, UA_Server_run_shutdown,
-    UA_Server_writeAccessLevel, UA_Server_writeDisplayName, UA_Server_writeHistorizing,
+    UA_Server_writeAccessLevel, UA_Server_writeDisplayName, UA_Server_writeEventNotifier,
+    UA_Server_writeHistorizing,
     UA_Server_run_startup, UA_Server_runUntilInterrupt, UA_Server_translateBrowsePathToNodeIds,
     UA_Server_writeDataValue, UA_Server_writeObjectProperty, UA_Server_writeValue, UA_ServerConfig,
     UA_Server_addRepeatedCallback, UA_Server_removeCallback,
@@ -796,6 +797,29 @@ impl Server {
             UA_NodeId_clear(&mut raw_node_id);
         }
 
+        Error::verify_good(&status_code)
+    }
+
+    /// Writes the `EventNotifier` attribute of an object node (`SubscribeToEvents` or disabled).
+    ///
+    /// # Errors
+    ///
+    /// This fails when the node does not exist or its event notifier cannot be written.
+    pub fn write_event_notifier(&self, node_id: &ua::NodeId, enabled: bool) -> Result<()> {
+        let notifier = if enabled {
+            open62541_sys::UA_EVENTNOTIFIERTYPE_SUBSCRIBETOEVENTS as u8
+        } else {
+            0
+        };
+        let status_code = ua::StatusCode::new(unsafe {
+            UA_Server_writeEventNotifier(
+                // SAFETY: Cast to `mut` pointer, function is marked `UA_THREADSAFE`.
+                self.as_mut_ptr(),
+                // SAFETY: The function expects copies but does not take ownership.
+                DataType::to_raw_copy(node_id),
+                notifier,
+            )
+        });
         Error::verify_good(&status_code)
     }
 

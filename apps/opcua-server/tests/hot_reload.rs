@@ -874,6 +874,70 @@ access = "read_write""#,
     Ok(())
 }
 
+/// Events 规则增量热重载：在线新增规则、修改阈值，事件源与监控线程不重建。
+#[tokio::test]
+async fn events_change_hot_reloads_incrementally() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let event_v1 = format!(
+        r#"{POINTS_INITIAL}
+
+[[events]]
+id = "TemperatureHigh"
+display_name = "Temperature High"
+source = "Process"
+point = "Temperature"
+condition = "above"
+threshold = 30.0
+severity = 600
+message = "Temperature over limit"
+"#
+    );
+    let event_v2 = event_v1.replace("threshold = 30.0", "threshold = 60.0");
+    assert!(event_v2.contains("threshold = 60.0"), "测试配置替换失败");
+    let config = TempConfig::write(port, &common::server_toml(port), POINTS_INITIAL)?;
+    let points_file = config.dir().join("config").join("points.toml");
+    let (mut server, mut logs) = spawn_server_capture(config.dir())?;
+
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, "urn:dtsp:opcua:lab").await?;
+    let temperature = ua::NodeId::string(ns, "Temperature");
+
+    // 初始无事件；在线新增规则后，原事件源对象 Process 的 EventNotifier 自动打开。
+    std::fs::write(&points_file, &event_v1)?;
+    let applied = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+    write_typed_value(&client, &temperature, "42.0").await?;
+    wait_for_line(&mut logs, "[Event:TemperatureHigh]", "value=42.000").await?;
+
+    // 修改阈值 30 → 60：新规则立即生效，42 不触发，70 触发。
+    std::fs::write(&points_file, &event_v2)?;
+    let applied = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+    write_typed_value(&client, &temperature, "42.0").await?;
+    let unexpected = timeout(Duration::from_millis(800), async {
+        while let Some(line) = logs.recv().await {
+            if line.contains("[Event:TemperatureHigh]") {
+                return Some(line);
+            }
+        }
+        None
+    })
+    .await
+    .unwrap_or(None);
+    assert!(
+        unexpected.is_none(),
+        "阈值改为 60 后 42 不应触发事件: {unexpected:?}"
+    );
+    write_typed_value(&client, &temperature, "70.0").await?;
+    wait_for_line(&mut logs, "[Event:TemperatureHigh]", "value=70.000").await?;
+
+    let _ = client.disconnect().await;
+    let _ = server.kill();
+    let _ = server.wait();
+    Ok(())
+}
+
 #[tokio::test]
 async fn incompatible_point_change_falls_back_to_full_rebuild() -> Result<()> {
     let port = free_port()?;

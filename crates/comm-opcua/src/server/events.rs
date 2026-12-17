@@ -10,7 +10,10 @@ use open62541::{DataType as _, Server, ua};
 use open62541_sys::{UA_EVENTNOTIFIERTYPE_SUBSCRIBETOEVENTS, UA_NS0ID_BASEEVENTTYPE};
 use std::{
     collections::HashMap,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::Duration,
 };
@@ -31,9 +34,19 @@ pub(crate) fn with_event_notifier(mut attributes: ua::ObjectAttributes) -> ua::O
 /// 单个 Server 的事件源映射：配置里的对象 ID → 本连接命名空间下的 NodeId。
 pub(crate) struct EventTarget {
     pub server: Server,
-    pub sources: HashMap<String, ua::NodeId>,
+    pub sources: Arc<RwLock<HashMap<String, ua::NodeId>>>,
     pub event_types: HashMap<String, ua::NodeId>,
 }
+
+/// 事件监控线程共享的规则快照；增量热更新写入新规则并递增 `version`。
+pub(crate) struct EventMonitorConfig {
+    pub rules: Vec<EventConfig>,
+    pub event_type_defs: Vec<EventTypeConfig>,
+    pub source_names: HashMap<String, String>,
+    pub version: u64,
+}
+
+pub(crate) type EventConfigSlot = Arc<RwLock<EventMonitorConfig>>;
 
 /// 把点位值转成阈值比较用的 f64；只接受配置校验允许的标量数值类型。
 fn numeric_value(value: &PointValue) -> Option<f64> {
@@ -82,17 +95,24 @@ fn build_event_fields(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn monitor_events(
     targets: &[EventTarget],
-    rules: &[EventConfig],
-    event_type_defs: &[EventTypeConfig],
-    source_names: &HashMap<String, String>,
+    config: &RwLock<EventMonitorConfig>,
     store: &PointStore,
     history: Option<&super::history::HistorySlot>,
     stats: &WriteStats,
     running: &AtomicBool,
 ) {
-    let mut active = vec![false; rules.len()];
+    let mut active = Vec::new();
+    let mut active_version = u64::MAX;
 
     while running.load(Ordering::Relaxed) {
+        let config = config.read().unwrap_or_else(|err| err.into_inner());
+        if config.version != active_version {
+            active = vec![false; config.rules.len()];
+            active_version = config.version;
+        }
+        let rules = &config.rules;
+        let event_type_defs = &config.event_type_defs;
+        let source_names = &config.source_names;
         for (index, rule) in rules.iter().enumerate() {
             if !rule.enabled {
                 continue;
@@ -124,7 +144,13 @@ pub(crate) fn monitor_events(
 
                 let mut recorded = false;
                 for target in targets {
-                    let Some(source) = target.sources.get(&rule.source) else {
+                    let Some(source) = target
+                        .sources
+                        .read()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .get(&rule.source)
+                        .cloned()
+                    else {
                         continue;
                     };
                     let Ok(localized) = ua::LocalizedText::new("zh-CN", &message) else {
@@ -169,14 +195,14 @@ pub(crate) fn monitor_events(
                     };
                     let triggered = match &fields {
                         Some(fields) => target.server.create_event_with_fields(
-                            source,
+                            &source,
                             &event_type_id,
                             rule.severity,
                             &localized,
                             fields,
                         ),
                         None => target.server.create_event(
-                            source,
+                            &source,
                             &event_type_id,
                             rule.severity,
                             &localized,
@@ -217,6 +243,7 @@ pub(crate) fn monitor_events(
 
             active[index] = triggered;
         }
+        drop(config);
 
         thread::sleep(Duration::from_millis(250));
     }
