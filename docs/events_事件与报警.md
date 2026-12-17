@@ -77,7 +77,7 @@ fields = { CurrentValue = "{value}", Threshold = 30.0, Point = "{point}", Active
 - 服务端把 EventType 建成 `super_type` 的 `HasSubtype` 对象类型，每个字段是 ns0 BrowseName 的 `HasProperty` 属性节点（`PropertyType` + `Mandatory`）；初始注册与增量热更新都按父子依赖拓扑排序，子类型配置排在父类型之前也能正确注册。
 - `fields` 的键必须已在 `event_type` 的继承链上声明；取值可以是字面量，或含占位符的模板：`{value}`（当前值，三位小数）、`{threshold}`（阈值，三位小数）、`{point}`（点位 ID）、`{source}`（事件源对象 ID）。模板展开后按声明类型解析，配置校验期就会拒绝非法值；数组字段的字符串元素同样支持模板，元素需满足 Double 有限性与 Int32 范围校验。
 - 触发时通过 `UA_Server_createEvent` 的 `eventFields` 传入 `QualifiedName(0, "/<字段名>")`，未配置 `event_type` 的规则仍走 `BaseEventType`。
-- 事件触发成功时，规则字段的类型化值随事件一起写入历史（内存 + 可选 SQLite `history_events.extra_fields_json`，旧库启动自动补列）；`read_event_history_with_fields()` 在标准七字段外按 `extra_fields` 选择并解析自定义字段，缺失字段返回空串。`read_event_history_with_filter_and_fields()` 可同时使用自定义 `EventFilter`；历史 `whereClause` 除 Severity 数值比较与 SourceName/Message 等值外，也支持自定义数值字段比较（Int32/Int64/Double）与字符串字段等值。
+- 事件触发成功时，规则字段的类型化值随事件一起写入历史（内存 + 可选 SQLite `history_events.extra_fields_json`，旧库启动自动补列）；`read_event_history_with_fields()` 在标准七字段外按 `extra_fields` 选择并解析自定义字段，缺失字段返回空串。`read_event_history_with_filter_and_fields()` 可同时使用自定义 `EventFilter`；历史 `whereClause` 支持 Severity 数值比较、SourceName/Message 与自定义字符串字段的等值与 Like（`%` / `_` / `\` 转义 / `[...]` 字符列表，大小写敏感）、自定义 Int32/Int64/Double 数值比较、布尔字段等值、Int32/Double 数组字段精确等值，以及基于 ElementOperand 前向引用的 AND / OR / NOT 逻辑组合。
 - 自定义类型（或其配置内父类型）所在 namespace 未在当前端点暴露时，跳过该类型及引用它的规则并记录 warning/错误日志；同端点暴露但父子 namespace 不一致会校验报错。
 
 ## 2. 服务端
@@ -146,7 +146,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 5. 写 25 回落后再写 36，断言重新触发；
 6. severity 低于下限时不进入客户端通道，低阈值订阅仍可收到；
 7. 断开客户端后新建会话，重新发现并订阅，仍能收到新事件；
-8. `custom_event_type_is_created_and_fields_selected`：声明 `[[event_types]]` + 规则 `fields`，订阅带 `extra_fields`，断言事件类型、模板生成字段与自定义字段值；`custom_event_type_supports_array_fields` 覆盖 `double_array` / `int32_array` 字段的数组模板与客户端展示；`custom_event_type_inherits_configured_parent_fields` 覆盖子类型排在父类型之前、继承字段参与事件下发；`event_history_persists_custom_event_fields_and_filters` 覆盖自定义字段（含数组）随事件历史落盘、重启恢复与按自定义字段 WhereClause 过滤；
+8. `custom_event_type_is_created_and_fields_selected`：声明 `[[event_types]]` + 规则 `fields`，订阅带 `extra_fields`，断言事件类型、模板生成字段与自定义字段值；`custom_event_type_supports_array_fields` 覆盖 `double_array` / `int32_array` 字段的数组模板与客户端展示；`custom_event_type_inherits_configured_parent_fields` 覆盖子类型排在父类型之前、继承字段参与事件下发；`event_history_persists_custom_event_fields_and_filters` 覆盖自定义字段（含布尔与数组）随事件历史落盘、重启恢复，以及按自定义字段 WhereClause 的文本/数值/布尔/数组/Like 与 AND/OR/NOT 逻辑组合过滤；
 9. `where_clause_filters_low_severity_on_server_side`：用 open62541 原始订阅 + `event_filter_with_min_severity(700)`，
    回调不做任何客户端过滤、只计数；触发 severity 500 不送达，触发 900 只收到 900（证明过滤在服务端）；
 10. `event_burst_thousand_per_second_keeps_delivery_and_server_responsive`（`comm-opcua` 进程内压测）：
@@ -158,6 +158,6 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 - severity 下限过滤已下推到服务端 WhereClause（客户端保留兜底；不支持事件滤镜的服务端自动回退为客户端过滤）。
 - TUI 事件面板已验证真实回调、入队与渲染；队列在 10000 条注入下保持 1024 上限并正确累计 dropped；真实网络压测见 §5 第 9 条（约 1024 条/秒，收到 97.5%）。
-- 自定义 EventType 支持沿配置内 `super_type` 链继承字段，也支持 NodeId 文本父类型；字段支持标量与一维 `Double[]` / `Int32[]`，不支持结构体字段；事件历史支持标准七字段 + 自定义字段（需调用 `read_event_history_with_fields` / `read_event_history_with_filter_and_fields` 显式声明字段名），历史 WhereClause 不支持自定义布尔/数组字段与 Like/And/Or。
+- 自定义 EventType 支持沿配置内 `super_type` 链继承字段，也支持 NodeId 文本父类型；字段支持标量与一维 `Double[]` / `Int32[]`，不支持结构体字段；事件历史支持标准七字段 + 自定义字段（需调用 `read_event_history_with_fields` / `read_event_history_with_filter_and_fields` 显式声明字段名），历史 WhereClause 支持自定义数值/字符串/布尔字段比较、字符串 Like（`%`/`_`/`\` 转义/`[...]` 字符列表）与基于 ElementOperand 的 AND/OR/NOT；仍未覆盖 Between/InList/Bitwise/Cast 等操作符与布尔/数组的非等值比较。
 - 启动与新建对象时 `EventNotifier` 只对配置中显式引用的事件源对象打开；增量热更新新增事件源时会在线打开，移除规则后属性保持为真（不产生事件，避免在已有事件订阅时修改该属性触发 open62541 断言）。
 - 自定义 EventType 自身支持增量热更新：DisplayName/Description、字段集合随配置在线增删，`super_type` 在 NodeId 与配置内父类型之间切换时更新 HasSubtype 父类型引用；同一批新增的父子类型自动拓扑注册；仅 `browse_name`/`namespace` 变化需回退整代重建。

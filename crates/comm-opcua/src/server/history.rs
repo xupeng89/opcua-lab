@@ -11,19 +11,20 @@ use comm_core::{PointQuality, PointState, PointValue};
 use open62541::{DataType as _, Server, ua};
 use open62541_sys::{
     UA_Array_delete, UA_Array_new, UA_ContentFilterElement, UA_DataValue, UA_DeleteEventDetails,
-    UA_DeleteRawModifiedDetails, UA_EventFilter, UA_ExtensionObject, UA_ExtensionObjectEncoding,
-    UA_FilterOperator, UA_HistoryData, UA_HistoryDatabase, UA_HistoryEvent,
-    UA_HistoryEventFieldList, UA_HistoryModifiedData, UA_HistoryReadResponse, UA_HistoryReadResult,
-    UA_HistoryReadValueId, UA_HistoryUpdateResult, UA_LiteralOperand, UA_LocalizedText,
-    UA_ModificationInfo, UA_NS0ID_AGGREGATEFUNCTION_AVERAGE, UA_NS0ID_AGGREGATEFUNCTION_COUNT,
-    UA_NS0ID_AGGREGATEFUNCTION_MAXIMUM, UA_NS0ID_AGGREGATEFUNCTION_MINIMUM,
-    UA_NS0ID_AGGREGATEFUNCTION_TIMEAVERAGE, UA_ReadAtTimeDetails, UA_ReadEventDetails,
-    UA_ReadProcessedDetails, UA_ReadRawModifiedDetails, UA_RequestHeader, UA_Server,
-    UA_SimpleAttributeOperand, UA_String, UA_TYPES, UA_TYPES_DATAVALUE, UA_TYPES_DOUBLE,
-    UA_TYPES_FLOAT, UA_TYPES_HISTORYEVENTFIELDLIST, UA_TYPES_INT32, UA_TYPES_INT64,
-    UA_TYPES_LITERALOPERAND, UA_TYPES_LOCALIZEDTEXT, UA_TYPES_MODIFICATIONINFO,
-    UA_TYPES_SIMPLEATTRIBUTEOPERAND, UA_TYPES_STATUSCODE, UA_TYPES_STRING, UA_TYPES_UINT16,
-    UA_TYPES_UINT32, UA_TYPES_VARIANT, UA_TimestampsToReturn, UA_UpdateDataDetails,
+    UA_DeleteRawModifiedDetails, UA_ElementOperand, UA_EventFilter, UA_ExtensionObject,
+    UA_ExtensionObjectEncoding, UA_FilterOperator, UA_HistoryData, UA_HistoryDatabase,
+    UA_HistoryEvent, UA_HistoryEventFieldList, UA_HistoryModifiedData, UA_HistoryReadResponse,
+    UA_HistoryReadResult, UA_HistoryReadValueId, UA_HistoryUpdateResult, UA_LiteralOperand,
+    UA_LocalizedText, UA_ModificationInfo, UA_NS0ID_AGGREGATEFUNCTION_AVERAGE,
+    UA_NS0ID_AGGREGATEFUNCTION_COUNT, UA_NS0ID_AGGREGATEFUNCTION_MAXIMUM,
+    UA_NS0ID_AGGREGATEFUNCTION_MINIMUM, UA_NS0ID_AGGREGATEFUNCTION_TIMEAVERAGE,
+    UA_ReadAtTimeDetails, UA_ReadEventDetails, UA_ReadProcessedDetails, UA_ReadRawModifiedDetails,
+    UA_RequestHeader, UA_Server, UA_SimpleAttributeOperand, UA_String, UA_TYPES, UA_TYPES_BOOLEAN,
+    UA_TYPES_DATAVALUE, UA_TYPES_DOUBLE, UA_TYPES_ELEMENTOPERAND, UA_TYPES_FLOAT,
+    UA_TYPES_HISTORYEVENTFIELDLIST, UA_TYPES_INT32, UA_TYPES_INT64, UA_TYPES_LITERALOPERAND,
+    UA_TYPES_LOCALIZEDTEXT, UA_TYPES_MODIFICATIONINFO, UA_TYPES_SIMPLEATTRIBUTEOPERAND,
+    UA_TYPES_STATUSCODE, UA_TYPES_STRING, UA_TYPES_UINT16, UA_TYPES_UINT32, UA_TYPES_VARIANT,
+    UA_TimestampsToReturn, UA_UpdateDataDetails,
 };
 use rusqlite::{Connection, params};
 use std::{
@@ -429,19 +430,63 @@ struct HistoryEventPage {
     next_offset: Option<usize>,
 }
 
-/// `whereClause` 的受支持子集：多个二元比较按 AND 组合。
+/// `whereClause` 的受支持子集：标量比较、布尔/数组等值、字符串 Like，
+/// 以及基于 ElementOperand 的 AND / OR / NOT 组合。
 #[derive(Debug)]
 struct EventWhereClause {
-    clauses: Vec<EventFilterClause>,
+    root: FilterExpr,
 }
 
 impl EventWhereClause {
     fn matches(&self, record: &HistoryEventRecord) -> bool {
-        self.clauses.iter().all(|clause| clause.matches(record))
+        self.root.matches(record)
     }
 }
 
-#[derive(Debug)]
+/// 布尔结果表达式；由 ContentFilter 元素索引构建。
+#[derive(Debug, Clone)]
+enum FilterExpr {
+    Compare(EventFilterClause),
+    BoolField(String),
+    Bool(bool),
+    And(Box<FilterExpr>, Box<FilterExpr>),
+    Or(Box<FilterExpr>, Box<FilterExpr>),
+    Not(Box<FilterExpr>),
+}
+
+impl FilterExpr {
+    fn matches(&self, record: &HistoryEventRecord) -> bool {
+        match self {
+            Self::Compare(clause) => clause.matches(record),
+            Self::BoolField(field) => matches!(
+                record.extra_fields.get(field),
+                Some(EventFieldValue::Boolean(true))
+            ),
+            Self::Bool(value) => *value,
+            Self::And(left, right) => left.matches(record) && right.matches(record),
+            Self::Or(left, right) => left.matches(record) || right.matches(record),
+            Self::Not(inner) => !inner.matches(record),
+        }
+    }
+}
+
+/// 解析后的 ContentFilter 元素；ElementOperand 只允许前向引用后续元素。
+#[derive(Debug, Clone)]
+enum FilterNode {
+    Compare(EventFilterClause),
+    And(FilterOperandNode, FilterOperandNode),
+    Or(FilterOperandNode, FilterOperandNode),
+    Not(FilterOperandNode),
+}
+
+#[derive(Debug, Clone)]
+enum FilterOperandNode {
+    Element(usize),
+    Bool(bool),
+    BoolField(String),
+}
+
+#[derive(Debug, Clone)]
 struct EventFilterClause {
     field: String,
     operator: EventFilterOp,
@@ -460,6 +505,10 @@ impl EventFilterClause {
             ("Message", EventFilterValue::Text(expected)) => {
                 self.operator == EventFilterOp::Equal && record.message == *expected
             }
+            ("SourceName", EventFilterValue::Like(pattern)) => {
+                pattern.matches(record.effective_source_name())
+            }
+            ("Message", EventFilterValue::Like(pattern)) => pattern.matches(&record.message),
             (field, EventFilterValue::Number(expected)) => {
                 let actual = match record.extra_fields.get(field) {
                     Some(EventFieldValue::Int32(value)) => f64::from(*value),
@@ -476,6 +525,32 @@ impl EventFilterClause {
                         Some(EventFieldValue::String(actual)) if actual == expected
                     )
             }
+            (field, EventFilterValue::Like(pattern)) => matches!(
+                record.extra_fields.get(field),
+                Some(EventFieldValue::String(actual)) if pattern.matches(actual)
+            ),
+            (field, EventFilterValue::Boolean(expected)) => {
+                self.operator == EventFilterOp::Equal
+                    && matches!(
+                        record.extra_fields.get(field),
+                        Some(EventFieldValue::Boolean(actual)) if actual == expected
+                    )
+            }
+            (field, EventFilterValue::DoubleArray(expected)) => {
+                self.operator == EventFilterOp::Equal
+                    && matches!(
+                        record.extra_fields.get(field),
+                        Some(EventFieldValue::DoubleArray(actual))
+                            if actual.len() == expected.len() && actual == expected
+                    )
+            }
+            (field, EventFilterValue::Int32Array(expected)) => {
+                self.operator == EventFilterOp::Equal
+                    && matches!(
+                        record.extra_fields.get(field),
+                        Some(EventFieldValue::Int32Array(actual)) if actual == expected
+                    )
+            }
         }
     }
 }
@@ -487,12 +562,155 @@ enum EventFilterOp {
     GreaterThanOrEqual,
     LessThan,
     LessThanOrEqual,
+    Like,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum EventFilterValue {
     Number(f64),
     Text(String),
+    Like(LikePattern),
+    Boolean(bool),
+    DoubleArray(Vec<f64>),
+    Int32Array(Vec<i32>),
+}
+
+/// OPC UA `Like` 通配符模式：`%` 任意长度、`_` 单字符、`\` 转义、
+/// `[abc]` / `[a-z]` / `[^...]` 字符列表；大小写敏感。
+#[derive(Debug, Clone)]
+struct LikePattern {
+    tokens: Vec<LikeToken>,
+}
+
+#[derive(Debug, Clone)]
+enum LikeToken {
+    AnySequence,
+    AnyChar,
+    Literal(char),
+    Class {
+        negated: bool,
+        items: Vec<LikeClassItem>,
+    },
+}
+
+#[derive(Debug, Clone)]
+enum LikeClassItem {
+    Char(char),
+    Range(char, char),
+}
+
+impl LikePattern {
+    fn parse(pattern: &str) -> Option<Self> {
+        let mut chars = pattern.chars();
+        let mut tokens = Vec::new();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '%' => tokens.push(LikeToken::AnySequence),
+                '_' => tokens.push(LikeToken::AnyChar),
+                '\\' => {
+                    let escaped = chars.next().unwrap_or('\\');
+                    tokens.push(LikeToken::Literal(escaped));
+                }
+                '[' => {
+                    let mut negated = false;
+                    let mut raw: Vec<(char, bool)> = Vec::new();
+                    let mut closed = false;
+                    while let Some(ch) = chars.next() {
+                        match ch {
+                            '\\' => {
+                                let escaped = chars.next()?;
+                                raw.push((escaped, true));
+                            }
+                            ']' if !raw.is_empty() => {
+                                closed = true;
+                                break;
+                            }
+                            '^' if raw.is_empty() && !negated => negated = true,
+                            ch => raw.push((ch, false)),
+                        }
+                    }
+                    if !closed || raw.is_empty() {
+                        return None;
+                    }
+                    let mut items = Vec::new();
+                    let mut index = 0;
+                    while index < raw.len() {
+                        if index + 2 < raw.len() && raw[index + 1] == ('-', false) {
+                            let start = raw[index].0;
+                            let end = raw[index + 2].0;
+                            if start > end {
+                                return None;
+                            }
+                            items.push(LikeClassItem::Range(start, end));
+                            index += 3;
+                        } else {
+                            items.push(LikeClassItem::Char(raw[index].0));
+                            index += 1;
+                        }
+                    }
+                    if items.is_empty() {
+                        return None;
+                    }
+                    tokens.push(LikeToken::Class { negated, items });
+                }
+                ch => tokens.push(LikeToken::Literal(ch)),
+            }
+        }
+        Some(Self { tokens })
+    }
+
+    fn matches(&self, text: &str) -> bool {
+        let chars: Vec<char> = text.chars().collect();
+        let token_count = self.tokens.len();
+        let char_count = chars.len();
+        let mut matched = vec![vec![false; char_count + 1]; token_count + 1];
+        matched[0][0] = true;
+        for (token_index, token) in self.tokens.iter().enumerate() {
+            match token {
+                LikeToken::AnySequence => {
+                    let (done, rest) = matched.split_at_mut(token_index + 1);
+                    let current = &done[token_index];
+                    let next = &mut rest[0];
+                    let mut seen = false;
+                    for (out, hit) in next.iter_mut().zip(current.iter()) {
+                        seen |= *hit;
+                        *out = seen;
+                    }
+                }
+                LikeToken::AnyChar => {
+                    for char_index in 0..char_count {
+                        if matched[token_index][char_index] {
+                            matched[token_index + 1][char_index + 1] = true;
+                        }
+                    }
+                }
+                LikeToken::Literal(expected) => {
+                    for char_index in 0..char_count {
+                        if matched[token_index][char_index] && chars[char_index] == *expected {
+                            matched[token_index + 1][char_index + 1] = true;
+                        }
+                    }
+                }
+                LikeToken::Class { negated, items } => {
+                    for char_index in 0..char_count {
+                        if !matched[token_index][char_index] {
+                            continue;
+                        }
+                        let contains = items.iter().any(|item| match item {
+                            LikeClassItem::Char(expected) => chars[char_index] == *expected,
+                            LikeClassItem::Range(start, end) => {
+                                chars[char_index] >= *start && chars[char_index] <= *end
+                            }
+                        });
+                        if contains != *negated {
+                            matched[token_index + 1][char_index + 1] = true;
+                        }
+                    }
+                }
+            }
+        }
+        matched[token_count][char_count]
+    }
 }
 
 fn compare_numbers(actual: f64, operator: EventFilterOp, expected: f64) -> bool {
@@ -502,6 +720,7 @@ fn compare_numbers(actual: f64, operator: EventFilterOp, expected: f64) -> bool 
         EventFilterOp::GreaterThanOrEqual => actual >= expected,
         EventFilterOp::LessThan => actual < expected,
         EventFilterOp::LessThanOrEqual => actual <= expected,
+        EventFilterOp::Like => false,
     }
 }
 
@@ -3029,11 +3248,14 @@ unsafe fn event_field_name(clause: &UA_SimpleAttributeOperand) -> Option<&str> {
 }
 
 /// 解析 `whereClause` 的受支持子集；不支持时返回 `None`，由调用方统一报错。
+///
+/// 标准 ContentFilter 以元素 0 为根，ElementOperand 只能引用后续元素（索引更大）。
+/// 为兼容早期调用方，若全部元素都是独立比较且没有逻辑操作，仍按 AND 合并。
 fn event_where_clause(filter: &UA_EventFilter) -> Option<EventWhereClause> {
     let where_clause = &filter.whereClause;
     if where_clause.elementsSize == 0 {
         return Some(EventWhereClause {
-            clauses: Vec::new(),
+            root: FilterExpr::Bool(true),
         });
     }
     if where_clause.elements.is_null() {
@@ -3043,11 +3265,120 @@ fn event_where_clause(filter: &UA_EventFilter) -> Option<EventWhereClause> {
     // SAFETY: open62541 保证 elements 按 elementsSize 指向有效数组。
     let elements =
         unsafe { std::slice::from_raw_parts(where_clause.elements, where_clause.elementsSize) };
-    let mut clauses = Vec::with_capacity(elements.len());
-    for element in elements {
-        clauses.push(event_filter_clause(element)?);
+    let mut nodes = Vec::with_capacity(elements.len());
+    for (index, element) in elements.iter().enumerate() {
+        nodes.push(event_filter_node(element, index, elements.len())?);
     }
-    Some(EventWhereClause { clauses })
+    let root = if nodes
+        .iter()
+        .all(|node| matches!(node, FilterNode::Compare(_)))
+    {
+        let mut comparisons = Vec::with_capacity(nodes.len());
+        for node in &nodes {
+            let FilterNode::Compare(clause) = node else {
+                unreachable!("所有节点均为比较");
+            };
+            comparisons.push(FilterExpr::Compare(clause.clone()));
+        }
+        let mut iter = comparisons.into_iter();
+        let first = iter.next()?;
+        iter.fold(first, |left, right| {
+            FilterExpr::And(Box::new(left), Box::new(right))
+        })
+    } else {
+        build_filter_expr(&nodes, 0)?
+    };
+    Some(EventWhereClause { root })
+}
+
+fn build_filter_expr(nodes: &[FilterNode], index: usize) -> Option<FilterExpr> {
+    let node = nodes.get(index)?;
+    match node {
+        FilterNode::Compare(clause) => Some(FilterExpr::Compare(clause.clone())),
+        FilterNode::And(left, right) => Some(FilterExpr::And(
+            Box::new(build_filter_operand(nodes, left)?),
+            Box::new(build_filter_operand(nodes, right)?),
+        )),
+        FilterNode::Or(left, right) => Some(FilterExpr::Or(
+            Box::new(build_filter_operand(nodes, left)?),
+            Box::new(build_filter_operand(nodes, right)?),
+        )),
+        FilterNode::Not(inner) => Some(FilterExpr::Not(Box::new(build_filter_operand(
+            nodes, inner,
+        )?))),
+    }
+}
+
+fn build_filter_operand(nodes: &[FilterNode], operand: &FilterOperandNode) -> Option<FilterExpr> {
+    match operand {
+        FilterOperandNode::Element(index) => build_filter_expr(nodes, *index),
+        FilterOperandNode::Bool(value) => Some(FilterExpr::Bool(*value)),
+        FilterOperandNode::BoolField(field) => Some(FilterExpr::BoolField(field.clone())),
+    }
+}
+
+fn event_filter_node(
+    element: &UA_ContentFilterElement,
+    index: usize,
+    total: usize,
+) -> Option<FilterNode> {
+    match element.filterOperator {
+        UA_FilterOperator::UA_FILTEROPERATOR_AND | UA_FilterOperator::UA_FILTEROPERATOR_OR => {
+            if element.filterOperandsSize != 2 || element.filterOperands.is_null() {
+                return None;
+            }
+            // SAFETY: 两个操作数都由调用期间有效的过滤器持有。
+            let operands = unsafe {
+                std::slice::from_raw_parts(element.filterOperands, element.filterOperandsSize)
+            };
+            let left = event_filter_operand(&operands[0], index, total)?;
+            let right = event_filter_operand(&operands[1], index, total)?;
+            if element.filterOperator == UA_FilterOperator::UA_FILTEROPERATOR_AND {
+                Some(FilterNode::And(left, right))
+            } else {
+                Some(FilterNode::Or(left, right))
+            }
+        }
+        UA_FilterOperator::UA_FILTEROPERATOR_NOT => {
+            if element.filterOperandsSize != 1 || element.filterOperands.is_null() {
+                return None;
+            }
+            // SAFETY: 单个操作数由调用期间有效的过滤器持有。
+            let operands = unsafe {
+                std::slice::from_raw_parts(element.filterOperands, element.filterOperandsSize)
+            };
+            Some(FilterNode::Not(event_filter_operand(
+                &operands[0],
+                index,
+                total,
+            )?))
+        }
+        _ => event_filter_clause(element).map(FilterNode::Compare),
+    }
+}
+
+fn event_filter_operand(
+    operand: &UA_ExtensionObject,
+    current: usize,
+    total: usize,
+) -> Option<FilterOperandNode> {
+    // SAFETY: 操作数由调用期间有效的过滤器持有。
+    if let Some(element) =
+        unsafe { extension_decoded::<UA_ElementOperand>(operand, UA_TYPES_ELEMENTOPERAND) }
+    {
+        let index = usize::try_from(element.index).ok()?;
+        if index <= current || index >= total {
+            return None;
+        }
+        return Some(FilterOperandNode::Element(index));
+    }
+    // SAFETY: 操作数由调用期间有效的过滤器持有。
+    if let Some(EventFilterValue::Boolean(value)) = unsafe { event_filter_value(operand) } {
+        return Some(FilterOperandNode::Bool(value));
+    }
+    // SAFETY: 操作数由调用期间有效的过滤器持有。
+    let field = unsafe { event_filter_field(operand) }?;
+    Some(FilterOperandNode::BoolField(field))
 }
 
 fn event_filter_clause(element: &UA_ContentFilterElement) -> Option<EventFilterClause> {
@@ -3059,7 +3390,7 @@ fn event_filter_clause(element: &UA_ContentFilterElement) -> Option<EventFilterC
         unsafe { std::slice::from_raw_parts(element.filterOperands, element.filterOperandsSize) };
     // SAFETY: 两个操作数都由调用期间有效的过滤器持有。
     let field = unsafe { event_filter_field(&operands[0]) }?;
-    let value = unsafe { event_filter_value(&operands[1]) }?;
+    let raw_value = unsafe { event_filter_value(&operands[1]) }?;
     let operator = match element.filterOperator {
         UA_FilterOperator::UA_FILTEROPERATOR_EQUALS => EventFilterOp::Equal,
         UA_FilterOperator::UA_FILTEROPERATOR_GREATERTHAN => EventFilterOp::GreaterThan,
@@ -3068,19 +3399,32 @@ fn event_filter_clause(element: &UA_ContentFilterElement) -> Option<EventFilterC
         }
         UA_FilterOperator::UA_FILTEROPERATOR_LESSTHAN => EventFilterOp::LessThan,
         UA_FilterOperator::UA_FILTEROPERATOR_LESSTHANOREQUAL => EventFilterOp::LessThanOrEqual,
+        UA_FilterOperator::UA_FILTEROPERATOR_LIKE => EventFilterOp::Like,
         _ => return None,
     };
 
-    let value = match (field.as_str(), value) {
-        ("Severity", EventFilterValue::Number(value)) => EventFilterValue::Number(value),
-        ("SourceName" | "Message", EventFilterValue::Text(_))
+    let value = match (operator, raw_value) {
+        (EventFilterOp::Like, EventFilterValue::Text(pattern)) => {
+            EventFilterValue::Like(LikePattern::parse(&pattern)?)
+        }
+        (EventFilterOp::Like, _) => return None,
+        (_, EventFilterValue::Text(_)) if operator != EventFilterOp::Equal => return None,
+        (_, EventFilterValue::Boolean(_))
+        | (_, EventFilterValue::DoubleArray(_))
+        | (_, EventFilterValue::Int32Array(_))
             if operator != EventFilterOp::Equal =>
         {
             return None;
         }
-        (_, EventFilterValue::Text(_)) if operator != EventFilterOp::Equal => return None,
         (_, value) => value,
     };
+    match (field.as_str(), &value) {
+        ("Severity", EventFilterValue::Number(_)) => {}
+        ("Severity", _) => return None,
+        ("SourceName" | "Message", EventFilterValue::Text(_) | EventFilterValue::Like(_)) => {}
+        ("SourceName" | "Message", _) => return None,
+        _ => {}
+    }
     Some(EventFilterClause {
         field,
         operator,
@@ -3106,12 +3450,31 @@ unsafe fn event_filter_value(operand: &UA_ExtensionObject) -> Option<EventFilter
     let literal =
         unsafe { extension_decoded::<UA_LiteralOperand>(operand, UA_TYPES_LITERALOPERAND) }?;
     let value = &literal.value;
-    if value.data.is_null() || value.arrayLength != 0 || value.type_.is_null() {
+    if value.data.is_null() || value.type_.is_null() {
         return None;
+    }
+    if value.arrayLength != 0 {
+        // SAFETY: 数组 Variant 的 data 指向 arrayLength 个对应类型的元素。
+        return unsafe {
+            if ptr::eq(value.type_, &UA_TYPES[UA_TYPES_DOUBLE as usize]) {
+                let values =
+                    std::slice::from_raw_parts(value.data.cast::<f64>(), value.arrayLength);
+                Some(EventFilterValue::DoubleArray(values.to_vec()))
+            } else if ptr::eq(value.type_, &UA_TYPES[UA_TYPES_INT32 as usize]) {
+                let values =
+                    std::slice::from_raw_parts(value.data.cast::<i32>(), value.arrayLength);
+                Some(EventFilterValue::Int32Array(values.to_vec()))
+            } else {
+                None
+            }
+        };
     }
 
     // SAFETY: 标量 Variant 的 data 指向对应类型的单值。
     unsafe {
+        if ptr::eq(value.type_, &UA_TYPES[UA_TYPES_BOOLEAN as usize]) {
+            return Some(EventFilterValue::Boolean(*value.data.cast::<bool>()));
+        }
         if ptr::eq(value.type_, &UA_TYPES[UA_TYPES_UINT16 as usize]) {
             return Some(EventFilterValue::Number(f64::from(
                 *value.data.cast::<u16>(),
@@ -3728,6 +4091,31 @@ mod tests {
             timestamp,
             revision: 0,
         }
+    }
+
+    #[test]
+    fn like_pattern_supports_wildcards_classes_and_escaping() {
+        assert!(
+            LikePattern::parse("inherited-%")
+                .unwrap()
+                .matches("inherited-parent")
+        );
+        assert!(
+            !LikePattern::parse("inherited-%")
+                .unwrap()
+                .matches("other-parent")
+        );
+        assert!(LikePattern::parse("_ould").unwrap().matches("would"));
+        assert!(!LikePattern::parse("_ould").unwrap().matches("world"));
+        assert!(LikePattern::parse("[a-c]bc").unwrap().matches("bbc"));
+        assert!(!LikePattern::parse("[^a-c]bc").unwrap().matches("bbc"));
+        assert!(LikePattern::parse(r"5\%").unwrap().matches("5%"));
+        assert!(LikePattern::parse(r"5\_").unwrap().matches("5_"));
+        assert!(LikePattern::parse("5[%]").unwrap().matches("5%"));
+        assert!(LikePattern::parse("%en%").unwrap().matches("green"));
+        assert!(!LikePattern::parse("Main%").unwrap().matches("main%"));
+        assert!(LikePattern::parse("[").is_none());
+        assert!(LikePattern::parse("[z-a]").is_none());
     }
 
     #[test]

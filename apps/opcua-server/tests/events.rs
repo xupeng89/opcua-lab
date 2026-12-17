@@ -167,6 +167,7 @@ fields = [
   { name = "Point", data_type = "string" },
   { name = "LimitLabel", data_type = "string" },
   { name = "Samples", data_type = "double_array" },
+  { name = "Active", data_type = "boolean" },
 ]
 
 [[events]]
@@ -179,7 +180,7 @@ threshold = 30.0
 severity = 700
 message = "Derived temperature alarm"
 event_type = "Process.HighTemperatureDerived"
-fields = { CurrentValue = "{value}", Point = "{point}", LimitLabel = "inherited-parent", Samples = "[{value}, 2.5]" }
+fields = { CurrentValue = "{value}", Point = "{point}", LimitLabel = "inherited-parent", Samples = "[{value}, 2.5]", Active = true }
 "#;
 
 #[tokio::test]
@@ -274,10 +275,17 @@ async fn event_history_persists_custom_event_fields_and_filters() -> Result<()> 
         .as_nanos();
     let start = ua::DateTime::try_from_unix_timestamp_nanos(i128::try_from(now)? - 60_000_000_000)?;
     let end = ua::DateTime::try_from_unix_timestamp_nanos(i128::try_from(now)? + 60_000_000_000)?;
-    let extra_names: Vec<String> = ["CurrentValue", "Point", "LimitLabel", "Samples", "Missing"]
-        .iter()
-        .map(|name| (*name).to_owned())
-        .collect();
+    let extra_names: Vec<String> = [
+        "CurrentValue",
+        "Point",
+        "LimitLabel",
+        "Samples",
+        "Active",
+        "Missing",
+    ]
+    .iter()
+    .map(|name| (*name).to_owned())
+    .collect();
 
     let mut history = connect_sync(&endpoint, &SecuritySettings::default())?;
     let events =
@@ -302,6 +310,11 @@ async fn event_history_persists_custom_event_fields_and_filters() -> Result<()> 
         extras.get("Samples").map(String::as_str),
         Some("[41.000, 2.500]"),
         "历史自定义数组字段应保留数组值"
+    );
+    assert_eq!(
+        extras.get("Active").map(String::as_str),
+        Some("true"),
+        "历史自定义布尔字段应保留原值"
     );
     assert_eq!(
         extras.get("Missing").map(String::as_str),
@@ -366,6 +379,219 @@ async fn event_history_persists_custom_event_fields_and_filters() -> Result<()> 
                 .iter()
                 .any(|event| event.message.contains("Derived temperature alarm")),
             "按数值自定义字段过滤应命中事件: {numeric_hits:?}"
+        );
+
+        // 布尔字段 Equal。
+        let bool_field: Box<dyn FilterOperand> = Box::new(operand("Active"));
+        let true_literal: Box<dyn FilterOperand> = Box::new(ua::LiteralOperand::new(
+            ua::Variant::scalar(ua::Boolean::new(true)),
+        ));
+        let active_true = ua::ContentFilterElement::init()
+            .with_filter_operator(ua::FilterOperator::EQUALS)
+            .with_filter_operands(&[bool_field, true_literal]);
+        let active_true_filter = event_history_filter_with_fields(0, &extra_names)
+            .with_where_clause(ua::ContentFilter::init().with_elements(&[active_true]));
+        let active_true_hits = read_event_history_with_filter_and_fields(
+            &mut history,
+            &process,
+            &start,
+            &end,
+            0,
+            &active_true_filter,
+            &extra_names,
+        )?;
+        assert!(
+            active_true_hits
+                .iter()
+                .any(|event| event.message.contains("Derived temperature alarm")),
+            "布尔字段 Active=true 应命中事件: {active_true_hits:?}"
+        );
+
+        let false_literal: Box<dyn FilterOperand> = Box::new(ua::LiteralOperand::new(
+            ua::Variant::scalar(ua::Boolean::new(false)),
+        ));
+        let active_false = ua::ContentFilterElement::init()
+            .with_filter_operator(ua::FilterOperator::EQUALS)
+            .with_filter_operands(&[Box::new(operand("Active")), false_literal]);
+        let active_false_filter = event_history_filter_with_fields(0, &extra_names)
+            .with_where_clause(ua::ContentFilter::init().with_elements(&[active_false]));
+        let active_false_hits = read_event_history_with_filter_and_fields(
+            &mut history,
+            &process,
+            &start,
+            &end,
+            0,
+            &active_false_filter,
+            &extra_names,
+        )?;
+        assert!(
+            active_false_hits.is_empty(),
+            "布尔字段 Active=false 不应命中 Active=true 的事件: {active_false_hits:?}"
+        );
+
+        // 数组字段 Equal（精确匹配元素与长度）。
+        let array_field: Box<dyn FilterOperand> = Box::new(operand("Samples"));
+        let array_literal: Box<dyn FilterOperand> =
+            Box::new(ua::LiteralOperand::new(ua::Variant::array(
+                ua::Array::from_slice(&[ua::Double::new(41.0), ua::Double::new(2.5)]),
+            )));
+        let samples_equal = ua::ContentFilterElement::init()
+            .with_filter_operator(ua::FilterOperator::EQUALS)
+            .with_filter_operands(&[array_field, array_literal]);
+        let samples_filter = event_history_filter_with_fields(0, &extra_names)
+            .with_where_clause(ua::ContentFilter::init().with_elements(&[samples_equal]));
+        let samples_hits = read_event_history_with_filter_and_fields(
+            &mut history,
+            &process,
+            &start,
+            &end,
+            0,
+            &samples_filter,
+            &extra_names,
+        )?;
+        assert!(
+            samples_hits
+                .iter()
+                .any(|event| event.message.contains("Derived temperature alarm")),
+            "数组字段 Samples 精确匹配应命中事件: {samples_hits:?}"
+        );
+
+        let wrong_array_literal: Box<dyn FilterOperand> =
+            Box::new(ua::LiteralOperand::new(ua::Variant::array(
+                ua::Array::from_slice(&[ua::Double::new(41.0), ua::Double::new(2.0)]),
+            )));
+        let samples_wrong = ua::ContentFilterElement::init()
+            .with_filter_operator(ua::FilterOperator::EQUALS)
+            .with_filter_operands(&[Box::new(operand("Samples")), wrong_array_literal]);
+        let samples_wrong_filter = event_history_filter_with_fields(0, &extra_names)
+            .with_where_clause(ua::ContentFilter::init().with_elements(&[samples_wrong]));
+        let samples_wrong_hits = read_event_history_with_filter_and_fields(
+            &mut history,
+            &process,
+            &start,
+            &end,
+            0,
+            &samples_wrong_filter,
+            &extra_names,
+        )?;
+        assert!(
+            samples_wrong_hits.is_empty(),
+            "数组字段不等值不应命中事件: {samples_wrong_hits:?}"
+        );
+
+        // 字符串 Like：% 任意长度、_ 单字符，大小写敏感。
+        let label_like = ua::ContentFilterElement::init()
+            .with_filter_operator(ua::FilterOperator::LIKE)
+            .with_filter_operands(&[
+                Box::new(operand("LimitLabel")) as Box<dyn FilterOperand>,
+                Box::new(ua::LiteralOperand::new(ua::Variant::scalar(
+                    ua::String::new("inherited-%")?,
+                ))),
+            ]);
+        let label_like_filter = event_history_filter_with_fields(0, &extra_names)
+            .with_where_clause(ua::ContentFilter::init().with_elements(&[label_like]));
+        let label_like_hits = read_event_history_with_filter_and_fields(
+            &mut history,
+            &process,
+            &start,
+            &end,
+            0,
+            &label_like_filter,
+            &extra_names,
+        )?;
+        assert!(
+            label_like_hits
+                .iter()
+                .any(|event| event.message.contains("Derived temperature alarm")),
+            "Like 模式应命中自定义字符串字段: {label_like_hits:?}"
+        );
+
+        let label_like_miss = ua::ContentFilterElement::init()
+            .with_filter_operator(ua::FilterOperator::LIKE)
+            .with_filter_operands(&[
+                Box::new(operand("LimitLabel")) as Box<dyn FilterOperand>,
+                Box::new(ua::LiteralOperand::new(ua::Variant::scalar(
+                    ua::String::new("Inherited-%")?,
+                ))),
+            ]);
+        let label_like_miss_filter = event_history_filter_with_fields(0, &extra_names)
+            .with_where_clause(ua::ContentFilter::init().with_elements(&[label_like_miss]));
+        let label_like_miss_hits = read_event_history_with_filter_and_fields(
+            &mut history,
+            &process,
+            &start,
+            &end,
+            0,
+            &label_like_miss_filter,
+            &extra_names,
+        )?;
+        assert!(
+            label_like_miss_hits.is_empty(),
+            "Like 应大小写敏感: {label_like_miss_hits:?}"
+        );
+
+        // 逻辑组合：(Point=Other OR LimitLabel Like inherited-%) AND NOT(Active=false)。
+        // 元素 0 为根，ElementOperand 引用后续元素（open62541 规则）。
+        let reference = |index: u32| -> Box<dyn FilterOperand> {
+            Box::new(ua::ElementOperand::init().with_index(index))
+        };
+        let root_and = ua::ContentFilterElement::init()
+            .with_filter_operator(ua::FilterOperator::AND)
+            .with_filter_operands(&[reference(1), reference(2)]);
+        let or_element = ua::ContentFilterElement::init()
+            .with_filter_operator(ua::FilterOperator::OR)
+            .with_filter_operands(&[reference(3), reference(4)]);
+        let not_element = ua::ContentFilterElement::init()
+            .with_filter_operator(ua::FilterOperator::NOT)
+            .with_filter_operands(&[reference(5)]);
+        let point_other = ua::ContentFilterElement::init()
+            .with_filter_operator(ua::FilterOperator::EQUALS)
+            .with_filter_operands(&[
+                Box::new(operand("Point")) as Box<dyn FilterOperand>,
+                Box::new(ua::LiteralOperand::new(ua::Variant::scalar(
+                    ua::String::new("Other")?,
+                ))),
+            ]);
+        let label_like_for_logic = ua::ContentFilterElement::init()
+            .with_filter_operator(ua::FilterOperator::LIKE)
+            .with_filter_operands(&[
+                Box::new(operand("LimitLabel")) as Box<dyn FilterOperand>,
+                Box::new(ua::LiteralOperand::new(ua::Variant::scalar(
+                    ua::String::new("inherited-%")?,
+                ))),
+            ]);
+        let active_false_for_logic = ua::ContentFilterElement::init()
+            .with_filter_operator(ua::FilterOperator::EQUALS)
+            .with_filter_operands(&[
+                Box::new(operand("Active")) as Box<dyn FilterOperand>,
+                Box::new(ua::LiteralOperand::new(ua::Variant::scalar(
+                    ua::Boolean::new(false),
+                ))),
+            ]);
+        let logic_filter = event_history_filter_with_fields(0, &extra_names).with_where_clause(
+            ua::ContentFilter::init().with_elements(&[
+                root_and,
+                or_element,
+                not_element,
+                point_other,
+                label_like_for_logic,
+                active_false_for_logic,
+            ]),
+        );
+        let logic_hits = read_event_history_with_filter_and_fields(
+            &mut history,
+            &process,
+            &start,
+            &end,
+            0,
+            &logic_filter,
+            &extra_names,
+        )?;
+        assert!(
+            logic_hits
+                .iter()
+                .any(|event| event.message.contains("Derived temperature alarm")),
+            "AND/OR/NOT + ElementOperand 组合应命中事件: {logic_hits:?}"
         );
     }
     history.disconnect();
