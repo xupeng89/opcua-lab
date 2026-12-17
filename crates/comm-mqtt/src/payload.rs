@@ -20,7 +20,9 @@
 //! 让外部系统声明类型会导致「写错类型却覆盖成功」，宁可报类型不匹配。
 
 use anyhow::{Context, Result, bail};
-use comm_core::{PointQuality, PointState, PointValue};
+use comm_core::{
+    PointQuality, PointState, PointValue, StructureField, StructureFieldValue, StructureValue,
+};
 use serde_json::{Map, Value};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -134,9 +136,42 @@ fn convert(raw: Value, current: &PointValue) -> Result<PointValue> {
         PointValue::String(_) => PointValue::String(as_string(&raw)?),
         PointValue::DoubleArray(_) => PointValue::DoubleArray(as_array(&raw, as_f64)?),
         PointValue::Int32Array(_) => PointValue::Int32Array(as_array(&raw, as_i32)?),
-        // 结构体点位暂不支持 MQTT 下行写入（整值 JSON 语义端点未定义，避免半套解析）。
-        PointValue::Structure(_) => bail!("MQTT 下行不支持结构点位"),
+        PointValue::Structure(current) => PointValue::Structure(convert_structure(&raw, current)?),
     })
+}
+
+/// 整值结构对象：字段集合与类型必须与当前结构值完全一致。
+///
+/// 字段顺序按当前结构定义重排；缺少字段、未知字段或字段类型不匹配都直接拒绝，
+/// 不做部分合并（与 OPC UA 结构写入的整值覆盖语义一致）。
+fn convert_structure(raw: &Value, current: &StructureValue) -> Result<StructureValue> {
+    let Value::Object(object) = raw else {
+        bail!("结构点位需要 JSON 对象");
+    };
+    for key in object.keys() {
+        anyhow::ensure!(
+            current.fields.iter().any(|field| &field.name == key),
+            "未知结构字段 {key}"
+        );
+    }
+    let mut fields = Vec::with_capacity(current.fields.len());
+    for field in &current.fields {
+        let raw_field = object
+            .get(&field.name)
+            .with_context(|| format!("缺少结构字段 {}", field.name))?;
+        let value = match &field.value {
+            StructureFieldValue::Boolean(_) => StructureFieldValue::Boolean(as_bool(raw_field)?),
+            StructureFieldValue::Int32(_) => StructureFieldValue::Int32(as_i32(raw_field)?),
+            StructureFieldValue::Int64(_) => StructureFieldValue::Int64(as_i64(raw_field)?),
+            StructureFieldValue::Double(_) => StructureFieldValue::Double(as_f64(raw_field)?),
+            StructureFieldValue::String(_) => StructureFieldValue::String(as_string(raw_field)?),
+        };
+        fields.push(StructureField {
+            name: field.name.clone(),
+            value,
+        });
+    }
+    Ok(StructureValue { fields })
 }
 
 fn as_bool(raw: &Value) -> Result<bool> {
@@ -280,6 +315,87 @@ mod tests {
             decode_value("42", &PointValue::Int64(0)).unwrap(),
             PointValue::Int64(42)
         );
+    }
+
+    fn structure_value() -> PointValue {
+        PointValue::Structure(comm_core::StructureValue {
+            fields: vec![
+                comm_core::StructureField {
+                    name: "Kp".into(),
+                    value: comm_core::StructureFieldValue::Double(1.0),
+                },
+                comm_core::StructureField {
+                    name: "Enabled".into(),
+                    value: comm_core::StructureFieldValue::Boolean(true),
+                },
+                comm_core::StructureField {
+                    name: "Count".into(),
+                    value: comm_core::StructureFieldValue::Int64(10),
+                },
+                comm_core::StructureField {
+                    name: "Name".into(),
+                    value: comm_core::StructureFieldValue::String("pid".into()),
+                },
+                comm_core::StructureField {
+                    name: "Mode".into(),
+                    value: comm_core::StructureFieldValue::Int32(1),
+                },
+            ],
+        })
+    }
+
+    #[test]
+    fn structure_encodes_as_object_and_accepts_downlink_object() {
+        let current = structure_value();
+        let encoded = encode(&state(current.clone()));
+        let parsed: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(parsed["type"], "structure");
+        assert_eq!(
+            parsed["value"],
+            serde_json::json!({"Kp":1.0,"Enabled":true,"Count":10,"Name":"pid","Mode":1})
+        );
+
+        let payload = r#"{"value":{"Name":"pid-2","Mode":0,"Kp":2.5,"Enabled":false,"Count":42}}"#;
+        assert_eq!(
+            decode_value(payload, &current).unwrap(),
+            PointValue::Structure(comm_core::StructureValue {
+                fields: vec![
+                    comm_core::StructureField {
+                        name: "Kp".into(),
+                        value: comm_core::StructureFieldValue::Double(2.5),
+                    },
+                    comm_core::StructureField {
+                        name: "Enabled".into(),
+                        value: comm_core::StructureFieldValue::Boolean(false),
+                    },
+                    comm_core::StructureField {
+                        name: "Count".into(),
+                        value: comm_core::StructureFieldValue::Int64(42),
+                    },
+                    comm_core::StructureField {
+                        name: "Name".into(),
+                        value: comm_core::StructureFieldValue::String("pid-2".into()),
+                    },
+                    comm_core::StructureField {
+                        name: "Mode".into(),
+                        value: comm_core::StructureFieldValue::Int32(0),
+                    },
+                ],
+            })
+        );
+
+        for invalid in [
+            r#"{"value":1}"#,
+            r#"{"value":{"Kp":2.5}}"#,
+            r#"{"value":{"Kp":2.5,"Enabled":false,"Count":42,"Name":"pid-2","Mode":0,"Extra":1}}"#,
+            r#"{"value":{"Kp":"bad","Enabled":false,"Count":42,"Name":"pid-2","Mode":0}}"#,
+            r#"{"value":{"Kp":2.5,"Enabled":false,"Count":42,"Name":"pid-2","Mode":3000000000}}"#,
+        ] {
+            assert!(
+                decode_value(invalid, &current).is_err(),
+                "非法结构下行应被拒绝: {invalid}"
+            );
+        }
     }
 
     #[test]

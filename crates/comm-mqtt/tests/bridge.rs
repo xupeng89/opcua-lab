@@ -242,6 +242,111 @@ async fn writes_store_from_set_topic_and_echoes_back() {
 }
 
 #[tokio::test]
+async fn structure_downlink_accepts_whole_object_and_rejects_partial() {
+    use comm_core::{StructureField, StructureFieldValue, StructureValue};
+
+    let broker = spawn_broker().await;
+    let store = Arc::new(PointStore::new(64));
+    let initial = PointValue::Structure(StructureValue {
+        fields: vec![
+            StructureField {
+                name: "Kp".into(),
+                value: StructureFieldValue::Double(1.0),
+            },
+            StructureField {
+                name: "Name".into(),
+                value: StructureFieldValue::String("pid-1".into()),
+            },
+            StructureField {
+                name: "Mode".into(),
+                value: StructureFieldValue::Int32(1),
+            },
+        ],
+    });
+    store.register(POINT, initial).unwrap();
+    store
+        .register_metadata(
+            POINT.into(),
+            PointMetadata {
+                writable: true,
+                min: None,
+                max: None,
+            },
+        )
+        .unwrap();
+
+    let handle = spawn(
+        Arc::clone(&store),
+        connection(broker.addr.port(), MqttRole::Both),
+    )
+    .expect("启动桥接");
+
+    let connected = wait_until(
+        || {
+            broker
+                .connections
+                .load(std::sync::atomic::Ordering::Relaxed)
+                >= 1
+        },
+        Duration::from_secs(5),
+    )
+    .await;
+    assert!(connected, "客户端未连上 broker");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    broker
+        .inject
+        .send((
+            format!("{PREFIX}/set/{POINT}"),
+            br#"{"value":{"Kp":2.5,"Name":"pid-2","Mode":0}}"#.to_vec(),
+        ))
+        .expect("注入结构下行指令");
+    let expected = PointValue::Structure(StructureValue {
+        fields: vec![
+            StructureField {
+                name: "Kp".into(),
+                value: StructureFieldValue::Double(2.5),
+            },
+            StructureField {
+                name: "Name".into(),
+                value: StructureFieldValue::String("pid-2".into()),
+            },
+            StructureField {
+                name: "Mode".into(),
+                value: StructureFieldValue::Int32(0),
+            },
+        ],
+    });
+    let written = wait_until(
+        || {
+            store
+                .get(POINT)
+                .map(|state| state.value == expected)
+                .unwrap_or(false)
+        },
+        Duration::from_secs(3),
+    )
+    .await;
+    assert!(written, "结构下行整值对象没有写进 PointStore");
+    assert_eq!(handle.stats().written, 1);
+
+    // 缺字段的结构对象应被拒绝，值不变。
+    broker
+        .inject
+        .send((
+            format!("{PREFIX}/set/{POINT}"),
+            br#"{"value":{"Kp":3.0}}"#.to_vec(),
+        ))
+        .expect("注入非法结构下行指令");
+    let rejected = wait_until(|| handle.stats().rejected >= 1, Duration::from_secs(3)).await;
+    assert!(rejected, "缺字段的结构下行应被拒绝并计数");
+    assert_eq!(store.get(POINT).unwrap().value, expected);
+    assert_eq!(handle.stats().written, 1);
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
 async fn rejects_type_mismatch_and_unknown_points() {
     let broker = spawn_broker().await;
     let store = Arc::new(PointStore::new(64));

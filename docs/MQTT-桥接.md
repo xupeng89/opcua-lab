@@ -52,7 +52,7 @@ TLS 三种组合：只配 `ca_file`（单向认证，校验 broker）、再配�
 | 方向 | Topic | Payload |
 |---|---|---|
 | 上行 | `<prefix>/points/<point_id>` | `{"value":1.5,"type":"double","quality":"good","ts_ms":1763500000000,"revision":42}` |
-| 下行 | `<prefix>/set/<point_id>` | `{"value":1.5}`，也接受裸值 `1.5` / `true` / `hello` |
+| 下行 | `<prefix>/set/<point_id>` | `{"value":1.5}`，也接受裸值 `1.5` / `true` / `hello`；结构点位为整值对象 `{"value":{"Kp":1.0,"Name":"pid-1"}}` |
 
 两条约定不是装饰：
 
@@ -62,6 +62,8 @@ TLS 三种组合：只配 `ca_file`（单向认证，校验 broker）、再配�
 `type` 字段只在上行出现，作用是自描述：JSON 数字本身分不清 i32 / i64 / f64，外部系统（Node-RED、组态软件）靠它决定怎么解释 `value`。
 
 **下行不信任 `type`**：目标类型一律以 `PointStore` 里的当前值为准。让外部系统声明类型会带来「声明错了也写成功」——比如把 `3.7` 写进 Int32 被静默截成 `3`，现场极难排查。类型对不上就报错并计 `rejected`。
+
+结构点位的下行值是整值 JSON 对象（外层仍是 `{"value": ...}`），字段集合与类型必须与当前结构值一致：缺字段、未知字段、字段类型不符或整数越界都直接拒绝并计 `rejected`，不做部分字段合并；枚举字段按 Int32 数值填写。
 
 ## 节流与闭环
 
@@ -107,6 +109,7 @@ mosquitto_pub -h 127.0.0.1 -t dtsp/demo/set/Process.Pressure -m '{"value":2.5}'
 - 上行：`PointStore` 更新出现在 `<prefix>/points/<id>`
 - 下行 + 闭环：`<prefix>/set/<id>` 的消息写进 `PointStore` 并回灌到 points topic
 - 拒绝：类型不匹配、未知点位不写库，只计 `rejected`
+- 结构下行：整值 JSON 对象可写进 `PointStore`，缺字段/未知字段/类型不符被拒绝且值不变
 - 退出：`shutdown()` 后不再上行
 - 鉴权：CONNECT 报文里确实带出 `username` / `password`（测试 broker 解析 CONNECT 字段断言）
 - TLS：证书文件缺失、客户端证书/私钥不成对时启动即报错（`tls.rs` 单测；真实 TLS 握手需外部 broker 验证）
