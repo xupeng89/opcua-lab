@@ -5,8 +5,8 @@ mod common;
 
 use anyhow::{Context, Result};
 use comm_opcua::client::{
-    MAX_BROWSE_DEPTH, SubscriptionOptions, SubscriptionSession, browse_tree, read_raw_history,
-    read_typed_value, resolve_namespace, write_typed_value,
+    EventOptions, EventSession, MAX_BROWSE_DEPTH, SubscriptionOptions, SubscriptionSession,
+    browse_tree, read_raw_history, read_typed_value, resolve_namespace, write_typed_value,
 };
 use common::{TempConfig, free_port, wait_connectable};
 use open62541::ua;
@@ -216,6 +216,141 @@ nodes = ["Valve"]
     assert!(find_view(&views, "ValveOnly").is_none());
     assert_eq!(read_typed_value(&client, &temperature).await?, "25.000");
 
+    let _ = server.kill();
+    let _ = server.wait();
+    Ok(())
+}
+
+/// 自定义 EventType 增量热重载：在线新增/改字段/删除类型，规则与订阅不重建。
+#[tokio::test]
+async fn custom_event_type_hot_reloads_incrementally() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let with_type = |display: &str, field_line: &str, rule_extra: &str| {
+        format!(
+            r#"{POINTS_INITIAL}
+
+[[event_types]]
+id = "Process.HighTemperature"
+display_name = "{display}"
+description = "温度越限事件"
+fields = [
+  {field_line}
+]
+
+[[events]]
+id = "CustomTemperatureHigh"
+display_name = "Custom Temperature High"
+source = "Process"
+point = "Temperature"
+condition = "above"
+threshold = 30.0
+severity = 700
+message = "Custom temperature alarm"
+event_type = "Process.HighTemperature"
+fields = {{ CurrentValue = "{{value}}"{rule_extra} }}
+"#
+        )
+    };
+    let v1 = with_type(
+        "High Temperature",
+        r#"{ name = "CurrentValue", data_type = "double", description = "当前值" }"#,
+        "",
+    );
+    let v2 = with_type(
+        "High Temperature v2",
+        r#"{ name = "CurrentValue", data_type = "double", description = "当前值" },
+  { name = "LimitLabel", data_type = "string", description = "标签" }"#,
+        r#", LimitLabel = "hot""#,
+    );
+    let config = TempConfig::write(port, &common::server_toml(port), POINTS_INITIAL)?;
+    let points_file = config.dir().join("config").join("points.toml");
+    let (mut server, mut logs) = spawn_server_capture(config.dir())?;
+
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, "urn:dtsp:opcua:lab").await?;
+    let process = ua::NodeId::string(ns, "Process");
+    let temperature = ua::NodeId::string(ns, "Temperature");
+    let event_type_node = ua::NodeId::string(ns, "Process.HighTemperature");
+
+    // 在线新增自定义 EventType 与引用它的规则。
+    std::fs::write(&points_file, &v1)?;
+    let applied = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let options = EventOptions {
+        extra_fields: vec!["CurrentValue".into()],
+        ..EventOptions::default()
+    };
+    let events = EventSession::start(&client, &process, tx, options).await?;
+    write_typed_value(&client, &temperature, "42").await?;
+    let event = timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .context("等待自定义事件超时")?
+        .context("事件通道关闭")?;
+    assert!(
+        event.event_type.contains("Process.HighTemperature"),
+        "事件类型应为在线新增的自定义类型: {:?}",
+        event.event_type
+    );
+    let extras: std::collections::HashMap<_, _> = event.extra_fields.iter().cloned().collect();
+    assert!(
+        extras
+            .get("CurrentValue")
+            .is_some_and(|value| value.starts_with("42")),
+        "CurrentValue 应由模板生成: {extras:?}"
+    );
+
+    // 在线修改显示名并新增字段：数据类型节点与规则同步更新，无需重建。
+    std::fs::write(&points_file, &v2)?;
+    let applied = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+    let attr = client
+        .read_attribute(&event_type_node, ua::AttributeId::DISPLAYNAME_T)
+        .await?;
+    assert_eq!(
+        attr.value()
+            .and_then(|variant| variant.to_scalar::<ua::LocalizedText>())
+            .and_then(|value| value.text().as_str().map(str::to_owned)),
+        Some("High Temperature v2".to_owned()),
+        "EventType DisplayName 应在线更新"
+    );
+    drop(events);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let options = EventOptions {
+        extra_fields: vec!["CurrentValue".into(), "LimitLabel".into()],
+        ..EventOptions::default()
+    };
+    let _events = EventSession::start(&client, &process, tx, options).await?;
+    write_typed_value(&client, &temperature, "45").await?;
+    let event = timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .context("等待更新后自定义事件超时")?
+        .context("事件通道关闭")?;
+    let extras: std::collections::HashMap<_, _> = event.extra_fields.iter().cloned().collect();
+    assert_eq!(extras.get("LimitLabel").map(String::as_str), Some("hot"));
+    assert!(
+        extras
+            .get("CurrentValue")
+            .is_some_and(|value| value.starts_with("45")),
+        "更新后事件字段应携带新值: {extras:?}"
+    );
+
+    // 同时删除规则与自定义 EventType：节点删除后 X 浏览读应失败。
+    std::fs::write(&points_file, POINTS_INITIAL)?;
+    let applied = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+    let deleted = client
+        .read_attribute(&event_type_node, ua::AttributeId::DISPLAYNAME_T)
+        .await?;
+    assert!(
+        deleted.status().is_some_and(|status| !status.is_good()),
+        "删除自定义 EventType 后节点应不存在，实际状态: {:?}",
+        deleted.status()
+    );
+
+    let _ = client.disconnect().await;
     let _ = server.kill();
     let _ = server.wait();
     Ok(())

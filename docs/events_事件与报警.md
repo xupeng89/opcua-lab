@@ -80,7 +80,7 @@ fields = { CurrentValue = "{value}", Threshold = 30.0, Point = "{point}", Active
 
 ## 2. 服务端
 
-- 地址空间创建对象时，仅对事件规则引用的 `source` 写 `EventNotifier`；`specifiedAttributes` 必须置位，否则 open62541 不会保留该属性。
+- 地址空间创建对象时，仅对事件规则引用的 `source` 写 `EventNotifier`；`specifiedAttributes` 必须置位，否则 open62541 不会保留该属性。增量热更新可为已有对象在线打开 `EventNotifier`，规则删除后保持为真。
 - `monitor_events` 每 250 ms 检查一次 PointStore：
   - 条件从未满足变为满足时触发一次 `BaseEventType` 事件；
   - 持续满足不重复触发；
@@ -157,4 +157,4 @@ cargo clippy --workspace --all-targets -- -D warnings
 - severity 下限过滤已下推到服务端 WhereClause（客户端保留兜底；不支持事件滤镜的服务端自动回退为客户端过滤）。
 - TUI 事件面板已验证真实回调、入队与渲染；队列在 10000 条注入下保持 1024 上限并正确累计 dropped；真实网络压测见 §5 第 9 条（约 1024 条/秒，收到 97.5%）。
 - 自定义 EventType 仅支持配置内定义与 NodeId 文本 `super_type`（不支持继承另一个配置内自定义 EventType）；字段仅标量类型；历史事件（`read_event_history`）仍只解析标准七字段。
-- `EventNotifier` 只对配置中显式引用的事件源对象打开；未引用对象不会出现在事件源发现结果中。
+- 启动与新建对象时 `EventNotifier` 只对配置中显式引用的事件源对象打开；增量热更新新增事件源时会在线打开，移除规则后属性保持为真（不产生事件，避免在已有事件订阅时修改该属性触发 open62541 断言）。

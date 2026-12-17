@@ -72,13 +72,17 @@ fn run_generation(
             .iter()
             .map(|runtime| Arc::new(RwLock::new(runtime.event_sources.clone())))
             .collect::<Vec<_>>();
+        let event_type_slots = runtimes
+            .iter()
+            .map(|runtime| Arc::new(RwLock::new(runtime.event_types.clone())))
+            .collect::<Vec<_>>();
         let event_targets: Vec<EventTarget> = runtimes
             .iter()
-            .zip(&event_source_slots)
-            .map(|(runtime, sources)| EventTarget {
+            .zip(event_source_slots.iter().zip(&event_type_slots))
+            .map(|(runtime, (sources, event_types))| EventTarget {
                 server: runtime.server.clone(),
                 sources: Arc::clone(sources),
-                event_types: runtime.event_types.clone(),
+                event_types: Arc::clone(event_types),
             })
             .collect();
         let event_config: EventConfigSlot = Arc::new(RwLock::new(EventMonitorConfig {
@@ -114,13 +118,14 @@ fn run_generation(
         // 主线程保留各实例句柄，用于运行中增量热更新（不重建 Server）。
         let mut live_servers = runtimes
             .iter()
-            .zip(event_source_slots)
-            .map(|(runtime, event_sources)| LiveServer {
+            .zip(event_source_slots.into_iter().zip(event_type_slots))
+            .map(|(runtime, (event_sources, event_types))| LiveServer {
                 server: runtime.server.clone(),
                 layout: runtime.layout.clone(),
                 authorization: runtime.authorization.clone(),
                 point_count: runtime.diagnostics.point_count.clone(),
                 event_sources,
+                event_types,
             })
             .collect::<Vec<_>>();
 

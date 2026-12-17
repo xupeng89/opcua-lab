@@ -67,6 +67,7 @@ pub(crate) struct NodeLayout {
     pub(crate) struct_types: HashMap<String, (u16, ua::NodeId, StructureSpec)>,
     pub(crate) variable_types: HashMap<String, (u16, ua::NodeId)>,
     pub(crate) object_types: HashMap<String, (u16, ua::NodeId)>,
+    pub(crate) event_types: HashMap<String, (u16, ua::NodeId)>,
 }
 /// 给业务节点挂一个只读字符串 Property 子节点（`HasProperty`）。
 ///
@@ -413,6 +414,132 @@ fn add_type_member(
 }
 
 /// 为自定义 EventType 添加字段属性节点（HasProperty + Mandatory 建模规则）。
+/// 注册单个自定义 EventType 节点及其字段属性；命名空间未在端点暴露时返回 `Ok(None)`。
+fn add_event_type_registered(
+    server: &Server,
+    primary: &str,
+    namespace_uris: &[String],
+    ns_list: &[u16],
+    event_type: &EventTypeConfig,
+) -> Result<Option<(u16, ua::NodeId)>> {
+    let Some(ns) = resolve_node_namespace(
+        event_type.namespace.as_deref(),
+        primary,
+        namespace_uris,
+        ns_list,
+    ) else {
+        return Ok(None);
+    };
+    let super_type = match event_type.super_type.as_deref() {
+        None => ua::NodeId::ns0(UA_NS0ID_BASEEVENTTYPE),
+        Some(text) => text.parse::<ua::NodeId>().with_context(|| {
+            format!("EventType {} 的 super_type 无法解析: {text}", event_type.id)
+        })?,
+    };
+    let node_id = ua::NodeId::string(ns, &event_type.id);
+    let display_name = ua::LocalizedText::new("zh-CN", &event_type.display_name)?;
+    let mut attributes = ua::ObjectTypeAttributes::default()
+        .with_display_name(&display_name)
+        .with_is_abstract(false);
+    if let Some(description) = event_type.description.as_deref() {
+        attributes = attributes.with_description(&ua::LocalizedText::new("zh-CN", description)?);
+    }
+    server
+        .add_node(
+            Node::new(
+                super_type,
+                ua::NodeId::ns0(UA_NS0ID_HASSUBTYPE),
+                ua::QualifiedName::new(ns, event_type.browse_name()),
+                attributes,
+            )
+            .with_requested_new_node_id(node_id.clone()),
+        )
+        .with_context(|| format!("注册 EventType {} 失败", event_type.id))?;
+    add_event_type_fields(server, ns, &node_id, event_type)?;
+    Ok(Some((ns, node_id)))
+}
+
+/// 在线新增自定义 EventType 节点并登记到布局索引。
+pub(crate) fn register_event_type_node(
+    server: &Server,
+    layout: &mut NodeLayout,
+    event_type: &EventTypeConfig,
+) -> Result<()> {
+    if let Some((ns, node_id)) = add_event_type_registered(
+        server,
+        &layout.primary,
+        &layout.namespace_uris,
+        &layout.ns_list,
+        event_type,
+    )? {
+        layout
+            .event_types
+            .insert(event_type.id.clone(), (ns, node_id));
+    }
+    Ok(())
+}
+
+/// 删除 HasProperty 子节点（EventType 字段）。
+fn delete_event_fields(server: &Server, type_node_id: &ua::NodeId) {
+    if let Ok((references, _)) = server.browse(
+        64,
+        &ua::BrowseDescription::default()
+            .with_node_id(type_node_id)
+            .with_reference_type_id(&ua::NodeId::ns0(UA_NS0ID_HASPROPERTY))
+            .with_include_subtypes(true),
+    ) {
+        for reference in references {
+            let child = reference.node_id().node_id().clone();
+            let _ = server.delete_node(&child);
+        }
+    }
+}
+
+/// 在线删除自定义 EventType 节点及其字段子节点。
+pub(crate) fn remove_event_type_node(
+    server: &Server,
+    layout: &mut NodeLayout,
+    event_type: &EventTypeConfig,
+) -> Result<()> {
+    if let Some((_, node_id)) = layout.event_types.remove(&event_type.id) {
+        delete_event_fields(server, &node_id);
+        server
+            .delete_node(&node_id)
+            .with_context(|| format!("删除 EventType {} 的节点失败", event_type.id))?;
+    }
+    Ok(())
+}
+
+/// 在线更新自定义 EventType：DisplayName/Description 与字段集合（删除字段重加）。
+pub(crate) fn update_event_type_node(
+    server: &Server,
+    layout: &NodeLayout,
+    before: &EventTypeConfig,
+    after: &EventTypeConfig,
+) -> Result<()> {
+    let Some((ns, node_id)) = layout.event_types.get(&after.id).cloned() else {
+        return Ok(());
+    };
+    if before.display_name != after.display_name {
+        let display_name = ua::LocalizedText::new("zh-CN", &after.display_name)?;
+        server
+            .write_display_name(&node_id, &display_name)
+            .with_context(|| format!("更新 EventType {} 的 DisplayName 失败", after.id))?;
+    }
+    if before.description != after.description {
+        let description =
+            ua::LocalizedText::new("zh-CN", after.description.as_deref().unwrap_or_default())?;
+        server
+            .write_description(&node_id, &description)
+            .with_context(|| format!("更新 EventType {} 的 Description 失败", after.id))?;
+    }
+    if before.fields != after.fields {
+        delete_event_fields(server, &node_id);
+        add_event_type_fields(server, ns, &node_id, after)?;
+    }
+    Ok(())
+}
+
 fn add_event_type_fields(
     server: &Server,
     ns: u16,
@@ -871,44 +998,19 @@ pub(crate) fn configure_server(
 
     // 配置级自定义 EventType：挂在 super_type（缺省 BaseEventType）下的 HasSubtype，
     // 每个字段是 ns0 BrowseName 的 HasProperty 属性节点并带 Mandatory 规则。
+    let mut event_type_nodes: HashMap<String, (u16, ua::NodeId)> = HashMap::new();
     let mut event_types: HashMap<String, ua::NodeId> = HashMap::new();
     for event_type in &points.event_types {
-        let Some(ns) = resolve_node_namespace(
-            event_type.namespace.as_deref(),
+        if let Some((ns, node_id)) = add_event_type_registered(
+            &server,
             primary,
             &opcua.namespace_uris,
             &ns_list,
-        ) else {
-            continue;
-        };
-        let super_type = match event_type.super_type.as_deref() {
-            None => ua::NodeId::ns0(UA_NS0ID_BASEEVENTTYPE),
-            Some(text) => text.parse::<ua::NodeId>().with_context(|| {
-                format!("EventType {} 的 super_type 无法解析: {text}", event_type.id)
-            })?,
-        };
-        let node_id = ua::NodeId::string(ns, &event_type.id);
-        let display_name = ua::LocalizedText::new("zh-CN", &event_type.display_name)?;
-        let mut attributes = ua::ObjectTypeAttributes::default()
-            .with_display_name(&display_name)
-            .with_is_abstract(false);
-        if let Some(description) = event_type.description.as_deref() {
-            attributes =
-                attributes.with_description(&ua::LocalizedText::new("zh-CN", description)?);
+            event_type,
+        )? {
+            event_type_nodes.insert(event_type.id.clone(), (ns, node_id.clone()));
+            event_types.insert(event_type.id.clone(), node_id);
         }
-        server
-            .add_node(
-                Node::new(
-                    super_type,
-                    ua::NodeId::ns0(UA_NS0ID_HASSUBTYPE),
-                    ua::QualifiedName::new(ns, event_type.browse_name()),
-                    attributes,
-                )
-                .with_requested_new_node_id(node_id.clone()),
-            )
-            .with_context(|| format!("注册 EventType {} 失败", event_type.id))?;
-        add_event_type_fields(&server, ns, &node_id, event_type)?;
-        event_types.insert(event_type.id.clone(), node_id);
     }
 
     let mut variable_types: HashMap<String, (u16, ua::NodeId)> = HashMap::new();
@@ -1144,6 +1246,7 @@ pub(crate) fn configure_server(
         struct_types: struct_types.clone(),
         variable_types: variable_types.clone(),
         object_types: object_types.clone(),
+        event_types: event_type_nodes,
     };
 
     // 创建 OPC UA Variable 节点（读写都由 PointDataSource 回调处理）

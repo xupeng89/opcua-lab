@@ -35,7 +35,7 @@ pub(crate) fn with_event_notifier(mut attributes: ua::ObjectAttributes) -> ua::O
 pub(crate) struct EventTarget {
     pub server: Server,
     pub sources: Arc<RwLock<HashMap<String, ua::NodeId>>>,
-    pub event_types: HashMap<String, ua::NodeId>,
+    pub event_types: Arc<RwLock<HashMap<String, ua::NodeId>>>,
 }
 
 /// 事件监控线程共享的规则快照；增量热更新写入新规则并递增 `version`。
@@ -173,7 +173,13 @@ pub(crate) fn monitor_events(
                                 );
                                 continue;
                             };
-                            let Some(type_node) = target.event_types.get(type_id) else {
+                            let Some(type_node) = target
+                                .event_types
+                                .read()
+                                .unwrap_or_else(|err| err.into_inner())
+                                .get(type_id)
+                                .cloned()
+                            else {
                                 comm_core::log_err!(
                                     "[Event:{}] 自定义事件类型 {} 未在该 Server 命名空间暴露，跳过",
                                     rule.id,
@@ -182,7 +188,7 @@ pub(crate) fn monitor_events(
                                 continue;
                             };
                             match build_event_fields(rule, type_def, value) {
-                                Ok(fields) => (type_node.clone(), fields),
+                                Ok(fields) => (type_node, fields),
                                 Err(error) => {
                                     comm_core::log_err!(
                                         "[Event:{}] 生成自定义字段失败: {error:#}",

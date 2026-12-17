@@ -8,7 +8,8 @@ use crate::authorization::Authorization;
 use crate::data_source::WriteStats;
 use anyhow::{Context, Result, bail};
 use comm_config::{
-    MethodConfig, ObjectConfig, PointConfig, PointsConfig, ViewConfig, load_points, validate_points,
+    EventTypeConfig, MethodConfig, ObjectConfig, PointConfig, PointsConfig, ViewConfig,
+    load_points, validate_points,
 };
 use comm_core::{PointStore, WriteBackQueue};
 use open62541::{Server, ua};
@@ -22,8 +23,9 @@ use std::{
 };
 
 use super::address_space::{
-    NodeLayout, register_object_node, register_point_node, remove_object_node, remove_point_node,
-    update_all_historizing, update_object_node, update_point_metadata,
+    NodeLayout, register_event_type_node, register_object_node, register_point_node,
+    remove_event_type_node, remove_object_node, remove_point_node, update_all_historizing,
+    update_event_type_node, update_object_node, update_point_metadata,
 };
 use super::address_space::{register_view_node, remove_view_node};
 use super::events::EventConfigSlot;
@@ -54,6 +56,12 @@ pub(crate) struct PointsDelta {
     pub objects_added: Vec<ObjectConfig>,
     /// 需要在线更新元数据/父引用/类型定义引用的对象（新配置）。
     pub objects_updated: Vec<ObjectConfig>,
+    /// 需要删除的自定义 EventType（须无事件规则引用）。
+    pub event_types_removed: Vec<EventTypeConfig>,
+    /// 需要在线新增的自定义 EventType。
+    pub event_types_added: Vec<EventTypeConfig>,
+    /// 需要在线更新显示名/描述/字段的自定义 EventType（新配置）。
+    pub event_types_updated: Vec<EventTypeConfig>,
 }
 
 impl PointsDelta {
@@ -70,6 +78,9 @@ impl PointsDelta {
             && self.objects_removed.is_empty()
             && self.objects_added.is_empty()
             && self.objects_updated.is_empty()
+            && self.event_types_removed.is_empty()
+            && self.event_types_added.is_empty()
+            && self.event_types_updated.is_empty()
     }
 }
 
@@ -96,6 +107,8 @@ pub(crate) struct LiveServer {
     pub(crate) point_count: ua::NodeId,
     /// 事件源映射共享给事件监控线程，增量事件规则变更后同步替换。
     pub(crate) event_sources: Arc<RwLock<HashMap<String, ua::NodeId>>>,
+    /// 自定义事件类型节点映射共享给事件监控线程，增量类型变更后同步替换。
+    pub(crate) event_types: Arc<RwLock<HashMap<String, ua::NodeId>>>,
 }
 
 /// 一次增量热更新的结局。
@@ -122,6 +135,7 @@ pub(crate) fn apply_points_delta(
     history: &HistorySlot,
     authorization: Option<&Authorization>,
     event_sources: &RwLock<HashMap<String, ua::NodeId>>,
+    event_types: &RwLock<HashMap<String, ua::NodeId>>,
 ) -> Result<()> {
     // View 与 Methods 都依赖点位/对象节点：先移除旧 View，再移除旧方法，
     // 然后增删点位，最后注册新方法和新 View。
@@ -231,8 +245,30 @@ pub(crate) fn apply_points_delta(
     if points_before.history.enabled != points_after.history.enabled {
         update_all_historizing(server, layout, points_after, points_after.history.enabled)?;
     }
-    // 事件源对象集合变化时在线切换 EventNotifier（新增/删除对象节点的 notifier
-    // 已由注册逻辑处理，这里对仍存在的对象补齐属性写入）。
+    for event_type in &delta.event_types_removed {
+        remove_event_type_node(server, layout, event_type)?;
+    }
+    for event_type in &delta.event_types_added {
+        register_event_type_node(server, layout, event_type)?;
+    }
+    for event_type in &delta.event_types_updated {
+        let Some(before) = points_before
+            .event_types
+            .iter()
+            .find(|item| item.id == event_type.id)
+        else {
+            continue;
+        };
+        update_event_type_node(server, layout, before, event_type)?;
+    }
+    let next_event_types = layout
+        .event_types
+        .iter()
+        .map(|(id, (_, node_id))| (id.clone(), node_id.clone()))
+        .collect();
+    *event_types.write().unwrap_or_else(|err| err.into_inner()) = next_event_types;
+    // 新增事件源对象时打开 EventNotifier；移除事件源时保持属性为真（open62541
+    // 在存在事件监控项时写该属性会触发断言，且无规则时不会产生事件）。
     let old_event_sources = points_before
         .events
         .iter()
@@ -243,13 +279,15 @@ pub(crate) fn apply_points_delta(
         .iter()
         .map(|event| event.source.as_str())
         .collect::<HashSet<_>>();
-    for source_id in old_event_sources.symmetric_difference(&new_event_sources) {
+    for source_id in &new_event_sources {
+        if old_event_sources.contains(source_id) {
+            continue;
+        }
         let Some((_, node_id)) = layout.objects.get(*source_id) else {
             continue;
         };
-        let enabled = new_event_sources.contains(*source_id);
         server
-            .write_event_notifier(node_id, enabled)
+            .write_event_notifier(node_id, true)
             .with_context(|| format!("更新事件源对象 {source_id} 的 EventNotifier 失败"))?;
     }
     let next_sources = points_after
@@ -392,6 +430,7 @@ pub(crate) fn try_apply_points_reload(
             history_slot,
             live.authorization.as_deref(),
             &live.event_sources,
+            &live.event_types,
         ) {
             return IncrementalOutcome::Failed(error);
         }
@@ -404,7 +443,8 @@ pub(crate) fn try_apply_points_reload(
         }
     }
 
-    let events_changed = current_points.events != next.events;
+    let events_changed =
+        current_points.events != next.events || current_points.event_types != next.event_types;
     {
         let mut config = event_config.write().unwrap_or_else(|err| err.into_inner());
         config.rules = next.events.clone();
@@ -470,15 +510,39 @@ pub(crate) fn classify_points_delta(
             delta.objects_removed.push(object.clone());
         }
     }
+    for event_type in &next.event_types {
+        match current
+            .event_types
+            .iter()
+            .find(|item| item.id == event_type.id)
+        {
+            None => delta.event_types_added.push(event_type.clone()),
+            Some(old) if old != event_type => {
+                if old.browse_name != event_type.browse_name {
+                    bail!("EventType {} 的 BrowseName 变更需整代重建", event_type.id);
+                }
+                if old.namespace != event_type.namespace {
+                    bail!("EventType {} 的 namespace 变更需整代重建", event_type.id);
+                }
+                if old.super_type != event_type.super_type {
+                    bail!("EventType {} 的 super_type 变更需整代重建", event_type.id);
+                }
+                delta.event_types_updated.push(event_type.clone());
+            }
+            Some(_) => {}
+        }
+    }
+    for event_type in &current.event_types {
+        if !next.event_types.iter().any(|item| item.id == event_type.id) {
+            delta.event_types_removed.push(event_type.clone());
+        }
+    }
     if current.enums != next.enums
         || current.struct_types != next.struct_types
         || current.object_types != next.object_types
         || current.variable_types != next.variable_types
     {
         bail!("枚举/结构/类型定义变更需整代重建");
-    }
-    if current.event_types != next.event_types {
-        bail!("自定义事件类型变更需整代重建");
     }
 
     for point in &next.points {
