@@ -19,14 +19,15 @@ use open62541::{
     ua,
 };
 use open62541_sys::{
-    UA_NS0ID_ANALOGITEMTYPE, UA_NS0ID_BASEDATATYPE, UA_NS0ID_BASEDATAVARIABLETYPE,
-    UA_NS0ID_BASEEVENTTYPE, UA_NS0ID_BASEOBJECTTYPE, UA_NS0ID_BOOLEAN,
-    UA_NS0ID_DATATYPEENCODINGTYPE, UA_NS0ID_DOUBLE, UA_NS0ID_ENUMERATION, UA_NS0ID_ENUMVALUETYPE,
-    UA_NS0ID_EUINFORMATION, UA_NS0ID_HASCOMPONENT, UA_NS0ID_HASENCODING, UA_NS0ID_HASMODELLINGRULE,
-    UA_NS0ID_HASPROPERTY, UA_NS0ID_HASSUBTYPE, UA_NS0ID_HASTYPEDEFINITION, UA_NS0ID_INT32,
-    UA_NS0ID_INT64, UA_NS0ID_LOCALIZEDTEXT, UA_NS0ID_MODELLINGRULE_MANDATORY,
-    UA_NS0ID_OBJECTSFOLDER, UA_NS0ID_ORGANIZES, UA_NS0ID_PROPERTYTYPE, UA_NS0ID_RANGE,
-    UA_NS0ID_STRING, UA_NS0ID_STRUCTURE, UA_NS0ID_UINT32, UA_NS0ID_UINT64, UA_NS0ID_VIEWSFOLDER,
+    UA_NS0ID_AGGREGATES, UA_NS0ID_ANALOGITEMTYPE, UA_NS0ID_BASEDATATYPE,
+    UA_NS0ID_BASEDATAVARIABLETYPE, UA_NS0ID_BASEEVENTTYPE, UA_NS0ID_BASEOBJECTTYPE,
+    UA_NS0ID_BOOLEAN, UA_NS0ID_DATATYPEENCODINGTYPE, UA_NS0ID_DOUBLE, UA_NS0ID_ENUMERATION,
+    UA_NS0ID_ENUMVALUETYPE, UA_NS0ID_EUINFORMATION, UA_NS0ID_HASCOMPONENT, UA_NS0ID_HASENCODING,
+    UA_NS0ID_HASMODELLINGRULE, UA_NS0ID_HASPROPERTY, UA_NS0ID_HASSUBTYPE,
+    UA_NS0ID_HASTYPEDEFINITION, UA_NS0ID_INT32, UA_NS0ID_INT64, UA_NS0ID_LOCALIZEDTEXT,
+    UA_NS0ID_MODELLINGRULE_MANDATORY, UA_NS0ID_OBJECTSFOLDER, UA_NS0ID_ORGANIZES,
+    UA_NS0ID_PROPERTYTYPE, UA_NS0ID_RANGE, UA_NS0ID_STRING, UA_NS0ID_STRUCTURE, UA_NS0ID_UINT32,
+    UA_NS0ID_UINT64, UA_NS0ID_VIEWSFOLDER,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -1515,9 +1516,10 @@ fn resolve_object_parent_node(
 pub(crate) fn update_object_node(
     server: &Server,
     layout: &NodeLayout,
+    points_before: &PointsConfig,
+    points_after: &PointsConfig,
     before: &ObjectConfig,
     after: &ObjectConfig,
-    points: &PointsConfig,
 ) -> Result<()> {
     let Some(ns) = resolve_node_namespace(
         after.namespace.as_deref(),
@@ -1583,10 +1585,15 @@ pub(crate) fn update_object_node(
     }
 
     if before.type_definition != after.type_definition {
-        let old_type = resolve_object_type_node(layout, points, before, ns)?
+        let old_type = resolve_object_type_node(layout, points_before, before, ns)?
             .with_context(|| format!("Object {} 的旧类型定义未注册", after.id))?;
-        let new_type = resolve_object_type_node(layout, points, after, ns)?
+        let new_type = resolve_object_type_node(layout, points_after, after, ns)?
             .with_context(|| format!("Object {} 的新类型定义未注册或已跳过", after.id))?;
+        let old_members =
+            collect_object_type_members(points_before, before.type_definition.as_deref());
+        let new_members =
+            collect_object_type_members(points_after, after.type_definition.as_deref());
+        replace_type_members(server, ns, &node_id, &after.id, &old_members, &new_members)?;
         server
             .delete_reference(
                 &node_id,
@@ -1983,10 +1990,10 @@ fn resolve_point_type_node(
 pub(crate) fn update_point_metadata(
     server: &Server,
     layout: &NodeLayout,
-    points: &PointsConfig,
+    points_before: &PointsConfig,
+    points_after: &PointsConfig,
     before: &PointConfig,
     after: &PointConfig,
-    history_enabled: bool,
     authorization: Option<&Authorization>,
 ) -> Result<()> {
     let Some(ns) = resolve_node_namespace(
@@ -1997,8 +2004,8 @@ pub(crate) fn update_point_metadata(
     ) else {
         return Ok(());
     };
-    let before_registered = point_node_registered(layout, points, before);
-    let after_registered = point_node_registered(layout, points, after);
+    let before_registered = point_node_registered(layout, points_after, before);
+    let after_registered = point_node_registered(layout, points_after, after);
     if !before_registered {
         if after_registered {
             anyhow::bail!(
@@ -2087,8 +2094,9 @@ pub(crate) fn update_point_metadata(
     }
 
     if before.history != after.history {
-        let historizing =
-            history_enabled && after.history && after.data_type != PointDataType::Structure;
+        let historizing = points_after.history.enabled
+            && after.history
+            && after.data_type != PointDataType::Structure;
         server
             .write_historizing(&node_id, historizing)
             .with_context(|| format!("更新点位 {} 的 Historizing 失败", after.id))?;
@@ -2125,11 +2133,18 @@ pub(crate) fn update_point_metadata(
     }
 
     // 实际类型定义可能随显式 type_definition 或 limits 有无（默认 AnalogItemType/BaseDataVariableType）变化。
-    let old_type = resolve_point_type_node(layout, points, before, ns)?
+    let old_type = resolve_point_type_node(layout, points_before, before, ns)?
         .with_context(|| format!("点位 {} 的旧类型定义未注册", after.id))?;
-    let new_type = resolve_point_type_node(layout, points, after, ns)?
+    let new_type = resolve_point_type_node(layout, points_after, after, ns)?
         .with_context(|| format!("点位 {} 的新类型定义未注册或已跳过", after.id))?;
     if old_type != new_type {
+        if before.type_definition != after.type_definition {
+            let old_members =
+                collect_variable_type_members(points_before, before.type_definition.as_deref());
+            let new_members =
+                collect_variable_type_members(points_after, after.type_definition.as_deref());
+            replace_type_members(server, ns, &node_id, &after.id, &old_members, &new_members)?;
+        }
         server
             .delete_reference(
                 &node_id,
@@ -2771,6 +2786,181 @@ pub(crate) fn update_type_metadata(
         server
             .write_description(node_id, &description)
             .with_context(|| format!("更新自定义类型 {label} 的 Description 失败"))?;
+    }
+    Ok(())
+}
+
+/// 收集对象类型（含配置内父类型链）最终生效的成员声明；同名成员由子类型覆盖。
+fn collect_object_type_members(
+    points: &PointsConfig,
+    type_definition: Option<&str>,
+) -> Vec<comm_config::TypeMemberConfig> {
+    let mut chain: Vec<&comm_config::ObjectTypeConfig> = Vec::new();
+    let mut current = type_definition;
+    let mut visited = HashSet::new();
+    while let Some(id) = current {
+        if !visited.insert(id.to_owned()) {
+            break;
+        }
+        let Some(definition) = points.object_types.iter().find(|item| item.id == id) else {
+            break;
+        };
+        chain.push(definition);
+        current = match definition.super_type.as_deref() {
+            Some(super_type) if points.object_types.iter().any(|item| item.id == super_type) => {
+                Some(super_type)
+            }
+            _ => None,
+        };
+    }
+    flatten_type_members(chain.into_iter().rev().flat_map(|item| item.members.iter()))
+}
+
+/// 收集变量类型（含配置内父类型链）最终生效的成员声明；同名成员由子类型覆盖。
+fn collect_variable_type_members(
+    points: &PointsConfig,
+    type_definition: Option<&str>,
+) -> Vec<comm_config::TypeMemberConfig> {
+    let mut chain: Vec<&comm_config::VariableTypeConfig> = Vec::new();
+    let mut current = type_definition;
+    let mut visited = HashSet::new();
+    while let Some(id) = current {
+        if !visited.insert(id.to_owned()) {
+            break;
+        }
+        let Some(definition) = points.variable_types.iter().find(|item| item.id == id) else {
+            break;
+        };
+        chain.push(definition);
+        current = match definition.super_type.as_deref() {
+            Some(super_type)
+                if points
+                    .variable_types
+                    .iter()
+                    .any(|item| item.id == super_type) =>
+            {
+                Some(super_type)
+            }
+            _ => None,
+        };
+    }
+    flatten_type_members(chain.into_iter().rev().flat_map(|item| item.members.iter()))
+}
+
+fn flatten_type_members<'a>(
+    members: impl Iterator<Item = &'a comm_config::TypeMemberConfig>,
+) -> Vec<comm_config::TypeMemberConfig> {
+    let mut result: Vec<comm_config::TypeMemberConfig> = Vec::new();
+    for member in members {
+        if let Some(existing) = result
+            .iter_mut()
+            .find(|item| item.browse_name == member.browse_name)
+        {
+            *existing = member.clone();
+        } else {
+            result.push(member.clone());
+        }
+    }
+    result
+}
+
+/// 在实例（对象/点位）上同步类型定义成员：删除旧类型成员并补建新类型成员。
+fn replace_type_members(
+    server: &Server,
+    ns: u16,
+    instance_node_id: &ua::NodeId,
+    owner_id: &str,
+    old_members: &[comm_config::TypeMemberConfig],
+    new_members: &[comm_config::TypeMemberConfig],
+) -> Result<()> {
+    if old_members == new_members {
+        return Ok(());
+    }
+    if !old_members.is_empty() {
+        let (references, _) = server
+            .browse(
+                64,
+                &ua::BrowseDescription::default()
+                    .with_node_id(instance_node_id)
+                    .with_reference_type_id(&ua::NodeId::ns0(UA_NS0ID_AGGREGATES))
+                    .with_include_subtypes(true),
+            )
+            .with_context(|| format!("浏览实例 {owner_id} 的旧类型成员失败"))?;
+        for reference in references {
+            let child_name = reference.browse_name().name();
+            let child_name = child_name.as_str();
+            if old_members
+                .iter()
+                .any(|member| child_name == Some(member.browse_name.as_str()))
+            {
+                let child = reference.node_id().node_id().clone();
+                server.delete_node(&child).with_context(|| {
+                    format!(
+                        "删除实例 {owner_id} 的旧类型成员 {} 失败",
+                        child_name.unwrap_or("<unnamed>")
+                    )
+                })?;
+            }
+        }
+    }
+    for member in new_members {
+        add_instance_member(server, ns, instance_node_id, owner_id, member)?;
+    }
+    Ok(())
+}
+
+fn add_instance_member(
+    server: &Server,
+    ns: u16,
+    parent_node_id: &ua::NodeId,
+    owner_id: &str,
+    member: &comm_config::TypeMemberConfig,
+) -> Result<()> {
+    let data_type = point_ua_data_type(member.data_type);
+    let value_rank = member.data_type.value_rank().unwrap_or(-1);
+    let access = match member.access.as_ref().unwrap_or(&PointAccess::ReadOnly) {
+        PointAccess::ReadOnly => ua::AccessLevelType::NONE.with_current_read(true),
+        PointAccess::ReadWrite => ua::AccessLevelType::NONE
+            .with_current_read(true)
+            .with_current_write(true),
+    };
+    let display_name = ua::LocalizedText::new("zh-CN", member.display_name())?;
+    let mut attributes = ua::VariableAttributes::default()
+        .with_data_type(&data_type)
+        .with_value_rank(value_rank)
+        .with_access_level(&access)
+        .with_display_name(&display_name);
+    if value_rank == 1 {
+        attributes = attributes.with_array_dimensions(&[0]);
+    }
+    if let Some(description) = member.description.as_deref() {
+        attributes = attributes.with_description(&ua::LocalizedText::new("zh-CN", description)?);
+    }
+    let reference_type = if member.property {
+        ua::NodeId::ns0(UA_NS0ID_HASPROPERTY)
+    } else {
+        ua::NodeId::ns0(UA_NS0ID_HASCOMPONENT)
+    };
+    let member_node_id = server
+        .add_variable_node(VariableNode {
+            requested_new_node_id: None,
+            parent_node_id: parent_node_id.clone(),
+            reference_type_id: reference_type,
+            browse_name: ua::QualifiedName::new(ns, &member.browse_name),
+            type_definition: ua::NodeId::ns0(UA_NS0ID_BASEDATAVARIABLETYPE),
+            attributes,
+        })
+        .with_context(|| format!("为实例 {owner_id} 创建类型成员 {} 失败", member.browse_name))?;
+    if let Some(unit) = member.engineering_unit.as_deref() {
+        let member_owner = format!("{owner_id}.{}", member.browse_name);
+        add_eu_property_node(
+            server,
+            ns,
+            &member_node_id,
+            &member_owner,
+            unit,
+            member.engineering_unit_id.unwrap_or(0),
+        )?;
     }
     Ok(())
 }

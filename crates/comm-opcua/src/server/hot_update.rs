@@ -303,7 +303,7 @@ pub(crate) fn apply_points_delta(
         else {
             continue;
         };
-        update_object_node(server, layout, before, object, points_after)?;
+        update_object_node(server, layout, points_before, points_after, before, object)?;
     }
     for point in &delta.added {
         register_point_node(
@@ -344,10 +344,10 @@ pub(crate) fn apply_points_delta(
         update_point_metadata(
             server,
             layout,
+            points_before,
             points_after,
             before,
             point,
-            points_after.history.enabled,
             authorization,
         )?;
     }
@@ -423,53 +423,6 @@ pub(crate) fn apply_points_delta(
         .collect();
     *event_sources.write().unwrap_or_else(|err| err.into_inner()) = next_sources;
     Ok(())
-}
-
-/// 自定义 ObjectType 及其配置内父类型是否声明了成员（启动时这些成员会实例化到对象下）。
-fn object_type_declares_members(points: &PointsConfig, type_id: &str) -> bool {
-    let mut current = type_id;
-    let mut visited = std::collections::HashSet::new();
-    while visited.insert(current.to_owned()) {
-        let Some(definition) = points.object_types.iter().find(|item| item.id == current) else {
-            return false;
-        };
-        if !definition.members.is_empty() {
-            return true;
-        }
-        match definition.super_type.as_deref() {
-            Some(super_type) if points.object_types.iter().any(|item| item.id == super_type) => {
-                current = super_type;
-            }
-            _ => return false,
-        }
-    }
-    false
-}
-
-/// 自定义 VariableType 及其配置内父类型是否声明了成员（启动时这些成员会实例化到点位下）。
-fn variable_type_declares_members(points: &PointsConfig, type_id: &str) -> bool {
-    let mut current = type_id;
-    let mut visited = std::collections::HashSet::new();
-    while visited.insert(current.to_owned()) {
-        let Some(definition) = points.variable_types.iter().find(|item| item.id == current) else {
-            return false;
-        };
-        if !definition.members.is_empty() {
-            return true;
-        }
-        match definition.super_type.as_deref() {
-            Some(super_type)
-                if points
-                    .variable_types
-                    .iter()
-                    .any(|item| item.id == super_type) =>
-            {
-                current = super_type;
-            }
-            _ => return false,
-        }
-    }
-    false
 }
 
 /// 对象在配置树中的深度（根对象为 0），用于对象删除顺序排序。
@@ -609,18 +562,6 @@ pub(crate) fn classify_points_delta(
                 if old.namespace != object.namespace {
                     bail!("对象 {} 的 namespace 变更需整代重建", object.id);
                 }
-                if old.type_definition != object.type_definition
-                    && (old
-                        .type_definition
-                        .as_deref()
-                        .is_some_and(|text| object_type_declares_members(current, text))
-                        || object
-                            .type_definition
-                            .as_deref()
-                            .is_some_and(|text| object_type_declares_members(next, text)))
-                {
-                    bail!("对象 {} 的类型定义涉及成员实例化，需整代重建", object.id);
-                }
                 delta.objects_updated.push(object.clone());
             }
             Some(_) => {}
@@ -666,18 +607,6 @@ pub(crate) fn classify_points_delta(
             continue;
         };
         ensure_compatible_point(old, point)?;
-        if old.type_definition != point.type_definition
-            && (old
-                .type_definition
-                .as_deref()
-                .is_some_and(|text| variable_type_declares_members(current, text))
-                || point
-                    .type_definition
-                    .as_deref()
-                    .is_some_and(|text| variable_type_declares_members(next, text)))
-        {
-            bail!("点位 {} 的类型定义涉及成员实例化，需整代重建", point.id);
-        }
         if old != point {
             delta.updated.push(point.clone());
         }

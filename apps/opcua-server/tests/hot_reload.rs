@@ -10,7 +10,7 @@ use comm_opcua::client::{
 };
 use common::{TempConfig, free_port, wait_connectable};
 use open62541::ua;
-use open62541_sys::{UA_NS0ID_FOLDERTYPE, UA_NS0ID_HASTYPEDEFINITION};
+use open62541_sys::{UA_NS0ID_AGGREGATES, UA_NS0ID_FOLDERTYPE, UA_NS0ID_HASTYPEDEFINITION};
 use std::{
     io::{BufRead, BufReader},
     path::Path,
@@ -219,6 +219,180 @@ nodes = ["Valve"]
     let _ = server.kill();
     let _ = server.wait();
     Ok(())
+}
+
+/// 已有点位/对象更换为带成员的自定义类型时，在线移除旧成员并实例化新成员。
+#[tokio::test]
+async fn member_type_definition_change_hot_reloads_incrementally() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let initial = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "DTSP Process"
+
+[[object_types]]
+id = "TankType"
+display_name = "储罐类型"
+members = [
+  { browse_name = "Setpoint", display_name = "设定值", data_type = "double", access = "read_write" },
+  { browse_name = "AlarmThreshold", display_name = "报警阈值", data_type = "double", property = true, engineering_unit = "°C", engineering_unit_id = 4408652 },
+]
+
+[[objects]]
+id = "Tank1"
+parent = "Process"
+browse_name = "Tank1"
+display_name = "1 号罐"
+type_definition = "TankType"
+
+[[variable_types]]
+id = "TemperatureType"
+display_name = "温度类型"
+data_type = "double"
+members = [
+  { browse_name = "AlarmLevel", display_name = "报警等级", data_type = "int32", property = true },
+]
+
+[[points]]
+id = "Temperature"
+parent = "Process"
+browse_name = "Temperature"
+display_name = "温度"
+data_type = "double"
+initial_value = 25.0
+access = "read_only"
+type_definition = "TemperatureType"
+"#;
+    let switched = format!(
+        r#"{initial}
+
+[[object_types]]
+id = "TankType2"
+display_name = "储罐类型 2"
+members = [
+  {{ browse_name = "Flow", display_name = "流量", data_type = "double" }},
+]
+
+[[variable_types]]
+id = "TemperatureType2"
+display_name = "温度类型 2"
+data_type = "double"
+members = [
+  {{ browse_name = "Quality", display_name = "质量", data_type = "string", property = true }},
+]
+"#
+    )
+    .replace(
+        "type_definition = \"TankType\"",
+        "type_definition = \"TankType2\"",
+    )
+    .replace(
+        "type_definition = \"TemperatureType\"",
+        "type_definition = \"TemperatureType2\"",
+    );
+    let config = TempConfig::write(port, &common::server_toml(port), initial)?;
+    let points_file = config.dir().join("config").join("points.toml");
+    let (mut server, mut logs) = spawn_server_capture(config.dir())?;
+
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, "urn:dtsp:opcua:lab").await?;
+    let tank = ua::NodeId::string(ns, "Tank1");
+    let temperature = ua::NodeId::string(ns, "Temperature");
+    let mut tank_children = child_names(&client, &tank).await?;
+    tank_children.sort();
+    assert_eq!(
+        tank_children,
+        vec!["AlarmThreshold".to_owned(), "Setpoint".to_owned()],
+        "初始 Tank1 应实例化 TankType 成员"
+    );
+    let mut point_children = child_names(&client, &temperature).await?;
+    point_children.sort();
+    assert_eq!(
+        point_children,
+        vec![
+            "AlarmLevel".to_owned(),
+            "Description".to_owned(),
+            "PointKind".to_owned()
+        ],
+        "初始 Temperature 应实例化 TemperatureType 成员"
+    );
+
+    // 在线更换为新类型：旧成员删除，新类型成员实例化。
+    std::fs::write(&points_file, &switched)?;
+    let applied = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+    let mut tank_children = child_names(&client, &tank).await?;
+    tank_children.sort();
+    assert_eq!(
+        tank_children,
+        vec!["Flow".to_owned()],
+        "切换 TankType2 后应只保留 Flow 成员"
+    );
+    let mut point_children = child_names(&client, &temperature).await?;
+    point_children.sort();
+    assert_eq!(
+        point_children,
+        vec![
+            "Description".to_owned(),
+            "PointKind".to_owned(),
+            "Quality".to_owned()
+        ],
+        "切换 TemperatureType2 后应只保留 Quality 成员"
+    );
+
+    // 同一轮同时移除类型引用与类型定义：先清空成员，再删除不再被引用的类型节点。
+    let plain = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "DTSP Process"
+
+[[objects]]
+id = "Tank1"
+parent = "Process"
+browse_name = "Tank1"
+display_name = "1 号罐"
+
+[[points]]
+id = "Temperature"
+parent = "Process"
+browse_name = "Temperature"
+display_name = "温度"
+data_type = "double"
+initial_value = 25.0
+access = "read_only"
+"#;
+    std::fs::write(&points_file, plain)?;
+    let applied = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+    assert!(
+        child_names(&client, &tank).await?.is_empty(),
+        "移除类型定义后 Tank1 不应残留类型成员"
+    );
+    let mut point_children = child_names(&client, &temperature).await?;
+    point_children.sort();
+    assert_eq!(
+        point_children,
+        vec!["Description".to_owned(), "PointKind".to_owned()],
+        "移除类型定义后 Temperature 只保留点位固有属性"
+    );
+
+    let _ = client.disconnect().await;
+    let _ = server.kill();
+    let _ = server.wait();
+    Ok(())
+}
+
+async fn child_names(client: &open62541::AsyncClient, node_id: &ua::NodeId) -> Result<Vec<String>> {
+    let browse = ua::BrowseDescription::default()
+        .with_node_id(node_id)
+        .with_reference_type_id(&ua::NodeId::ns0(UA_NS0ID_AGGREGATES))
+        .with_include_subtypes(true);
+    let (references, _) = client.browse(&browse).await?;
+    Ok(references
+        .iter()
+        .filter_map(|reference| reference.browse_name().name().as_str().map(str::to_owned))
+        .collect())
 }
 
 /// 自定义类型定义（枚举/结构/ObjectType/VariableType）增量增删与元数据更新。
