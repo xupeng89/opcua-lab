@@ -6,8 +6,10 @@ use anyhow::{Context, Result};
 use comm_opcua::{
     client::{
         EventOptions, EventSession, connect_sync, delete_event_history, discover_event_sources,
-        event_history_filter, read_event_history, read_event_history_with_filter,
-        read_server_metrics, resolve_namespace, write_typed_value,
+        event_history_filter, event_history_filter_with_fields, read_event_history,
+        read_event_history_with_fields, read_event_history_with_filter,
+        read_event_history_with_filter_and_fields, read_server_metrics, resolve_namespace,
+        write_typed_value,
     },
     security::SecuritySettings,
 };
@@ -164,6 +166,7 @@ fields = [
   { name = "CurrentValue", data_type = "double", description = "当前值" },
   { name = "Point", data_type = "string" },
   { name = "LimitLabel", data_type = "string" },
+  { name = "Samples", data_type = "double_array" },
 ]
 
 [[events]]
@@ -176,7 +179,7 @@ threshold = 30.0
 severity = 700
 message = "Derived temperature alarm"
 event_type = "Process.HighTemperatureDerived"
-fields = { CurrentValue = "{value}", Point = "{point}", LimitLabel = "inherited-parent" }
+fields = { CurrentValue = "{value}", Point = "{point}", LimitLabel = "inherited-parent", Samples = "[{value}, 2.5]" }
 "#;
 
 #[tokio::test]
@@ -241,6 +244,157 @@ async fn custom_event_type_inherits_configured_parent_fields() -> Result<()> {
     );
 
     disconnect(client).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn event_history_persists_custom_event_fields_and_filters() -> Result<()> {
+    let port = free_port()?;
+    let config =
+        format!("{INHERITED_EVENT_POINTS}\n[history]\nsqlite_path = \"history-custom.sqlite3\"\n");
+    let (endpoint, mut server) = TestServer::start(port, &config)?;
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, NAMESPACE_URI).await?;
+    let process = ua::NodeId::string(ns, "Process");
+    let temperature = ua::NodeId::string(ns, "Temperature");
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let options = EventOptions {
+        extra_fields: vec!["CurrentValue".into(), "Point".into(), "LimitLabel".into()],
+        ..EventOptions::default()
+    };
+    let _events = EventSession::start(&client, &process, tx, options).await?;
+    write_typed_value(&client, &temperature, "41").await?;
+    let _pushed = wait_event(&mut rx).await?;
+    disconnect(client).await;
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .context("系统时间早于 Unix epoch")?
+        .as_nanos();
+    let start = ua::DateTime::try_from_unix_timestamp_nanos(i128::try_from(now)? - 60_000_000_000)?;
+    let end = ua::DateTime::try_from_unix_timestamp_nanos(i128::try_from(now)? + 60_000_000_000)?;
+    let extra_names: Vec<String> = ["CurrentValue", "Point", "LimitLabel", "Samples", "Missing"]
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect();
+
+    let mut history = connect_sync(&endpoint, &SecuritySettings::default())?;
+    let events =
+        read_event_history_with_fields(&mut history, &process, &start, &end, 0, &extra_names)?;
+    let recorded = events
+        .iter()
+        .find(|event| event.message.contains("Derived temperature alarm"))
+        .context("事件历史应包含自定义事件")?;
+    let extras: std::collections::HashMap<_, _> = recorded.extra_fields.iter().cloned().collect();
+    assert_eq!(extras.get("Point").map(String::as_str), Some("Temperature"));
+    assert_eq!(
+        extras.get("LimitLabel").map(String::as_str),
+        Some("inherited-parent")
+    );
+    assert!(
+        extras
+            .get("CurrentValue")
+            .is_some_and(|value| value.starts_with("41")),
+        "历史自定义 Double 字段应保留原值: {extras:?}"
+    );
+    assert_eq!(
+        extras.get("Samples").map(String::as_str),
+        Some("[41.000, 2.500]"),
+        "历史自定义数组字段应保留数组值"
+    );
+    assert_eq!(
+        extras.get("Missing").map(String::as_str),
+        Some(""),
+        "未记录的自定义字段应解析为空串"
+    );
+
+    // whereClause 可直接过滤自定义字段（文本 Equal）。
+    {
+        use open62541::{DataType, FilterOperand};
+        let operand = |name: &str| {
+            ua::SimpleAttributeOperand::init()
+                .with_type_definition_id(ua::NodeId::ns0(open62541_sys::UA_NS0ID_BASEEVENTTYPE))
+                .with_browse_path(&[ua::QualifiedName::new(0, name)])
+                .with_attribute_id(&ua::AttributeId::VALUE)
+        };
+        let field: Box<dyn FilterOperand> = Box::new(operand("LimitLabel"));
+        let literal: Box<dyn FilterOperand> = Box::new(ua::LiteralOperand::new(
+            ua::Variant::scalar(ua::String::new("inherited-parent")?),
+        ));
+        let element = ua::ContentFilterElement::init()
+            .with_filter_operator(ua::FilterOperator::EQUALS)
+            .with_filter_operands(&[field, literal]);
+        let filter = event_history_filter_with_fields(0, &extra_names)
+            .with_where_clause(ua::ContentFilter::init().with_elements(&[element]));
+        let filtered = read_event_history_with_filter_and_fields(
+            &mut history,
+            &process,
+            &start,
+            &end,
+            0,
+            &filter,
+            &extra_names,
+        )?;
+        assert!(
+            filtered
+                .iter()
+                .any(|event| event.message.contains("Derived temperature alarm")),
+            "按自定义字段过滤应命中事件: {filtered:?}"
+        );
+
+        let numeric_field: Box<dyn FilterOperand> = Box::new(operand("CurrentValue"));
+        let numeric_literal: Box<dyn FilterOperand> = Box::new(ua::LiteralOperand::new(
+            ua::Variant::scalar(ua::Double::new(40.0)),
+        ));
+        let numeric_element = ua::ContentFilterElement::init()
+            .with_filter_operator(ua::FilterOperator::GREATERTHANOREQUAL)
+            .with_filter_operands(&[numeric_field, numeric_literal]);
+        let numeric_filter = event_history_filter_with_fields(0, &extra_names)
+            .with_where_clause(ua::ContentFilter::init().with_elements(&[numeric_element]));
+        let numeric_hits = read_event_history_with_filter_and_fields(
+            &mut history,
+            &process,
+            &start,
+            &end,
+            0,
+            &numeric_filter,
+            &extra_names,
+        )?;
+        assert!(
+            numeric_hits
+                .iter()
+                .any(|event| event.message.contains("Derived temperature alarm")),
+            "按数值自定义字段过滤应命中事件: {numeric_hits:?}"
+        );
+    }
+    history.disconnect();
+
+    // 重启后从 SQLite 读回的事件仍保留自定义字段。
+    server.stop_gracefully()?;
+    server.restart()?;
+    let probe = wait_connectable(&endpoint).await?;
+    disconnect(probe).await;
+    let mut history = connect_sync(&endpoint, &SecuritySettings::default())?;
+    let persisted =
+        read_event_history_with_fields(&mut history, &process, &start, &end, 0, &extra_names)?;
+    history.disconnect();
+    let persisted_event = persisted
+        .iter()
+        .find(|event| event.message.contains("Derived temperature alarm"))
+        .context("重启后事件历史应恢复")?;
+    let persisted_extras: std::collections::HashMap<_, _> =
+        persisted_event.extra_fields.iter().cloned().collect();
+    assert_eq!(
+        persisted_extras.get("LimitLabel").map(String::as_str),
+        Some("inherited-parent")
+    );
+    assert!(
+        persisted_extras
+            .get("CurrentValue")
+            .is_some_and(|value| value.starts_with("41")),
+        "重启后自定义字段值应保持: {persisted_extras:?}"
+    );
     Ok(())
 }
 

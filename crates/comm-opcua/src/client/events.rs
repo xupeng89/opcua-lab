@@ -140,7 +140,10 @@ pub(crate) fn event_filter() -> ua::EventFilter {
 }
 
 /// 按 severity 下限与额外字段构造事件滤镜：`min_severity > 0` 时带 WhereClause。
-fn event_filter_with_fields(min_severity: u16, extra_fields: &[String]) -> ua::EventFilter {
+pub(crate) fn event_filter_with_fields(
+    min_severity: u16,
+    extra_fields: &[String],
+) -> ua::EventFilter {
     let clauses = select_clauses_for(extra_fields);
     if min_severity == 0 {
         return ua::EventFilter::init().with_select_clauses(&clauses);
@@ -171,6 +174,7 @@ fn localized_text(value: &ua::Variant) -> Option<String> {
         .map(|text| text.text().as_str().unwrap_or("").to_owned())
 }
 
+#[cfg(test)]
 pub(crate) fn parse_event(fields: &[ua::Variant]) -> EventNotification {
     parse_event_with_fields(fields, &[])
 }
@@ -210,6 +214,7 @@ pub(crate) fn parse_event_with_fields(
         .enumerate()
         .map(|(index, name)| {
             let value = field(EVENT_FIELDS.len() + index)
+                .filter(|value| !value.is_empty())
                 .map(variant_to_string)
                 .unwrap_or_default();
             (name.clone(), value)

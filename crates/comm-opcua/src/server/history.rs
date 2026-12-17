@@ -6,6 +6,7 @@
 
 use crate::authorization::Authorization;
 use anyhow::{Context, Result};
+use comm_config::EventFieldValue;
 use comm_core::{PointQuality, PointState, PointValue};
 use open62541::{DataType as _, Server, ua};
 use open62541_sys::{
@@ -26,7 +27,7 @@ use open62541_sys::{
 };
 use rusqlite::{Connection, params};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     ffi::c_void,
     fmt, fs,
     path::{Path, PathBuf},
@@ -186,6 +187,7 @@ struct StoredEvent {
     receive_time_ns: i128,
     severity: u16,
     message: String,
+    extra_fields: BTreeMap<String, EventFieldValue>,
 }
 
 /// SQLite 后台线程要执行的变更；与内存更新保持同一顺序。
@@ -399,6 +401,8 @@ struct HistoryEventRecord {
     receive_time_ns: i128,
     severity: u16,
     message: String,
+    /// 自定义 EventType 字段的触发值；标准 BaseEventType 事件为空。
+    extra_fields: BTreeMap<String, EventFieldValue>,
 }
 
 impl HistoryEventRecord {
@@ -456,7 +460,22 @@ impl EventFilterClause {
             ("Message", EventFilterValue::Text(expected)) => {
                 self.operator == EventFilterOp::Equal && record.message == *expected
             }
-            _ => false,
+            (field, EventFilterValue::Number(expected)) => {
+                let actual = match record.extra_fields.get(field) {
+                    Some(EventFieldValue::Int32(value)) => f64::from(*value),
+                    Some(EventFieldValue::Int64(value)) => *value as f64,
+                    Some(EventFieldValue::Double(value)) => *value,
+                    _ => return false,
+                };
+                compare_numbers(actual, self.operator, *expected)
+            }
+            (field, EventFilterValue::Text(expected)) => {
+                self.operator == EventFilterOp::Equal
+                    && matches!(
+                        record.extra_fields.get(field),
+                        Some(EventFieldValue::String(actual)) if actual == expected
+                    )
+            }
         }
     }
 }
@@ -751,6 +770,7 @@ impl HistoryStore {
                     receive_time_ns: event.receive_time_ns,
                     severity: event.severity,
                     message: event.message,
+                    extra_fields: event.extra_fields,
                 });
             }
         }
@@ -1074,8 +1094,8 @@ impl HistoryStore {
             .cloned()
     }
 
-    /// 分页读取：`offset` 是本页之前已返回的样本数。
     /// 记录一条内部事件；历史关闭时忽略。配置 SQLite 时通过写队列落盘。
+    #[cfg(test)]
     pub(crate) fn record_event(
         &self,
         source: &str,
@@ -1083,6 +1103,27 @@ impl HistoryStore {
         severity: u16,
         message: &str,
         time_ns: i128,
+    ) {
+        self.record_event_with_fields(
+            source,
+            source_name,
+            severity,
+            message,
+            time_ns,
+            BTreeMap::new(),
+        );
+    }
+
+    /// 记录一条带自定义 EventType 字段值的事件；历史关闭时忽略。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_event_with_fields(
+        &self,
+        source: &str,
+        source_name: &str,
+        severity: u16,
+        message: &str,
+        time_ns: i128,
+        extra_fields: BTreeMap<String, EventFieldValue>,
     ) {
         if !self.enabled {
             return;
@@ -1095,6 +1136,7 @@ impl HistoryStore {
             receive_time_ns: unix_nanos(SystemTime::now()),
             severity,
             message: message.to_owned(),
+            extra_fields,
         };
         events.push_back(record.clone());
         trim_events(&mut events, self.capacity);
@@ -1107,6 +1149,7 @@ impl HistoryStore {
                 receive_time_ns: record.receive_time_ns,
                 severity: record.severity,
                 message: record.message,
+                extra_fields: record.extra_fields,
             });
         }
     }
@@ -1705,7 +1748,8 @@ fn init_schema(connection: &Connection) -> Result<()> {
                 timestamp_ns INTEGER NOT NULL,
                 receive_time_ns INTEGER NOT NULL DEFAULT 0,
                 severity INTEGER NOT NULL,
-                message TEXT NOT NULL
+                message TEXT NOT NULL,
+                extra_fields_json TEXT NOT NULL DEFAULT '{}'
             );
             CREATE INDEX IF NOT EXISTS idx_history_events_source_time
                 ON history_events (source, timestamp_ns);",
@@ -1742,6 +1786,7 @@ fn ensure_history_columns(connection: &Connection) -> Result<()> {
     for (name, definition) in [
         ("source_name", "TEXT NOT NULL DEFAULT ''"),
         ("receive_time_ns", "INTEGER NOT NULL DEFAULT 0"),
+        ("extra_fields_json", "TEXT NOT NULL DEFAULT '{}'"),
     ] {
         if !event_columns.iter().any(|column| column == name) {
             connection
@@ -1853,9 +1898,11 @@ fn load_events(
         .unwrap_or(i64::MIN);
     let limit = i64::try_from(capacity).unwrap_or(i64::MAX);
     let mut statement = connection.prepare(
-        "SELECT source, source_name, timestamp_ns, receive_time_ns, severity, message
+        "SELECT source, source_name, timestamp_ns, receive_time_ns, severity, message,
+                extra_fields_json
          FROM (
-             SELECT source, source_name, timestamp_ns, receive_time_ns, severity, message, id,
+             SELECT source, source_name, timestamp_ns, receive_time_ns, severity, message,
+                    extra_fields_json, id,
                     ROW_NUMBER() OVER (PARTITION BY source ORDER BY id DESC) AS rn
              FROM history_events
              WHERE timestamp_ns >= ?1
@@ -1864,6 +1911,12 @@ fn load_events(
          ORDER BY id ASC",
     )?;
     let rows = statement.query_map(params![cutoff, limit], |row| {
+        let raw: String = row.get(6)?;
+        let extra_fields: BTreeMap<String, EventFieldValue> = serde_json::from_str(&raw)
+            .unwrap_or_else(|error| {
+                comm_core::log_err!("[History] 解析事件扩展字段失败: {error}");
+                BTreeMap::new()
+            });
         Ok(HistoryEventRecord {
             source: row.get(0)?,
             source_name: row.get(1)?,
@@ -1871,6 +1924,7 @@ fn load_events(
             receive_time_ns: i128::from(row.get::<_, i64>(3)?),
             severity: row.get(4)?,
             message: row.get(5)?,
+            extra_fields,
         })
     })?;
     let mut events = VecDeque::new();
@@ -1983,9 +2037,14 @@ fn write_batch(
 }
 
 fn insert_event(connection: &Connection, event: &StoredEvent) -> rusqlite::Result<()> {
+    let extra_fields_json = serde_json::to_string(&event.extra_fields).unwrap_or_else(|error| {
+        comm_core::log_err!("[History] 序列化事件扩展字段失败: {error}");
+        "{}".to_owned()
+    });
     connection.execute(
-        "INSERT INTO history_events (source, source_name, timestamp_ns, receive_time_ns, severity, message)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT INTO history_events
+         (source, source_name, timestamp_ns, receive_time_ns, severity, message, extra_fields_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
             &event.source,
             &event.source_name,
@@ -1993,6 +2052,7 @@ fn insert_event(connection: &Connection, event: &StoredEvent) -> rusqlite::Resul
             to_sqlite_ns(event.receive_time_ns),
             event.severity,
             &event.message,
+            extra_fields_json,
         ],
     )?;
     Ok(())
@@ -2951,7 +3011,7 @@ fn event_field_names(filter: &UA_EventFilter) -> Option<Vec<String>> {
     for clause in clauses {
         // SAFETY: `clause` 来自调用期间有效的过滤器 selectClauses。
         let name = unsafe { event_field_name(clause) }?;
-        if !event_field_supported(name) {
+        if name.is_empty() {
             return None;
         }
         names.push(name.to_owned());
@@ -2966,20 +3026,6 @@ unsafe fn event_field_name(clause: &UA_SimpleAttributeOperand) -> Option<&str> {
     // SAFETY: browsePath 按 browsePathSize 指向有效元素。
     let qualified_name = unsafe { &*clause.browsePath };
     ua::String::raw_ref(&qualified_name.name).as_str()
-}
-
-fn event_field_supported(name: &str) -> bool {
-    matches!(
-        name,
-        "EventId"
-            | "EventType"
-            | "SourceNode"
-            | "SourceName"
-            | "Time"
-            | "ReceiveTime"
-            | "Severity"
-            | "Message"
-    )
 }
 
 /// 解析 `whereClause` 的受支持子集；不支持时返回 `None`，由调用方统一报错。
@@ -3027,12 +3073,13 @@ fn event_filter_clause(element: &UA_ContentFilterElement) -> Option<EventFilterC
 
     let value = match (field.as_str(), value) {
         ("Severity", EventFilterValue::Number(value)) => EventFilterValue::Number(value),
-        ("SourceName" | "Message", EventFilterValue::Text(value))
-            if operator == EventFilterOp::Equal =>
+        ("SourceName" | "Message", EventFilterValue::Text(_))
+            if operator != EventFilterOp::Equal =>
         {
-            EventFilterValue::Text(value)
+            return None;
         }
-        _ => return None,
+        (_, EventFilterValue::Text(_)) if operator != EventFilterOp::Equal => return None,
+        (_, value) => value,
     };
     Some(EventFilterClause {
         field,
@@ -3048,7 +3095,7 @@ unsafe fn event_filter_field(operand: &UA_ExtensionObject) -> Option<String> {
     }?;
     // SAFETY: clause 来自有效的过滤器操作数。
     let name = unsafe { event_field_name(clause) }?;
-    if !event_field_supported(name) {
+    if name.is_empty() {
         return None;
     }
     Some(name.to_owned())
@@ -3190,7 +3237,37 @@ fn event_field_variant(
         "Message" => ua::LocalizedText::new("zh-CN", &record.message)
             .ok()
             .map(ua::Variant::scalar),
-        _ => None,
+        field => {
+            let Some(value) = record.extra_fields.get(field) else {
+                // 未记录的自定义字段返回空 Variant，客户端解析为空串而不是让整页失败。
+                return Some(ua::Variant::init());
+            };
+            event_field_value_variant(value)
+        }
+    }
+}
+
+fn event_field_value_variant(value: &EventFieldValue) -> Option<ua::Variant> {
+    match value {
+        EventFieldValue::Boolean(flag) => Some(ua::Variant::scalar(ua::Boolean::new(*flag))),
+        EventFieldValue::Int32(number) => Some(ua::Variant::scalar(ua::Int32::new(*number))),
+        EventFieldValue::Int64(number) => Some(ua::Variant::scalar(ua::Int64::new(*number))),
+        EventFieldValue::Double(number) => Some(ua::Variant::scalar(ua::Double::new(*number))),
+        EventFieldValue::String(text) => ua::String::new(text).ok().map(ua::Variant::scalar),
+        EventFieldValue::DoubleArray(numbers) => {
+            let values = numbers
+                .iter()
+                .map(|number| ua::Double::new(*number))
+                .collect::<Vec<_>>();
+            Some(ua::Variant::array(ua::Array::from_slice(&values)))
+        }
+        EventFieldValue::Int32Array(numbers) => {
+            let values = numbers
+                .iter()
+                .map(|number| ua::Int32::new(*number))
+                .collect::<Vec<_>>();
+            Some(ua::Variant::array(ua::Array::from_slice(&values)))
+        }
     }
 }
 

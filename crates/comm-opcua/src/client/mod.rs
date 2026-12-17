@@ -63,11 +63,12 @@ pub use events::{
 };
 pub use history::{
     AggregateOptions, HistoryUpdateMode, ModifiedHistoryEntry, ModifiedHistoryUpdateType,
-    delete_event_history, delete_raw_modified_history, event_history_filter, read_at_time_history,
-    read_at_time_history_with_bounds, read_event_history, read_event_history_with_filter,
-    read_modified_history, read_modified_history_entries, read_processed_average_history,
-    read_processed_history, read_processed_history_with_options, read_raw_history,
-    update_history_data,
+    delete_event_history, delete_raw_modified_history, event_history_filter,
+    event_history_filter_with_fields, read_at_time_history, read_at_time_history_with_bounds,
+    read_event_history, read_event_history_with_fields, read_event_history_with_filter,
+    read_event_history_with_filter_and_fields, read_modified_history,
+    read_modified_history_entries, read_processed_average_history, read_processed_history,
+    read_processed_history_with_options, read_raw_history, update_history_data,
 };
 pub use namespace::{NamespaceBinding, NamespaceScope, strip_namespace_prefix};
 pub use read::{

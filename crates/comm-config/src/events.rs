@@ -3,7 +3,7 @@
 //! 事件不是点位，也不写入地址空间；它只引用一个已存在的事件源对象和一个数值点位。
 //! 服务端按当前 PointStore 值做上升沿检测，避免阈值持续越限时每个采样周期都刷事件。
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 
 /// 阈值方向；只支持数值点位的简单越限，复杂条件交给采集侧或后续版本。
@@ -142,8 +142,9 @@ pub fn event_type_field<'a>(
         .find(|field| field.name == name)
 }
 
-/// 字段模板替换后的值；服务端按此编码为 UA Variant。
-#[derive(Debug, Clone, PartialEq)]
+/// 字段模板替换后的值；服务端按此编码为 UA Variant，并随事件历史持久化。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "value", rename_all = "snake_case")]
 pub enum EventFieldValue {
     Boolean(bool),
     Int32(i32),

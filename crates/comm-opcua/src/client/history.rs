@@ -11,6 +11,7 @@
 //! - `read_modified_history()` 请求修改历史；
 //! - `read_event_history()` 请求事件历史（标准 BaseEventType 字段）；
 //!   `read_event_history_with_filter()` 支持 `whereClause` 过滤；
+//!   `read_event_history_with_fields()` 支持同时返回自定义 EventType 字段；
 //! - `delete_event_history()` 按 EventId 删除事件历史；
 //! - `update_history_data()` / `delete_raw_modified_history()` 提交 HistoryUpdate。
 //!
@@ -37,7 +38,10 @@ use open62541_sys::{
 };
 use std::{ffi::c_void, ptr};
 
-use super::events::{EventNotification, event_filter, event_filter_with_min_severity, parse_event};
+use super::events::{
+    EventNotification, event_filter, event_filter_with_fields, event_filter_with_min_severity,
+    parse_event_with_fields,
+};
 
 /// 聚合读取的质量配置；默认值等价于服务端能力默认值。
 #[derive(Debug, Clone, Copy)]
@@ -573,8 +577,8 @@ pub fn delete_event_history(
 
 /// 读取事件源的标准 BaseEventType 历史事件。
 ///
-/// 当前只支持 `EventId` / `EventType` / `SourceNode` / `SourceName` / `Time` /
-/// `ReceiveTime` / `Severity` / `Message` 八个字段；服务端返回的事件按记录顺序排列。
+/// 只选择 `EventId` / `EventType` / `SourceName` / `Time` / `ReceiveTime` /
+/// `Severity` / `Message` 七个标准字段；服务端返回的事件按记录顺序排列。
 pub fn read_event_history(
     client: &mut Client,
     node_id: &ua::NodeId,
@@ -591,6 +595,15 @@ pub fn event_history_filter(min_severity: u16) -> ua::EventFilter {
     event_filter_with_min_severity(min_severity)
 }
 
+/// 构造带自定义 EventType 字段的事件历史过滤器：
+/// 选择标准七字段 + `extra_fields`，并保留 `Severity >= min_severity` 的事件。
+pub fn event_history_filter_with_fields(
+    min_severity: u16,
+    extra_fields: &[String],
+) -> ua::EventFilter {
+    event_filter_with_fields(min_severity, extra_fields)
+}
+
 /// 使用调用方提供的 EventFilter 读取事件历史，支持 continuation point。
 pub fn read_event_history_with_filter(
     client: &mut Client,
@@ -598,6 +611,63 @@ pub fn read_event_history_with_filter(
     start: &ua::DateTime,
     end: &ua::DateTime,
     max_values: u32,
+    filter: &ua::EventFilter,
+) -> Result<Vec<EventNotification>> {
+    read_event_history_pages(client, node_id, start, end, max_values, &[], filter)
+}
+
+/// 读取标准七字段 + 自定义 EventType 字段的历史事件。
+///
+/// `extra_fields` 应与服务端事件记录的字段名一致；返回的每个事件在
+/// `EventNotification::extra_fields` 中按同一顺序给出展示文本。
+pub fn read_event_history_with_fields(
+    client: &mut Client,
+    node_id: &ua::NodeId,
+    start: &ua::DateTime,
+    end: &ua::DateTime,
+    max_values: u32,
+    extra_fields: &[String],
+) -> Result<Vec<EventNotification>> {
+    let filter = event_history_filter_with_fields(0, extra_fields);
+    read_event_history_with_filter_and_fields(
+        client,
+        node_id,
+        start,
+        end,
+        max_values,
+        &filter,
+        extra_fields,
+    )
+}
+
+/// 使用自定义 EventFilter（可含 WhereClause）并同时解析 `extra_fields` 的历史事件。
+pub fn read_event_history_with_filter_and_fields(
+    client: &mut Client,
+    node_id: &ua::NodeId,
+    start: &ua::DateTime,
+    end: &ua::DateTime,
+    max_values: u32,
+    filter: &ua::EventFilter,
+    extra_fields: &[String],
+) -> Result<Vec<EventNotification>> {
+    read_event_history_pages(
+        client,
+        node_id,
+        start,
+        end,
+        max_values,
+        extra_fields,
+        filter,
+    )
+}
+
+fn read_event_history_pages(
+    client: &mut Client,
+    node_id: &ua::NodeId,
+    start: &ua::DateTime,
+    end: &ua::DateTime,
+    max_values: u32,
+    extra_fields: &[String],
     filter: &ua::EventFilter,
 ) -> Result<Vec<EventNotification>> {
     let mut events = Vec::new();
@@ -611,6 +681,7 @@ pub fn read_event_history_with_filter(
             max_values,
             continuation.as_deref(),
             filter,
+            extra_fields,
         )?;
         if !status.is_good() {
             bail!("HistoryRead Event 失败: {status:?}");
@@ -624,6 +695,7 @@ pub fn read_event_history_with_filter(
     bail!("HistoryRead Event 分页次数超过上限")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn request_event_page(
     client: &mut Client,
     node_id: &ua::NodeId,
@@ -632,6 +704,7 @@ fn request_event_page(
     max_values: u32,
     continuation: Option<&[u8]>,
     filter: &ua::EventFilter,
+    extra_fields: &[String],
 ) -> Result<(Vec<EventNotification>, ua::StatusCode, Option<Vec<u8>>)> {
     let filter = filter.clone().into_raw();
     let mut details = UA_ReadEventDetails {
@@ -681,7 +754,9 @@ fn request_event_page(
             result_status = ua::StatusCode::from_raw(result.statusCode);
             if result_status.is_good() {
                 // SAFETY: `historyData` 是响应持有的 ExtensionObject，清理前有效。
-                unsafe { append_event_history_data(&result.historyData, &mut events) };
+                unsafe {
+                    append_event_history_data(&result.historyData, extra_fields, &mut events)
+                };
                 if let Some(bytes) = ua::ByteString::raw_ref(&result.continuationPoint).as_bytes()
                     && !bytes.is_empty()
                 {
@@ -704,9 +779,10 @@ fn request_event_page(
     Ok((events, result_status, next))
 }
 
-/// 把响应里的 `UA_HistoryEvent` 深拷贝并解析为标准事件字段。
+/// 把响应里的 `UA_HistoryEvent` 深拷贝并解析为标准字段与自定义字段。
 unsafe fn append_event_history_data(
     data: *const UA_ExtensionObject,
+    extra_fields: &[String],
     events: &mut Vec<EventNotification>,
 ) {
     if data.is_null() {
@@ -745,7 +821,7 @@ unsafe fn append_event_history_data(
                     .collect()
             }
         };
-        events.push(parse_event(&fields));
+        events.push(parse_event_with_fields(&fields, extra_fields));
     }
 }
 

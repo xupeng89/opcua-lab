@@ -25,8 +25,8 @@
   - `read_processed`：按 `processingInterval` 分桶，返回 Average/Minimum/Maximum/TimeAverage/Count 聚合值，空桶跳过；支持 AggregateConfiguration 的 `treatUncertainAsBad`、`percentDataBad`、`percentDataGood`（按桶内数据持续时间加权）和 TimeAverage 的 `useSlopedExtrapolation`，每页最多 1000 个桶，超过时通过 continuation point 续读；
   - `read_at_time`：按请求时间返回样本；`useSimpleBounds=true` 时保持前值，`false` 时在前后同类型数值之间线性插值，末尾之后按 stepped 外推；早于首条样本返回 `BadNoData`；每次最多处理 1000 个时间点，超过时通过 continuation point 续读；
   - `read_modified`：把历史样本连同 `UA_ModificationInfo` 返回；普通样本按 INSERT，`updateData` 写入的样本带 REPLACE / UPDATE 类型；修改元信息随样本写入 SQLite，重启后加载回内存；复用 raw 分页；
-  - `read_event`：从事件环形缓冲读取事件源的历史事件，按记录顺序分页；按请求过滤器构造标准 BaseEventType 字段（EventId/EventType/SourceName/Severity/Time/Message/ReceiveTime），并支持 `whereClause` 的受限子集（多个二元比较按 AND 组合，Severity 支持 =/>=/>/<=/<，SourceName/Message 支持 =），复用 continuation point；字段语义与 live 事件对齐：SourceName 返回事件源对象的 display name（而非配置 source ID），Time 为触发点位的源时间戳，ReceiveTime 为服务端记录时间；SourceName 等值过滤按 display name 匹配；
-  - `record_event`：事件监控线程在 `create_event` 成功后写一条事件记录，同时记录 source_name（对象 display name）、time_ns（点位源时间戳）与 receive_time_ns（记录时刻）；事件历史容量与样本容量一致；配置 SQLite 时通过同一写队列批量落盘，启动时恢复最近事件；旧库缺列时 source_name 回退 source ID、receive_time_ns 回退 time_ns；
+  - `read_event`：从事件环形缓冲读取事件源的历史事件，按记录顺序分页；按请求过滤器构造标准 BaseEventType 字段（EventId/EventType/SourceName/Severity/Time/Message/ReceiveTime）及自定义 EventType 字段（来自记录的 `extra_fields`，缺失时返回空 Variant），并支持 `whereClause` 的受限子集（多个二元比较按 AND 组合，Severity 支持 =/>=/>/<=/<，SourceName/Message 等字符串字段支持 =，自定义 Int32/Int64/Double 字段支持数值比较），复用 continuation point；字段语义与 live 事件对齐：SourceName 返回事件源对象的 display name（而非配置 source ID），Time 为触发点位的源时间戳，ReceiveTime 为服务端记录时间；SourceName 等值过滤按 display name 匹配；
+  - `record_event_with_fields`：事件监控线程在 `create_event_with_fields` 成功后写一条事件记录，同时记录 source_name（对象 display name）、time_ns（点位源时间戳）、receive_time_ns（记录时刻）与类型化自定义字段 `extra_fields`（标准事件为空表）；事件历史容量与样本容量一致；配置 SQLite 时通过同一写队列批量落盘（`extra_fields_json` 列），启动时恢复最近事件；旧库缺列时 source_name 回退 source ID、receive_time_ns 回退 time_ns、extra_fields_json 缺省 `{}`；
   - `delete_event`：按 EventId（ReceiveTime 即服务端记录时间的 16 字节大端编码）删除事件源的事件，每个 ID 单独返回 Good / BadEventIdUnknown，空列表返回 BadNothingToDo；删除按 receive_time_ns 匹配并通过写队列同步到 SQLite，重启后不恢复；权限复用 HistoryUpdate 的 write_roles 校验；
   - `update_data` / `delete_raw_modified`：解析 `UA_UpdateDataDetails` / `UA_DeleteRawModifiedDetails`，在内存环形缓冲中插入、替换、更新或删除样本，并维护修改信息；变更通过 `HistoryCommand` 投递给 SQLite 后台线程，Replace/Update 先删同时间戳旧行再插入，同时写入 `update_type` / `modification_time_ns` / `user_name`；
   - `at_time_sample` / `aggregate_page`：在锁内完成按时点查找、插值和分桶计算，`offset`/`max` 控制分页。
@@ -48,7 +48,7 @@
   - `read_at_time_history()`：按请求时间列表读取最近样本，并自动跟随 continuation point；
   - `read_modified_history()`：按时间范围读取修改历史，自动跟随 continuation point，只返回数据值；
   - `read_modified_history_entries()`：同上，但保留每条值的 `update_type`、`modification_time_ns` 和 `user_name`；
-  - `read_event_history()`：按标准 BaseEventType 字段读取事件历史，自动跟随 continuation point；`read_event_history_with_filter()` 支持自定义 EventFilter（`event_history_filter()` 可构造 Severity 下限）；
+  - `read_event_history()`：按标准 BaseEventType 字段读取事件历史，自动跟随 continuation point；`read_event_history_with_filter()` 支持自定义 EventFilter（`event_history_filter()` 可构造 Severity 下限）；`read_event_history_with_fields()` / `read_event_history_with_filter_and_fields()` 支持选择并解析自定义 EventType 字段（`event_history_filter_with_fields()` 可构造含自定义字段与 Severity 下限的过滤器）；
   - `delete_event_history()`：按 `EventNotification.event_id_bytes` 删除事件，返回每个 EventId 的操作状态；
   - `update_history_data()` / `delete_raw_modified_history()`：手工构造 `UA_HistoryUpdateRequest`，分别提交数据更新和范围删除。
 
@@ -124,7 +124,7 @@ capacity = 1024
 1. 调整 SQLite 批大小/检查点策略，并评估大批量下的写入延迟。
 2. 已覆盖并发读写与停服回调；生产环境仍建议用独立压测工具测 p99 回调耗时；
 3. Average/Minimum/Maximum/TimeAverage 按 `Double` 返回，Count 按规范返回 `UInt32`；AggregateConfiguration 已支持 uncertain 处理、百分比质量阈值（按桶内数据持续时间加权；分母为桶内有样本覆盖的持续时间，TimeAverage 会计入桶首保持值）和 TimeAverage 的斜率外推；HistoryRead 返回值已设置 DataValue/Historian 信息位：raw 为 Raw、readAtTime 精确命中为 Raw、插值/边界保持为 Interpolated、聚合为 Calculated。
-4. 事件历史只支持内部阈值事件和标准 BaseEventType 字段，已随 SQLite 持久化；`whereClause` 只支持 Severity 数值比较和 SourceName/Message 等值过滤，其他字段、Like/And/Or 等操作符返回 `BadHistoryOperationUnsupported`；`deleteEvent` 已支持按 EventId 删除（EventId 由 ReceiveTime 即服务端记录时间编码生成，非 open62541 原始事件 ID；用记录时间而非事件时间可避免同一次写入触发多条规则时 EventId 碰撞）；事件字段语义已与 live 对齐：SourceName=对象 display name、Time=点位源时间戳、ReceiveTime=服务端记录时间；`deleteRawModified` 的 `isDeleteModified=true` 只清除修改记录（内存映射和 SQLite 修改列），保留 raw 样本；`readModified` 只返回仍带修改记录的样本。
+4. 事件历史支持内部阈值事件（BaseEventType）及自定义 EventType 字段（随 SQLite `extra_fields_json` 持久化）；`whereClause` 只支持 Severity、SourceName/Message 与自定义 Int32/Int64/Double/String 字段的受限子集（自定义布尔/数组字段不可过滤），Like/And/Or 等操作符返回 `BadHistoryOperationUnsupported`；`deleteEvent` 已支持按 EventId 删除（EventId 由 ReceiveTime 即服务端记录时间编码生成，非 open62541 原始事件 ID；用记录时间而非事件时间可避免同一次写入触发多条规则时 EventId 碰撞）；事件字段语义已与 live 对齐：SourceName=对象 display name、Time=点位源时间戳、ReceiveTime=服务端记录时间；`deleteRawModified` 的 `isDeleteModified=true` 只清除修改记录（内存映射和 SQLite 修改列），保留 raw 样本；`readModified` 只返回仍带修改记录的样本。
 
 
 `readProcessed` 的 continuation point 会携带首次分页的有效起止时间，retention 淘汰首样本后仍按原桶边界继续。

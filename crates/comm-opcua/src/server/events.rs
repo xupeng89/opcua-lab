@@ -9,7 +9,7 @@ use comm_core::{PointQuality, PointStore, PointValue};
 use open62541::{DataType as _, Server, ua};
 use open62541_sys::{UA_EVENTNOTIFIERTYPE_SUBSCRIBETOEVENTS, UA_NS0ID_BASEEVENTTYPE};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::{
         Arc, RwLock,
         atomic::{AtomicBool, Ordering},
@@ -61,19 +61,22 @@ fn numeric_value(value: &PointValue) -> Option<f64> {
 /// 事件监控线程：按固定节拍检查 PointStore，越限上升沿触发一次事件。
 ///
 /// 上升沿而不是每次采样都触发：阈值持续越限只报一次，回落后再次越限才重新报。
-/// 按规则 fields 构造 `KeyValueMap`；无字段配置时返回 `None`（走普通 create_event）。
+/// 按规则 fields 构造 `KeyValueMap`，并返回同值的类型化字段供事件历史持久化；
+/// 无字段配置时 `KeyValueMap` 为 `None`（走普通 create_event）。
 fn build_event_fields(
     rule: &EventConfig,
     type_id: &str,
     event_type_defs: &[EventTypeConfig],
     value: f64,
-) -> anyhow::Result<Option<ua::KeyValueMap>> {
+) -> anyhow::Result<(Option<ua::KeyValueMap>, BTreeMap<String, EventFieldValue>)> {
     let mut pairs = Vec::new();
+    let mut extra_fields = BTreeMap::new();
     for (name, raw) in &rule.fields {
         let Some(field) = comm_config::event_type_field(event_type_defs, type_id, name) else {
             continue;
         };
         let resolved = comm_config::resolve_event_field(rule, field, raw, value)?;
+        extra_fields.insert(name.clone(), resolved.clone());
         let variant = match resolved {
             EventFieldValue::Boolean(flag) => ua::Variant::scalar(ua::Boolean::new(flag)),
             EventFieldValue::Int32(number) => ua::Variant::scalar(ua::Int32::new(number)),
@@ -98,13 +101,13 @@ fn build_event_fields(
         pairs.push((ua::QualifiedName::new(0, &format!("/{name}")), variant));
     }
     if pairs.is_empty() {
-        return Ok(None);
+        return Ok((None, extra_fields));
     }
     let refs = pairs
         .iter()
         .map(|(key, value)| (key, value))
         .collect::<Vec<_>>();
-    Ok(Some(ua::KeyValueMap::from_slice(&refs)))
+    Ok((Some(ua::KeyValueMap::from_slice(&refs)), extra_fields))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -175,8 +178,12 @@ pub(crate) fn monitor_events(
                         );
                         continue;
                     };
-                    let (event_type_id, fields) = match rule.event_type.as_deref() {
-                        None => (ua::NodeId::ns0(UA_NS0ID_BASEEVENTTYPE), None),
+                    let (event_type_id, fields, extra_fields) = match rule.event_type.as_deref() {
+                        None => (
+                            ua::NodeId::ns0(UA_NS0ID_BASEEVENTTYPE),
+                            None,
+                            BTreeMap::new(),
+                        ),
                         Some(type_id) => {
                             if !event_type_defs.iter().any(|item| item.id == type_id) {
                                 comm_core::log_err!(
@@ -201,7 +208,7 @@ pub(crate) fn monitor_events(
                                 continue;
                             };
                             match build_event_fields(rule, type_id, event_type_defs, value) {
-                                Ok(fields) => (type_node, fields),
+                                Ok((fields, extra_fields)) => (type_node, fields, extra_fields),
                                 Err(error) => {
                                     comm_core::log_err!(
                                         "[Event:{}] 生成自定义字段失败: {error:#}",
@@ -231,12 +238,13 @@ pub(crate) fn monitor_events(
                         Ok(event_id) => {
                             stats.event_triggers.fetch_add(1, Ordering::Relaxed);
                             if !recorded && let Some(slot) = history {
-                                super::history::current_store(slot).record_event(
+                                super::history::current_store(slot).record_event_with_fields(
                                     &rule.source,
                                     source_name,
                                     rule.severity,
                                     &message,
                                     time_ns,
+                                    extra_fields.clone(),
                                 );
                                 recorded = true;
                             }
