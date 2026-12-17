@@ -2451,15 +2451,27 @@ async fn structure_point_round_trips_via_json_and_extension_object() {
             .collect::<Vec<_>>(),
         vec!["Kp", "Ki", "Enabled", "Name", "Mode", "Count", "ModeSwitch"]
     );
+    let mode_switch = schema
+        .fields
+        .iter()
+        .find(|f| f.name == "ModeSwitch")
+        .expect("应包含 ModeSwitch 字段");
+    assert_eq!(mode_switch.kind, crate::client::StructFieldKind::Enum);
     assert_eq!(
-        schema
-            .fields
-            .iter()
-            .find(|f| f.name == "ModeSwitch")
-            .map(|f| f.kind),
-        Some(crate::client::StructFieldKind::Enum),
-        "枚举字段应识别为 StructFieldKind::Enum"
+        mode_switch.enum_values,
+        vec![
+            EnumValue {
+                value: 0,
+                label: "Idle".into()
+            },
+            EnumValue {
+                value: 1,
+                label: "Run".into()
+            },
+        ],
+        "枚举字段应携带 EnumValues 标签"
     );
+    assert_eq!(mode_switch.enum_label(1), Some("Run"));
     assert_eq!(
         schema.encoding_id,
         Some(ua::NodeId::string(ns, "PidParam__Encoding_DefaultBinary"))
@@ -2531,7 +2543,9 @@ async fn structure_point_round_trips_via_json_and_extension_object() {
         r#"{"Kp":1.0}"#,
         r#"{"Kp":1.0,"Ki":0.1,"Enabled":true,"Name":"x","Mode":1,"Count":1,"ModeSwitch":1,"Extra":1}"#,
         r#"{"Kp":"bad","Ki":0.1,"Enabled":true,"Name":"x","Mode":1,"Count":1,"ModeSwitch":1}"#,
-        r#"{"Kp":1.0,"Ki":0.1,"Enabled":true,"Name":"x","Mode":1,"Count":1,"ModeSwitch":"Run"}"#,
+        r#"{"Kp":1.0,"Ki":0.1,"Enabled":true,"Name":"x","Mode":1,"Count":1,"ModeSwitch":"Nope"}"#,
+        r#"{"Kp":1.0,"Ki":0.1,"Enabled":true,"Name":"x","Mode":1,"Count":1,"ModeSwitch":2}"#,
+        r#"{"Kp":1.0,"Ki":0.1,"Enabled":true,"Name":"x","Mode":1,"Count":1,"ModeSwitch":true}"#,
     ] {
         assert!(
             write_typed_value(&client, &pid, invalid).await.is_err(),
@@ -2544,10 +2558,27 @@ async fn structure_point_round_trips_via_json_and_extension_object() {
         "被拒绝的写入不应改变值"
     );
 
-    // 按字段写入枚举字段（数值）并校验非法输入。
+    // 整值 JSON 写入支持枚举变体标签。
+    write_typed_value(
+        &client,
+        &pid,
+        r#"{"Kp":2.5,"Ki":0.2,"Enabled":false,"Name":"pid-2","Mode":7,"Count":-5,"ModeSwitch":"Idle"}"#,
+    )
+    .await
+    .expect("JSON 按枚举标签写入结构点位失败");
+    let PointValue::Structure(structure) = &store.get("Pid").expect("结构点位应仍在").value
+    else {
+        panic!("写入后仍应为 Structure");
+    };
+    assert_eq!(
+        structure.field("ModeSwitch"),
+        Some(&comm_core::StructureFieldValue::Int32(0))
+    );
+
+    // 按字段写入枚举字段：数值与大小写不敏感的变体标签都接受，非法输入拒绝。
     let prepared = prepare_struct_field_write(&client, &pid, "ModeSwitch", "1")
         .await
-        .expect("准备枚举字段写入失败");
+        .expect("准备枚举字段整数写入失败");
     write_prepared(&client, &prepared)
         .await
         .expect("写入枚举字段失败");
@@ -2559,11 +2590,32 @@ async fn structure_point_round_trips_via_json_and_extension_object() {
         structure.field("ModeSwitch"),
         Some(&comm_core::StructureFieldValue::Int32(1))
     );
-    let error = prepare_struct_field_write(&client, &pid, "ModeSwitch", "Run")
+    let prepared = prepare_struct_field_write(&client, &pid, "ModeSwitch", " idle ")
         .await
-        .expect_err("枚举字段不接受变体名文本");
+        .expect("准备枚举字段标签写入失败");
+    write_prepared(&client, &prepared)
+        .await
+        .expect("写入枚举字段标签失败");
+    let PointValue::Structure(structure) = &store.get("Pid").expect("结构点位应仍在").value
+    else {
+        panic!("写入后仍应为 Structure");
+    };
+    assert_eq!(
+        structure.field("ModeSwitch"),
+        Some(&comm_core::StructureFieldValue::Int32(0))
+    );
+    let error = prepare_struct_field_write(&client, &pid, "ModeSwitch", "Nope")
+        .await
+        .expect_err("未知枚举标签应被拒绝");
     assert!(
-        format!("{error:#}").contains("枚举字段值必须是 Int32 枚举数值"),
+        format!("{error:#}").contains("未知枚举值 Nope"),
+        "{error:#}"
+    );
+    let error = prepare_struct_field_write(&client, &pid, "ModeSwitch", "2")
+        .await
+        .expect_err("未定义枚举值应被拒绝");
+    assert!(
+        format!("{error:#}").contains("枚举值 2 不在定义中"),
         "{error:#}"
     );
 

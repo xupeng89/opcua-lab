@@ -1,15 +1,15 @@
 //! 自定义 Structure DataType 的 JSON ↔ 二进制 ExtensionObject 编解码（客户端侧），
 //! 以及按字段读写（读整值取字段；写字段走读-改-写）。
 //!
-//! 仅支持内置标量字段（boolean/int32/int64/double/string），字段顺序由服务器
-//! `StructureDefinition` 提供；线上编码为 OPC UA 二进制（小端）。
+//! 支持内置标量字段（boolean/int32/int64/double/string）与配置内枚举字段（按 Int32 编码，
+//! 写入接受变体标签或整数），字段顺序由服务器 `StructureDefinition` 提供；线上编码为 OPC UA 二进制（小端）。
 //!
 //! 按字段写入是**读-改-写**：OPC UA 的写服务只能整值覆盖，协议层没有字段级写或
 //! CAS，并发写同一结构点时后写会覆盖先写，调用方需自行接受这一语义。
 
 use super::attributes::{
-    StructFieldKind, StructSchema, read_data_type, read_struct_schema, read_user_access_level,
-    read_value_rank,
+    EnumValue, StructFieldKind, StructFieldMeta, StructSchema, read_data_type, read_struct_schema,
+    read_user_access_level, read_value_rank,
 };
 use super::write::PreparedWrite;
 use anyhow::{Context, Result, bail, ensure};
@@ -63,13 +63,39 @@ fn decode_scalar(bytes: &[u8], offset: &mut usize, kind: StructFieldKind) -> Opt
     }
 }
 
+fn enum_choices(values: &[EnumValue]) -> String {
+    values
+        .iter()
+        .map(|entry| format!("{}({})", entry.label, entry.value))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// 按枚举变体标签（大小写不敏感）或定义中的整数解析枚举值。
+fn resolve_enum_text(values: &[EnumValue], trimmed: &str) -> Result<i32> {
+    if let Ok(number) = trimmed.parse::<i32>() {
+        anyhow::ensure!(
+            values.iter().any(|entry| entry.value == number),
+            "枚举值 {number} 不在定义中；可选: {}",
+            enum_choices(values)
+        );
+        return Ok(number);
+    }
+    let entry = values
+        .iter()
+        .find(|entry| entry.label == trimmed || entry.label.eq_ignore_ascii_case(trimmed))
+        .with_context(|| format!("未知枚举值 {trimmed}；可选: {}", enum_choices(values)))?;
+    Ok(entry.value)
+}
+
 /// 把用户输入的字段文本按字段类型解析成 JSON 值。
 ///
 /// boolean 接受大小写不敏感的 true/false；int32/int64 需在取值范围内；
-/// double 必须是有限数字；string 保留原文（不剥引号、不裁剪空白）。
-pub(crate) fn parse_field_input(kind: StructFieldKind, input: &str) -> Result<Value> {
+/// double 必须是有限数字；string 保留原文（不剥引号、不裁剪空白）；
+/// enum 接受变体标签（大小写不敏感）或定义中的整数。
+pub(crate) fn parse_field_input(meta: &StructFieldMeta, input: &str) -> Result<Value> {
     let trimmed = input.trim();
-    match kind {
+    match meta.kind {
         StructFieldKind::Boolean => match trimmed.to_ascii_lowercase().as_str() {
             "true" => Ok(Value::Bool(true)),
             "false" => Ok(Value::Bool(false)),
@@ -80,9 +106,7 @@ pub(crate) fn parse_field_input(kind: StructFieldKind, input: &str) -> Result<Va
             Ok(Value::from(number))
         }
         StructFieldKind::Enum => {
-            let number = trimmed
-                .parse::<i32>()
-                .context("枚举字段值必须是 Int32 枚举数值")?;
+            let number = resolve_enum_text(&meta.enum_values, trimmed)?;
             Ok(Value::from(number))
         }
         StructFieldKind::Int64 => {
@@ -151,7 +175,7 @@ pub(crate) fn encode_structure_variant(input: &str, schema: &StructSchema) -> Re
         let Some(raw) = object.get(&field.name) else {
             bail!("缺少结构字段 {}", field.name);
         };
-        encode_scalar(raw, field.kind, &mut bytes)
+        encode_scalar(raw, field, &mut bytes)
             .with_context(|| format!("结构字段 {} 类型不匹配", field.name))?;
     }
     let encoding_id = schema
@@ -164,15 +188,31 @@ pub(crate) fn encode_structure_variant(input: &str, schema: &StructSchema) -> Re
     )))
 }
 
-fn encode_scalar(raw: &Value, kind: StructFieldKind, bytes: &mut Vec<u8>) -> Result<()> {
-    match kind {
+fn encode_scalar(raw: &Value, field: &StructFieldMeta, bytes: &mut Vec<u8>) -> Result<()> {
+    match field.kind {
         StructFieldKind::Boolean => {
             let value = raw.as_bool().context("必须是 true/false")?;
             bytes.push(u8::from(value));
         }
-        StructFieldKind::Int32 | StructFieldKind::Enum => {
+        StructFieldKind::Int32 => {
             let number = raw.as_i64().context("必须是整数")?;
             let value = i32::try_from(number).context("超出 Int32 范围")?;
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        StructFieldKind::Enum => {
+            let value = match raw {
+                Value::String(label) => resolve_enum_text(&field.enum_values, label.trim())?,
+                _ => {
+                    let number = raw.as_i64().context("必须是整数或枚举标签")?;
+                    let value = i32::try_from(number).context("超出 Int32 范围")?;
+                    anyhow::ensure!(
+                        field.enum_values.iter().any(|entry| entry.value == value),
+                        "枚举值 {value} 不在定义中；可选: {}",
+                        enum_choices(&field.enum_values)
+                    );
+                    value
+                }
+            };
             bytes.extend_from_slice(&value.to_le_bytes());
         }
         StructFieldKind::Int64 => {
@@ -263,8 +303,8 @@ pub async fn prepare_struct_field_write(
     ensure!(rank == -1, "结构点位只支持标量写入，ValueRank={rank}");
     let schema = struct_schema_of(client, node_id).await?;
     let meta = field_meta(&schema, field)?;
-    let parsed = parse_field_input(meta.kind, input)
-        .with_context(|| format!("结构字段 {field} 类型不匹配"))?;
+    let parsed =
+        parse_field_input(meta, input).with_context(|| format!("结构字段 {field} 类型不匹配"))?;
 
     let value = client.read_value(node_id).await?;
     let variant = value.value().context("节点 Value 为空")?;
@@ -283,33 +323,44 @@ mod tests {
     use super::{
         decode_structure_variant, encode_structure_variant, field_text, parse_field_input,
     };
-    use crate::client::attributes::{StructFieldKind, StructFieldMeta, StructSchema};
+    use crate::client::attributes::{EnumValue, StructFieldKind, StructFieldMeta, StructSchema};
     use open62541::ua;
     use serde_json::Value;
+
+    fn field(name: &str, kind: StructFieldKind) -> StructFieldMeta {
+        StructFieldMeta {
+            name: name.into(),
+            kind,
+            enum_values: Vec::new(),
+        }
+    }
+
+    fn enum_field() -> StructFieldMeta {
+        StructFieldMeta {
+            name: "ModeSwitch".into(),
+            kind: StructFieldKind::Enum,
+            enum_values: vec![
+                EnumValue {
+                    value: 0,
+                    label: "Idle".into(),
+                },
+                EnumValue {
+                    value: 1,
+                    label: "Run".into(),
+                },
+            ],
+        }
+    }
 
     fn schema() -> StructSchema {
         StructSchema {
             fields: vec![
-                StructFieldMeta {
-                    name: "Kp".into(),
-                    kind: StructFieldKind::Double,
-                },
-                StructFieldMeta {
-                    name: "Enabled".into(),
-                    kind: StructFieldKind::Boolean,
-                },
-                StructFieldMeta {
-                    name: "Name".into(),
-                    kind: StructFieldKind::String,
-                },
-                StructFieldMeta {
-                    name: "Mode".into(),
-                    kind: StructFieldKind::Int32,
-                },
-                StructFieldMeta {
-                    name: "Count".into(),
-                    kind: StructFieldKind::Int64,
-                },
+                field("Kp", StructFieldKind::Double),
+                field("Enabled", StructFieldKind::Boolean),
+                field("Name", StructFieldKind::String),
+                field("Mode", StructFieldKind::Int32),
+                field("Count", StructFieldKind::Int64),
+                enum_field(),
             ],
             encoding_id: Some(ua::NodeId::string(1, "PidParam__Encoding_DefaultBinary")),
         }
@@ -318,7 +369,7 @@ mod tests {
     #[test]
     fn structure_variant_round_trips_json() {
         let schema = schema();
-        let input = r#"{"Kp":1.5,"Enabled":true,"Name":"pid","Mode":7,"Count":-9}"#;
+        let input = r#"{"Kp":1.5,"Enabled":true,"Name":"pid","Mode":7,"Count":-9,"ModeSwitch":1}"#;
         let variant = encode_structure_variant(input, &schema).expect("编码结构体失败");
         let json = decode_structure_variant(&variant, &schema).expect("解码结构体失败");
         assert_eq!(
@@ -328,47 +379,107 @@ mod tests {
     }
 
     #[test]
-    fn field_input_parses_per_kind_and_formats_display_text() {
+    fn structure_enum_field_accepts_label_and_number() {
+        let schema = schema();
+        let by_label = encode_structure_variant(
+            r#"{"Kp":1.0,"Enabled":true,"Name":"x","Mode":1,"Count":1,"ModeSwitch":"Run"}"#,
+            &schema,
+        )
+        .expect("枚举字段应按变体标签编码");
+        let by_number = encode_structure_variant(
+            r#"{"Kp":1.0,"Enabled":true,"Name":"x","Mode":1,"Count":1,"ModeSwitch":1}"#,
+            &schema,
+        )
+        .expect("枚举字段应按整数编码");
+        assert_eq!(by_label, by_number);
+        let json = decode_structure_variant(&by_label, &schema).expect("解码失败");
         assert_eq!(
-            parse_field_input(StructFieldKind::Boolean, "TRUE").unwrap(),
+            serde_json::from_str::<serde_json::Value>(&json).unwrap()["ModeSwitch"],
+            serde_json::json!(1)
+        );
+        for invalid in ["Nope", "2"] {
+            let input = format!(
+                r#"{{"Kp":1.0,"Enabled":true,"Name":"x","Mode":1,"Count":1,"ModeSwitch":"{invalid}"}}"#
+            );
+            assert!(
+                encode_structure_variant(&input, &schema).is_err(),
+                "非法枚举输入应被拒绝: {invalid}"
+            );
+        }
+        let numeric_out_of_definition =
+            r#"{"Kp":1.0,"Enabled":true,"Name":"x","Mode":1,"Count":1,"ModeSwitch":2}"#;
+        assert!(
+            encode_structure_variant(numeric_out_of_definition, &schema).is_err(),
+            "未定义的枚举整数值应被拒绝"
+        );
+    }
+
+    #[test]
+    fn field_input_parses_per_kind_and_formats_display_text() {
+        let parse =
+            |kind: StructFieldKind, input: &str| parse_field_input(&field("field", kind), input);
+        assert_eq!(
+            parse(StructFieldKind::Boolean, "TRUE").unwrap(),
             Value::Bool(true)
         );
         assert_eq!(
-            parse_field_input(StructFieldKind::Boolean, " false ").unwrap(),
+            parse(StructFieldKind::Boolean, " false ").unwrap(),
             Value::Bool(false)
         );
-        assert!(parse_field_input(StructFieldKind::Boolean, "yes").is_err());
+        assert!(parse(StructFieldKind::Boolean, "yes").is_err());
 
         assert_eq!(
-            parse_field_input(StructFieldKind::Int32, " -7 ").unwrap(),
+            parse(StructFieldKind::Int32, " -7 ").unwrap(),
             Value::from(-7i32)
         );
         assert!(
-            parse_field_input(StructFieldKind::Int32, "2147483648").is_err(),
+            parse(StructFieldKind::Int32, "2147483648").is_err(),
             "超出 Int32 范围应报错"
         );
 
         assert_eq!(
-            parse_field_input(StructFieldKind::Int64, "10000000000").unwrap(),
+            parse(StructFieldKind::Int64, "10000000000").unwrap(),
             Value::from(10000000000i64)
         );
-        assert!(parse_field_input(StructFieldKind::Int64, "abc").is_err());
+        assert!(parse(StructFieldKind::Int64, "abc").is_err());
 
         assert_eq!(
-            parse_field_input(StructFieldKind::Double, "2.5").unwrap(),
+            parse(StructFieldKind::Double, "2.5").unwrap(),
             Value::from(2.5f64)
         );
         assert!(
-            parse_field_input(StructFieldKind::Double, "NaN").is_err(),
+            parse(StructFieldKind::Double, "NaN").is_err(),
             "NaN 应被拒绝"
         );
-        assert!(parse_field_input(StructFieldKind::Double, "inf").is_err());
+        assert!(parse(StructFieldKind::Double, "inf").is_err());
 
         // 字符串保持原文（包括空格），展示文本不带 JSON 引号。
         assert_eq!(
-            parse_field_input(StructFieldKind::String, " pid 1 ").unwrap(),
+            parse(StructFieldKind::String, " pid 1 ").unwrap(),
             Value::String(" pid 1 ".into())
         );
+
+        let enum_meta = enum_field();
+        assert_eq!(
+            parse_field_input(&enum_meta, " run ").unwrap(),
+            Value::from(1i32),
+            "枚举标签应大小写不敏感"
+        );
+        assert_eq!(
+            parse_field_input(&enum_meta, "0").unwrap(),
+            Value::from(0i32)
+        );
+        let error = parse_field_input(&enum_meta, "Nope").unwrap_err();
+        assert!(
+            format!("{error:#}").contains("未知枚举值 Nope"),
+            "{error:#}"
+        );
+        let error = parse_field_input(&enum_meta, "2").unwrap_err();
+        assert!(
+            format!("{error:#}").contains("枚举值 2 不在定义中"),
+            "{error:#}"
+        );
+
         assert_eq!(
             field_text(StructFieldKind::String, &Value::String("pid-1".into())),
             "pid-1"
@@ -397,7 +508,7 @@ mod tests {
         );
         assert!(
             encode_structure_variant(
-                r#"{"Kp":1.5,"Enabled":true,"Name":"x","Mode":1,"Count":1,"Extra":1}"#,
+                r#"{"Kp":1.5,"Enabled":true,"Name":"x","Mode":1,"Count":1,"ModeSwitch":1,"Extra":1}"#,
                 &schema
             )
             .is_err(),
@@ -405,7 +516,7 @@ mod tests {
         );
         assert!(
             encode_structure_variant(
-                r#"{"Kp":"bad","Enabled":true,"Name":"x","Mode":1,"Count":1}"#,
+                r#"{"Kp":"bad","Enabled":true,"Name":"x","Mode":1,"Count":1,"ModeSwitch":1}"#,
                 &schema
             )
             .is_err(),

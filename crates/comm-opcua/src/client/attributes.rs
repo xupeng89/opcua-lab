@@ -6,7 +6,7 @@ use open62541_sys::UA_NS0ID_HASPROPERTY;
 
 use crate::common::conversion::variant_to_string;
 
-/// 结构部字段的标量类型（与服务器支持范围一致；枚举字段按 Int32 数值编解码）。
+/// 结构部字段的标量类型（与服务器支持范围一致；枚举字段按 Int32 存储，写入接受变体标签或整数）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StructFieldKind {
     Boolean,
@@ -17,11 +17,24 @@ pub enum StructFieldKind {
     Enum,
 }
 
-/// 结构字段元数据（名字 + 标量类型）。
+/// 结构字段元数据（名字 + 标量类型；枚举字段附带取值与标签）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StructFieldMeta {
     pub name: String,
     pub kind: StructFieldKind,
+    /// 枚举字段的取值与标签；非枚举字段为空。
+    pub enum_values: Vec<EnumValue>,
+}
+
+impl StructFieldMeta {
+    /// 枚举标签查询：按枚举数值找标签。
+    #[must_use]
+    pub fn enum_label(&self, value: i32) -> Option<&str> {
+        self.enum_values
+            .iter()
+            .find(|entry| entry.value == value)
+            .map(|entry| entry.label.as_str())
+    }
 }
 
 /// 自定义 Structure DataType 的字段结构（来自服务器 `DataTypeDefinition` 属性）。
@@ -188,16 +201,17 @@ pub async fn read_struct_schema(
             return Ok(None);
         }
         let data_type = field.data_type();
-        let kind = match data_type.as_ns0() {
-            Some(open62541_sys::UA_NS0ID_BOOLEAN) => StructFieldKind::Boolean,
-            Some(open62541_sys::UA_NS0ID_INT32) => StructFieldKind::Int32,
-            Some(open62541_sys::UA_NS0ID_INT64) => StructFieldKind::Int64,
-            Some(open62541_sys::UA_NS0ID_DOUBLE) => StructFieldKind::Double,
-            Some(open62541_sys::UA_NS0ID_STRING) => StructFieldKind::String,
-            _ if data_type.namespace_index() != 0
-                && read_enum_values(client, data_type).await?.is_some() =>
-            {
-                StructFieldKind::Enum
+        let (kind, enum_values) = match data_type.as_ns0() {
+            Some(open62541_sys::UA_NS0ID_BOOLEAN) => (StructFieldKind::Boolean, Vec::new()),
+            Some(open62541_sys::UA_NS0ID_INT32) => (StructFieldKind::Int32, Vec::new()),
+            Some(open62541_sys::UA_NS0ID_INT64) => (StructFieldKind::Int64, Vec::new()),
+            Some(open62541_sys::UA_NS0ID_DOUBLE) => (StructFieldKind::Double, Vec::new()),
+            Some(open62541_sys::UA_NS0ID_STRING) => (StructFieldKind::String, Vec::new()),
+            _ if data_type.namespace_index() != 0 => {
+                match read_enum_values(client, data_type).await? {
+                    Some(values) => (StructFieldKind::Enum, values),
+                    None => return Ok(None),
+                }
             }
             _ => return Ok(None),
         };
@@ -207,6 +221,7 @@ pub async fn read_struct_schema(
         fields.push(StructFieldMeta {
             name: name.to_owned(),
             kind,
+            enum_values,
         });
     }
     if fields.is_empty() {
