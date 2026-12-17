@@ -3,12 +3,13 @@
 //! 不依赖 Server 实例与回调，可独立测试。
 
 use anyhow::{Context, Result};
-use comm_config::{EnumConfig, PointConfig, PointDataType, StructTypeConfig};
+use comm_config::{EnumConfig, PointConfig, PointDataType, StructTypeConfig, TypeMemberConfig};
 use comm_core::{PointValue, StructureField, StructureFieldValue, StructureValue};
 use open62541::ua;
 use open62541_sys::{
     UA_NS0ID_BOOLEAN, UA_NS0ID_DOUBLE, UA_NS0ID_INT32, UA_NS0ID_INT64, UA_NS0ID_STRING,
 };
+use std::collections::HashMap;
 
 /// 外部写入范围优先取 limits；未配置时回退到 simulation 的 min/max（兼容旧配置）。
 pub(crate) fn write_limits(point: &PointConfig) -> (Option<f64>, Option<f64>) {
@@ -176,6 +177,87 @@ pub(crate) fn point_initial_value(
     };
 
     Ok(result)
+}
+
+/// 解析类型成员的可选初始值；无 initial_value 返回 `Ok(None)`。
+pub(crate) fn member_initial_value(
+    member: &TypeMemberConfig,
+    enums: &HashMap<String, EnumConfig>,
+) -> Result<Option<PointValue>> {
+    let Some(value) = member.initial_value.as_ref() else {
+        return Ok(None);
+    };
+    let result = match member.data_type {
+        PointDataType::Boolean => {
+            PointValue::Boolean(value.as_bool().context("Boolean 初始值必须为 true/false")?)
+        }
+        PointDataType::Int32 => {
+            let n = value.as_integer().context("Int32 初始值必须为整数")?;
+            PointValue::Int32(i32::try_from(n)?)
+        }
+        PointDataType::Int64 => {
+            let n = value.as_integer().context("Int64 初始值必须为整数")?;
+            PointValue::Int64(n)
+        }
+        PointDataType::Double => {
+            let n = value
+                .as_float()
+                .or_else(|| value.as_integer().map(|n| n as f64))
+                .context("Double 初始值必须为数字")?;
+            anyhow::ensure!(n.is_finite(), "Double 初始值不能是 NaN/Infinity");
+            PointValue::Double(n)
+        }
+        PointDataType::String => PointValue::String(
+            value
+                .as_str()
+                .context("String 初始值必须为字符串")?
+                .to_owned(),
+        ),
+        PointDataType::DoubleArray => {
+            let items = value.as_array().context("DoubleArray 初始值必须为数组")?;
+            let numbers = items
+                .iter()
+                .map(|item| {
+                    item.as_float()
+                        .or_else(|| item.as_integer().map(|n| n as f64))
+                        .context("DoubleArray 元素必须是数字")
+                })
+                .collect::<Result<Vec<f64>>>()?;
+            anyhow::ensure!(
+                numbers.iter().all(|number| number.is_finite()),
+                "DoubleArray 元素不能是 NaN/Infinity"
+            );
+            PointValue::DoubleArray(numbers)
+        }
+        PointDataType::Int32Array => {
+            let items = value.as_array().context("Int32Array 初始值必须为数组")?;
+            let numbers = items
+                .iter()
+                .map(|item| {
+                    let n = item.as_integer().context("Int32Array 元素必须是整数")?;
+                    Ok(i32::try_from(n)?)
+                })
+                .collect::<Result<Vec<i32>>>()?;
+            PointValue::Int32Array(numbers)
+        }
+        PointDataType::Enum => {
+            let enum_type = member
+                .enum_type
+                .as_deref()
+                .with_context(|| format!("枚举成员 {} 缺少 enum_type", member.browse_name))?;
+            let enum_config = enums
+                .get(enum_type)
+                .with_context(|| format!("找不到枚举类型 {enum_type}"))?;
+            let resolved = enum_config
+                .resolve_value(value)
+                .map_err(anyhow::Error::msg)?;
+            PointValue::Int32(resolved)
+        }
+        PointDataType::Struct | PointDataType::Structure => {
+            anyhow::bail!("struct 成员不支持 initial_value")
+        }
+    };
+    Ok(Some(result))
 }
 
 pub(crate) fn point_ua_data_type(data_type: PointDataType) -> ua::NodeId {

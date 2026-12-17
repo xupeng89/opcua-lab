@@ -223,7 +223,10 @@ fn validate_type_members(
                 member.browse_name
             );
         }
-        if member.data_type == PointDataType::Struct {
+        if matches!(
+            member.data_type,
+            PointDataType::Struct | PointDataType::Structure
+        ) {
             bail!(
                 "{id}: {kind} 成员 {} 的 data_type 不支持 struct（仅支持内置标量/数组及 enum）",
                 member.browse_name
@@ -301,6 +304,100 @@ fn validate_type_members(
                     member.browse_name
                 );
             }
+        }
+        validate_member_initial_value(kind, id, member, enums)?;
+    }
+    Ok(())
+}
+
+/// 校验类型成员的可选初始值，类型规则与点位初始值一致（枚举走 `resolve_value`）。
+fn validate_member_initial_value(
+    kind: &str,
+    id: &str,
+    member: &crate::TypeMemberConfig,
+    enums: &[crate::EnumConfig],
+) -> Result<()> {
+    let Some(value) = member.initial_value.as_ref() else {
+        return Ok(());
+    };
+    let context = || format!("{id}: {kind} 成员 {} 的 initial_value", member.browse_name);
+    match member.data_type {
+        PointDataType::Boolean => {
+            if value.as_bool().is_none() {
+                bail!("{}: Boolean 初始值必须为 true/false", context());
+            }
+        }
+        PointDataType::Int32 => {
+            let Some(number) = value.as_integer() else {
+                bail!("{}: Int32 初始值必须为整数", context());
+            };
+            i32::try_from(number)
+                .with_context(|| format!("{}: Int32 初始值超出范围", context()))?;
+        }
+        PointDataType::Int64 => {
+            if value.as_integer().is_none() {
+                bail!("{}: Int64 初始值必须为整数", context());
+            }
+        }
+        PointDataType::Double => {
+            let Some(number) = value
+                .as_float()
+                .or_else(|| value.as_integer().map(|number| number as f64))
+            else {
+                bail!("{}: Double 初始值必须为数字", context());
+            };
+            if !number.is_finite() {
+                bail!("{}: Double 初始值不能是 NaN/Infinity", context());
+            }
+        }
+        PointDataType::String => {
+            if value.as_str().is_none() {
+                bail!("{}: String 初始值必须为字符串", context());
+            }
+        }
+        PointDataType::DoubleArray => {
+            let Some(items) = value.as_array() else {
+                bail!("{}: DoubleArray 初始值必须为数组", context());
+            };
+            for item in items {
+                let Some(number) = item
+                    .as_float()
+                    .or_else(|| item.as_integer().map(|number| number as f64))
+                else {
+                    bail!("{}: DoubleArray 元素必须是数字", context());
+                };
+                if !number.is_finite() {
+                    bail!("{}: DoubleArray 元素不能是 NaN/Infinity", context());
+                }
+            }
+        }
+        PointDataType::Int32Array => {
+            let Some(items) = value.as_array() else {
+                bail!("{}: Int32Array 初始值必须为数组", context());
+            };
+            for item in items {
+                let Some(number) = item.as_integer() else {
+                    bail!("{}: Int32Array 元素必须是整数", context());
+                };
+                i32::try_from(number)
+                    .with_context(|| format!("{}: Int32Array 元素超出范围", context()))?;
+            }
+        }
+        PointDataType::Enum => {
+            let enum_type = member
+                .enum_type
+                .as_deref()
+                .with_context(|| format!("{}: 枚举成员缺少 enum_type", context()))?;
+            let enum_config = enums
+                .iter()
+                .find(|item| item.id == enum_type)
+                .with_context(|| format!("{}: 找不到枚举类型 {enum_type}", context()))?;
+            enum_config
+                .resolve_value(value)
+                .map_err(|error| anyhow::anyhow!("{}: {error}", context()))?;
+        }
+        PointDataType::Struct | PointDataType::Structure => {
+            bail!("{}: struct 成员不支持 initial_value", context());
         }
     }
     Ok(())
@@ -3532,6 +3629,7 @@ browse_name = "Setpoint"
 display_name = "设定值"
 data_type = "double"
 access = "read_write"
+initial_value = 12.5
 
 [[object_types.members]]
 browse_name = "AlarmThreshold"
@@ -3546,6 +3644,7 @@ browse_name = "Mode"
 display_name = "模式"
 data_type = "enum"
 enum_type = "ProcessMode"
+initial_value = "Run"
 "#;
         validate_points(&parse(valid)).expect("合法成员声明（含枚举成员）应通过校验");
 
@@ -3584,6 +3683,23 @@ enum_type = "ProcessMode"
         );
         let error = validate_points(&parse(&struct_member)).expect_err("成员 struct 类型应报错");
         assert!(error.to_string().contains("不支持 struct"), "{error}");
+
+        let bad_double_initial = valid.replace("initial_value = 12.5", "initial_value = \"x\"");
+        let error = validate_points(&parse(&bad_double_initial))
+            .expect_err("Double 成员初始值类型错误应报错");
+        assert!(
+            error.to_string().contains("Double 初始值必须为数字"),
+            "{error}"
+        );
+
+        let bad_enum_initial =
+            valid.replace("initial_value = \"Run\"", "initial_value = \"Missing\"");
+        let error =
+            validate_points(&parse(&bad_enum_initial)).expect_err("枚举成员未知初始值变体应报错");
+        assert!(
+            error.to_string().contains("没有名为 Missing 的变体"),
+            "{error}"
+        );
 
         let orphan_unit_id = valid.replace(
             "engineering_unit = \"°C\"\nengineering_unit_id = 4408652",

@@ -13,7 +13,7 @@ use comm_config::{
     PointAccess, PointConfig, PointDataType, PointsConfig, StructTypeConfig, VariableTypeConfig,
     ViewConfig,
 };
-use comm_core::PointStore;
+use comm_core::{PointStore, PointValue};
 use open62541::{
     Attributes, CustomDataType, DataTypeNode, Node, ObjectNode, Server, ServerRunner, VariableNode,
     ua,
@@ -43,33 +43,80 @@ use crate::data_source::StructureSpec;
 /// 配置内枚举的注册索引：id -> (namespace 索引, DataType 节点, 自定义 UA_DataType)。
 type EnumNodeIndex = HashMap<String, (u16, ua::NodeId, CustomDataType)>;
 
-/// 成员变量的 UA DataType：内置类型直接映射，枚举按 `enum_type` 查已注册的枚举节点。
-fn member_data_type(
-    ns: u16,
-    member: &comm_config::TypeMemberConfig,
-    enum_nodes: &EnumNodeIndex,
-) -> Result<ua::NodeId> {
-    if member.data_type != PointDataType::Enum {
-        return Ok(point_ua_data_type(member.data_type));
-    }
-    let enum_type = member.enum_type.as_deref().with_context(|| {
-        format!(
-            "类型成员 {} 设置 data_type = enum 但缺少 enum_type",
-            member.browse_name
-        )
-    })?;
-    let Some((enum_ns, node_id, _)) = enum_nodes.get(enum_type) else {
-        anyhow::bail!(
-            "类型成员 {} 引用的枚举类型 {enum_type} 未在当前端点注册",
+/// 类型成员解析上下文：枚举 DataType 索引与枚举配置（解析 initial_value 变体名）。
+struct TypeMemberResolver<'a> {
+    enum_nodes: &'a EnumNodeIndex,
+    enum_configs: &'a HashMap<String, EnumConfig>,
+}
+
+impl TypeMemberResolver<'_> {
+    /// 成员变量的 UA DataType：内置类型直接映射，枚举按 `enum_type` 查已注册的枚举节点。
+    fn data_type(&self, ns: u16, member: &comm_config::TypeMemberConfig) -> Result<ua::NodeId> {
+        if member.data_type != PointDataType::Enum {
+            return Ok(point_ua_data_type(member.data_type));
+        }
+        let enum_type = member.enum_type.as_deref().with_context(|| {
+            format!(
+                "类型成员 {} 设置 data_type = enum 但缺少 enum_type",
+                member.browse_name
+            )
+        })?;
+        let Some((enum_ns, node_id, _)) = self.enum_nodes.get(enum_type) else {
+            anyhow::bail!(
+                "类型成员 {} 引用的枚举类型 {enum_type} 未在当前端点注册",
+                member.browse_name
+            );
+        };
+        anyhow::ensure!(
+            *enum_ns == ns,
+            "类型成员 {} 与其枚举类型 {enum_type} 的 namespace 不一致",
             member.browse_name
         );
-    };
-    anyhow::ensure!(
-        *enum_ns == ns,
-        "类型成员 {} 与其枚举类型 {enum_type} 的 namespace 不一致",
-        member.browse_name
-    );
-    Ok(node_id.clone())
+        Ok(node_id.clone())
+    }
+
+    /// 成员可选 initial_value 对应的 UA Variant；枚举按自定义枚举类型编码。
+    fn initial_variant(
+        &self,
+        member: &comm_config::TypeMemberConfig,
+    ) -> Result<Option<ua::Variant>> {
+        let Some(value) = super::values::member_initial_value(member, self.enum_configs)? else {
+            return Ok(None);
+        };
+        if member.data_type == PointDataType::Enum {
+            let enum_type = member.enum_type.as_deref().with_context(|| {
+                format!(
+                    "类型成员 {} 设置 data_type = enum 但缺少 enum_type",
+                    member.browse_name
+                )
+            })?;
+            let raw = match value {
+                PointValue::Int32(value) => value,
+                _ => anyhow::bail!("枚举成员 {} 初始值类型异常", member.browse_name),
+            };
+            let Some((_, _, custom_type)) = self.enum_nodes.get(enum_type) else {
+                anyhow::bail!(
+                    "类型成员 {} 引用的枚举类型 {enum_type} 未在当前端点注册",
+                    member.browse_name
+                );
+            };
+            return Ok(Some(custom_type.int32_variant(raw)));
+        }
+        let variant = crate::data_source::point_value_variant(&value).with_context(|| {
+            format!(
+                "类型成员 {} 初始值无法转换为 UA Variant",
+                member.browse_name
+            )
+        })?;
+        Ok(Some(variant))
+    }
+}
+
+fn layout_member_resolver(layout: &NodeLayout) -> TypeMemberResolver<'_> {
+    TypeMemberResolver {
+        enum_nodes: &layout.enum_nodes,
+        enum_configs: &layout.enum_configs,
+    }
 }
 
 /// 单个已配置完成、等待启动的 Server 实例。
@@ -98,6 +145,7 @@ pub(crate) struct NodeLayout {
     pub(crate) objects: HashMap<String, (u16, ua::NodeId)>,
     pub(crate) skipped_objects: HashSet<String>,
     pub(crate) enum_nodes: HashMap<String, (u16, ua::NodeId, CustomDataType)>,
+    pub(crate) enum_configs: HashMap<String, EnumConfig>,
     pub(crate) struct_types: HashMap<String, (u16, ua::NodeId, StructureSpec)>,
     pub(crate) variable_types: HashMap<String, (u16, ua::NodeId)>,
     pub(crate) object_types: HashMap<String, (u16, ua::NodeId)>,
@@ -360,9 +408,9 @@ fn add_type_member(
     type_node_id: &ua::NodeId,
     owner_id: &str,
     member: &comm_config::TypeMemberConfig,
-    enum_nodes: &EnumNodeIndex,
+    resolver: &TypeMemberResolver<'_>,
 ) -> Result<()> {
-    let data_type = member_data_type(ns, member, enum_nodes)?;
+    let data_type = resolver.data_type(ns, member)?;
     let value_rank = member.data_type.value_rank().unwrap_or(-1);
     let access = match member.access.as_ref().unwrap_or(&PointAccess::ReadOnly) {
         PointAccess::ReadOnly => ua::AccessLevelType::NONE.with_current_read(true),
@@ -398,6 +446,16 @@ fn add_type_member(
             attributes,
         })
         .with_context(|| format!("注册类型 {owner_id} 的成员 {} 失败", member.browse_name))?;
+    if let Some(variant) = resolver.initial_variant(member)? {
+        server
+            .write_value(&member_node_id, &variant)
+            .with_context(|| {
+                format!(
+                    "写入类型 {owner_id} 成员 {} 的 initial_value 失败",
+                    member.browse_name
+                )
+            })?;
+    }
 
     // Mandatory 建模规则：实例化类型时复制到实例（无该引用会被视为可选而跳过）。
     server
@@ -630,7 +688,7 @@ fn add_variable_type_node(
     ns: u16,
     super_type: ua::NodeId,
     variable_type: &VariableTypeConfig,
-    enum_nodes: &EnumNodeIndex,
+    resolver: &TypeMemberResolver<'_>,
 ) -> Result<()> {
     let attributes = variable_type_attributes(variable_type)?;
     let node_id = ua::NodeId::string(ns, &variable_type.id);
@@ -646,7 +704,7 @@ fn add_variable_type_node(
         )
         .with_context(|| format!("注册 VariableType {} 失败", variable_type.id))?;
     for member in &variable_type.members {
-        add_type_member(server, ns, &node_id, &variable_type.id, member, enum_nodes)?;
+        add_type_member(server, ns, &node_id, &variable_type.id, member, resolver)?;
     }
     Ok(())
 }
@@ -1126,6 +1184,16 @@ pub(crate) fn configure_server(
         struct_types.insert(struct_type.id.clone(), (ns, node_id, spec));
     }
 
+    let enum_configs: HashMap<String, EnumConfig> = points
+        .enums
+        .iter()
+        .map(|item| (item.id.clone(), item.clone()))
+        .collect();
+    let type_member_resolver = TypeMemberResolver {
+        enum_nodes: &enum_nodes,
+        enum_configs: &enum_configs,
+    };
+
     // 配置级类型定义：ObjectType / VariableType 节点挂在各自 super_type 下（HasSubtype）。
     // super_type 可引用配置内同类类型，按依赖顺序创建；所属 namespace 未暴露时跳过
     // （validator 已输出 warning），引用它的对象/点位在下面也会被跳过。
@@ -1198,7 +1266,14 @@ pub(crate) fn configure_server(
                 )
                 .with_context(|| format!("注册 ObjectType {} 失败", object_type.id))?;
             for member in &object_type.members {
-                add_type_member(&server, ns, &node_id, &object_type.id, member, &enum_nodes)?;
+                add_type_member(
+                    &server,
+                    ns,
+                    &node_id,
+                    &object_type.id,
+                    member,
+                    &type_member_resolver,
+                )?;
             }
             object_types.insert(object_type.id.clone(), (ns, node_id));
         }
@@ -1318,7 +1393,13 @@ pub(crate) fn configure_server(
                 }
             };
             let node_id = ua::NodeId::string(ns, &variable_type.id);
-            add_variable_type_node(&server, ns, super_type, variable_type, &enum_nodes)?;
+            add_variable_type_node(
+                &server,
+                ns,
+                super_type,
+                variable_type,
+                &type_member_resolver,
+            )?;
             variable_types.insert(variable_type.id.clone(), (ns, node_id));
         }
         anyhow::ensure!(
@@ -1465,6 +1546,7 @@ pub(crate) fn configure_server(
         objects: objects.clone(),
         skipped_objects: skipped_objects.clone(),
         enum_nodes: enum_nodes.clone(),
+        enum_configs,
         struct_types: struct_types.clone(),
         variable_types: variable_types.clone(),
         object_types: object_types.clone(),
@@ -1820,7 +1902,7 @@ pub(crate) fn update_object_node(
             &after.id,
             &old_members,
             &new_members,
-            &layout.enum_nodes,
+            &layout_member_resolver(layout),
         )?;
         server
             .delete_reference(
@@ -2378,7 +2460,7 @@ pub(crate) fn update_point_metadata(
                 &after.id,
                 &old_members,
                 &new_members,
-                &layout.enum_nodes,
+                &layout_member_resolver(layout),
             )?;
         }
         server
@@ -2631,11 +2713,15 @@ pub(crate) fn register_enum_node(
     layout
         .enum_nodes
         .insert(enum_config.id.clone(), (ns, node_id, custom_type));
+    layout
+        .enum_configs
+        .insert(enum_config.id.clone(), enum_config.clone());
     Ok(())
 }
 
 /// 在线删除枚举类型节点及其 EnumValues/EnumStrings 属性节点。
 pub(crate) fn remove_enum_node(server: &Server, layout: &mut NodeLayout, id: &str) -> Result<()> {
+    layout.enum_configs.remove(id);
     if let Some((_, node_id, _)) = layout.enum_nodes.remove(id) {
         delete_has_property_children(server, &node_id);
         server
@@ -2853,7 +2939,7 @@ pub(crate) fn register_object_types(
                     &node_id,
                     &object_type.id,
                     member,
-                    &layout.enum_nodes,
+                    &layout_member_resolver(layout),
                 )?;
             }
             layout
@@ -2948,7 +3034,13 @@ pub(crate) fn register_variable_types(
                 }
             };
             let node_id = ua::NodeId::string(ns, &variable_type.id);
-            add_variable_type_node(server, ns, super_type, variable_type, &layout.enum_nodes)?;
+            add_variable_type_node(
+                server,
+                ns,
+                super_type,
+                variable_type,
+                &layout_member_resolver(layout),
+            )?;
             layout
                 .variable_types
                 .insert(variable_type.id.clone(), (ns, node_id));
@@ -3098,7 +3190,14 @@ pub(crate) fn update_object_type_node(
     if before.members != after.members {
         delete_aggregate_children(server, &node_id);
         for member in &after.members {
-            add_type_member(server, ns, &node_id, &after.id, member, &layout.enum_nodes)?;
+            add_type_member(
+                server,
+                ns,
+                &node_id,
+                &after.id,
+                member,
+                &layout_member_resolver(layout),
+            )?;
         }
     }
     Ok(())
@@ -3123,7 +3222,13 @@ pub(crate) fn update_variable_type_node(
         server
             .delete_node(&node_id)
             .with_context(|| format!("重建 VariableType {} 前删除旧节点失败", after.id))?;
-        add_variable_type_node(server, ns, super_type, after, &layout.enum_nodes)?;
+        add_variable_type_node(
+            server,
+            ns,
+            super_type,
+            after,
+            &layout_member_resolver(layout),
+        )?;
         return Ok(());
     }
     update_type_metadata(
@@ -3166,7 +3271,14 @@ pub(crate) fn update_variable_type_node(
     if before.members != after.members {
         delete_aggregate_children(server, &node_id);
         for member in &after.members {
-            add_type_member(server, ns, &node_id, &after.id, member, &layout.enum_nodes)?;
+            add_type_member(
+                server,
+                ns,
+                &node_id,
+                &after.id,
+                member,
+                &layout_member_resolver(layout),
+            )?;
         }
     }
     Ok(())
@@ -3205,7 +3317,7 @@ pub(crate) fn sync_object_type_instances(
             &object.id,
             &old_members,
             &new_members,
-            &layout.enum_nodes,
+            &layout_member_resolver(layout),
         )?;
     }
     Ok(())
@@ -3248,7 +3360,7 @@ pub(crate) fn sync_variable_type_instances(
             &point.id,
             &old_members,
             &new_members,
-            &layout.enum_nodes,
+            &layout_member_resolver(layout),
         )?;
     }
     Ok(())
@@ -3336,7 +3448,7 @@ fn replace_type_members(
     owner_id: &str,
     old_members: &[comm_config::TypeMemberConfig],
     new_members: &[comm_config::TypeMemberConfig],
-    enum_nodes: &EnumNodeIndex,
+    resolver: &TypeMemberResolver<'_>,
 ) -> Result<()> {
     if old_members == new_members {
         return Ok(());
@@ -3369,7 +3481,7 @@ fn replace_type_members(
         }
     }
     for member in new_members {
-        add_instance_member(server, ns, instance_node_id, owner_id, member, enum_nodes)?;
+        add_instance_member(server, ns, instance_node_id, owner_id, member, resolver)?;
     }
     Ok(())
 }
@@ -3380,9 +3492,9 @@ fn add_instance_member(
     parent_node_id: &ua::NodeId,
     owner_id: &str,
     member: &comm_config::TypeMemberConfig,
-    enum_nodes: &EnumNodeIndex,
+    resolver: &TypeMemberResolver<'_>,
 ) -> Result<()> {
-    let data_type = member_data_type(ns, member, enum_nodes)?;
+    let data_type = resolver.data_type(ns, member)?;
     let value_rank = member.data_type.value_rank().unwrap_or(-1);
     let access = match member.access.as_ref().unwrap_or(&PointAccess::ReadOnly) {
         PointAccess::ReadOnly => ua::AccessLevelType::NONE.with_current_read(true),
@@ -3417,6 +3529,16 @@ fn add_instance_member(
             attributes,
         })
         .with_context(|| format!("为实例 {owner_id} 创建类型成员 {} 失败", member.browse_name))?;
+    if let Some(variant) = resolver.initial_variant(member)? {
+        server
+            .write_value(&member_node_id, &variant)
+            .with_context(|| {
+                format!(
+                    "写入实例 {owner_id} 成员 {} 的 initial_value 失败",
+                    member.browse_name
+                )
+            })?;
+    }
     if let Some(unit) = member.engineering_unit.as_deref() {
         let member_owner = format!("{owner_id}.{}", member.browse_name);
         add_eu_property_node(

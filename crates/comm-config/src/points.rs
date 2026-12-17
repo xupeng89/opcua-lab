@@ -95,6 +95,9 @@ pub struct TypeMemberConfig {
     /// `data_type = "enum"` 时必填，指向配置内 `[[enums]]` 的 id。
     #[serde(default)]
     pub enum_type: Option<String>,
+    /// 可选初始值；不支持 struct 成员。枚举成员可写变体名或整数。
+    #[serde(default)]
+    pub initial_value: Option<toml::Value>,
     /// 成员节点访问级别；缺省 read_only。
     #[serde(default)]
     pub access: Option<PointAccess>,

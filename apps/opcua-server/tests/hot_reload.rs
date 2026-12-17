@@ -283,8 +283,8 @@ type_definition = "TemperatureType"
 id = "TankType2"
 display_name = "储罐类型 2"
 members = [
-  {{ browse_name = "Flow", display_name = "流量", data_type = "double" }},
-  {{ browse_name = "Mode", display_name = "模式", data_type = "enum", enum_type = "ProcessMode" }},
+  {{ browse_name = "Flow", display_name = "流量", data_type = "double", initial_value = 7.5 }},
+  {{ browse_name = "Mode", display_name = "模式", data_type = "enum", enum_type = "ProcessMode", initial_value = "Run" }},
 ]
 
 [[variable_types]]
@@ -356,6 +356,11 @@ members = [
             .find(|reference| reference.browse_name().name().as_str() == Some("Mode"))
             .map(|reference| reference.node_id().node_id().clone())
             .expect("Tank1 应同步枚举成员 Mode");
+        let flow = references
+            .iter()
+            .find(|reference| reference.browse_name().name().as_str() == Some("Flow"))
+            .map(|reference| reference.node_id().node_id().clone())
+            .expect("Tank1 应同步成员 Flow");
         let value = client
             .read_attribute(&mode, ua::AttributeId::DATATYPE_T)
             .await?;
@@ -365,6 +370,24 @@ members = [
                 .and_then(|variant| variant.to_scalar::<ua::NodeId>()),
             Some(ua::NodeId::string(ns, "ProcessMode")),
             "增量同步的枚举成员 DataType 应指向配置内枚举节点"
+        );
+        let flow_value = client.read_value(&flow).await?;
+        assert_eq!(
+            flow_value
+                .value()
+                .and_then(|variant| variant.to_scalar::<ua::Double>())
+                .map(|value| value.value()),
+            Some(7.5),
+            "增量同步的成员应写入 initial_value"
+        );
+        let mode_value = client.read_value(&mode).await?;
+        assert_eq!(
+            mode_value
+                .value()
+                .and_then(|variant| variant.to_scalar::<ua::Int32>())
+                .map(|value| value.value()),
+            Some(1),
+            "枚举成员初始值应按枚举值写入实例"
         );
     }
     let mut point_children = child_names(&client, &temperature).await?;

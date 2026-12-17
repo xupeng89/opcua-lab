@@ -2084,9 +2084,9 @@ id = "TankType"
 display_name = "储罐类型"
 super_type = "TankBase"
 members = [
-  { browse_name = "Setpoint", display_name = "设定值", data_type = "double", access = "read_write" },
+  { browse_name = "Setpoint", display_name = "设定值", data_type = "double", access = "read_write", initial_value = 12.5 },
   { browse_name = "AlarmThreshold", display_name = "报警阈值", data_type = "double", property = true, engineering_unit = "°C", engineering_unit_id = 4408652 },
-  { browse_name = "Mode", display_name = "模式", data_type = "enum", enum_type = "ProcessMode" },
+  { browse_name = "Mode", display_name = "模式", data_type = "enum", enum_type = "ProcessMode", initial_value = "Run" },
 ]
 
 [[objects]]
@@ -2102,8 +2102,8 @@ display_name = "温度类型"
 super_type = "i=63"
 data_type = "double"
 members = [
-  { browse_name = "AlarmLevel", display_name = "报警等级", data_type = "int32", property = true },
-  { browse_name = "RunMode", display_name = "运行模式", data_type = "enum", enum_type = "ProcessMode", property = true },
+  { browse_name = "AlarmLevel", display_name = "报警等级", data_type = "int32", property = true, initial_value = 3 },
+  { browse_name = "RunMode", display_name = "运行模式", data_type = "enum", enum_type = "ProcessMode", property = true, initial_value = "Run" },
 ]
 
 [[points]]
@@ -2195,7 +2195,7 @@ async fn configured_types_instantiate_members_and_resolve_super_type() {
         "枚举成员的 DataType 应指向配置内枚举节点"
     );
 
-    // read_write 成员可写并读回；默认值 0.0。
+    // initial_value 随成员复制到实例；read_write 成员可写并读回。
     let initial = client
         .read_value(&setpoint)
         .await
@@ -2205,7 +2205,16 @@ async fn configured_types_instantiate_members_and_resolve_super_type() {
             .value()
             .and_then(|variant| variant.to_scalar::<ua::Double>())
             .map(|value| value.value()),
-        Some(0.0)
+        Some(12.5)
+    );
+    let mode_initial = client.read_value(&mode).await.expect("读取 Mode 失败");
+    assert_eq!(
+        mode_initial
+            .value()
+            .and_then(|variant| variant.to_scalar::<ua::Int32>())
+            .map(|value| value.value()),
+        Some(1),
+        "枚举成员初始值应按枚举值写入实例"
     );
     client
         .write_value(
@@ -2258,6 +2267,28 @@ async fn configured_types_instantiate_members_and_resolve_super_type() {
             .await
             .expect("读取 RunMode DataType 失败"),
         ua::NodeId::string(ns, "ProcessMode")
+    );
+    let alarm_initial = client
+        .read_value(&alarm_level)
+        .await
+        .expect("读取 AlarmLevel 失败");
+    assert_eq!(
+        alarm_initial
+            .value()
+            .and_then(|variant| variant.to_scalar::<ua::Int32>())
+            .map(|value| value.value()),
+        Some(3)
+    );
+    let run_mode_initial = client
+        .read_value(&run_mode)
+        .await
+        .expect("读取 RunMode 失败");
+    assert_eq!(
+        run_mode_initial
+            .value()
+            .and_then(|variant| variant.to_scalar::<ua::Int32>())
+            .map(|value| value.value()),
+        Some(1)
     );
 
     let _ = tokio::time::timeout(Duration::from_secs(5), client.disconnect()).await;
