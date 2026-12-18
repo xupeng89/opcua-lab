@@ -77,8 +77,106 @@ pub(crate) fn point_type_definition_data_type_matches(
         .is_none_or(|variable_type| variable_type_data_type_matches_point(variable_type, point))
 }
 
+/// 判断 VariableType 的父类型链是否包含目标类型。
+fn variable_type_chain_contains(
+    types: &[VariableTypeConfig],
+    start: Option<&str>,
+    target: &str,
+) -> bool {
+    let mut current = start;
+    let mut depth = 0usize;
+    while let Some(id) = current {
+        if id == target {
+            return true;
+        }
+        depth += 1;
+        if depth > types.len() + 1 {
+            break;
+        }
+        current = types
+            .iter()
+            .find(|item| item.id == id)
+            .and_then(|item| item.super_type.as_deref());
+    }
+    false
+}
+
+/// 判断类型引用（配置内类型 ID 或对应字符串 NodeId 文本）是否经 `super_type` 链指向目标 VariableType。
+pub(crate) fn variable_type_reference_contains(
+    types: &[VariableTypeConfig],
+    reference: Option<&str>,
+    target: &str,
+) -> bool {
+    let Some(reference) = reference else {
+        return false;
+    };
+    if variable_type_chain_contains(types, Some(reference), target) {
+        return true;
+    }
+    let Ok(node_id) = reference.parse::<ua::NodeId>() else {
+        return false;
+    };
+    let Some(identifier) = node_id
+        .as_string()
+        .and_then(|(_, value)| value.as_str().map(str::to_owned))
+    else {
+        return false;
+    };
+    identifier == target || variable_type_chain_contains(types, Some(&identifier), target)
+}
+
+/// 判断子类型的 DataType 是否为父类型 DataType 的兼容收窄（相同或更具体）。
+///
+/// `data_type = None` 代表 BaseDataType，可接受任意子类型；具体类型按精确类型匹配。
+fn variable_type_data_type_allows_subtype(
+    parent: &VariableTypeConfig,
+    child: &VariableTypeConfig,
+) -> bool {
+    match parent.data_type {
+        None => true,
+        Some(PointDataType::Enum) => {
+            child.data_type == Some(PointDataType::Enum) && child.enum_type == parent.enum_type
+        }
+        Some(PointDataType::Structure) => {
+            child.data_type == Some(PointDataType::Structure)
+                && child.struct_type == parent.struct_type
+        }
+        Some(PointDataType::Struct) => false,
+        Some(data_type) => child.data_type == Some(data_type),
+    }
+}
+
+/// open62541 不允许直接修改仍有子类型或实例的 VariableType 的 DataType，在线更新走同 NodeId 重建。
+/// 所有继续引用它的子类型（含配置内派生链）与点位实例的数据类型都与新 DataType 兼容时才可安全
+/// 重建；存在不兼容实例或子类型时返回 false，由调用方拒绝本次变更。
+pub(crate) fn variable_type_data_type_change_is_safe(next: &PointsConfig, type_id: &str) -> bool {
+    let Some(next_type) = next.variable_types.iter().find(|item| item.id == type_id) else {
+        return false;
+    };
+    let has_incompatible_subtype = next.variable_types.iter().any(|item| {
+        item.id != type_id
+            && variable_type_reference_contains(
+                &next.variable_types,
+                item.super_type.as_deref(),
+                type_id,
+            )
+            && !variable_type_data_type_allows_subtype(next_type, item)
+    });
+    if has_incompatible_subtype {
+        return false;
+    }
+    let has_incompatible_instance = next.points.iter().any(|point| {
+        variable_type_reference_contains(
+            &next.variable_types,
+            point.type_definition.as_deref(),
+            type_id,
+        ) && !variable_type_data_type_matches_point(next_type, point)
+    });
+    !has_incompatible_instance
+}
+
 /// 已有点位的数据类型变化仅支持可无损迁移的标量数值/枚举切换，且需满足显式类型定义约束；
-/// 其余拒绝本次更新并保留旧配置。
+/// 已配置 VariableType 的数据类型变化还需兼容其全部子类型与点位实例；其余拒绝本次更新并保留旧配置。
 pub(crate) fn ensure_compatible_points(current: &PointsConfig, next: &PointsConfig) -> Result<()> {
     for point in &next.points {
         if let Some(old) = current.points.iter().find(|old| old.id == point.id)
@@ -99,6 +197,25 @@ pub(crate) fn ensure_compatible_points(current: &PointsConfig, next: &PointsConf
                     point.type_definition.as_deref().unwrap_or_default()
                 );
             }
+        }
+    }
+    for variable_type in &next.variable_types {
+        let Some(old) = current
+            .variable_types
+            .iter()
+            .find(|old| old.id == variable_type.id)
+        else {
+            continue;
+        };
+        if (old.data_type != variable_type.data_type
+            || old.enum_type != variable_type.enum_type
+            || old.struct_type != variable_type.struct_type)
+            && !variable_type_data_type_change_is_safe(next, &variable_type.id)
+        {
+            anyhow::bail!(
+                "VariableType {} 数据类型变化与点位实例或子类型不兼容，需要重启进程",
+                variable_type.id
+            );
         }
     }
     Ok(())
@@ -404,6 +521,48 @@ value = 0
             PointDataType::Double,
             PointDataType::DoubleArray
         ));
+    }
+
+    #[test]
+    fn variable_type_data_type_changes_are_compatibility_checked() {
+        let typed = |base_type: &str, child_type: &str| -> PointsConfig {
+            toml::from_str(&format!(
+                r#"
+[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+[[variable_types]]
+id = "BaseTempType"
+browse_name = "BaseTempType"
+display_name = "基础温度类型"
+{base_type}
+[[variable_types]]
+id = "ChildTempType"
+browse_name = "ChildTempType"
+display_name = "子温度类型"
+super_type = "BaseTempType"
+{child_type}
+[[points]]
+id = "TypedTemp"
+parent = "Process"
+browse_name = "TypedTemp"
+display_name = "类型化温度"
+data_type = "double"
+access = "read_only"
+type_definition = "ChildTempType"
+"#
+            ))
+            .expect("测试配置应可解析")
+        };
+        let base = typed("", "");
+        let compatible = typed("data_type = \"double\"\n", "data_type = \"double\"\n");
+        ensure_compatible_points(&base, &compatible).expect("父子类型同步切换应兼容");
+        let incompatible = typed("data_type = \"double\"\n", "");
+        let err = ensure_compatible_points(&base, &incompatible)
+            .expect_err("子类型 DataType 不兼容时必须拒绝");
+        assert!(err.to_string().contains("VariableType"));
     }
 
     #[test]

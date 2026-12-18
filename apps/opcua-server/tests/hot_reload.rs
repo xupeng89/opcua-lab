@@ -1108,6 +1108,217 @@ members = [
     Ok(())
 }
 
+/// VariableType 存在子类型时，父子类型的数据类型同步切换到兼容类型可在线重建并保持实例引用；
+/// 不兼容变更在回退校验阶段被拒绝并继续使用旧配置。
+#[tokio::test]
+async fn variable_type_data_type_change_with_compatible_subtype_hot_reloads_incrementally()
+-> Result<()> {
+    tokio::task::LocalSet::new()
+        .run_until(Box::pin(
+            variable_type_data_type_change_with_compatible_subtype_hot_reloads_incrementally_inner(
+            ),
+        ))
+        .await
+}
+
+async fn variable_type_data_type_change_with_compatible_subtype_hot_reloads_incrementally_inner()
+-> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let initial = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "DTSP Process"
+
+[[variable_types]]
+id = "BaseTempType"
+browse_name = "BaseTempType"
+display_name = "基础温度类型"
+
+[[variable_types]]
+id = "ChildTempType"
+browse_name = "ChildTempType"
+display_name = "子温度类型"
+super_type = "BaseTempType"
+
+[[points]]
+id = "TypedTemp"
+parent = "Process"
+browse_name = "TypedTemp"
+display_name = "类型化温度"
+data_type = "double"
+initial_value = 1.5
+access = "read_write"
+type_definition = "ChildTempType"
+"#;
+    let both_double = initial
+        .replace(
+            "display_name = \"基础温度类型\"",
+            "display_name = \"基础温度类型\"\ndata_type = \"double\"",
+        )
+        .replace(
+            "super_type = \"BaseTempType\"",
+            "super_type = \"BaseTempType\"\ndata_type = \"double\"",
+        );
+    assert_eq!(
+        both_double.matches("data_type = \"double\"").count(),
+        3,
+        "测试配置替换失败"
+    );
+    let parent_broadened = both_double.replace(
+        "display_name = \"基础温度类型\"\ndata_type = \"double\"",
+        "display_name = \"基础温度类型\"",
+    );
+    assert!(
+        !parent_broadened.contains("基础温度类型\"\ndata_type"),
+        "测试配置替换失败"
+    );
+    let incompatible = parent_broadened.replace(
+        "display_name = \"基础温度类型\"",
+        "display_name = \"基础温度类型\"\ndata_type = \"int32\"",
+    );
+    assert!(
+        incompatible.contains("基础温度类型\"\ndata_type = \"int32\""),
+        "测试配置替换失败"
+    );
+
+    let config = TempConfig::write(port, &common::server_toml(port), initial)?;
+    let points_file = config.dir().join("config").join("points.toml");
+    let (mut server, mut logs) = spawn_server_capture(config.dir())?;
+
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, "urn:dtsp:opcua:lab").await?;
+    let base_type = ua::NodeId::string(ns, "BaseTempType");
+    let child_type = ua::NodeId::string(ns, "ChildTempType");
+    let typed_temp = ua::NodeId::string(ns, "TypedTemp");
+    assert_eq!(
+        read_data_type(&client, &base_type).await?,
+        ua::NodeId::ns0(open62541_sys::UA_NS0ID_BASEDATATYPE)
+    );
+    assert_eq!(
+        read_data_type(&client, &child_type).await?,
+        ua::NodeId::ns0(open62541_sys::UA_NS0ID_BASEDATATYPE)
+    );
+
+    let (sub_tx, mut sub_rx) = mpsc::unbounded_channel();
+    let subscription = SubscriptionSession::start(
+        &client,
+        &[("TypedTemp".to_owned(), typed_temp.clone())],
+        sub_tx,
+        SubscriptionOptions::default(),
+    )
+    .await?;
+
+    // 父类型与子类型同时收窄到 Double，类型节点重建后子类型与实例引用保持。
+    std::fs::write(&points_file, &both_double)?;
+    let applied = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+    assert_eq!(
+        read_data_type(&client, &base_type).await?,
+        ua::NodeId::ns0(open62541_sys::UA_NS0ID_DOUBLE)
+    );
+    assert_eq!(
+        read_data_type(&client, &child_type).await?,
+        ua::NodeId::ns0(open62541_sys::UA_NS0ID_DOUBLE)
+    );
+    assert_eq!(
+        subtype_parents(&client, &child_type).await?,
+        vec![base_type.clone()],
+        "ChildTempType 的父类型引用应在父类型重建后恢复"
+    );
+    assert_eq!(
+        type_definition_of(&client, &typed_temp).await?,
+        Some(child_type.clone()),
+        "TypedTemp 的类型定义引用应保持"
+    );
+    assert_eq!(
+        read_data_type(&client, &typed_temp).await?,
+        ua::NodeId::ns0(open62541_sys::UA_NS0ID_DOUBLE)
+    );
+    assert_eq!(read_typed_value(&client, &typed_temp).await?, "1.500");
+
+    write_typed_value(&client, &typed_temp, "2.5").await?;
+    let notified = timeout(Duration::from_secs(5), async {
+        while let Some(update) = sub_rx.recv().await {
+            if update.point_id == "TypedTemp"
+                && update
+                    .value
+                    .as_deref()
+                    .is_some_and(|value| value.starts_with("2.5"))
+            {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    assert!(
+        notified,
+        "VariableType 重建后原订阅应继续收到 TypedTemp 更新"
+    );
+
+    // 父类型放宽回 BaseDataType，子类型保持更具体的 Double 仍兼容。
+    std::fs::write(&points_file, &parent_broadened)?;
+    let applied = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+    assert_eq!(
+        read_data_type(&client, &base_type).await?,
+        ua::NodeId::ns0(open62541_sys::UA_NS0ID_BASEDATATYPE)
+    );
+    assert_eq!(
+        read_data_type(&client, &child_type).await?,
+        ua::NodeId::ns0(open62541_sys::UA_NS0ID_DOUBLE)
+    );
+    assert_eq!(
+        subtype_parents(&client, &child_type).await?,
+        vec![base_type.clone()],
+        "父类型放宽后子类型父引用应保持"
+    );
+    write_typed_value(&client, &typed_temp, "3.5").await?;
+    let notified = timeout(Duration::from_secs(5), async {
+        while let Some(update) = sub_rx.recv().await {
+            if update.point_id == "TypedTemp"
+                && update
+                    .value
+                    .as_deref()
+                    .is_some_and(|value| value.starts_with("3.5"))
+            {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    assert!(notified, "父类型放宽后原订阅应继续收到 TypedTemp 更新");
+
+    // 父类型收窄到 Int32 而子类型仍为 Double 不兼容：拒绝变更并继续使用旧配置。
+    let _ = client.disconnect().await;
+    drop(subscription);
+    std::fs::write(&points_file, &incompatible)?;
+    let rejected = wait_for_line(&mut logs, "[ConfigReload]", "拒绝 points.toml 变更").await?;
+    assert!(rejected.contains("VariableType"), "{rejected}");
+    assert!(server.try_wait()?.is_none(), "配置被拒绝后进程不应退出");
+
+    let client = wait_connectable(&endpoint).await?;
+    assert_eq!(
+        read_data_type(&client, &base_type).await?,
+        ua::NodeId::ns0(open62541_sys::UA_NS0ID_BASEDATATYPE),
+        "被拒绝的变更不应生效，BaseTempType 应保持 BaseDataType"
+    );
+    assert_eq!(
+        read_data_type(&client, &child_type).await?,
+        ua::NodeId::ns0(open62541_sys::UA_NS0ID_DOUBLE)
+    );
+    assert_eq!(read_typed_value(&client, &typed_temp).await?, "3.500");
+
+    let _ = client.disconnect().await;
+    let _ = server.kill();
+    let _ = server.wait();
+    Ok(())
+}
+
 async fn read_display_text(
     client: &open62541::AsyncClient,
     node_id: &ua::NodeId,
