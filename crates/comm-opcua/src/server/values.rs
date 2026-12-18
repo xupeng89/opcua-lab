@@ -128,76 +128,84 @@ pub(crate) fn point_initial_value(
                 .iter()
                 .find(|item| item.id == struct_name)
                 .with_context(|| format!("找不到结构类型 {struct_name}"))?;
-            let table = value.as_table().context("Structure 初始值必须是 TOML 表")?;
-            let mut fields = Vec::with_capacity(struct_type.fields.len());
-            for field in &struct_type.fields {
-                let raw = table
-                    .get(&field.name)
-                    .with_context(|| format!("结构字段 {} 缺少初始值", field.name))?;
-                let value = match field.data_type {
-                    PointDataType::Boolean => {
-                        StructureFieldValue::Boolean(raw.as_bool().with_context(|| {
-                            format!("结构字段 {} 必须是 true/false", field.name)
-                        })?)
-                    }
-                    PointDataType::Int32 => StructureFieldValue::Int32(i32::try_from(
-                        raw.as_integer()
-                            .with_context(|| format!("结构字段 {} 必须是整数", field.name))?,
-                    )?),
-                    PointDataType::Int64 => StructureFieldValue::Int64(
-                        raw.as_integer()
-                            .with_context(|| format!("结构字段 {} 必须是整数", field.name))?,
-                    ),
-                    PointDataType::Double => {
-                        let number = raw
-                            .as_float()
-                            .or_else(|| raw.as_integer().map(|n| n as f64))
-                            .with_context(|| format!("结构字段 {} 必须是数字", field.name))?;
-                        anyhow::ensure!(
-                            number.is_finite(),
-                            "结构字段 {} 不能是 NaN/Infinity",
-                            field.name
-                        );
-                        StructureFieldValue::Double(number)
-                    }
-                    PointDataType::String => StructureFieldValue::String(
-                        raw.as_str()
-                            .with_context(|| format!("结构字段 {} 必须是字符串", field.name))?
-                            .to_owned(),
-                    ),
-                    PointDataType::Enum => {
-                        let enum_name = field
-                            .enum_type
-                            .as_deref()
-                            .with_context(|| format!("结构字段 {} 缺少 enum_type", field.name))?;
-                        let enum_config = enums
-                            .iter()
-                            .find(|item| item.id == enum_name)
-                            .with_context(|| {
-                                format!("结构字段 {} 找不到枚举类型 {enum_name}", field.name)
-                            })?;
-                        let resolved =
-                            enum_config.resolve_value(raw).map_err(anyhow::Error::msg)?;
-                        StructureFieldValue::Int32(resolved)
-                    }
-                    _ => anyhow::bail!("结构字段 {} 类型不受支持", field.name),
-                };
-                fields.push(StructureField {
-                    name: field.name.clone(),
-                    value,
-                });
-            }
-            PointValue::Structure(StructureValue { fields })
+            let structure = structure_value_from_toml(value, struct_type, |enum_name| {
+                enums.iter().find(|item| item.id == enum_name)
+            })?;
+            PointValue::Structure(structure)
         }
     };
 
     Ok(result)
 }
 
+/// TOML 表按结构类型字段顺序解析为内部结构值；点位与类型成员初始值共用。
+pub(crate) fn structure_value_from_toml<'a>(
+    value: &toml::Value,
+    struct_type: &StructTypeConfig,
+    find_enum: impl Fn(&str) -> Option<&'a EnumConfig>,
+) -> Result<StructureValue> {
+    let table = value.as_table().context("Structure 初始值必须是 TOML 表")?;
+    let mut fields = Vec::with_capacity(struct_type.fields.len());
+    for field in &struct_type.fields {
+        let raw = table
+            .get(&field.name)
+            .with_context(|| format!("结构字段 {} 缺少初始值", field.name))?;
+        let value = match field.data_type {
+            PointDataType::Boolean => StructureFieldValue::Boolean(
+                raw.as_bool()
+                    .with_context(|| format!("结构字段 {} 必须是 true/false", field.name))?,
+            ),
+            PointDataType::Int32 => StructureFieldValue::Int32(i32::try_from(
+                raw.as_integer()
+                    .with_context(|| format!("结构字段 {} 必须是整数", field.name))?,
+            )?),
+            PointDataType::Int64 => StructureFieldValue::Int64(
+                raw.as_integer()
+                    .with_context(|| format!("结构字段 {} 必须是整数", field.name))?,
+            ),
+            PointDataType::Double => {
+                let number = raw
+                    .as_float()
+                    .or_else(|| raw.as_integer().map(|n| n as f64))
+                    .with_context(|| format!("结构字段 {} 必须是数字", field.name))?;
+                anyhow::ensure!(
+                    number.is_finite(),
+                    "结构字段 {} 不能是 NaN/Infinity",
+                    field.name
+                );
+                StructureFieldValue::Double(number)
+            }
+            PointDataType::String => StructureFieldValue::String(
+                raw.as_str()
+                    .with_context(|| format!("结构字段 {} 必须是字符串", field.name))?
+                    .to_owned(),
+            ),
+            PointDataType::Enum => {
+                let enum_name = field
+                    .enum_type
+                    .as_deref()
+                    .with_context(|| format!("结构字段 {} 缺少 enum_type", field.name))?;
+                let enum_config = find_enum(enum_name).with_context(|| {
+                    format!("结构字段 {} 找不到枚举类型 {enum_name}", field.name)
+                })?;
+                let resolved = enum_config.resolve_value(raw).map_err(anyhow::Error::msg)?;
+                StructureFieldValue::Int32(resolved)
+            }
+            _ => anyhow::bail!("结构字段 {} 类型不受支持", field.name),
+        };
+        fields.push(StructureField {
+            name: field.name.clone(),
+            value,
+        });
+    }
+    Ok(StructureValue { fields })
+}
+
 /// 解析类型成员的可选初始值；无 initial_value 返回 `Ok(None)`。
 pub(crate) fn member_initial_value(
     member: &TypeMemberConfig,
     enums: &HashMap<String, EnumConfig>,
+    struct_types: &HashMap<String, StructTypeConfig>,
 ) -> Result<Option<PointValue>> {
     let Some(value) = member.initial_value.as_ref() else {
         return Ok(None);
@@ -268,9 +276,19 @@ pub(crate) fn member_initial_value(
                 .map_err(anyhow::Error::msg)?;
             PointValue::Int32(resolved)
         }
-        PointDataType::Struct | PointDataType::Structure => {
-            anyhow::bail!("struct 成员不支持 initial_value")
+        PointDataType::Structure => {
+            let struct_name = member
+                .struct_type
+                .as_deref()
+                .with_context(|| format!("结构成员 {} 缺少 struct_type", member.browse_name))?;
+            let struct_type = struct_types
+                .get(struct_name)
+                .with_context(|| format!("找不到结构类型 {struct_name}"))?;
+            let structure =
+                structure_value_from_toml(value, struct_type, |enum_name| enums.get(enum_name))?;
+            PointValue::Structure(structure)
         }
+        PointDataType::Struct => anyhow::bail!("struct 成员不支持 initial_value"),
     };
     Ok(Some(result))
 }

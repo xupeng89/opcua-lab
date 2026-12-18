@@ -6,7 +6,8 @@ mod common;
 use anyhow::{Context, Result};
 use comm_opcua::client::{
     EventOptions, EventSession, MAX_BROWSE_DEPTH, SubscriptionOptions, SubscriptionSession,
-    browse_tree, read_raw_history, read_typed_value, resolve_namespace, write_typed_value,
+    browse_tree, read_data_type, read_point_metadata, read_raw_history, read_typed_value,
+    read_typed_value_with_schema, resolve_namespace, write_typed_value,
 };
 use common::{TempConfig, free_port, wait_connectable};
 use open62541::ua;
@@ -437,6 +438,164 @@ access = "read_only"
         vec!["Description".to_owned(), "PointKind".to_owned()],
         "移除类型定义后 Temperature 只保留点位固有属性"
     );
+
+    let _ = client.disconnect().await;
+    let _ = server.kill();
+    let _ = server.wait();
+    Ok(())
+}
+
+/// 结构类型与引用它的类型成员在同一轮热更新中新增：先注册结构节点，再实例化结构成员。
+#[tokio::test]
+async fn struct_type_members_hot_reload_incrementally() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let initial = format!(
+        r#"{POINTS_INITIAL}
+
+[[enums]]
+id = "ProcessMode"
+display_name = "过程模式"
+variants = [
+  {{ name = "Idle", value = 0 }},
+  {{ name = "Run", value = 1 }},
+]
+
+[[object_types]]
+id = "TankType"
+display_name = "储罐类型"
+members = [
+  {{ browse_name = "Setpoint", display_name = "设定值", data_type = "double" }},
+]
+
+[[objects]]
+id = "Tank1"
+parent = "Process"
+browse_name = "Tank1"
+display_name = "1 号罐"
+type_definition = "TankType"
+
+[[variable_types]]
+id = "TemperatureType"
+display_name = "温度类型"
+data_type = "double"
+members = [
+  {{ browse_name = "Offset", display_name = "偏移", data_type = "double" }},
+]
+
+[[points]]
+id = "TypedTemp"
+parent = "Process"
+browse_name = "TypedTemp"
+display_name = "类型化温度"
+data_type = "double"
+initial_value = 27.0
+access = "read_only"
+type_definition = "TemperatureType"
+"#
+    );
+    let reloaded = format!(
+        r#"{initial}
+
+[[struct_types]]
+id = "PidParam"
+display_name = "PID 参数"
+fields = [
+  {{ name = "Kp", data_type = "double" }},
+  {{ name = "Mode", data_type = "enum", enum_type = "ProcessMode" }},
+]
+"#
+    )
+    .replace(
+        "  { browse_name = \"Setpoint\", display_name = \"设定值\", data_type = \"double\" },",
+        "  { browse_name = \"Setpoint\", display_name = \"设定值\", data_type = \"double\" },\n  { browse_name = \"Pid\", display_name = \"PID 参数\", data_type = \"structure\", struct_type = \"PidParam\", initial_value = { Kp = 1.0, Mode = \"Run\" } },",
+    )
+    .replace(
+        "  { browse_name = \"Offset\", display_name = \"偏移\", data_type = \"double\" },",
+        "  { browse_name = \"Offset\", display_name = \"偏移\", data_type = \"double\" },\n  { browse_name = \"RunPid\", display_name = \"运行 PID\", data_type = \"structure\", struct_type = \"PidParam\", property = true, initial_value = { Kp = 2.0, Mode = \"Idle\" } },",
+    );
+    let config = TempConfig::write(port, &common::server_toml(port), &initial)?;
+    let points_file = config.dir().join("config").join("points.toml");
+    let (mut server, mut logs) = spawn_server_capture(config.dir())?;
+
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, "urn:dtsp:opcua:lab").await?;
+    let tank = ua::NodeId::string(ns, "Tank1");
+    let typed_temp = ua::NodeId::string(ns, "TypedTemp");
+    assert_eq!(
+        child_names(&client, &tank).await?,
+        vec!["Setpoint".to_owned()],
+        "初始 Tank1 只应有 Setpoint 成员"
+    );
+
+    std::fs::write(&points_file, &reloaded)?;
+    let applied = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+
+    let structure_node = ua::NodeId::string(ns, "PidParam");
+    let find_child = |names: &[String], wanted: &str| names.iter().any(|name| name == wanted);
+
+    // 对象类型实例：Tank1 同步结构成员 Pid。
+    let tank_children = child_names(&client, &tank).await?;
+    assert!(
+        find_child(&tank_children, "Setpoint") && find_child(&tank_children, "Pid"),
+        "Tank1 应同时包含 Setpoint 与 Pid 结构成员: {tank_children:?}"
+    );
+    let (references, _) = client
+        .browse(
+            &ua::BrowseDescription::default()
+                .with_node_id(&tank)
+                .with_reference_type_id(&ua::NodeId::ns0(UA_NS0ID_AGGREGATES))
+                .with_include_subtypes(true),
+        )
+        .await?;
+    let pid = references
+        .iter()
+        .find(|reference| reference.browse_name().name().as_str() == Some("Pid"))
+        .map(|reference| reference.node_id().node_id().clone())
+        .expect("Tank1 应同步结构成员 Pid");
+    assert_eq!(
+        read_data_type(&client, &pid).await?,
+        structure_node,
+        "热更新后结构成员 DataType 应指向新增的结构节点"
+    );
+    let metadata = read_point_metadata(&client, &pid).await?;
+    let schema = metadata
+        .struct_schema
+        .as_ref()
+        .expect("Pid 应带 struct_schema");
+    let text = read_typed_value_with_schema(&client, &pid, Some(schema)).await?;
+    assert!(text.contains("\"Kp\":1.0"), "{text}");
+    assert!(text.contains("\"Mode\":1"), "{text}");
+
+    // 变量类型实例：TypedTemp 同步结构属性 RunPid。
+    let point_children = child_names(&client, &typed_temp).await?;
+    assert!(
+        find_child(&point_children, "Offset") && find_child(&point_children, "RunPid"),
+        "TypedTemp 应同时包含 Offset 与 RunPid 结构成员: {point_children:?}"
+    );
+    let (references, _) = client
+        .browse(
+            &ua::BrowseDescription::default()
+                .with_node_id(&typed_temp)
+                .with_reference_type_id(&ua::NodeId::ns0(UA_NS0ID_AGGREGATES))
+                .with_include_subtypes(true),
+        )
+        .await?;
+    let run_pid = references
+        .iter()
+        .find(|reference| reference.browse_name().name().as_str() == Some("RunPid"))
+        .map(|reference| reference.node_id().node_id().clone())
+        .expect("TypedTemp 应同步结构成员 RunPid");
+    assert_eq!(read_data_type(&client, &run_pid).await?, structure_node);
+    let metadata = read_point_metadata(&client, &run_pid).await?;
+    let schema = metadata
+        .struct_schema
+        .as_ref()
+        .expect("RunPid 应带 struct_schema");
+    let text = read_typed_value_with_schema(&client, &run_pid, Some(schema)).await?;
+    assert!(text.contains("\"Kp\":2.0"), "{text}");
+    assert!(text.contains("\"Mode\":0"), "{text}");
 
     let _ = client.disconnect().await;
     let _ = server.kill();

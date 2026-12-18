@@ -2143,6 +2143,14 @@ variants = [
   { name = "Run", value = 1 },
 ]
 
+[[struct_types]]
+id = "PidParam"
+display_name = "PID 参数"
+fields = [
+  { name = "Kp", data_type = "double" },
+  { name = "Mode", data_type = "enum", enum_type = "ProcessMode" },
+]
+
 [[object_types]]
 id = "TankBase"
 display_name = "储罐基类"
@@ -2158,6 +2166,7 @@ members = [
   { browse_name = "Setpoint", display_name = "设定值", data_type = "double", access = "read_write", initial_value = 12.5 },
   { browse_name = "AlarmThreshold", display_name = "报警阈值", data_type = "double", property = true, engineering_unit = "°C", engineering_unit_id = 4408652 },
   { browse_name = "Mode", display_name = "模式", data_type = "enum", enum_type = "ProcessMode", initial_value = "Run" },
+  { browse_name = "Pid", display_name = "PID 参数", data_type = "structure", struct_type = "PidParam", initial_value = { Kp = 1.0, Mode = "Run" } },
 ]
 
 [[objects]]
@@ -2175,6 +2184,7 @@ data_type = "double"
 members = [
   { browse_name = "AlarmLevel", display_name = "报警等级", data_type = "int32", property = true, initial_value = 3 },
   { browse_name = "RunMode", display_name = "运行模式", data_type = "enum", enum_type = "ProcessMode", property = true, initial_value = "Run" },
+  { browse_name = "RunPid", display_name = "运行 PID", data_type = "structure", struct_type = "PidParam", property = true, initial_value = { Kp = 2.0, Mode = "Idle" } },
 ]
 
 [[points]]
@@ -2287,6 +2297,28 @@ async fn configured_types_instantiate_members_and_resolve_super_type() {
         Some(1),
         "枚举成员初始值应按枚举值写入实例"
     );
+    let pid = find(&tank_children, "Pid").expect("Tank1 应实例化结构成员 Pid");
+    assert_eq!(
+        read_data_type(&client, &pid)
+            .await
+            .expect("读取 Pid DataType 失败"),
+        ua::NodeId::string(ns, "PidParam"),
+        "结构成员的 DataType 应指向配置内结构节点"
+    );
+    let pid_metadata = read_point_metadata(&client, &pid)
+        .await
+        .expect("读取结构成员元数据失败");
+    let pid_schema = pid_metadata
+        .struct_schema
+        .as_ref()
+        .expect("结构成员应带 struct_schema");
+    let pid_text = crate::client::read_typed_value_with_schema(&client, &pid, Some(pid_schema))
+        .await
+        .expect("读取结构成员失败");
+    let pid_json: serde_json::Value =
+        serde_json::from_str(&pid_text).expect("结构成员初始值应为 JSON");
+    assert_eq!(pid_json["Kp"], serde_json::json!(1.0));
+    assert_eq!(pid_json["Mode"], serde_json::json!(1));
     client
         .write_value(
             &setpoint,
@@ -2361,6 +2393,29 @@ async fn configured_types_instantiate_members_and_resolve_super_type() {
             .map(|value| value.value()),
         Some(1)
     );
+    let run_pid =
+        find(&point_children, "RunPid").expect("Temperature 应实例化 VariableType 结构成员 RunPid");
+    assert_eq!(
+        read_data_type(&client, &run_pid)
+            .await
+            .expect("读取 RunPid DataType 失败"),
+        ua::NodeId::string(ns, "PidParam")
+    );
+    let run_pid_metadata = read_point_metadata(&client, &run_pid)
+        .await
+        .expect("读取 RunPid 元数据失败");
+    let run_pid_schema = run_pid_metadata
+        .struct_schema
+        .as_ref()
+        .expect("RunPid 应带 struct_schema");
+    let run_pid_text =
+        crate::client::read_typed_value_with_schema(&client, &run_pid, Some(run_pid_schema))
+            .await
+            .expect("读取 RunPid 失败");
+    let run_pid_json: serde_json::Value =
+        serde_json::from_str(&run_pid_text).expect("RunPid 初始值应为 JSON");
+    assert_eq!(run_pid_json["Kp"], serde_json::json!(2.0));
+    assert_eq!(run_pid_json["Mode"], serde_json::json!(0));
 
     let _ = tokio::time::timeout(Duration::from_secs(5), client.disconnect()).await;
     server.shutdown();

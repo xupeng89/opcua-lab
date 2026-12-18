@@ -23,9 +23,8 @@ security_mode = "SignAndEncrypt"
 
 # 标准 mDNS 注册（可选）：把本 Server 以 _opcua-tcp._tcp.local. 服务广播出去，
 # 其他 OPC UA 客户端（含 UaExpert）能在「发现服务器」里看到它，不依赖 open62541 的 mDNS 开关。
-# 0.0.0.0 监听时自动换成本机局域网 IPv4；多播在容器/防火墙里常被拦，失败只打日志不影响启动。
-# 注意：下面 endpoint 是 0.0.0.0 时广播出去的也是回环地址，只有本机客户端能连；
-# 要跨机演示，把 endpoint 改成 0.0.0.0:8840（或具体网卡 IP:8840）。
+# 0.0.0.0 监听所有网卡，注册时自动换成本机局域网 IPv4；多播在容器/防火墙里常被拦，失败只打日志不影响启动。
+# 若本机有多块网卡（VPN、虚拟网卡等），可把 endpoint 写成目标网卡的具体 IP:8840，避免广播地址不对。
 [connections.opcua.discovery.mdns]
 enabled = true
 # service_type = "_opcua-tcp._tcp.local."   # 缺省即标准 OPC UA 服务类型
@@ -48,7 +47,7 @@ enabled = false
 # 注册信息取本连接的 application_uri 与 endpoint（0.0.0.0 自动换本机真实地址）。
 [connections.opcua.discovery.lds]
 enabled = false
-url = "opc.tcp://0.0.0.0:4840" # LDS 端点
+url = "opc.tcp://127.0.0.1:4840" # 本机 LDS 端点（内置 LDS 监听所有网卡）
 timeout_ms = 3000              # 单次注册超时，100..=30000
 register_interval_secs = 30    # 周期注册间隔，5..=3600，须明显小于 LDS 记录 TTL
 
@@ -58,10 +57,11 @@ register_interval_secs = 30    # 周期注册间隔，5..=3600，须明显小于
 certificate = "config/pki/server.der"
 private_key = "config/pki/server.key"
 trust_list = "config/pki/trust-server" # 服务端信任的客户端证书（gen-dev-certs.sh 生成根 CA）
+
 # allow_none_sessions = true            # 仅调试：允许 None 通道建立会话；默认 None 通道只做 GetEndpoints 发现
 # crl_list = "config/pki/crl-server"    # 可选：DER CRL 目录；加载后未覆盖的签发者会被拒绝
-# rejected_dir = "config/pki/rejected"  # 可选：不受信客户端证书落盘目录（CN[指纹].der），核对后可移入 trust_list
-# accept_all = true                     # 仅实验环境：跳过客户端证书校验（优先于 trust_list）
+rejected_dir = "config/pki/rejected" # 可选：不受信客户端证书落盘目录（CN[指纹].der），核对后可移入 trust_list
+# accept_all = true                    # 仅实验环境：跳过客户端证书校验（优先于 trust_list）
 # username = "operator"
 # password = "secret"
 
@@ -115,7 +115,7 @@ role = "publisher"
 enabled = false
 
 [connections.mqtt]
-broker = "0.0.0.0"
+broker = "127.0.0.1"
 port = 1883
 client_id = "dtsp-server"
 keep_alive_secs = 30

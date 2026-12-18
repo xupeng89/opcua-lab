@@ -48,32 +48,55 @@ struct TypeMemberResolver<'a> {
     enum_nodes: &'a EnumNodeIndex,
     enum_configs: &'a HashMap<String, EnumConfig>,
     struct_types: &'a HashMap<String, (u16, ua::NodeId, StructureSpec)>,
+    struct_configs: &'a HashMap<String, StructTypeConfig>,
 }
 
 impl TypeMemberResolver<'_> {
-    /// 成员变量的 UA DataType：内置类型直接映射，枚举按 `enum_type` 查已注册的枚举节点。
+    /// 成员变量的 UA DataType：内置类型直接映射，枚举/结构按配置引用查已注册节点。
     fn data_type(&self, ns: u16, member: &comm_config::TypeMemberConfig) -> Result<ua::NodeId> {
-        if member.data_type != PointDataType::Enum {
-            return Ok(point_ua_data_type(member.data_type));
+        match member.data_type {
+            PointDataType::Enum => {
+                let enum_type = member.enum_type.as_deref().with_context(|| {
+                    format!(
+                        "类型成员 {} 设置 data_type = enum 但缺少 enum_type",
+                        member.browse_name
+                    )
+                })?;
+                let Some((enum_ns, node_id, _)) = self.enum_nodes.get(enum_type) else {
+                    anyhow::bail!(
+                        "类型成员 {} 引用的枚举类型 {enum_type} 未在当前端点注册",
+                        member.browse_name
+                    );
+                };
+                anyhow::ensure!(
+                    *enum_ns == ns,
+                    "类型成员 {} 与其枚举类型 {enum_type} 的 namespace 不一致",
+                    member.browse_name
+                );
+                Ok(node_id.clone())
+            }
+            PointDataType::Structure => {
+                let struct_type = member.struct_type.as_deref().with_context(|| {
+                    format!(
+                        "类型成员 {} 设置 data_type = structure 但缺少 struct_type",
+                        member.browse_name
+                    )
+                })?;
+                let Some((struct_ns, node_id, _)) = self.struct_types.get(struct_type) else {
+                    anyhow::bail!(
+                        "类型成员 {} 引用的结构类型 {struct_type} 未在当前端点注册",
+                        member.browse_name
+                    );
+                };
+                anyhow::ensure!(
+                    *struct_ns == ns,
+                    "类型成员 {} 与其结构类型 {struct_type} 的 namespace 不一致",
+                    member.browse_name
+                );
+                Ok(node_id.clone())
+            }
+            _ => Ok(point_ua_data_type(member.data_type)),
         }
-        let enum_type = member.enum_type.as_deref().with_context(|| {
-            format!(
-                "类型成员 {} 设置 data_type = enum 但缺少 enum_type",
-                member.browse_name
-            )
-        })?;
-        let Some((enum_ns, node_id, _)) = self.enum_nodes.get(enum_type) else {
-            anyhow::bail!(
-                "类型成员 {} 引用的枚举类型 {enum_type} 未在当前端点注册",
-                member.browse_name
-            );
-        };
-        anyhow::ensure!(
-            *enum_ns == ns,
-            "类型成员 {} 与其枚举类型 {enum_type} 的 namespace 不一致",
-            member.browse_name
-        );
-        Ok(node_id.clone())
     }
 
     /// VariableType 自身的 DataType：内置类型直接映射，枚举/结构类型查已注册节点。
@@ -132,32 +155,67 @@ impl TypeMemberResolver<'_> {
         }
     }
 
-    /// 成员可选 initial_value 对应的 UA Variant；枚举按自定义枚举类型编码。
+    /// 成员可选 initial_value 对应的 UA Variant；枚举/结构按自定义类型编码。
     fn initial_variant(
         &self,
         member: &comm_config::TypeMemberConfig,
     ) -> Result<Option<ua::Variant>> {
-        let Some(value) = super::values::member_initial_value(member, self.enum_configs)? else {
+        let Some(value) =
+            super::values::member_initial_value(member, self.enum_configs, self.struct_configs)?
+        else {
             return Ok(None);
         };
-        if member.data_type == PointDataType::Enum {
-            let enum_type = member.enum_type.as_deref().with_context(|| {
-                format!(
-                    "类型成员 {} 设置 data_type = enum 但缺少 enum_type",
-                    member.browse_name
-                )
-            })?;
-            let raw = match value {
-                PointValue::Int32(value) => value,
-                _ => anyhow::bail!("枚举成员 {} 初始值类型异常", member.browse_name),
-            };
-            let Some((_, _, custom_type)) = self.enum_nodes.get(enum_type) else {
-                anyhow::bail!(
-                    "类型成员 {} 引用的枚举类型 {enum_type} 未在当前端点注册",
-                    member.browse_name
-                );
-            };
-            return Ok(Some(custom_type.int32_variant(raw)));
+        match member.data_type {
+            PointDataType::Enum => {
+                let enum_type = member.enum_type.as_deref().with_context(|| {
+                    format!(
+                        "类型成员 {} 设置 data_type = enum 但缺少 enum_type",
+                        member.browse_name
+                    )
+                })?;
+                let raw = match value {
+                    PointValue::Int32(value) => value,
+                    _ => anyhow::bail!("枚举成员 {} 初始值类型异常", member.browse_name),
+                };
+                let Some((_, _, custom_type)) = self.enum_nodes.get(enum_type) else {
+                    anyhow::bail!(
+                        "类型成员 {} 引用的枚举类型 {enum_type} 未在当前端点注册",
+                        member.browse_name
+                    );
+                };
+                return Ok(Some(custom_type.int32_variant(raw)));
+            }
+            PointDataType::Structure => {
+                let struct_type = member.struct_type.as_deref().with_context(|| {
+                    format!(
+                        "类型成员 {} 设置 data_type = structure 但缺少 struct_type",
+                        member.browse_name
+                    )
+                })?;
+                let Some((_, _, spec)) = self.struct_types.get(struct_type) else {
+                    anyhow::bail!(
+                        "类型成员 {} 引用的结构类型 {struct_type} 未在当前端点注册",
+                        member.browse_name
+                    );
+                };
+                let PointValue::Structure(structure) = value else {
+                    anyhow::bail!("结构成员 {} 初始值类型异常", member.browse_name);
+                };
+                let scalars = spec.scalars_from_value(&structure).with_context(|| {
+                    format!("结构成员 {} 初始值与结构定义不匹配", member.browse_name)
+                })?;
+                let variant = spec
+                    .data_type
+                    .structure_variant(&spec.kinds, &scalars)
+                    .map_err(|_| {
+                        anyhow::anyhow!(
+                            "结构成员 {} 的初始值无法编码为结构 Variant",
+                            member.browse_name
+                        )
+                    })?;
+                return Ok(Some(variant));
+            }
+            _ => {}
         }
         let variant = crate::data_source::point_value_variant(&value).with_context(|| {
             format!(
@@ -210,6 +268,7 @@ fn layout_member_resolver(layout: &NodeLayout) -> TypeMemberResolver<'_> {
         enum_nodes: &layout.enum_nodes,
         enum_configs: &layout.enum_configs,
         struct_types: &layout.struct_types,
+        struct_configs: &layout.struct_configs,
     }
 }
 
@@ -241,6 +300,7 @@ pub(crate) struct NodeLayout {
     pub(crate) enum_nodes: HashMap<String, (u16, ua::NodeId, CustomDataType)>,
     pub(crate) enum_configs: HashMap<String, EnumConfig>,
     pub(crate) struct_types: HashMap<String, (u16, ua::NodeId, StructureSpec)>,
+    pub(crate) struct_configs: HashMap<String, StructTypeConfig>,
     pub(crate) variable_types: HashMap<String, (u16, ua::NodeId)>,
     pub(crate) object_types: HashMap<String, (u16, ua::NodeId)>,
     pub(crate) event_types: HashMap<String, (u16, ua::NodeId)>,
@@ -1277,10 +1337,16 @@ pub(crate) fn configure_server(
         .iter()
         .map(|item| (item.id.clone(), item.clone()))
         .collect();
+    let struct_configs: HashMap<String, StructTypeConfig> = points
+        .struct_types
+        .iter()
+        .map(|item| (item.id.clone(), item.clone()))
+        .collect();
     let type_member_resolver = TypeMemberResolver {
         enum_nodes: &enum_nodes,
         enum_configs: &enum_configs,
         struct_types: &struct_types,
+        struct_configs: &struct_configs,
     };
 
     // 配置级类型定义：ObjectType / VariableType 节点挂在各自 super_type 下（HasSubtype）。
@@ -1637,6 +1703,7 @@ pub(crate) fn configure_server(
         enum_nodes: enum_nodes.clone(),
         enum_configs,
         struct_types: struct_types.clone(),
+        struct_configs,
         variable_types: variable_types.clone(),
         object_types: object_types.clone(),
         event_types: event_type_nodes,
@@ -2917,11 +2984,15 @@ pub(crate) fn register_struct_node(
     layout
         .struct_types
         .insert(struct_type.id.clone(), (ns, node_id, spec));
+    layout
+        .struct_configs
+        .insert(struct_type.id.clone(), struct_type.clone());
     Ok(())
 }
 
 /// 在线删除结构类型节点与默认二进制编码节点。
 pub(crate) fn remove_struct_node(server: &Server, layout: &mut NodeLayout, id: &str) -> Result<()> {
+    layout.struct_configs.remove(id);
     if let Some((ns, node_id, _)) = layout.struct_types.remove(id) {
         let encoding_node_id = ua::NodeId::string(ns, &format!("{id}__Encoding_DefaultBinary"));
         let _ = server.delete_node(&encoding_node_id);

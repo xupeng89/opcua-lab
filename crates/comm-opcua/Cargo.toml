@@ -16,10 +16,8 @@ mdns-sd = "0.22.0"
 if-addrs = "0.15"
 rusqlite.workspace = true
 serde_json.workspace = true
-x509-parser = { version = "0.18.1", features = ["verify"] }
-
-[dev-dependencies]
 toml.workspace = true
+x509-parser = { version = "0.18.1", features = ["verify"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

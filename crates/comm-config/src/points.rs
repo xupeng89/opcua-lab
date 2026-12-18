@@ -94,12 +94,15 @@ pub struct TypeMemberConfig {
     pub display_name: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
-    /// 支持内置标量/数组类型（boolean/int32/int64/double/string/*_array）及 `enum`。
+    /// 支持内置标量/数组类型（boolean/int32/int64/double/string/*_array）、`enum` 及 `structure`。
     pub data_type: PointDataType,
     /// `data_type = "enum"` 时必填，指向配置内 `[[enums]]` 的 id。
     #[serde(default)]
     pub enum_type: Option<String>,
-    /// 可选初始值；不支持 struct 成员。枚举成员可写变体名或整数。
+    /// `data_type = "structure"` 时必填，指向配置内 `[[struct_types]]` 的 id。
+    #[serde(default)]
+    pub struct_type: Option<String>,
+    /// 可选初始值；枚举成员可写变体名或整数，结构成员写与字段一一对应的 TOML 表。
     #[serde(default)]
     pub initial_value: Option<toml::Value>,
     /// 成员节点访问级别；缺省 read_only。
