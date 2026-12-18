@@ -6,8 +6,8 @@ mod common;
 use anyhow::{Context, Result};
 use comm_opcua::client::{
     EventOptions, EventSession, MAX_BROWSE_DEPTH, SubscriptionOptions, SubscriptionSession,
-    browse_tree, read_data_type, read_point_metadata, read_raw_history, read_typed_value,
-    read_typed_value_with_schema, resolve_namespace, write_typed_value,
+    browse_tree, read_data_type, read_enum_values, read_point_metadata, read_raw_history,
+    read_typed_value, read_typed_value_with_schema, resolve_namespace, write_typed_value,
 };
 use common::{TempConfig, free_port, wait_connectable};
 use open62541::ua;
@@ -664,6 +664,240 @@ async fn subtype_parents(
         .iter()
         .map(|reference| reference.node_id().node_id().clone())
         .collect())
+}
+
+/// 枚举变体变更：原地替换自定义 UA_DataType 并刷新 EnumValues/EnumStrings，
+/// 枚举/引用该枚举的结构点位、已有会话与订阅保持。
+#[tokio::test]
+async fn enum_variants_change_hot_reloads_incrementally() -> Result<()> {
+    tokio::task::LocalSet::new()
+        .run_until(Box::pin(
+            enum_variants_change_hot_reloads_incrementally_inner(),
+        ))
+        .await
+}
+
+async fn enum_variants_change_hot_reloads_incrementally_inner() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let initial = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "DTSP Process"
+
+[[enums]]
+id = "Mode"
+browse_name = "Mode"
+display_name = "模式"
+variants = [
+  { name = "Idle", value = 0 },
+  { name = "Run", value = 1 },
+]
+
+[[struct_types]]
+id = "RunInfo"
+browse_name = "RunInfo"
+display_name = "运行信息"
+fields = [
+  { name = "Kp", data_type = "double" },
+  { name = "Mode", data_type = "enum", enum_type = "Mode" },
+]
+
+[[points]]
+id = "ModePoint"
+parent = "Process"
+browse_name = "ModePoint"
+display_name = "模式点位"
+data_type = "enum"
+enum_type = "Mode"
+initial_value = "Run"
+access = "read_write"
+
+[[points]]
+id = "RunInfoPoint"
+parent = "Process"
+browse_name = "RunInfoPoint"
+display_name = "运行信息点位"
+data_type = "structure"
+struct_type = "RunInfo"
+initial_value = { Kp = 1.0, Mode = "Run" }
+access = "read_write"
+"#;
+    let expanded = initial.replace(
+        r#"  { name = "Idle", value = 0 },
+  { name = "Run", value = 1 },"#,
+        r#"  { name = "Idle", value = 0 },
+  { name = "Run", display_name = "运行中", value = 1 },
+  { name = "Fault", value = 2 },"#,
+    );
+    let sparse = initial
+        .replace(
+            r#"  { name = "Idle", value = 0 },
+  { name = "Run", value = 1 },"#,
+            r#"  { name = "Idle", value = 0 },
+  { name = "Fault", value = 2 },
+  { name = "Paused", value = 5 },"#,
+        )
+        .replace(r#"initial_value = "Run""#, r#"initial_value = "Fault""#)
+        .replace(
+            r#"initial_value = { Kp = 1.0, Mode = "Run" }"#,
+            r#"initial_value = { Kp = 1.0, Mode = "Fault" }"#,
+        );
+    assert!(expanded.contains("Fault"), "测试配置替换失败");
+    assert!(sparse.contains("Paused"), "测试配置替换失败");
+
+    let config = TempConfig::write(port, &common::server_toml(port), initial)?;
+    let points_file = config.dir().join("config").join("points.toml");
+    let (mut server, mut logs) = spawn_server_capture(config.dir())?;
+
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, "urn:dtsp:opcua:lab").await?;
+    let mode_type = ua::NodeId::string(ns, "Mode");
+    let mode_point = ua::NodeId::string(ns, "ModePoint");
+    let run_info_point = ua::NodeId::string(ns, "RunInfoPoint");
+    assert_eq!(read_typed_value(&client, &mode_point).await?, "1");
+
+    let (sub_tx, mut sub_rx) = mpsc::unbounded_channel();
+    let subscription = SubscriptionSession::start(
+        &client,
+        &[
+            ("ModePoint".to_owned(), mode_point.clone()),
+            ("RunInfoPoint".to_owned(), run_info_point.clone()),
+        ],
+        sub_tx,
+        SubscriptionOptions::default(),
+    )
+    .await?;
+
+    // 新增变体并修改已有变体标签：枚举定义属性与自定义 UA_DataType 同步更新。
+    std::fs::write(&points_file, &expanded)?;
+    let applied = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+
+    let values = read_enum_values(&client, &mode_type)
+        .await?
+        .context("枚举类型应仍带 EnumValues")?;
+    assert_eq!(
+        values
+            .iter()
+            .map(|entry| (entry.value, entry.label.as_str()))
+            .collect::<Vec<_>>(),
+        vec![(0, "Idle"), (1, "运行中"), (2, "Fault")]
+    );
+    let definition = client
+        .read_attribute(&mode_type, &ua::AttributeId::DATATYPEDEFINITION)
+        .await?;
+    let definition = definition
+        .value()
+        .and_then(|variant| variant.to_scalar::<ua::EnumDefinition>())
+        .context("枚举 DataTypeDefinition 应可读")?;
+    let fields = definition.fields().context("枚举定义应包含字段")?;
+    assert_eq!(
+        fields
+            .iter()
+            .map(|field| {
+                (
+                    field.name().as_str().unwrap_or_default().to_owned(),
+                    field.value(),
+                )
+            })
+            .collect::<Vec<_>>(),
+        vec![
+            ("Idle".to_owned(), 0),
+            ("Run".to_owned(), 1),
+            ("Fault".to_owned(), 2),
+        ],
+        "DataTypeDefinition 应反映新的枚举变体"
+    );
+    assert_eq!(
+        read_typed_value(&client, &mode_point).await?,
+        "1",
+        "枚举点位当前值应保持不变"
+    );
+
+    // 原数据订阅保持，新变体可按标签写入；引用同一枚举的结构点位仍可读写。
+    write_typed_value(&client, &mode_point, "Fault").await?;
+    assert_eq!(read_typed_value(&client, &mode_point).await?, "2");
+    let notified = timeout(Duration::from_secs(5), async {
+        while let Some(update) = sub_rx.recv().await {
+            if update.point_id == "ModePoint"
+                && update
+                    .value
+                    .as_deref()
+                    .is_some_and(|value| value.starts_with('2'))
+            {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    assert!(notified, "枚举变体更新后原订阅应继续收到 ModePoint 更新");
+
+    write_typed_value(&client, &run_info_point, r#"{"Kp":2.5,"Mode":"Fault"}"#).await?;
+    let metadata = read_point_metadata(&client, &run_info_point).await?;
+    let schema = metadata
+        .struct_schema
+        .as_ref()
+        .context("RunInfoPoint 应带 struct_schema")?;
+    assert!(
+        schema.fields.iter().any(
+            |field| field.kind == comm_opcua::client::StructFieldKind::Enum
+                && field
+                    .enum_values
+                    .iter()
+                    .any(|entry| entry.value == 2 && entry.label == "Fault")
+        ),
+        "结构字段枚举元数据应读取到新变体"
+    );
+    let text = read_typed_value_with_schema(&client, &run_info_point, Some(schema)).await?;
+    assert!(text.contains("\"Kp\":2.5"), "{text}");
+    assert!(text.contains("\"Mode\":2"), "{text}");
+
+    // 连续取值改为稀疏取值：删除 EnumStrings，仅保留 EnumValues 与更新后的定义。
+    std::fs::write(&points_file, &sparse)?;
+    let applied = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+    let values = read_enum_values(&client, &mode_type)
+        .await?
+        .context("枚举类型应仍带 EnumValues")?;
+    assert_eq!(
+        values
+            .iter()
+            .map(|entry| (entry.value, entry.label.as_str()))
+            .collect::<Vec<_>>(),
+        vec![(0, "Idle"), (2, "Fault"), (5, "Paused")]
+    );
+    let children = child_names(&client, &mode_type).await?;
+    assert!(
+        !children.iter().any(|name| name == "EnumStrings"),
+        "稀疏枚举不应保留 EnumStrings: {children:?}"
+    );
+    write_typed_value(&client, &mode_point, "Paused").await?;
+    assert_eq!(read_typed_value(&client, &mode_point).await?, "5");
+    let notified = timeout(Duration::from_secs(5), async {
+        while let Some(update) = sub_rx.recv().await {
+            if update.point_id == "ModePoint"
+                && update
+                    .value
+                    .as_deref()
+                    .is_some_and(|value| value.starts_with('5'))
+            {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    assert!(notified, "稀疏枚举更新后原订阅应继续收到 ModePoint 更新");
+
+    drop(subscription);
+    let _ = client.disconnect().await;
+    let _ = server.kill();
+    let _ = server.wait();
+    Ok(())
 }
 
 /// 自定义类型定义（枚举/结构/ObjectType/VariableType）增量增删与元数据更新。
@@ -3708,10 +3942,10 @@ data_type = "double"
 initial_value = 50.0
 access = "read_write"
 
-[[enums]]
-id = "Mode"
-display_name = "Mode"
-variants = [ { name = "Idle", value = 0 }, { name = "Run", value = 1 } ]
+[[struct_types]]
+id = "Shape"
+display_name = "Shape"
+fields = [ { name = "A", data_type = "double" } ]
 "#;
     let updated = initial
         .replace(
@@ -3721,14 +3955,14 @@ initial_value = 25.0"#,
 initial_value = 25"#,
         )
         .replace(
-            r#"variants = [ { name = "Idle", value = 0 }, { name = "Run", value = 1 } ]"#,
-            r#"variants = [ { name = "Idle", value = 0 }, { name = "Run", value = 1 }, { name = "Fault", value = 2 } ]"#,
+            r#"fields = [ { name = "A", data_type = "double" } ]"#,
+            r#"fields = [ { name = "A", data_type = "double" }, { name = "B", data_type = "double" } ]"#,
         );
     assert!(
         updated.contains(r#"data_type = "int32""#),
         "测试配置替换失败"
     );
-    assert!(updated.contains(r#"name = "Fault""#), "测试配置替换失败");
+    assert!(updated.contains(r#"name = "B""#), "测试配置替换失败");
     let config = TempConfig::write(port, &common::server_toml(port), initial)?;
     let points_file = config.dir().join("config").join("points.toml");
     let (mut server, mut logs) = spawn_server_capture(config.dir())?;
@@ -3742,7 +3976,7 @@ initial_value = 25"#,
 
     std::fs::write(&points_file, &updated)?;
     let fallback = wait_for_line(&mut logs, "[ConfigReload]", "增量不适用，回退整代重建").await?;
-    assert!(fallback.contains("变体"), "{fallback}");
+    assert!(fallback.contains("结构类型 Shape 的字段变更"), "{fallback}");
     let restarted = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已重载").await?;
     assert!(restarted.contains("Server 已重启"), "{restarted}");
 
@@ -3777,17 +4011,17 @@ async fn incompatible_point_change_falls_back_to_full_rebuild() -> Result<()> {
     let initial = format!(
         r#"{POINTS_INITIAL}
 
-[[enums]]
-id = "Mode"
-display_name = "Mode"
-variants = [ {{ name = "Idle", value = 0 }}, {{ name = "Run", value = 1 }} ]
+[[struct_types]]
+id = "Shape"
+display_name = "Shape"
+fields = [ {{ name = "A", data_type = "double" }} ]
 "#
     );
     let updated = initial.replace(
-        r#"variants = [ { name = "Idle", value = 0 }, { name = "Run", value = 1 } ]"#,
-        r#"variants = [ { name = "Idle", value = 0 }, { name = "Run", value = 1 }, { name = "Fault", value = 2 } ]"#,
+        r#"fields = [ { name = "A", data_type = "double" } ]"#,
+        r#"fields = [ { name = "A", data_type = "double" }, { name = "B", data_type = "double" } ]"#,
     );
-    assert!(updated.contains("Fault"), "测试配置替换失败");
+    assert!(updated.contains(r#"name = "B""#), "测试配置替换失败");
     let config = TempConfig::write(port, &common::server_toml(port), &initial)?;
     let points_file = config.dir().join("config").join("points.toml");
     let (mut server, mut logs) = spawn_server_capture(config.dir())?;
@@ -3798,11 +4032,11 @@ variants = [ {{ name = "Idle", value = 0 }}, {{ name = "Run", value = 1 }} ]
     assert_eq!(read_typed_value(&client, &valve).await?, "50.000");
     let _ = client.disconnect().await;
 
-    // 自定义枚举变体变化无法原地重注册 UA_DataType，应回退整代重建。
+    // 结构字段变化仍回退整代重建。
     std::fs::write(&points_file, &updated)?;
 
     let fallback = wait_for_line(&mut logs, "[ConfigReload]", "增量不适用，回退整代重建").await?;
-    assert!(fallback.contains("变体"), "{fallback}");
+    assert!(fallback.contains("结构类型 Shape 的字段变更"), "{fallback}");
     let restarted = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已重载").await?;
     assert!(restarted.contains("Server 已重启"), "{restarted}");
 

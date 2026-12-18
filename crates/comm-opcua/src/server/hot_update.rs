@@ -2,7 +2,7 @@
 //!
 //! 只处理能在运行中安全应用的变更；已有对象与点位的 BrowseName 均可通过 nodestore 原位替换
 //! 更新并保留子节点/订阅监控项，已有点位可在标量数值/枚举族内无损切换 `data_type` 并迁移当前值；
-//! 对象/点位/自定义类型的 namespace、自定义枚举变体/结构字段与其余不支持的点位字段变化会返回
+//! 对象/点位/自定义类型的 namespace、结构类型字段与其余不支持的点位字段变化会返回
 //! `NotApplicable`，由调用方回退到整代重建。
 
 use crate::authorization::Authorization;
@@ -642,8 +642,9 @@ pub(crate) fn classify_points_delta(
     Ok(delta)
 }
 
-/// 自定义类型定义增量分类：支持增删、元数据与 BrowseName 更新、ObjectType/VariableType 成员/父类型/属性变化
-/// 及子类型与现有实例数据类型兼容的 VariableType data_type 更新；枚举变体、结构字段与自定义类型的
+/// 自定义类型定义增量分类：支持增删、元数据与 BrowseName 更新、枚举变体更新（原地替换自定义
+/// UA_DataType 并刷新 EnumValues/EnumStrings）、ObjectType/VariableType 成员/父类型/属性变化及
+/// 子类型与现有实例数据类型兼容的 VariableType data_type 更新；结构字段与自定义类型的
 /// namespace 变化仍需整代重建。
 fn classify_custom_types(
     current: &PointsConfig,
@@ -654,9 +655,6 @@ fn classify_custom_types(
         match current.enums.iter().find(|old| old.id == item.id) {
             None => delta.enums_added.push(item.clone()),
             Some(old) if old != item => {
-                if old.variants != item.variants {
-                    bail!("枚举 {} 的变体变更需整代重建", item.id);
-                }
                 if old.namespace != item.namespace {
                     bail!("枚举 {} 的 namespace 变更需整代重建", item.id);
                 }
@@ -946,7 +944,10 @@ access = "read_only""#,
             r#"variants = [ { name = "Idle", value = 0 }, { name = "Run", value = 1 } ]"#,
             r#"variants = [ { name = "Idle", value = 0 }, { name = "Run", value = 1 }, { name = "Fault", value = 2 } ]"#,
         ));
-        assert!(err(&current, &enums).contains("变体"));
+        let enum_delta =
+            classify_points_delta(&current, &enums).expect("枚举变体变更应走增量热更新");
+        assert_eq!(enum_delta.enums_updated.len(), 1);
+        assert_eq!(enum_delta.enums_updated[0].variants.len(), 3);
 
         let events = parse(&format!(
             "{BASE}\n[[events]]\nid = \"High\"\ndisplay_name = \"High\"\nsource = \"Process\"\npoint = \"Temperature\"\ncondition = \"above\"\nthreshold = 50.0\nseverity = 600\nmessage = \"hot\"\n"

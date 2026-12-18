@@ -1594,6 +1594,69 @@ impl Server {
         Error::verify_good(&status_code)
     }
 
+    /// Replaces an already registered custom DataType in place with a new description.
+    ///
+    /// The `UA_DataType` allocation owned by the server stays at the same address so existing
+    /// pointers (variant type references, structure members, `StructureSpec`) remain valid.
+    /// Callers must ensure that existing runtime values use a binary layout compatible with the
+    /// new definition (for example enumeration values are always encoded as `Int32`).
+    ///
+    /// # Errors
+    ///
+    /// This fails when the type is not registered as a server-owned custom DataType, or when the
+    /// new description is invalid.
+    pub fn replace_data_type_from_description(
+        &self,
+        type_id: &ua::NodeId,
+        description: &ua::ExtensionObject,
+    ) -> Result<()> {
+        // SAFETY: 持有递归服务器锁期间查找并原地替换 server 内部 customTypes 列表中的类型；
+        // `UA_DataType_fromDescription` 成功后新类型拥有独立分配，旧类型清理后由原位写入接管。
+        unsafe {
+            lockServer(self.as_mut_ptr());
+            let _guard = RawServerLock(self.as_mut_ptr());
+            let custom_types = open62541_sys::UA_Server_getDataTypes(self.as_mut_ptr());
+            let target = open62541_sys::UA_Server_findDataType(self.as_mut_ptr(), type_id.as_ptr());
+            if target.is_null() || custom_types.is_null() {
+                return Err(Error::internal("custom DataType is not registered"));
+            }
+
+            let mut owned = false;
+            let mut array = custom_types;
+            let mut new_type = std::mem::MaybeUninit::<open62541_sys::UA_DataType>::uninit();
+            while !array.is_null() {
+                let current = &*array;
+                for index in 0..current.typesSize {
+                    let slot = current.types.add(index);
+                    if slot.cast_const() == target {
+                        let status = open62541_sys::UA_DataType_fromDescription(
+                            new_type.as_mut_ptr(),
+                            description.as_ptr(),
+                            custom_types,
+                        );
+                        Error::verify_good(&ua::StatusCode::new(status))?;
+                        owned = true;
+                        break;
+                    }
+                }
+                if owned {
+                    break;
+                }
+                array = current.next.cast_const();
+            }
+            if !owned {
+                return Err(Error::internal(
+                    "custom DataType is not owned by the server",
+                ));
+            }
+
+            let old = target.cast_mut();
+            open62541_sys::UA_DataType_clear(old);
+            ptr::write(old, new_type.assume_init());
+            Ok(())
+        }
+    }
+
     /// Looks up a custom DataType registered with the server (for example an
     /// enumeration added via [`Self::add_data_type_from_description`]).
     #[must_use]

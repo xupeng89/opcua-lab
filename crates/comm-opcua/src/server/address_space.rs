@@ -3166,6 +3166,29 @@ fn add_enum_properties(
     Ok(())
 }
 
+/// 构造枚举类型描述（节点 NodeId、BrowseName 与按值排序的变体字段）。
+fn enum_type_description(
+    ns: u16,
+    node_id: &ua::NodeId,
+    enum_config: &EnumConfig,
+) -> Result<ua::EnumDescription> {
+    let ordered = sorted_enum_variants(enum_config);
+    let fields = ordered
+        .iter()
+        .map(|variant| {
+            let label = variant.display_name.as_deref().unwrap_or(&variant.name);
+            ua::EnumField::new(&variant.name, variant.value, label, label)
+                .with_context(|| format!("构造枚举 {} 的字段失败", enum_config.id))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let definition = ua::EnumDefinition::new(ua::Array::from_slice(&fields));
+    Ok(ua::EnumDescription::new_enumeration(
+        node_id.clone(),
+        ua::QualifiedName::new(ns, enum_config.browse_name()),
+        definition,
+    ))
+}
+
 /// 在线注册枚举类型节点、EnumValues/EnumStrings 与自定义 UA_DataType。
 pub(crate) fn register_enum_node(
     server: &Server,
@@ -3182,20 +3205,7 @@ pub(crate) fn register_enum_node(
     };
     let node_id = add_enum_data_type_node(server, ns, enum_config)?;
     let ordered = sorted_enum_variants(enum_config);
-    let fields = ordered
-        .iter()
-        .map(|variant| {
-            let label = variant.display_name.as_deref().unwrap_or(&variant.name);
-            ua::EnumField::new(&variant.name, variant.value, label, label)
-                .with_context(|| format!("构造枚举 {} 的字段失败", enum_config.id))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let definition = ua::EnumDefinition::new(ua::Array::from_slice(&fields));
-    let description = ua::EnumDescription::new_enumeration(
-        node_id.clone(),
-        ua::QualifiedName::new(ns, enum_config.browse_name()),
-        definition,
-    );
+    let description = enum_type_description(ns, &node_id, enum_config)?;
     server
         .add_data_type_from_description(&ua::ExtensionObject::new(&description))
         .with_context(|| format!("注册枚举类型 {} 的自定义类型失败", enum_config.id))?;
@@ -3212,8 +3222,9 @@ pub(crate) fn register_enum_node(
     Ok(())
 }
 
-/// 在线更新枚举类型：BrowseName 变化通过重建同 NodeId 节点完成（自定义 UA_DataType 保持注册），
-/// 其余元数据直接写 DisplayName/Description。
+/// 在线更新枚举类型：BrowseName 变化通过重建同 NodeId 节点完成；变体变化时原地替换
+/// 自定义 `UA_DataType` 并刷新 EnumValues/EnumStrings，已有实例与订阅保持；其余元数据直接
+/// 写 DisplayName/Description。
 pub(crate) fn update_enum_node(
     server: &Server,
     layout: &mut NodeLayout,
@@ -3223,16 +3234,37 @@ pub(crate) fn update_enum_node(
     let Some((ns, node_id, _)) = layout.enum_nodes.get(&after.id).cloned() else {
         return Ok(());
     };
-    if before.browse_name() != after.browse_name() {
+    let browse_changed = before.browse_name() != after.browse_name();
+    let variants_changed = before.variants != after.variants;
+    if browse_changed {
         let detached = detach_type_node_refs(server, &node_id)?;
         delete_has_property_children(server, &node_id);
         server
             .delete_node(&node_id)
             .with_context(|| format!("重建枚举 {} 前删除旧节点失败", after.id))?;
         add_enum_data_type_node(server, ns, after)?;
+        let description = enum_type_description(ns, &node_id, after)?;
+        server
+            .replace_data_type_from_description(&node_id, &ua::ExtensionObject::new(&description))
+            .with_context(|| format!("更新枚举 {} 的自定义类型失败", after.id))?;
         let ordered = sorted_enum_variants(after);
         add_enum_properties(server, ns, &node_id, after, &ordered)?;
         restore_type_node_refs(server, &node_id, &detached)?;
+    } else if variants_changed {
+        delete_has_property_children(server, &node_id);
+        let description = enum_type_description(ns, &node_id, after)?;
+        server
+            .replace_data_type_from_description(&node_id, &ua::ExtensionObject::new(&description))
+            .with_context(|| format!("更新枚举 {} 的自定义类型失败", after.id))?;
+        let ordered = sorted_enum_variants(after);
+        add_enum_properties(server, ns, &node_id, after, &ordered)?;
+        update_type_metadata(
+            server,
+            &node_id,
+            &after.id,
+            (&before.display_name, before.description.as_deref()),
+            (&after.display_name, after.description.as_deref()),
+        )?;
     } else {
         update_type_metadata(
             server,
