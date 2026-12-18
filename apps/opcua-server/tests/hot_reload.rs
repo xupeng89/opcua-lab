@@ -12,8 +12,9 @@ use comm_opcua::client::{
 use common::{TempConfig, free_port, wait_connectable};
 use open62541::ua;
 use open62541_sys::{
-    UA_NS0ID_AGGREGATES, UA_NS0ID_AUDITEVENTTYPE, UA_NS0ID_EUINFORMATION, UA_NS0ID_FOLDERTYPE,
-    UA_NS0ID_HASSUBTYPE, UA_NS0ID_HASTYPEDEFINITION, UA_NS0ID_INT32,
+    UA_NS0ID_AGGREGATES, UA_NS0ID_ANALOGITEMTYPE, UA_NS0ID_AUDITEVENTTYPE, UA_NS0ID_EUINFORMATION,
+    UA_NS0ID_FOLDERTYPE, UA_NS0ID_HASSUBTYPE, UA_NS0ID_HASTYPEDEFINITION, UA_NS0ID_INT32,
+    UA_NS0ID_INT64,
 };
 use std::{
     io::{BufRead, BufReader},
@@ -2994,6 +2995,341 @@ message = "Temperature over limit"
     );
     write_typed_value(&client, &temperature, "70.0").await?;
     wait_for_line(&mut logs, "[Event:TemperatureHigh]", "value=70.000").await?;
+
+    let _ = client.disconnect().await;
+    let _ = server.kill();
+    let _ = server.wait();
+    Ok(())
+}
+
+/// 已有点位在标量数值/枚举族之间切换数据类型：迁移当前值、更新 DataType 与类型定义，订阅保持。
+#[tokio::test]
+async fn point_scalar_data_type_changes_hot_reload_incrementally() -> Result<()> {
+    tokio::task::LocalSet::new()
+        .run_until(Box::pin(
+            point_scalar_data_type_changes_hot_reload_incrementally_inner(),
+        ))
+        .await
+}
+
+async fn point_scalar_data_type_changes_hot_reload_incrementally_inner() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let initial = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "DTSP Process"
+
+[[enums]]
+id = "Mode"
+browse_name = "Mode"
+display_name = "模式"
+variants = [
+  { name = "Idle", value = 0 },
+  { name = "Run", value = 1 },
+]
+
+[[points]]
+id = "Temperature"
+parent = "Process"
+browse_name = "Temperature"
+display_name = "温度"
+data_type = "double"
+initial_value = 25.0
+access = "read_write"
+limits = { min = 0.0, max = 100.0 }
+
+[[points]]
+id = "Counter"
+parent = "Process"
+browse_name = "Counter"
+display_name = "计数"
+data_type = "int64"
+initial_value = 42
+access = "read_write"
+
+[[points]]
+id = "Ratio"
+parent = "Process"
+browse_name = "Ratio"
+display_name = "比率"
+data_type = "double"
+initial_value = 7.0
+access = "read_write"
+
+[[points]]
+id = "Gain"
+parent = "Process"
+browse_name = "Gain"
+display_name = "增益"
+data_type = "int32"
+initial_value = 5
+access = "read_write"
+
+[[points]]
+id = "Level"
+parent = "Process"
+browse_name = "Level"
+display_name = "档位"
+data_type = "int32"
+initial_value = 1
+access = "read_write"
+"#;
+    let updated = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "DTSP Process"
+
+[[enums]]
+id = "Mode"
+browse_name = "Mode"
+display_name = "模式"
+variants = [
+  { name = "Idle", value = 0 },
+  { name = "Run", value = 1 },
+]
+
+[[points]]
+id = "Temperature"
+parent = "Process"
+browse_name = "Temperature"
+display_name = "温度"
+data_type = "int32"
+initial_value = 25
+access = "read_write"
+limits = { min = 0.0, max = 100.0 }
+
+[[points]]
+id = "Counter"
+parent = "Process"
+browse_name = "Counter"
+display_name = "计数"
+data_type = "int32"
+initial_value = 0
+access = "read_write"
+
+[[points]]
+id = "Ratio"
+parent = "Process"
+browse_name = "Ratio"
+display_name = "比率"
+data_type = "int64"
+initial_value = 7
+access = "read_write"
+
+[[points]]
+id = "Gain"
+parent = "Process"
+browse_name = "Gain"
+display_name = "增益"
+data_type = "double"
+initial_value = 6.0
+access = "read_write"
+limits = { min = 0.0, max = 10.0 }
+
+[[points]]
+id = "Level"
+parent = "Process"
+browse_name = "Level"
+display_name = "档位"
+data_type = "enum"
+enum_type = "Mode"
+initial_value = "Run"
+access = "read_write"
+"#;
+    let config = TempConfig::write(port, &common::server_toml(port), initial)?;
+    let points_file = config.dir().join("config").join("points.toml");
+    let (mut server, mut logs) = spawn_server_capture(config.dir())?;
+
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, "urn:dtsp:opcua:lab").await?;
+    let temperature = ua::NodeId::string(ns, "Temperature");
+    let counter = ua::NodeId::string(ns, "Counter");
+    let ratio = ua::NodeId::string(ns, "Ratio");
+    let gain = ua::NodeId::string(ns, "Gain");
+    let level = ua::NodeId::string(ns, "Level");
+
+    assert_eq!(
+        read_data_type(&client, &temperature).await?,
+        ua::NodeId::ns0(open62541_sys::UA_NS0ID_DOUBLE)
+    );
+    assert_eq!(
+        read_data_type(&client, &counter).await?,
+        ua::NodeId::ns0(UA_NS0ID_INT64)
+    );
+    assert_eq!(read_typed_value(&client, &temperature).await?, "25.000");
+    assert_eq!(read_typed_value(&client, &counter).await?, "42");
+    assert_eq!(read_typed_value(&client, &ratio).await?, "7.000");
+    assert_eq!(read_typed_value(&client, &gain).await?, "5");
+    assert_eq!(read_typed_value(&client, &level).await?, "1");
+
+    let (sub_tx, mut sub_rx) = mpsc::unbounded_channel();
+    let subscription = SubscriptionSession::start(
+        &client,
+        &[("Temperature".to_owned(), temperature.clone())],
+        sub_tx,
+        SubscriptionOptions::default(),
+    )
+    .await?;
+
+    std::fs::write(&points_file, updated)?;
+    let applied = wait_for_line(
+        &mut logs,
+        "[ConfigReload]",
+        "点位配置已增量应用（+0 -0 ~5）",
+    )
+    .await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+
+    // 数据类型与当前值按无损规则迁移，默认类型定义随 limits 从 Base 切到 Analog。
+    assert_eq!(
+        read_data_type(&client, &temperature).await?,
+        ua::NodeId::ns0(UA_NS0ID_INT32)
+    );
+    assert_eq!(
+        read_data_type(&client, &counter).await?,
+        ua::NodeId::ns0(UA_NS0ID_INT32)
+    );
+    assert_eq!(
+        read_data_type(&client, &ratio).await?,
+        ua::NodeId::ns0(UA_NS0ID_INT64)
+    );
+    assert_eq!(
+        read_data_type(&client, &gain).await?,
+        ua::NodeId::ns0(open62541_sys::UA_NS0ID_DOUBLE)
+    );
+    assert_eq!(
+        read_data_type(&client, &level).await?,
+        ua::NodeId::string(ns, "Mode")
+    );
+    assert_eq!(read_typed_value(&client, &temperature).await?, "25");
+    assert_eq!(read_typed_value(&client, &counter).await?, "42");
+    assert_eq!(read_typed_value(&client, &ratio).await?, "7");
+    assert_eq!(read_typed_value(&client, &gain).await?, "5.000");
+    assert_eq!(read_typed_value(&client, &level).await?, "1");
+    assert_eq!(
+        type_definition_of(&client, &gain).await?,
+        Some(ua::NodeId::ns0(UA_NS0ID_ANALOGITEMTYPE)),
+        "新增 limits 后 Gain 默认类型定义应切到 AnalogItemType"
+    );
+    assert!(
+        read_typed_value(&client, &ua::NodeId::string(ns, "Gain.__meta.EURange"))
+            .await
+            .is_ok(),
+        "Gain 新增的 EURange 属性应可读"
+    );
+
+    // 原订阅保持；写入新类型值后仍收到通知。
+    write_typed_value(&client, &temperature, "30").await?;
+    let notified = timeout(Duration::from_secs(5), async {
+        while let Some(update) = sub_rx.recv().await {
+            if update.point_id == "Temperature"
+                && update
+                    .value
+                    .as_deref()
+                    .is_some_and(|value| value.starts_with("30"))
+            {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    assert!(
+        notified,
+        "标量数据类型切换后原订阅应继续收到 Temperature 更新"
+    );
+
+    // 切到枚举后按新枚举类型写入。
+    write_typed_value(&client, &level, "Run").await?;
+    assert_eq!(read_typed_value(&client, &level).await?, "1");
+
+    drop(subscription);
+    let _ = client.disconnect().await;
+    let _ = server.kill();
+    let _ = server.wait();
+    Ok(())
+}
+
+/// 触发整代重建的变更同时包含标量数据类型切换：回退路径也必须完成当前值迁移。
+#[tokio::test]
+async fn scalar_data_type_change_with_full_rebuild_migrates_store_value() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let initial = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "DTSP Process"
+
+[[points]]
+id = "Temperature"
+parent = "Process"
+browse_name = "Temperature"
+display_name = "Temperature"
+data_type = "double"
+initial_value = 25.0
+access = "read_write"
+
+[[points]]
+id = "Valve"
+parent = "Process"
+browse_name = "Valve"
+display_name = "Valve"
+data_type = "double"
+initial_value = 50.0
+access = "read_write"
+"#;
+    let updated = initial
+        .replace(
+            r#"data_type = "double"
+initial_value = 25.0"#,
+            r#"data_type = "int32"
+initial_value = 25"#,
+        )
+        .replace(r#"browse_name = "Valve""#, r#"browse_name = "Valve2""#);
+    assert!(
+        updated.contains(r#"data_type = "int32""#),
+        "测试配置替换失败"
+    );
+    assert!(
+        updated.contains(r#"browse_name = "Valve2""#),
+        "测试配置替换失败"
+    );
+    let config = TempConfig::write(port, &common::server_toml(port), initial)?;
+    let points_file = config.dir().join("config").join("points.toml");
+    let (mut server, mut logs) = spawn_server_capture(config.dir())?;
+
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, "urn:dtsp:opcua:lab").await?;
+    let temperature = ua::NodeId::string(ns, "Temperature");
+    let valve = ua::NodeId::string(ns, "Valve");
+    assert_eq!(read_typed_value(&client, &temperature).await?, "25.000");
+    let _ = client.disconnect().await;
+
+    std::fs::write(&points_file, &updated)?;
+    let fallback = wait_for_line(&mut logs, "[ConfigReload]", "增量不适用，回退整代重建").await?;
+    assert!(fallback.contains("BrowseName"), "{fallback}");
+    let restarted = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已重载").await?;
+    assert!(restarted.contains("Server 已重启"), "{restarted}");
+
+    let client = wait_connectable(&endpoint).await?;
+    assert_eq!(
+        read_data_type(&client, &temperature).await?,
+        ua::NodeId::ns0(UA_NS0ID_INT32)
+    );
+    assert_eq!(read_typed_value(&client, &temperature).await?, "25");
+    assert_eq!(
+        read_browse_name_text(&client, &valve).await?.as_deref(),
+        Some("Valve2")
+    );
+    assert_eq!(
+        read_data_type(&client, &valve).await?,
+        ua::NodeId::ns0(open62541_sys::UA_NS0ID_DOUBLE)
+    );
+    assert_eq!(read_typed_value(&client, &valve).await?, "50.000");
+    write_typed_value(&client, &temperature, "30").await?;
+    assert_eq!(read_typed_value(&client, &temperature).await?, "30");
 
     let _ = client.disconnect().await;
     let _ = server.kill();

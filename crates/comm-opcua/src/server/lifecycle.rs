@@ -24,7 +24,10 @@ use super::diagnostics::write_u64;
 use super::events::{EventConfigSlot, EventMonitorConfig, EventTarget, monitor_events};
 use super::history::{HistorySlot, HistoryStore};
 use super::hot_update::{self, IncrementalOutcome, LiveServer, history_point_configs};
-use super::node_registry::{apply_points_store, ensure_compatible_points};
+use super::node_registry::{
+    apply_points_store, convert_point_store_data_types, ensure_compatible_points,
+    restore_point_store_values,
+};
 use super::reload::{Baseline, ReloadKind, wait_for_file_change_or_shutdown};
 use super::simulation::{
     PointUpdateSink, PointValueSource, PointValueUpdate, SimulationSource, SourceRuntimeContext,
@@ -594,6 +597,7 @@ pub fn run_server_with_source(
                                     "[ConfigReload] 检测到 points.toml 变更，正在重载点位配置"
                                 );
 
+                                let mut converted_values = Vec::new();
                                 let result = (|| -> Result<()> {
                                     let path = points_path
                                         .context("未配置 points.toml 路径，无法热重载")?;
@@ -612,6 +616,11 @@ pub fn run_server_with_source(
                                             .clone();
                                         next_history.merge_from(&current_history);
                                     }
+                                    converted_values = convert_point_store_data_types(
+                                        &current_points,
+                                        &next,
+                                        &point_store,
+                                    )?;
                                     apply_points_store(&point_store, &next)?;
 
                                     let mut config = points_config
@@ -626,6 +635,7 @@ pub fn run_server_with_source(
                                 })();
 
                                 if let Err(err) = result {
+                                    restore_point_store_values(&point_store, &converted_values);
                                     comm_core::log_err!(
                                         "[ConfigReload] 拒绝 points.toml 变更: {err:#}；继续使用旧配置"
                                     );

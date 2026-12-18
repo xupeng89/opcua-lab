@@ -2768,12 +2768,8 @@ fn resolve_point_type_node(
     }
 }
 
-/// 在线更新点位元数据：`DisplayName` 属性、元数据属性子节点、`Historizing`、父引用、类型引用与角色授权。
-///
-/// 只用于增量热更新允许的字段（`display_name`/`description`/`point_kind`/
-/// `engineering_unit`/`limits` 数值变化、历史开关变化）；点位节点本身与订阅保留。
-/// 切换枚举/结构点位引用的自定义类型：原地替换数据源回调上下文并写 DataType 属性，
-/// 不删除节点，因此已有监控项与订阅保持；当前值与新结构布局不兼容时返回错误由调用方整代重建。
+/// 切换点位 DataType 或枚举/结构引用：原地替换数据源回调上下文并写 DataType 属性，
+/// 不删除节点，因此已有监控项与订阅保持；当前值类型或结构布局不兼容时返回错误由调用方整代重建。
 #[allow(clippy::too_many_arguments)]
 fn update_point_data_type_reference(
     server: &Server,
@@ -2832,6 +2828,10 @@ fn update_point_data_type_reference(
     Ok(())
 }
 
+/// 在线更新点位元数据：`DisplayName` 属性、元数据属性子节点、`Historizing`、父引用、类型引用与角色授权。
+///
+/// 只用于增量热更新允许的字段（`display_name`/`description`/`point_kind`/
+/// `engineering_unit`/`limits` 数值变化、数据类型标量切换与历史开关变化）；点位节点本身与订阅保留。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn update_point_metadata(
     server: &Server,
@@ -2871,19 +2871,6 @@ pub(crate) fn update_point_metadata(
         after.id
     );
     let node_id = ua::NodeId::string(ns, &after.id);
-
-    if before.enum_type != after.enum_type || before.struct_type != after.struct_type {
-        update_point_data_type_reference(
-            server,
-            layout,
-            after,
-            ns,
-            point_store,
-            write_stats,
-            write_back,
-            history,
-        )?;
-    }
 
     if before.display_name != after.display_name {
         let display_name = ua::LocalizedText::new("zh-CN", &after.display_name)?;
@@ -2956,7 +2943,7 @@ pub(crate) fn update_point_metadata(
             .with_context(|| format!("更新点位 {} 的 AccessLevel 失败", after.id))?;
     }
 
-    if before.history != after.history {
+    if before.history != after.history || before.data_type != after.data_type {
         let historizing = points_after.history.enabled
             && after.history
             && after.data_type != PointDataType::Structure;
@@ -3033,6 +3020,23 @@ pub(crate) fn update_point_metadata(
                 true,
             )
             .with_context(|| format!("添加点位 {} 的新类型定义引用失败", after.id))?;
+    }
+
+    // 类型定义引用更新后再写 DataType：open62541 会按当前 TypeDefinition 约束校验新 DataType。
+    if before.data_type != after.data_type
+        || before.enum_type != after.enum_type
+        || before.struct_type != after.struct_type
+    {
+        update_point_data_type_reference(
+            server,
+            layout,
+            after,
+            ns,
+            point_store,
+            write_stats,
+            write_back,
+            history,
+        )?;
     }
 
     if (before.read_roles != after.read_roles || before.write_roles != after.write_roles)

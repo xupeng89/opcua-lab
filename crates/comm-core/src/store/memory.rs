@@ -208,6 +208,26 @@ impl PointStore {
         Ok(state)
     }
 
+    /// 仅替换点位当前值的表示形式（数据类型热迁移使用）。
+    ///
+    /// 保持质量、时间戳与修订号不变，也不广播变更事件；调用方负责确保新旧表示语义等价。
+    pub fn replace_value(&self, id: &str, value: PointValue) -> Result<PointState, PointError> {
+        validate_value(id, &value)?;
+
+        let mut points = self
+            .inner
+            .points
+            .write()
+            .map_err(|_| PointError::LockPoisoned)?;
+
+        let point = points
+            .get_mut(id)
+            .ok_or_else(|| PointError::NotFound(id.into()))?;
+
+        point.value = value;
+        Ok(point.clone())
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<RuntimeEvent> {
         self.inner.sender.subscribe()
     }

@@ -1,16 +1,16 @@
 //! 点位配置的增量热更新：变更分类 + 在线应用（点位/对象增删、元数据更新与 Methods、Views 增删改）。
 //!
 //! 只处理能在运行中安全应用的变更；已有非事件源对象的 BrowseName 可重建节点保留子节点，
-//! 已有事件源对象、点位 BrowseName、对象/点位/自定义类型的 namespace、自定义枚举变体/结构字段
-//! 与已有点位的不兼容字段变化会返回 `NotApplicable`，由调用方回退到整代重建。
+//! 已有点位可在标量数值/枚举族内无损切换 `data_type` 并迁移当前值；已有事件源对象、点位 BrowseName、
+//! 对象/点位/自定义类型的 namespace、自定义枚举变体/结构字段与其余不支持的点位字段变化会返回
+//! `NotApplicable`，由调用方回退到整代重建。
 
 use crate::authorization::Authorization;
 use crate::data_source::WriteStats;
 use anyhow::{Context, Result, bail};
 use comm_config::{
     EnumConfig, EventTypeConfig, MethodConfig, ObjectConfig, ObjectTypeConfig, PointConfig,
-    PointDataType, PointsConfig, StructTypeConfig, VariableTypeConfig, ViewConfig, load_points,
-    validate_points,
+    PointsConfig, StructTypeConfig, VariableTypeConfig, ViewConfig, load_points, validate_points,
 };
 use comm_core::{PointStore, WriteBackQueue};
 use open62541::{Server, ua};
@@ -36,7 +36,11 @@ use super::address_space::{register_view_node, remove_view_node};
 use super::events::EventConfigSlot;
 use super::history::{HistoryPointConfig, HistorySlot, HistoryStore, current_store};
 use super::methods::{register_method_node, remove_method_node};
-use super::node_registry::{apply_points_store, ensure_compatible_points};
+use super::node_registry::{
+    apply_points_store, convert_point_store_data_types, ensure_compatible_points,
+    point_data_type_change_supported, point_type_definition_data_type_matches,
+    restore_point_store_values, variable_type_data_type_matches_point,
+};
 
 /// 可增量应用的点位变更集合。
 #[derive(Debug, Default, PartialEq)]
@@ -427,8 +431,8 @@ fn object_depth(object: &ObjectConfig, points: &PointsConfig) -> usize {
 
 /// 尝试对运行中的 Server 做点位增量热更新（不重建 Server、不断开会话与订阅）。
 ///
-/// 读取并校验磁盘上的 `points.toml`，分类后把增删改应用到所有实例、换入新的历史
-/// 存储并更新共享点位配置。返回 `NotApplicable`/`Failed` 时调用方应回退整代重建。
+/// 读取并校验磁盘上的 `points.toml`，分类后把增删改应用到所有实例、按需迁移点位当前值表示、
+/// 换入新的历史存储并更新共享点位配置。返回 `NotApplicable`/`Failed` 时调用方应回退整代重建。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn try_apply_points_reload(
     points_path: &Path,
@@ -458,19 +462,31 @@ pub(crate) fn try_apply_points_reload(
         Err(error) => return IncrementalOutcome::NotApplicable(format!("{error:#}")),
     };
 
+    // 先完成所有可迁移点位的当前值表示转换（整批预检后再写入，失败自动回滚），
+    // 后续数据源回调与 DataType 属性写入读取到的都是新类型值。
+    let converted_values = match convert_point_store_data_types(current_points, &next, point_store)
+    {
+        Ok(backups) => backups,
+        Err(error) => return IncrementalOutcome::Failed(error),
+    };
+
     let next_history = match HistoryStore::from_config(
         &next.history,
         history_point_configs(&next),
         history_base,
     ) {
         Ok(store) => Arc::new(store),
-        Err(error) => return IncrementalOutcome::Failed(error),
+        Err(error) => {
+            restore_point_store_values(point_store, &converted_values);
+            return IncrementalOutcome::Failed(error);
+        }
     };
     next_history.merge_from(&current_store(history_slot));
     // 先换入新历史存储：新点位的 `Historizing` 判定与数据源回调都要看到新 store。
     *history_slot.write().unwrap_or_else(|err| err.into_inner()) = next_history;
 
     if let Err(error) = apply_points_store(point_store, &next) {
+        restore_point_store_values(point_store, &converted_values);
         return IncrementalOutcome::Failed(error);
     }
 
@@ -489,6 +505,7 @@ pub(crate) fn try_apply_points_reload(
             &live.event_sources,
             &live.event_types,
         ) {
+            restore_point_store_values(point_store, &converted_values);
             return IncrementalOutcome::Failed(error);
         }
         let count = u32::try_from(next.points.len()).unwrap_or(u32::MAX);
@@ -588,7 +605,7 @@ pub(crate) fn classify_points_delta(
             delta.added.push(point.clone());
             continue;
         };
-        ensure_compatible_point(old, point)?;
+        ensure_compatible_point(old, point, next)?;
         if old != point {
             delta.updated.push(point.clone());
         }
@@ -679,27 +696,6 @@ fn variable_type_reference_contains(
         return false;
     };
     identifier == target || variable_type_chain_contains(types, Some(&identifier), target)
-}
-
-/// 判断点位的实际数据类型是否满足 VariableType 的新 DataType 约束。
-///
-/// `data_type = None` 对应 BaseDataType（不限类型）；内置类型、枚举与结构类型按精确类型匹配。
-fn variable_type_data_type_matches_point(
-    variable_type: &VariableTypeConfig,
-    point: &PointConfig,
-) -> bool {
-    match variable_type.data_type {
-        None => true,
-        Some(PointDataType::Enum) => {
-            point.data_type == PointDataType::Enum && point.enum_type == variable_type.enum_type
-        }
-        Some(PointDataType::Structure) => {
-            point.data_type == PointDataType::Structure
-                && point.struct_type == variable_type.struct_type
-        }
-        Some(PointDataType::Struct) => false,
-        Some(data_type) => point.data_type == data_type,
-    }
 }
 
 /// open62541 不允许直接修改仍有子类型或实例的 VariableType 的 DataType，在线更新走同 NodeId 重建。
@@ -839,9 +835,27 @@ fn classify_custom_types(
     Ok(())
 }
 
-fn ensure_compatible_point(old: &PointConfig, next: &PointConfig) -> Result<()> {
+fn ensure_compatible_point(
+    old: &PointConfig,
+    next: &PointConfig,
+    points: &PointsConfig,
+) -> Result<()> {
     if old.data_type != next.data_type {
-        bail!("点位 {} 数据类型变化需要重启进程", next.id);
+        if !point_data_type_change_supported(old.data_type, next.data_type) {
+            bail!(
+                "点位 {} 数据类型变化（{:?} -> {:?}）需要重启进程",
+                next.id,
+                old.data_type,
+                next.data_type
+            );
+        }
+        if !point_type_definition_data_type_matches(points, next) {
+            bail!(
+                "点位 {} 的数据类型变化与类型定义 {} 不兼容，需要重启进程",
+                next.id,
+                next.type_definition.as_deref().unwrap_or_default()
+            );
+        }
     }
     if old.browse_name != next.browse_name {
         bail!("点位 {} BrowseName 变化需整代重建", next.id);
@@ -1171,7 +1185,7 @@ access = "read_only""#,
                 ),
             ),
             (
-                "data_type",
+                "unsupported data_type",
                 BASE.replace(
                     r#"browse_name = "Pressure"
 display_name = "Pressure"
@@ -1179,8 +1193,8 @@ data_type = "double"
 initial_value = 1.2"#,
                     r#"browse_name = "Pressure"
 display_name = "Pressure"
-data_type = "int32"
-initial_value = 1"#,
+data_type = "string"
+initial_value = "1""#,
                 ),
             ),
         ];
@@ -1191,6 +1205,25 @@ initial_value = 1"#,
                 "点位 {name} 变化不应被判定为可增量"
             );
         }
+
+        let scalar_changed = parse(&BASE.replace(
+            r#"browse_name = "Pressure"
+display_name = "Pressure"
+data_type = "double"
+initial_value = 1.2"#,
+            r#"browse_name = "Pressure"
+display_name = "Pressure"
+data_type = "int32"
+initial_value = 1"#,
+        ));
+        let delta =
+            classify_points_delta(&current, &scalar_changed).expect("数值标量数据类型切换应可增量");
+        assert_eq!(delta.updated.len(), 1);
+        assert_eq!(delta.updated[0].id, "Pressure");
+        assert_eq!(
+            delta.updated[0].data_type,
+            comm_config::PointDataType::Int32
+        );
     }
 
     #[test]
@@ -1395,6 +1428,53 @@ access = "read_only"
             classify_points_delta(&current, &switched).expect("点位枚举/结构类型引用切换应可增量");
         assert_eq!(delta.updated.len(), 2);
         assert!(delta.added.is_empty() && delta.removed.is_empty());
+    }
+
+    #[test]
+    fn point_type_change_checks_explicit_type_definition_constraint() {
+        let typed = |point_type: &str, type_definition: &str| {
+            format!(
+                r#"
+[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+[[variable_types]]
+id = "TempType"
+browse_name = "TempType"
+display_name = "温度类型"
+data_type = "double"
+
+[[points]]
+id = "TypedTemp"
+parent = "Process"
+browse_name = "TypedTemp"
+display_name = "类型化温度"
+data_type = "{point_type}"
+access = "read_only"
+type_definition = "{type_definition}"
+"#
+            )
+        };
+        let current = parse(&typed("double", "TempType"));
+        let point_changed = parse(&typed("int32", "TempType"));
+        assert!(err(&current, &point_changed).contains("类型定义"));
+
+        let node_id_reference = parse(&typed("double", "ns=1;s=TempType"));
+        let node_id_point_changed = parse(&typed("int32", "ns=1;s=TempType"));
+        assert!(err(&node_id_reference, &node_id_point_changed).contains("类型定义"));
+
+        let both_changed = parse(&typed("int32", "TempType").replace(
+            r#"display_name = "温度类型"
+data_type = "double""#,
+            r#"display_name = "温度类型"
+data_type = "int32""#,
+        ));
+        let delta = classify_points_delta(&current, &both_changed)
+            .expect("点位与 VariableType 同步切换到兼容类型应可增量");
+        assert_eq!(delta.variable_types_updated.len(), 1);
+        assert_eq!(delta.updated.len(), 1);
     }
 
     fn err(current: &PointsConfig, next: &PointsConfig) -> String {

@@ -187,3 +187,22 @@ fn structure_value_round_trips_and_skips_numeric_limits() {
         value
     );
 }
+
+#[test]
+fn replace_value_preserves_state_and_does_not_broadcast() {
+    let store = PointStore::new(16);
+    store.register("T", PointValue::Int32(25)).unwrap();
+    let before = store.get("T").unwrap();
+    let mut receiver = store.subscribe();
+
+    let after = store.replace_value("T", PointValue::Double(25.0)).unwrap();
+
+    assert_eq!(after.value, PointValue::Double(25.0));
+    assert_eq!(after.quality, before.quality);
+    assert_eq!(after.revision, before.revision);
+    assert_eq!(after.timestamp, before.timestamp);
+    assert!(matches!(
+        receiver.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
+}

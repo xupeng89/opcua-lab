@@ -1329,7 +1329,7 @@ async fn ca_signed_leaf_rotation_keeps_client_trust() -> Result<()> {
     Ok(())
 }
 
-/// 点位热重载：新增点位、开启模拟生效；类型变化被拒绝且服务继续运行。
+/// 点位热重载：新增点位、开启模拟生效；不支持的数据类型变化被拒绝且服务继续运行。
 #[tokio::test]
 async fn points_change_restarts_server_and_keeps_values() -> Result<()> {
     let port = free_port()?;
@@ -1381,13 +1381,13 @@ async fn points_change_restarts_server_and_keeps_values() -> Result<()> {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
-    // 数据类型变化无法平滑迁移，应拒绝并继续使用旧配置。
+    // 非标量数值族的数据类型变化无法平滑迁移，应拒绝并继续使用旧配置。
     let incompatible = HOT_POINTS_INITIAL.replacen(
         "data_type = \"double\"\ninitial_value = 25.0",
-        "data_type = \"int32\"\ninitial_value = 26",
+        "data_type = \"string\"\ninitial_value = \"26\"",
         1,
     );
-    assert!(incompatible.contains("int32"), "测试配置未替换成功");
+    assert!(incompatible.contains("string"), "测试配置未替换成功");
     std::fs::write(&points_file, &incompatible)?;
 
     let rejected =
