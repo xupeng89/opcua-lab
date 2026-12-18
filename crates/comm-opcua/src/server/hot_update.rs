@@ -9,7 +9,8 @@ use crate::data_source::WriteStats;
 use anyhow::{Context, Result, bail};
 use comm_config::{
     EnumConfig, EventTypeConfig, MethodConfig, ObjectConfig, ObjectTypeConfig, PointConfig,
-    PointsConfig, StructTypeConfig, VariableTypeConfig, ViewConfig, load_points, validate_points,
+    PointDataType, PointsConfig, StructTypeConfig, VariableTypeConfig, ViewConfig, load_points,
+    validate_points,
 };
 use comm_core::{PointStore, WriteBackQueue};
 use open62541::{Server, ua};
@@ -632,8 +633,6 @@ pub(crate) fn classify_points_delta(
     Ok(delta)
 }
 
-/// 自定义类型定义增量分类：支持增删、元数据与 BrowseName 更新、ObjectType/VariableType 成员/父类型/属性变化
-/// 及未引用 VariableType 的 data_type 更新；枚举变体、结构字段与自定义类型的 namespace 变化仍需整代重建。
 /// 判断 VariableType 的父类型链是否包含目标类型。
 fn variable_type_chain_contains(
     types: &[VariableTypeConfig],
@@ -658,8 +657,54 @@ fn variable_type_chain_contains(
     false
 }
 
-/// open62541 不允许修改仍有子类型或实例的 VariableType 的 DataType：
-/// 只有该类型当前/下一份配置都没有派生类型，且当前配置中没有继续存在的点位引用它时才可在线更新。
+/// 判断类型引用（配置内类型 ID 或对应字符串 NodeId 文本）是否经 `super_type` 链指向目标 VariableType。
+fn variable_type_reference_contains(
+    types: &[VariableTypeConfig],
+    reference: Option<&str>,
+    target: &str,
+) -> bool {
+    let Some(reference) = reference else {
+        return false;
+    };
+    if variable_type_chain_contains(types, Some(reference), target) {
+        return true;
+    }
+    let Ok(node_id) = reference.parse::<ua::NodeId>() else {
+        return false;
+    };
+    let Some(identifier) = node_id
+        .as_string()
+        .and_then(|(_, value)| value.as_str().map(str::to_owned))
+    else {
+        return false;
+    };
+    identifier == target || variable_type_chain_contains(types, Some(&identifier), target)
+}
+
+/// 判断点位的实际数据类型是否满足 VariableType 的新 DataType 约束。
+///
+/// `data_type = None` 对应 BaseDataType（不限类型）；内置类型、枚举与结构类型按精确类型匹配。
+fn variable_type_data_type_matches_point(
+    variable_type: &VariableTypeConfig,
+    point: &PointConfig,
+) -> bool {
+    match variable_type.data_type {
+        None => true,
+        Some(PointDataType::Enum) => {
+            point.data_type == PointDataType::Enum && point.enum_type == variable_type.enum_type
+        }
+        Some(PointDataType::Structure) => {
+            point.data_type == PointDataType::Structure
+                && point.struct_type == variable_type.struct_type
+        }
+        Some(PointDataType::Struct) => false,
+        Some(data_type) => point.data_type == data_type,
+    }
+}
+
+/// open62541 不允许直接修改仍有子类型或实例的 VariableType 的 DataType，在线更新走同 NodeId 重建。
+/// 只有该类型当前/下一份配置都没有派生类型，且所有继续引用它的配置已有点位的数据类型都与新
+/// DataType 兼容时才可安全重建；不兼容实例或子类型仍回退整代重建。
 fn variable_type_data_type_change_is_safe(
     current: &PointsConfig,
     next: &PointsConfig,
@@ -667,14 +712,14 @@ fn variable_type_data_type_change_is_safe(
 ) -> bool {
     let has_subtype = current.variable_types.iter().any(|item| {
         item.id != type_id
-            && variable_type_chain_contains(
+            && variable_type_reference_contains(
                 &current.variable_types,
                 item.super_type.as_deref(),
                 type_id,
             )
     }) || next.variable_types.iter().any(|item| {
         item.id != type_id
-            && variable_type_chain_contains(
+            && variable_type_reference_contains(
                 &next.variable_types,
                 item.super_type.as_deref(),
                 type_id,
@@ -683,17 +728,25 @@ fn variable_type_data_type_change_is_safe(
     if has_subtype {
         return false;
     }
-    let has_existing_instance = current.points.iter().any(|point| {
-        next.points.iter().any(|item| item.id == point.id)
-            && variable_type_chain_contains(
-                &current.variable_types,
-                point.type_definition.as_deref(),
-                type_id,
-            )
+    let Some(next_type) = next.variable_types.iter().find(|item| item.id == type_id) else {
+        return false;
+    };
+    let has_incompatible_instance = current.points.iter().any(|point| {
+        let Some(next_point) = next.points.iter().find(|item| item.id == point.id) else {
+            return false;
+        };
+        variable_type_reference_contains(
+            &next.variable_types,
+            next_point.type_definition.as_deref(),
+            type_id,
+        ) && !variable_type_data_type_matches_point(next_type, next_point)
     });
-    !has_existing_instance
+    !has_incompatible_instance
 }
 
+/// 自定义类型定义增量分类：支持增删、元数据与 BrowseName 更新、ObjectType/VariableType 成员/父类型/属性变化
+/// 及无子类型且现有实例数据类型兼容的 VariableType data_type 更新；枚举变体、结构字段与自定义类型的
+/// namespace 变化仍需整代重建。
 fn classify_custom_types(
     current: &PointsConfig,
     next: &PointsConfig,
@@ -766,7 +819,7 @@ fn classify_custom_types(
                     && !variable_type_data_type_change_is_safe(current, next, &item.id)
                 {
                     bail!(
-                        "VariableType {} 仍被实例或子类型引用，数据类型变更需整代重建",
+                        "VariableType {} 仍被不兼容实例或子类型引用，数据类型变更需整代重建",
                         item.id
                     );
                 }
@@ -1243,6 +1296,26 @@ type_definition = "TempType"
         ));
         assert!(err(&current, &changed_fields).contains("字段"));
 
+        let compatible_type_changed = parse(&TYPES.replace(
+            r#"[[variable_types]]
+id = "TempType"
+browse_name = "TempType"
+display_name = "温度类型"
+data_type = "double"
+
+[[event_types]]"#,
+            r#"[[variable_types]]
+id = "TempType"
+browse_name = "TempType"
+display_name = "温度类型"
+
+[[event_types]]"#,
+        ));
+        let delta = classify_points_delta(&current, &compatible_type_changed)
+            .expect("现有实例数据类型兼容的 VariableType data_type 变更应可增量");
+        assert_eq!(delta.variable_types_updated.len(), 1);
+        assert_eq!(delta.variable_types_updated[0].id, "TempType");
+
         let referenced_type_changed = parse(&TYPES.replace(
             r#"data_type = "double"
 
@@ -1252,6 +1325,12 @@ type_definition = "TempType"
 [[event_types]]"#,
         ));
         assert!(err(&current, &referenced_type_changed).contains("实例或子类型"));
+
+        let node_id_reference = parse(&TYPES.replace(
+            r#"type_definition = "TempType""#,
+            r#"type_definition = "ns=1;s=TempType""#,
+        ));
+        assert!(err(&node_id_reference, &referenced_type_changed).contains("实例或子类型"));
     }
 
     #[test]

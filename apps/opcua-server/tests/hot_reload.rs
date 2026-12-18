@@ -714,6 +714,10 @@ display_name = "未引用枚举类型"
 data_type = "enum"
 enum_type = "ProcessMode"
 
+[[variable_types]]
+id = "UsedVarType"
+display_name = "被引用变量类型"
+
 [[objects]]
 id = "Tank1"
 parent = "Process"
@@ -750,6 +754,16 @@ data_type = "double"
 initial_value = 27.0
 access = "read_only"
 type_definition = "TemperatureType"
+
+[[points]]
+id = "UsedValue"
+parent = "Process"
+browse_name = "UsedValue"
+display_name = "被引用值"
+data_type = "double"
+initial_value = 3.5
+access = "read_only"
+type_definition = "UsedVarType"
 "#
     );
     let v2 = v1
@@ -916,6 +930,10 @@ members = [
     let v3 = v3.replace(
         "[[variable_types]]\nid = \"UnusedEnumType\"\ndisplay_name = \"未引用枚举类型\"\ndata_type = \"enum\"\nenum_type = \"ProcessMode\"",
         "[[variable_types]]\nid = \"UnusedEnumType\"\ndisplay_name = \"未引用枚举类型\"\ndata_type = \"structure\"\nstruct_type = \"PidParam\"",
+    )
+    .replace(
+        "[[variable_types]]\nid = \"UsedVarType\"\ndisplay_name = \"被引用变量类型\"",
+        "[[variable_types]]\nid = \"UsedVarType\"\ndisplay_name = \"被引用变量类型\"\ndata_type = \"double\"",
     );
     assert!(
         v3.contains("struct_type = \"PidParam\""),
@@ -1012,6 +1030,7 @@ members = [
         Some(ua::NodeId::string(ns, "PidParam")),
         "UnusedEnumType DataType 应在线从枚举切换为结构类型节点"
     );
+
     let unused_abstract = client
         .read_attribute(&unused_type, ua::AttributeId::ISABSTRACT_T)
         .await?;
@@ -1022,6 +1041,41 @@ members = [
             .map(|value| value.value()),
         Some(true),
         "UnusedVarType IsAbstract 应在线更新"
+    );
+
+    // 被点位引用的 VariableType 在实例数据类型兼容时也可在线更新 DataType 并恢复类型引用。
+    let used_type = ua::NodeId::string(ns, "UsedVarType");
+    let used_dt = client
+        .read_attribute(&used_type, ua::AttributeId::DATATYPE_T)
+        .await?;
+    assert_eq!(
+        used_dt
+            .value()
+            .and_then(|variant| variant.to_scalar::<ua::NodeId>()),
+        Some(ua::NodeId::ns0(open62541_sys::UA_NS0ID_DOUBLE)),
+        "UsedVarType DataType 应在线从 BaseDataType 切换为 Double"
+    );
+    let used_value = ua::NodeId::string(ns, "UsedValue");
+    assert_eq!(
+        read_data_type(&client, &used_value).await?,
+        ua::NodeId::ns0(open62541_sys::UA_NS0ID_DOUBLE)
+    );
+    assert_eq!(read_typed_value(&client, &used_value).await?, "3.500");
+    let (used_type_refs, _) = client
+        .browse(
+            &ua::BrowseDescription::default()
+                .with_node_id(&used_value)
+                .with_reference_type_id(&ua::NodeId::ns0(UA_NS0ID_HASTYPEDEFINITION))
+                .with_browse_direction(&ua::BrowseDirection::FORWARD),
+        )
+        .await?;
+    assert_eq!(
+        used_type_refs
+            .iter()
+            .map(|reference| reference.node_id().node_id().clone())
+            .collect::<Vec<_>>(),
+        vec![used_type],
+        "UsedValue 应继续引用 UsedVarType"
     );
 
     // 删除引用后在线删除四类类型节点。
