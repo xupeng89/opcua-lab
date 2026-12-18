@@ -1,8 +1,8 @@
 //! 点位配置的增量热更新：变更分类 + 在线应用（点位/对象增删、元数据更新与 Methods、Views 增删改）。
 //!
-//! 只处理能在运行中安全应用的变更；已有对象/点位的 BrowseName/namespace 变更、
-//! 自定义类型的 namespace 变更、枚举变体/结构字段与已有点位的不兼容字段变化会返回
-//! `NotApplicable`，由调用方回退到整代重建。
+//! 只处理能在运行中安全应用的变更；已有对象/点位的 BrowseName、对象/点位/自定义类型的
+//! namespace、自定义枚举变体/结构字段与已有点位的不兼容字段变化会返回 `NotApplicable`，
+//! 由调用方回退到整代重建。
 
 use crate::authorization::Authorization;
 use crate::data_source::WriteStats;
@@ -328,6 +328,10 @@ pub(crate) fn apply_points_delta(
             points_after,
             before,
             point,
+            point_store,
+            write_stats,
+            write_back,
+            history,
             authorization,
         )?;
     }
@@ -787,9 +791,6 @@ fn ensure_compatible_point(old: &PointConfig, next: &PointConfig) -> Result<()> 
     if old.namespace != next.namespace {
         bail!("点位 {} 命名空间变化需整代重建", next.id);
     }
-    if old.enum_type != next.enum_type || old.struct_type != next.struct_type {
-        bail!("点位 {} 枚举/结构类型引用变化需整代重建", next.id);
-    }
     Ok(())
 }
 
@@ -1231,6 +1232,70 @@ type_definition = "TempType"
 [[event_types]]"#,
         ));
         assert!(err(&current, &referenced_type_changed).contains("实例或子类型"));
+    }
+
+    #[test]
+    fn classifies_point_enum_and_struct_reference_switches() {
+        const SWITCH: &str = r#"
+[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+[[enums]]
+id = "ModeA"
+browse_name = "ModeA"
+display_name = "模式 A"
+variants = [ { name = "Idle", value = 0 }, { name = "Run", value = 1 } ]
+
+[[enums]]
+id = "ModeB"
+browse_name = "ModeB"
+display_name = "模式 B"
+variants = [ { name = "Idle", value = 0 }, { name = "Run", value = 1 } ]
+
+[[struct_types]]
+id = "PidA"
+browse_name = "PidA"
+display_name = "PID A"
+fields = [ { name = "Kp", data_type = "double" } ]
+
+[[struct_types]]
+id = "PidB"
+browse_name = "PidB"
+display_name = "PID B"
+fields = [ { name = "Kp", data_type = "double" } ]
+
+[[points]]
+id = "Mode"
+parent = "Process"
+browse_name = "Mode"
+display_name = "模式"
+data_type = "enum"
+enum_type = "ModeA"
+initial_value = "Run"
+access = "read_write"
+
+[[points]]
+id = "Pid"
+parent = "Process"
+browse_name = "Pid"
+display_name = "PID"
+data_type = "structure"
+struct_type = "PidA"
+initial_value = { Kp = 1.0 }
+access = "read_only"
+"#;
+        let current = parse(SWITCH);
+        let switched = parse(
+            &SWITCH
+                .replace(r#"enum_type = "ModeA""#, r#"enum_type = "ModeB""#)
+                .replace(r#"struct_type = "PidA""#, r#"struct_type = "PidB""#),
+        );
+        let delta =
+            classify_points_delta(&current, &switched).expect("点位枚举/结构类型引用切换应可增量");
+        assert_eq!(delta.updated.len(), 2);
+        assert!(delta.added.is_empty() && delta.removed.is_empty());
     }
 
     fn err(current: &PointsConfig, next: &PointsConfig) -> String {

@@ -2219,6 +2219,49 @@ pub(crate) fn remove_object_node(
     Ok(())
 }
 
+/// 解析点位引用的 DataType 节点与枚举/结构编码规格；枚举/结构类型未暴露时返回 `None`。
+fn resolve_point_data_type(
+    layout: &NodeLayout,
+    point: &PointConfig,
+    ns: u16,
+) -> Result<Option<(ua::NodeId, Option<CustomDataType>, Option<StructureSpec>)>> {
+    if point.data_type == PointDataType::Enum {
+        let enum_name = point
+            .enum_type
+            .as_deref()
+            .with_context(|| format!("枚举点位 {} 缺少 enum_type", point.id))?;
+        let Some((enum_ns, enum_node_id, custom_type)) = layout.enum_nodes.get(enum_name) else {
+            // 枚举类型所在 ns 未暴露；validator 已给出 warning。
+            return Ok(None);
+        };
+        anyhow::ensure!(
+            *enum_ns == ns,
+            "Point {} 与枚举类型 {} 的 namespace 不一致",
+            point.id,
+            enum_name
+        );
+        Ok(Some((enum_node_id.clone(), Some(*custom_type), None)))
+    } else if point.data_type == PointDataType::Structure {
+        let struct_name = point
+            .struct_type
+            .as_deref()
+            .with_context(|| format!("结构点位 {} 缺少 struct_type", point.id))?;
+        let Some((struct_ns, struct_node_id, spec)) = layout.struct_types.get(struct_name) else {
+            // 结构类型所在 ns 未暴露；validator 已给出 warning。
+            return Ok(None);
+        };
+        anyhow::ensure!(
+            *struct_ns == ns,
+            "Point {} 与结构类型 {} 的 namespace 不一致",
+            point.id,
+            struct_name
+        );
+        Ok(Some((struct_node_id.clone(), None, Some(spec.clone()))))
+    } else {
+        Ok(Some((point_ua_data_type(point.data_type), None, None)))
+    }
+}
+
 /// 注册单个点位节点（含元数据属性、`Historizing` 与授权登记）。
 ///
 /// 返回 `Ok(None)` 表示该点位在端点未暴露（命名空间或引用的类型未声明），调用方应跳过；
@@ -2258,40 +2301,9 @@ pub(crate) fn register_point_node(
     );
 
     // 枚举/结构点位的变量 DataType 指向自定义类型节点；枚举值按 Int32 编码。
-    let (data_type, enum_type, structure) = if point.data_type == PointDataType::Enum {
-        let enum_name = point
-            .enum_type
-            .as_deref()
-            .with_context(|| format!("枚举点位 {} 缺少 enum_type", point.id))?;
-        let Some((enum_ns, enum_node_id, custom_type)) = layout.enum_nodes.get(enum_name) else {
-            // 枚举类型所在 ns 未暴露；validator 已给出 warning。
-            return Ok(None);
-        };
-        anyhow::ensure!(
-            *enum_ns == ns,
-            "Point {} 与枚举类型 {} 的 namespace 不一致",
-            point.id,
-            enum_name
-        );
-        (enum_node_id.clone(), Some(*custom_type), None)
-    } else if point.data_type == PointDataType::Structure {
-        let struct_name = point
-            .struct_type
-            .as_deref()
-            .with_context(|| format!("结构点位 {} 缺少 struct_type", point.id))?;
-        let Some((struct_ns, struct_node_id, spec)) = layout.struct_types.get(struct_name) else {
-            // 结构类型所在 ns 未暴露；validator 已给出 warning。
-            return Ok(None);
-        };
-        anyhow::ensure!(
-            *struct_ns == ns,
-            "Point {} 与结构类型 {} 的 namespace 不一致",
-            point.id,
-            struct_name
-        );
-        (struct_node_id.clone(), None, Some(spec.clone()))
-    } else {
-        (point_ua_data_type(point.data_type), None, None)
+    let Some((data_type, enum_type, structure)) = resolve_point_data_type(layout, point, ns)?
+    else {
+        return Ok(None);
     };
 
     let access = match point.access {
@@ -2564,6 +2576,67 @@ fn resolve_point_type_node(
 ///
 /// 只用于增量热更新允许的字段（`display_name`/`description`/`point_kind`/
 /// `engineering_unit`/`limits` 数值变化、历史开关变化）；点位节点本身与订阅保留。
+/// 切换枚举/结构点位引用的自定义类型：原地替换数据源回调上下文并写 DataType 属性，
+/// 不删除节点，因此已有监控项与订阅保持；当前值与新结构布局不兼容时返回错误由调用方整代重建。
+#[allow(clippy::too_many_arguments)]
+fn update_point_data_type_reference(
+    server: &Server,
+    layout: &NodeLayout,
+    point: &PointConfig,
+    ns: u16,
+    point_store: &PointStore,
+    write_stats: &Arc<WriteStats>,
+    write_back: Option<&comm_core::WriteBackQueue>,
+    history: &HistorySlot,
+) -> Result<()> {
+    let Some((data_type, enum_type, structure)) = resolve_point_data_type(layout, point, ns)?
+    else {
+        anyhow::bail!("点位 {} 的新枚举/结构类型未注册", point.id);
+    };
+    let state = point_store
+        .get(&point.id)
+        .map_err(|error| anyhow::anyhow!("读取点位 {} 当前值失败: {error}", point.id))?;
+    match (&structure, &state.value) {
+        (Some(spec), PointValue::Structure(value)) => {
+            anyhow::ensure!(
+                spec.scalars_from_value(value).is_some(),
+                "点位 {} 当前结构值与新结构类型布局不兼容，需整代重建",
+                point.id
+            );
+        }
+        (Some(_), _) => {
+            anyhow::bail!("点位 {} 当前值不是结构体，无法切换结构类型", point.id);
+        }
+        (None, PointValue::Int32(_)) if point.data_type == PointDataType::Enum => {}
+        (None, _) if point.data_type == PointDataType::Enum => {
+            anyhow::bail!("点位 {} 当前值不是整数，无法切换枚举类型", point.id);
+        }
+        _ => {}
+    }
+
+    let node_id = ua::NodeId::string(ns, &point.id);
+    server
+        .set_data_source(
+            &node_id,
+            PointDataSource {
+                point_id: point.id.clone(),
+                node_id: node_id.clone(),
+                store: point_store.clone(),
+                write_stats: Arc::clone(write_stats),
+                write_back: write_back.cloned(),
+                history: Arc::clone(history),
+                enum_type,
+                structure,
+            },
+        )
+        .with_context(|| format!("替换点位 {} 的数据源失败", point.id))?;
+    server
+        .write_data_type(&node_id, &data_type)
+        .with_context(|| format!("更新点位 {} 的 DataType 属性失败", point.id))?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn update_point_metadata(
     server: &Server,
     layout: &NodeLayout,
@@ -2571,6 +2644,10 @@ pub(crate) fn update_point_metadata(
     points_after: &PointsConfig,
     before: &PointConfig,
     after: &PointConfig,
+    point_store: &PointStore,
+    write_stats: &Arc<WriteStats>,
+    write_back: Option<&comm_core::WriteBackQueue>,
+    history: &HistorySlot,
     authorization: Option<&Authorization>,
 ) -> Result<()> {
     let Some(ns) = resolve_node_namespace(
@@ -2598,6 +2675,19 @@ pub(crate) fn update_point_metadata(
         after.id
     );
     let node_id = ua::NodeId::string(ns, &after.id);
+
+    if before.enum_type != after.enum_type || before.struct_type != after.struct_type {
+        update_point_data_type_reference(
+            server,
+            layout,
+            after,
+            ns,
+            point_store,
+            write_stats,
+            write_back,
+            history,
+        )?;
+    }
 
     if before.display_name != after.display_name {
         let display_name = ua::LocalizedText::new("zh-CN", &after.display_name)?;

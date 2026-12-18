@@ -1407,6 +1407,174 @@ type_definition = "TemperatureType"
     Ok(())
 }
 
+/// 点位切换枚举/结构类型引用：原地替换数据源并写 DataType，不重建点位节点，订阅保持。
+#[tokio::test]
+async fn point_enum_and_struct_type_references_hot_reload_incrementally() -> Result<()> {
+    tokio::task::LocalSet::new()
+        .run_until(Box::pin(
+            point_enum_and_struct_type_references_hot_reload_incrementally_inner(),
+        ))
+        .await
+}
+
+async fn point_enum_and_struct_type_references_hot_reload_incrementally_inner() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let initial = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "DTSP Process"
+
+[[enums]]
+id = "ModeA"
+browse_name = "ModeA"
+display_name = "模式 A"
+variants = [
+  { name = "Idle", value = 0 },
+  { name = "Run", value = 1 },
+]
+
+[[enums]]
+id = "ModeB"
+browse_name = "ModeB"
+display_name = "模式 B"
+variants = [
+  { name = "Idle", value = 0 },
+  { name = "Run", value = 1 },
+  { name = "Hold", value = 2 },
+]
+
+[[struct_types]]
+id = "PidA"
+browse_name = "PidA"
+display_name = "PID A"
+fields = [
+  { name = "Kp", data_type = "double" },
+  { name = "Mode", data_type = "enum", enum_type = "ModeA" },
+]
+
+[[struct_types]]
+id = "PidB"
+browse_name = "PidB"
+display_name = "PID B"
+fields = [
+  { name = "Kp", data_type = "double" },
+  { name = "Mode", data_type = "enum", enum_type = "ModeB" },
+]
+
+[[points]]
+id = "Temperature"
+parent = "Process"
+browse_name = "Temperature"
+display_name = "温度"
+data_type = "double"
+initial_value = 25.0
+access = "read_write"
+
+[[points]]
+id = "Mode"
+parent = "Process"
+browse_name = "Mode"
+display_name = "模式"
+data_type = "enum"
+enum_type = "ModeA"
+initial_value = "Run"
+access = "read_write"
+
+[[points]]
+id = "Pid"
+parent = "Process"
+browse_name = "Pid"
+display_name = "PID"
+data_type = "structure"
+struct_type = "PidA"
+initial_value = { Kp = 1.5, Mode = "Run" }
+access = "read_only"
+"#;
+    let switched = initial
+        .replace(
+            "enum_type = \"ModeA\"\ninitial_value = \"Run\"",
+            "enum_type = \"ModeB\"\ninitial_value = \"Run\"",
+        )
+        .replace("struct_type = \"PidA\"", "struct_type = \"PidB\"");
+    assert_ne!(switched, initial);
+    let config = TempConfig::write(port, &common::server_toml(port), initial)?;
+    let points_file = config.dir().join("config").join("points.toml");
+    let (mut server, mut logs) = spawn_server_capture(config.dir())?;
+
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, "urn:dtsp:opcua:lab").await?;
+    let temperature = ua::NodeId::string(ns, "Temperature");
+    let mode = ua::NodeId::string(ns, "Mode");
+    let pid = ua::NodeId::string(ns, "Pid");
+
+    let (sub_tx, mut sub_rx) = mpsc::unbounded_channel();
+    let subscription = SubscriptionSession::start(
+        &client,
+        &[
+            ("Mode".to_owned(), mode.clone()),
+            ("Temperature".to_owned(), temperature.clone()),
+        ],
+        sub_tx,
+        SubscriptionOptions::default(),
+    )
+    .await?;
+
+    std::fs::write(&points_file, &switched)?;
+    let applied = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
+    assert!(applied.contains("~2"), "{applied}");
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+
+    // 点位的 DataType 与数据源编码切换为新自定义类型，当前值按底层标量/字段保留。
+    assert_eq!(
+        read_data_type(&client, &mode).await?,
+        ua::NodeId::string(ns, "ModeB"),
+        "Mode 点位应切换到 ModeB"
+    );
+    assert_eq!(
+        read_data_type(&client, &pid).await?,
+        ua::NodeId::string(ns, "PidB"),
+        "Pid 点位应切换到 PidB"
+    );
+    let mode_value = client.read_value(&mode).await?;
+    assert_eq!(
+        mode_value
+            .value()
+            .and_then(|variant| variant.to_scalar::<ua::Int32>())
+            .map(|value| value.value()),
+        Some(1),
+        "切换枚举类型后当前值应保留为 1"
+    );
+    let metadata = read_point_metadata(&client, &pid).await?;
+    let schema = metadata
+        .struct_schema
+        .as_ref()
+        .context("Pid 应带 PidB 的 struct_schema")?;
+    let text = read_typed_value_with_schema(&client, &pid, Some(schema)).await?;
+    assert!(text.contains("\"Kp\":1.5"), "{text}");
+    assert!(text.contains("\"Mode\":1"), "{text}");
+
+    // 新枚举类型定义生效（ModeB 独有 Hold），原订阅继续收到更新。
+    write_typed_value(&client, &mode, "Hold").await?;
+    let notified = timeout(Duration::from_secs(5), async {
+        while let Some(update) = sub_rx.recv().await {
+            if update.point_id == "Mode" && update.value.as_deref() == Some("2") {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    assert!(notified, "切换类型后原订阅应继续收到 Mode 更新");
+
+    drop(subscription);
+    let _ = client.disconnect().await;
+    let _ = server.kill();
+    let _ = server.wait();
+    Ok(())
+}
+
 /// 自定义 EventType 增量热重载：在线新增/改字段/删除类型，规则与订阅不重建。
 #[tokio::test]
 async fn custom_event_type_hot_reloads_incrementally() -> Result<()> {

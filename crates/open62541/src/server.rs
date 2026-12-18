@@ -22,9 +22,11 @@ use open62541_sys::{
     UA_Server_browseRecursive, UA_Server_browseSimplifiedBrowsePath, UA_Server_createEvent,
     UA_Server_deleteNode, UA_Server_deleteReference, UA_Server_getConfig,
     UA_NodeId_clear, UA_NodeId_copy, UA_Server_getNamespaceByIndex, UA_Server_getNamespaceByName,
-    UA_Server_getStatistics,
+    UA_Server_getNodeContext, UA_Server_getStatistics,
     UA_Server_read, UA_Server_readObjectProperty, UA_Server_run_iterate, UA_Server_run_shutdown,
+    UA_Server_setNodeContext, UA_Server_setVariableNode_callbackValueSource,
     UA_Server_writeAccessLevel,
+    UA_Server_writeDataType,
     UA_Server_writeDescription, UA_Server_writeDisplayName, UA_Server_writeEventNotifier,
     UA_Server_writeHistorizing, UA_Server_writeIsAbstract,
     UA_Server_run_startup, UA_Server_runUntilInterrupt, UA_Server_translateBrowsePathToNodeIds,
@@ -819,6 +821,92 @@ impl Server {
         }
 
         Error::verify_good(&status_code)
+    }
+
+    /// Writes the `DataType` attribute of a variable node.
+    ///
+    /// open62541 validates the new `DataType` against the node's TypeDefinition and current value.
+    ///
+    /// # Errors
+    ///
+    /// This fails when the node does not exist or the current value is incompatible with the new
+    /// data type.
+    pub fn write_data_type(
+        &self,
+        node_id: &ua::NodeId,
+        data_type: &ua::NodeId,
+    ) -> Result<()> {
+        let status_code = ua::StatusCode::new(unsafe {
+            UA_Server_writeDataType(
+                // SAFETY: Cast to `mut` pointer, function is marked `UA_THREADSAFE`.
+                self.as_mut_ptr(),
+                // SAFETY: The function expects copies but does not take ownership.
+                DataType::to_raw_copy(node_id),
+                DataType::to_raw_copy(data_type),
+            )
+        });
+        Error::verify_good(&status_code)
+    }
+
+    /// Replaces the value-source callbacks and node context of an existing variable node.
+    ///
+    /// Existing references and monitored items on the node are preserved; only the callbacks and
+    /// context are swapped. The previous node context is released after the swap.
+    ///
+    /// # Errors
+    ///
+    /// This fails when the node does not exist, is not a variable with a callback data source, or
+    /// has no node context.
+    pub fn set_data_source(
+        &self,
+        node_id: &ua::NodeId,
+        data_source: impl DataSource + 'static,
+    ) -> Result<()> {
+        let (raw_data_source, node_context) = unsafe { data_source::wrap_data_source(data_source) };
+
+        let status_code = ua::StatusCode::new(unsafe {
+            UA_Server_setVariableNode_callbackValueSource(
+                // SAFETY: Cast to `mut` pointer, function is marked `UA_THREADSAFE`.
+                self.as_mut_ptr(),
+                // SAFETY: The function expects copies but does not take ownership.
+                DataType::to_raw_copy(node_id),
+                raw_data_source,
+            )
+        });
+        Error::verify_good(&status_code)?;
+
+        let mut old_context: *mut c_void = ptr::null_mut();
+        let status_code = ua::StatusCode::new(unsafe {
+            UA_Server_getNodeContext(
+                // SAFETY: Cast to `mut` pointer, function is marked `UA_THREADSAFE`.
+                self.as_mut_ptr(),
+                // SAFETY: The function expects copies but does not take ownership.
+                DataType::to_raw_copy(node_id),
+                &mut old_context,
+            )
+        });
+        Error::verify_good(&status_code)?;
+
+        let new_context = node_context.leak();
+        let status_code = ua::StatusCode::new(unsafe {
+            UA_Server_setNodeContext(
+                // SAFETY: Cast to `mut` pointer, function is marked `UA_THREADSAFE`.
+                self.as_mut_ptr(),
+                // SAFETY: The function expects copies but does not take ownership.
+                DataType::to_raw_copy(node_id),
+                new_context,
+            )
+        });
+        if let Err(error) = Error::verify_good(&status_code) {
+            // SAFETY: `new_context` came from `NodeContext::leak` and was not installed.
+            drop(unsafe { NodeContext::consume(new_context) });
+            return Err(error);
+        }
+        if !old_context.is_null() {
+            // SAFETY: `old_context` belonged to this node and was replaced by `setNodeContext`.
+            drop(unsafe { NodeContext::consume(old_context) });
+        }
+        Ok(())
     }
 
     /// Writes the `IsAbstract` attribute of an ObjectType or VariableType node.

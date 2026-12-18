@@ -52,7 +52,6 @@ impl NodeContext {
     ///
     /// [`leak()`]: Self::leak
     /// [`consume()`]: Self::consume
-    #[expect(dead_code, reason = "unused for now")]
     #[must_use]
     pub(crate) unsafe fn consume(data: *mut c_void) -> Self {
         // SAFETY: We require the same safety guarantees from our callers.
