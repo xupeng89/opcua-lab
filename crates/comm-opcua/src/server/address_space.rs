@@ -37,7 +37,7 @@ use std::{
 use super::builder::build_server;
 use super::diagnostics::{DiagnosticsNodes, add_diagnostic_node, write_u64};
 use super::history::{self, HistorySlot, current_store};
-use super::values::point_ua_data_type;
+use super::values::{member_structure_default, migrate_structure_value, point_ua_data_type};
 use crate::data_source::StructureSpec;
 
 /// 配置内枚举的注册索引：id -> (namespace 索引, DataType 节点, 自定义 UA_DataType)。
@@ -2959,6 +2959,278 @@ pub(crate) fn update_point_metadata(
     Ok(())
 }
 
+/// 结构字段变化后刷新仍引用该结构类型的已有点位数据源，使其按新布局编码读取。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn refresh_structure_point_data_sources(
+    server: &Server,
+    layout: &NodeLayout,
+    points_before: &PointsConfig,
+    points_after: &PointsConfig,
+    point_store: &PointStore,
+    write_stats: &Arc<WriteStats>,
+    write_back: Option<&comm_core::WriteBackQueue>,
+    history: &HistorySlot,
+    changed_structs: &HashSet<String>,
+) -> Result<()> {
+    for point in &points_after.points {
+        if point.data_type != PointDataType::Structure {
+            continue;
+        }
+        let Some(before) = points_before.points.iter().find(|old| old.id == point.id) else {
+            continue;
+        };
+        if before.data_type != PointDataType::Structure || before.struct_type != point.struct_type {
+            continue;
+        }
+        let Some(struct_type) = point.struct_type.as_deref() else {
+            continue;
+        };
+        if !changed_structs.contains(struct_type) {
+            continue;
+        }
+        if !point_node_registered(layout, points_before, before) {
+            continue;
+        }
+        let Some(ns) = resolve_node_namespace(
+            point.namespace.as_deref(),
+            &layout.primary,
+            &layout.namespace_uris,
+            &layout.ns_list,
+        ) else {
+            continue;
+        };
+        update_point_data_type_reference(
+            server,
+            layout,
+            point,
+            ns,
+            point_store,
+            write_stats,
+            write_back,
+            history,
+        )
+        .with_context(|| format!("刷新结构点位 {} 的数据源失败", point.id))?;
+    }
+    Ok(())
+}
+
+/// 浏览节点下全部聚合子节点，按 BrowseName 建索引（类型成员同步/刷新共用）。
+fn aggregate_children_by_name(
+    server: &Server,
+    parent_node_id: &ua::NodeId,
+) -> Result<HashMap<String, ua::NodeId>> {
+    let (references, _) = server
+        .browse(
+            64,
+            &ua::BrowseDescription::default()
+                .with_node_id(parent_node_id)
+                .with_reference_type_id(&ua::NodeId::ns0(UA_NS0ID_AGGREGATES))
+                .with_include_subtypes(true),
+        )
+        .context("浏览聚合子节点失败")?;
+    let mut children = HashMap::new();
+    for reference in references {
+        if let Some(name) = reference.browse_name().name().as_str() {
+            children
+                .entry(name.to_owned())
+                .or_insert_with(|| reference.node_id().node_id().clone());
+        }
+    }
+    Ok(children)
+}
+
+/// 结构字段变化后迁移已存在的类型成员声明与实例成员节点保存的值：旧布局字段保留，新字段按
+/// 成员新初始值补齐，并按新版自定义 `UA_DataType` 重写 Variant；已使用新类型的节点（新注册
+/// 或因成员配置变化重建的节点）自动跳过。
+fn refresh_structure_members_on_node(
+    server: &Server,
+    owner_node_id: &ua::NodeId,
+    owner_label: &str,
+    members: &[comm_config::TypeMemberConfig],
+    points_before: &PointsConfig,
+    points_after: &PointsConfig,
+    old_struct_specs: &HashMap<String, StructureSpec>,
+    new_struct_specs: &HashMap<String, StructureSpec>,
+) -> Result<()> {
+    let structured_members: Vec<&comm_config::TypeMemberConfig> = members
+        .iter()
+        .filter(|member| {
+            member.data_type == PointDataType::Structure
+                && member
+                    .struct_type
+                    .as_deref()
+                    .is_some_and(|id| old_struct_specs.contains_key(id))
+        })
+        .collect();
+    if structured_members.is_empty() {
+        return Ok(());
+    }
+    let children = aggregate_children_by_name(server, owner_node_id)
+        .with_context(|| format!("浏览 {owner_label} 的成员节点失败"))?;
+    for member in structured_members {
+        let Some(struct_id) = member.struct_type.as_deref() else {
+            continue;
+        };
+        let Some(old_spec) = old_struct_specs.get(struct_id) else {
+            continue;
+        };
+        let Some(new_spec) = new_struct_specs.get(struct_id) else {
+            continue;
+        };
+        let Some(child_node_id) = children.get(&member.browse_name) else {
+            continue;
+        };
+        let Ok(variant) = server.read_value(child_node_id) else {
+            // 未配置 initial_value 的成员节点没有值，保持无值状态。
+            continue;
+        };
+        if new_spec
+            .data_type
+            .read_structure(&variant, &new_spec.kinds)
+            .is_some()
+        {
+            continue;
+        }
+        let Some(old_scalars) = old_spec.data_type.read_structure(&variant, &old_spec.kinds) else {
+            continue;
+        };
+        let Some(old_value) = old_spec.value_from_scalars(&old_scalars) else {
+            continue;
+        };
+        let old_config = points_before
+            .struct_types
+            .iter()
+            .find(|item| item.id == struct_id)
+            .with_context(|| format!("找不到结构类型 {struct_id} 的旧定义"))?;
+        let new_config = points_after
+            .struct_types
+            .iter()
+            .find(|item| item.id == struct_id)
+            .with_context(|| format!("找不到结构类型 {struct_id} 的新定义"))?;
+        let default =
+            member_structure_default(member, &points_after.enums, &points_after.struct_types)?
+                .with_context(|| format!("结构成员 {} 缺少默认结构值", member.browse_name))?;
+        let migrated =
+            migrate_structure_value(&old_config.fields, &new_config.fields, &old_value, &default);
+        let scalars = new_spec.scalars_from_value(&migrated).with_context(|| {
+            format!(
+                "结构成员 {} 迁移后的值无法按新结构类型 {struct_id} 编码",
+                member.browse_name
+            )
+        })?;
+        let new_variant = new_spec
+            .data_type
+            .structure_variant(&new_spec.kinds, &scalars)
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "结构成员 {} 迁移后的值无法构造结构 Variant",
+                    member.browse_name
+                )
+            })?;
+        server
+            .write_value(child_node_id, &new_variant)
+            .with_context(|| {
+                format!(
+                    "更新 {owner_label} 成员 {} 的结构值失败",
+                    member.browse_name
+                )
+            })?;
+    }
+    Ok(())
+}
+
+/// 结构字段变化后刷新全部已有类型成员声明（ObjectType/VariableType）与实例成员（对象/点位）
+/// 节点中保存的结构值。
+pub(crate) fn refresh_structure_member_values(
+    server: &Server,
+    layout: &NodeLayout,
+    points_before: &PointsConfig,
+    points_after: &PointsConfig,
+    old_struct_specs: &HashMap<String, StructureSpec>,
+) -> Result<()> {
+    let mut new_struct_specs = HashMap::with_capacity(old_struct_specs.len());
+    for struct_id in old_struct_specs.keys() {
+        if let Some((_, _, spec)) = layout.struct_types.get(struct_id) {
+            new_struct_specs.insert(struct_id.clone(), spec.clone());
+        }
+    }
+    for object_type in &points_after.object_types {
+        let Some((_, node_id)) = layout.object_types.get(&object_type.id) else {
+            continue;
+        };
+        refresh_structure_members_on_node(
+            server,
+            node_id,
+            &format!("ObjectType {}", object_type.id),
+            &object_type.members,
+            points_before,
+            points_after,
+            old_struct_specs,
+            &new_struct_specs,
+        )?;
+    }
+    for variable_type in &points_after.variable_types {
+        let Some((_, node_id)) = layout.variable_types.get(&variable_type.id) else {
+            continue;
+        };
+        refresh_structure_members_on_node(
+            server,
+            node_id,
+            &format!("VariableType {}", variable_type.id),
+            &variable_type.members,
+            points_before,
+            points_after,
+            old_struct_specs,
+            &new_struct_specs,
+        )?;
+    }
+    for object in &points_after.objects {
+        let Some((_, node_id)) = layout.objects.get(&object.id) else {
+            continue;
+        };
+        let members = collect_object_type_members(points_after, object.type_definition.as_deref());
+        refresh_structure_members_on_node(
+            server,
+            node_id,
+            &format!("Object {}", object.id),
+            &members,
+            points_before,
+            points_after,
+            old_struct_specs,
+            &new_struct_specs,
+        )?;
+    }
+    for point in &points_after.points {
+        if !point_node_registered(layout, points_after, point) {
+            continue;
+        }
+        let members = collect_variable_type_members(points_after, point.type_definition.as_deref());
+        if members.is_empty() {
+            continue;
+        }
+        let Some(ns) = resolve_node_namespace(
+            point.namespace.as_deref(),
+            &layout.primary,
+            &layout.namespace_uris,
+            &layout.ns_list,
+        ) else {
+            continue;
+        };
+        let node_id = ua::NodeId::string(ns, &point.id);
+        refresh_structure_members_on_node(
+            server,
+            &node_id,
+            &format!("Point {}", point.id),
+            &members,
+            points_before,
+            points_after,
+            old_struct_specs,
+            &new_struct_specs,
+        )?;
+    }
+    Ok(())
+}
+
 /// 解析 View 引用的目标节点（对象或点位）；未注册/被跳过时返回 None。
 fn view_target_node(
     layout: &NodeLayout,
@@ -3348,6 +3620,45 @@ fn add_struct_data_type_node(
     Ok((node_id, encoding_node_id))
 }
 
+/// 按结构类型配置构造 StructureDescription 与运行时布局信息（字段顺序与标量类型）。
+fn struct_type_description(
+    ns: u16,
+    struct_type_id: &str,
+    node_id: &ua::NodeId,
+    encoding_node_id: &ua::NodeId,
+    struct_type: &StructTypeConfig,
+    enum_nodes: &EnumNodeIndex,
+) -> Result<(
+    ua::StructureDescription,
+    Vec<String>,
+    Vec<open62541::StructureScalarKind>,
+)> {
+    let mut field_nodes = Vec::with_capacity(struct_type.fields.len());
+    let mut names = Vec::with_capacity(struct_type.fields.len());
+    let mut kinds = Vec::with_capacity(struct_type.fields.len());
+    for field in &struct_type.fields {
+        let (kind, data_type_node) = struct_field_ua_type(ns, struct_type_id, field, enum_nodes)?;
+        let description = field.description.as_deref().unwrap_or(&field.name);
+        field_nodes.push(
+            ua::StructureField::new(&field.name, &data_type_node, description)
+                .with_context(|| format!("构造结构字段 {} 失败", field.name))?,
+        );
+        names.push(field.name.clone());
+        kinds.push(kind);
+    }
+    let definition = ua::StructureDefinition::new(
+        ua::Array::from_slice(&field_nodes),
+        encoding_node_id.clone(),
+        ua::NodeId::ns0(UA_NS0ID_STRUCTURE),
+    );
+    let description = ua::StructureDescription::new_structure(
+        node_id.clone(),
+        ua::QualifiedName::new(ns, struct_type.browse_name()),
+        definition,
+    );
+    Ok((description, names, kinds))
+}
+
 /// 在线注册 Structure DataType 节点、默认二进制编码与自定义 UA_DataType。
 pub(crate) fn register_struct_node(
     server: &Server,
@@ -3365,30 +3676,14 @@ pub(crate) fn register_struct_node(
     let super_type = struct_super_node(struct_type)?;
     let (node_id, encoding_node_id) =
         add_struct_data_type_node(server, ns, super_type, struct_type)?;
-    let mut field_nodes = Vec::with_capacity(struct_type.fields.len());
-    let mut names = Vec::with_capacity(struct_type.fields.len());
-    let mut kinds = Vec::with_capacity(struct_type.fields.len());
-    for field in &struct_type.fields {
-        let (kind, data_type_node) =
-            struct_field_ua_type(ns, &struct_type.id, field, &layout.enum_nodes)?;
-        let description = field.description.as_deref().unwrap_or(&field.name);
-        field_nodes.push(
-            ua::StructureField::new(&field.name, &data_type_node, description)
-                .with_context(|| format!("构造结构字段 {} 失败", field.name))?,
-        );
-        names.push(field.name.clone());
-        kinds.push(kind);
-    }
-    let definition = ua::StructureDefinition::new(
-        ua::Array::from_slice(&field_nodes),
-        encoding_node_id,
-        ua::NodeId::ns0(UA_NS0ID_STRUCTURE),
-    );
-    let description = ua::StructureDescription::new_structure(
-        node_id.clone(),
-        ua::QualifiedName::new(ns, struct_type.browse_name()),
-        definition,
-    );
+    let (description, names, kinds) = struct_type_description(
+        ns,
+        &struct_type.id,
+        &node_id,
+        &encoding_node_id,
+        struct_type,
+        &layout.enum_nodes,
+    )?;
     server
         .add_data_type_from_description(&ua::ExtensionObject::new(&description))
         .with_context(|| format!("注册结构类型 {} 的自定义类型失败", struct_type.id))?;
@@ -3409,8 +3704,9 @@ pub(crate) fn register_struct_node(
     Ok(())
 }
 
-/// 在线更新结构类型：BrowseName 或 super_type 变化时按同 NodeId 重建节点本体与编码节点
-/// （字段未变，自定义 UA_DataType 保持注册）；其余元数据直接写属性。
+/// 在线更新结构类型：字段变化时注册前置的新版自定义 UA_DataType（旧版本保留以保护已有
+/// Variant/订阅缓存），并更新布局索引；BrowseName 或 super_type 变化时按同 NodeId 重建节点
+/// 本体与编码节点；其余元数据直接写属性。
 pub(crate) fn update_struct_node(
     server: &Server,
     layout: &mut NodeLayout,
@@ -3422,6 +3718,34 @@ pub(crate) fn update_struct_node(
     };
     let browse_changed = before.browse_name() != after.browse_name();
     let super_changed = struct_super_node(before)? != struct_super_node(after)?;
+    let fields_changed = before.fields != after.fields;
+    if fields_changed {
+        let encoding_node_id =
+            ua::NodeId::string(ns, &format!("{}__Encoding_DefaultBinary", after.id));
+        let (description, names, kinds) = struct_type_description(
+            ns,
+            &after.id,
+            &node_id,
+            &encoding_node_id,
+            after,
+            &layout.enum_nodes,
+        )?;
+        let custom_type = server
+            .add_data_type_version(&ua::ExtensionObject::new(&description))
+            .with_context(|| format!("更新结构类型 {} 的自定义类型失败", after.id))?;
+        layout.struct_types.insert(
+            after.id.clone(),
+            (
+                ns,
+                node_id.clone(),
+                StructureSpec {
+                    data_type: custom_type,
+                    names,
+                    kinds,
+                },
+            ),
+        );
+    }
     if browse_changed || super_changed {
         let detached = detach_type_node_refs(server, &node_id)?;
         let encoding_node_id =

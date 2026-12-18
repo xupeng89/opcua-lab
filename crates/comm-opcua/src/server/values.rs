@@ -3,7 +3,10 @@
 //! 不依赖 Server 实例与回调，可独立测试。
 
 use anyhow::{Context, Result};
-use comm_config::{EnumConfig, PointConfig, PointDataType, StructTypeConfig, TypeMemberConfig};
+use comm_config::{
+    EnumConfig, PointConfig, PointDataType, StructTypeConfig, StructTypeFieldConfig,
+    TypeMemberConfig,
+};
 use comm_core::{PointValue, StructureField, StructureFieldValue, StructureValue};
 use open62541::ua;
 use open62541_sys::{
@@ -293,6 +296,103 @@ pub(crate) fn member_initial_value(
     Ok(Some(result))
 }
 
+/// 单个结构字段的零值（未配置初始值且无法从旧值保留时使用）。
+fn zero_structure_field_value(field: &StructTypeFieldConfig) -> StructureFieldValue {
+    match field.data_type {
+        PointDataType::Boolean => StructureFieldValue::Boolean(false),
+        PointDataType::Int32 | PointDataType::Enum => StructureFieldValue::Int32(0),
+        PointDataType::Int64 => StructureFieldValue::Int64(0),
+        PointDataType::Double => StructureFieldValue::Double(0.0),
+        PointDataType::String => StructureFieldValue::String(String::new()),
+        _ => StructureFieldValue::String(String::new()),
+    }
+}
+
+fn field_value_matches(field: &StructTypeFieldConfig, value: &StructureFieldValue) -> bool {
+    match (field.data_type, value) {
+        (PointDataType::Boolean, StructureFieldValue::Boolean(_))
+        | (PointDataType::Int32 | PointDataType::Enum, StructureFieldValue::Int32(_))
+        | (PointDataType::Int64, StructureFieldValue::Int64(_))
+        | (PointDataType::Double, StructureFieldValue::Double(_))
+        | (PointDataType::String, StructureFieldValue::String(_)) => true,
+        _ => false,
+    }
+}
+
+fn fields_are_compatible(old: &StructTypeFieldConfig, next: &StructTypeFieldConfig) -> bool {
+    old.data_type == next.data_type
+        && (old.data_type != PointDataType::Enum || old.enum_type == next.enum_type)
+}
+
+/// 把旧结构布局下的结构值迁移到新布局：同名字段类型一致时保留当前值，新增或类型变化的
+/// 字段优先采用新初始值中同名字段，缺省回退字段零值；已删除字段丢弃，顺序按新定义。
+pub(crate) fn migrate_structure_value(
+    old_fields: &[StructTypeFieldConfig],
+    new_fields: &[StructTypeFieldConfig],
+    old_value: &StructureValue,
+    new_default: &StructureValue,
+) -> StructureValue {
+    let fields = new_fields
+        .iter()
+        .map(|field| {
+            let retained = old_fields
+                .iter()
+                .find(|old| old.name == field.name && fields_are_compatible(old, field))
+                .and_then(|_| old_value.field(&field.name))
+                .filter(|value| field_value_matches(field, value))
+                .cloned();
+            let value = retained
+                .or_else(|| {
+                    new_default
+                        .field(&field.name)
+                        .filter(|value| field_value_matches(field, value))
+                        .cloned()
+                })
+                .unwrap_or_else(|| zero_structure_field_value(field));
+            StructureField {
+                name: field.name.clone(),
+                value,
+            }
+        })
+        .collect();
+    StructureValue { fields }
+}
+
+/// 结构成员在当前配置下的默认结构值：有 initial_value 按新定义解析，否则各字段取零值。
+pub(crate) fn member_structure_default(
+    member: &TypeMemberConfig,
+    enums: &[EnumConfig],
+    struct_types: &[StructTypeConfig],
+) -> Result<Option<StructureValue>> {
+    if member.data_type != PointDataType::Structure {
+        return Ok(None);
+    }
+    let struct_name = member
+        .struct_type
+        .as_deref()
+        .with_context(|| format!("结构成员 {} 缺少 struct_type", member.browse_name))?;
+    let struct_type = struct_types
+        .iter()
+        .find(|item| item.id == struct_name)
+        .with_context(|| format!("找不到结构类型 {struct_name}"))?;
+    let value = match member.initial_value.as_ref() {
+        Some(raw) => structure_value_from_toml(raw, struct_type, |enum_name| {
+            enums.iter().find(|item| item.id == enum_name)
+        })?,
+        None => StructureValue {
+            fields: struct_type
+                .fields
+                .iter()
+                .map(|field| StructureField {
+                    name: field.name.clone(),
+                    value: zero_structure_field_value(field),
+                })
+                .collect(),
+        },
+    };
+    Ok(Some(value))
+}
+
 pub(crate) fn point_ua_data_type(data_type: PointDataType) -> ua::NodeId {
     let id = match data_type {
         PointDataType::Boolean => UA_NS0ID_BOOLEAN,
@@ -378,6 +478,113 @@ display_name = "P"
         assert_eq!(PointDataType::DoubleArray.value_rank(), Some(1));
         assert_eq!(PointDataType::Int32Array.value_rank(), Some(1));
         assert_eq!(PointDataType::Struct.value_rank(), None);
+    }
+
+    fn struct_field(
+        name: &str,
+        data_type: PointDataType,
+        enum_type: Option<&str>,
+    ) -> StructTypeFieldConfig {
+        StructTypeFieldConfig {
+            name: name.to_owned(),
+            description: None,
+            data_type,
+            enum_type: enum_type.map(str::to_owned),
+        }
+    }
+
+    fn structure(fields: &[(&str, StructureFieldValue)]) -> StructureValue {
+        StructureValue {
+            fields: fields
+                .iter()
+                .map(|(name, value)| StructureField {
+                    name: (*name).to_owned(),
+                    value: value.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn structure_value_migration_reorders_preserves_and_defaults() {
+        let old_fields = vec![
+            struct_field("Kp", PointDataType::Double, None),
+            struct_field("Mode", PointDataType::Enum, Some("Mode")),
+            struct_field("Count", PointDataType::Int32, None),
+            struct_field("Label", PointDataType::String, None),
+        ];
+        let new_fields = vec![
+            struct_field("Mode", PointDataType::Enum, Some("Mode")),
+            struct_field("Kp", PointDataType::Double, None),
+            struct_field("Gain", PointDataType::Double, None),
+            struct_field("Count", PointDataType::Int64, None),
+        ];
+        let old_value = structure(&[
+            ("Kp", StructureFieldValue::Double(5.5)),
+            ("Mode", StructureFieldValue::Int32(1)),
+            ("Count", StructureFieldValue::Int32(7)),
+            ("Label", StructureFieldValue::String("live".to_owned())),
+        ]);
+        let new_default = structure(&[
+            ("Mode", StructureFieldValue::Int32(0)),
+            ("Kp", StructureFieldValue::Double(2.0)),
+            ("Gain", StructureFieldValue::Double(1.25)),
+            ("Count", StructureFieldValue::Int64(3)),
+        ]);
+        let migrated = migrate_structure_value(&old_fields, &new_fields, &old_value, &new_default);
+        assert_eq!(
+            migrated.fields,
+            vec![
+                StructureField {
+                    name: "Mode".to_owned(),
+                    value: StructureFieldValue::Int32(1),
+                },
+                StructureField {
+                    name: "Kp".to_owned(),
+                    value: StructureFieldValue::Double(5.5),
+                },
+                StructureField {
+                    name: "Gain".to_owned(),
+                    value: StructureFieldValue::Double(1.25),
+                },
+                StructureField {
+                    name: "Count".to_owned(),
+                    value: StructureFieldValue::Int64(3),
+                },
+            ]
+        );
+
+        // 缺省新初始值时，新增/类型变化字段回退对应类型零值。
+        let partial_default = structure(&[]);
+        let migrated = migrate_structure_value(
+            &new_fields[..1],
+            &new_fields,
+            &structure(&[]),
+            &partial_default,
+        );
+        assert_eq!(
+            migrated
+                .fields
+                .iter()
+                .map(|field| field.value.clone())
+                .collect::<Vec<_>>(),
+            vec![
+                StructureFieldValue::Int32(0),
+                StructureFieldValue::Double(0.0),
+                StructureFieldValue::Double(0.0),
+                StructureFieldValue::Int64(0),
+            ]
+        );
+    }
+
+    #[test]
+    fn structure_value_migration_resets_changed_enum_type() {
+        let old_fields = vec![struct_field("Mode", PointDataType::Enum, Some("OldMode"))];
+        let new_fields = vec![struct_field("Mode", PointDataType::Enum, Some("NewMode"))];
+        let old_value = structure(&[("Mode", StructureFieldValue::Int32(5))]);
+        let new_default = structure(&[("Mode", StructureFieldValue::Int32(1))]);
+        let migrated = migrate_structure_value(&old_fields, &new_fields, &old_value, &new_default);
+        assert_eq!(migrated.fields[0].value, StructureFieldValue::Int32(1));
     }
 
     #[test]

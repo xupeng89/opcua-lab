@@ -23,7 +23,8 @@ use open62541_sys::{
     UA_Server_deleteNode, UA_Server_deleteReference, UA_Server_getConfig,
     UA_NodeId_clear, UA_NodeId_copy, UA_Server_getNamespaceByIndex, UA_Server_getNamespaceByName,
     UA_Server_getNodeContext, UA_Server_getStatistics,
-    UA_Server_read, UA_Server_readObjectProperty, UA_Server_run_iterate, UA_Server_run_shutdown,
+    UA_Server_read, UA_Server_readObjectProperty, UA_Server_readValue, UA_Server_run_iterate,
+    UA_Server_run_shutdown,
     UA_Server_setNodeContext, UA_Server_setVariableNode_callbackValueSource,
     UA_Server_writeAccessLevel,
     UA_Server_writeDataType,
@@ -361,6 +362,7 @@ impl ServerBuilder {
         let server = Arc::new(SharedServer {
             server: ua::Server::new_with_config(config),
             global_node_lifecycle,
+            custom_data_types: Mutex::new(Vec::new()),
         });
         let state = Arc::new(RunnerState::new());
 
@@ -474,6 +476,35 @@ impl ServerConfigGuard<'_> {
     }
 }
 
+/// 自管理自定义 `UA_DataType` 的稳定堆内存：数组节点挂在 `config.customDataTypes` 链表上，
+/// `UA_DataType` 指针在 Server 生命周期内保持不变（旧版本也保留），因此已有 Variant、订阅缓存
+/// 与指针引用不会因结构布局更新而悬空；Server 删除后再统一清理。
+struct CustomDataTypeAllocation {
+    array: Box<open62541_sys::UA_DataTypeArray>,
+    data_type: Box<open62541_sys::UA_DataType>,
+}
+
+// SAFETY: 分配由 Server 独占并通过递归服务器锁访问；裸指针只指向本结构自身的 Box，
+// 在 Server 删除前保持稳定。结构本身只在持有锁或销毁阶段整体移动/清理。
+unsafe impl Send for CustomDataTypeAllocation {}
+unsafe impl Sync for CustomDataTypeAllocation {}
+
+impl std::fmt::Debug for CustomDataTypeAllocation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CustomDataTypeAllocation")
+            .field("types", &(self.array.types as usize))
+            .finish()
+    }
+}
+
+impl Drop for CustomDataTypeAllocation {
+    fn drop(&mut self) {
+        unsafe {
+            open62541_sys::UA_DataType_clear(&mut *self.data_type);
+        }
+    }
+}
+
 /// Owns the [`ua::Server`] together with the heap-allocated node lifecycle callbacks that its
 /// configuration borrows through a raw pointer.
 ///
@@ -495,6 +526,9 @@ struct SharedServer {
     /// exists solely to keep the callbacks alive for the configuration's raw pointer.
     #[expect(dead_code, reason = "kept alive for `config.nodeLifecycle` to borrow")]
     global_node_lifecycle: Box<UA_GlobalNodeLifecycle>,
+
+    /// 注册过的全部自定义 `UA_DataType`（含被新版本遮蔽的旧版本），保持地址稳定直到 Server 删除。
+    custom_data_types: Mutex<Vec<CustomDataTypeAllocation>>,
 }
 
 impl Deref for SharedServer {
@@ -1575,23 +1609,110 @@ impl Server {
 
     /// Registers a custom DataType description (enum / structure) with the server.
     ///
-    /// This makes the type known for value type checks and decoding, and exposes
-    /// the `DataTypeDefinition` attribute for clients. A description can only be
-    /// added once during the server lifetime.
+    /// Custom types are stored in our own `UA_DataTypeArray` chain prepended to
+    /// `config.customDataTypes`, so their addresses stay stable for the server lifetime and
+    /// updated versions can shadow older definitions without invalidating live pointers.
     ///
     /// # Errors
     ///
     /// This fails when the description is invalid or the type ID already exists.
     pub fn add_data_type_from_description(&self, description: &ua::ExtensionObject) -> Result<()> {
-        let status_code = ua::StatusCode::new(unsafe {
-            // SAFETY: `description` is a valid ExtensionObject; the server copies
-            // the contained description.
-            open62541_sys::UA_Server_addDataTypeFromDescription(
-                self.as_mut_ptr(),
+        let mut data_type = self.allocate_data_type_from_description(description)?;
+        // SAFETY: 持锁期间查找重复类型；我们的自管理链表同样被 open62541 纳入查找范围。
+        unsafe {
+            lockServer(self.as_mut_ptr());
+            let _guard = RawServerLock(self.as_mut_ptr());
+            if !open62541_sys::UA_Server_findDataType(self.as_mut_ptr(), &data_type.typeId)
+                .is_null()
+            {
+                open62541_sys::UA_DataType_clear(&mut data_type);
+                return Err(Error::new(ua::StatusCode::new(
+                    open62541_sys::UA_STATUSCODE_BADNODEIDEXISTS,
+                )));
+            }
+            self.push_custom_data_type(data_type).map(|_| ())
+        }
+    }
+
+    /// Registers a new version of an already registered custom DataType description ahead of
+    /// older definitions with the same type ID.
+    ///
+    /// The previous `UA_DataType` remains allocated and unchanged so existing variants,
+    /// monitored-item caches and `StructureSpec`s keep their old layout valid. New lookups
+    /// return the new definition. Callers are responsible for migrating runtime values to
+    /// the returned type handle when the binary layout changed.
+    ///
+    /// # Errors
+    ///
+    /// This fails when the description is invalid or its type ID is not yet registered.
+    pub fn add_data_type_version(
+        &self,
+        description: &ua::ExtensionObject,
+    ) -> Result<CustomDataType> {
+        let mut data_type = self.allocate_data_type_from_description(description)?;
+        // SAFETY: 持锁期间确认旧版本存在后把新版本前插到查找链头部。
+        unsafe {
+            lockServer(self.as_mut_ptr());
+            let _guard = RawServerLock(self.as_mut_ptr());
+            if open62541_sys::UA_Server_findDataType(self.as_mut_ptr(), &data_type.typeId)
+                .is_null()
+            {
+                open62541_sys::UA_DataType_clear(&mut data_type);
+                return Err(Error::internal(
+                    "cannot version unregistered custom DataType",
+                ));
+            }
+            self.push_custom_data_type(data_type)
+        }
+    }
+
+    /// Calls `UA_DataType_fromDescription` against the current custom type chain.
+    fn allocate_data_type_from_description(
+        &self,
+        description: &ua::ExtensionObject,
+    ) -> Result<open62541_sys::UA_DataType> {
+        let mut data_type = std::mem::MaybeUninit::<open62541_sys::UA_DataType>::uninit();
+        // SAFETY: 生成的 UA_DataType 拥有独立堆分配；调用方随后接管所有权。
+        unsafe {
+            lockServer(self.as_mut_ptr());
+            let _guard = RawServerLock(self.as_mut_ptr());
+            let custom_types = open62541_sys::UA_Server_getDataTypes(self.as_mut_ptr());
+            let status = open62541_sys::UA_DataType_fromDescription(
+                data_type.as_mut_ptr(),
                 description.as_ptr(),
-            )
+                custom_types,
+            );
+            Error::verify_good(&ua::StatusCode::new(status))?;
+            Ok(data_type.assume_init())
+        }
+    }
+
+    /// Prepends a constructed `UA_DataType` to the live server configuration chain.
+    ///
+    /// # Safety
+    ///
+    /// Caller must hold the recursive server lock.
+    unsafe fn push_custom_data_type(
+        &self,
+        data_type: open62541_sys::UA_DataType,
+    ) -> Result<CustomDataType> {
+        let mut data_type = Box::new(data_type);
+        let data_type_ptr: *mut open62541_sys::UA_DataType = &raw mut *data_type;
+        let config = unsafe { &mut *open62541_sys::UA_Server_getConfig(self.as_mut_ptr()) };
+        let previous_head = config.customDataTypes;
+        let mut array = Box::new(open62541_sys::UA_DataTypeArray {
+            next: previous_head,
+            typesSize: 1,
+            types: data_type_ptr,
+            cleanup: false,
         });
-        Error::verify_good(&status_code)
+        let array_ptr: *mut open62541_sys::UA_DataTypeArray = &raw mut *array;
+        config.customDataTypes = array_ptr;
+        self.server
+            .custom_data_types
+            .lock()
+            .push(CustomDataTypeAllocation { array, data_type });
+        Ok(CustomDataType(data_type_ptr.cast_const()))
     }
 
     /// Replaces an already registered custom DataType in place with a new description.
@@ -1655,6 +1776,24 @@ impl Server {
             ptr::write(old, new_type.assume_init());
             Ok(())
         }
+    }
+
+    /// Reads the Value attribute of a variable node as a cloned Variant.
+    ///
+    /// # Errors
+    ///
+    /// This fails when the node does not exist or the attribute cannot be read.
+    pub fn read_value(&self, node_id: &ua::NodeId) -> Result<ua::Variant> {
+        let mut value = ua::Variant::init();
+        let status_code = ua::StatusCode::new(unsafe {
+            UA_Server_readValue(
+                self.as_mut_ptr(),
+                ua::NodeId::to_raw_copy(node_id),
+                value.as_mut_ptr(),
+            )
+        });
+        Error::verify_good(&status_code)?;
+        Ok(value)
     }
 
     /// Looks up a custom DataType registered with the server (for example an

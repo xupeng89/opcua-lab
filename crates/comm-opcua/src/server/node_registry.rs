@@ -9,7 +9,7 @@ use comm_config::{PointAccess, PointConfig, PointDataType, PointsConfig, Variabl
 use comm_core::{PointError, PointMetadata, PointStore, PointValue};
 use open62541::ua;
 
-use super::values::{point_initial_value, write_limits};
+use super::values::{migrate_structure_value, point_initial_value, write_limits};
 
 /// 支持在线迁移当前值的数据类型范围：标量数值（Int32/Int64/Double）与枚举底层 Int32。
 pub(crate) fn point_data_type_change_supported(old: PointDataType, next: PointDataType) -> bool {
@@ -285,6 +285,53 @@ fn convert_point_value(
     }
 }
 
+/// 把结构点位的当前值从旧结构布局迁移到新结构布局，新字段优先取新配置的初始值；
+/// 结构类型引用未变化且字段定义也未变化时返回 `None`。
+fn convert_structure_point_value(
+    old: &PointConfig,
+    next: &PointConfig,
+    current: &PointsConfig,
+    points: &PointsConfig,
+    value: &PointValue,
+) -> Result<Option<PointValue>> {
+    let PointValue::Structure(structure) = value else {
+        anyhow::bail!("点位 {} 当前值不是结构体", next.id);
+    };
+    let old_struct_id = old
+        .struct_type
+        .as_deref()
+        .with_context(|| format!("结构点位 {} 缺少 struct_type", old.id))?;
+    let new_struct_id = next
+        .struct_type
+        .as_deref()
+        .with_context(|| format!("结构点位 {} 缺少 struct_type", next.id))?;
+    let old_struct = current
+        .struct_types
+        .iter()
+        .find(|item| item.id == old_struct_id)
+        .with_context(|| format!("找不到旧结构类型 {old_struct_id}"))?;
+    let new_struct = points
+        .struct_types
+        .iter()
+        .find(|item| item.id == new_struct_id)
+        .with_context(|| format!("找不到新结构类型 {new_struct_id}"))?;
+    if old_struct_id == new_struct_id && old_struct.fields == new_struct.fields {
+        return Ok(None);
+    }
+    let default = point_initial_value(next, &points.enums, &points.struct_types)
+        .with_context(|| format!("点位 {} 新初始值错误", next.id))?;
+    let PointValue::Structure(default_value) = default else {
+        anyhow::bail!("点位 {} 初始值不是结构体", next.id);
+    };
+    let migrated = migrate_structure_value(
+        &old_struct.fields,
+        &new_struct.fields,
+        structure,
+        &default_value,
+    );
+    Ok(Some(PointValue::Structure(migrated)))
+}
+
 /// 在应用配置前迁移可增量点位的当前值表示，返回用于失败回滚的旧值列表。
 pub(crate) fn convert_point_store_data_types(
     current: &PointsConfig,
@@ -296,27 +343,45 @@ pub(crate) fn convert_point_store_data_types(
         let Some(old) = current.points.iter().find(|old| old.id == point.id) else {
             continue;
         };
-        if old.data_type == point.data_type {
+        let converted = if old.data_type != point.data_type {
+            if !point_data_type_change_supported(old.data_type, point.data_type) {
+                anyhow::bail!(
+                    "点位 {} 数据类型变化（{:?} -> {:?}）需要重启进程",
+                    point.id,
+                    old.data_type,
+                    point.data_type
+                );
+            }
+            let state = store
+                .get(&point.id)
+                .with_context(|| format!("读取点位 {} 当前值失败", point.id))?;
+            Some(
+                convert_point_value(old.data_type, point.data_type, &state.value).with_context(
+                    || {
+                        format!(
+                            "点位 {} 当前值 {:?} 无法从 {:?} 迁移到 {:?}，需整代重建",
+                            point.id, state.value, old.data_type, point.data_type
+                        )
+                    },
+                )?,
+            )
+        } else if old.data_type == PointDataType::Structure
+            && point.data_type == PointDataType::Structure
+        {
+            let state = store
+                .get(&point.id)
+                .with_context(|| format!("读取点位 {} 当前值失败", point.id))?;
+            convert_structure_point_value(old, point, current, next, &state.value)
+                .with_context(|| format!("点位 {} 结构值无法迁移到新结构布局", point.id))?
+        } else {
+            None
+        };
+        let Some(converted) = converted else {
             continue;
-        }
-        if !point_data_type_change_supported(old.data_type, point.data_type) {
-            anyhow::bail!(
-                "点位 {} 数据类型变化（{:?} -> {:?}）需要重启进程",
-                point.id,
-                old.data_type,
-                point.data_type
-            );
-        }
+        };
         let state = store
             .get(&point.id)
             .with_context(|| format!("读取点位 {} 当前值失败", point.id))?;
-        let converted = convert_point_value(old.data_type, point.data_type, &state.value)
-            .with_context(|| {
-                format!(
-                    "点位 {} 当前值 {:?} 无法从 {:?} 迁移到 {:?}，需整代重建",
-                    point.id, state.value, old.data_type, point.data_type
-                )
-            })?;
         if converted != state.value {
             plan.push((point.id.clone(), state.value, converted));
         }

@@ -5,9 +5,10 @@ mod common;
 
 use anyhow::{Context, Result};
 use comm_opcua::client::{
-    EventOptions, EventSession, MAX_BROWSE_DEPTH, SubscriptionOptions, SubscriptionSession,
-    browse_tree, read_data_type, read_enum_values, read_point_metadata, read_raw_history,
-    read_typed_value, read_typed_value_with_schema, resolve_namespace, write_typed_value,
+    EventOptions, EventSession, MAX_BROWSE_DEPTH, StructFieldKind, StructSchema,
+    SubscriptionOptions, SubscriptionSession, browse_tree, read_data_type, read_enum_values,
+    read_point_metadata, read_raw_history, read_typed_value, read_typed_value_with_schema,
+    resolve_namespace, write_typed_value,
 };
 use common::{TempConfig, free_port, wait_connectable};
 use open62541::ua;
@@ -3914,6 +3915,388 @@ access = "read_write"
     Ok(())
 }
 
+/// 结构类型字段重排与增删：增量前置新版自定义 UA_DataType，迁移结构点位当前值、数据源与
+/// 类型成员声明/实例成员值，已有订阅继续收到更新。
+#[tokio::test]
+async fn struct_field_changes_hot_reload_incrementally() -> Result<()> {
+    tokio::task::LocalSet::new()
+        .run_until(Box::pin(
+            struct_field_changes_hot_reload_incrementally_inner(),
+        ))
+        .await
+}
+
+async fn struct_field_changes_hot_reload_incrementally_inner() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let initial = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+[[enums]]
+id = "RunMode"
+display_name = "运行模式"
+variants = [ { name = "Idle", value = 0 }, { name = "Run", value = 1 } ]
+
+[[struct_types]]
+id = "RunInfo"
+display_name = "运行信息"
+fields = [
+  { name = "Kp", data_type = "double" },
+  { name = "Mode", data_type = "enum", enum_type = "RunMode" },
+  { name = "Label", data_type = "string" },
+]
+
+[[object_types]]
+id = "DeviceType"
+display_name = "设备类型"
+members = [
+  { browse_name = "Info", display_name = "信息", data_type = "structure", struct_type = "RunInfo", initial_value = { Kp = 1.0, Mode = "Run", Label = "init" }, access = "read_write" },
+]
+
+[[variable_types]]
+id = "MonitorType"
+display_name = "监视类型"
+members = [
+  { browse_name = "Sample", display_name = "样本", data_type = "structure", struct_type = "RunInfo", initial_value = { Kp = 1.0, Mode = "Run", Label = "init" }, access = "read_write" },
+]
+
+[[objects]]
+id = "Device"
+parent = "Process"
+browse_name = "Device"
+display_name = "设备"
+type_definition = "DeviceType"
+
+[[points]]
+id = "RunInfoPoint"
+parent = "Process"
+browse_name = "RunInfoPoint"
+display_name = "运行信息点"
+data_type = "structure"
+struct_type = "RunInfo"
+initial_value = { Kp = 1.0, Mode = "Run", Label = "init" }
+access = "read_write"
+
+[[points]]
+id = "Monitored"
+parent = "Process"
+browse_name = "Monitored"
+display_name = "监视点位"
+data_type = "double"
+initial_value = 0.0
+type_definition = "MonitorType"
+access = "read_write"
+"#;
+    // 第一阶段：只重排字段，点位与成员配置保持不变，现有成员节点原位刷新。
+    let reordered = initial.replace(
+        r#"fields = [
+  { name = "Kp", data_type = "double" },
+  { name = "Mode", data_type = "enum", enum_type = "RunMode" },
+  { name = "Label", data_type = "string" },
+]"#,
+        r#"fields = [
+  { name = "Label", data_type = "string" },
+  { name = "Mode", data_type = "enum", enum_type = "RunMode" },
+  { name = "Kp", data_type = "double" },
+]"#,
+    );
+    // 第二阶段：删除 Label、新增 Count 并调整字段顺序，初始值随新定义更新（成员节点重建）。
+    let expanded = initial
+        .replace(
+            r#"fields = [
+  { name = "Kp", data_type = "double" },
+  { name = "Mode", data_type = "enum", enum_type = "RunMode" },
+  { name = "Label", data_type = "string" },
+]"#,
+            r#"fields = [
+  { name = "Mode", data_type = "enum", enum_type = "RunMode" },
+  { name = "Kp", data_type = "double" },
+  { name = "Count", data_type = "int32" },
+]"#,
+        )
+        .replace(
+            r#"initial_value = { Kp = 1.0, Mode = "Run", Label = "init" }"#,
+            r#"initial_value = { Mode = "Idle", Kp = 2.0, Count = 3 }"#,
+        );
+    // 第三阶段：仅把 Count 从 int32 改为 int64，点位与成员配置保持不变，现有节点原位迁移。
+    let typed_changed = expanded.replace(
+        r#"{ name = "Count", data_type = "int32" }"#,
+        r#"{ name = "Count", data_type = "int64" }"#,
+    );
+    assert!(reordered.contains(r#"name = "Label""#), "测试配置替换失败");
+    assert!(expanded.contains(r#"name = "Count""#), "测试配置替换失败");
+    assert!(!expanded.contains("Label"), "测试配置替换失败");
+    assert!(
+        typed_changed.contains(r#"data_type = "int64""#),
+        "测试配置替换失败"
+    );
+
+    let config = TempConfig::write(port, &common::server_toml(port), initial)?;
+    let points_file = config.dir().join("config").join("points.toml");
+    let (mut server, mut logs) = spawn_server_capture(config.dir())?;
+
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, "urn:dtsp:opcua:lab").await?;
+    let run_info_point = ua::NodeId::string(ns, "RunInfoPoint");
+    let device = ua::NodeId::string(ns, "Device");
+    let device_type = ua::NodeId::string(ns, "DeviceType");
+    let monitor_type = ua::NodeId::string(ns, "MonitorType");
+    let monitored = ua::NodeId::string(ns, "Monitored");
+    let device_info = aggregate_child(&client, &device, "Info").await?;
+    let device_type_info = aggregate_child(&client, &device_type, "Info").await?;
+    let monitor_type_sample = aggregate_child(&client, &monitor_type, "Sample").await?;
+    let monitored_sample = aggregate_child(&client, &monitored, "Sample").await?;
+
+    write_typed_value(
+        &client,
+        &run_info_point,
+        r#"{"Kp":5.5,"Mode":"Run","Label":"live"}"#,
+    )
+    .await
+    .with_context(|| "写 RunInfoPoint 失败")?;
+    write_typed_value(
+        &client,
+        &device_info,
+        r#"{"Kp":7.25,"Mode":"Run","Label":"member"}"#,
+    )
+    .await
+    .with_context(|| "写 Device.Info 失败")?;
+    write_typed_value(
+        &client,
+        &device_type_info,
+        r#"{"Kp":3.0,"Mode":"Run","Label":"decl"}"#,
+    )
+    .await
+    .with_context(|| "写 DeviceType.Info 失败")?;
+    write_typed_value(
+        &client,
+        &monitor_type_sample,
+        r#"{"Kp":4.0,"Mode":"Run","Label":"vtype"}"#,
+    )
+    .await
+    .with_context(|| "写 MonitorType.Sample 失败")?;
+    write_typed_value(
+        &client,
+        &monitored_sample,
+        r#"{"Kp":6.0,"Mode":"Run","Label":"memberpoint"}"#,
+    )
+    .await
+    .with_context(|| "写 Monitored.Sample 失败")?;
+
+    let (sub_tx, mut sub_rx) = mpsc::unbounded_channel();
+    let subscription = SubscriptionSession::start(
+        &client,
+        &[("RunInfoPoint".to_owned(), run_info_point.clone())],
+        sub_tx,
+        SubscriptionOptions::default(),
+    )
+    .await?;
+
+    std::fs::write(&points_file, &reordered)?;
+    let applied = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+
+    let assert_reordered =
+        |schema: &StructSchema, text: &str, kp: &str, label: &str, owner: &str| {
+            assert_eq!(
+                schema
+                    .fields
+                    .iter()
+                    .map(|field| field.name.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["Label", "Mode", "Kp"],
+                "{owner} schema 应反映新字段顺序"
+            );
+            assert_eq!(schema.fields[0].kind, StructFieldKind::String, "{owner}");
+            assert_eq!(schema.fields[1].kind, StructFieldKind::Enum, "{owner}");
+            assert_eq!(schema.fields[2].kind, StructFieldKind::Double, "{owner}");
+            assert!(text.contains(&format!("\"Kp\":{kp}")), "{owner}: {text}");
+            assert!(text.contains("\"Mode\":1"), "{owner}: {text}");
+            assert!(
+                text.contains(&format!("\"Label\":\"{label}\"")),
+                "{owner}: {text}"
+            );
+        };
+    let (schema, text) = read_struct_schema_value(&client, &run_info_point).await?;
+    assert_reordered(&schema, &text, "5.5", "live", "RunInfoPoint");
+    let (schema, text) = read_struct_schema_value(&client, &device_info).await?;
+    assert_reordered(&schema, &text, "7.25", "member", "Device.Info");
+    let (schema, text) = read_struct_schema_value(&client, &device_type_info).await?;
+    assert_reordered(&schema, &text, "3.0", "decl", "DeviceType.Info");
+    let (schema, text) = read_struct_schema_value(&client, &monitor_type_sample).await?;
+    assert_reordered(&schema, &text, "4.0", "vtype", "MonitorType.Sample");
+    let (schema, text) = read_struct_schema_value(&client, &monitored_sample).await?;
+    assert_reordered(&schema, &text, "6.0", "memberpoint", "Monitored.Sample");
+
+    // 第二阶段：结构点位当前值继续迁移；成员节点因配置初始值变化重建为新定义值。
+    std::fs::write(&points_file, &expanded)?;
+    let applied = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+
+    let (schema, text) = read_struct_schema_value(&client, &run_info_point).await?;
+    assert_eq!(
+        schema
+            .fields
+            .iter()
+            .map(|field| field.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Mode", "Kp", "Count"]
+    );
+    assert_eq!(schema.fields[0].kind, StructFieldKind::Enum);
+    assert_eq!(schema.fields[1].kind, StructFieldKind::Double);
+    assert_eq!(schema.fields[2].kind, StructFieldKind::Int32);
+    assert!(text.contains("\"Kp\":5.5"), "{text}");
+    assert!(text.contains("\"Mode\":1"), "{text}");
+    assert!(text.contains("\"Count\":3"), "{text}");
+    assert!(!text.contains("Label"), "{text}");
+
+    let current_device_info = aggregate_child(&client, &device, "Info").await?;
+    for (node, owner) in [
+        (&current_device_info, "Device.Info"),
+        (
+            &aggregate_child(&client, &device_type, "Info").await?,
+            "DeviceType.Info",
+        ),
+        (
+            &aggregate_child(&client, &monitor_type, "Sample").await?,
+            "MonitorType.Sample",
+        ),
+        (
+            &aggregate_child(&client, &monitored, "Sample").await?,
+            "Monitored.Sample",
+        ),
+    ] {
+        let (schema, text) = read_struct_schema_value(&client, node).await?;
+        assert_eq!(
+            schema
+                .fields
+                .iter()
+                .map(|field| field.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Mode", "Kp", "Count"],
+            "{owner}"
+        );
+        assert!(text.contains("\"Kp\":2.0"), "{owner}: {text}");
+        assert!(text.contains("\"Mode\":0"), "{owner}: {text}");
+        assert!(text.contains("\"Count\":3"), "{owner}: {text}");
+        assert!(!text.contains("Label"), "{owner}: {text}");
+    }
+
+    while sub_rx.try_recv().is_ok() {}
+    write_typed_value(
+        &client,
+        &run_info_point,
+        r#"{"Mode":"Idle","Kp":9.0,"Count":7}"#,
+    )
+    .await?;
+    let (_, text) = read_struct_schema_value(&client, &run_info_point).await?;
+    assert!(text.contains("\"Kp\":9.0"), "{text}");
+    assert!(text.contains("\"Mode\":0"), "{text}");
+    assert!(text.contains("\"Count\":7"), "{text}");
+    let notified = timeout(Duration::from_secs(5), async {
+        while let Some(update) = sub_rx.recv().await {
+            if update.point_id == "RunInfoPoint" && update.value.is_some() {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    assert!(notified, "结构字段更新后原订阅应继续收到 RunInfoPoint 更新");
+
+    // 第三阶段：字段类型变化按字段名匹配时类型不一致回退新初始值，配置未变则节点原位刷新。
+    std::fs::write(&points_file, &typed_changed)?;
+    let applied = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+    let (schema, text) = read_struct_schema_value(&client, &run_info_point).await?;
+    assert_eq!(
+        schema
+            .fields
+            .iter()
+            .map(|field| field.kind)
+            .collect::<Vec<_>>(),
+        vec![
+            StructFieldKind::Enum,
+            StructFieldKind::Double,
+            StructFieldKind::Int64
+        ]
+    );
+    assert!(text.contains(r#""Kp":9.0"#), "{text}");
+    assert!(text.contains(r#""Mode":0"#), "{text}");
+    assert!(
+        text.contains(r#""Count":3"#),
+        "Count 类型变化应回退新初始值: {text}"
+    );
+    let (schema, text) = read_struct_schema_value(&client, &current_device_info).await?;
+    assert_eq!(schema.fields[2].kind, StructFieldKind::Int64);
+    assert!(text.contains(r#""Kp":2.0"#), "{text}");
+    assert!(text.contains(r#""Count":3"#), "{text}");
+
+    while sub_rx.try_recv().is_ok() {}
+    write_typed_value(
+        &client,
+        &run_info_point,
+        r#"{"Mode":"Run","Kp":1.5,"Count":11}"#,
+    )
+    .await?;
+    let (_, text) = read_struct_schema_value(&client, &run_info_point).await?;
+    assert!(text.contains(r#""Kp":1.5"#), "{text}");
+    assert!(text.contains(r#""Mode":1"#), "{text}");
+    assert!(text.contains(r#""Count":11"#), "{text}");
+    let notified = timeout(Duration::from_secs(5), async {
+        while let Some(update) = sub_rx.recv().await {
+            if update.point_id == "RunInfoPoint" && update.value.is_some() {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    assert!(notified, "字段类型变化后原订阅应继续收到 RunInfoPoint 更新");
+
+    drop(subscription);
+    let _ = client.disconnect().await;
+    let _ = server.kill();
+    let _ = server.wait();
+    Ok(())
+}
+
+async fn aggregate_child(
+    client: &open62541::AsyncClient,
+    parent_node_id: &ua::NodeId,
+    name: &str,
+) -> Result<ua::NodeId> {
+    let browse = ua::BrowseDescription::default()
+        .with_node_id(parent_node_id)
+        .with_reference_type_id(&ua::NodeId::ns0(UA_NS0ID_AGGREGATES))
+        .with_include_subtypes(true);
+    let (references, _) = client
+        .browse(&browse)
+        .await
+        .with_context(|| format!("浏览父节点 {parent_node_id:?} 查找 {name} 失败"))?;
+    references
+        .iter()
+        .find(|reference| reference.browse_name().name().as_str() == Some(name))
+        .map(|reference| reference.node_id().node_id().clone())
+        .with_context(|| format!("找不到聚合子节点 {name}"))
+}
+
+async fn read_struct_schema_value(
+    client: &open62541::AsyncClient,
+    node_id: &ua::NodeId,
+) -> Result<(StructSchema, String)> {
+    let metadata = read_point_metadata(client, node_id).await?;
+    let schema = metadata.struct_schema.context("节点应带 struct_schema")?;
+    let text = read_typed_value_with_schema(client, node_id, Some(&schema))
+        .await
+        .with_context(|| format!("读取结构节点 {node_id:?} 的值失败"))?;
+    Ok((schema, text))
+}
+
 /// 触发整代重建的变更同时包含标量数据类型切换：回退路径也必须完成当前值迁移。
 #[tokio::test]
 async fn scalar_data_type_change_with_full_rebuild_migrates_store_value() -> Result<()> {
@@ -3955,15 +4338,22 @@ initial_value = 25.0"#,
 initial_value = 25"#,
         )
         .replace(
-            r#"fields = [ { name = "A", data_type = "double" } ]"#,
-            r#"fields = [ { name = "A", data_type = "double" }, { name = "B", data_type = "double" } ]"#,
+            "id = \"Shape\"",
+            "id = \"Shape\"\nnamespace = \"urn:dtsp:opcua:aux\"",
         );
     assert!(
         updated.contains(r#"data_type = "int32""#),
         "测试配置替换失败"
     );
-    assert!(updated.contains(r#"name = "B""#), "测试配置替换失败");
-    let config = TempConfig::write(port, &common::server_toml(port), initial)?;
+    assert!(
+        updated.contains(r#"namespace = "urn:dtsp:opcua:aux""#),
+        "测试配置替换失败"
+    );
+    let config = TempConfig::write(
+        port,
+        &common::server_toml_with_namespaces(port, &["urn:dtsp:opcua:lab", "urn:dtsp:opcua:aux"]),
+        initial,
+    )?;
     let points_file = config.dir().join("config").join("points.toml");
     let (mut server, mut logs) = spawn_server_capture(config.dir())?;
 
@@ -3976,7 +4366,10 @@ initial_value = 25"#,
 
     std::fs::write(&points_file, &updated)?;
     let fallback = wait_for_line(&mut logs, "[ConfigReload]", "增量不适用，回退整代重建").await?;
-    assert!(fallback.contains("结构类型 Shape 的字段变更"), "{fallback}");
+    assert!(
+        fallback.contains("结构类型 Shape 的 namespace 变更"),
+        "{fallback}"
+    );
     let restarted = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已重载").await?;
     assert!(restarted.contains("Server 已重启"), "{restarted}");
 
@@ -4005,24 +4398,41 @@ initial_value = 25"#,
 }
 
 #[tokio::test]
-async fn incompatible_point_change_falls_back_to_full_rebuild() -> Result<()> {
+async fn object_namespace_change_falls_back_to_full_rebuild() -> Result<()> {
     let port = free_port()?;
     let endpoint = format!("opc.tcp://127.0.0.1:{port}");
-    let initial = format!(
-        r#"{POINTS_INITIAL}
+    let initial = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
 
-[[struct_types]]
-id = "Shape"
-display_name = "Shape"
-fields = [ {{ name = "A", data_type = "double" }} ]
-"#
+[[points]]
+id = "Valve"
+parent = "Process"
+browse_name = "Valve"
+display_name = "Valve"
+data_type = "double"
+initial_value = 50.0
+access = "read_write"
+"#;
+    let updated = initial
+        .replace(
+            "id = \"Process\"",
+            "id = \"Process\"\nnamespace = \"urn:dtsp:opcua:aux\"",
+        )
+        .replace(
+            "id = \"Valve\"",
+            "id = \"Valve\"\nnamespace = \"urn:dtsp:opcua:aux\"",
+        );
+    assert!(
+        updated.contains(r#"namespace = "urn:dtsp:opcua:aux""#),
+        "测试配置替换失败"
     );
-    let updated = initial.replace(
-        r#"fields = [ { name = "A", data_type = "double" } ]"#,
-        r#"fields = [ { name = "A", data_type = "double" }, { name = "B", data_type = "double" } ]"#,
-    );
-    assert!(updated.contains(r#"name = "B""#), "测试配置替换失败");
-    let config = TempConfig::write(port, &common::server_toml(port), &initial)?;
+    let config = TempConfig::write(
+        port,
+        &common::server_toml_with_namespaces(port, &["urn:dtsp:opcua:lab", "urn:dtsp:opcua:aux"]),
+        initial,
+    )?;
     let points_file = config.dir().join("config").join("points.toml");
     let (mut server, mut logs) = spawn_server_capture(config.dir())?;
 
@@ -4032,18 +4442,25 @@ fields = [ {{ name = "A", data_type = "double" }} ]
     assert_eq!(read_typed_value(&client, &valve).await?, "50.000");
     let _ = client.disconnect().await;
 
-    // 结构字段变化仍回退整代重建。
+    // 对象 namespace 变化仍回退整代重建。
     std::fs::write(&points_file, &updated)?;
 
     let fallback = wait_for_line(&mut logs, "[ConfigReload]", "增量不适用，回退整代重建").await?;
-    assert!(fallback.contains("结构类型 Shape 的字段变更"), "{fallback}");
+    assert!(
+        fallback.contains("对象 Process 的 namespace 变更"),
+        "{fallback}"
+    );
     let restarted = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已重载").await?;
     assert!(restarted.contains("Server 已重启"), "{restarted}");
 
     let client = wait_connectable(&endpoint).await?;
-    assert_eq!(read_typed_value(&client, &valve).await?, "50.000");
+    let aux_ns = resolve_namespace(&client, "urn:dtsp:opcua:aux").await?;
+    let moved_valve = ua::NodeId::string(aux_ns, "Valve");
+    assert_eq!(read_typed_value(&client, &moved_valve).await?, "50.000");
     assert!(
-        write_typed_value(&client, &valve, "1.0").await.is_ok(),
+        write_typed_value(&client, &moved_valve, "1.0")
+            .await
+            .is_ok(),
         "回退重建后 Valve 仍应可写"
     );
     let _ = client.disconnect().await;

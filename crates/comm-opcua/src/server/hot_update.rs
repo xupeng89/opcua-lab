@@ -2,8 +2,9 @@
 //!
 //! 只处理能在运行中安全应用的变更；已有对象与点位的 BrowseName 均可通过 nodestore 原位替换
 //! 更新并保留子节点/订阅监控项，已有点位可在标量数值/枚举族内无损切换 `data_type` 并迁移当前值；
-//! 对象/点位/自定义类型的 namespace、结构类型字段与其余不支持的点位字段变化会返回
-//! `NotApplicable`，由调用方回退到整代重建。
+//! 结构类型字段可增量更新（新版自定义 DataType 前置注册，迁移结构点位当前值、数据源与类型成员
+//! 实例值）；对象/点位/自定义类型的 namespace 与其他不支持的点位字段变化会返回 `NotApplicable`，
+//! 由调用方回退到整代重建。
 
 use crate::authorization::Authorization;
 use crate::data_source::WriteStats;
@@ -24,10 +25,11 @@ use std::{
 };
 
 use super::address_space::{
-    NodeLayout, register_enum_node, register_event_types_added, register_object_node,
-    register_object_types, register_point_node, register_struct_node, register_variable_types,
-    remove_enum_node, remove_event_type_node, remove_object_node, remove_object_type_node,
-    remove_point_node, remove_struct_node, remove_variable_type_node, sync_object_type_instances,
+    NodeLayout, refresh_structure_member_values, refresh_structure_point_data_sources,
+    register_enum_node, register_event_types_added, register_object_node, register_object_types,
+    register_point_node, register_struct_node, register_variable_types, remove_enum_node,
+    remove_event_type_node, remove_object_node, remove_object_type_node, remove_point_node,
+    remove_struct_node, remove_variable_type_node, sync_object_type_instances,
     sync_variable_type_instances, update_all_historizing, update_enum_node, update_event_type_node,
     update_object_node, update_object_type_node, update_point_metadata, update_struct_node,
     update_variable_type_node,
@@ -210,6 +212,21 @@ pub(crate) fn apply_points_delta(
         };
         update_enum_node(server, layout, before, item)?;
     }
+    let mut old_struct_specs = HashMap::new();
+    for item in &delta.structs_updated {
+        let Some(before) = points_before
+            .struct_types
+            .iter()
+            .find(|old| old.id == item.id)
+        else {
+            continue;
+        };
+        if before.fields != item.fields
+            && let Some((_, _, spec)) = layout.struct_types.get(&item.id)
+        {
+            old_struct_specs.insert(item.id.clone(), spec.clone());
+        }
+    }
     for item in &delta.structs_updated {
         let Some(before) = points_before
             .struct_types
@@ -219,6 +236,20 @@ pub(crate) fn apply_points_delta(
             continue;
         };
         update_struct_node(server, layout, before, item)?;
+    }
+    if !old_struct_specs.is_empty() {
+        let changed_structs: HashSet<String> = old_struct_specs.keys().cloned().collect();
+        refresh_structure_point_data_sources(
+            server,
+            layout,
+            points_before,
+            points_after,
+            point_store,
+            write_stats,
+            write_back,
+            history,
+            &changed_structs,
+        )?;
     }
     let mut object_membership_changed = false;
     for item in &delta.object_types_updated {
@@ -338,6 +369,15 @@ pub(crate) fn apply_points_delta(
             write_back,
             history,
             authorization,
+        )?;
+    }
+    if !old_struct_specs.is_empty() {
+        refresh_structure_member_values(
+            server,
+            layout,
+            points_before,
+            points_after,
+            &old_struct_specs,
         )?;
     }
     for item in &delta.enums_removed {
@@ -643,9 +683,9 @@ pub(crate) fn classify_points_delta(
 }
 
 /// 自定义类型定义增量分类：支持增删、元数据与 BrowseName 更新、枚举变体更新（原地替换自定义
-/// UA_DataType 并刷新 EnumValues/EnumStrings）、ObjectType/VariableType 成员/父类型/属性变化及
-/// 子类型与现有实例数据类型兼容的 VariableType data_type 更新；结构字段与自定义类型的
-/// namespace 变化仍需整代重建。
+/// UA_DataType 并刷新 EnumValues/EnumStrings）、结构字段更新（前置新版自定义 UA_DataType 并迁移
+/// 现有点位/成员值）、ObjectType/VariableType 成员/父类型/属性变化及子类型与现有实例数据类型
+/// 兼容的 VariableType data_type 更新；自定义类型的 namespace 变化仍需整代重建。
 fn classify_custom_types(
     current: &PointsConfig,
     next: &PointsConfig,
@@ -672,9 +712,6 @@ fn classify_custom_types(
         match current.struct_types.iter().find(|old| old.id == item.id) {
             None => delta.structs_added.push(item.clone()),
             Some(old) if old != item => {
-                if old.fields != item.fields {
-                    bail!("结构类型 {} 的字段变更需整代重建", item.id);
-                }
                 if old.namespace != item.namespace {
                     bail!("结构类型 {} 的 namespace 变更需整代重建", item.id);
                 }
@@ -1229,7 +1266,10 @@ type_definition = "TempType"
             r#"fields = [ { name = "Kp", data_type = "double" } ]"#,
             r#"fields = [ { name = "Kp", data_type = "double" }, { name = "Ki", data_type = "double" } ]"#,
         ));
-        assert!(err(&current, &changed_fields).contains("字段"));
+        let delta =
+            classify_points_delta(&current, &changed_fields).expect("结构字段变更应走增量热更新");
+        assert_eq!(delta.structs_updated.len(), 1);
+        assert_eq!(delta.structs_updated[0].fields.len(), 2);
 
         let compatible_type_changed = parse(&TYPES.replace(
             r#"[[variable_types]]
