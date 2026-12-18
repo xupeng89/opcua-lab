@@ -163,7 +163,7 @@ DTSP 仿真计算
 
 | 步骤 | 动作 | 产出 |
 | --- | --- | --- |
-| 1 | 读取通信配置（`server.toml`） | 监听地址/端口、安全策略、证书、身份认证，如 `opc.tcp://0.0.0.0:8840` |
+| 1 | 读取通信配置（`server_8840.toml` 等实例文件，`extends` 时合并 `server_common.toml`） | 监听地址/端口、安全策略、证书、身份认证，如 `opc.tcp://0.0.0.0:8840` |
 | 2 | 建立数据模型（`points.toml`） | 设备/对象/变量、数据类型、初始值、访问权限 |
 | 3 | 建立地址空间 | Object / Variable 节点、NodeId、Reference 关系 |
 | 4 | 建立数据存储与映射 | OPC UA Variable ↔ DTSP 内部变量（读→内部数据，写→更新接口） |
@@ -217,7 +217,7 @@ sequenceDiagram
     participant DS as DataSource
     participant EXT as External UA Client
 
-    APP->>CFG: load server.toml / points.toml
+    APP->>CFG: load server_8840.toml (extends server_common.toml) / points.toml
     CFG->>SRV: ServerConfig + PointsConfig
     SRV->>PS: register metadata + initial values
     Note over PS: PointStore initialized

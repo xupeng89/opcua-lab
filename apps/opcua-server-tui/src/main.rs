@@ -4,7 +4,8 @@ mod security_panel;
 
 use anyhow::{Context, Result};
 use comm_config::{
-    DEFAULT_STARTUP_CONFIG, OpcuaConfig, OpcuaRole, load_config, resolve_startup_paths,
+    DEFAULT_STARTUP_CONFIG, OpcuaConfig, OpcuaRole, TuiConfig, load_config, load_startup_config,
+    resolve_startup_paths,
 };
 use comm_opcua::{
     client::{EventOptions, SubscriptionOptions},
@@ -219,7 +220,7 @@ fn parse_args() -> Result<Args> {
             }
             other => anyhow::bail!(
                 "未知参数: {other}（可用: --server <id> / --root <objects|views|i=<n>|s=<名称>> / \
-                 --source <simulation|static> / --profile secure|no_security / \
+                 --source <simulation|static> / --profile secure_8840|secure_8841|no_security / \
                  --config <server.toml> / --points <points.toml>）"
             ),
         }
@@ -322,8 +323,15 @@ fn main() -> Result<()> {
         config,
         points,
     } = parse_args()?;
+    let startup_path = Path::new(DEFAULT_STARTUP_CONFIG);
+    let tui_config = if startup_path.exists() {
+        load_startup_config(startup_path)?.tui
+    } else {
+        // 显式 --config/--points 启动时可能没有 active.toml，用默认展示设置。
+        TuiConfig::default()
+    };
     let startup = resolve_startup_paths(
-        Path::new(DEFAULT_STARTUP_CONFIG),
+        startup_path,
         profile.as_deref(),
         config.as_deref(),
         points.as_deref(),
@@ -414,6 +422,8 @@ fn main() -> Result<()> {
         .build()?;
     let local = LocalSet::new();
     let mut app = App::new();
+    // 日志面板保留条数来自 active.toml 的 [tui].log_lines，默认 20。
+    app.set_log_capacity(tui_config.log_lines);
     // 绿色只在出现外部客户端时显示；仅自身监控连接时为黄色。
     app.server_monitor = true;
     app.server_id = Some(connection_id.to_owned());

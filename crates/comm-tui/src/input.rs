@@ -1,4 +1,6 @@
-use crate::state::{App, BrowseMode, BrowseRoot, Device, DeviceSource, InputMode, PendingWrite};
+use crate::state::{
+    App, BrowseMode, BrowseRoot, Device, DeviceSource, EventPaneTab, InputMode, PendingWrite,
+};
 use comm_opcua::client::parse_method_arguments;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use open62541::ua;
@@ -436,27 +438,64 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
         return None;
     }
     if app.event_focus {
+        // 日志页签：↑/Home/PgUp 往更早翻，↓/End/PgDn 往更新翻，回到 0 恢复跟随最新。
+        let logs_tab = app.event_tab == EventPaneTab::Logs;
         match key.code {
             KeyCode::Esc => app.toggle_event_focus(),
             KeyCode::Char('q') => app.quit = true,
             KeyCode::Tab | KeyCode::Char('t') => app.cycle_event_tab(),
             KeyCode::Up | KeyCode::Char('k') => {
-                app.event_selected = app.event_selected.saturating_sub(1);
+                if logs_tab {
+                    app.scroll_logs_up(1);
+                } else {
+                    app.event_selected = app.event_selected.saturating_sub(1);
+                }
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                let last = app.events.len().saturating_sub(1);
-                app.event_selected = (app.event_selected + 1).min(last);
+                if logs_tab {
+                    app.scroll_logs_down(1);
+                } else {
+                    let last = app.events.len().saturating_sub(1);
+                    app.event_selected = (app.event_selected + 1).min(last);
+                }
             }
-            KeyCode::Home => app.event_selected = 0,
-            KeyCode::End => app.event_selected = app.events.len().saturating_sub(1),
-            KeyCode::PageUp => app.event_selected = app.event_selected.saturating_sub(10),
+            KeyCode::Home => {
+                if logs_tab {
+                    app.scroll_logs_top();
+                } else {
+                    app.event_selected = 0;
+                }
+            }
+            KeyCode::End => {
+                if logs_tab {
+                    app.scroll_logs_bottom();
+                } else {
+                    app.event_selected = app.events.len().saturating_sub(1);
+                }
+            }
+            KeyCode::PageUp => {
+                if logs_tab {
+                    app.scroll_logs_up(10);
+                } else {
+                    app.event_selected = app.event_selected.saturating_sub(10);
+                }
+            }
             KeyCode::PageDown => {
-                let last = app.events.len().saturating_sub(1);
-                app.event_selected = (app.event_selected + 10).min(last);
+                if logs_tab {
+                    app.scroll_logs_down(10);
+                } else {
+                    let last = app.events.len().saturating_sub(1);
+                    app.event_selected = (app.event_selected + 10).min(last);
+                }
             }
             KeyCode::Char('x') => {
-                app.clear_events();
-                app.log("Event queue cleared");
+                if logs_tab {
+                    app.clear_logs();
+                    app.log("Logs cleared");
+                } else {
+                    app.clear_events();
+                    app.log("Event queue cleared");
+                }
             }
             _ => {}
         }
@@ -818,6 +857,37 @@ mod tests {
         app.browse_entries = app.entries.clone();
         app.refresh_visible();
         app
+    }
+
+    #[test]
+    fn server_log_tab_scrolls_with_keys_and_clears_only_logs() {
+        let mut app = App::new();
+        app.server_monitor = true;
+        app.event_tab = EventPaneTab::Logs;
+        for i in 0..20 {
+            app.log(format!("line-{i}"));
+        }
+
+        handle_key(&mut app, key(KeyCode::Char('e')));
+        assert!(app.event_focus);
+        assert_eq!(app.log_scroll, 0);
+
+        handle_key(&mut app, key(KeyCode::Up));
+        assert_eq!(app.log_scroll, 1);
+        handle_key(&mut app, key(KeyCode::PageUp));
+        assert_eq!(app.log_scroll, 11);
+        handle_key(&mut app, key(KeyCode::Down));
+        assert_eq!(app.log_scroll, 10);
+        handle_key(&mut app, key(KeyCode::End));
+        assert_eq!(app.log_scroll, 0);
+        handle_key(&mut app, key(KeyCode::Home));
+        assert_eq!(app.log_scroll, 19);
+        handle_key(&mut app, key(KeyCode::PageDown));
+        assert_eq!(app.log_scroll, 9);
+
+        handle_key(&mut app, key(KeyCode::Char('x')));
+        assert_eq!(app.logs, vec!["Logs cleared".to_owned()]);
+        assert_eq!(app.log_scroll, 0);
     }
 
     #[test]

@@ -4,7 +4,7 @@
 //! `toml_edit` 就地改表，写前备份 `.bak`，写前后各解析校验一次，失败回滚。
 //! 证书生成仍由调用方显式触发，本模块只负责把路径写进配置。
 
-use crate::{AppConfig, loader::load_config, validate_config};
+use crate::{loader::load_config, validate_config};
 use anyhow::{Context, Result, ensure};
 use std::{
     fs,
@@ -209,7 +209,8 @@ pub fn set_security_paths_full(
 }
 
 fn validate_edited(contents: &str, config_path: &Path) -> Result<()> {
-    let app: AppConfig = toml::from_str(contents)
+    // 走同一套解析入口：带 extends 的配置需要先把公共配置合并进来再校验。
+    let app = crate::loader::parse_config_str(contents, config_path)
         .with_context(|| format!("写回后的配置解析失败: {}", config_path.display()))?;
     validate_config(&app)
 }

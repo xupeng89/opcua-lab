@@ -9,6 +9,9 @@ use std::{
 /// 默认启动入口文件；相对当前工作目录。
 pub const DEFAULT_STARTUP_CONFIG: &str = "config/active.toml";
 
+/// TUI 日志面板默认保留的日志条数。
+pub const DEFAULT_LOG_LINES: usize = 20;
+
 /// `config/active.toml` 的结构：一个当前配置档 + 若干具名配置档。
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -18,6 +21,30 @@ pub struct StartupConfig {
     /// 配置档名 → server/points 文件。
     #[serde(default)]
     pub profiles: BTreeMap<String, StartupProfile>,
+    /// TUI 展示设置（可选）；不写时使用默认值。
+    #[serde(default)]
+    pub tui: TuiConfig,
+}
+
+/// `[tui]` 段：仅影响 opcua-server-tui 的界面展示，不影响 Server 子进程。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TuiConfig {
+    /// 日志面板保留的日志条数；超出后丢弃最旧一条。默认 [`DEFAULT_LOG_LINES`]。
+    #[serde(default = "default_log_lines")]
+    pub log_lines: usize,
+}
+
+impl Default for TuiConfig {
+    fn default() -> Self {
+        Self {
+            log_lines: default_log_lines(),
+        }
+    }
+}
+
+fn default_log_lines() -> usize {
+    DEFAULT_LOG_LINES
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -228,6 +255,40 @@ points = "points.toml"
         .expect("显式路径不应读取启动配置");
         assert_eq!(resolved.server, PathBuf::from("custom/server.toml"));
         assert_eq!(resolved.points, PathBuf::from("custom/points.toml"));
+    }
+
+    #[test]
+    fn tui_section_defaults_and_override() {
+        let directory = temp_dir("tui");
+        let active = write_active(
+            &directory,
+            r#"
+profile = "secure"
+
+[profiles.secure]
+server = "server.toml"
+points = "points.toml"
+"#,
+        );
+        let config = load_startup_config(&active).expect("缺省 tui 段应能解析");
+        assert_eq!(config.tui.log_lines, DEFAULT_LOG_LINES);
+
+        let active = write_active(
+            &directory,
+            r#"
+profile = "secure"
+
+[profiles.secure]
+server = "server.toml"
+points = "points.toml"
+
+[tui]
+log_lines = 5
+"#,
+        );
+        let config = load_startup_config(&active).expect("显式 tui 段应能解析");
+        assert_eq!(config.tui.log_lines, 5);
+        fs::remove_dir_all(directory).expect("清理临时目录失败");
     }
 
     #[test]

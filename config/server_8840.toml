@@ -1,0 +1,27 @@
+# 安全档实例一：opcua-main，监听 8840，证书 config/pki/server.der。
+# 公共部分（命名空间、安全策略/模式、信任目录、用户、mDNS/LDS 注册）见 server_common.toml。
+#
+# 启动：
+#   cargo run -p opcua-server-tui -- --profile secure_8840
+#   ./target/debug/opcua-server --config config/server_8840.toml --points config/points.toml
+#
+# 证书：./scripts/gen-dev-certs.sh --keep-ca 会按默认集同时签 server（本实例）与
+# server_secondary（8841）；endpoint 换 IP 时把 IP 加进脚本 SAN 后重签。
+# 证书名必须保持 server：Rust 侧 security/{initialize,import,rotate,precheck}.rs 硬编码了
+# server.der / server.key。
+
+extends = "server_common.toml"
+
+[[connections]]
+id = "opcua-main"
+protocol = "opcua"
+role = "server"
+enabled = true
+
+[connections.opcua]
+endpoint = "opc.tcp://0.0.0.0:8840"
+application_uri = "urn:dtsp:opcua:server:main"
+
+[connections.opcua.security]
+certificate = "config/pki/server.der"
+private_key = "config/pki/server.key"

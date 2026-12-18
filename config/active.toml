@@ -2,19 +2,34 @@
 # profile 指向下面某一组 server + points；server/points 路径相对本文件所在目录。
 #
 # 可用配置档：
-#   secure      带安全，Basic256Sha256 / SignAndEncrypt
-#   no_security 无安全，None / None + 匿名
+#   secure_8840 安全档实例一：server_8840.toml，Basic256Sha256 / SignAndEncrypt，端口 8840
+#   secure_8841 安全档实例二：server_8841.toml，Basic256Sha256 / SignAndEncrypt，端口 8841
+#   no_security 无安全：server-no-security.toml，None / None + 匿名，端口 8850 + 内置 LDS 4840
 #
-# 默认使用安全档；首次运行先执行 ./scripts/gen-dev-certs.sh。
+# 安全档拆成两个文件后，一个进程只加载一个文件 → 8840 与 8841 各自启动：
+#   cargo run -p opcua-server-tui -- --profile secure_8840
+#   cargo run -p opcua-server-tui -- --profile secure_8841
+# 两者的公共配置在 server_common.toml（由 server_884x.toml 的 extends 引用）。
+#
+# 首次运行先执行 ./scripts/gen-dev-certs.sh。
 # 本机无安全联调可临时切档，不必改文件：
 #   cargo run -p opcua-server-tui -- --profile no_security
 
-profile = "secure"
+profile = "secure_8840"
 
-[profiles.secure]
-server = "server.toml"
+[profiles.secure_8840]
+server = "server_8840.toml"
+points = "points.toml"
+
+[profiles.secure_8841]
+server = "server_8841.toml"
 points = "points.toml"
 
 [profiles.no_security]
 server = "server-no-security.toml"
 points = "points-no-security.toml"
+
+# TUI 展示设置（仅 opcua-server-tui 读取，opcua-server 忽略）。
+[tui]
+# 底部 Server log / Logs 面板保留的日志条数，默认 20；超出后丢弃最旧一条。
+log_lines = 20

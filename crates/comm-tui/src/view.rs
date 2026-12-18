@@ -920,8 +920,20 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
     let event_title = match (app.event_tab, app.event_focus) {
         (EventPaneTab::Events, true) if app.server_monitor => " UA events [focus] ".to_owned(),
         (EventPaneTab::Events, true) => " Events [focus] ".to_owned(),
-        (EventPaneTab::Logs, true) if app.server_monitor => " Server log [focus] ".to_owned(),
-        (EventPaneTab::Logs, true) => " Logs [focus] ".to_owned(),
+        (EventPaneTab::Logs, focus) => {
+            let base = match (focus, app.server_monitor) {
+                (true, true) => "Server log [focus]",
+                (true, false) => "Logs [focus]",
+                (false, true) => "Server log",
+                (false, false) => "Logs",
+            };
+            if app.log_scroll > 0 && !app.logs.is_empty() {
+                let (start, end) = app.log_window(event_rows);
+                format!(" {base} {}-{}/{} ", start + 1, end, app.logs.len())
+            } else {
+                format!(" {base} ")
+            }
+        }
         (EventPaneTab::Events, false) => {
             let mut title = " Events ".to_owned();
             if app.unread_events > 0 {
@@ -932,8 +944,6 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
             }
             title
         }
-        (EventPaneTab::Logs, false) if app.server_monitor => " Server log ".to_owned(),
-        (EventPaneTab::Logs, false) => " Logs ".to_owned(),
     };
     let event_style = if app.event_focus {
         Style::default().fg(Color::Cyan)
@@ -942,14 +952,13 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
     };
     let event_body = match app.event_tab {
         EventPaneTab::Events => event_panel_lines(app, event_rows),
-        EventPaneTab::Logs => app
-            .logs
-            .iter()
-            .rev()
-            .take(event_rows)
-            .rev()
-            .map(|line| Line::raw(line.clone()))
-            .collect(),
+        EventPaneTab::Logs => {
+            let (start, end) = app.log_window(event_rows);
+            app.logs[start..end]
+                .iter()
+                .map(|line| Line::raw(line.clone()))
+                .collect()
+        }
     };
     frame.render_widget(
         Paragraph::new(event_body)
@@ -999,9 +1008,9 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
         }
         (None, None, None) if app.event_focus => {
             if app.server_monitor {
-                "Nav ↑↓/jk select · Tab log/events · x clear · Esc close\nAct q quit".into()
+                "Nav ↑↓/jk scroll/select · PgUp/PgDn · Home/End · Tab log/events · x clear · Esc close\nAct q quit".into()
             } else {
-                "↑↓/jk select | Tab events/logs | x clear | Esc close | q quit".into()
+                "↑↓/jk scroll/select | PgUp/PgDn | Home/End | Tab events/logs | x clear | Esc close | q quit".into()
             }
         }
         (None, None, None) if app.struct_write_panel => {

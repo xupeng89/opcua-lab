@@ -4,7 +4,7 @@
 
 ## 配置
 
-在任意配置文件（`config/server.toml` 已带一条 `enabled = false` 的示例）里加连接：
+在任意 Server 配置文件里加连接：安全档加到当前实例文件（`config/server_8840.toml` / `config/server_8841.toml`）的 `[[connections]]` 末尾（公共项也可以写在 `config/server_common.toml` 的 `[defaults.mqtt]`）；无安全档加到 `config/server-no-security.toml`。仓库当前不再预置注释状态的 MQTT/Modbus 示例，按下面字段自己加一条即可：
 
 ```toml
 [[connections]]
@@ -82,7 +82,7 @@ TLS 三种组合：只配 `ca_file`（单向认证，校验 broker）、再配�
 ## 接入
 
 ```rust
-let connections = MqttConnections::load(Path::new("config/server.toml"))?;
+let connections = MqttConnections::load(Path::new("config/server_8840.toml"))?;
 for connection in connections.iter() {
     let handle = comm_mqtt::spawn(Arc::clone(&store), connection.clone())?;
     println!("{} 已启动", handle.connection_id);

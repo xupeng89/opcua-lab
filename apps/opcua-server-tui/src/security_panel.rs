@@ -951,12 +951,24 @@ mod tests {
         path
     }
 
+    /// 复制仓库里的 8840 实例配置及其公共配置到临时目录，返回入口文件路径。
+    /// 入口文件的 `extends = "server_common.toml"` 按所在目录解析，所以两份都要拷。
+    fn copy_secure_config(directory: &Path) -> PathBuf {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config");
+        let config_path = directory.join("server_8840.toml");
+        std::fs::copy(root.join("server_8840.toml"), &config_path).expect("复制配置失败");
+        std::fs::copy(
+            root.join("server_common.toml"),
+            directory.join("server_common.toml"),
+        )
+        .expect("复制公共配置失败");
+        config_path
+    }
+
     #[test]
     fn sign_csr_with_panel_ca_writes_certificate() {
         let directory = temp_dir("sign-csr");
-        let config_path = directory.join("server.toml");
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/server.toml");
-        std::fs::copy(fixture, &config_path).expect("复制配置失败");
+        let config_path = copy_secure_config(&directory);
         let pki = directory.join("pki");
         create_local_ca(&pki, "Panel CA", "DTSP", "CN", 365).unwrap();
         let endpoint = "opc.tcp://127.0.0.1:8840";
@@ -996,9 +1008,7 @@ mod tests {
     #[test]
     fn import_external_certificate_updates_paths_and_files() {
         let directory = temp_dir("import");
-        let config_path = directory.join("server.toml");
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/server.toml");
-        std::fs::copy(fixture, &config_path).expect("复制配置失败");
+        let config_path = copy_secure_config(&directory);
         let endpoint = "opc.tcp://127.0.0.1:8840";
         let application_uri = "urn:test:server";
         let certificate = directory.join("server.der");

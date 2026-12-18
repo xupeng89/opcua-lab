@@ -8,7 +8,7 @@
 
 - Rust 2024 edition，Cargo workspace 多 crate
 - `open62541` 0.12（`mbedtls` 特性）提供协议栈
-- 配置全部走 TOML（`config/server.toml`、`client.toml`、`points.toml`）
+- 配置全部走 TOML（`config/server_common.toml` + `server_8840.toml` / `server_8841.toml`、`client.toml`、`points.toml`）
 - 界面为 Ratatui 终端
 
 ## 仓库结构
@@ -49,54 +49,64 @@ ppt-work/       演示说明的ppt
 仓库**不会在启动时自动生成密钥**，Server/Client 启动只加载已配置的证书。首次运行或重新生成 CA 后执行：
 
 ```sh
-./scripts/gen-dev-certs.sh
+./scripts/gen-dev-certs.sh            # 重建 CA，签发 client + server（8840）+ server_secondary（8841）
+./scripts/gen-dev-certs.sh --keep-ca  # 保留现有 CA，只重签默认证书（已建立的 CA 信任不失效）
+# 只签指定证书：名字和 SAN 都由参数传入，可一次传多组
+./scripts/gen-dev-certs.sh --keep-ca server_secondary "IP:172.17.2.162,URI:urn:dtsp:opcua:server:secondary"
 ```
 
-也可以用应用内命令完成最小 PKI：先建本地根 CA，再由它签发服务端叶子：
+- 8840 实例用 `server.der` / `server.key`，SAN = `IP:172.17.2.162` + `URI:urn:dtsp:opcua:server:main`（证书名 `server` 固定在 Rust 的 `security/{initialize,import,rotate,precheck}.rs` 里，不要改）；
+- 8841 实例用 `server_secondary.der` / `server_secondary.key`，SAN = `IP:172.17.2.162` + `URI:urn:dtsp:opcua:server:secondary`；
+- 服务端证书**不能带 `localhost` / `127.0.0.1`**（CTT 会判 `Using a localhost as Hostname ... is not allowed`）；endpoint 换 IP 时把新 IP 加进脚本 `default_servers` 的 SAN 重签；
+- 不带 `--keep-ca` 会重建 CA 并清空 `trust-client/`、`trust-server/`，已建立信任的客户端（CTT/UaExpert）要重新信任。
+
+也可以用应用内命令完成最小 PKI：先建本地根 CA，再由它签发服务端叶子（应用内命令一次只处理 profile 指向的那份实例配置：`secure_8840` 写回 `server_8840.toml`，`secure_8841` 写回 `server_8841.toml`；首次初始化建议直接用上面的脚本一次签两张）：
 
 ```sh
-cargo run -p opcua-server -- --profile secure --init-ca       # pki/ca + 分发到 trust-server/trust-client
-cargo run -p opcua-server -- --profile secure --init-security # 有 CA 时 CA 签发，无 CA 时自签名
+cargo run -p opcua-server -- --profile secure_8840 --init-ca       # pki/ca + 分发到 trust-server/trust-client
+cargo run -p opcua-server -- --profile secure_8840 --init-security # 有 CA 时 CA 签发，无 CA 时自签名
 # 外部 CA：先导出 CSR，签发后回填证书与私钥
-cargo run -p opcua-server -- --profile secure --csr server-csr
-cargo run -p opcua-server -- --profile secure --import-cert pki/server-signed.der --import-key pki/server-csr.key
+cargo run -p opcua-server -- --profile secure_8840 --csr server-csr
+cargo run -p opcua-server -- --profile secure_8840 --import-cert pki/server-signed.der --import-key pki/server-csr.key
 # 本地 CA 代签 CSR（请求方保留私钥；默认输出 <csr>.der，可加 --sign-out 指定）
-cargo run -p opcua-server -- --profile secure --sign-csr pki/server-csr.csr --sign-out pki/server-signed.der
+cargo run -p opcua-server -- --profile secure_8840 --sign-csr pki/server-csr.csr --sign-out pki/server-signed.der
 # 目录式自动审批：把 CSR 投进 config/pki/csr-inbox/，自动校验身份后签发（--watch 常驻轮询，默认 2s）
-cargo run -p opcua-server -- --profile secure --approve-csrs
-cargo run -p opcua-server -- --profile secure --approve-csrs --watch --interval 2
+cargo run -p opcua-server -- --profile secure_8840 --approve-csrs
+cargo run -p opcua-server -- --profile secure_8840 --approve-csrs --watch --interval 2
 # 只做安全预检，不启动 Server；列出信任证书，有错误时退出码非 0
-cargo run -p opcua-server -- --profile secure --check-security
+cargo run -p opcua-server -- --profile secure_8840 --check-security
 # 被拒的客户端证书（rejected_dir）：无 TUI 也能查看并提升信任
-cargo run -p opcua-server -- --profile secure --list-rejected
-cargo run -p opcua-server -- --profile secure --trust config/pki/rejected/<文件>.der --trust-mode auto
-# 显式路径：在命令后加 --config config/server.toml --points config/points.toml
+cargo run -p opcua-server -- --profile secure_8840 --list-rejected
+cargo run -p opcua-server -- --profile secure_8840 --trust config/pki/rejected/<文件>.der --trust-mode auto
+# 显式路径：在命令后加 --config config/server_8840.toml --points config/points.toml
 ```
 
-`--approve-csrs` 只接受能匹配到 `server.toml` 已登记安全连接（stem 等于连接 id 或 ApplicationURI 唯一匹配）的 CSR：校验自签、SAN/URI/endpoint 主机、禁止 `CA:TRUE` 请求、RSA ≥ 2048 / EC ≥ P-256、目标证书未过期（`--force` 可覆盖），通过即用本地 CA 签发到 `config/pki/csr-issued/<stem>.der`，原件归档到 `csr-processed/`，被拒的移到 `csr-rejected/` 并写 `.reason`；每次动作追加 `csr-audit.log`。签发结果若对应本机 `pki/<stem>.key`，会自动回填该连接的证书路径并写回配置（含备份）。
-初始化成功后会把证书/私钥/信任目录/`rejected_dir` 路径写回 `server.toml`（只改目标连接的 security 段，原文件留 `.bak`）。外部 CA 签发后的 `--import-cert` 会校验 Application URI、endpoint SAN、有效期、证书/私钥匹配和 CA 标记，写入前备份旧证书/私钥，失败自动恢复。Server TUI 启动时也会做安全预检：证书缺失时停在预检页，按 `i` 调用同一初始化服务；运行中按 `S` 打开安全页，查看证书信息与信任证书到期摘要、按 `a` 用本地 CA 代签 CSR、按 `i` 回填外部 CA 已签发的证书/私钥（校验 URI/SAN/密钥匹配并备份旧文件）、把 rejected 目录里的被拒证书提升为信任 CA/叶子证书（两步确认，不删原文件），或按 `R` 轮换叶子证书（有根 CA 时信任链不变，旧证书/私钥自动备份）。
+`--approve-csrs` 只接受能匹配到配置（`server_8840.toml` / `server_8841.toml`，用 `--profile` 或 `--config` 指定）已登记安全连接（stem 等于连接 id 或 ApplicationURI 唯一匹配）的 CSR：校验自签、SAN/URI/endpoint 主机、禁止 `CA:TRUE` 请求、RSA ≥ 2048 / EC ≥ P-256、目标证书未过期（`--force` 可覆盖），通过即用本地 CA 签发到 `config/pki/csr-issued/<stem>.der`，原件归档到 `csr-processed/`，被拒的移到 `csr-rejected/` 并写 `.reason`；每次动作追加 `csr-audit.log`。签发结果若对应本机 `pki/<stem>.key`，会自动回填该连接的证书路径并写回配置（含备份）。
+初始化成功后会把证书/私钥/信任目录/`rejected_dir` 路径写回对应实例配置 `server_8840.toml` / `server_8841.toml`（只改目标连接的 security 段，原文件留 `.bak`）。外部 CA 签发后的 `--import-cert` 会校验 Application URI、endpoint SAN、有效期、证书/私钥匹配和 CA 标记，写入前备份旧证书/私钥，失败自动恢复。Server TUI 启动时也会做安全预检：证书缺失时停在预检页，按 `i` 调用同一初始化服务；运行中按 `S` 打开安全页，查看证书信息与信任证书到期摘要、按 `a` 用本地 CA 代签 CSR、按 `i` 回填外部 CA 已签发的证书/私钥（校验 URI/SAN/密钥匹配并备份旧文件）、把 rejected 目录里的被拒证书提升为信任 CA/叶子证书（两步确认，不删原文件），或按 `R` 轮换叶子证书（有根 CA 时信任链不变，旧证书/私钥自动备份）。
 
 输出到 `config/pki/`（已被 `.gitignore` 忽略，不要入库）：
 
 ```
 config/pki/
-  ca/ca.der, ca/ca.key                 开发根 CA
-  server.der, server.key               服务端叶子证书/私钥
-  client.der, client.key               客户端叶子证书/私钥
+  ca/ca.der, ca/ca.key, ca/ca.pem      开发根 CA（ca.pem 是本机 LibreSSL 签发用的 PEM 副本）
+  server.der/.key                      8840 / opcua-main 的服务端证书/私钥
+  server_secondary.der/.key            8841 / opcua-secondary 的服务端证书/私钥
+  client.der/.key                      客户端证书/私钥（SAN 含 localhost、127.0.0.1、172.17.2.162）
   trust-client/                        客户端信任目录（根 CA）
-  trust-server/                        服务端信任目录（根 CA）
+  trust-server/                        服务端信任目录（根 CA + 已信任的客户端证书，如 CTT 的 ctt_appT）
 ```
 目录式审批队列使用同一 `pki/` 下的 `csr-inbox/`（待审 CSR）、`csr-issued/`（签发结果）、`csr-processed/`、`csr-rejected/`（含 `.reason`）与 `csr-audit.log`（每次签发/拒绝追加一行）。
 
-证书 SAN 已包含 `localhost`、`127.0.0.1` 与对应的 Application URI。脚本每次重跑都会重建 CA 并清空信任目录，已经运行的客户端需要重启；只换服务端叶子证书用：
+服务端证书 SAN 只包含局域网 IP 与对应的 Application URI（只有客户端证书保留 `localhost` / `127.0.0.1`）。`gen-dev-certs.sh` 默认重建 CA 并清空信任目录，已经建立信任的客户端需要重新信任，保留 CA 用 `--keep-ca`。只换某一张服务端叶子证书（CA 与信任目录不动）用：
 
 ```sh
-./scripts/rotate-server-cert.sh
+./scripts/rotate-server-cert.sh                              # 默认 config/pki + server（8840）
+./scripts/rotate-server-cert.sh config/pki server_secondary  # 轮换 8841 的 server_secondary.der
 ```
 
 服务端约 1 秒内自动重载新证书，客户端不用改信任目录。脚本不生成 CRL；配置了 `crl_list` 时按 [docs/安全配置与多实例.md](docs/安全配置与多实例.md) 用 `openssl ca -gencrl` 生成并转 DER。
 
-证书、私钥、信任目录在 `config/server.toml`、`config/client.toml` 的 `[connections.opcua.security]` 中配置；`certificate` 支持 DER/PEM，`private_key` 支持 DER/PEM，`trust_list` 目录内的信任证书必须是 DER。
+证书、私钥、信任目录在 `config/server_common.toml`（公共默认值）与 `config/server_8840.toml` / `server_8841.toml`（各实例证书路径）、`config/client.toml` 的 `[connections.opcua.security]` 中配置；`certificate` 支持 DER/PEM，`private_key` 支持 DER/PEM，`trust_list` 目录内的信任证书必须是 DER。
 
 ### 3. 构建
 
@@ -114,31 +124,49 @@ cargo build -p opcua-server -p opcua-client-tui -p opcua-server-tui
 cargo run -p opcua-server-tui
 ```
 
-启动入口是 `config/active.toml`：里面的 `profile` 决定用哪套 `server` + `points`，路径相对 `config/`。仓库默认是 `profile = "secure"`（首次运行先执行 `./scripts/gen-dev-certs.sh`）；本机无安全联调时传 `--profile no_security`。
+启动入口是 `config/active.toml`：里面的 `profile` 决定用哪套 `server` + `points`，路径相对 `config/`。仓库默认是 `profile = "secure_8840"`（首次运行先执行 `./scripts/gen-dev-certs.sh`）；本机无安全联调时传 `--profile no_security`。
 
-- `secure` 配置档：`config/server.toml` + `config/points.toml`，`Basic256Sha256 / SignAndEncrypt`，用户名 `operator` / `operator-secret`、`viewer` / `viewer-secret`。
+- `secure_8840` 配置档：`config/server_8840.toml` + `config/points.toml`，`opcua-main` → `8840`，`Basic256Sha256 / SignAndEncrypt`，用户名 `operator` / `operator-secret`、`viewer` / `viewer-secret`。
+- `secure_8841` 配置档：`config/server_8841.toml` + `config/points.toml`，`opcua-secondary` → `8841`，同一套安全策略与账号。两份实例配置的公共部分（命名空间、安全策略/模式、信任目录、用户、mDNS/LDS 注册）来自 `config/server_common.toml`（`extends = "server_common.toml"`）。
 - `no_security` 配置档：`config/server-no-security.toml` + `config/points-no-security.toml`，`None/None` + 匿名。endpoint 默认 `opc.tcp://0.0.0.0:8850`（本机可连 `127.0.0.1:8850`，避开安全档的 8840/8841），内置 LDS 在 `4840`；点表去掉了 `read_roles/write_roles` 和 `[[methods]]`，因为无用户时点表不能带角色，否则启动会报“点位配置了 read_roles/write_roles，但未配置 security.users”。
 
 不改文件，临时切换配置档：
 
 ```sh
+cargo run -p opcua-server-tui -- --profile secure_8840
+cargo run -p opcua-server-tui -- --profile secure_8841
 cargo run -p opcua-server-tui -- --profile no_security
-cargo run -p opcua-server-tui -- --profile secure
 ```
 
-`no_security` 的业务端点使用 `8850`，与 `secure` 档的 `8840/8841` 错开；若 `4840` 被其他服务占用，需停掉占用进程，或同时修改 `lds_server.port` 与 `discovery.lds.url`。
+一个进程只加载一份 server 配置，8840 与 8841 要各自启动一个终端/进程（各自独立的点位存储与 LDS 注册）。
+
+配置文件关系：
+
+```
+config/active.toml              启动入口：profile → server 文件 + points 文件；[tui].log_lines 日志保留条数（默认 20）
+config/server_common.toml       安全档公共配置：[application] + [defaults.opcua]
+config/server_8840.toml         8840 实例：extends = "server_common.toml"，只写 id / endpoint / application_uri / 证书路径
+config/server_8841.toml         8841 实例：同上，证书 server_secondary
+config/server-no-security.toml  8850 无安全档（独立完整配置，不继承公共配置）
+```
+
+继承规则：子文件同名字段覆盖公共默认值；表逐层合并，数组（`users`）整体替换；只支持一层继承，公共配置里不能写 `[[connections]]`；热重载只监听入口文件（`server_8840.toml` / `server_8841.toml`），改 `server_common.toml` 后需重启进程。
+
+`no_security` 的业务端点使用 `8850`，与安全档的 `8840/8841` 错开；若 `4840` 被其他服务占用，需停掉占用进程，或同时修改 `lds_server.port` 与 `discovery.lds.url`。
 
 `--config` / `--points` 仍保留为直接指定文件的逃生口，但不要和 `--profile` 混用；两个都给出时不会读取 `active.toml`。TUI 会把解析后的实际路径同时用于自身和它拉起的 `opcua-server` 子进程。UaExpert 直连 `no_security` 端点时，Endpoint 写 `opc.tcp://127.0.0.1:8850`（跨机改成 Server 的局域网 IP），安全策略选 `None / None`、认证选 `Anonymous`；要让 UaExpert 通过 LDS 发现，在自定义发现地址里填 `opc.tcp://127.0.0.1:4840`（跨机填 `opc.tcp://<Server-IP>:4840`）。
 
 安全配置跨机使用时，除改 `endpoint` 外，还必须把局域网 IP 加进 `scripts/gen-dev-certs.sh` 的 server SAN 并重新生成证书，否则 UaExpert 会报证书主机名不匹配。
 
-`secure` 配置档的 `config/server.toml` 同时提供所有启用的 Server：`opcua-main` → `opc.tcp://127.0.0.1:8840`，`opcua-secondary` → `opc.tcp://127.0.0.1:8841`。`--server` 只决定主面板监控哪一个：
+安全档的两份实例配置分别提供：`config/server_8840.toml` → `opcua-main` @ `opc.tcp://127.0.0.1:8840`，`config/server_8841.toml` → `opcua-secondary` @ `opc.tcp://127.0.0.1:8841`，公共默认值在 `config/server_common.toml`。启动 8841：
 
 ```sh
-cargo run -p opcua-server-tui -- --server opcua-secondary
+cargo run -p opcua-server-tui -- --profile secure_8841
 ```
 
-Server TUI 顶部 `Server overview` 汇总实例/端点、连接状态、会话数、点位数与质量统计；宽屏追加 uptime 与进程 CPU/RSS，终端高度不足 30 行时自动进入 compact。右侧 `Server instances` 列出本进程拉起的其他启用实例，底部默认 `Server log`（`e` 聚焦，`Tab` 切换 `UA events`）。
+`--server <id>` 用于在包含多条连接的配置里指定主面板监控对象（拆分后的单连接配置可不传）。
+
+Server TUI 顶部 `Server overview` 汇总实例/端点、连接状态、会话数、点位数与质量统计；宽屏追加 uptime 与进程 CPU/RSS，终端高度不足 30 行时自动进入 compact。右侧 `Server instances` 列出本进程拉起的其他启用实例（拆分后每个进程只有当前一个实例），底部默认 `Server log`（`e` 聚焦，`Tab` 切换 `UA events`；默认保留最近 20 条，可在 `config/active.toml` 的 `[tui].log_lines` 调整；聚焦后 `↑↓` / `PgUp` / `PgDn` / `Home` / `End` 滚动查看历史、`x` 清空）。
 
 数据源可选（`--source` 会透传给 `opcua-server` 子进程）：
 
@@ -177,7 +205,7 @@ cargo run -p opcua-client-tui -- --root views
 cargo run -p opcua-server
 ```
 
-但不要同时手动启动 `opcua-server` 和 Server TUI，否则 8840/8841 会被两个进程同时监听。
+但不要同时手动启动 `opcua-server` 和 Server TUI：两者默认都走 `secure_8840`，会同时监听 8840 导致后启动的失败；8841 同理，`secure_8841` 只跑一份。
 
 ### 5. 客户端常用操作
 
@@ -259,9 +287,14 @@ opcua-lab-release/
   opcua-server-tui(.exe)
   opcua-client-tui(.exe)
   config/
-    server.toml
+    active.toml
+    server_common.toml
+    server_8840.toml
+    server_8841.toml
+    server-no-security.toml
     client.toml
     points.toml
+    points-no-security.toml
     pki/                开发证书，仅实验环境随包分发
 ```
 
@@ -322,7 +355,7 @@ cargo run -p comm-opcua --example mdns_check
 
 ## 已实现能力（摘要）
 
-- **Server**：多实例共享 `PointStore`、单端点多 Namespace（对象/点位/View 按 URI 归属，方法随父对象，诊断固定主 ns）、安全通道与角色授权、诊断节点、写入/会话审计、点位配置热重载；
+- **Server**：同一配置内多实例共享 `PointStore`（拆成 `server_8840.toml` / `server_8841.toml` 后是两个进程、各自一份点位存储）、单端点多 Namespace（对象/点位/View 按 URI 归属，方法随父对象，诊断固定主 ns）、安全通道与角色授权、诊断节点、写入/会话审计、点位配置热重载；
 - **可替换点位数据源**：`server/simulation.rs` 定义推送式 `PointValueSource`，数据源自己控制节奏，通过 `PointUpdateSink::send` 交给生命周期写入 `PointStore`；默认 `SimulationSource` 内部按 20ms tick 检查、按点位 `interval_ms` 推送（默认 1s，可配 20ms），入口已打通：`opcua-server --source simulation|static`（Server TUI 同名参数透传），`static` 为不产数的 `StaticSource`；正式采集用 `CollectorSource` 适配器骨架（采集线程 `handle.publish`，按点位合并最新值后转发）或自实现 trait，经 `run_server_with_source` 注入，地址空间、订阅、诊断与热重载全部复用；
 - **Client**：连接状态机 + 心跳判活 + 指数退避、递归 Browse（多 Namespace 发现与别名前缀）、类型化读写、批处理、订阅重建；
 - **数据质量**：`FreshnessPolicy`（`reliability.stale_after_ms`）把陈旧值降为 `Uncertain`，断线置 `Bad` 并清空值，三条断线路径统一处理；

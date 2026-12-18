@@ -1,0 +1,25 @@
+# 安全档实例二：opcua-secondary，监听 8841，证书 config/pki/server_secondary.der。
+# 公共部分（命名空间、安全策略/模式、信任目录、用户、mDNS/LDS 注册）见 server_common.toml。
+#
+# 启动（与 8840 各自独立进程，互不依赖）：
+#   cargo run -p opcua-server-tui -- --profile secure_8841
+#   ./target/debug/opcua-server --config config/server_8841.toml --points config/points.toml
+#
+# 证书名 server_secondary 由 scripts/gen-dev-certs.sh 的参数决定，与 8840 的 server 分开；
+# 换证书名时记得同步改下面的 certificate / private_key。
+
+extends = "server_common.toml"
+
+[[connections]]
+id = "opcua-secondary"
+protocol = "opcua"
+role = "server"
+enabled = true
+
+[connections.opcua]
+endpoint = "opc.tcp://0.0.0.0:8841"
+application_uri = "urn:dtsp:opcua:server:secondary"
+
+[connections.opcua.security]
+certificate = "config/pki/server_secondary.der"
+private_key = "config/pki/server_secondary.key"

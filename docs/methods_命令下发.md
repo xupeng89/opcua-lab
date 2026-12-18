@@ -60,7 +60,7 @@ idempotent = true
 
 - 方法节点注册在对象下，`role` 为唯一允许调用的角色（`admin` 例外）；
 - 权限检查走 open62541 的 `getUserExecutableOnObject`，在进入业务回调前返回 `BadUserAccessDenied`；
-- **配置了 methods 必须配置 `server.toml` 的 `security.users`**，否则启动失败；这与点位 `read_roles/write_roles` 的约束一致；
+- **配置了 methods 必须配置 `security.users`**（公共配置 `server_common.toml` 的 `[defaults.opcua.security]` 或实例文件的 `[connections.opcua.security]`），否则启动失败；这与点位 `read_roles/write_roles` 的约束一致；
 - None 安全策略不能使用用户名密码登录，因此 methods 实际需要 Basic256Sha256 等安全端点；本地调试可显式打开 `allow_none_sessions = true`，但不建议用于交付。
 
 ## 3. 审计与错误码

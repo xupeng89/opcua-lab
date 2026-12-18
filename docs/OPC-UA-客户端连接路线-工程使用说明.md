@@ -57,7 +57,7 @@ flowchart LR
 # 1. 生成本地开发证书（config/pki 不入库，首次必须执行）
 ./scripts/gen-dev-certs.sh
 
-# 2. 启动 Server（默认 8840；server.toml 里还有 8841 第二个实例）
+# 2. 启动 Server（默认 8840；8841 第二个实例另起一个进程：--profile secure_8841）
 cargo run -p opcua-server
 
 # 3. 另开终端启动 Client
@@ -72,7 +72,7 @@ cargo run -p opcua-client-tui -- --connection opcua-client-secondary
 
 | 文件 | 管什么 | 关键字段 |
 | --- | --- | --- |
-| `config/server.toml` | Server 的 endpoint、安全策略、用户与角色 | `endpoint`、`security_policy`、`security_mode`、`security.users` |
+| `config/server_8840.toml` / `server_8841.toml` + `config/server_common.toml` | Server 的 endpoint、安全策略、用户与角色 | 实例文件写 `endpoint`/`certificate`；公共配置 `[defaults.opcua]` 写 `namespace_uri`、`security_policy`、`security_mode`、`security.users` |
 | `config/client.toml` | Client 连哪个 endpoint、用什么身份、订阅参数 | `endpoint`、`namespace_uri`、`subscription`、`reliability` |
 | `config/points.toml` | 点表：有哪些点位、类型、初值、读写权限 | `id`、`parent`、`data_type`、`access`、`limits`、`simulation` |
 
@@ -389,7 +389,7 @@ sequenceDiagram
 
 | 你想做的事 | 改哪里 | 注意 |
 | --- | --- | --- |
-| 连另一台 Server | `client.toml` 的 `endpoint` | 端口要与 `server.toml` 一致 |
+| 连另一台 Server | `client.toml` 的 `endpoint` | 端口要与对应实例配置一致（8840 / 8841 / 8850） |
 | 换命名空间 | `namespace_uri` | 不要写 `ns=` 索引 |
 | 关掉加密做调试 | `security_policy = "None"` + `security_mode = "None"` | 仅内网实验 |
 | 证书校验不通过 | 见步骤三：开发环境重跑 `gen-dev-certs.sh`；接第三方时把对方根 CA 的 DER 放进对应信任目录 | 不要用 `accept_all` 长期顶替 |
@@ -397,7 +397,7 @@ sequenceDiagram
 | 频繁误判断线 | 放宽 `max_heartbeat_failures` / 拉长 `heartbeat_timeout_ms` | 先确认网络抖动，不要靠重连掩盖 |
 | 写入被拒 | 查 `points.toml` 的 `access`、`limits`、`write_roles` | 业务拒绝是设计而非故障 |
 | 新增点位 | `points.toml` 加 `[[points]]` | 改后热重载，无需重启进程 |
-| 让其他客户端发现本机 Server | `server.toml` 的 `[connections.opcua.lds_server]` | 独立端口，不能与 `endpoint` 相同；配了 `discovery.lds` 则不再自动注入 |
+| 让其他客户端发现本机 Server | Server 配置的 `[connections.opcua.lds_server]`（安全档公共项在 `server_common.toml` 的 `[defaults.opcua.lds_server]`，单实例覆盖写进 `server_8840.toml`） | 独立端口，不能与 `endpoint` 相同；配了 `discovery.lds` 则不再自动注入 |
 
 ---
 

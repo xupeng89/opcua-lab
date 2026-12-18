@@ -57,7 +57,7 @@ cargo run -p opcua-client-tui -- --connection opcua-client-main
 cargo run -p opcua-client-tui -- --connection opcua-client-secondary
 ```
 
-多 Server 模式下，每个 Server 独立连接、发现点位、建立订阅并重连；切换标签不会断开后台连接。Workspace 用每个标签的 `App` 快照渲染当前 Server，后台会话继续更新。绘制开销有四道限制：一次发布内的点位更新和事件先合并再画一帧；每个后台标签每 250ms 最多回传一份快照（连接状态变化时立即回传，保证标签行的状态标记及时）；快照通道有界（8 份），主循环处理按键或重绘期间到达的旧快照直接丢弃，不随运行时长堆积；主循环把排队中的快照一次取完，每个标签只按最新一份重绘。10,000 点位时克隆一份 `App` 约 0.8ms（debug 构建），折合每个标签每秒约 3ms；日志（120 条）与事件队列（1024 条）同样有上限。基线可用 `cargo test -p opcua-client-tui app_clone_cost -- --ignored --nocapture` 复测。
+多 Server 模式下，每个 Server 独立连接、发现点位、建立订阅并重连；切换标签不会断开后台连接。Workspace 用每个标签的 `App` 快照渲染当前 Server，后台会话继续更新。绘制开销有四道限制：一次发布内的点位更新和事件先合并再画一帧；每个后台标签每 250ms 最多回传一份快照（连接状态变化时立即回传，保证标签行的状态标记及时）；快照通道有界（8 份），主循环处理按键或重绘期间到达的旧快照直接丢弃，不随运行时长堆积；主循环把排队中的快照一次取完，每个标签只按最新一份重绘。10,000 点位时克隆一份 `App` 约 0.8ms（debug 构建），折合每个标签每秒约 3ms；日志（默认保留 20 条，可在 `active.toml` 的 `[tui].log_lines` 调整）与事件队列（1024 条）同样有上限。基线可用 `cargo test -p opcua-client-tui app_clone_cost -- --ignored --nocapture` 复测。
 
 Client TUI 默认从 `config/client_project.toml` 恢复当前项目，按 `S` 保存，`q` / `Ctrl-C` 退出前也会保存。项目文件保存激活标签、每个连接的浏览方式/浏览根、命名 Watch View 及点位/启停状态、已发现的服务器列表（含 `a` 手动添加的设备）；运行中关闭的 Server 也会保留状态，重新按 `N` 添加时恢复。连接端点、安全、证书和密码仍来自 `client.toml`，不写入项目文件。用 `--project <path>` 可以切换项目文件：
 
@@ -116,7 +116,7 @@ cargo run -p opcua-server-tui -- --root views
 | 监听范围 | `g` 打开 Watch Views 面板；面板内 `↑↓` 选择、空格切换 All points 或某个视图、`Enter` 应用（只重建订阅范围，不重连）、`n` 新建视图并输入名称、`x` 删除选中的视图、`Esc` 或 `g` 关闭面板 |
 | 服务器发现 | `d` 局域网探测、`m` mDNS 浏览、`l` LDS 查询、`a` 手动添加 `host[:port]`；节点树里按 `Tab`（已有设备时）进入设备列表，`↑↓` 选择、`Enter` 连接选中的服务器（只换端点，安全配置不变）、`Esc` 或 `Tab` 回到节点树 |
 | 证书页（Client） | `K` 打开/关闭当前 Server 标签的证书页：`g` 生成客户端证书（有本地 CA 时 CA 签发）、`e` 导出 CSR、`a` 用本地 CA 代签 CSR、`i` 导入证书/私钥（校验密钥匹配、Application URI 与有效期）、`[` / `]` 切换多证书组、`s` 读取并展示服务端证书（校验 endpoint SAN，显示到期日与当前信任状态）、`u` 信任刚读取的服务端证书 / `t` 按路径信任 CA、`r` 刷新；生成/导入/信任/代签都需 `y` 二次确认，路径写入 `client.toml`，已有证书先备份 |
-| 底部面板 | `e` 聚焦/离开事件区；聚焦时 `Tab` 或 `t` 在 UA 事件与本地日志间切换、`↑↓`/`Home/End`/`PgUp/PgDn` 滚动、`x` 清空事件队列、`Esc` 离开 |
+| 底部面板 | `e` 聚焦/离开事件区；聚焦时 `Tab` 或 `t` 在 UA 事件与本地日志间切换；事件页签 `↑↓` 选事件；日志页签 `↑↓` / `PgUp/PgDn` / `Home/End` 滚动保留的历史日志（回到最新后恢复自动跟随），标题显示 `起-止/总数`；`x` 清空当前页签（日志或事件队列）；`Esc` 离开 |
 
 `1` / `2` / `3` 切换浏览方式：Objects、服务端 Views、客户端 Watch。`v` 是 TUI 的“Watch 视图 / 完整 Browse 树”开关，只在已经应用 Watch 范围（`g` 建视图并 `Enter` 应用）后才有意义；没有 Watch View 时按 `v` 不会产生服务端 View，也不会切换节点树。
 
@@ -128,9 +128,9 @@ Server TUI 复用 Client TUI 的节点树、Live values、Discover、Watch View 
 
 - 顶部 `Server overview` 替代客户端的三行连接摘要；实例/端点、会话数、点位数、质量统计始终可见，Uptime/Sim updates/Writes/Rejects 与进程 CPU/RSS 仅在高度足够的宽屏显示。
 - 主区域仍是三列：Nodes、Live values、右侧上半 `Server instances` + 下半 `Point details`；实例表只列 `--server` 主实例和本进程拉起的其他启用 Server。
-- 底部 `Server log` 默认展示子进程日志与 `[server]` 前缀行；按 `e` 聚焦、`Tab` 切到 `UA events`。日志面板行数随终端高度伸缩，不再是固定 6 行。
+- 底部 `Server log` 默认展示子进程日志与 `[server]` 前缀行；按 `e` 聚焦、`Tab` 切到 `UA events`。日志默认保留最近 20 条（`config/active.toml` 的 `[tui].log_lines` 可调，最小 1），面板只显示其中一屏（常规 8 行、compact 5 行，含边框），聚焦后 `↑↓` / `PgUp/PgDn` / `Home/End` 滚动查看历史、`x` 清空日志、`Esc` 离开；滚回最新位置后继续自动跟随新日志。
 - Controls 在服务端固定为两行，窄屏也能看到 `e log`、`Tab disc`、`X clear`、`A all` 等动作。
-- 启动前安全预检：证书/私钥/信任目录/用户配置有致命问题时停在预检页，`c` 可先建本地根 CA 并分发到信任目录，`i` 初始化（生成证书/用 CA 签发并写回 `server.toml`，留 `.bak`）、`Enter` 仍要继续、`q` 退出。运行中按 `S` 打开安全页：显示当前证书摘要（CN、签发者、到期日、指纹、SAN）、证书路径、信任目录（信任证书数量与最近到期日）、rejected 目录与被拒证书列表；`a` 输入待签发的 CSR 路径，按 `y` 用本地 CA 签发为 `<csr>.der`；`i` 输入外部 CA 已签发的证书/私钥路径，校验后回填并写回 `server.toml`；`↑↓` 选择、`t` 选择信任方式、`R` 轮换叶子证书、`y` 二次确认（信任/轮换/导入）、`n` 取消、`r` 刷新、`c` 写回 `rejected_dir` 默认路径、`Esc`/`S` 关闭。信任操作不会删除 rejected 原文件；轮换会先备份旧证书/私钥，有 `pki/ca` 时用现有 CA 签发，否则自签名。两者写入后约 1 秒配置热重载，轮换期间客户端会短暂断线并需重新验证信任。
+- 启动前安全预检：证书/私钥/信任目录/用户配置有致命问题时停在预检页，`c` 可先建本地根 CA 并分发到信任目录，`i` 初始化（生成证书/用 CA 签发并写回当前 profile 的实例文件 `server_8840.toml` / `server_8841.toml`，留 `.bak`）、`Enter` 仍要继续、`q` 退出。运行中按 `S` 打开安全页：显示当前证书摘要（CN、签发者、到期日、指纹、SAN）、证书路径、信任目录（信任证书数量与最近到期日）、rejected 目录与被拒证书列表；`a` 输入待签发的 CSR 路径，按 `y` 用本地 CA 签发为 `<csr>.der`；`i` 输入外部 CA 已签发的证书/私钥路径，校验后回填并写回当前 profile 的实例文件；`↑↓` 选择、`t` 选择信任方式、`R` 轮换叶子证书、`y` 二次确认（信任/轮换/导入）、`n` 取消、`r` 刷新、`c` 写回 `rejected_dir` 默认路径、`Esc`/`S` 关闭。信任操作不会删除 rejected 原文件；轮换会先备份旧证书/私钥，有 `pki/ca` 时用现有 CA 签发，否则自签名。两者写入后约 1 秒配置热重载，轮换期间客户端会短暂断线并需重新验证信任。
 - 80x24 已验证不越界；120x40 已验证实例表、日志和 Point details 完整显示。
 
 ## 压力与长期运行测试
@@ -210,6 +210,6 @@ Server TUI 顶部是 `Server overview`：第一行显示实例 ID 与 endpoint�
 
 右侧 `Server instances` 第一行是 `--server` 选中的实例，下面每行汇总其他启用的 Server，由独立的后台监控连接更新状态；`Cli` 同样扣除了该监控连接自身。`Point details` 在实例表下方，显示当前选中节点的类型、质量、时间戳和元数据。
 
-底部默认显示 `Server log`：接入子进程 stdout/stderr（前缀 `[server]`）并过滤周期性的 `[Source:*] ... revision=` 数据源更新行（频率由点位 `interval_ms` 决定），写入、错误和安全相关日志保留。按 `e` 聚焦当前页签，`Tab` 在 `Server log` 与 `UA events` 之间切换；有未读 UA 事件时面板上方出现提示，切到 `UA events` 后标题显示未读计数。会话列表尚未接入事件区。
+底部默认显示 `Server log`：接入子进程 stdout/stderr（前缀 `[server]`）并过滤周期性的 `[Source:*] ... revision=` 数据源更新行（频率由点位 `interval_ms` 决定），写入、错误和安全相关日志保留。日志缓冲默认保留最近 20 条（`config/active.toml` 的 `[tui].log_lines`，默认 20；超出丢弃最旧一条，0 按 1 处理）；按 `e` 聚焦当前页签，`↑↓`/`PgUp/PgDn`/`Home/End` 滚动历史，滚到最新后恢复自动跟随，`x` 清空当前页签，`Tab` 在 `Server log` 与 `UA events` 之间切换；有未读 UA 事件时面板上方出现提示，切到 `UA events` 后标题显示未读计数。会话列表尚未接入事件区。
 
 关闭窗口、`Ctrl-C`、`kill`（SIGTERM）都会走正常退出流程，向服务端发送 `CloseSession`；`kill -9` 无法拦截，服务端会保留该会话直到超时。

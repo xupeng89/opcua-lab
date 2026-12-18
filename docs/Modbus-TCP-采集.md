@@ -18,7 +18,7 @@ Modbus PLC ──► comm-modbus（协议 + 采集）
 
 ## 配置
 
-连接（`config/server.toml`，仓库里已带一条 `enabled = false` 的示例）：
+连接（加到当前实例文件 `config/server_8840.toml` / `config/server_8841.toml`，或 `config/server-no-security.toml`；仓库当前不再预置注释状态的示例，按下面字段加一条）：
 
 ```toml
 [[connections]]
@@ -91,7 +91,7 @@ word_order = "big"      # 32 位跨两寄存器时的高低位顺序
 ## 怎么跑
 
 ```sh
-# 1. 启用 config/server.toml 里的 modbus 连接，按现场改地址
+# 1. 在 config/server_8840.toml / server_8841.toml（或 server-no-security.toml）里加一条 modbus_tcp 连接，按现场改地址
 # 2. 把要采集的点位写进 config/points.toml（参考 points-modbus-demo.toml）
 cargo run -p opcua-server -- --source modbus
 ```

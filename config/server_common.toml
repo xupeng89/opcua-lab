@@ -1,0 +1,63 @@
+# 安全档公共配置：server_8840.toml / server_8841.toml 共用。
+#
+# 两个实例配置第一行写 `extends = "server_common.toml"` 即继承本文件：
+#   - [application]：子文件没写就整段用这里的；写了则逐字段合并，子文件优先；
+#   - [defaults.opcua]：每个 OPC UA 连接的底稿，与子文件的 [connections.opcua] 逐层合并，
+#     子文件同名字段优先；数组（users）整体替换，不按元素合并；
+#   - 公共配置只允许 [application] 与 [defaults.<protocol>]，不能再 extends。
+#
+# 注意：配置热重载只监听入口文件（server_8840.toml / server_8841.toml），
+# 改本文件后需要重启对应进程才会生效。
+#
+# 每个实例各自写的部分：
+#   server_8840.toml → id/endpoint/application_uri/certificate/private_key（8840，server.der）
+#   server_8841.toml → id/endpoint/application_uri/certificate/private_key（8841，server_secondary.der）
+
+[application]
+name = "DTSP Communication Server"
+config_version = 1
+
+[defaults.opcua]
+# 单命名空间写法；多命名空间改用 namespace_uris = [...]（两种写法互斥）。
+namespace_uri = "urn:dtsp:opcua:lab"
+security_policy = "Basic256Sha256"
+security_mode = "SignAndEncrypt"
+
+[defaults.opcua.security]
+# 证书 certificate / private_key 每个实例一份，写在各自的 server_884x.toml 里。
+trust_list = "config/pki/trust-server"   # 受信客户端证书；根 CA 也要放这里
+rejected_dir = "config/pki/rejected"     # 不受信客户端证书落盘（CN[指纹].der），核对后可移入 trust_list
+# allow_none_sessions = true             # 仅调试：None 通道默认只做 GetEndpoints 发现
+# accept_all = true                      # 仅实验：跳过客户端证书校验（优先于 trust_list）
+# crl_list = "config/pki/crl-server"     # 可选：DER CRL 目录
+
+# 多用户 + 点位角色授权：role = "admin" 为内置全权限角色，
+# 其他角色名需与 points.toml 的 read_roles / write_roles 对应。
+# 单用户写法是 security 段里的 username/password，与 users 不能同时配置。
+[[defaults.opcua.security.users]]
+username = "operator"
+password = "operator-secret"
+role = "operator"
+
+[[defaults.opcua.security.users]]
+username = "viewer"
+password = "viewer-secret"
+role = "viewer"
+
+# mDNS 广播（_opcua-tcp._tcp.local.），客户端可在“发现服务器”里看到本机。
+# 0.0.0.0 监听时自动换成本机局域网 IPv4；多播被拦只打日志，不影响启动。
+[defaults.opcua.discovery.mdns]
+enabled = true
+
+# 内置 LDS：本机 4840 已由 no_security 档（server-no-security.toml，端口 8850）的进程占用，
+# 这里两个安全实例都只注册、不提供 LDS。
+[defaults.opcua.lds_server]
+enabled = false
+
+# 注册到 4840 的 LDS：周期发 RegisterServer，停机自动注销。
+# 对端必须是 DiscoveryServer（普通 Server 会回 BadServiceUnsupported，只打日志）。
+[defaults.opcua.discovery.lds]
+enabled = true
+url = "opc.tcp://127.0.0.1:4840"
+timeout_ms = 3000
+register_interval_secs = 30           # 须明显小于 LDS 记录 TTL

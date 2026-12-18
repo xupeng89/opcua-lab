@@ -244,6 +244,9 @@ pub enum EventPaneTab {
     Logs,
 }
 
+/// TUI 日志面板默认保留的日志条数（对应 `active.toml` 的 `[tui].log_lines`）。
+pub const DEFAULT_LOG_LINES: usize = 20;
+
 /// TUI 事件队列容量：按计划取 1024，超出丢最旧并累计 dropped。
 pub const EVENT_QUEUE_CAPACITY: usize = 1024;
 
@@ -402,6 +405,10 @@ pub struct App {
     /// 分组范围下实际订阅成功的点位数（服务器缺失的点位不计入）；全量时为 None。
     pub scope_actual: Option<usize>,
     pub logs: Vec<String>,
+    /// 日志缓冲最大条数；默认 20，可由 `active.toml` 的 `[tui].log_lines` 覆盖。
+    pub log_capacity: usize,
+    /// 日志面板距最新一行的滚动偏移（0 = 跟随最新）。
+    pub log_scroll: usize,
     /// UA 事件队列（新的在后）；超过容量时丢最旧，`events_dropped` 累计。
     pub events: VecDeque<EventItem>,
     pub events_dropped: u64,
@@ -480,6 +487,8 @@ impl App {
             },
             scope_actual: None,
             logs: vec![],
+            log_capacity: DEFAULT_LOG_LINES,
+            log_scroll: 0,
             events: VecDeque::new(),
             events_dropped: 0,
             unread_events: 0,
@@ -520,13 +529,18 @@ impl App {
                 self.event_tab = EventPaneTab::Events;
             }
             self.event_selected = 0;
+            // 每次打开面板都从最新一行开始看，关闭后新日志继续自动跟随。
+            self.log_scroll = 0;
         }
     }
 
     /// 在 Events / Logs 两个页签之间切换。
     pub fn cycle_event_tab(&mut self) {
         self.event_tab = match self.event_tab {
-            EventPaneTab::Events => EventPaneTab::Logs,
+            EventPaneTab::Events => {
+                self.log_scroll = 0;
+                EventPaneTab::Logs
+            }
             EventPaneTab::Logs => EventPaneTab::Events,
         };
     }
@@ -539,11 +553,77 @@ impl App {
         self.event_selected = 0;
     }
 
+    /// 设置日志缓冲上限并立即裁剪已有日志；0 按 1 处理。
+    pub fn set_log_capacity(&mut self, capacity: usize) {
+        self.log_capacity = capacity.max(1);
+        let excess = self.logs.len().saturating_sub(self.log_capacity);
+        if excess > 0 {
+            self.logs.drain(..excess);
+        }
+        self.clamp_log_scroll();
+    }
+
     pub fn log(&mut self, text: impl Into<String>) {
+        let capacity = self.log_capacity.max(1);
+        let will_drop = self.logs.len() >= capacity;
         self.logs.push(text.into());
-        if self.logs.len() > 120 {
+        if will_drop {
             self.logs.remove(0);
         }
+        // 向上翻看历史时保持当前视窗内容不随新日志漂移：无论缓冲是否已满（满了会丢最旧），
+        // 原有行距末尾的距离都会 +1，所以偏移同步 +1。
+        if self.log_scroll > 0 {
+            self.log_scroll += 1;
+        }
+        self.clamp_log_scroll();
+    }
+
+    /// 清空日志缓冲并回到最新位置。
+    pub fn clear_logs(&mut self) {
+        self.logs.clear();
+        self.log_scroll = 0;
+    }
+
+    fn clamp_log_scroll(&mut self) {
+        let max = self.logs.len().saturating_sub(1);
+        self.log_scroll = self.log_scroll.min(max);
+    }
+
+    /// 向上（更早）滚动日志；`logs` 为空时不动作。
+    pub fn scroll_logs_up(&mut self, lines: usize) {
+        let max = self.logs.len().saturating_sub(1);
+        self.log_scroll = self.log_scroll.saturating_add(lines).min(max);
+    }
+
+    /// 向下（更新）滚动日志；到达 0 后恢复跟随最新。
+    pub fn scroll_logs_down(&mut self, lines: usize) {
+        self.log_scroll = self.log_scroll.saturating_sub(lines);
+    }
+
+    /// 跳到最旧的日志。
+    pub fn scroll_logs_top(&mut self) {
+        self.log_scroll = self.logs.len().saturating_sub(1);
+    }
+
+    /// 回到最新日志（恢复自动跟随）。
+    pub fn scroll_logs_bottom(&mut self) {
+        self.log_scroll = 0;
+    }
+
+    /// 当前日志面板可见窗口 `[start, end)`；`rows` 为面板内部行数。
+    /// 偏移超过顶部时钳到第一行；日志为空时返回 `(0, 0)`。
+    #[must_use]
+    pub fn log_window(&self, rows: usize) -> (usize, usize) {
+        let total = self.logs.len();
+        if total == 0 {
+            return (0, 0);
+        }
+        let rows = rows.max(1);
+        let offset = self.log_scroll.min(total.saturating_sub(1));
+        // 偏移接近顶部时仍显示满一屏：end 至少为 min(rows, total)。
+        let end = total.saturating_sub(offset).max(rows.min(total));
+        let start = end.saturating_sub(rows);
+        (start, end)
     }
 
     /// 采样当前进程的 CPU/RSS；保留最近 60 个 CPU 点用于顶部迷你曲线。
@@ -1389,6 +1469,82 @@ mod tests {
         app.replace_browse_root(previous, Vec::new());
         assert_eq!(app.browse_root, BrowseRoot::Standard(85));
         assert!(app.browse_root_history.is_empty());
+    }
+
+    #[test]
+    fn logs_keep_default_twenty_and_set_capacity_truncates() {
+        let mut app = App::new();
+        assert_eq!(app.log_capacity, DEFAULT_LOG_LINES);
+        for i in 0..25 {
+            app.log(format!("line-{i}"));
+        }
+        assert_eq!(app.logs.len(), 20);
+        assert_eq!(app.logs.first().unwrap(), "line-5");
+        assert_eq!(app.logs.last().unwrap(), "line-24");
+
+        app.set_log_capacity(5);
+        assert_eq!(app.logs.len(), 5);
+        assert_eq!(app.logs.first().unwrap(), "line-20");
+        assert_eq!(app.logs.last().unwrap(), "line-24");
+
+        // 0 按 1 处理，避免缓冲清空或除零式死循环。
+        app.set_log_capacity(0);
+        assert_eq!(app.log_capacity, 1);
+        assert_eq!(app.logs, vec!["line-24".to_owned()]);
+    }
+
+    #[test]
+    fn log_scroll_window_and_anchor() {
+        let mut app = App::new();
+        app.set_log_capacity(20);
+        for i in 0..20 {
+            app.log(format!("line-{i}"));
+        }
+        // 无滚动时显示最新 6 行。
+        assert_eq!(app.log_window(6), (14, 20));
+
+        app.scroll_logs_up(1);
+        assert_eq!(app.log_scroll, 1);
+        assert_eq!(app.log_window(6), (13, 19));
+
+        // 向上翻看时新日志到达：缓冲已满 → 丢掉最旧 line-0，偏移 +1 让视窗停在原内容
+        // line-13..line-18（此时位于 logs[12..18]）。
+        app.log("line-20");
+        assert_eq!(app.logs.first().unwrap(), "line-1");
+        assert_eq!(app.log_scroll, 2);
+        assert_eq!(app.log_window(6), (12, 18));
+        assert_eq!(app.logs[12], "line-13");
+        assert_eq!(app.logs[17], "line-18");
+
+        // 跳到最旧与回到最新。
+        app.scroll_logs_top();
+        assert_eq!(app.log_window(6), (0, 6));
+        app.scroll_logs_bottom();
+        assert_eq!(app.log_window(6), (14, 20));
+        assert_eq!(app.logs[19], "line-20");
+    }
+
+    #[test]
+    fn log_scroll_anchor_adjusts_while_buffer_not_full() {
+        let mut app = App::new();
+        for i in 0..10 {
+            app.log(format!("line-{i}"));
+        }
+        app.scroll_logs_up(2);
+        let before = app.log_window(4);
+        app.log("line-10");
+        assert_eq!(app.log_scroll, 3);
+        assert_eq!(app.log_window(4), before);
+
+        // 关闭/重新打开面板与清空后都回到跟随最新。
+        app.toggle_event_focus();
+        app.toggle_event_focus();
+        assert_eq!(app.log_scroll, 0);
+        app.scroll_logs_top();
+        app.clear_logs();
+        assert!(app.logs.is_empty());
+        assert_eq!(app.log_scroll, 0);
+        assert_eq!(app.log_window(4), (0, 0));
     }
 
     #[test]

@@ -5,7 +5,7 @@ use std::env;
 fn main() -> Result<()> {
     let path = env::args()
         .nth(1)
-        .unwrap_or_else(|| "config/server.toml".to_string());
+        .unwrap_or_else(|| "config/server_8840.toml".to_string());
 
     println!("检查配置: {path}");
 
