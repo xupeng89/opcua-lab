@@ -892,6 +892,105 @@ fn delete_has_property_children(server: &Server, type_node_id: &ua::NodeId) {
     }
 }
 
+/// 重建类型节点前临时摘除 open62541 删除约束会检查的引用：
+/// 向前的 HasSubtype（子类型）与反向的 HasTypeDefinition（实例）。
+struct DetachedTypeRefs {
+    subtypes: Vec<ua::NodeId>,
+    instances: Vec<ua::NodeId>,
+}
+
+fn detach_type_node_refs(server: &Server, node_id: &ua::NodeId) -> Result<DetachedTypeRefs> {
+    let mut subtypes = Vec::new();
+    let (references, _) = server
+        .browse(
+            4096,
+            &ua::BrowseDescription::default()
+                .with_node_id(node_id)
+                .with_reference_type_id(&ua::NodeId::ns0(UA_NS0ID_HASSUBTYPE))
+                .with_include_subtypes(false),
+        )
+        .with_context(|| format!("浏览类型节点 {node_id} 的子类型失败"))?;
+    for reference in references {
+        let child = reference.node_id().node_id().clone();
+        if child != *node_id && !subtypes.contains(&child) {
+            subtypes.push(child);
+        }
+    }
+    for child in &subtypes {
+        server
+            .delete_reference(
+                node_id,
+                &ua::NodeId::ns0(UA_NS0ID_HASSUBTYPE),
+                &child.clone().into(),
+                true,
+                true,
+            )
+            .with_context(|| format!("临时移除类型节点 {node_id} 的子类型引用失败"))?;
+    }
+
+    let mut instances = Vec::new();
+    let (references, _) = server
+        .browse(
+            4096,
+            &ua::BrowseDescription::default()
+                .with_node_id(node_id)
+                .with_reference_type_id(&ua::NodeId::ns0(UA_NS0ID_HASTYPEDEFINITION))
+                .with_browse_direction(&ua::BrowseDirection::INVERSE)
+                .with_include_subtypes(false),
+        )
+        .with_context(|| format!("浏览类型节点 {node_id} 的实例引用失败"))?;
+    for reference in references {
+        let instance = reference.node_id().node_id().clone();
+        if !instances.contains(&instance) {
+            instances.push(instance);
+        }
+    }
+    for instance in &instances {
+        server
+            .delete_reference(
+                instance,
+                &ua::NodeId::ns0(UA_NS0ID_HASTYPEDEFINITION),
+                &node_id.clone().into(),
+                true,
+                true,
+            )
+            .with_context(|| format!("临时移除类型节点 {node_id} 的实例引用失败"))?;
+    }
+
+    Ok(DetachedTypeRefs {
+        subtypes,
+        instances,
+    })
+}
+
+fn restore_type_node_refs(
+    server: &Server,
+    node_id: &ua::NodeId,
+    refs: &DetachedTypeRefs,
+) -> Result<()> {
+    for subtype in &refs.subtypes {
+        server
+            .add_reference(
+                node_id,
+                &ua::NodeId::ns0(UA_NS0ID_HASSUBTYPE),
+                &subtype.clone().into(),
+                true,
+            )
+            .with_context(|| format!("恢复类型节点 {node_id} 的子类型引用失败"))?;
+    }
+    for instance in &refs.instances {
+        server
+            .add_reference(
+                instance,
+                &ua::NodeId::ns0(UA_NS0ID_HASTYPEDEFINITION),
+                &node_id.clone().into(),
+                true,
+            )
+            .with_context(|| format!("恢复类型节点 {node_id} 的实例引用失败"))?;
+    }
+    Ok(())
+}
+
 /// 在线删除自定义 EventType 节点及其字段子节点。
 pub(crate) fn remove_event_type_node(
     server: &Server,
@@ -907,7 +1006,8 @@ pub(crate) fn remove_event_type_node(
     Ok(())
 }
 
-/// 在线更新自定义 EventType：DisplayName/Description 与字段集合（删除字段重加）。
+/// 在线更新自定义 EventType：DisplayName/Description 与字段集合（删除字段重加）；
+/// BrowseName 变化无法原地写属性，按同 NodeId 重建类型节点并保持子类型与实例引用。
 pub(crate) fn update_event_type_node(
     server: &Server,
     layout: &NodeLayout,
@@ -917,6 +1017,17 @@ pub(crate) fn update_event_type_node(
     let Some((ns, node_id)) = layout.event_types.get(&after.id).cloned() else {
         return Ok(());
     };
+    if before.browse_name() != after.browse_name() {
+        let super_type = event_type_super_node(&layout.event_types, after)?;
+        let detached = detach_type_node_refs(server, &node_id)?;
+        delete_has_property_children(server, &node_id);
+        server
+            .delete_node(&node_id)
+            .with_context(|| format!("重建 EventType {} 前删除旧节点失败", after.id))?;
+        add_event_type_registered(server, ns, super_type, after)?;
+        restore_type_node_refs(server, &node_id, &detached)?;
+        return Ok(());
+    }
     if before.display_name != after.display_name {
         let display_name = ua::LocalizedText::new("zh-CN", &after.display_name)?;
         server
@@ -2809,20 +2920,11 @@ fn resolve_node_namespace(
         .map(|index| ns_list[index])
 }
 
-/// 在线注册枚举类型节点、EnumValues/EnumStrings 与自定义 UA_DataType。
-pub(crate) fn register_enum_node(
+fn add_enum_data_type_node(
     server: &Server,
-    layout: &mut NodeLayout,
+    ns: u16,
     enum_config: &EnumConfig,
-) -> Result<()> {
-    let Some(ns) = resolve_node_namespace(
-        enum_config.namespace.as_deref(),
-        &layout.primary,
-        &layout.namespace_uris,
-        &layout.ns_list,
-    ) else {
-        return Ok(());
-    };
+) -> Result<ua::NodeId> {
     let node_id = ua::NodeId::string(ns, &enum_config.id);
     let display_name = ua::LocalizedText::new("zh-CN", &enum_config.display_name)?;
     let attributes = ua::DataTypeAttributes::default()
@@ -2840,8 +2942,45 @@ pub(crate) fn register_enum_node(
             attributes,
         })
         .with_context(|| format!("注册枚举类型 {} 失败", enum_config.id))?;
+    Ok(node_id)
+}
+
+fn sorted_enum_variants(enum_config: &EnumConfig) -> Vec<&comm_config::EnumVariantConfig> {
     let mut ordered: Vec<&comm_config::EnumVariantConfig> = enum_config.variants.iter().collect();
     ordered.sort_by_key(|variant| variant.value);
+    ordered
+}
+
+fn add_enum_properties(
+    server: &Server,
+    ns: u16,
+    node_id: &ua::NodeId,
+    enum_config: &EnumConfig,
+    ordered: &[&comm_config::EnumVariantConfig],
+) -> Result<()> {
+    add_enum_values_property(server, ns, node_id, &enum_config.id, ordered)?;
+    if enum_values_are_contiguous(ordered) {
+        add_enum_strings_property(server, ns, node_id, &enum_config.id, ordered)?;
+    }
+    Ok(())
+}
+
+/// 在线注册枚举类型节点、EnumValues/EnumStrings 与自定义 UA_DataType。
+pub(crate) fn register_enum_node(
+    server: &Server,
+    layout: &mut NodeLayout,
+    enum_config: &EnumConfig,
+) -> Result<()> {
+    let Some(ns) = resolve_node_namespace(
+        enum_config.namespace.as_deref(),
+        &layout.primary,
+        &layout.namespace_uris,
+        &layout.ns_list,
+    ) else {
+        return Ok(());
+    };
+    let node_id = add_enum_data_type_node(server, ns, enum_config)?;
+    let ordered = sorted_enum_variants(enum_config);
     let fields = ordered
         .iter()
         .map(|variant| {
@@ -2862,16 +3001,47 @@ pub(crate) fn register_enum_node(
     let custom_type = server
         .find_custom_data_type(&node_id)
         .with_context(|| format!("注册后找不到枚举类型 {} 的 UA_DataType", enum_config.id))?;
-    add_enum_values_property(server, ns, &node_id, &enum_config.id, &ordered)?;
-    if enum_values_are_contiguous(&ordered) {
-        add_enum_strings_property(server, ns, &node_id, &enum_config.id, &ordered)?;
-    }
+    add_enum_properties(server, ns, &node_id, enum_config, &ordered)?;
     layout
         .enum_nodes
         .insert(enum_config.id.clone(), (ns, node_id, custom_type));
     layout
         .enum_configs
         .insert(enum_config.id.clone(), enum_config.clone());
+    Ok(())
+}
+
+/// 在线更新枚举类型：BrowseName 变化通过重建同 NodeId 节点完成（自定义 UA_DataType 保持注册），
+/// 其余元数据直接写 DisplayName/Description。
+pub(crate) fn update_enum_node(
+    server: &Server,
+    layout: &mut NodeLayout,
+    before: &EnumConfig,
+    after: &EnumConfig,
+) -> Result<()> {
+    let Some((ns, node_id, _)) = layout.enum_nodes.get(&after.id).cloned() else {
+        return Ok(());
+    };
+    if before.browse_name() != after.browse_name() {
+        let detached = detach_type_node_refs(server, &node_id)?;
+        delete_has_property_children(server, &node_id);
+        server
+            .delete_node(&node_id)
+            .with_context(|| format!("重建枚举 {} 前删除旧节点失败", after.id))?;
+        add_enum_data_type_node(server, ns, after)?;
+        let ordered = sorted_enum_variants(after);
+        add_enum_properties(server, ns, &node_id, after, &ordered)?;
+        restore_type_node_refs(server, &node_id, &detached)?;
+    } else {
+        update_type_metadata(
+            server,
+            &node_id,
+            &after.id,
+            (&before.display_name, before.description.as_deref()),
+            (&after.display_name, after.description.as_deref()),
+        )?;
+    }
+    layout.enum_configs.insert(after.id.clone(), after.clone());
     Ok(())
 }
 
@@ -2887,29 +3057,25 @@ pub(crate) fn remove_enum_node(server: &Server, layout: &mut NodeLayout, id: &st
     Ok(())
 }
 
-/// 在线注册 Structure DataType 节点、默认二进制编码与自定义 UA_DataType。
-pub(crate) fn register_struct_node(
-    server: &Server,
-    layout: &mut NodeLayout,
-    struct_type: &StructTypeConfig,
-) -> Result<()> {
-    let Some(ns) = resolve_node_namespace(
-        struct_type.namespace.as_deref(),
-        &layout.primary,
-        &layout.namespace_uris,
-        &layout.ns_list,
-    ) else {
-        return Ok(());
-    };
-    let super_type = match struct_type.super_type.as_deref() {
+fn struct_super_node(struct_type: &StructTypeConfig) -> Result<ua::NodeId> {
+    match struct_type.super_type.as_deref() {
         Some(text) => text.parse::<ua::NodeId>().with_context(|| {
             format!(
                 "StructType {} 的 super_type 无法解析: {text}",
                 struct_type.id
             )
-        })?,
-        None => ua::NodeId::ns0(UA_NS0ID_STRUCTURE),
-    };
+        }),
+        None => Ok(ua::NodeId::ns0(UA_NS0ID_STRUCTURE)),
+    }
+}
+
+/// 注册结构类型节点本体与默认二进制编码节点，返回 `(类型节点, 编码节点)`。
+fn add_struct_data_type_node(
+    server: &Server,
+    ns: u16,
+    super_type: ua::NodeId,
+    struct_type: &StructTypeConfig,
+) -> Result<(ua::NodeId, ua::NodeId)> {
     let node_id = ua::NodeId::string(ns, &struct_type.id);
     let display_name = ua::LocalizedText::new("zh-CN", &struct_type.display_name)?;
     let mut attributes = ua::DataTypeAttributes::default().with_display_name(&display_name);
@@ -2946,6 +3112,26 @@ pub(crate) fn register_struct_node(
             true,
         )
         .with_context(|| format!("关联结构类型 {} 的编码节点失败", struct_type.id))?;
+    Ok((node_id, encoding_node_id))
+}
+
+/// 在线注册 Structure DataType 节点、默认二进制编码与自定义 UA_DataType。
+pub(crate) fn register_struct_node(
+    server: &Server,
+    layout: &mut NodeLayout,
+    struct_type: &StructTypeConfig,
+) -> Result<()> {
+    let Some(ns) = resolve_node_namespace(
+        struct_type.namespace.as_deref(),
+        &layout.primary,
+        &layout.namespace_uris,
+        &layout.ns_list,
+    ) else {
+        return Ok(());
+    };
+    let super_type = struct_super_node(struct_type)?;
+    let (node_id, encoding_node_id) =
+        add_struct_data_type_node(server, ns, super_type, struct_type)?;
     let mut field_nodes = Vec::with_capacity(struct_type.fields.len());
     let mut names = Vec::with_capacity(struct_type.fields.len());
     let mut kinds = Vec::with_capacity(struct_type.fields.len());
@@ -2990,6 +3176,44 @@ pub(crate) fn register_struct_node(
     Ok(())
 }
 
+/// 在线更新结构类型：BrowseName 或 super_type 变化时按同 NodeId 重建节点本体与编码节点
+/// （字段未变，自定义 UA_DataType 保持注册）；其余元数据直接写属性。
+pub(crate) fn update_struct_node(
+    server: &Server,
+    layout: &mut NodeLayout,
+    before: &StructTypeConfig,
+    after: &StructTypeConfig,
+) -> Result<()> {
+    let Some((ns, node_id, _)) = layout.struct_types.get(&after.id).cloned() else {
+        return Ok(());
+    };
+    let browse_changed = before.browse_name() != after.browse_name();
+    let super_changed = struct_super_node(before)? != struct_super_node(after)?;
+    if browse_changed || super_changed {
+        let detached = detach_type_node_refs(server, &node_id)?;
+        let encoding_node_id =
+            ua::NodeId::string(ns, &format!("{}__Encoding_DefaultBinary", after.id));
+        let _ = server.delete_node(&encoding_node_id);
+        server
+            .delete_node(&node_id)
+            .with_context(|| format!("重建结构类型 {} 前删除旧节点失败", after.id))?;
+        add_struct_data_type_node(server, ns, struct_super_node(after)?, after)?;
+        restore_type_node_refs(server, &node_id, &detached)?;
+    } else {
+        update_type_metadata(
+            server,
+            &node_id,
+            &after.id,
+            (&before.display_name, before.description.as_deref()),
+            (&after.display_name, after.description.as_deref()),
+        )?;
+    }
+    layout
+        .struct_configs
+        .insert(after.id.clone(), after.clone());
+    Ok(())
+}
+
 /// 在线删除结构类型节点与默认二进制编码节点。
 pub(crate) fn remove_struct_node(server: &Server, layout: &mut NodeLayout, id: &str) -> Result<()> {
     layout.struct_configs.remove(id);
@@ -3001,6 +3225,39 @@ pub(crate) fn remove_struct_node(server: &Server, layout: &mut NodeLayout, id: &
             .with_context(|| format!("删除结构类型 {id} 的节点失败"))?;
     }
     Ok(())
+}
+
+/// 注册单个 ObjectType 节点及其成员声明。
+fn add_object_type_node(
+    server: &Server,
+    ns: u16,
+    super_type: ua::NodeId,
+    object_type: &ObjectTypeConfig,
+    resolver: &TypeMemberResolver<'_>,
+) -> Result<ua::NodeId> {
+    let display_name = ua::LocalizedText::new("zh-CN", &object_type.display_name)?;
+    let mut attributes = ua::ObjectTypeAttributes::default()
+        .with_display_name(&display_name)
+        .with_is_abstract(object_type.is_abstract);
+    if let Some(description) = object_type.description.as_deref() {
+        attributes = attributes.with_description(&ua::LocalizedText::new("zh-CN", description)?);
+    }
+    let node_id = ua::NodeId::string(ns, &object_type.id);
+    server
+        .add_node(
+            Node::new(
+                super_type,
+                ua::NodeId::ns0(UA_NS0ID_HASSUBTYPE),
+                ua::QualifiedName::new(ns, object_type.browse_name()),
+                attributes,
+            )
+            .with_requested_new_node_id(node_id.clone()),
+        )
+        .with_context(|| format!("注册 ObjectType {} 失败", object_type.id))?;
+    for member in &object_type.members {
+        add_type_member(server, ns, &node_id, &object_type.id, member, resolver)?;
+    }
+    Ok(node_id)
 }
 
 /// 在线补注册新增的 ObjectType（支持配置内父子依赖分层）。
@@ -3067,36 +3324,13 @@ pub(crate) fn register_object_types(
                     }
                 }
             };
-            let display_name = ua::LocalizedText::new("zh-CN", &object_type.display_name)?;
-            let mut attributes = ua::ObjectTypeAttributes::default()
-                .with_display_name(&display_name)
-                .with_is_abstract(object_type.is_abstract);
-            if let Some(description) = object_type.description.as_deref() {
-                attributes =
-                    attributes.with_description(&ua::LocalizedText::new("zh-CN", description)?);
-            }
-            let node_id = ua::NodeId::string(ns, &object_type.id);
-            server
-                .add_node(
-                    Node::new(
-                        super_type,
-                        ua::NodeId::ns0(UA_NS0ID_HASSUBTYPE),
-                        ua::QualifiedName::new(ns, object_type.browse_name()),
-                        attributes,
-                    )
-                    .with_requested_new_node_id(node_id.clone()),
-                )
-                .with_context(|| format!("注册 ObjectType {} 失败", object_type.id))?;
-            for member in &object_type.members {
-                add_type_member(
-                    server,
-                    ns,
-                    &node_id,
-                    &object_type.id,
-                    member,
-                    &layout_member_resolver(layout),
-                )?;
-            }
+            let node_id = add_object_type_node(
+                server,
+                ns,
+                super_type,
+                object_type,
+                &layout_member_resolver(layout),
+            )?;
             layout
                 .object_types
                 .insert(object_type.id.clone(), (ns, node_id));
@@ -3296,7 +3530,8 @@ fn variable_type_super_node(
     }
 }
 
-/// 在线更新 ObjectType：元数据、abstract、父类型与成员声明；已有实例成员由外部同步。
+/// 在线更新 ObjectType：元数据、abstract、父类型、成员声明与 BrowseName；
+/// BrowseName 变化通过摘除子类型/实例引用后按同 NodeId 重建节点实现，已有实例成员由外部同步。
 pub(crate) fn update_object_type_node(
     server: &Server,
     layout: &NodeLayout,
@@ -3306,6 +3541,24 @@ pub(crate) fn update_object_type_node(
     let Some((ns, node_id)) = layout.object_types.get(&after.id).cloned() else {
         return Ok(());
     };
+    if before.browse_name() != after.browse_name() {
+        let super_type =
+            object_type_super_node(layout, ns, after.super_type.as_deref(), &after.id)?;
+        let detached = detach_type_node_refs(server, &node_id)?;
+        delete_aggregate_children(server, &node_id);
+        server
+            .delete_node(&node_id)
+            .with_context(|| format!("重建 ObjectType {} 前删除旧节点失败", after.id))?;
+        add_object_type_node(
+            server,
+            ns,
+            super_type,
+            after,
+            &layout_member_resolver(layout),
+        )?;
+        restore_type_node_refs(server, &node_id, &detached)?;
+        return Ok(());
+    }
     update_type_metadata(
         server,
         &node_id,
@@ -3371,11 +3624,13 @@ pub(crate) fn update_variable_type_node(
     if before.data_type != after.data_type
         || before.enum_type != after.enum_type
         || before.struct_type != after.struct_type
+        || before.browse_name() != after.browse_name()
     {
-        // open62541 拒绝直接修改 VariableType 的 DataType（且类型节点默认值按旧类型校验）。
-        // 该类型已确认无子类型和仍存在的实例引用，删除后按新属性重建同 NodeId 的类型节点即可。
+        // open62541 拒绝直接修改 VariableType 的 DataType/BrowseName：
+        // 摘除子类型与实例引用后按新属性重建同 NodeId 的类型节点，再恢复引用即可。
         let super_type =
             variable_type_super_node(layout, ns, after.super_type.as_deref(), &after.id)?;
+        let detached = detach_type_node_refs(server, &node_id)?;
         delete_aggregate_children(server, &node_id);
         server
             .delete_node(&node_id)
@@ -3387,6 +3642,7 @@ pub(crate) fn update_variable_type_node(
             after,
             &layout_member_resolver(layout),
         )?;
+        restore_type_node_refs(server, &node_id, &detached)?;
         return Ok(());
     }
     update_type_metadata(

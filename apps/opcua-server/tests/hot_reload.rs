@@ -12,8 +12,8 @@ use comm_opcua::client::{
 use common::{TempConfig, free_port, wait_connectable};
 use open62541::ua;
 use open62541_sys::{
-    UA_NS0ID_AGGREGATES, UA_NS0ID_AUDITEVENTTYPE, UA_NS0ID_FOLDERTYPE, UA_NS0ID_HASSUBTYPE,
-    UA_NS0ID_HASTYPEDEFINITION, UA_NS0ID_INT32,
+    UA_NS0ID_AGGREGATES, UA_NS0ID_AUDITEVENTTYPE, UA_NS0ID_EUINFORMATION, UA_NS0ID_FOLDERTYPE,
+    UA_NS0ID_HASSUBTYPE, UA_NS0ID_HASTYPEDEFINITION, UA_NS0ID_INT32,
 };
 use std::{
     io::{BufRead, BufReader},
@@ -615,6 +615,37 @@ async fn child_names(client: &open62541::AsyncClient, node_id: &ua::NodeId) -> R
         .collect())
 }
 
+async fn read_browse_name_text(
+    client: &open62541::AsyncClient,
+    node_id: &ua::NodeId,
+) -> Result<Option<String>> {
+    let attr = client
+        .read_attribute(node_id, ua::AttributeId::BROWSENAME_T)
+        .await?;
+    Ok(attr
+        .value()
+        .and_then(|variant| variant.to_scalar::<ua::QualifiedName>())
+        .and_then(|value| value.name().as_str().map(str::to_owned)))
+}
+
+async fn type_definition_of(
+    client: &open62541::AsyncClient,
+    node_id: &ua::NodeId,
+) -> Result<Option<ua::NodeId>> {
+    let (references, _) = client
+        .browse(
+            &ua::BrowseDescription::default()
+                .with_node_id(node_id)
+                .with_reference_type_id(&ua::NodeId::ns0(UA_NS0ID_HASTYPEDEFINITION))
+                .with_browse_direction(&ua::BrowseDirection::FORWARD)
+                .with_include_subtypes(false),
+        )
+        .await?;
+    Ok(references
+        .first()
+        .map(|reference| reference.node_id().node_id().clone()))
+}
+
 async fn subtype_parents(
     client: &open62541::AsyncClient,
     node_id: &ua::NodeId,
@@ -1033,6 +1064,347 @@ async fn read_display_text(
         .value()
         .and_then(|variant| variant.to_scalar::<ua::LocalizedText>())
         .and_then(|value| value.text().as_str().map(str::to_owned)))
+}
+
+/// 五类自定义类型仅改 BrowseName、以及 StructType 改 super_type 时在线重建类型节点，
+/// 已有实例引用、结构/枚举点位、事件规则与原会话订阅均保持。
+#[tokio::test]
+async fn custom_type_browse_names_and_struct_super_type_hot_reload_incrementally() -> Result<()> {
+    tokio::task::LocalSet::new()
+        .run_until(Box::pin(
+            custom_type_browse_names_and_struct_super_type_hot_reload_incrementally_inner(),
+        ))
+        .await
+}
+
+async fn custom_type_browse_names_and_struct_super_type_hot_reload_incrementally_inner()
+-> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let initial = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "DTSP Process"
+
+[[enums]]
+id = "ProcessMode"
+browse_name = "ProcessMode"
+display_name = "过程模式"
+variants = [
+  { name = "Idle", value = 0 },
+  { name = "Running", value = 1 },
+]
+
+[[struct_types]]
+id = "PidParam"
+browse_name = "PidParam"
+display_name = "PID 参数"
+super_type = "i=22"
+fields = [
+  { name = "Kp", data_type = "double" },
+  { name = "Mode", data_type = "enum", enum_type = "ProcessMode" },
+]
+
+[[object_types]]
+id = "TankType"
+browse_name = "TankType"
+display_name = "储罐类型"
+members = [
+  { browse_name = "Level", display_name = "液位", data_type = "double" },
+  { browse_name = "Mode", display_name = "模式", data_type = "enum", enum_type = "ProcessMode", initial_value = "Running" },
+]
+
+[[variable_types]]
+id = "BaseTemperatureType"
+browse_name = "BaseTemperatureType"
+display_name = "基础温度类型"
+data_type = "double"
+members = [
+  { browse_name = "BaseBias", display_name = "基础偏置", data_type = "double" },
+]
+
+[[variable_types]]
+id = "TemperatureType"
+browse_name = "TemperatureType"
+display_name = "温度类型"
+super_type = "BaseTemperatureType"
+data_type = "double"
+members = [
+  { browse_name = "Offset", display_name = "偏移", data_type = "double" },
+]
+
+[[event_types]]
+id = "BaseEvent"
+browse_name = "BaseEvent"
+display_name = "基础事件"
+fields = [
+  { name = "BaseField", data_type = "double" },
+]
+
+[[event_types]]
+id = "Process.HighTemperature"
+browse_name = "HighTemperature"
+super_type = "BaseEvent"
+display_name = "高温事件"
+description = "温度越限"
+fields = [
+  { name = "CurrentValue", data_type = "double", description = "当前值" },
+]
+
+[[events]]
+id = "CustomTemperatureHigh"
+display_name = "Custom Temperature High"
+source = "Process"
+point = "Temperature"
+condition = "above"
+threshold = 30.0
+severity = 700
+message = "Custom temperature alarm"
+event_type = "Process.HighTemperature"
+fields = { CurrentValue = "{value}", BaseField = "1.0" }
+
+[[objects]]
+id = "Tank1"
+parent = "Process"
+browse_name = "Tank1"
+display_name = "1 号罐"
+type_definition = "TankType"
+
+[[points]]
+id = "Temperature"
+parent = "Process"
+browse_name = "Temperature"
+display_name = "温度"
+data_type = "double"
+initial_value = 25.0
+access = "read_write"
+
+[[points]]
+id = "Mode"
+parent = "Process"
+browse_name = "Mode"
+display_name = "模式"
+data_type = "enum"
+enum_type = "ProcessMode"
+initial_value = "Running"
+access = "read_write"
+
+[[points]]
+id = "Pid"
+parent = "Process"
+browse_name = "Pid"
+display_name = "PID"
+data_type = "structure"
+struct_type = "PidParam"
+initial_value = { Kp = 1.0, Mode = "Running" }
+access = "read_only"
+
+[[points]]
+id = "TypedTemp"
+parent = "Process"
+browse_name = "TypedTemp"
+display_name = "类型化温度"
+data_type = "double"
+initial_value = 27.0
+access = "read_only"
+type_definition = "TemperatureType"
+"#;
+    let renamed = initial
+        .replace(
+            "browse_name = \"ProcessMode\"",
+            "browse_name = \"ProcessModeV2\"",
+        )
+        .replace("browse_name = \"PidParam\"", "browse_name = \"PidParamV2\"")
+        .replace("super_type = \"i=22\"", "super_type = \"i=887\"")
+        .replace("browse_name = \"TankType\"", "browse_name = \"TankTypeV2\"")
+        .replace(
+            "browse_name = \"BaseTemperatureType\"",
+            "browse_name = \"BaseTemperatureTypeV2\"",
+        )
+        .replace(
+            "browse_name = \"TemperatureType\"",
+            "browse_name = \"TemperatureTypeV2\"",
+        )
+        .replace(
+            "browse_name = \"BaseEvent\"",
+            "browse_name = \"BaseEventV2\"",
+        )
+        .replace(
+            "browse_name = \"HighTemperature\"",
+            "browse_name = \"HighTemperatureV2\"",
+        );
+    let config = TempConfig::write(port, &common::server_toml(port), initial)?;
+    let points_file = config.dir().join("config").join("points.toml");
+    let (mut server, mut logs) = spawn_server_capture(config.dir())?;
+
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, "urn:dtsp:opcua:lab").await?;
+    let process = ua::NodeId::string(ns, "Process");
+    let temperature = ua::NodeId::string(ns, "Temperature");
+    let mode = ua::NodeId::string(ns, "Mode");
+    let pid = ua::NodeId::string(ns, "Pid");
+    let tank1 = ua::NodeId::string(ns, "Tank1");
+    let typed_temp = ua::NodeId::string(ns, "TypedTemp");
+
+    let (sub_tx, mut sub_rx) = mpsc::unbounded_channel();
+    let subscription = SubscriptionSession::start(
+        &client,
+        &[
+            ("Temperature".to_owned(), temperature.clone()),
+            ("Mode".to_owned(), mode.clone()),
+        ],
+        sub_tx,
+        SubscriptionOptions::default(),
+    )
+    .await?;
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    let options = EventOptions {
+        extra_fields: vec!["CurrentValue".into()],
+        ..EventOptions::default()
+    };
+    let _events = EventSession::start(&client, &process, event_tx, options).await?;
+
+    std::fs::write(&points_file, &renamed)?;
+    let applied = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+
+    // 五类类型的 BrowseName 已就地重建；StructType 父类型切换到 EUInformation。
+    for (id, expected) in [
+        ("ProcessMode", "ProcessModeV2"),
+        ("PidParam", "PidParamV2"),
+        ("TankType", "TankTypeV2"),
+        ("BaseTemperatureType", "BaseTemperatureTypeV2"),
+        ("TemperatureType", "TemperatureTypeV2"),
+        ("BaseEvent", "BaseEventV2"),
+        ("Process.HighTemperature", "HighTemperatureV2"),
+    ] {
+        let node_id = ua::NodeId::string(ns, id);
+        assert_eq!(
+            read_browse_name_text(&client, &node_id).await?,
+            Some(expected.to_owned()),
+            "节点 {id} 的 BrowseName 应在线更新"
+        );
+    }
+    let pid_param = ua::NodeId::string(ns, "PidParam");
+    assert_eq!(
+        subtype_parents(&client, &pid_param).await?,
+        vec![ua::NodeId::ns0(UA_NS0ID_EUINFORMATION)],
+        "StructType 父类型应在线切换到 EUInformation"
+    );
+    let encoding_node = ua::NodeId::string(ns, "PidParam__Encoding_DefaultBinary");
+    assert_eq!(
+        read_browse_name_text(&client, &encoding_node).await?,
+        Some("Default Binary".to_owned()),
+        "StructType 重建后编码节点应保留"
+    );
+
+    // 子类型与实例引用在重建后恢复：ObjectType/VariableType/EventType 继承与实例类型定义保持。
+    let tank_type = ua::NodeId::string(ns, "TankType");
+    let base_temp_type = ua::NodeId::string(ns, "BaseTemperatureType");
+    let temp_type = ua::NodeId::string(ns, "TemperatureType");
+    let base_event = ua::NodeId::string(ns, "BaseEvent");
+    let high_temp_type = ua::NodeId::string(ns, "Process.HighTemperature");
+    assert_eq!(
+        type_definition_of(&client, &tank1).await?,
+        Some(tank_type.clone()),
+        "Tank1 的 TypeDefinition 应保持 TankType"
+    );
+    assert_eq!(
+        subtype_parents(&client, &temp_type).await?,
+        vec![base_temp_type.clone()],
+        "TemperatureType 应仍继承 BaseTemperatureType"
+    );
+    assert_eq!(
+        type_definition_of(&client, &typed_temp).await?,
+        Some(temp_type.clone()),
+        "TypedTemp 的 TypeDefinition 应保持 TemperatureType"
+    );
+    assert_eq!(
+        subtype_parents(&client, &high_temp_type).await?,
+        vec![base_event.clone()],
+        "HighTemperature 应仍继承 BaseEvent"
+    );
+
+    let mut tank_children = child_names(&client, &tank1).await?;
+    tank_children.sort();
+    assert_eq!(
+        tank_children,
+        vec!["Level".to_owned(), "Mode".to_owned()],
+        "Tank1 仍应保留其类型成员"
+    );
+    let mut typed_temp_children = child_names(&client, &typed_temp).await?;
+    typed_temp_children.sort();
+    assert_eq!(
+        typed_temp_children,
+        vec![
+            "BaseBias".to_owned(),
+            "Description".to_owned(),
+            "Offset".to_owned(),
+            "PointKind".to_owned(),
+        ],
+        "TypedTemp 仍应保留继承与自身成员"
+    );
+
+    // 枚举/结构点位在当前值不变的前提下保持可读，且订阅继续收到更新。
+    let mode_value = client.read_value(&mode).await?;
+    assert_eq!(
+        mode_value
+            .value()
+            .and_then(|variant| variant.to_scalar::<ua::Int32>())
+            .map(|value| value.value()),
+        Some(1),
+        "枚举点位当前值应保持不变"
+    );
+    assert_eq!(
+        read_data_type(&client, &pid).await?,
+        pid_param,
+        "结构点位 DataType 应仍指向 PidParam"
+    );
+    let metadata = read_point_metadata(&client, &pid).await?;
+    let schema = metadata
+        .struct_schema
+        .as_ref()
+        .context("Pid 应带 struct_schema")?;
+    let text = read_typed_value_with_schema(&client, &pid, Some(schema)).await?;
+    assert!(text.contains("\"Kp\":1.0"), "{text}");
+    assert!(text.contains("\"Mode\":1"), "{text}");
+
+    write_typed_value(&client, &temperature, "45").await?;
+    let notified = timeout(Duration::from_secs(5), async {
+        while let Some(update) = sub_rx.recv().await {
+            if update.point_id == "Temperature"
+                && update
+                    .value
+                    .as_deref()
+                    .is_some_and(|value| value.starts_with("45"))
+            {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    assert!(notified, "类型节点重建后原订阅应继续收到 Temperature 更新");
+
+    // 事件类型重建后原事件监控项仍可产生自定义事件。
+    let event = timeout(Duration::from_secs(5), event_rx.recv())
+        .await
+        .context("等待类型重建后的事件超时")?
+        .context("事件通道关闭")?;
+    let extras: std::collections::HashMap<_, _> = event.extra_fields.iter().cloned().collect();
+    assert!(
+        extras
+            .get("CurrentValue")
+            .is_some_and(|value| value.starts_with("45")),
+        "事件字段应由模板生成: {extras:?}"
+    );
+
+    drop(subscription);
+    let _ = client.disconnect().await;
+    let _ = server.kill();
+    let _ = server.wait();
+    Ok(())
 }
 
 /// 自定义 EventType 增量热重载：在线新增/改字段/删除类型，规则与订阅不重建。

@@ -1,8 +1,8 @@
 //! 点位配置的增量热更新：变更分类 + 在线应用（点位/对象增删、元数据更新与 Methods、Views 增删改）。
 //!
-//! 只处理能在运行中安全应用的变更；已有对象/点位/类型的 BrowseName/namespace 变更、
-//! 自定义枚举变体/结构字段与已有点位的不兼容字段变化会返回 `NotApplicable`，由调用方
-//! 回退到整代重建。
+//! 只处理能在运行中安全应用的变更；已有对象/点位的 BrowseName/namespace 变更、
+//! 自定义类型的 namespace 变更、枚举变体/结构字段与已有点位的不兼容字段变化会返回
+//! `NotApplicable`，由调用方回退到整代重建。
 
 use crate::authorization::Authorization;
 use crate::data_source::WriteStats;
@@ -27,8 +27,8 @@ use super::address_space::{
     register_object_types, register_point_node, register_struct_node, register_variable_types,
     remove_enum_node, remove_event_type_node, remove_object_node, remove_object_type_node,
     remove_point_node, remove_struct_node, remove_variable_type_node, sync_object_type_instances,
-    sync_variable_type_instances, update_all_historizing, update_event_type_node,
-    update_object_node, update_object_type_node, update_point_metadata, update_type_metadata,
+    sync_variable_type_instances, update_all_historizing, update_enum_node, update_event_type_node,
+    update_object_node, update_object_type_node, update_point_metadata, update_struct_node,
     update_variable_type_node,
 };
 use super::address_space::{register_view_node, remove_view_node};
@@ -203,16 +203,7 @@ pub(crate) fn apply_points_delta(
         let Some(before) = points_before.enums.iter().find(|old| old.id == item.id) else {
             continue;
         };
-        let Some((_, node_id, _)) = layout.enum_nodes.get(&item.id) else {
-            continue;
-        };
-        update_type_metadata(
-            server,
-            node_id,
-            &item.id,
-            (&before.display_name, before.description.as_deref()),
-            (&item.display_name, item.description.as_deref()),
-        )?;
+        update_enum_node(server, layout, before, item)?;
     }
     for item in &delta.structs_updated {
         let Some(before) = points_before
@@ -222,16 +213,7 @@ pub(crate) fn apply_points_delta(
         else {
             continue;
         };
-        let Some((_, node_id, _)) = layout.struct_types.get(&item.id) else {
-            continue;
-        };
-        update_type_metadata(
-            server,
-            node_id,
-            &item.id,
-            (&before.display_name, before.description.as_deref()),
-            (&item.display_name, item.description.as_deref()),
-        )?;
+        update_struct_node(server, layout, before, item)?;
     }
     let mut object_membership_changed = false;
     for item in &delta.object_types_updated {
@@ -576,9 +558,6 @@ pub(crate) fn classify_points_delta(
         {
             None => delta.event_types_added.push(event_type.clone()),
             Some(old) if old != event_type => {
-                if old.browse_name != event_type.browse_name {
-                    bail!("EventType {} 的 BrowseName 变更需整代重建", event_type.id);
-                }
                 if old.namespace != event_type.namespace {
                     bail!("EventType {} 的 namespace 变更需整代重建", event_type.id);
                 }
@@ -644,8 +623,8 @@ pub(crate) fn classify_points_delta(
     Ok(delta)
 }
 
-/// 自定义类型定义增量分类：支持增删、元数据更新与 ObjectType/VariableType 成员/父类型/属性变化；
-/// 未被引用的 VariableType 可更新 data_type（含枚举/结构类型引用）；枚举变体、结构字段及 BrowseName/namespace 变化仍需整代重建。
+/// 自定义类型定义增量分类：支持增删、元数据与 BrowseName 更新、ObjectType/VariableType 成员/父类型/属性变化
+/// 及未引用 VariableType 的 data_type 更新；枚举变体、结构字段与自定义类型的 namespace 变化仍需整代重建。
 /// 判断 VariableType 的父类型链是否包含目标类型。
 fn variable_type_chain_contains(
     types: &[VariableTypeConfig],
@@ -718,8 +697,8 @@ fn classify_custom_types(
                 if old.variants != item.variants {
                     bail!("枚举 {} 的变体变更需整代重建", item.id);
                 }
-                if old.browse_name() != item.browse_name() || old.namespace != item.namespace {
-                    bail!("枚举 {} 的 BrowseName/namespace 变更需整代重建", item.id);
+                if old.namespace != item.namespace {
+                    bail!("枚举 {} 的 namespace 变更需整代重建", item.id);
                 }
                 delta.enums_updated.push(item.clone());
             }
@@ -735,14 +714,11 @@ fn classify_custom_types(
         match current.struct_types.iter().find(|old| old.id == item.id) {
             None => delta.structs_added.push(item.clone()),
             Some(old) if old != item => {
-                if old.fields != item.fields || old.super_type != item.super_type {
-                    bail!("结构类型 {} 的字段/父类型变更需整代重建", item.id);
+                if old.fields != item.fields {
+                    bail!("结构类型 {} 的字段变更需整代重建", item.id);
                 }
-                if old.browse_name() != item.browse_name() || old.namespace != item.namespace {
-                    bail!(
-                        "结构类型 {} 的 BrowseName/namespace 变更需整代重建",
-                        item.id
-                    );
+                if old.namespace != item.namespace {
+                    bail!("结构类型 {} 的 namespace 变更需整代重建", item.id);
                 }
                 delta.structs_updated.push(item.clone());
             }
@@ -758,11 +734,8 @@ fn classify_custom_types(
         match current.object_types.iter().find(|old| old.id == item.id) {
             None => delta.object_types_added.push(item.clone()),
             Some(old) if old != item => {
-                if old.browse_name() != item.browse_name() || old.namespace != item.namespace {
-                    bail!(
-                        "ObjectType {} 的 BrowseName/namespace 变更需整代重建",
-                        item.id
-                    );
+                if old.namespace != item.namespace {
+                    bail!("ObjectType {} 的 namespace 变更需整代重建", item.id);
                 }
                 delta.object_types_updated.push(item.clone());
             }
@@ -788,11 +761,8 @@ fn classify_custom_types(
                         item.id
                     );
                 }
-                if old.browse_name() != item.browse_name() || old.namespace != item.namespace {
-                    bail!(
-                        "VariableType {} 的 BrowseName/namespace 变更需整代重建",
-                        item.id
-                    );
+                if old.namespace != item.namespace {
+                    bail!("VariableType {} 的 namespace 变更需整代重建", item.id);
                 }
                 delta.variable_types_updated.push(item.clone());
             }
@@ -1147,6 +1117,120 @@ initial_value = 1"#,
                 "点位 {name} 变化不应被判定为可增量"
             );
         }
+    }
+
+    #[test]
+    fn classifies_type_browse_name_and_struct_super_type_updates() {
+        const TYPES: &str = r#"
+[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+[[enums]]
+id = "Mode"
+browse_name = "Mode"
+display_name = "模式"
+variants = [ { name = "Idle", value = 0 }, { name = "Run", value = 1 } ]
+
+[[struct_types]]
+id = "Pid"
+browse_name = "Pid"
+display_name = "PID"
+super_type = "i=22"
+fields = [ { name = "Kp", data_type = "double" } ]
+
+[[object_types]]
+id = "TankType"
+browse_name = "TankType"
+display_name = "储罐"
+
+[[variable_types]]
+id = "TempType"
+browse_name = "TempType"
+display_name = "温度类型"
+data_type = "double"
+
+[[event_types]]
+id = "High"
+browse_name = "High"
+display_name = "高温"
+fields = [ { name = "Value", data_type = "double" } ]
+
+[[points]]
+id = "TypedTemp"
+parent = "Process"
+browse_name = "TypedTemp"
+display_name = "类型化温度"
+data_type = "double"
+access = "read_only"
+type_definition = "TempType"
+"#;
+        let current = parse(TYPES);
+        let renamed = parse(
+            &TYPES
+                .replace(r#"browse_name = "Mode""#, r#"browse_name = "ModeV2""#)
+                .replace(r#"browse_name = "Pid""#, r#"browse_name = "PidV2""#)
+                .replace(r#"super_type = "i=22""#, r#"super_type = "i=887""#)
+                .replace(
+                    r#"browse_name = "TankType""#,
+                    r#"browse_name = "TankTypeV2""#,
+                )
+                .replace(
+                    r#"browse_name = "TempType""#,
+                    r#"browse_name = "TempTypeV2""#,
+                )
+                .replace(r#"browse_name = "High""#, r#"browse_name = "HighV2""#),
+        );
+        let delta = classify_points_delta(&current, &renamed)
+            .expect("类型 BrowseName 与结构父类型应可增量");
+        assert_eq!(delta.enums_updated.len(), 1);
+        assert_eq!(delta.structs_updated.len(), 1);
+        assert_eq!(delta.object_types_updated.len(), 1);
+        assert_eq!(delta.variable_types_updated.len(), 1);
+        assert_eq!(delta.event_types_updated.len(), 1);
+
+        let enum_namespace = parse(&TYPES.replace(
+            r#"browse_name = "Mode""#,
+            "browse_name = \"Mode\"\nnamespace = \"urn:other\"",
+        ));
+        assert!(err(&current, &enum_namespace).contains("namespace"));
+        let struct_namespace = parse(&TYPES.replace(
+            r#"browse_name = "Pid""#,
+            "browse_name = \"Pid\"\nnamespace = \"urn:other\"",
+        ));
+        assert!(err(&current, &struct_namespace).contains("namespace"));
+        let object_type_namespace = parse(&TYPES.replace(
+            r#"browse_name = "TankType""#,
+            "browse_name = \"TankType\"\nnamespace = \"urn:other\"",
+        ));
+        assert!(err(&current, &object_type_namespace).contains("namespace"));
+        let variable_type_namespace = parse(&TYPES.replace(
+            r#"browse_name = "TempType""#,
+            "browse_name = \"TempType\"\nnamespace = \"urn:other\"",
+        ));
+        assert!(err(&current, &variable_type_namespace).contains("namespace"));
+        let event_type_namespace = parse(&TYPES.replace(
+            r#"browse_name = "High""#,
+            "browse_name = \"High\"\nnamespace = \"urn:other\"",
+        ));
+        assert!(err(&current, &event_type_namespace).contains("namespace"));
+
+        let changed_fields = parse(&TYPES.replace(
+            r#"fields = [ { name = "Kp", data_type = "double" } ]"#,
+            r#"fields = [ { name = "Kp", data_type = "double" }, { name = "Ki", data_type = "double" } ]"#,
+        ));
+        assert!(err(&current, &changed_fields).contains("字段"));
+
+        let referenced_type_changed = parse(&TYPES.replace(
+            r#"data_type = "double"
+
+[[event_types]]"#,
+            r#"data_type = "int32"
+
+[[event_types]]"#,
+        ));
+        assert!(err(&current, &referenced_type_changed).contains("实例或子类型"));
     }
 
     fn err(current: &PointsConfig, next: &PointsConfig) -> String {
