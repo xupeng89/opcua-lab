@@ -35,6 +35,55 @@ use open62541_sys::{
 };
 use parking_lot::{Condvar, Mutex, MutexGuard};
 
+// open62541 内部节点锁；与 `UA_Server_*` 公开写接口一样，直接访问 nodestore 前必须持有。
+unsafe extern "C" {
+    fn lockServer(server: *mut UA_Server);
+    fn unlockServer(server: *mut UA_Server);
+}
+
+struct RawServerLock(*mut UA_Server);
+
+impl Drop for RawServerLock {
+    fn drop(&mut self) {
+        // SAFETY: 配对持有 `lockServer` 时由本 guard 释放；server 生命周期由调用方保证。
+        unsafe { unlockServer(self.0) };
+    }
+}
+
+/// `UA_Node` 公共头部前三个字段的内存布局前缀（nodeId / nodeClass / browseName）。
+#[repr(C)]
+struct RawNodeHeadPrefix {
+    _node_id: open62541_sys::UA_NodeId,
+    _node_class: open62541_sys::UA_NodeClass,
+    browse_name: open62541_sys::UA_QualifiedName,
+}
+
+/// `UA_Nodestore` 函数表到 `replaceNode` 为止的内存布局前缀。
+///
+/// `open62541-sys` 未包含 `plugin/nodestore.h`，这里按 C 头文件布局声明所需回调；
+/// 其余函数指针槽位用不透明指针占位，保证 `replaceNode` 偏移一致。
+#[repr(C)]
+struct RawNodestorePrefix {
+    _free: *const c_void,
+    _new_node: *const c_void,
+    _delete_node: *const c_void,
+    _get_node: *const c_void,
+    _get_node_from_ptr: *const c_void,
+    _get_edit_node: *const c_void,
+    _get_edit_node_from_ptr: *const c_void,
+    _release_node: *const c_void,
+    get_node_copy: unsafe extern "C" fn(
+        *mut open62541_sys::UA_Nodestore,
+        *const open62541_sys::UA_NodeId,
+        *mut *mut c_void,
+    ) -> open62541_sys::UA_StatusCode,
+    _insert_node: *const c_void,
+    replace_node: unsafe extern "C" fn(
+        *mut open62541_sys::UA_Nodestore,
+        *mut c_void,
+    ) -> open62541_sys::UA_StatusCode,
+}
+
 use crate::{
     Attribute, Attributes, BrowseResult, DEFAULT_PORT_NUMBER, DataType, DataValue, Error, Result,
     UaIterExt as _, ua,
@@ -966,6 +1015,47 @@ impl Server {
             )
         });
         Error::verify_good(&status_code)
+    }
+
+    /// 在线修改已存在节点的 BrowseName。
+    ///
+    /// open62541 的写属性接口不支持修改 BrowseName；这里在服务器锁内复制节点、更新
+    /// `browseName` 并用 nodestore 原位替换同一 NodeId 节点。ziptree 会在替换提交点迁移节点上
+    /// 的订阅监控项，节点上下文、数据源回调及其他属性保持不变。
+    ///
+    /// 调用方应先摘除该节点的引用，替换后再重新添加引用，使其他节点引用中缓存的目标
+    /// BrowseName 哈希随新名称刷新。
+    ///
+    /// # Errors
+    ///
+    /// 节点不存在、复制节点或替换节点失败时返回对应状态码。
+    pub fn replace_node_browse_name(
+        &self,
+        node_id: &ua::NodeId,
+        browse_name: &ua::QualifiedName,
+    ) -> Result<()> {
+        let new_browse_name = browse_name.clone();
+        let mut out_node: *mut c_void = ptr::null_mut();
+        // SAFETY: 持有服务器锁期间访问同一 server 的 nodestore；`getNodeCopy` 返回的副本由
+        // `replaceNode` 接管（失败时 replaceNode 也会释放副本）。
+        unsafe {
+            lockServer(self.as_mut_ptr());
+            let _guard = RawServerLock(self.as_mut_ptr());
+            let config = UA_Server_getConfig(self.as_mut_ptr());
+            let nodestore = (*config).nodestore;
+            let table = &*nodestore.cast::<RawNodestorePrefix>();
+
+            let status = (table.get_node_copy)(nodestore, node_id.as_ptr(), &raw mut out_node);
+            Error::verify_good(&ua::StatusCode::new(status))?;
+
+            let raw_browse_name = new_browse_name.into_raw();
+            let head = &mut *out_node.cast::<RawNodeHeadPrefix>();
+            open62541_sys::UA_QualifiedName_clear(&raw mut head.browse_name);
+            head.browse_name = raw_browse_name;
+
+            let status = (table.replace_node)(nodestore, out_node);
+            Error::verify_good(&ua::StatusCode::new(status))
+        }
     }
 
     /// Writes node display name.

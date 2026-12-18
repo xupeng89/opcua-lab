@@ -1,7 +1,7 @@
 //! 点位配置的增量热更新：变更分类 + 在线应用（点位/对象增删、元数据更新与 Methods、Views 增删改）。
 //!
-//! 只处理能在运行中安全应用的变更；已有非事件源对象的 BrowseName 可重建节点保留子节点，
-//! 已有点位可在标量数值/枚举族内无损切换 `data_type` 并迁移当前值；已有事件源对象、点位 BrowseName、
+//! 只处理能在运行中安全应用的变更；已有对象与点位的 BrowseName 均可通过 nodestore 原位替换
+//! 更新并保留子节点/订阅监控项，已有点位可在标量数值/枚举族内无损切换 `data_type` 并迁移当前值；
 //! 对象/点位/自定义类型的 namespace、自定义枚举变体/结构字段与其余不支持的点位字段变化会返回
 //! `NotApplicable`，由调用方回退到整代重建。
 
@@ -556,14 +556,6 @@ pub(crate) fn classify_points_delta(
         match current.objects.iter().find(|item| item.id == object.id) {
             None => delta.objects_added.push(object.clone()),
             Some(old) if old != object => {
-                if old.browse_name != object.browse_name {
-                    let is_event_source =
-                        current.events.iter().any(|event| event.source == object.id)
-                            || next.events.iter().any(|event| event.source == object.id);
-                    if is_event_source {
-                        bail!("事件源对象 {} 的 BrowseName 变更需整代重建", object.id);
-                    }
-                }
                 if old.namespace != object.namespace {
                     bail!("对象 {} 的 namespace 变更需整代重建", object.id);
                 }
@@ -767,9 +759,6 @@ fn ensure_compatible_point(
             );
         }
     }
-    if old.browse_name != next.browse_name {
-        bail!("点位 {} BrowseName 变化需整代重建", next.id);
-    }
     if old.namespace != next.namespace {
         bail!("点位 {} 命名空间变化需整代重建", next.id);
     }
@@ -934,8 +923,8 @@ access = "read_only""#,
         let rebrowsed = parse(&format!(
             "{BASE}\n[[objects]]\nid = \"Extra\"\nbrowse_name = \"Extra2\"\ndisplay_name = \"Extra\"\n"
         ));
-        let delta = classify_points_delta(&objects, &rebrowsed)
-            .expect("非事件源对象 BrowseName 变更应可增量");
+        let delta =
+            classify_points_delta(&objects, &rebrowsed).expect("对象 BrowseName 变更应可增量");
         assert_eq!(delta.objects_updated.len(), 1);
         assert_eq!(delta.objects_updated[0].browse_name, "Extra2");
 
@@ -948,8 +937,10 @@ access = "read_only""#,
                 "browse_name = \"ProcessRenamed\""
             )
         ));
-        let event_err = err(&event_source, &renamed_event_source);
-        assert!(event_err.contains("事件源对象") && event_err.contains("BrowseName"));
+        let event_delta = classify_points_delta(&event_source, &renamed_event_source)
+            .expect("事件源对象 BrowseName 变更应可增量");
+        assert_eq!(event_delta.objects_updated.len(), 1);
+        assert_eq!(event_delta.objects_updated[0].browse_name, "ProcessRenamed");
 
         let enums = parse(&BASE.replace(
             r#"variants = [ { name = "Idle", value = 0 }, { name = "Run", value = 1 } ]"#,
@@ -1081,33 +1072,33 @@ access = "read_only""#,
         let delta =
             classify_points_delta(&no_limits, &parse(&text)).expect("点位 limits 有无变化应可增量");
         assert_eq!(delta.updated.len(), 1);
+
+        let renamed = BASE.replace(
+            r#"browse_name = "Pressure""#,
+            r#"browse_name = "Pressure2""#,
+        );
+        let delta = classify_points_delta(&current, &parse(&renamed))
+            .expect("点位 BrowseName 变化应可增量");
+        assert_eq!(delta.updated.len(), 1);
+        assert_eq!(delta.updated[0].browse_name, "Pressure2");
     }
 
     #[test]
     fn rejects_incompatible_existing_point_changes() {
         let current = parse(BASE);
-        let cases: Vec<(&str, String)> = vec![
-            (
-                "browse_name",
-                BASE.replace(
-                    r#"browse_name = "Pressure""#,
-                    r#"browse_name = "Pressure2""#,
-                ),
-            ),
-            (
-                "unsupported data_type",
-                BASE.replace(
-                    r#"browse_name = "Pressure"
+        let cases: Vec<(&str, String)> = vec![(
+            "unsupported data_type",
+            BASE.replace(
+                r#"browse_name = "Pressure"
 display_name = "Pressure"
 data_type = "double"
 initial_value = 1.2"#,
-                    r#"browse_name = "Pressure"
+                r#"browse_name = "Pressure"
 display_name = "Pressure"
 data_type = "string"
 initial_value = "1""#,
-                ),
             ),
-        ];
+        )];
         for (name, text) in cases {
             let next = parse(&text);
             assert!(

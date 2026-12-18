@@ -2624,15 +2624,15 @@ display_name = "DTSP Process"
 
 /// 非事件源对象 BrowseName 变更：同 NodeId 重建节点，子对象/点位、View 引用与原订阅保持。
 #[tokio::test]
-async fn object_browse_name_change_rebuilds_incrementally() -> Result<()> {
+async fn object_browse_name_change_hot_reloads_incrementally() -> Result<()> {
     tokio::task::LocalSet::new()
         .run_until(Box::pin(
-            object_browse_name_change_rebuilds_incrementally_inner(),
+            object_browse_name_change_hot_reloads_incrementally_inner(),
         ))
         .await
 }
 
-async fn object_browse_name_change_rebuilds_incrementally_inner() -> Result<()> {
+async fn object_browse_name_change_hot_reloads_incrementally_inner() -> Result<()> {
     let port = free_port()?;
     let endpoint = format!("opc.tcp://127.0.0.1:{port}");
     let base = format!(
@@ -2833,6 +2833,223 @@ nodes = ["Process"]
     .context("等待订阅通知超时")?;
     assert!(received, "对象重建后子点位原订阅应继续收到更新");
 
+    let _ = server.kill();
+    let _ = server.wait();
+    Ok(())
+}
+
+/// 事件源对象与点位 BrowseName 变更：原位替换节点，不重建节点/订阅，事件与数据监控项保持。
+#[tokio::test]
+async fn event_source_and_point_browse_name_changes_hot_reload_incrementally() -> Result<()> {
+    tokio::task::LocalSet::new()
+        .run_until(Box::pin(
+            event_source_and_point_browse_name_changes_hot_reload_incrementally_inner(),
+        ))
+        .await
+}
+
+async fn event_source_and_point_browse_name_changes_hot_reload_incrementally_inner() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let with_event = format!(
+        r#"{POINTS_INITIAL}
+
+[[events]]
+id = "High"
+display_name = "High"
+source = "Process"
+point = "Temperature"
+condition = "above"
+threshold = 30.0
+severity = 600
+message = "High temperature"
+"#
+    );
+    let renamed = with_event
+        .replace(
+            "id = \"Process\"\nbrowse_name = \"Process\"",
+            "id = \"Process\"\nbrowse_name = \"ProcessRenamed\"",
+        )
+        .replace(
+            "id = \"Temperature\"\nparent = \"Process\"\nbrowse_name = \"Temperature\"",
+            "id = \"Temperature\"\nparent = \"Process\"\nbrowse_name = \"TemperatureRenamed\"",
+        );
+    let event_removed = POINTS_INITIAL
+        .replace(
+            "id = \"Process\"\nbrowse_name = \"Process\"",
+            "id = \"Process\"\nbrowse_name = \"ProcessRenamed\"",
+        )
+        .replace(
+            "id = \"Temperature\"\nparent = \"Process\"\nbrowse_name = \"Temperature\"",
+            "id = \"Temperature\"\nparent = \"Process\"\nbrowse_name = \"TemperatureRenamed\"",
+        );
+    let renamed_again = event_removed
+        .replace(
+            "id = \"Process\"\nbrowse_name = \"ProcessRenamed\"",
+            "id = \"Process\"\nbrowse_name = \"ProcessFinal\"",
+        )
+        .replace(
+            "browse_name = \"TemperatureRenamed\"",
+            "browse_name = \"TemperatureFinal\"",
+        );
+    assert!(renamed.contains("browse_name = \"ProcessRenamed\""));
+    assert!(renamed.contains("browse_name = \"TemperatureRenamed\""));
+    assert!(renamed_again.contains("browse_name = \"ProcessFinal\""));
+
+    let config = TempConfig::write(port, &common::server_toml(port), &with_event)?;
+    let points_file = config.dir().join("config").join("points.toml");
+    let (mut server, mut logs) = spawn_server_capture(config.dir())?;
+
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, "urn:dtsp:opcua:lab").await?;
+    let process = ua::NodeId::string(ns, "Process");
+    let temperature = ua::NodeId::string(ns, "Temperature");
+
+    let (sub_tx, mut sub_rx) = mpsc::unbounded_channel();
+    let _subscription = SubscriptionSession::start(
+        &client,
+        &[("Temperature".to_owned(), temperature.clone())],
+        sub_tx,
+        SubscriptionOptions::default(),
+    )
+    .await?;
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    let _events = EventSession::start(&client, &process, event_tx, EventOptions::default()).await?;
+
+    // 初始事件监控项正常产生事件，作为重命名后的对照。
+    write_typed_value(&client, &temperature, "42").await?;
+    let event = timeout(Duration::from_secs(5), event_rx.recv())
+        .await
+        .context("等待重命名前的事件超时")?
+        .context("事件通道关闭")?;
+    assert!(
+        event.message.contains("High temperature"),
+        "重命名前事件消息异常: {:?}",
+        event.message
+    );
+
+    // 同时修改事件源对象与点位 BrowseName：会话、数据订阅与事件监控项均不重建。
+    std::fs::write(&points_file, &renamed)?;
+    let applied = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+
+    assert_eq!(
+        read_browse_name_text(&client, &process).await?.as_deref(),
+        Some("ProcessRenamed"),
+        "事件源对象 BrowseName 应在线更新"
+    );
+    assert_eq!(
+        read_browse_name_text(&client, &temperature)
+            .await?
+            .as_deref(),
+        Some("TemperatureRenamed"),
+        "点位 BrowseName 应在线更新"
+    );
+    let (children, _) = client
+        .browse(
+            &ua::BrowseDescription::default()
+                .with_node_id(&process)
+                .with_reference_type_id(&ua::NodeId::ns0(open62541_sys::UA_NS0ID_HASCOMPONENT))
+                .with_browse_direction(&ua::BrowseDirection::FORWARD)
+                .with_include_subtypes(false),
+        )
+        .await?;
+    assert!(
+        children.iter().any(|reference| {
+            reference.node_id().node_id() == &temperature
+                && reference.browse_name().name().as_str() == Some("TemperatureRenamed")
+        }),
+        "对象到点位的 HasComponent 引用应按新 BrowseName 恢复"
+    );
+    let (parents, _) = client
+        .browse(
+            &ua::BrowseDescription::default()
+                .with_node_id(&temperature)
+                .with_reference_type_id(&ua::NodeId::ns0(open62541_sys::UA_NS0ID_HASCOMPONENT))
+                .with_browse_direction(&ua::BrowseDirection::INVERSE)
+                .with_include_subtypes(false),
+        )
+        .await?;
+    assert!(
+        parents
+            .iter()
+            .any(|reference| reference.node_id().node_id() == &process),
+        "点位到对象的反向父引用应保留"
+    );
+    assert_eq!(read_typed_value(&client, &temperature).await?, "42.000");
+
+    // 先降到阈值下等待事件轮询复位上升沿，再升到 45 触发重命名后的第一个事件。
+    write_typed_value(&client, &temperature, "20").await?;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    write_typed_value(&client, &temperature, "45").await?;
+    let notified = timeout(Duration::from_secs(5), async {
+        while let Some(update) = sub_rx.recv().await {
+            if update.point_id == "Temperature"
+                && update
+                    .value
+                    .as_deref()
+                    .is_some_and(|value| value.starts_with("45"))
+            {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    assert!(notified, "点原位改名后原数据订阅应继续收到更新");
+
+    let event = timeout(Duration::from_secs(5), event_rx.recv())
+        .await
+        .context("等待重命名后的事件超时")?
+        .context("事件通道关闭")?;
+    assert!(
+        event.message.contains("High temperature"),
+        "重命名后事件消息异常: {:?}",
+        event.message
+    );
+
+    // 先移除事件规则（EventNotifier 仍保持为真），再次原位改名事件源对象与点位。
+    std::fs::write(&points_file, &event_removed)?;
+    let applied = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+
+    std::fs::write(&points_file, &renamed_again)?;
+    let applied = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+    assert_eq!(
+        read_browse_name_text(&client, &process).await?.as_deref(),
+        Some("ProcessFinal"),
+        "移除事件规则后对象仍应保留原节点并完成改名"
+    );
+    assert_eq!(
+        read_browse_name_text(&client, &temperature)
+            .await?
+            .as_deref(),
+        Some("TemperatureFinal"),
+        "第二次点位改名应在线生效"
+    );
+    assert_eq!(read_typed_value(&client, &temperature).await?, "45.000");
+
+    write_typed_value(&client, &temperature, "48").await?;
+    let notified = timeout(Duration::from_secs(5), async {
+        while let Some(update) = sub_rx.recv().await {
+            if update.point_id == "Temperature"
+                && update
+                    .value
+                    .as_deref()
+                    .is_some_and(|value| value.starts_with("48"))
+            {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    assert!(notified, "再次存活改名后原数据订阅应继续收到更新");
+
+    let _ = client.disconnect().await;
     let _ = server.kill();
     let _ = server.wait();
     Ok(())
@@ -3490,6 +3707,11 @@ display_name = "Valve"
 data_type = "double"
 initial_value = 50.0
 access = "read_write"
+
+[[enums]]
+id = "Mode"
+display_name = "Mode"
+variants = [ { name = "Idle", value = 0 }, { name = "Run", value = 1 } ]
 "#;
     let updated = initial
         .replace(
@@ -3498,15 +3720,15 @@ initial_value = 25.0"#,
             r#"data_type = "int32"
 initial_value = 25"#,
         )
-        .replace(r#"browse_name = "Valve""#, r#"browse_name = "Valve2""#);
+        .replace(
+            r#"variants = [ { name = "Idle", value = 0 }, { name = "Run", value = 1 } ]"#,
+            r#"variants = [ { name = "Idle", value = 0 }, { name = "Run", value = 1 }, { name = "Fault", value = 2 } ]"#,
+        );
     assert!(
         updated.contains(r#"data_type = "int32""#),
         "测试配置替换失败"
     );
-    assert!(
-        updated.contains(r#"browse_name = "Valve2""#),
-        "测试配置替换失败"
-    );
+    assert!(updated.contains(r#"name = "Fault""#), "测试配置替换失败");
     let config = TempConfig::write(port, &common::server_toml(port), initial)?;
     let points_file = config.dir().join("config").join("points.toml");
     let (mut server, mut logs) = spawn_server_capture(config.dir())?;
@@ -3520,7 +3742,7 @@ initial_value = 25"#,
 
     std::fs::write(&points_file, &updated)?;
     let fallback = wait_for_line(&mut logs, "[ConfigReload]", "增量不适用，回退整代重建").await?;
-    assert!(fallback.contains("BrowseName"), "{fallback}");
+    assert!(fallback.contains("变体"), "{fallback}");
     let restarted = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已重载").await?;
     assert!(restarted.contains("Server 已重启"), "{restarted}");
 
@@ -3532,7 +3754,7 @@ initial_value = 25"#,
     assert_eq!(read_typed_value(&client, &temperature).await?, "25");
     assert_eq!(
         read_browse_name_text(&client, &valve).await?.as_deref(),
-        Some("Valve2")
+        Some("Valve")
     );
     assert_eq!(
         read_data_type(&client, &valve).await?,
@@ -3552,7 +3774,21 @@ initial_value = 25"#,
 async fn incompatible_point_change_falls_back_to_full_rebuild() -> Result<()> {
     let port = free_port()?;
     let endpoint = format!("opc.tcp://127.0.0.1:{port}");
-    let config = TempConfig::write(port, &common::server_toml(port), POINTS_INITIAL)?;
+    let initial = format!(
+        r#"{POINTS_INITIAL}
+
+[[enums]]
+id = "Mode"
+display_name = "Mode"
+variants = [ {{ name = "Idle", value = 0 }}, {{ name = "Run", value = 1 }} ]
+"#
+    );
+    let updated = initial.replace(
+        r#"variants = [ { name = "Idle", value = 0 }, { name = "Run", value = 1 } ]"#,
+        r#"variants = [ { name = "Idle", value = 0 }, { name = "Run", value = 1 }, { name = "Fault", value = 2 } ]"#,
+    );
+    assert!(updated.contains("Fault"), "测试配置替换失败");
+    let config = TempConfig::write(port, &common::server_toml(port), &initial)?;
     let points_file = config.dir().join("config").join("points.toml");
     let (mut server, mut logs) = spawn_server_capture(config.dir())?;
 
@@ -3562,20 +3798,11 @@ async fn incompatible_point_change_falls_back_to_full_rebuild() -> Result<()> {
     assert_eq!(read_typed_value(&client, &valve).await?, "50.000");
     let _ = client.disconnect().await;
 
-    // browse_name 变化会改变浏览约束，不能增量，应回退整代重建。
-    let updated = POINTS_INITIAL.replace(
-        r#"id = "Valve"
-parent = "Process"
-browse_name = "Valve""#,
-        r#"id = "Valve"
-parent = "Process"
-browse_name = "Valve2""#,
-    );
-    assert!(updated.contains("Valve2"), "测试配置替换失败");
+    // 自定义枚举变体变化无法原地重注册 UA_DataType，应回退整代重建。
     std::fs::write(&points_file, &updated)?;
 
     let fallback = wait_for_line(&mut logs, "[ConfigReload]", "增量不适用，回退整代重建").await?;
-    assert!(fallback.contains("BrowseName"), "{fallback}");
+    assert!(fallback.contains("变体"), "{fallback}");
     let restarted = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已重载").await?;
     assert!(restarted.contains("Server 已重启"), "{restarted}");
 
