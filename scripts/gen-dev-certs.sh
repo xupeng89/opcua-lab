@@ -6,8 +6,9 @@
 #       重建 CA，签发 client + 默认的两张服务端证书（server / server_secondary）。
 #   ./scripts/gen-dev-certs.sh --keep-ca
 #       保留现有 CA，只重签默认证书；CTT / UaExpert 里已建立的信任不会失效。
-#   ./scripts/gen-dev-certs.sh [--keep-ca] <name> <san> [<name> <san> ...]
-#       只签指定名字的证书，name 决定文件名、私钥名与 Subject CN，san 即 subjectAltName。
+#   ./scripts/gen-dev-certs.sh --keep-ca <name> <san> [<name> <san> ...]
+#       保留现有 CA，只重签指定名字的证书，name 决定文件名、私钥名与 Subject CN，san 即 subjectAltName。
+#       只签部分证书必须配合 --keep-ca；重建 CA 会清空信任目录，此时应不带位置参数整套重签。
 #       例：./scripts/gen-dev-certs.sh --keep-ca server_secondary "IP:172.17.2.162,URI:urn:dtsp:opcua:server:secondary"
 #
 # 一个服务端实例一张证书、一份私钥：8840 用 server，8841 用 server_secondary。
@@ -32,6 +33,19 @@ keep_ca=false
 if [ "${1:-}" = "--keep-ca" ]; then
   keep_ca=true
   shift
+fi
+
+# 先校验参数再动 PKI 目录：位置参数只重签指定证书，重建 CA 会清空信任目录，
+# 两者组合会留下未重签的旧证书（client / 其他服务端）与新 CA 不匹配。
+if [ $# -gt 0 ]; then
+  if [ $(( $# % 2 )) -ne 0 ]; then
+    echo "参数必须成对出现：<name> <san> [<name> <san> ...]" >&2
+    exit 1
+  fi
+  if ! $keep_ca; then
+    echo "位置参数只重签指定证书，必须与 --keep-ca 一起使用；要重建 CA 并整套重签请不带位置参数运行" >&2
+    exit 1
+  fi
 fi
 
 mkdir -p "$pki/ca" "$pki/trust-client" "$pki/trust-server"
@@ -102,12 +116,8 @@ EOF
   echo "generated $der"
 }
 
-# 带位置参数时只签指定证书；否则走默认集合，并顺带重签客户端证书。
+# 带位置参数时（前面已强制要求 --keep-ca）只签指定证书；否则走默认集合，并顺带重签客户端证书。
 if [ $# -gt 0 ]; then
-  if [ $(( $# % 2 )) -ne 0 ]; then
-    echo "参数必须成对出现：<name> <san> [<name> <san> ...]" >&2
-    exit 1
-  fi
   targets=()
   while [ $# -gt 0 ]; do
     targets+=("$1|$2")

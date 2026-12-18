@@ -1008,9 +1008,9 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
         }
         (None, None, None) if app.event_focus => {
             if app.server_monitor {
-                "Nav ↑↓/jk scroll/select · PgUp/PgDn · Home/End · Tab log/events · x clear · Esc close\nAct q quit".into()
+                "↑↓/jk/PgUp/PgDn/Home/End scroll · Tab log/events · x clear · Esc close\nAct q quit".into()
             } else {
-                "↑↓/jk scroll/select | PgUp/PgDn | Home/End | Tab events/logs | x clear | Esc close | q quit".into()
+                "↑↓/jk/PgUp/PgDn/Home/End · Tab events/logs · x clear · Esc close · q quit".into()
             }
         }
         (None, None, None) if app.struct_write_panel => {
@@ -1616,6 +1616,32 @@ mod tests {
         assert!(compact.contains("group19"), "选中项应滚动到可见区域");
         assert!(!compact.contains("group00"), "窗口外首行不应渲染");
         assert!(compact.contains("WatchViews21/21"), "标题应显示选中位置");
+    }
+
+    #[test]
+    fn focus_help_fits_80_columns_without_clipping() {
+        // Server TUI：Controls 内高 2 行，首行不得折行挤掉第二行的 "Act q quit"。
+        let mut server = App::new();
+        server.server_monitor = true;
+        server.event_tab = EventPaneTab::Logs;
+        server.toggle_event_focus();
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &server, "opc.tcp://127.0.0.1:0", "SERVER"))
+            .unwrap();
+        let compact: String = buffer_text(&terminal).split_whitespace().collect();
+        assert!(compact.contains("Escclose"), "{compact}");
+        assert!(compact.contains("Actqquit"), "{compact}");
+
+        // Client TUI：Controls 内高 1 行且不换行，必须整行落在 80 列内。
+        let mut client = App::new();
+        client.toggle_event_focus();
+        terminal
+            .draw(|frame| draw(frame, &client, "opc.tcp://127.0.0.1:0", "CLIENT"))
+            .unwrap();
+        let compact: String = buffer_text(&terminal).split_whitespace().collect();
+        assert!(compact.contains("Escclose"), "{compact}");
+        assert!(compact.contains("qquit"), "{compact}");
     }
 
     #[test]

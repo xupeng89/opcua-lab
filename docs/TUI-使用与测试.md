@@ -57,7 +57,7 @@ cargo run -p opcua-client-tui -- --connection opcua-client-main
 cargo run -p opcua-client-tui -- --connection opcua-client-secondary
 ```
 
-多 Server 模式下，每个 Server 独立连接、发现点位、建立订阅并重连；切换标签不会断开后台连接。Workspace 用每个标签的 `App` 快照渲染当前 Server，后台会话继续更新。绘制开销有四道限制：一次发布内的点位更新和事件先合并再画一帧；每个后台标签每 250ms 最多回传一份快照（连接状态变化时立即回传，保证标签行的状态标记及时）；快照通道有界（8 份），主循环处理按键或重绘期间到达的旧快照直接丢弃，不随运行时长堆积；主循环把排队中的快照一次取完，每个标签只按最新一份重绘。10,000 点位时克隆一份 `App` 约 0.8ms（debug 构建），折合每个标签每秒约 3ms；日志（默认保留 20 条，可在 `active.toml` 的 `[tui].log_lines` 调整）与事件队列（1024 条）同样有上限。基线可用 `cargo test -p opcua-client-tui app_clone_cost -- --ignored --nocapture` 复测。
+多 Server 模式下，每个 Server 独立连接、发现点位、建立订阅并重连；切换标签不会断开后台连接。Workspace 用每个标签的 `App` 快照渲染当前 Server，后台会话继续更新。绘制开销有四道限制：一次发布内的点位更新和事件先合并再画一帧；每个后台标签每 250ms 最多回传一份快照（连接状态变化时立即回传，保证标签行的状态标记及时）；快照通道有界（8 份），主循环处理按键或重绘期间到达的旧快照直接丢弃，不随运行时长堆积；主循环把排队中的快照一次取完，每个标签只按最新一份重绘。10,000 点位时克隆一份 `App` 约 0.8ms（debug 构建），折合每个标签每秒约 3ms；日志（客户端调试端默认保留 120 条；服务端监控端默认保留 20 条，可在 `active.toml` 的 `[tui].log_lines` 调整）与事件队列（1024 条）同样有上限。基线可用 `cargo test -p opcua-client-tui app_clone_cost -- --ignored --nocapture` 复测。
 
 Client TUI 默认从 `config/client_project.toml` 恢复当前项目，按 `S` 保存，`q` / `Ctrl-C` 退出前也会保存。项目文件保存激活标签、每个连接的浏览方式/浏览根、命名 Watch View 及点位/启停状态、已发现的服务器列表（含 `a` 手动添加的设备）；运行中关闭的 Server 也会保留状态，重新按 `N` 添加时恢复。连接端点、安全、证书和密码仍来自 `client.toml`，不写入项目文件。用 `--project <path>` 可以切换项目文件：
 

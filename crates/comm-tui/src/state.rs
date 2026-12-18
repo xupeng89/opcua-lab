@@ -244,8 +244,10 @@ pub enum EventPaneTab {
     Logs,
 }
 
-/// TUI 日志面板默认保留的日志条数（对应 `active.toml` 的 `[tui].log_lines`）。
-pub const DEFAULT_LOG_LINES: usize = 20;
+/// 通用 TUI（客户端调试端）日志缓冲默认容量。
+///
+/// Server TUI 的日志条数由 `active.toml` 的 `[tui].log_lines` 注入（默认 20），不在这里下调共享默认值。
+pub const DEFAULT_LOG_CAPACITY: usize = 120;
 
 /// TUI 事件队列容量：按计划取 1024，超出丢最旧并累计 dropped。
 pub const EVENT_QUEUE_CAPACITY: usize = 1024;
@@ -405,7 +407,7 @@ pub struct App {
     /// 分组范围下实际订阅成功的点位数（服务器缺失的点位不计入）；全量时为 None。
     pub scope_actual: Option<usize>,
     pub logs: Vec<String>,
-    /// 日志缓冲最大条数；默认 20，可由 `active.toml` 的 `[tui].log_lines` 覆盖。
+    /// 日志缓冲最大条数；默认 120，Server TUI 可被 `active.toml` 的 `[tui].log_lines`（默认 20）覆盖。
     pub log_capacity: usize,
     /// 日志面板距最新一行的滚动偏移（0 = 跟随最新）。
     pub log_scroll: usize,
@@ -487,7 +489,7 @@ impl App {
             },
             scope_actual: None,
             logs: vec![],
-            log_capacity: DEFAULT_LOG_LINES,
+            log_capacity: DEFAULT_LOG_CAPACITY,
             log_scroll: 0,
             events: VecDeque::new(),
             events_dropped: 0,
@@ -529,9 +531,9 @@ impl App {
                 self.event_tab = EventPaneTab::Events;
             }
             self.event_selected = 0;
-            // 每次打开面板都从最新一行开始看，关闭后新日志继续自动跟随。
-            self.log_scroll = 0;
         }
+        // 打开时从最新一行开始看；关闭时也回到最新，保证底部常驻日志面板继续自动跟随。
+        self.log_scroll = 0;
     }
 
     /// 在 Events / Logs 两个页签之间切换。
@@ -1472,25 +1474,26 @@ mod tests {
     }
 
     #[test]
-    fn logs_keep_default_twenty_and_set_capacity_truncates() {
+    fn logs_default_capacity_and_set_capacity_truncates() {
         let mut app = App::new();
-        assert_eq!(app.log_capacity, DEFAULT_LOG_LINES);
-        for i in 0..25 {
+        assert_eq!(app.log_capacity, DEFAULT_LOG_CAPACITY);
+        for i in 0..125 {
             app.log(format!("line-{i}"));
         }
-        assert_eq!(app.logs.len(), 20);
+        assert_eq!(app.logs.len(), DEFAULT_LOG_CAPACITY);
         assert_eq!(app.logs.first().unwrap(), "line-5");
-        assert_eq!(app.logs.last().unwrap(), "line-24");
+        assert_eq!(app.logs.last().unwrap(), "line-124");
 
-        app.set_log_capacity(5);
-        assert_eq!(app.logs.len(), 5);
-        assert_eq!(app.logs.first().unwrap(), "line-20");
-        assert_eq!(app.logs.last().unwrap(), "line-24");
+        // Server TUI 从 active.toml 注入 20 条上限；缩容时同步裁剪最旧日志。
+        app.set_log_capacity(20);
+        assert_eq!(app.logs.len(), 20);
+        assert_eq!(app.logs.first().unwrap(), "line-105");
+        assert_eq!(app.logs.last().unwrap(), "line-124");
 
         // 0 按 1 处理，避免缓冲清空或除零式死循环。
         app.set_log_capacity(0);
         assert_eq!(app.log_capacity, 1);
-        assert_eq!(app.logs, vec!["line-24".to_owned()]);
+        assert_eq!(app.logs, vec!["line-124".to_owned()]);
     }
 
     #[test]
@@ -1545,6 +1548,27 @@ mod tests {
         assert!(app.logs.is_empty());
         assert_eq!(app.log_scroll, 0);
         assert_eq!(app.log_window(4), (0, 0));
+    }
+
+    #[test]
+    fn closing_log_focus_resets_scroll_and_follows_new_logs() {
+        let mut app = App::new();
+        app.set_log_capacity(20);
+        for i in 0..20 {
+            app.log(format!("line-{i}"));
+        }
+
+        app.toggle_event_focus();
+        app.scroll_logs_up(5);
+        assert_eq!(app.log_scroll, 5);
+
+        // 关闭聚焦后底部常驻日志面板必须回到最新，并继续跟随新日志。
+        app.toggle_event_focus();
+        assert_eq!(app.log_scroll, 0);
+        app.log("line-20");
+        let (_, end) = app.log_window(4);
+        assert_eq!(end, app.logs.len());
+        assert_eq!(app.logs[end - 1], "line-20");
     }
 
     #[test]

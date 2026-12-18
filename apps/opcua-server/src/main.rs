@@ -236,7 +236,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args> {
             }
             "--profile" => {
                 let Some(value) = args.next() else {
-                    bail!("--profile 需要一个配置档名：secure / no_security");
+                    bail!("--profile 需要一个配置档名：secure_8840 / secure_8841 / no_security");
                 };
                 profile = Some(value);
             }
@@ -255,7 +255,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args> {
             other => {
                 bail!(
                     "未知参数 {other}；用法：opcua-server [--source simulation|static|modbus] \
-                     [--profile secure|no_security] [--config <server.toml>] \
+                     [--profile secure_8840|secure_8841|no_security] [--config <server.toml>] \
                      [--points <points.toml>] [--init-ca] [--init-security] \
                      [--csr <name>] [--sign-csr <csr>] [--sign-out <cert>] \
                      [--import-cert <cert>] [--import-key <key>] [--force] \
@@ -480,7 +480,7 @@ fn build_source(
             let connections = ModbusConnections::from_config(app);
             let Some(connection) = connections.iter().next() else {
                 bail!(
-                    "未配置 Modbus 采集连接：请在 config/server.toml 里加一条 \
+                    "未配置 Modbus 采集连接：请在 config/server_8840.toml（或 server_8841.toml / server_common.toml）里加一条 \
                      protocol = \"modbus_tcp\"、role = \"client\"、enabled = true 的连接"
                 );
             };

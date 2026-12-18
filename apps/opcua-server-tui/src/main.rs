@@ -313,6 +313,19 @@ fn apply_peer_event(summaries: &Mutex<Vec<ServerSummary>>, event: ConnectionEven
     }
 }
 
+/// 读取 TUI 展示设置：显式 `--config` + `--points` 成对给出时不读 `active.toml`，
+/// 与 `resolve_startup_paths` 的约定保持一致，避免损坏的启动入口阻断显式启动。
+fn load_tui_config(
+    startup_path: &Path,
+    config_explicit: bool,
+    points_explicit: bool,
+) -> Result<TuiConfig> {
+    if (config_explicit && points_explicit) || !startup_path.exists() {
+        return Ok(TuiConfig::default());
+    }
+    Ok(load_startup_config(startup_path)?.tui)
+}
+
 fn main() -> Result<()> {
     // 监控连接目标与 Server 配置同源，避免两处常量漂移。
     let Args {
@@ -324,12 +337,7 @@ fn main() -> Result<()> {
         points,
     } = parse_args()?;
     let startup_path = Path::new(DEFAULT_STARTUP_CONFIG);
-    let tui_config = if startup_path.exists() {
-        load_startup_config(startup_path)?.tui
-    } else {
-        // 显式 --config/--points 启动时可能没有 active.toml，用默认展示设置。
-        TuiConfig::default()
-    };
+    let tui_config = load_tui_config(startup_path, config.is_some(), points.is_some())?;
     let startup = resolve_startup_paths(
         startup_path,
         profile.as_deref(),
@@ -508,4 +516,28 @@ fn main() -> Result<()> {
             _ = async { loop { tokio::time::sleep(Duration::from_secs(1)).await; if let Ok(Some(status))=server.child.try_wait() { return status; } } } => Err(anyhow::anyhow!("Server process exited; 若提示端口被占用，先用 lsof 找到旧实例并停止")),
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_config_and_points_do_not_read_active_toml() {
+        let path = std::env::temp_dir().join(format!(
+            "opcua_tui_active_parse_error_{}.toml",
+            std::process::id()
+        ));
+        std::fs::write(&path, "profile = [not valid toml").unwrap();
+
+        // 显式成对路径：跳过 active.toml，解析失败也不影响启动并回退默认展示设置。
+        let tui = load_tui_config(&path, true, true).unwrap();
+        assert_eq!(tui.log_lines, comm_config::DEFAULT_LOG_LINES);
+
+        // 其他启动方式仍需读取 active.toml，损坏时应报错。
+        assert!(load_tui_config(&path, false, false).is_err());
+        assert!(load_tui_config(&path, true, false).is_err());
+
+        let _ = std::fs::remove_file(path);
+    }
 }
