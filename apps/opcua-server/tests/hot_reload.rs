@@ -2356,6 +2356,222 @@ display_name = "DTSP Process"
     Ok(())
 }
 
+/// 非事件源对象 BrowseName 变更：同 NodeId 重建节点，子对象/点位、View 引用与原订阅保持。
+#[tokio::test]
+async fn object_browse_name_change_rebuilds_incrementally() -> Result<()> {
+    tokio::task::LocalSet::new()
+        .run_until(Box::pin(
+            object_browse_name_change_rebuilds_incrementally_inner(),
+        ))
+        .await
+}
+
+async fn object_browse_name_change_rebuilds_incrementally_inner() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let base = format!(
+        r#"{POINTS_INITIAL}
+
+[[object_types]]
+id = "ProcessType"
+display_name = "Process Type"
+members = [
+  {{ browse_name = "Setpoint", display_name = "Setpoint", data_type = "double" }},
+]
+
+[[objects]]
+id = "Stage"
+parent = "Process"
+browse_name = "Stage"
+display_name = "Stage"
+description = "阶段描述"
+
+[[views]]
+id = "ProcessView"
+display_name = "Process View"
+nodes = ["Process"]
+"#
+    );
+    let initial = base
+        .replace(
+            "id = \"Process\"\nbrowse_name = \"Process\"\n",
+            "id = \"Process\"\nbrowse_name = \"Process\"\ntype_definition = \"ProcessType\"\n",
+        )
+        .replace(
+            "display_name = \"DTSP Process\"\n",
+            "display_name = \"DTSP Process\"\ndescription = \"旧对象描述\"\n",
+        );
+    let updated = initial
+        .replace(
+            "browse_name = \"Process\"",
+            "browse_name = \"ProcessRenamed\"",
+        )
+        .replace(
+            "display_name = \"DTSP Process\"",
+            "display_name = \"主流程重命名\"",
+        )
+        .replace(
+            "description = \"旧对象描述\"",
+            "description = \"新对象描述\"",
+        );
+    assert!(initial.contains("description = \"旧对象描述\""));
+    assert!(updated.contains("browse_name = \"ProcessRenamed\""));
+
+    let config = TempConfig::write(port, &common::server_toml(port), &initial)?;
+    let points_file = config.dir().join("config").join("points.toml");
+    let (mut server, mut logs) = spawn_server_capture(config.dir())?;
+
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, "urn:dtsp:opcua:lab").await?;
+    let process = ua::NodeId::string(ns, "Process");
+    let temperature = ua::NodeId::string(ns, "Temperature");
+    let stage = ua::NodeId::string(ns, "Stage");
+    let view = ua::NodeId::string(ns, "ProcessView");
+    assert_eq!(
+        read_browse_name_text(&client, &process).await?.as_deref(),
+        Some("Process")
+    );
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let _subscription = SubscriptionSession::start(
+        &client,
+        &[("Temperature".to_owned(), temperature.clone())],
+        tx,
+        SubscriptionOptions::default(),
+    )
+    .await?;
+
+    std::fs::write(&points_file, &updated)?;
+    let applied = wait_for_line(&mut logs, "[ConfigReload]", "对象 +0 -0 ~1").await?;
+    assert!(applied.contains("（+0 -0 ~0）"), "{applied}");
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+
+    assert_eq!(
+        read_browse_name_text(&client, &process).await?.as_deref(),
+        Some("ProcessRenamed"),
+        "对象 BrowseName 应在线更新"
+    );
+    let display_name = client
+        .read_attribute(&process, ua::AttributeId::DISPLAYNAME_T)
+        .await?
+        .value()
+        .and_then(|variant| variant.to_scalar::<ua::LocalizedText>())
+        .context("DisplayName 应为 LocalizedText")?
+        .text()
+        .as_str()
+        .context("DisplayName 文本非法")?
+        .to_owned();
+    assert_eq!(display_name, "主流程重命名");
+    let description_node = ua::NodeId::string(ns, "Process.__meta.Description");
+    assert_eq!(
+        read_typed_value(&client, &description_node).await?,
+        "新对象描述"
+    );
+
+    let tree = browse_tree(&client, ua::NodeId::ns0(85), ns, MAX_BROWSE_DEPTH).await?;
+    assert!(
+        !tree
+            .iter()
+            .any(|node| node.browse_name.ends_with("Process")),
+        "旧 BrowseName 不应仍在对象树中"
+    );
+    let renamed = tree
+        .iter()
+        .find(|node| node.browse_name.ends_with("ProcessRenamed"))
+        .context("重命名后的 Process 对象应存在")?;
+    assert!(
+        renamed
+            .children
+            .iter()
+            .any(|child| child.browse_name.ends_with("Stage")),
+        "重建后子对象关系应保留"
+    );
+    assert!(
+        renamed
+            .children
+            .iter()
+            .any(|child| child.browse_name.ends_with("Temperature")),
+        "重建后子点位关系应保留"
+    );
+    assert!(
+        renamed
+            .children
+            .iter()
+            .any(|child| child.browse_name.ends_with("Setpoint")),
+        "重建后对象类型成员子节点应保留"
+    );
+    assert_eq!(
+        read_typed_value(&client, &ua::NodeId::string(ns, "Stage.__meta.Description"),).await?,
+        "阶段描述",
+        "子对象及其属性不应随父对象重建丢失"
+    );
+    assert_eq!(read_typed_value(&client, &temperature).await?, "25.000");
+
+    let (view_refs, _) = client
+        .browse(
+            &ua::BrowseDescription::default()
+                .with_node_id(&view)
+                .with_reference_type_id(&ua::NodeId::ns0(open62541_sys::UA_NS0ID_ORGANIZES))
+                .with_browse_direction(&ua::BrowseDirection::FORWARD)
+                .with_include_subtypes(false),
+        )
+        .await?;
+    assert!(
+        view_refs
+            .iter()
+            .any(|reference| reference.node_id().node_id() == &process),
+        "View 对对象的 Organizes 引用应恢复"
+    );
+    let (type_refs, _) = client
+        .browse(
+            &ua::BrowseDescription::default()
+                .with_node_id(&process)
+                .with_reference_type_id(&ua::NodeId::ns0(UA_NS0ID_HASTYPEDEFINITION))
+                .with_browse_direction(&ua::BrowseDirection::FORWARD)
+                .with_include_subtypes(false),
+        )
+        .await?;
+    assert_eq!(type_refs.len(), 1, "对象应只有一条 TypeDefinition 引用");
+    assert_eq!(
+        type_refs[0].node_id().node_id().clone(),
+        ua::NodeId::string(ns, "ProcessType")
+    );
+    let (stage_parent_refs, _) = client
+        .browse(
+            &ua::BrowseDescription::default()
+                .with_node_id(&process)
+                .with_reference_type_id(&ua::NodeId::ns0(open62541_sys::UA_NS0ID_ORGANIZES))
+                .with_browse_direction(&ua::BrowseDirection::FORWARD)
+                .with_include_subtypes(false),
+        )
+        .await?;
+    assert!(
+        stage_parent_refs
+            .iter()
+            .any(|reference| reference.node_id().node_id() == &stage),
+        "子对象父引用应恢复"
+    );
+
+    write_typed_value(&client, &temperature, "33.0").await?;
+    let received = timeout(Duration::from_secs(5), async {
+        while let Some(update) = rx.recv().await {
+            if let Some(value) = update.value
+                && value.starts_with("33")
+            {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .context("等待订阅通知超时")?;
+    assert!(received, "对象重建后子点位原订阅应继续收到更新");
+
+    let _ = server.kill();
+    let _ = server.wait();
+    Ok(())
+}
+
 /// 对象树增量热重载：新增父子对象及其点位、删除对象时同步移除子节点，会话保持。
 #[tokio::test]
 async fn objects_change_hot_reloads_incrementally() -> Result<()> {

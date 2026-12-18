@@ -1,8 +1,8 @@
 //! 点位配置的增量热更新：变更分类 + 在线应用（点位/对象增删、元数据更新与 Methods、Views 增删改）。
 //!
-//! 只处理能在运行中安全应用的变更；已有对象/点位的 BrowseName、对象/点位/自定义类型的
-//! namespace、自定义枚举变体/结构字段与已有点位的不兼容字段变化会返回 `NotApplicable`，
-//! 由调用方回退到整代重建。
+//! 只处理能在运行中安全应用的变更；已有非事件源对象的 BrowseName 可重建节点保留子节点，
+//! 已有事件源对象、点位 BrowseName、对象/点位/自定义类型的 namespace、自定义枚举变体/结构字段
+//! 与已有点位的不兼容字段变化会返回 `NotApplicable`，由调用方回退到整代重建。
 
 use crate::authorization::Authorization;
 use crate::data_source::WriteStats;
@@ -539,7 +539,12 @@ pub(crate) fn classify_points_delta(
             None => delta.objects_added.push(object.clone()),
             Some(old) if old != object => {
                 if old.browse_name != object.browse_name {
-                    bail!("对象 {} 的 BrowseName 变更需整代重建", object.id);
+                    let is_event_source =
+                        current.events.iter().any(|event| event.source == object.id)
+                            || next.events.iter().any(|event| event.source == object.id);
+                    if is_event_source {
+                        bail!("事件源对象 {} 的 BrowseName 变更需整代重建", object.id);
+                    }
                 }
                 if old.namespace != object.namespace {
                     bail!("对象 {} 的 namespace 变更需整代重建", object.id);
@@ -952,7 +957,22 @@ access = "read_only""#,
         let rebrowsed = parse(&format!(
             "{BASE}\n[[objects]]\nid = \"Extra\"\nbrowse_name = \"Extra2\"\ndisplay_name = \"Extra\"\n"
         ));
-        assert!(err(&objects, &rebrowsed).contains("BrowseName"));
+        let delta = classify_points_delta(&objects, &rebrowsed)
+            .expect("非事件源对象 BrowseName 变更应可增量");
+        assert_eq!(delta.objects_updated.len(), 1);
+        assert_eq!(delta.objects_updated[0].browse_name, "Extra2");
+
+        let event_rule = "[[events]]\nid = \"High\"\ndisplay_name = \"High\"\nsource = \"Process\"\npoint = \"Temperature\"\ncondition = \"above\"\nthreshold = 50.0\nseverity = 600\nmessage = \"hot\"\n";
+        let event_source = parse(&format!("{BASE}\n{event_rule}"));
+        let renamed_event_source = parse(&format!(
+            "{}\n{event_rule}",
+            BASE.replace(
+                "browse_name = \"Process\"",
+                "browse_name = \"ProcessRenamed\""
+            )
+        ));
+        let event_err = err(&event_source, &renamed_event_source);
+        assert!(event_err.contains("事件源对象") && event_err.contains("BrowseName"));
 
         let enums = parse(&BASE.replace(
             r#"variants = [ { name = "Idle", value = 0 }, { name = "Run", value = 1 } ]"#,

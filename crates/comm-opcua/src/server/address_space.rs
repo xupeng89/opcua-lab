@@ -26,8 +26,8 @@ use open62541_sys::{
     UA_NS0ID_HASMODELLINGRULE, UA_NS0ID_HASPROPERTY, UA_NS0ID_HASSUBTYPE,
     UA_NS0ID_HASTYPEDEFINITION, UA_NS0ID_INT32, UA_NS0ID_INT64, UA_NS0ID_LOCALIZEDTEXT,
     UA_NS0ID_MODELLINGRULE_MANDATORY, UA_NS0ID_OBJECTSFOLDER, UA_NS0ID_ORGANIZES,
-    UA_NS0ID_PROPERTYTYPE, UA_NS0ID_RANGE, UA_NS0ID_STRING, UA_NS0ID_STRUCTURE, UA_NS0ID_UINT32,
-    UA_NS0ID_UINT64, UA_NS0ID_VIEWSFOLDER,
+    UA_NS0ID_PROPERTYTYPE, UA_NS0ID_RANGE, UA_NS0ID_REFERENCES, UA_NS0ID_STRING,
+    UA_NS0ID_STRUCTURE, UA_NS0ID_UINT32, UA_NS0ID_UINT64, UA_NS0ID_VIEWSFOLDER,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -2080,8 +2080,8 @@ fn resolve_object_parent_node(
 
 /// 在线更新已注册 Object 的元数据、父对象引用或类型定义引用。
 ///
-/// `browse_name` / `namespace` 变化会改变 NodeId 或浏览约束，配置分类阶段已拒绝，
-/// 交给整代重建；这里只处理节点身份不变的属性与引用修改。
+/// `namespace` 变化会改变 NodeId 或浏览约束，配置分类阶段已拒绝，交给整代重建；
+/// `browse_name` 变化（非事件源对象）按同 NodeId 重建节点并原样恢复子节点与外部引用。
 pub(crate) fn update_object_node(
     server: &Server,
     layout: &NodeLayout,
@@ -2109,6 +2109,19 @@ pub(crate) fn update_object_node(
         );
     };
     anyhow::ensure!(object_ns == ns, "Object {} 的命名空间索引变化", after.id);
+
+    if before.browse_name != after.browse_name {
+        return rebuild_object_node(
+            server,
+            layout,
+            points_before,
+            points_after,
+            before,
+            after,
+            ns,
+            &node_id,
+        );
+    }
 
     if before.display_name != after.display_name {
         let display_name = ua::LocalizedText::new("zh-CN", &after.display_name)?;
@@ -2188,6 +2201,189 @@ pub(crate) fn update_object_node(
                 true,
             )
             .with_context(|| format!("添加 Object {} 的新类型定义引用失败", after.id))?;
+    }
+    Ok(())
+}
+
+/// 对象的规范化引用（方向统一为 source -> target），用于 `BrowseName` 重建前后摘除与恢复。
+struct DetachedObjectRef {
+    source: ua::NodeId,
+    reference_type: ua::NodeId,
+    target: ua::NodeId,
+}
+
+/// 分页浏览节点双向的全部引用。
+fn collect_all_node_references(
+    server: &Server,
+    node_id: &ua::NodeId,
+) -> Result<Vec<ua::ReferenceDescription>> {
+    let description = ua::BrowseDescription::default()
+        .with_node_id(node_id)
+        .with_browse_direction(&ua::BrowseDirection::BOTH)
+        .with_reference_type_id(&ua::NodeId::ns0(UA_NS0ID_REFERENCES))
+        .with_include_subtypes(true);
+    let (mut references, mut continuation) = server
+        .browse(4096, &description)
+        .with_context(|| format!("浏览节点 {node_id} 的引用失败"))?;
+    let mut all = Vec::new();
+    all.append(&mut references);
+    while let Some(point) = continuation {
+        let (mut page, next) = server
+            .browse_next(&point)
+            .with_context(|| format!("继续浏览节点 {node_id} 的引用失败"))?;
+        all.append(&mut page);
+        continuation = next;
+    }
+    Ok(all)
+}
+
+/// `BrowseName` 无法原地写，按同 NodeId 重建对象节点：
+/// 先摘除全部引用并删除旧 Description 属性，再按新配置创建对象，最后恢复子对象、点位、
+/// 方法、View 与自定义引用。调用前需由分类器排除事件源对象。
+#[allow(clippy::too_many_arguments)]
+fn rebuild_object_node(
+    server: &Server,
+    layout: &NodeLayout,
+    points_before: &PointsConfig,
+    points_after: &PointsConfig,
+    before: &ObjectConfig,
+    after: &ObjectConfig,
+    ns: u16,
+    node_id: &ua::NodeId,
+) -> Result<()> {
+    // 曾经作为事件源、现已移除事件规则的对象仍保留 EventNotifier 真值与客户端事件监控项，
+    // 重建节点会丢失监控项；此时返回错误交给整代重建处理。
+    let has_event_notifier = server
+        .read_attribute(node_id, ua::AttributeId::EVENTNOTIFIER_T)
+        .into_scalar_value()
+        .map(|notifier: ua::EventNotifierType| {
+            notifier.subscribe_to_events() || notifier.history_read() || notifier.history_write()
+        })
+        .unwrap_or(false);
+    if has_event_notifier {
+        anyhow::bail!(
+            "Object {} 带 EventNotifier，BrowseName 变更需整代重建",
+            after.id
+        );
+    }
+
+    // 类型定义同时切换时，先在旧节点上完成成员替换，新成员会随其余子引用一并摘除和恢复。
+    if before.type_definition != after.type_definition {
+        let old_members =
+            collect_object_type_members(points_before, before.type_definition.as_deref());
+        let new_members =
+            collect_object_type_members(points_after, after.type_definition.as_deref());
+        replace_type_members(
+            server,
+            ns,
+            node_id,
+            &after.id,
+            &old_members,
+            &new_members,
+            &layout_member_resolver(layout),
+        )?;
+    }
+
+    let old_parent = match before.parent.as_deref() {
+        None => ua::NodeId::ns0(UA_NS0ID_OBJECTSFOLDER),
+        Some(parent) => ua::NodeId::string(ns, parent),
+    };
+    let description_node = ua::NodeId::string(
+        ns,
+        &format!("{}.__meta.{}", after.id, crate::PROPERTY_DESCRIPTION),
+    );
+    let new_parent = resolve_object_parent_node(layout, after, ns)?;
+    let new_type_definition = resolve_object_type_node(layout, points_after, after, ns)?
+        .with_context(|| format!("Object {} 的新类型定义未注册或已跳过", after.id))?;
+
+    let raw_references = collect_all_node_references(server, node_id)?;
+    let mut detached = Vec::new();
+    let mut seen = HashSet::new();
+    for reference in raw_references {
+        let target = reference.node_id().node_id().clone();
+        if target == *node_id {
+            continue;
+        }
+        let reference_type = reference.reference_type_id().clone();
+        let (source, target) = if reference.is_forward() {
+            (node_id.clone(), target)
+        } else {
+            (target, node_id.clone())
+        };
+        if seen.insert((source.clone(), reference_type.clone(), target.clone())) {
+            detached.push(DetachedObjectRef {
+                source,
+                reference_type,
+                target,
+            });
+        }
+    }
+    for reference in &detached {
+        server
+            .delete_reference(
+                &reference.source,
+                &reference.reference_type,
+                &reference.target.clone().into(),
+                true,
+                true,
+            )
+            .with_context(|| format!("摘除 Object {} 的旧引用失败", after.id))?;
+    }
+    delete_meta_property(server, ns, &after.id, crate::PROPERTY_DESCRIPTION);
+    server
+        .delete_node(node_id)
+        .with_context(|| format!("重建 Object {} 前删除旧节点失败", after.id))?;
+
+    let display_name = ua::LocalizedText::new("zh-CN", &after.display_name)?;
+    let mut attributes = ua::ObjectAttributes::default().with_display_name(&display_name);
+    if points_after
+        .events
+        .iter()
+        .any(|event| event.source == after.id)
+    {
+        attributes = super::events::with_event_notifier(attributes);
+    }
+    server
+        .add_object_node(ObjectNode {
+            requested_new_node_id: Some(node_id.clone()),
+            parent_node_id: new_parent,
+            reference_type_id: ua::NodeId::ns0(UA_NS0ID_ORGANIZES),
+            browse_name: ua::QualifiedName::new(ns, &after.browse_name),
+            type_definition: new_type_definition,
+            attributes,
+        })
+        .with_context(|| format!("重建 Object {} 节点失败", after.id))?;
+    if let Some(description) = after.description.as_deref() {
+        add_text_property(
+            server,
+            ns,
+            node_id,
+            &after.id,
+            crate::PROPERTY_DESCRIPTION,
+            description,
+        )?;
+    }
+
+    for reference in &detached {
+        // 父引用与类型定义引用由重建过程按新配置生成；Description 属性节点已删除重建。
+        let is_old_parent = reference.reference_type == ua::NodeId::ns0(UA_NS0ID_ORGANIZES)
+            && reference.source == old_parent
+            && reference.target == *node_id;
+        let is_old_type = reference.reference_type == ua::NodeId::ns0(UA_NS0ID_HASTYPEDEFINITION)
+            && reference.source == *node_id;
+        let is_description =
+            reference.source == description_node || reference.target == description_node;
+        if is_old_parent || is_old_type || is_description {
+            continue;
+        }
+        server
+            .add_reference(
+                &reference.source,
+                &reference.reference_type,
+                &reference.target.clone().into(),
+                true,
+            )
+            .with_context(|| format!("恢复 Object {} 的引用失败", after.id))?;
     }
     Ok(())
 }
