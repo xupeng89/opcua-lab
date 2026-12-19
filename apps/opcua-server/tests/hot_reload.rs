@@ -13,9 +13,9 @@ use comm_opcua::client::{
 use common::{TempConfig, free_port, wait_connectable};
 use open62541::ua;
 use open62541_sys::{
-    UA_NS0ID_AGGREGATES, UA_NS0ID_ANALOGITEMTYPE, UA_NS0ID_AUDITEVENTTYPE, UA_NS0ID_DOUBLE,
-    UA_NS0ID_EUINFORMATION, UA_NS0ID_FOLDERTYPE, UA_NS0ID_HASSUBTYPE, UA_NS0ID_HASTYPEDEFINITION,
-    UA_NS0ID_INT32, UA_NS0ID_INT64, UA_NS0ID_STRING,
+    UA_NS0ID_AGGREGATES, UA_NS0ID_ANALOGITEMTYPE, UA_NS0ID_AUDITEVENTTYPE, UA_NS0ID_BOOLEAN,
+    UA_NS0ID_DOUBLE, UA_NS0ID_EUINFORMATION, UA_NS0ID_FOLDERTYPE, UA_NS0ID_HASSUBTYPE,
+    UA_NS0ID_HASTYPEDEFINITION, UA_NS0ID_INT32, UA_NS0ID_INT64, UA_NS0ID_STRING,
 };
 use std::{
     io::{BufRead, BufReader},
@@ -4027,6 +4027,191 @@ access = "read_write"
     write_typed_value(&client, &counts, "[1.5, 2.5]").await?;
     let written_counts = client.read_value(&counts).await?;
     assert_eq!(read_f64_array(&written_counts)?, vec![1.5, 2.5]);
+
+    let _ = client.disconnect().await;
+    let _ = server.kill();
+    let _ = server.wait();
+    Ok(())
+}
+
+/// 无法无损转换的当前值（含小数、非规范文本、非 0/1 布尔、多元素数组）不再拒绝整个
+/// 重载，而是重置为新配置初始值并继续增量更新；可无损转换的点位仍保留迁移值。
+#[tokio::test]
+async fn unconvertible_point_values_reset_to_initial_hot_reload_incrementally() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let initial = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "DTSP Process"
+
+[[points]]
+id = "Fraction"
+parent = "Process"
+browse_name = "Fraction"
+display_name = "Fraction"
+data_type = "double"
+initial_value = 12.5
+access = "read_write"
+
+[[points]]
+id = "Text"
+parent = "Process"
+browse_name = "Text"
+display_name = "Text"
+data_type = "string"
+initial_value = "01"
+access = "read_write"
+
+[[points]]
+id = "Flag"
+parent = "Process"
+browse_name = "Flag"
+display_name = "Flag"
+data_type = "int32"
+initial_value = 2
+access = "read_write"
+
+[[points]]
+id = "Packed"
+parent = "Process"
+browse_name = "Packed"
+display_name = "Packed"
+data_type = "int32_array"
+initial_value = [1, 2]
+access = "read_write"
+
+[[points]]
+id = "Exact"
+parent = "Process"
+browse_name = "Exact"
+display_name = "Exact"
+data_type = "double"
+initial_value = 12.0
+access = "read_write"
+"#;
+    let updated = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "DTSP Process"
+
+[[points]]
+id = "Fraction"
+parent = "Process"
+browse_name = "Fraction"
+display_name = "Fraction"
+data_type = "int32"
+initial_value = 3
+access = "read_write"
+
+[[points]]
+id = "Text"
+parent = "Process"
+browse_name = "Text"
+display_name = "Text"
+data_type = "int32"
+initial_value = 5
+access = "read_write"
+
+[[points]]
+id = "Flag"
+parent = "Process"
+browse_name = "Flag"
+display_name = "Flag"
+data_type = "boolean"
+initial_value = true
+access = "read_write"
+
+[[points]]
+id = "Packed"
+parent = "Process"
+browse_name = "Packed"
+display_name = "Packed"
+data_type = "int32"
+initial_value = 9
+access = "read_write"
+
+[[points]]
+id = "Exact"
+parent = "Process"
+browse_name = "Exact"
+display_name = "Exact"
+data_type = "int32"
+initial_value = 99
+access = "read_write"
+"#;
+    let config = TempConfig::write(port, &common::server_toml(port), initial)?;
+    let points_file = config.dir().join("config").join("points.toml");
+    let (mut server, mut logs) = spawn_server_capture(config.dir())?;
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, "urn:dtsp:opcua:lab").await?;
+    let fraction = ua::NodeId::string(ns, "Fraction");
+    let text = ua::NodeId::string(ns, "Text");
+    let flag = ua::NodeId::string(ns, "Flag");
+    let packed = ua::NodeId::string(ns, "Packed");
+    let exact = ua::NodeId::string(ns, "Exact");
+
+    assert_eq!(read_typed_value(&client, &fraction).await?, "12.500");
+    assert_eq!(read_typed_value(&client, &text).await?, "01");
+    assert_eq!(read_typed_value(&client, &flag).await?, "2");
+    let packed_value = client.read_value(&packed).await?;
+    assert_eq!(
+        packed_value
+            .value()
+            .and_then(|variant| variant.to_array::<ua::Int32>())
+            .context("Packed 不是 Int32[]")?
+            .iter()
+            .map(|value| value.value())
+            .collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    assert_eq!(read_typed_value(&client, &exact).await?, "12.000");
+
+    std::fs::write(&points_file, updated)?;
+    let applied = wait_for_line(
+        &mut logs,
+        "[ConfigReload]",
+        "点位配置已增量应用（+0 -0 ~5）",
+    )
+    .await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+
+    assert_eq!(
+        read_data_type(&client, &fraction).await?,
+        ua::NodeId::ns0(UA_NS0ID_INT32)
+    );
+    assert_eq!(
+        read_data_type(&client, &text).await?,
+        ua::NodeId::ns0(UA_NS0ID_INT32)
+    );
+    assert_eq!(
+        read_data_type(&client, &flag).await?,
+        ua::NodeId::ns0(UA_NS0ID_BOOLEAN)
+    );
+    assert_eq!(
+        read_data_type(&client, &packed).await?,
+        ua::NodeId::ns0(UA_NS0ID_INT32)
+    );
+    assert_eq!(
+        read_data_type(&client, &exact).await?,
+        ua::NodeId::ns0(UA_NS0ID_INT32)
+    );
+    assert_eq!(read_typed_value(&client, &fraction).await?, "3");
+    assert_eq!(read_typed_value(&client, &text).await?, "5");
+    assert_eq!(read_typed_value(&client, &flag).await?, "true");
+    assert_eq!(read_typed_value(&client, &packed).await?, "9");
+    assert_eq!(
+        read_typed_value(&client, &exact).await?,
+        "12",
+        "可无损转换的当前值应继续迁移而不是重置"
+    );
+
+    write_typed_value(&client, &fraction, "7").await?;
+    assert_eq!(read_typed_value(&client, &fraction).await?, "7");
+    write_typed_value(&client, &flag, "false").await?;
+    assert_eq!(read_typed_value(&client, &flag).await?, "false");
+    write_typed_value(&client, &text, "8").await?;
+    assert_eq!(read_typed_value(&client, &text).await?, "8");
 
     let _ = client.disconnect().await;
     let _ = server.kill();

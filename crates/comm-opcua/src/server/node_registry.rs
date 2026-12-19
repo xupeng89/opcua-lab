@@ -3,9 +3,10 @@
 //! 标量（Boolean/Int32/Int64/Double/Enum/String，字符串按规范文本往返）、数值数组
 //! （DoubleArray/Int32Array）与自定义结构点位之间的数据类型切换可在线迁移当前值：标量 ↔ 数组
 //! 仅在数组为单元素时双向无损往返（标量展开为单元素数组、单元素数组解包为标量）；结构点位与
-//! 非结构类型互转时当前值重置为新配置 `initial_value`，同结构类型布局变化仍按字段名迁移。
-//! 其余不支持的数据类型变化仍然拒绝。其余点位只刷新 metadata、保留当前值，避免重载把业务状态
-//! 冲掉。Methods 节点随整代 Server 重建，配置变更随点位重载一起生效。
+//! 非结构类型互转时当前值重置为新配置 `initial_value`，同结构类型布局变化仍按字段名迁移；
+//! 其余类型切换优先无损迁移当前值，无法无损表示时也重置为新配置 `initial_value` 并继续增量
+//! 更新。其余点位只刷新 metadata、保留当前值，避免重载把业务状态冲掉。Methods 节点随整代
+//! Server 重建，配置变更随点位重载一起生效。
 
 use anyhow::{Context, Result};
 use comm_config::{PointAccess, PointConfig, PointDataType, PointsConfig, VariableTypeConfig};
@@ -576,23 +577,36 @@ pub(crate) fn convert_point_store_data_types(
                 || point.data_type == PointDataType::Structure
             {
                 // 结构与非结构表示之间无法逐字段映射，当前值重置为新配置初始值。
-                Some(
-                    point_initial_value(point, &next.enums, &next.struct_types)
-                        .with_context(|| format!("点位 {} 新初始值错误", point.id))?,
-                )
+                let initial = point_initial_value(point, &next.enums, &next.struct_types)
+                    .with_context(|| format!("点位 {} 新初始值错误", point.id))?;
+                comm_core::log_out!(
+                    "[ConfigReload] 点位 {} 数据类型 {:?} -> {:?} 无法逐字段映射，当前值重置为新初始值 {:?}",
+                    point.id,
+                    old.data_type,
+                    point.data_type,
+                    initial
+                );
+                Some(initial)
             } else {
                 let state = store
                     .get(&point.id)
                     .with_context(|| format!("读取点位 {} 当前值失败", point.id))?;
-                Some(
-                    convert_point_value(old.data_type, point.data_type, &state.value)
-                        .with_context(|| {
-                            format!(
-                                "点位 {} 当前值 {:?} 无法从 {:?} 迁移到 {:?}，需整代重建",
-                                point.id, state.value, old.data_type, point.data_type
-                            )
-                        })?,
-                )
+                match convert_point_value(old.data_type, point.data_type, &state.value) {
+                    Ok(converted) => Some(converted),
+                    Err(error) => {
+                        let initial = point_initial_value(point, &next.enums, &next.struct_types)
+                            .with_context(|| format!("点位 {} 新初始值错误", point.id))?;
+                        comm_core::log_out!(
+                            "[ConfigReload] 点位 {} 当前值 {:?} 无法无损迁移（{:?} -> {:?}）：{error:#}；已重置为新初始值 {:?}",
+                            point.id,
+                            state.value,
+                            old.data_type,
+                            point.data_type,
+                            initial
+                        );
+                        Some(initial)
+                    }
+                }
             }
         } else if old.data_type == PointDataType::Structure
             && point.data_type == PointDataType::Structure
@@ -1282,6 +1296,110 @@ access = "read_write"
             store.get("RunInfoPoint").unwrap().value,
             PointValue::Structure(_)
         ));
+    }
+
+    #[test]
+    fn resets_unconvertible_point_values_to_new_initial_value() {
+        let configs = |values: [&str; 5]| -> PointsConfig {
+            let [fraction, text, flag, packed, exact] = values;
+            toml::from_str(&format!(
+                r#"
+[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+[[points]]
+id = "Fraction"
+parent = "Process"
+browse_name = "Fraction"
+display_name = "Fraction"
+{fraction}
+access = "read_write"
+
+[[points]]
+id = "Text"
+parent = "Process"
+browse_name = "Text"
+display_name = "Text"
+{text}
+access = "read_write"
+
+[[points]]
+id = "Flag"
+parent = "Process"
+browse_name = "Flag"
+display_name = "Flag"
+{flag}
+access = "read_write"
+
+[[points]]
+id = "Packed"
+parent = "Process"
+browse_name = "Packed"
+display_name = "Packed"
+{packed}
+access = "read_write"
+
+[[points]]
+id = "Exact"
+parent = "Process"
+browse_name = "Exact"
+display_name = "Exact"
+{exact}
+access = "read_write"
+"#
+            ))
+            .expect("测试配置应可解析")
+        };
+        let current = configs([
+            "data_type = \"double\"\ninitial_value = 1.0",
+            "data_type = \"string\"\ninitial_value = \"init\"",
+            "data_type = \"int32\"\ninitial_value = 0",
+            "data_type = \"int32_array\"\ninitial_value = [1, 2]",
+            "data_type = \"double\"\ninitial_value = 1.0",
+        ]);
+        let next = configs([
+            "data_type = \"int32\"\ninitial_value = 3",
+            "data_type = \"int32\"\ninitial_value = 5",
+            "data_type = \"boolean\"\ninitial_value = true",
+            "data_type = \"int32\"\ninitial_value = 9",
+            "data_type = \"int32\"\ninitial_value = 99",
+        ]);
+        let store = PointStore::new(16);
+        store
+            .register("Fraction", PointValue::Double(12.5))
+            .unwrap();
+        store
+            .register("Text", PointValue::String("01".to_owned()))
+            .unwrap();
+        store.register("Flag", PointValue::Int32(2)).unwrap();
+        store
+            .register("Packed", PointValue::Int32Array(vec![1, 2]))
+            .unwrap();
+        store.register("Exact", PointValue::Double(12.0)).unwrap();
+
+        let backups = convert_point_store_data_types(&current, &next, &store).unwrap();
+        assert_eq!(store.get("Fraction").unwrap().value, PointValue::Int32(3));
+        assert_eq!(store.get("Text").unwrap().value, PointValue::Int32(5));
+        assert_eq!(store.get("Flag").unwrap().value, PointValue::Boolean(true));
+        assert_eq!(store.get("Packed").unwrap().value, PointValue::Int32(9));
+        assert_eq!(
+            store.get("Exact").unwrap().value,
+            PointValue::Int32(12),
+            "可无损转换的值应继续迁移而不是重置"
+        );
+        assert_eq!(backups.len(), 5);
+
+        restore_point_store_values(&store, &backups);
+        assert_eq!(
+            store.get("Fraction").unwrap().value,
+            PointValue::Double(12.5)
+        );
+        assert_eq!(
+            store.get("Packed").unwrap().value,
+            PointValue::Int32Array(vec![1, 2])
+        );
     }
 
     #[test]
