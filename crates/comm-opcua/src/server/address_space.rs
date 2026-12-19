@@ -2785,16 +2785,19 @@ fn resolve_point_type_node(
 ) -> Result<Option<ua::NodeId>> {
     match point.type_definition.as_deref() {
         Some(text) => {
-            if let Some((type_ns, type_node_id)) = layout.variable_types.get(text) {
+            if let Some(variable_type) = points.variable_type_by_reference(text) {
+                let Some((type_ns, type_node_id)) = layout.variable_types.get(&variable_type.id)
+                else {
+                    // 配置内 VariableType 因命名空间未暴露被跳过：引用它的点位一并跳过。
+                    return Ok(None);
+                };
                 anyhow::ensure!(
                     *type_ns == point_ns,
                     "Point {} 与变量类型 {} 的 namespace 不一致",
                     point.id,
-                    text
+                    variable_type.id
                 );
                 Ok(Some(type_node_id.clone()))
-            } else if points.variable_types.iter().any(|item| item.id == text) {
-                Ok(None)
             } else {
                 Ok(Some(text.parse().with_context(|| {
                     format!("Point {} 的 type_definition 无法解析: {text}", point.id)
@@ -2841,27 +2844,12 @@ fn resolve_old_point_type_node(
     match before.type_definition.as_deref() {
         None => Ok(default_point_type_node(before)),
         Some(text) => {
-            if let Some((_, node_id)) = layout.variable_types.get(text) {
-                return Ok(node_id.clone());
-            }
-            if let Ok(node_id) = text.parse::<ua::NodeId>() {
-                if let Some(identifier) = node_id
-                    .as_string()
-                    .and_then(|(_, value)| value.as_str().map(str::to_owned))
-                {
-                    if let Some((_, migrated)) = layout.variable_types.get(&identifier) {
-                        return Ok(migrated.clone());
-                    }
+            if let Some(variable_type) = points_before.variable_type_by_reference(text) {
+                if let Some((_, migrated)) = layout.variable_types.get(&variable_type.id) {
+                    return Ok(migrated.clone());
                 }
-                return Ok(node_id);
-            }
-            if points_before
-                .variable_types
-                .iter()
-                .any(|item| item.id == text)
-            {
                 let ns = old_config_namespace(layout, before.namespace.as_deref(), fallback_ns);
-                return Ok(ua::NodeId::string(ns, text));
+                return Ok(ua::NodeId::string(ns, &variable_type.id));
             }
             text.parse::<ua::NodeId>()
                 .with_context(|| format!("Point {} 的 type_definition 无法解析: {text}", before.id))
@@ -4727,25 +4715,18 @@ fn collect_variable_type_members(
     let mut chain: Vec<&comm_config::VariableTypeConfig> = Vec::new();
     let mut current = type_definition;
     let mut visited = HashSet::new();
-    while let Some(id) = current {
-        if !visited.insert(id.to_owned()) {
+    while let Some(reference) = current {
+        let Some(definition) = points.variable_type_by_reference(reference) else {
+            break;
+        };
+        if !visited.insert(definition.id.clone()) {
             break;
         }
-        let Some(definition) = points.variable_types.iter().find(|item| item.id == id) else {
-            break;
-        };
         chain.push(definition);
-        current = match definition.super_type.as_deref() {
-            Some(super_type)
-                if points
-                    .variable_types
-                    .iter()
-                    .any(|item| item.id == super_type) =>
-            {
-                Some(super_type)
-            }
-            _ => None,
-        };
+        current = definition
+            .super_type
+            .as_deref()
+            .filter(|super_type| points.variable_type_by_reference(super_type).is_some());
     }
     flatten_type_members(chain.into_iter().rev().flat_map(|item| item.members.iter()))
 }

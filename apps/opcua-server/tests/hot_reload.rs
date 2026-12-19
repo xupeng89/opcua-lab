@@ -7102,3 +7102,115 @@ access = "read_write"
     let _ = server.wait();
     Ok(())
 }
+
+/// 点位以字符串 NodeId（如 `ns=2;s=AuxTypeA`）引用配置内 VariableType 时，
+/// 运行时按配置类型 ID 解析到其实际命名空间节点，而不是按字面 `ns=2` 建引用；
+/// 切换类型时旧成员删除、新成员实例化并更新 TypeDefinition。
+#[tokio::test]
+async fn node_id_string_variable_type_reference_hot_reloads_incrementally() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let initial = r#"[[objects]]
+id = "AuxProcess"
+namespace = "urn:dtsp:opcua:aux"
+browse_name = "AuxProcess"
+display_name = "AuxProcess"
+
+[[variable_types]]
+id = "AuxTypeA"
+namespace = "urn:dtsp:opcua:aux"
+display_name = "AuxTypeA"
+data_type = "double"
+members = [
+  { browse_name = "GainA", display_name = "Gain A", data_type = "double", property = true },
+]
+
+[[points]]
+id = "AuxPressure"
+namespace = "urn:dtsp:opcua:aux"
+parent = "AuxProcess"
+browse_name = "AuxPressure"
+display_name = "AuxPressure"
+data_type = "double"
+initial_value = 12.5
+access = "read_write"
+type_definition = "ns=2;s=AuxTypeA"
+"#;
+    let updated = format!(
+        r#"{}
+
+[[variable_types]]
+id = "AuxTypeB"
+namespace = "urn:dtsp:opcua:aux"
+display_name = "AuxTypeB"
+data_type = "double"
+members = [
+  {{ browse_name = "GainB", display_name = "Gain B", data_type = "double", property = true }},
+]
+"#,
+        initial.replace(
+            "type_definition = \"ns=2;s=AuxTypeA\"",
+            "type_definition = \"ns=2;s=AuxTypeB\"",
+        )
+    );
+    assert!(
+        updated.contains("type_definition = \"ns=2;s=AuxTypeB\""),
+        "测试配置替换失败"
+    );
+    let config = TempConfig::write(
+        port,
+        &common::server_toml_with_namespaces(port, &["urn:dtsp:opcua:lab", "urn:dtsp:opcua:aux"]),
+        initial,
+    )?;
+    let points_file = config.dir().join("config").join("points.toml");
+    let (mut server, mut logs) = spawn_server_capture(config.dir())?;
+
+    let client = wait_connectable(&endpoint).await?;
+    let aux_ns = resolve_namespace(&client, "urn:dtsp:opcua:aux").await?;
+    let pressure = ua::NodeId::string(aux_ns, "AuxPressure");
+    let type_a = ua::NodeId::string(aux_ns, "AuxTypeA");
+    let type_b = ua::NodeId::string(aux_ns, "AuxTypeB");
+    assert_eq!(
+        type_definition_refs(&client, &pressure).await?,
+        vec![type_a.clone()],
+        "字符串 NodeId 应映射到配置内 VariableType 在 aux 命名空间的实际节点"
+    );
+    let mut children = child_names(&client, &pressure).await?;
+    children.sort();
+    assert_eq!(
+        children,
+        vec![
+            "Description".to_owned(),
+            "GainA".to_owned(),
+            "PointKind".to_owned()
+        ],
+        "点位应实例化字符串引用所指 VariableType 的成员"
+    );
+    assert_eq!(read_typed_value(&client, &pressure).await?, "12.500");
+
+    std::fs::write(&points_file, updated)?;
+    let applied = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+    assert_eq!(
+        type_definition_refs(&client, &pressure).await?,
+        vec![type_b.clone()],
+        "切换字符串 NodeId 引用后 TypeDefinition 应指向 AuxTypeB 的 aux 节点"
+    );
+    let mut children = child_names(&client, &pressure).await?;
+    children.sort();
+    assert_eq!(
+        children,
+        vec![
+            "Description".to_owned(),
+            "GainB".to_owned(),
+            "PointKind".to_owned()
+        ],
+        "切换类型后应删除旧成员 GainA 并实例化新成员 GainB"
+    );
+    assert_eq!(read_typed_value(&client, &pressure).await?, "12.500");
+
+    let _ = client.disconnect().await;
+    let _ = server.kill();
+    let _ = server.wait();
+    Ok(())
+}

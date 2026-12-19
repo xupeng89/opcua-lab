@@ -1353,11 +1353,9 @@ fn plan_namespace_exposure(
                     .is_some_and(|id| structs.contains(id)),
                 _ => true,
             }) && point.type_definition.as_deref().is_none_or(|reference| {
-                !points_after
-                    .variable_types
-                    .iter()
-                    .any(|candidate| candidate.id == reference)
-                    || variable_types.contains(reference)
+                points_after
+                    .variable_type_by_reference(reference)
+                    .is_none_or(|variable_type| variable_types.contains(&variable_type.id))
             })
         })
         .map(|point| point.id.clone())
