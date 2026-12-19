@@ -152,6 +152,12 @@ impl StructureSpec {
     }
 }
 
+fn structure_scalars_contain_nul(scalars: &[StructureScalar]) -> bool {
+    scalars
+        .iter()
+        .any(|scalar| matches!(scalar, StructureScalar::String(text) if text.contains('\0')))
+}
+
 pub struct PointDataSource {
     pub point_id: String,
     pub node_id: ua::NodeId,
@@ -330,6 +336,9 @@ impl PointDataSource {
                 let value = v
                     .as_str()
                     .ok_or_else(|| Self::error(ua::StatusCode::BADINVALIDARGUMENT))?;
+                if value.contains('\0') {
+                    return Err(Self::error(ua::StatusCode::BADINVALIDARGUMENT));
+                }
 
                 Ok(PointValue::String(value.to_owned()))
             }
@@ -359,6 +368,9 @@ impl PointDataSource {
                     .read_structure(variant, &spec.kinds)
                     .or_else(|| decode_extension_structure(variant, &spec.kinds))
                     .ok_or_else(mismatch)?;
+                if structure_scalars_contain_nul(&scalars) {
+                    return Err(Self::error(ua::StatusCode::BADINVALIDARGUMENT));
+                }
                 spec.value_from_scalars(&scalars)
                     .map(PointValue::Structure)
                     .ok_or_else(mismatch)
@@ -501,6 +513,33 @@ mod tests {
             PointDataSource::quality_status(PointQuality::Bad),
             ua::StatusCode::BAD
         );
+    }
+
+    #[test]
+    fn writes_reject_embedded_nul_strings() {
+        let mut raw = open62541_sys::UA_String {
+            length: 0,
+            data: std::ptr::null_mut(),
+        };
+        let status = unsafe { open62541_sys::UA_ByteString_allocBuffer(&mut raw, 3) };
+        assert_eq!(status, open62541_sys::UA_STATUSCODE_GOOD);
+        unsafe {
+            std::ptr::copy_nonoverlapping(b"a\0b".as_ptr(), raw.data, 3);
+        }
+        let string = unsafe { <ua::String as open62541::DataType>::from_raw(raw) };
+        let variant = ua::Variant::scalar(string);
+        let result =
+            PointDataSource::from_variant(&variant, &PointValue::String(String::new()), None);
+        assert!(result.is_err(), "含 NUL 的字符串写入应被拒绝");
+
+        assert!(super::structure_scalars_contain_nul(&[
+            super::StructureScalar::String("ok".into()),
+            super::StructureScalar::String("bad\0text".into()),
+        ]));
+        assert!(!super::structure_scalars_contain_nul(&[
+            super::StructureScalar::String("ok".into()),
+            super::StructureScalar::Boolean(true),
+        ]));
     }
 
     #[test]

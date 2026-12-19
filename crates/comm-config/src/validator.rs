@@ -389,8 +389,11 @@ fn validate_member_initial_value(
             }
         }
         PointDataType::String => {
-            if value.as_str().is_none() {
+            let Some(text) = value.as_str() else {
                 bail!("{}: String 初始值必须为字符串", context());
+            };
+            if text.contains('\0') {
+                bail!("{}: String 初始值不能包含 NUL 字符", context());
             }
         }
         PointDataType::DoubleArray => {
@@ -733,8 +736,11 @@ fn validate_structure_table(
                 }
             }
             PointDataType::String => {
-                if raw.as_str().is_none() {
+                let Some(text) = raw.as_str() else {
                     return Err(format!("结构字段 {} 必须是字符串", field.name));
+                };
+                if text.contains('\0') {
+                    return Err(format!("结构字段 {} 不能包含 NUL 字符", field.name));
                 }
             }
             PointDataType::Enum => {
@@ -1923,8 +1929,11 @@ fn validate_initial_value(point: &PointConfig) -> Result<(), String> {
         }
 
         PointDataType::String => {
-            if value.as_str().is_none() {
+            let Some(text) = value.as_str() else {
                 return Err("String 初始值必须为字符串".into());
+            };
+            if text.contains('\0') {
+                return Err("String 初始值不能包含 NUL 字符".into());
             }
         }
 
@@ -4604,6 +4613,39 @@ struct_type = "PidParam"
 initial_value = { Kp = 1.0, Enabled = true, Name = "pid-1" }
 access = "read_write"
 "#;
+
+    #[test]
+    fn string_initial_values_reject_embedded_nul() {
+        let point = format!(
+            "{}{}",
+            nested_points("Plant"),
+            r#"
+[[points]]
+id = "Label"
+parent = "Line1"
+browse_name = "Label"
+display_name = "标签"
+data_type = "string"
+initial_value = "bad\u0000label"
+access = "read_write"
+"#
+        );
+        let error = validate_points(&parse(&point)).expect_err("NUL 字符串点位应被拒绝");
+        assert!(error.to_string().contains("NUL"), "{error}");
+
+        let structure = STRUCTURE_POINTS.replace("Name = \"pid-1\"", "Name = \"pid\\u0000x\"");
+        let error = validate_points(&parse(&structure)).expect_err("NUL 结构字段应被拒绝");
+        assert!(error.to_string().contains("NUL"), "{error}");
+
+        let member = r#"
+[[object_types]]
+id = "LabelType"
+display_name = "标签类型"
+members = [{ browse_name = "Text", display_name = "文本", data_type = "string", initial_value = "bad\u0000text" }]
+"#;
+        let error = validate_points(&parse(member)).expect_err("NUL 成员初始值应被拒绝");
+        assert!(error.to_string().contains("NUL"), "{error}");
+    }
 
     #[test]
     fn struct_types_and_structure_points_validate() {
