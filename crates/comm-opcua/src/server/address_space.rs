@@ -2146,7 +2146,7 @@ fn resolve_old_object_parent_node(
 
 /// 在线更新已注册 Object 的元数据、父对象引用或类型定义引用。
 ///
-/// `namespace` 变化会改变 NodeId 或浏览约束，配置分类阶段已拒绝，交给整代重建；
+/// `namespace` 变化已在迁移阶段完成 NodeId 更新，这里校验索引一致后只处理元数据/父引用/类型引用；
 /// `browse_name` 变化通过 nodestore 原位替换同 NodeId 节点并恢复引用完成，保留节点上下文、
 /// EventNotifier 与客户端订阅监控项。
 pub(crate) fn update_object_node(
@@ -2166,7 +2166,7 @@ pub(crate) fn update_object_node(
         return Ok(());
     };
     let Some((object_ns, node_id)) = layout.objects.get(&after.id).cloned() else {
-        // 被跳过的对象没有节点；纯元数据变化无需操作，结构变化需整代重建重新判定。
+        // 被跳过的对象没有节点；纯元数据变化无需操作，切换暴露/父引用/类型由对应注册或重挂流程处理。
         if before.parent == after.parent && before.type_definition == after.type_definition {
             return Ok(());
         }
@@ -2881,7 +2881,7 @@ fn resolve_old_point_parent_node(
 
 /// 切换点位 DataType、枚举/结构引用或 ValueRank：原地替换数据源回调上下文，按需原位更新
 /// ValueRank/ArrayDimensions，再写 DataType 属性；不删除节点，因此已有监控项与订阅保持。
-/// 当前值类型或结构布局不兼容时返回错误由调用方整代重建。
+/// 当前值类型或结构布局在预迁移后仍不兼容时返回错误，由上层回退并继续使用旧配置。
 #[allow(clippy::too_many_arguments)]
 fn update_point_data_type_reference(
     server: &Server,
@@ -3557,6 +3557,72 @@ pub(crate) fn register_view_node(
             "Description",
             description,
         )?;
+    }
+    Ok(())
+}
+
+/// 目标对象/点位以同 ID 重建后，为仍存活的 View 补回丢失的 `Organizes` 目标引用。
+///
+/// open62541 删除旧目标节点会一并移除 View 指向它的反向引用；View 配置未变时不会重新注册，
+/// 需在节点重建完成后按新布局补回引用。未暴露/已删除的 View 节点不存在，浏览失败时直接跳过。
+pub(crate) fn resync_recreated_view_targets(
+    server: &Server,
+    layout: &NodeLayout,
+    points: &PointsConfig,
+    recreated_targets: &HashSet<&str>,
+) -> Result<()> {
+    if recreated_targets.is_empty() {
+        return Ok(());
+    }
+    for view in &points.views {
+        if !view
+            .nodes
+            .iter()
+            .any(|target| recreated_targets.contains(target.as_str()))
+        {
+            continue;
+        }
+        let Some(ns) = resolve_node_namespace(
+            view.namespace.as_deref(),
+            &layout.primary,
+            &layout.namespace_uris,
+            &layout.ns_list,
+        ) else {
+            continue;
+        };
+        let view_node_id = ua::NodeId::string(ns, &view.id);
+        let Ok((existing, _)) = server.browse(
+            4096,
+            &ua::BrowseDescription::default()
+                .with_node_id(&view_node_id)
+                .with_reference_type_id(&ua::NodeId::ns0(UA_NS0ID_ORGANIZES))
+                .with_include_subtypes(true),
+        ) else {
+            continue;
+        };
+        let existing_targets: HashSet<ua::NodeId> = existing
+            .iter()
+            .map(|reference| reference.node_id().node_id().clone())
+            .collect();
+        for target in &view.nodes {
+            if !recreated_targets.contains(target.as_str()) {
+                continue;
+            }
+            let Some((target_ns, target_node)) = view_target_node(layout, points, target) else {
+                continue;
+            };
+            if target_ns != ns || existing_targets.contains(&target_node) {
+                continue;
+            }
+            server
+                .add_reference(
+                    &view_node_id,
+                    &ua::NodeId::ns0(UA_NS0ID_ORGANIZES),
+                    &target_node.into(),
+                    true,
+                )
+                .with_context(|| format!("恢复 View {} 对重建目标 {target} 的引用失败", view.id))?;
+        }
     }
     Ok(())
 }

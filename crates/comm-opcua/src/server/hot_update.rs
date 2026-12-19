@@ -37,7 +37,7 @@ use super::address_space::{
     update_object_node, update_object_type_node, update_point_metadata, update_struct_node,
     update_variable_type_node,
 };
-use super::address_space::{register_view_node, remove_view_node};
+use super::address_space::{register_view_node, remove_view_node, resync_recreated_view_targets};
 use super::events::EventConfigSlot;
 use super::history::{HistoryPointConfig, HistorySlot, HistoryStore, current_store};
 use super::methods::{register_method_node, remove_method_node};
@@ -552,6 +552,22 @@ pub(crate) fn apply_points_delta(
     for view in delta.views_added.iter().chain(exposure.show_views.iter()) {
         register_view_node(server, layout, view, points_after)?;
     }
+    let recreated_targets: HashSet<&str> = delta
+        .removed
+        .iter()
+        .map(|point| point.id.as_str())
+        .chain(
+            delta
+                .objects_removed
+                .iter()
+                .map(|object| object.id.as_str()),
+        )
+        .filter(|id| {
+            points_after.objects.iter().any(|object| object.id == *id)
+                || points_after.points.iter().any(|point| point.id == *id)
+        })
+        .collect();
+    resync_recreated_view_targets(server, layout, points_after, &recreated_targets)?;
     for point in &delta.updated {
         if !exposure.active_points.contains(&point.id) {
             continue;

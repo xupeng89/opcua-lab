@@ -123,7 +123,7 @@ TUI pty 冒烟：`/` 过滤 `SetValve` → `c` → 输入 `75` → `Enter` → `
 
 ## 7. 已知边界
 
-- Methods 配置变更随 `points.toml` 热重载增量生效：新增方法在线注册节点；修改同名方法先删除旧节点（含 InputArguments/OutputArguments 子节点）再按新配置注册；删除方法移除节点并注销授权；整个过程不重建 Server，会话与订阅保持；对象树/类型定义变化仍回退整代重建；
+- Methods 配置变更随 `points.toml` 热重载增量生效：新增方法在线注册节点；修改同名方法先删除旧节点（含 InputArguments/OutputArguments 子节点）再按新配置注册；删除方法移除节点并注销授权；父对象或目标点位迁移 namespace 时按旧布局移除方法并在新 NodeId 下重新注册；对象/点位/类型/View 变更同样走增量热重载（不兼容的显式类型定义或 VariableType 数据类型约束由启动校验与热重载共同拒绝），整个过程不重建 Server，会话与订阅保持；
 - 回调运行在 open62541 服务线程，禁止 await、持有 tokio 锁或长阻塞；超过 100ms 会输出 slow 审计行；
 - open62541-rs 的 `MethodCallbackContext::input_arguments()` 在“0 个参数且底层指针不是空数组哨兵”时会触发内部断言，当前无参数方法不调用该访问器；有参数方法的类型/个数由 open62541 在回调前预检；
 - 不支持方法级自定义属性、结构体参数、嵌套/多维数组与异步任务编排；

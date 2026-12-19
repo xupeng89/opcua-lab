@@ -6830,6 +6830,11 @@ id = "Process"
 browse_name = "Process"
 display_name = "Process"
 
+[[views]]
+id = "DataView"
+display_name = "数据视图"
+nodes = ["Temperature"]
+
 [[points]]
 id = "Temperature"
 parent = "Process"
@@ -6843,6 +6848,11 @@ access = "read_write"
 id = "Process"
 browse_name = "Process"
 display_name = "Process"
+
+[[views]]
+id = "DataView"
+display_name = "数据视图"
+nodes = ["Temperature"]
 
 [[points]]
 id = "Temperature"
@@ -6863,6 +6873,11 @@ id = "Process"
 browse_name = "Process"
 display_name = "Process"
 
+[[views]]
+id = "DataView"
+display_name = "数据视图"
+nodes = ["Temperature"]
+
 [[points]]
 id = "Temperature"
 parent = "Process"
@@ -6881,6 +6896,11 @@ fields = [
 id = "Process"
 browse_name = "Process"
 display_name = "Process"
+
+[[views]]
+id = "DataView"
+display_name = "数据视图"
+nodes = ["Temperature"]
 
 [[points]]
 id = "Temperature"
@@ -6904,6 +6924,16 @@ access = "read_write"
     std::fs::write(&points_file, struct_two_fields)?;
     let applied = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
     assert!(applied.contains("会话与订阅保持"), "{applied}");
+    let views = browse_tree(&client, ua::NodeId::ns0(87), ns, MAX_BROWSE_DEPTH).await?;
+    let data_view = views
+        .iter()
+        .find(|node| node.browse_name.ends_with("DataView"))
+        .context("DataView 应保留")?;
+    assert_eq!(
+        data_view.children.len(),
+        1,
+        "View 目标引用在节点重建后应保持"
+    );
     assert_eq!(
         read_browse_name_text(&client, &temperature).await?,
         Some("Temperature".to_owned())
@@ -6917,6 +6947,16 @@ access = "read_write"
     std::fs::write(&points_file, struct_updated_fields)?;
     let applied = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
     assert!(applied.contains("会话与订阅保持"), "{applied}");
+    let views = browse_tree(&client, ua::NodeId::ns0(87), ns, MAX_BROWSE_DEPTH).await?;
+    let data_view = views
+        .iter()
+        .find(|node| node.browse_name.ends_with("DataView"))
+        .context("DataView 应保留")?;
+    assert_eq!(
+        data_view.children.len(),
+        1,
+        "View 目标引用在节点重建后应保持"
+    );
     assert_eq!(read_typed_value(&client, &value_node).await?, "9");
     assert!(
         read_browse_name_text(&client, &status_node)
@@ -6932,6 +6972,16 @@ access = "read_write"
     std::fs::write(&points_file, scalar_final)?;
     let applied = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
     assert!(applied.contains("会话与订阅保持"), "{applied}");
+    let views = browse_tree(&client, ua::NodeId::ns0(87), ns, MAX_BROWSE_DEPTH).await?;
+    let data_view = views
+        .iter()
+        .find(|node| node.browse_name.ends_with("DataView"))
+        .context("DataView 应保留")?;
+    assert_eq!(
+        data_view.children.len(),
+        1,
+        "View 目标引用在节点重建后应保持"
+    );
     assert_eq!(read_typed_value(&client, &temperature).await?, "4.500");
     assert!(read_browse_name_text(&client, &value_node).await?.is_none());
     assert!(read_browse_name_text(&client, &extra_node).await?.is_none());
