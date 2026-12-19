@@ -1493,6 +1493,12 @@ impl HistoryStore {
         if !self.enabled {
             return;
         }
+        let cutoff_ns = self
+            .retention_ns
+            .map(|retention| unix_nanos(SystemTime::now()).saturating_sub(retention));
+        if cutoff_ns.is_some_and(|cutoff| time_ns < cutoff) {
+            return;
+        }
         let mut events = self.events.lock().unwrap_or_else(|err| err.into_inner());
         let record = HistoryEventRecord {
             source: source.to_owned(),
@@ -1536,6 +1542,9 @@ impl HistoryStore {
         } else {
             max.min(MAX_VALUES_PER_READ)
         };
+        let cutoff_ns = self
+            .retention_ns
+            .map(|retention| unix_nanos(SystemTime::now()).saturating_sub(retention));
         let events = self.events.lock().unwrap_or_else(|err| err.into_inner());
         let mut matched = events
             .iter()
@@ -1543,6 +1552,7 @@ impl HistoryStore {
                 event.source == source
                     && event.time_ns >= start_ns
                     && event.time_ns <= end_ns
+                    && cutoff_ns.is_none_or(|cutoff| event.time_ns >= cutoff)
                     && where_clause.is_none_or(|filter| filter.matches(event))
             })
             .skip(offset);
@@ -4996,6 +5006,37 @@ mod tests {
         let samples = store.read("Temperature", 0, i128::MAX, 0);
         assert_eq!(samples.len(), 1);
         assert_eq!(samples[0].value, PointValue::Double(1.0));
+    }
+
+    #[test]
+    fn retention_excludes_expired_events() {
+        let store = HistoryStore::with_retention(10, Some(Duration::from_secs(1)));
+        let now = unix_nanos(SystemTime::now());
+        store.record_event(
+            "Process",
+            "DTSP Process",
+            600,
+            "old-write",
+            now - 2_000_000_000,
+        );
+        store.record_event("Process", "DTSP Process", 600, "fresh", now);
+        {
+            let mut events = store.events.lock().unwrap();
+            events.push_back(HistoryEventRecord {
+                source: "Process".into(),
+                source_name: "DTSP Process".into(),
+                event_type: String::new(),
+                time_ns: now - 2_000_000_000,
+                receive_time_ns: now,
+                severity: 600,
+                message: "old-read".into(),
+                extra_fields: BTreeMap::new(),
+            });
+        }
+
+        let page = store.read_event_page("Process", 0, i128::MAX, 0, 0, None);
+        assert_eq!(page.events.len(), 1, "过期事件写入与读取都应排除");
+        assert_eq!(page.events[0].message, "fresh");
     }
 
     fn history_point(
