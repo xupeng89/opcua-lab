@@ -272,13 +272,22 @@ fn validate_value(id: &str, value: &PointValue) -> Result<(), PointError> {
         PointValue::String(text) => validate_string_value(id, text),
         PointValue::Structure(structure) => {
             for field in &structure.fields {
-                if let StructureFieldValue::String(text) = &field.value {
-                    validate_string_value(id, text).map_err(|_| {
-                        PointError::InvalidValue(format!(
-                            "{id}: 结构字段 {} 的字符串不能包含 NUL 字符",
+                match &field.value {
+                    StructureFieldValue::String(text) => {
+                        validate_string_value(id, text).map_err(|_| {
+                            PointError::InvalidValue(format!(
+                                "{id}: 结构字段 {} 的字符串不能包含 NUL 字符",
+                                field.name
+                            ))
+                        })?;
+                    }
+                    StructureFieldValue::Double(number) if !number.is_finite() => {
+                        return Err(PointError::InvalidValue(format!(
+                            "{id}: 结构字段 {} 的 Double 不允许 NaN 或 Infinity",
                             field.name
-                        ))
-                    })?;
+                        )));
+                    }
+                    _ => {}
                 }
             }
             Ok(())

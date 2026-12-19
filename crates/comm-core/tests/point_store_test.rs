@@ -274,4 +274,17 @@ fn reject_embedded_nul_strings() {
         store.register("Struct", structure),
         Err(PointError::InvalidValue(_))
     ));
+
+    for number in [f64::NAN, f64::INFINITY] {
+        let structure = PointValue::Structure(StructureValue {
+            fields: vec![StructureField {
+                name: "Value".into(),
+                value: StructureFieldValue::Double(number),
+            }],
+        });
+        assert!(matches!(
+            store.register("Struct", structure),
+            Err(PointError::InvalidValue(_))
+        ));
+    }
 }

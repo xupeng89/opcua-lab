@@ -158,6 +158,12 @@ fn structure_scalars_contain_nul(scalars: &[StructureScalar]) -> bool {
         .any(|scalar| matches!(scalar, StructureScalar::String(text) if text.contains('\0')))
 }
 
+fn structure_scalars_have_non_finite(scalars: &[StructureScalar]) -> bool {
+    scalars
+        .iter()
+        .any(|scalar| matches!(scalar, StructureScalar::Double(number) if !number.is_finite()))
+}
+
 pub struct PointDataSource {
     pub point_id: String,
     pub node_id: ua::NodeId,
@@ -371,6 +377,9 @@ impl PointDataSource {
                 if structure_scalars_contain_nul(&scalars) {
                     return Err(Self::error(ua::StatusCode::BADINVALIDARGUMENT));
                 }
+                if structure_scalars_have_non_finite(&scalars) {
+                    return Err(Self::error(ua::StatusCode::BADOUTOFRANGE));
+                }
                 spec.value_from_scalars(&scalars)
                     .map(PointValue::Structure)
                     .ok_or_else(mismatch)
@@ -539,6 +548,20 @@ mod tests {
         assert!(!super::structure_scalars_contain_nul(&[
             super::StructureScalar::String("ok".into()),
             super::StructureScalar::Boolean(true),
+        ]));
+    }
+
+    #[test]
+    fn structure_scalars_reject_non_finite_doubles() {
+        assert!(super::structure_scalars_have_non_finite(&[
+            super::StructureScalar::Double(f64::NAN),
+        ]));
+        assert!(super::structure_scalars_have_non_finite(&[
+            super::StructureScalar::Double(f64::INFINITY),
+        ]));
+        assert!(!super::structure_scalars_have_non_finite(&[
+            super::StructureScalar::Double(1.5),
+            super::StructureScalar::Int32(2),
         ]));
     }
 
