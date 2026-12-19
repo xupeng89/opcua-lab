@@ -1012,6 +1012,7 @@ pub(crate) fn remove_event_type_node(
 pub(crate) fn update_event_type_node(
     server: &Server,
     layout: &NodeLayout,
+    points_before: &PointsConfig,
     before: &EventTypeConfig,
     after: &EventTypeConfig,
 ) -> Result<()> {
@@ -1043,18 +1044,17 @@ pub(crate) fn update_event_type_node(
             .with_context(|| format!("更新 EventType {} 的 Description 失败", after.id))?;
     }
     if before.super_type != after.super_type {
-        let old_super = match event_type_super_node(&layout.event_types, before) {
-            Ok(node) => node,
-            Err(error) => match before.super_type.as_deref() {
-                Some(text)
-                    if !layout.event_types.contains_key(text)
-                        && text.parse::<ua::NodeId>().is_err() =>
-                {
-                    ua::NodeId::string(ns, text)
-                }
-                _ => return Err(error),
-            },
-        };
+        let old_super = resolve_old_type_super_node(
+            layout,
+            &layout.event_types,
+            |text| points_before.event_types.iter().any(|item| item.id == text),
+            before.namespace.as_deref(),
+            before.super_type.as_deref(),
+            UA_NS0ID_BASEEVENTTYPE,
+            "EventType",
+            &after.id,
+            ns,
+        )?;
         let new_super = event_type_super_node(&layout.event_types, after)?;
         if old_super != new_super {
             server
@@ -2090,6 +2090,60 @@ fn resolve_object_parent_node(
     }
 }
 
+/// 解析旧对象当前实际持有的类型定义引用节点；布局中已迁移的同名旧类型优先使用迁移后 NodeId。
+fn resolve_old_object_type_node(
+    layout: &NodeLayout,
+    points_before: &PointsConfig,
+    before: &ObjectConfig,
+    fallback_ns: u16,
+) -> Result<ua::NodeId> {
+    match before.type_definition.as_deref() {
+        None => Ok(ua::NodeId::ns0(UA_NS0ID_BASEOBJECTTYPE)),
+        Some(text) => {
+            if let Some((_, node_id)) = layout.object_types.get(text) {
+                return Ok(node_id.clone());
+            }
+            if let Ok(node_id) = text.parse::<ua::NodeId>() {
+                if let Some(identifier) = node_id
+                    .as_string()
+                    .and_then(|(_, value)| value.as_str().map(str::to_owned))
+                {
+                    if let Some((_, migrated)) = layout.object_types.get(&identifier) {
+                        return Ok(migrated.clone());
+                    }
+                }
+                return Ok(node_id);
+            }
+            if points_before
+                .object_types
+                .iter()
+                .any(|item| item.id == text)
+            {
+                let ns = old_config_namespace(layout, before.namespace.as_deref(), fallback_ns);
+                return Ok(ua::NodeId::string(ns, text));
+            }
+            text.parse::<ua::NodeId>().with_context(|| {
+                format!("Object {} 的 type_definition 无法解析: {text}", before.id)
+            })
+        }
+    }
+}
+
+/// 解析旧对象当前父引用所在的父对象节点：按旧配置命名空间定位，父对象可能已迁移或删除。
+fn resolve_old_object_parent_node(
+    layout: &NodeLayout,
+    before: &ObjectConfig,
+    fallback_ns: u16,
+) -> ua::NodeId {
+    match before.parent.as_deref() {
+        None => ua::NodeId::ns0(UA_NS0ID_OBJECTSFOLDER),
+        Some(parent) => {
+            let ns = old_config_namespace(layout, before.namespace.as_deref(), fallback_ns);
+            ua::NodeId::string(ns, parent)
+        }
+    }
+}
+
 /// 在线更新已注册 Object 的元数据、父对象引用或类型定义引用。
 ///
 /// `namespace` 变化会改变 NodeId 或浏览约束，配置分类阶段已拒绝，交给整代重建；
@@ -2153,18 +2207,7 @@ pub(crate) fn update_object_node(
     }
 
     if before.parent != after.parent {
-        let old_parent = match resolve_object_parent_node(layout, before, ns) {
-            Ok(node) => node,
-            Err(error) => match before.parent.as_deref() {
-                Some(parent)
-                    if !layout.objects.contains_key(parent)
-                        && !layout.skipped_objects.contains(parent) =>
-                {
-                    ua::NodeId::string(ns, parent)
-                }
-                _ => return Err(error),
-            },
-        };
+        let old_parent = resolve_old_object_parent_node(layout, before, ns);
         let new_parent = resolve_object_parent_node(layout, after, ns)?;
         server
             .delete_reference_if_exists(
@@ -2186,14 +2229,7 @@ pub(crate) fn update_object_node(
     }
 
     if before.type_definition != after.type_definition {
-        let old_type = resolve_object_type_node(layout, points_before, before, ns)?
-            .or_else(|| {
-                before
-                    .type_definition
-                    .as_deref()
-                    .map(|text| ua::NodeId::string(ns, text))
-            })
-            .with_context(|| format!("Object {} 的旧类型定义未注册", after.id))?;
+        let old_type = resolve_old_object_type_node(layout, points_before, before, ns)?;
         let new_type = resolve_object_type_node(layout, points_after, after, ns)?
             .with_context(|| format!("Object {} 的新类型定义未注册或已跳过", after.id))?;
         let old_members =
@@ -2765,18 +2801,82 @@ fn resolve_point_type_node(
                 })?))
             }
         }
-        None => {
-            let analog = matches!(
-                point.data_type,
-                PointDataType::Double | PointDataType::Int32 | PointDataType::Int64
-            ) && point.limits.is_some();
-            Ok(Some(ua::NodeId::ns0(if analog {
-                UA_NS0ID_ANALOGITEMTYPE
-            } else {
-                UA_NS0ID_BASEDATAVARIABLETYPE
-            })))
+        None => Ok(Some(default_point_type_node(point))),
+    }
+}
+
+fn default_point_type_node(point: &PointConfig) -> ua::NodeId {
+    let analog = matches!(
+        point.data_type,
+        PointDataType::Double | PointDataType::Int32 | PointDataType::Int64
+    ) && point.limits.is_some();
+    ua::NodeId::ns0(if analog {
+        UA_NS0ID_ANALOGITEMTYPE
+    } else {
+        UA_NS0ID_BASEDATAVARIABLETYPE
+    })
+}
+
+/// 旧配置命名空间在当前布局中的索引；旧节点已随新配置迁移时仍用于定位旧 cfg 的 NodeId 来源。
+fn old_config_namespace(layout: &NodeLayout, namespace: Option<&str>, fallback_ns: u16) -> u16 {
+    resolve_node_namespace(
+        namespace,
+        &layout.primary,
+        &layout.namespace_uris,
+        &layout.ns_list,
+    )
+    .unwrap_or(fallback_ns)
+}
+
+/// 解析旧点位当前实际持有的类型定义引用节点。
+///
+/// 命名空间迁移先把旧类型节点原地迁到新 NodeId，并重映射所有实例的类型引用；因此布局索引中
+/// 仍存在的旧类型优先使用迁移后的 NodeId。类型被删除时退回旧配置的命名空间，供容错删除使用。
+fn resolve_old_point_type_node(
+    layout: &NodeLayout,
+    points_before: &PointsConfig,
+    before: &PointConfig,
+    fallback_ns: u16,
+) -> Result<ua::NodeId> {
+    match before.type_definition.as_deref() {
+        None => Ok(default_point_type_node(before)),
+        Some(text) => {
+            if let Some((_, node_id)) = layout.variable_types.get(text) {
+                return Ok(node_id.clone());
+            }
+            if let Ok(node_id) = text.parse::<ua::NodeId>() {
+                if let Some(identifier) = node_id
+                    .as_string()
+                    .and_then(|(_, value)| value.as_str().map(str::to_owned))
+                {
+                    if let Some((_, migrated)) = layout.variable_types.get(&identifier) {
+                        return Ok(migrated.clone());
+                    }
+                }
+                return Ok(node_id);
+            }
+            if points_before
+                .variable_types
+                .iter()
+                .any(|item| item.id == text)
+            {
+                let ns = old_config_namespace(layout, before.namespace.as_deref(), fallback_ns);
+                return Ok(ua::NodeId::string(ns, text));
+            }
+            text.parse::<ua::NodeId>()
+                .with_context(|| format!("Point {} 的 type_definition 无法解析: {text}", before.id))
         }
     }
+}
+
+/// 解析旧点位当前父引用所在的父对象节点：按旧配置命名空间定位，父对象可能已迁移或删除。
+fn resolve_old_point_parent_node(
+    layout: &NodeLayout,
+    before: &PointConfig,
+    fallback_ns: u16,
+) -> ua::NodeId {
+    let ns = old_config_namespace(layout, before.namespace.as_deref(), fallback_ns);
+    ua::NodeId::string(ns, &before.parent)
 }
 
 /// 切换点位 DataType、枚举/结构引用或 ValueRank：原地替换数据源回调上下文，按需原位更新
@@ -2976,13 +3076,7 @@ pub(crate) fn update_point_metadata(
     }
 
     if before.parent != after.parent {
-        let old_parent_node = match layout.objects.get(&before.parent) {
-            Some((old_parent_ns, old_parent_node)) => {
-                anyhow::ensure!(*old_parent_ns == ns, "旧父对象与点位的 namespace 不一致");
-                old_parent_node.clone()
-            }
-            None => ua::NodeId::string(ns, &before.parent),
-        };
+        let old_parent_node = resolve_old_point_parent_node(layout, before, ns);
         let (new_parent_ns, new_parent_node) = layout
             .objects
             .get(&after.parent)
@@ -3008,13 +3102,7 @@ pub(crate) fn update_point_metadata(
     }
 
     // 实际类型定义可能随显式 type_definition 或 limits 有无（默认 AnalogItemType/BaseDataVariableType）变化。
-    let old_type = resolve_point_type_node(layout, points_before, before, ns)?
-        .or_else(|| {
-            before
-                .type_definition
-                .as_deref()
-                .map(|text| ua::NodeId::string(ns, text))
-        })
+    let old_type = resolve_old_point_type_node(layout, points_before, before, ns)
         .with_context(|| format!("点位 {} 的旧类型定义未注册", after.id))?;
     let new_type = resolve_point_type_node(layout, points_after, after, ns)?
         .with_context(|| format!("点位 {} 的新类型定义未注册或已跳过", after.id))?;
@@ -4168,6 +4256,47 @@ pub(crate) fn update_type_metadata(
     Ok(())
 }
 
+/// 解析旧自定义类型当前实际持有的父类型引用节点：已迁移的同名父类型优先取布局当前 NodeId，
+/// 父类型被删除时退回旧配置命名空间供容错删除使用。
+#[allow(clippy::too_many_arguments)]
+fn resolve_old_type_super_node(
+    layout: &NodeLayout,
+    current_types: &HashMap<String, (u16, ua::NodeId)>,
+    is_configured_type: impl Fn(&str) -> bool,
+    namespace: Option<&str>,
+    super_type: Option<&str>,
+    default_node_id: u32,
+    owner_kind: &str,
+    owner_id: &str,
+    fallback_ns: u16,
+) -> Result<ua::NodeId> {
+    match super_type {
+        None => Ok(ua::NodeId::ns0(default_node_id)),
+        Some(text) => {
+            if let Some((_, node_id)) = current_types.get(text) {
+                return Ok(node_id.clone());
+            }
+            if let Ok(node_id) = text.parse::<ua::NodeId>() {
+                if let Some(identifier) = node_id
+                    .as_string()
+                    .and_then(|(_, value)| value.as_str().map(str::to_owned))
+                {
+                    if let Some((_, migrated)) = current_types.get(&identifier) {
+                        return Ok(migrated.clone());
+                    }
+                }
+                return Ok(node_id);
+            }
+            if is_configured_type(text) {
+                let ns = old_config_namespace(layout, namespace, fallback_ns);
+                return Ok(ua::NodeId::string(ns, text));
+            }
+            text.parse::<ua::NodeId>()
+                .with_context(|| format!("{owner_kind} {owner_id} 的 super_type 无法解析: {text}"))
+        }
+    }
+}
+
 /// 解析 ObjectType 的父类型节点：配置内自定义类型优先，否则按 NodeId 解析。
 fn object_type_super_node(
     layout: &NodeLayout,
@@ -4223,6 +4352,7 @@ fn variable_type_super_node(
 pub(crate) fn update_object_type_node(
     server: &Server,
     layout: &NodeLayout,
+    points_before: &PointsConfig,
     before: &ObjectTypeConfig,
     after: &ObjectTypeConfig,
 ) -> Result<()> {
@@ -4260,19 +4390,22 @@ pub(crate) fn update_object_type_node(
             .with_context(|| format!("更新 ObjectType {} 的 IsAbstract 失败", after.id))?;
     }
     if before.super_type != after.super_type {
-        let old_super =
-            match object_type_super_node(layout, ns, before.super_type.as_deref(), &after.id) {
-                Ok(node) => node,
-                Err(error) => match before.super_type.as_deref() {
-                    Some(text)
-                        if !layout.object_types.contains_key(text)
-                            && text.parse::<ua::NodeId>().is_err() =>
-                    {
-                        ua::NodeId::string(ns, text)
-                    }
-                    _ => return Err(error),
-                },
-            };
+        let old_super = resolve_old_type_super_node(
+            layout,
+            &layout.object_types,
+            |text| {
+                points_before
+                    .object_types
+                    .iter()
+                    .any(|item| item.id == text)
+            },
+            before.namespace.as_deref(),
+            before.super_type.as_deref(),
+            UA_NS0ID_BASEOBJECTTYPE,
+            "ObjectType",
+            &after.id,
+            ns,
+        )?;
         let new_super = object_type_super_node(layout, ns, after.super_type.as_deref(), &after.id)?;
         if old_super != new_super {
             server
@@ -4314,6 +4447,7 @@ pub(crate) fn update_object_type_node(
 pub(crate) fn update_variable_type_node(
     server: &Server,
     layout: &NodeLayout,
+    points_before: &PointsConfig,
     before: &VariableTypeConfig,
     after: &VariableTypeConfig,
 ) -> Result<()> {
@@ -4357,19 +4491,22 @@ pub(crate) fn update_variable_type_node(
             .with_context(|| format!("更新 VariableType {} 的 IsAbstract 失败", after.id))?;
     }
     if before.super_type != after.super_type {
-        let old_super =
-            match variable_type_super_node(layout, ns, before.super_type.as_deref(), &after.id) {
-                Ok(node) => node,
-                Err(error) => match before.super_type.as_deref() {
-                    Some(text)
-                        if !layout.variable_types.contains_key(text)
-                            && text.parse::<ua::NodeId>().is_err() =>
-                    {
-                        ua::NodeId::string(ns, text)
-                    }
-                    _ => return Err(error),
-                },
-            };
+        let old_super = resolve_old_type_super_node(
+            layout,
+            &layout.variable_types,
+            |text| {
+                points_before
+                    .variable_types
+                    .iter()
+                    .any(|item| item.id == text)
+            },
+            before.namespace.as_deref(),
+            before.super_type.as_deref(),
+            UA_NS0ID_BASEDATAVARIABLETYPE,
+            "VariableType",
+            &after.id,
+            ns,
+        )?;
         let new_super =
             variable_type_super_node(layout, ns, after.super_type.as_deref(), &after.id)?;
         if old_super != new_super {
@@ -4908,6 +5045,83 @@ fn rebuild_variable_type_node(
     Ok(())
 }
 
+/// 迁移父对象前先摘除本次要改挂到其他父对象的子节点旧层级引用。
+///
+/// open62541 的聚合子树迁移会沿旧父对象的 Organizes/HasComponent 把同命名空间子节点一起带走；
+/// 若子节点本次仅改挂而未随父迁移，必须提前断开旧引用，避免被父对象迁移误带到新命名空间。
+fn detach_reparented_children_before_relocation(
+    server: &Server,
+    layout: &NodeLayout,
+    points_before: &PointsConfig,
+    points_after: &PointsConfig,
+) -> Result<()> {
+    for old in &points_before.objects {
+        let Some(next) = points_after.objects.iter().find(|item| item.id == old.id) else {
+            continue;
+        };
+        if next.parent == old.parent {
+            continue;
+        }
+        let Some(parent_id) = old.parent.as_deref() else {
+            continue;
+        };
+        let Some((parent_ns, parent_node_id)) = layout.objects.get(parent_id).cloned() else {
+            continue;
+        };
+        let Some((child_ns, child_node_id)) = layout.objects.get(&old.id).cloned() else {
+            continue;
+        };
+        if child_ns != parent_ns {
+            continue;
+        }
+        server
+            .delete_reference_if_exists(
+                &parent_node_id,
+                &ua::NodeId::ns0(UA_NS0ID_ORGANIZES),
+                &child_node_id.into(),
+                true,
+                true,
+            )
+            .with_context(|| {
+                format!(
+                    "命名空间迁移前摘除父对象 {parent_id} 下子对象 {} 的旧父引用失败",
+                    old.id
+                )
+            })?;
+    }
+    for old in &points_before.points {
+        let Some(next) = points_after.points.iter().find(|item| item.id == old.id) else {
+            continue;
+        };
+        if next.parent == old.parent {
+            continue;
+        }
+        let Some((parent_ns, parent_node_id)) = layout.objects.get(&old.parent).cloned() else {
+            continue;
+        };
+        let child_ns = old_config_namespace(layout, old.namespace.as_deref(), parent_ns);
+        if child_ns != parent_ns {
+            continue;
+        }
+        let child_node_id = ua::NodeId::string(child_ns, &old.id);
+        server
+            .delete_reference_if_exists(
+                &parent_node_id,
+                &ua::NodeId::ns0(UA_NS0ID_HASCOMPONENT),
+                &child_node_id.into(),
+                true,
+                true,
+            )
+            .with_context(|| {
+                format!(
+                    "命名空间迁移前摘除父对象 {} 下点位 {} 的旧父引用失败",
+                    old.parent, old.id
+                )
+            })?;
+    }
+    Ok(())
+}
+
 /// 把本次重载中发生实际命名空间索引变化的节点迁移到新 namespace：
 /// 原位迁移 NodeId/BrowseName 并保留节点上下文与引用，更新布局索引与自定义 UA_DataType，
 /// 重建引用了被迁移自定义类型的 ObjectType/VariableType 声明，刷新被迁移点位的数据源与授权。
@@ -4924,6 +5138,7 @@ pub(crate) fn relocate_namespaces(
     authorization: Option<&Authorization>,
     old_struct_specs: &mut HashMap<String, StructureSpec>,
 ) -> Result<NamespaceRelocation> {
+    detach_reparented_children_before_relocation(server, layout, points_before, points_after)?;
     let mut roots: Vec<(ua::NodeId, (u16, u16))> = Vec::new();
     let mut moved_objects: Vec<(String, u16, ua::NodeId)> = Vec::new();
     let mut moved_object_types: Vec<(String, u16, ua::NodeId)> = Vec::new();

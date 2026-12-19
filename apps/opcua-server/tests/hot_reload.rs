@@ -667,6 +667,25 @@ async fn subtype_parents(
         .collect())
 }
 
+async fn type_definition_refs(
+    client: &open62541::AsyncClient,
+    node_id: &ua::NodeId,
+) -> Result<Vec<ua::NodeId>> {
+    let (references, _) = client
+        .browse(
+            &ua::BrowseDescription::default()
+                .with_node_id(node_id)
+                .with_reference_type_id(&ua::NodeId::ns0(UA_NS0ID_HASTYPEDEFINITION))
+                .with_browse_direction(&ua::BrowseDirection::FORWARD)
+                .with_include_subtypes(false),
+        )
+        .await?;
+    Ok(references
+        .iter()
+        .map(|reference| reference.node_id().node_id().clone())
+        .collect())
+}
+
 /// 枚举变体变更：原地替换自定义 UA_DataType 并刷新 EnumValues/EnumStrings，
 /// 枚举/引用该枚举的结构点位、已有会话与订阅保持。
 #[tokio::test]
@@ -6371,6 +6390,428 @@ access = "read_write"
     assert_eq!(read_typed_value(&client, &child_point).await?, "6.500");
     write_typed_value(&client, &child_point, "7.5").await?;
     assert_eq!(read_typed_value(&client, &child_point).await?, "7.500");
+
+    let _ = client.disconnect().await;
+    let _ = server.kill();
+    let _ = server.wait();
+    Ok(())
+}
+
+/// 旧父对象迁移命名空间时，本次改挂到其他父对象（留在原命名空间或改到新命名空间）的子对象与点位
+/// 不应被聚合子树迁移误带走；旧父引用摘除与新父引用建立后保持增量应用。
+#[tokio::test]
+async fn relocated_parent_with_reparented_children_hot_reloads_incrementally() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let initial = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+[[objects]]
+id = "OldParent"
+parent = "Process"
+browse_name = "OldParent"
+display_name = "旧父对象"
+
+[[objects]]
+id = "NewParent"
+parent = "Process"
+browse_name = "NewParent"
+display_name = "新父对象"
+
+[[objects]]
+id = "ChildObject"
+parent = "OldParent"
+browse_name = "ChildObject"
+display_name = "子对象"
+
+[[points]]
+id = "ChildPoint"
+parent = "OldParent"
+browse_name = "ChildPoint"
+display_name = "子点位"
+data_type = "double"
+initial_value = 6.5
+access = "read_write"
+
+[[points]]
+id = "MovingPoint"
+parent = "OldParent"
+browse_name = "MovingPoint"
+display_name = "随迁改挂点位"
+data_type = "double"
+initial_value = 3.5
+access = "read_write"
+"#;
+    let updated = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+[[objects]]
+id = "OldParent"
+namespace = "urn:dtsp:opcua:aux"
+browse_name = "OldParent"
+display_name = "旧父对象"
+
+[[objects]]
+id = "NewParentAux"
+namespace = "urn:dtsp:opcua:aux"
+browse_name = "NewParentAux"
+display_name = "新父对象（辅助命名空间）"
+
+[[objects]]
+id = "NewParent"
+parent = "Process"
+browse_name = "NewParent"
+display_name = "新父对象"
+
+[[objects]]
+id = "ChildObject"
+parent = "NewParent"
+browse_name = "ChildObject"
+display_name = "子对象"
+
+[[points]]
+id = "ChildPoint"
+parent = "NewParent"
+browse_name = "ChildPoint"
+display_name = "子点位"
+data_type = "double"
+initial_value = 6.5
+access = "read_write"
+
+[[points]]
+id = "MovingPoint"
+namespace = "urn:dtsp:opcua:aux"
+parent = "NewParentAux"
+browse_name = "MovingPoint"
+display_name = "随迁改挂点位"
+data_type = "double"
+initial_value = 3.5
+access = "read_write"
+"#;
+    let config = TempConfig::write(
+        port,
+        &common::server_toml_with_namespaces(port, &["urn:dtsp:opcua:lab", "urn:dtsp:opcua:aux"]),
+        initial,
+    )?;
+    let points_file = config.dir().join("config").join("points.toml");
+    let (mut server, mut logs) = spawn_server_capture(config.dir())?;
+
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, "urn:dtsp:opcua:lab").await?;
+    let aux_ns = resolve_namespace(&client, "urn:dtsp:opcua:aux").await?;
+    let old_parent_lab = ua::NodeId::string(ns, "OldParent");
+    let child_point_lab = ua::NodeId::string(ns, "ChildPoint");
+    let moving_point_lab = ua::NodeId::string(ns, "MovingPoint");
+    assert_eq!(read_typed_value(&client, &child_point_lab).await?, "6.500");
+    assert_eq!(read_typed_value(&client, &moving_point_lab).await?, "3.500");
+
+    std::fs::write(&points_file, updated)?;
+    let applied = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+
+    // 旧父对象已迁到 aux 且不再携带改挂出去的子节点。
+    assert_eq!(
+        read_browse_name_text(&client, &old_parent_lab).await?,
+        None,
+        "旧命名空间下 OldParent 应已失效"
+    );
+    let old_parent_aux = ua::NodeId::string(aux_ns, "OldParent");
+    assert_eq!(
+        read_browse_name_text(&client, &old_parent_aux).await?,
+        Some("OldParent".to_owned())
+    );
+    assert!(
+        child_names(&client, &old_parent_aux).await?.is_empty(),
+        "迁移后的旧父对象不应残留改挂子节点"
+    );
+
+    // 留在原命名空间的子对象与点位归属 NewParent。
+    let new_parent = ua::NodeId::string(ns, "NewParent");
+    let (organized, _) = client
+        .browse(
+            &ua::BrowseDescription::default()
+                .with_node_id(&new_parent)
+                .with_reference_type_id(&ua::NodeId::ns0(open62541_sys::UA_NS0ID_ORGANIZES))
+                .with_include_subtypes(true),
+        )
+        .await?;
+    assert!(
+        organized
+            .iter()
+            .any(|reference| reference.browse_name().name().as_str() == Some("ChildObject")),
+        "ChildObject 应改挂到 NewParent"
+    );
+    assert!(
+        child_names(&client, &new_parent)
+            .await?
+            .contains(&"ChildPoint".to_owned()),
+        "ChildPoint 应改挂到 NewParent"
+    );
+    assert_eq!(read_typed_value(&client, &child_point_lab).await?, "6.500");
+
+    // 同时迁移命名空间并改挂的点位保留当前值，归属于 aux 下的新父对象。
+    let new_parent_aux = ua::NodeId::string(aux_ns, "NewParentAux");
+    assert!(
+        child_names(&client, &new_parent_aux)
+            .await?
+            .contains(&"MovingPoint".to_owned()),
+        "MovingPoint 应改挂到 NewParentAux"
+    );
+    let moving_point_aux = ua::NodeId::string(aux_ns, "MovingPoint");
+    assert!(
+        read_browse_name_text(&client, &moving_point_lab)
+            .await?
+            .is_none()
+    );
+    assert_eq!(read_typed_value(&client, &moving_point_aux).await?, "3.500");
+    write_typed_value(&client, &moving_point_aux, "4.5").await?;
+    assert_eq!(read_typed_value(&client, &moving_point_aux).await?, "4.500");
+
+    let _ = client.disconnect().await;
+    let _ = server.kill();
+    let _ = server.wait();
+    Ok(())
+}
+
+/// 旧父类型或旧类型定义迁移命名空间时，同一次重载把子类型父引用、对象/点位类型定义切换到
+/// 新类型：应摘除已随迁移更新的旧引用并只保留新引用，会话保持增量应用。
+#[tokio::test]
+async fn relocated_type_references_switch_hot_reloads_incrementally() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let initial = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+[[object_types]]
+id = "OldObjType"
+display_name = "旧对象类型"
+members = [
+  { browse_name = "OldMember", display_name = "旧成员", data_type = "double" },
+]
+
+[[object_types]]
+id = "NewObjType"
+display_name = "新对象类型"
+members = [
+  { browse_name = "NewMember", display_name = "新成员", data_type = "double" },
+]
+
+[[object_types]]
+id = "ChildObjType"
+display_name = "子对象类型"
+super_type = "OldObjType"
+
+[[variable_types]]
+id = "OldVarType"
+display_name = "旧变量类型"
+data_type = "double"
+
+[[variable_types]]
+id = "NewVarType"
+display_name = "新变量类型"
+data_type = "double"
+
+[[variable_types]]
+id = "ChildVarType"
+display_name = "子变量类型"
+super_type = "OldVarType"
+data_type = "double"
+
+[[event_types]]
+id = "OldEvent"
+display_name = "旧事件类型"
+fields = [
+  { name = "OldField", data_type = "double" },
+]
+
+[[event_types]]
+id = "NewEvent"
+display_name = "新事件类型"
+fields = [
+  { name = "NewField", data_type = "double" },
+]
+
+[[event_types]]
+id = "ChildEvent"
+display_name = "子事件类型"
+super_type = "OldEvent"
+fields = [
+  { name = "ChildField", data_type = "double" },
+]
+
+[[objects]]
+id = "Inst"
+parent = "Process"
+browse_name = "Inst"
+display_name = "实例对象"
+type_definition = "OldObjType"
+
+[[points]]
+id = "InstPoint"
+parent = "Process"
+browse_name = "InstPoint"
+display_name = "实例点位"
+data_type = "double"
+initial_value = 2.5
+access = "read_write"
+type_definition = "OldVarType"
+"#;
+    let updated = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+[[object_types]]
+id = "OldObjType"
+namespace = "urn:dtsp:opcua:aux"
+display_name = "旧对象类型"
+members = [
+  { browse_name = "OldMember", display_name = "旧成员", data_type = "double" },
+]
+
+[[object_types]]
+id = "NewObjType"
+display_name = "新对象类型"
+members = [
+  { browse_name = "NewMember", display_name = "新成员", data_type = "double" },
+]
+
+[[object_types]]
+id = "ChildObjType"
+display_name = "子对象类型"
+super_type = "NewObjType"
+
+[[variable_types]]
+id = "OldVarType"
+namespace = "urn:dtsp:opcua:aux"
+display_name = "旧变量类型"
+data_type = "double"
+
+[[variable_types]]
+id = "NewVarType"
+display_name = "新变量类型"
+data_type = "double"
+
+[[variable_types]]
+id = "ChildVarType"
+display_name = "子变量类型"
+super_type = "NewVarType"
+data_type = "double"
+
+[[event_types]]
+id = "OldEvent"
+namespace = "urn:dtsp:opcua:aux"
+display_name = "旧事件类型"
+fields = [
+  { name = "OldField", data_type = "double" },
+]
+
+[[event_types]]
+id = "NewEvent"
+display_name = "新事件类型"
+fields = [
+  { name = "NewField", data_type = "double" },
+]
+
+[[event_types]]
+id = "ChildEvent"
+display_name = "子事件类型"
+super_type = "NewEvent"
+fields = [
+  { name = "ChildField", data_type = "double" },
+]
+
+[[objects]]
+id = "Inst"
+parent = "Process"
+browse_name = "Inst"
+display_name = "实例对象"
+type_definition = "NewObjType"
+
+[[points]]
+id = "InstPoint"
+parent = "Process"
+browse_name = "InstPoint"
+display_name = "实例点位"
+data_type = "double"
+initial_value = 2.5
+access = "read_write"
+type_definition = "NewVarType"
+"#;
+    let config = TempConfig::write(
+        port,
+        &common::server_toml_with_namespaces(port, &["urn:dtsp:opcua:lab", "urn:dtsp:opcua:aux"]),
+        initial,
+    )?;
+    let points_file = config.dir().join("config").join("points.toml");
+    let (mut server, mut logs) = spawn_server_capture(config.dir())?;
+
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, "urn:dtsp:opcua:lab").await?;
+    let aux_ns = resolve_namespace(&client, "urn:dtsp:opcua:aux").await?;
+    let inst_point = ua::NodeId::string(ns, "InstPoint");
+    assert_eq!(read_typed_value(&client, &inst_point).await?, "2.500");
+
+    std::fs::write(&points_file, updated)?;
+    let applied = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+
+    let new_obj_type = ua::NodeId::string(ns, "NewObjType");
+    let new_var_type = ua::NodeId::string(ns, "NewVarType");
+    let new_event = ua::NodeId::string(ns, "NewEvent");
+    let child_obj_type = ua::NodeId::string(ns, "ChildObjType");
+    let child_var_type = ua::NodeId::string(ns, "ChildVarType");
+    let child_event = ua::NodeId::string(ns, "ChildEvent");
+    assert_eq!(
+        subtype_parents(&client, &child_obj_type).await?,
+        vec![new_obj_type.clone()],
+        "ObjectType 子类型应只保留新父类型引用"
+    );
+    assert_eq!(
+        subtype_parents(&client, &child_var_type).await?,
+        vec![new_var_type.clone()],
+        "VariableType 子类型应只保留新父类型引用"
+    );
+    assert_eq!(
+        subtype_parents(&client, &child_event).await?,
+        vec![new_event.clone()],
+        "EventType 子类型应只保留新父类型引用"
+    );
+
+    let inst = ua::NodeId::string(ns, "Inst");
+    assert_eq!(
+        type_definition_refs(&client, &inst).await?,
+        vec![new_obj_type],
+        "对象应只保留新类型定义引用"
+    );
+    assert_eq!(
+        type_definition_refs(&client, &inst_point).await?,
+        vec![new_var_type],
+        "点位应只保留新类型定义引用"
+    );
+    assert_eq!(read_typed_value(&client, &inst_point).await?, "2.500");
+    write_typed_value(&client, &inst_point, "3.5").await?;
+    assert_eq!(read_typed_value(&client, &inst_point).await?, "3.500");
+
+    for old_id in ["OldObjType", "OldVarType", "OldEvent"] {
+        assert_eq!(
+            read_browse_name_text(&client, &ua::NodeId::string(ns, old_id)).await?,
+            None,
+            "旧命名空间下 {old_id} 应已失效"
+        );
+        assert!(
+            read_browse_name_text(&client, &ua::NodeId::string(aux_ns, old_id))
+                .await?
+                .is_some(),
+            "迁移后的 {old_id} 应存在于新命名空间"
+        );
+    }
 
     let _ = client.disconnect().await;
     let _ = server.kill();
