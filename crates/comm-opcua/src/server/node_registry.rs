@@ -1,10 +1,11 @@
 //! 点位注册表同步：热重载时校验兼容性，并把配置落到 `PointStore`。
 //!
-//! 标量（Boolean/Int32/Int64/Double/Enum/String，字符串按规范文本往返）与数值数组
-//! （DoubleArray/Int32Array）之间的数据类型切换可在线无损迁移当前值：标量 ↔ 数组仅在数组为
-//! 单元素时双向无损往返（标量展开为单元素数组、单元素数组解包为标量）；其余不支持的数据类型
-//! 变化仍然拒绝。其余点位只刷新 metadata、保留当前值，避免重载把业务状态冲掉。Methods 节点
-//! 随整代 Server 重建，配置变更随点位重载一起生效。
+//! 标量（Boolean/Int32/Int64/Double/Enum/String，字符串按规范文本往返）、数值数组
+//! （DoubleArray/Int32Array）与自定义结构点位之间的数据类型切换可在线迁移当前值：标量 ↔ 数组
+//! 仅在数组为单元素时双向无损往返（标量展开为单元素数组、单元素数组解包为标量）；结构点位与
+//! 非结构类型互转时当前值重置为新配置 `initial_value`，同结构类型布局变化仍按字段名迁移。
+//! 其余不支持的数据类型变化仍然拒绝。其余点位只刷新 metadata、保留当前值，避免重载把业务状态
+//! 冲掉。Methods 节点随整代 Server 重建，配置变更随点位重载一起生效。
 
 use anyhow::{Context, Result};
 use comm_config::{PointAccess, PointConfig, PointDataType, PointsConfig, VariableTypeConfig};
@@ -13,10 +14,11 @@ use open62541::ua;
 
 use super::values::{migrate_structure_value, point_initial_value, write_limits};
 
-/// 支持在线迁移当前值的数据类型范围：标量（Boolean/Int32/Int64/Double/Enum/String）与
-/// 一维数值数组（DoubleArray/Int32Array），支持同族切换及标量 ↔ 单元素数组跨 ValueRank 切换。
+/// 支持在线迁移当前值的数据类型范围：标量（Boolean/Int32/Int64/Double/Enum/String）、
+/// 一维数值数组（DoubleArray/Int32Array）与自定义结构点位（Structure）；支持同族切换、
+/// 标量 ↔ 单元素数组跨 ValueRank 切换及结构与任意非结构类型互转（重置为新初始值）。
 pub(crate) fn point_data_type_change_supported(old: PointDataType, next: PointDataType) -> bool {
-    let scalar = |data_type| {
+    let supported = |data_type| {
         matches!(
             data_type,
             PointDataType::Boolean
@@ -25,15 +27,12 @@ pub(crate) fn point_data_type_change_supported(old: PointDataType, next: PointDa
                 | PointDataType::Double
                 | PointDataType::Enum
                 | PointDataType::String
+                | PointDataType::DoubleArray
+                | PointDataType::Int32Array
+                | PointDataType::Structure
         )
     };
-    let array = |data_type| {
-        matches!(
-            data_type,
-            PointDataType::DoubleArray | PointDataType::Int32Array
-        )
-    };
-    (scalar(old) || array(old)) && (scalar(next) || array(next))
+    supported(old) && supported(next)
 }
 
 /// 判断点位的数据类型是否满足 VariableType 的 DataType 约束。
@@ -573,19 +572,28 @@ pub(crate) fn convert_point_store_data_types(
                     point.data_type
                 );
             }
-            let state = store
-                .get(&point.id)
-                .with_context(|| format!("读取点位 {} 当前值失败", point.id))?;
-            Some(
-                convert_point_value(old.data_type, point.data_type, &state.value).with_context(
-                    || {
-                        format!(
-                            "点位 {} 当前值 {:?} 无法从 {:?} 迁移到 {:?}，需整代重建",
-                            point.id, state.value, old.data_type, point.data_type
-                        )
-                    },
-                )?,
-            )
+            if old.data_type == PointDataType::Structure
+                || point.data_type == PointDataType::Structure
+            {
+                // 结构与非结构表示之间无法逐字段映射，当前值重置为新配置初始值。
+                Some(
+                    point_initial_value(point, &next.enums, &next.struct_types)
+                        .with_context(|| format!("点位 {} 新初始值错误", point.id))?,
+                )
+            } else {
+                let state = store
+                    .get(&point.id)
+                    .with_context(|| format!("读取点位 {} 当前值失败", point.id))?;
+                Some(
+                    convert_point_value(old.data_type, point.data_type, &state.value)
+                        .with_context(|| {
+                            format!(
+                                "点位 {} 当前值 {:?} 无法从 {:?} 迁移到 {:?}，需整代重建",
+                                point.id, state.value, old.data_type, point.data_type
+                            )
+                        })?,
+                )
+            }
         } else if old.data_type == PointDataType::Structure
             && point.data_type == PointDataType::Structure
         {
@@ -704,8 +712,9 @@ value = 0
     #[test]
     fn unsupported_point_type_changes_are_still_rejected() {
         let current = config("Reset", "int64");
-        let next = config("Reset", "structure");
-        let err = ensure_compatible_points(&current, &next).expect_err("结构类型切换必须拒绝");
+        let next = config("Reset", "struct");
+        let err = ensure_compatible_points(&current, &next)
+            .expect_err("加载期展开的 struct 语法糖不产生变量节点，必须拒绝");
         assert!(err.to_string().contains("数据类型变化"));
     }
 
@@ -722,6 +731,18 @@ value = 0
             ensure_compatible_points(&current, &next_config)
                 .unwrap_or_else(|error| panic!("{old} -> {next} 应允许热重载: {error}"));
         }
+        assert!(point_data_type_change_supported(
+            PointDataType::Structure,
+            PointDataType::Double
+        ));
+        assert!(point_data_type_change_supported(
+            PointDataType::Int32Array,
+            PointDataType::Structure
+        ));
+        assert!(!point_data_type_change_supported(
+            PointDataType::Structure,
+            PointDataType::Struct
+        ));
     }
 
     #[test]
@@ -846,9 +867,13 @@ value = 0
             PointDataType::Boolean,
             PointDataType::Int32Array
         ));
-        assert!(!point_data_type_change_supported(
+        assert!(point_data_type_change_supported(
             PointDataType::Boolean,
             PointDataType::Structure
+        ));
+        assert!(!point_data_type_change_supported(
+            PointDataType::Boolean,
+            PointDataType::Struct
         ));
     }
 
@@ -1171,6 +1196,92 @@ type_definition = "ChildTempType"
         let err = ensure_compatible_points(&base, &incompatible)
             .expect_err("子类型 DataType 不兼容时必须拒绝");
         assert!(err.to_string().contains("VariableType"));
+    }
+
+    #[test]
+    fn resets_structure_point_values_to_new_initial_value() {
+        let configs = |run_info: &str, scalar: &str| -> PointsConfig {
+            toml::from_str(&format!(
+                r#"
+[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+[[struct_types]]
+id = "RunInfo"
+display_name = "运行信息"
+fields = [ {{ name = "Label", data_type = "string" }} ]
+
+[[points]]
+id = "RunInfoPoint"
+parent = "Process"
+browse_name = "RunInfoPoint"
+display_name = "运行信息点"
+{run_info}
+access = "read_write"
+
+[[points]]
+id = "ScalarPoint"
+parent = "Process"
+browse_name = "ScalarPoint"
+display_name = "数值点"
+{scalar}
+access = "read_write"
+"#
+            ))
+            .expect("测试配置应可解析")
+        };
+        let current = configs(
+            "data_type = \"structure\"\nstruct_type = \"RunInfo\"\ninitial_value = { Label = \"old\" }",
+            "data_type = \"double\"\ninitial_value = 2.5",
+        );
+        let next = configs(
+            "data_type = \"double\"\ninitial_value = 7.5",
+            "data_type = \"structure\"\nstruct_type = \"RunInfo\"\ninitial_value = { Label = \"seed\" }",
+        );
+        let store = PointStore::new(16);
+        store
+            .register(
+                "RunInfoPoint",
+                PointValue::Structure(comm_core::StructureValue {
+                    fields: vec![comm_core::StructureField {
+                        name: "Label".to_owned(),
+                        value: comm_core::StructureFieldValue::String("live".to_owned()),
+                    }],
+                }),
+            )
+            .unwrap();
+        store
+            .register("ScalarPoint", PointValue::Double(2.5))
+            .unwrap();
+
+        let backups = convert_point_store_data_types(&current, &next, &store).unwrap();
+        assert_eq!(
+            store.get("RunInfoPoint").unwrap().value,
+            PointValue::Double(7.5)
+        );
+        let migrated = store.get("ScalarPoint").unwrap().value.clone();
+        let PointValue::Structure(structure) = migrated else {
+            panic!("ScalarPoint 应重置为新配置结构初始值");
+        };
+        assert_eq!(structure.fields.len(), 1);
+        assert_eq!(structure.fields[0].name, "Label");
+        assert_eq!(
+            structure.fields[0].value,
+            comm_core::StructureFieldValue::String("seed".to_owned())
+        );
+        assert_eq!(backups.len(), 2);
+
+        restore_point_store_values(&store, &backups);
+        assert_eq!(
+            store.get("ScalarPoint").unwrap().value,
+            PointValue::Double(2.5)
+        );
+        assert!(matches!(
+            store.get("RunInfoPoint").unwrap().value,
+            PointValue::Structure(_)
+        ));
     }
 
     #[test]

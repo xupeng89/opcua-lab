@@ -4048,6 +4048,162 @@ async fn read_array_dimensions(
         .unwrap_or_default())
 }
 
+/// 结构点位与标量点位双向切换：结构值被重置为新配置初始值、标量展开为结构初始值，
+/// 在线更新 DataType、数据源与结构 schema，原会话保持且可按新类型继续读写。
+#[tokio::test]
+async fn structure_and_scalar_point_data_types_hot_reload_incrementally() -> Result<()> {
+    tokio::task::LocalSet::new()
+        .run_until(Box::pin(
+            structure_and_scalar_point_data_types_hot_reload_incrementally_inner(),
+        ))
+        .await
+}
+
+async fn structure_and_scalar_point_data_types_hot_reload_incrementally_inner() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let initial = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+[[struct_types]]
+id = "RunInfo"
+display_name = "运行信息"
+fields = [
+  { name = "Label", data_type = "string" },
+]
+
+[[points]]
+id = "RunInfoPoint"
+parent = "Process"
+browse_name = "RunInfoPoint"
+display_name = "运行信息点"
+data_type = "structure"
+struct_type = "RunInfo"
+initial_value = { Label = "init" }
+access = "read_write"
+
+[[points]]
+id = "ScalarPoint"
+parent = "Process"
+browse_name = "ScalarPoint"
+display_name = "数值点"
+data_type = "double"
+initial_value = 2.5
+access = "read_write"
+
+[[points]]
+id = "ArrayPoint"
+parent = "Process"
+browse_name = "ArrayPoint"
+display_name = "数组点"
+data_type = "int32_array"
+initial_value = [9]
+access = "read_write"
+"#;
+    let updated = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+[[struct_types]]
+id = "RunInfo"
+display_name = "运行信息"
+fields = [
+  { name = "Label", data_type = "string" },
+]
+
+[[points]]
+id = "RunInfoPoint"
+parent = "Process"
+browse_name = "RunInfoPoint"
+display_name = "运行信息点"
+data_type = "double"
+initial_value = 7.5
+access = "read_write"
+
+[[points]]
+id = "ScalarPoint"
+parent = "Process"
+browse_name = "ScalarPoint"
+display_name = "数值点"
+data_type = "structure"
+struct_type = "RunInfo"
+initial_value = { Label = "seed" }
+access = "read_write"
+
+[[points]]
+id = "ArrayPoint"
+parent = "Process"
+browse_name = "ArrayPoint"
+display_name = "数组点"
+data_type = "structure"
+struct_type = "RunInfo"
+initial_value = { Label = "from_array" }
+access = "read_write"
+"#;
+    let config = TempConfig::write(port, &common::server_toml(port), initial)?;
+    let points_file = config.dir().join("config").join("points.toml");
+    let (mut server, mut logs) = spawn_server_capture(config.dir())?;
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, "urn:dtsp:opcua:lab").await?;
+    let structure_node = ua::NodeId::string(ns, "RunInfo");
+    let run_info_point = ua::NodeId::string(ns, "RunInfoPoint");
+    let scalar_point = ua::NodeId::string(ns, "ScalarPoint");
+    let array_point = ua::NodeId::string(ns, "ArrayPoint");
+
+    write_typed_value(&client, &run_info_point, r#"{"Label":"live"}"#).await?;
+    let (_, text) = read_struct_schema_value(&client, &run_info_point).await?;
+    assert!(text.contains(r#""Label":"live""#), "{text}");
+    assert_eq!(read_typed_value(&client, &scalar_point).await?, "2.500");
+    assert_eq!(read_typed_value(&client, &array_point).await?, "[9]");
+    assert_eq!(
+        read_data_type(&client, &run_info_point).await?,
+        structure_node
+    );
+
+    std::fs::write(&points_file, updated)?;
+    let applied = wait_for_line(
+        &mut logs,
+        "[ConfigReload]",
+        "点位配置已增量应用（+0 -0 ~3）",
+    )
+    .await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+
+    assert_eq!(
+        read_data_type(&client, &run_info_point).await?,
+        ua::NodeId::ns0(UA_NS0ID_DOUBLE)
+    );
+    assert_eq!(read_value_rank(&client, &run_info_point).await?, -1);
+    assert_eq!(read_typed_value(&client, &run_info_point).await?, "7.500");
+    assert_eq!(
+        read_data_type(&client, &scalar_point).await?,
+        structure_node
+    );
+    assert_eq!(read_value_rank(&client, &scalar_point).await?, -1);
+    let (schema, text) = read_struct_schema_value(&client, &scalar_point).await?;
+    assert_eq!(schema.fields.len(), 1);
+    assert_eq!(schema.fields[0].name, "Label");
+    assert!(text.contains(r#""Label":"seed""#), "{text}");
+    assert_eq!(read_data_type(&client, &array_point).await?, structure_node);
+    assert_eq!(read_value_rank(&client, &array_point).await?, -1);
+    let (_, text) = read_struct_schema_value(&client, &array_point).await?;
+    assert!(text.contains(r#""Label":"from_array""#), "{text}");
+
+    write_typed_value(&client, &run_info_point, "9.5").await?;
+    assert_eq!(read_typed_value(&client, &run_info_point).await?, "9.500");
+    write_typed_value(&client, &scalar_point, r#"{"Label":"written"}"#).await?;
+    let (_, text) = read_struct_schema_value(&client, &scalar_point).await?;
+    assert!(text.contains(r#""Label":"written""#), "{text}");
+
+    let _ = client.disconnect().await;
+    let _ = server.kill();
+    let _ = server.wait();
+    Ok(())
+}
+
 /// 标量与单元素数组点位跨 ValueRank 双向切换：展开/解包当前值、原位更新
 /// ValueRank/ArrayDimensions 与 DataType，原有会话与点位节点不重建，并按新形状读写。
 #[tokio::test]

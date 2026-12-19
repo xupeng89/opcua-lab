@@ -1846,7 +1846,7 @@ access = "read_only""#,
     fn rejects_incompatible_existing_point_changes() {
         let current = parse(BASE);
         let cases: Vec<(&str, String)> = vec![(
-            "structure data_type",
+            "unexpanded struct data_type",
             BASE.replace(
                 r#"browse_name = "Pressure"
 display_name = "Pressure"
@@ -1854,8 +1854,8 @@ data_type = "double"
 initial_value = 1.2"#,
                 r#"browse_name = "Pressure"
 display_name = "Pressure"
-data_type = "structure"
-initial_value = "{}""#,
+data_type = "struct"
+initial_value = 1.2"#,
             ),
         )];
         for (name, text) in cases {
