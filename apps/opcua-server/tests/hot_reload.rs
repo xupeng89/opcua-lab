@@ -6818,3 +6818,128 @@ type_definition = "NewVarType"
     let _ = server.wait();
     Ok(())
 }
+
+/// `data_type = "struct"` 语法糖展开后的结构对象/字段点位与普通标量点位互相切换，
+/// 以及结构字段集合在线增删改类型，均走增量热重载并保留会话。
+#[tokio::test]
+async fn struct_sugar_point_transitions_hot_reload_incrementally() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let scalar_initial = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+[[points]]
+id = "Temperature"
+parent = "Process"
+browse_name = "Temperature"
+display_name = "温度"
+data_type = "double"
+initial_value = 1.5
+access = "read_write"
+"#;
+    let struct_two_fields = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+[[points]]
+id = "Temperature"
+parent = "Process"
+browse_name = "Temperature"
+display_name = "温度"
+data_type = "struct"
+access = "read_write"
+
+[points.struct]
+fields = [
+  { id = "Value", browse_name = "Value", display_name = "数值", data_type = "double", initial_value = 2.5, access = "read_write" },
+  { id = "Status", browse_name = "Status", display_name = "状态", data_type = "string", initial_value = "ok", access = "read_only" },
+]
+"#;
+    let struct_updated_fields = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+[[points]]
+id = "Temperature"
+parent = "Process"
+browse_name = "Temperature"
+display_name = "温度"
+data_type = "struct"
+access = "read_write"
+
+[points.struct]
+fields = [
+  { id = "Value", browse_name = "Value", display_name = "数值", data_type = "int32", initial_value = 9, access = "read_write" },
+  { id = "Extra", browse_name = "Extra", display_name = "扩展", data_type = "double", initial_value = 7.5, access = "read_only" },
+]
+"#;
+    let scalar_final = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+[[points]]
+id = "Temperature"
+parent = "Process"
+browse_name = "Temperature"
+display_name = "温度"
+data_type = "double"
+initial_value = 4.5
+access = "read_write"
+"#;
+    let config = TempConfig::write(port, &common::server_toml(port), scalar_initial)?;
+    let points_file = config.dir().join("config").join("points.toml");
+    let (mut server, mut logs) = spawn_server_capture(config.dir())?;
+
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, "urn:dtsp:opcua:lab").await?;
+    let temperature = ua::NodeId::string(ns, "Temperature");
+    assert_eq!(read_typed_value(&client, &temperature).await?, "1.500");
+
+    // 标量点位 → 语法糖结构（同 ID 变成对象 + 字段子点位）。
+    std::fs::write(&points_file, struct_two_fields)?;
+    let applied = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+    assert_eq!(
+        read_browse_name_text(&client, &temperature).await?,
+        Some("Temperature".to_owned())
+    );
+    let value_node = ua::NodeId::string(ns, "Temperature.Value");
+    let status_node = ua::NodeId::string(ns, "Temperature.Status");
+    assert_eq!(read_typed_value(&client, &value_node).await?, "2.500");
+    assert_eq!(read_typed_value(&client, &status_node).await?, "ok");
+
+    // 结构字段集合在线改类型、删旧增新。
+    std::fs::write(&points_file, struct_updated_fields)?;
+    let applied = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+    assert_eq!(read_typed_value(&client, &value_node).await?, "9");
+    assert!(
+        read_browse_name_text(&client, &status_node)
+            .await?
+            .is_none()
+    );
+    let extra_node = ua::NodeId::string(ns, "Temperature.Extra");
+    assert_eq!(read_typed_value(&client, &extra_node).await?, "7.500");
+    write_typed_value(&client, &value_node, "12").await?;
+    assert_eq!(read_typed_value(&client, &value_node).await?, "12");
+
+    // 语法糖结构 → 标量点位（原对象删除，同 ID 重建为变量点位）。
+    std::fs::write(&points_file, scalar_final)?;
+    let applied = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+    assert_eq!(read_typed_value(&client, &temperature).await?, "4.500");
+    assert!(read_browse_name_text(&client, &value_node).await?.is_none());
+    assert!(read_browse_name_text(&client, &extra_node).await?.is_none());
+    write_typed_value(&client, &temperature, "6.5").await?;
+    assert_eq!(read_typed_value(&client, &temperature).await?, "6.500");
+
+    let _ = client.disconnect().await;
+    let _ = server.kill();
+    let _ = server.wait();
+    Ok(())
+}

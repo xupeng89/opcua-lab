@@ -93,6 +93,33 @@ fn write_external_distinguishes_missing_metadata_from_missing_point() {
 }
 
 #[test]
+fn unregister_removes_value_and_metadata_idempotently() {
+    let store = PointStore::new(16);
+
+    store.register("T", PointValue::Double(25.0)).unwrap();
+    store
+        .register_metadata(
+            "T".into(),
+            comm_core::PointMetadata {
+                writable: true,
+                min: None,
+                max: None,
+            },
+        )
+        .unwrap();
+    store.unregister("T").unwrap();
+    store.unregister("T").unwrap();
+
+    assert!(matches!(store.get("T"), Err(PointError::NotFound(_))));
+    store.register("T", PointValue::Double(3.5)).unwrap();
+    assert_eq!(store.get("T").unwrap().value, PointValue::Double(3.5));
+    assert!(matches!(
+        store.write_external("T", PointValue::Double(4.0)),
+        Err(PointError::NotWritable(_))
+    ));
+}
+
+#[test]
 fn write_external_enforces_limits_for_integer_scalars() {
     let store = PointStore::new(16);
 

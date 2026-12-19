@@ -44,7 +44,8 @@ use super::methods::{register_method_node, remove_method_node};
 use super::node_registry::{
     apply_points_store, convert_point_store_data_types, ensure_compatible_points,
     point_data_type_change_supported, point_type_definition_data_type_matches,
-    restore_point_store_values, variable_type_data_type_change_is_safe,
+    restore_point_store_values, unregister_removed_points_store,
+    variable_type_data_type_change_is_safe,
 };
 
 /// 可增量应用的点位变更集合。
@@ -818,6 +819,10 @@ pub(crate) fn try_apply_points_reload(
         ) {
             comm_core::log_err!("[ConfigReload] 更新诊断点位数失败: {error:#}");
         }
+    }
+
+    if let Err(error) = unregister_removed_points_store(point_store, current_points, &next) {
+        comm_core::log_err!("[ConfigReload] 清理已移除点位存储失败: {error:#}");
     }
 
     let events_changed =

@@ -85,6 +85,25 @@ impl PointStore {
         map.insert(id, metadata);
         Ok(())
     }
+
+    /// 注销已从配置移除的点位值、质量与元数据；不存在时保持幂等。
+    ///
+    /// 点位热重载移除配置后清理存储，后续同 ID 重新加入按新配置初始值注册，不继承旧值。
+    pub fn unregister(&self, id: &str) -> Result<(), PointError> {
+        let mut points = self
+            .inner
+            .points
+            .write()
+            .map_err(|_| PointError::LockPoisoned)?;
+        let mut metadata = self
+            .inner
+            .metadata
+            .write()
+            .map_err(|_| PointError::LockPoisoned)?;
+        points.remove(id);
+        metadata.remove(id);
+        Ok(())
+    }
     pub fn write_external(&self, id: &str, value: PointValue) -> Result<PointState, PointError> {
         let metadata = {
             let map = self

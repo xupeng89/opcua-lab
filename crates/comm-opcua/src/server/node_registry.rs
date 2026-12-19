@@ -542,6 +542,23 @@ pub(crate) fn apply_points_store(store: &PointStore, points: &PointsConfig) -> R
     Ok(())
 }
 
+/// 清理配置中已删除点位的存储条目，确保后续同 ID 重新加入时按新初始值注册而不继承旧值。
+pub(crate) fn unregister_removed_points_store(
+    store: &PointStore,
+    current: &PointsConfig,
+    next: &PointsConfig,
+) -> Result<()> {
+    for old in &current.points {
+        if next.points.iter().any(|point| point.id == old.id) {
+            continue;
+        }
+        store
+            .unregister(&old.id)
+            .with_context(|| format!("注销已移除点位 {} 的存储失败", old.id))?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

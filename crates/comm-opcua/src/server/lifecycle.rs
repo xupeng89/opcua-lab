@@ -26,7 +26,7 @@ use super::history::{HistorySlot, HistoryStore};
 use super::hot_update::{self, IncrementalOutcome, LiveServer, history_point_configs};
 use super::node_registry::{
     apply_points_store, convert_point_store_data_types, ensure_compatible_points,
-    restore_point_store_values,
+    restore_point_store_values, unregister_removed_points_store,
 };
 use super::reload::{Baseline, ReloadKind, wait_for_file_change_or_shutdown};
 use super::simulation::{
@@ -622,6 +622,11 @@ pub fn run_server_with_source(
                                         &point_store,
                                     )?;
                                     apply_points_store(&point_store, &next)?;
+                                    unregister_removed_points_store(
+                                        &point_store,
+                                        &current_points,
+                                        &next,
+                                    )?;
 
                                     let mut config = points_config
                                         .write()
