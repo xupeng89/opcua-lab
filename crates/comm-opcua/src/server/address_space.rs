@@ -998,6 +998,7 @@ pub(crate) fn remove_event_type_node(
     event_type: &EventTypeConfig,
 ) -> Result<()> {
     if let Some((_, node_id)) = layout.event_types.remove(&event_type.id) {
+        detach_type_node_refs(server, &node_id)?;
         delete_has_property_children(server, &node_id);
         server
             .delete_node(&node_id)
@@ -1042,11 +1043,22 @@ pub(crate) fn update_event_type_node(
             .with_context(|| format!("更新 EventType {} 的 Description 失败", after.id))?;
     }
     if before.super_type != after.super_type {
-        let old_super = event_type_super_node(&layout.event_types, before)?;
+        let old_super = match event_type_super_node(&layout.event_types, before) {
+            Ok(node) => node,
+            Err(error) => match before.super_type.as_deref() {
+                Some(text)
+                    if !layout.event_types.contains_key(text)
+                        && text.parse::<ua::NodeId>().is_err() =>
+                {
+                    ua::NodeId::string(ns, text)
+                }
+                _ => return Err(error),
+            },
+        };
         let new_super = event_type_super_node(&layout.event_types, after)?;
         if old_super != new_super {
             server
-                .delete_reference(
+                .delete_reference_if_exists(
                     &old_super,
                     &ua::NodeId::ns0(UA_NS0ID_HASSUBTYPE),
                     &node_id.clone().into(),
@@ -2164,6 +2176,12 @@ pub(crate) fn update_object_node(
 
     if before.type_definition != after.type_definition {
         let old_type = resolve_object_type_node(layout, points_before, before, ns)?
+            .or_else(|| {
+                before
+                    .type_definition
+                    .as_deref()
+                    .map(|text| ua::NodeId::string(ns, text))
+            })
             .with_context(|| format!("Object {} 的旧类型定义未注册", after.id))?;
         let new_type = resolve_object_type_node(layout, points_after, after, ns)?
             .with_context(|| format!("Object {} 的新类型定义未注册或已跳过", after.id))?;
@@ -2181,7 +2199,7 @@ pub(crate) fn update_object_node(
             &layout_member_resolver(layout),
         )?;
         server
-            .delete_reference(
+            .delete_reference_if_exists(
                 &node_id,
                 &ua::NodeId::ns0(UA_NS0ID_HASTYPEDEFINITION),
                 &old_type.into(),
@@ -2771,24 +2789,16 @@ pub(crate) fn update_point_metadata(
         return Ok(());
     };
     let after_registered = point_node_registered(layout, points_after, after);
-    // 命名空间迁移后 layout 中的父对象/类型已是新 NodeId；旧配置点位只要在新布局下可注册
-    // 且节点已随迁移存在，就视为迁移前已注册。
-    let before_registered = point_node_registered(layout, points_after, before)
-        || (before.namespace != after.namespace && after_registered);
-    if !before_registered {
-        if after_registered {
-            anyhow::bail!(
-                "点位 {} 之前被跳过，配置变更后需要整代重建以注册节点",
-                after.id
-            );
+    // 命名空间迁移或旧枚举/结构/类型定义节点被同 ID 新类别节点替换后，layout 已按新配置
+    // 变化，无法再用旧配置完整判定原节点是否注册；以调用方（曝光计划 active_points）筛选
+    // 为准，只要新配置可注册就按已存在节点更新。
+    let before_registered = point_node_registered(layout, points_after, before) || after_registered;
+    if !after_registered {
+        if before_registered {
+            anyhow::bail!("点位 {} 更新后将被跳过，需整代重建", after.id);
         }
         return Ok(());
     }
-    anyhow::ensure!(
-        after_registered,
-        "点位 {} 更新后将被跳过，需整代重建",
-        after.id
-    );
     let node_id = ua::NodeId::string(ns, &after.id);
 
     if before.browse_name != after.browse_name {
@@ -2911,6 +2921,12 @@ pub(crate) fn update_point_metadata(
 
     // 实际类型定义可能随显式 type_definition 或 limits 有无（默认 AnalogItemType/BaseDataVariableType）变化。
     let old_type = resolve_point_type_node(layout, points_before, before, ns)?
+        .or_else(|| {
+            before
+                .type_definition
+                .as_deref()
+                .map(|text| ua::NodeId::string(ns, text))
+        })
         .with_context(|| format!("点位 {} 的旧类型定义未注册", after.id))?;
     let new_type = resolve_point_type_node(layout, points_after, after, ns)?
         .with_context(|| format!("点位 {} 的新类型定义未注册或已跳过", after.id))?;
@@ -2931,7 +2947,7 @@ pub(crate) fn update_point_metadata(
             )?;
         }
         server
-            .delete_reference(
+            .delete_reference_if_exists(
                 &node_id,
                 &ua::NodeId::ns0(UA_NS0ID_HASTYPEDEFINITION),
                 &old_type.into(),
@@ -3580,6 +3596,7 @@ pub(crate) fn update_enum_node(
 pub(crate) fn remove_enum_node(server: &Server, layout: &mut NodeLayout, id: &str) -> Result<()> {
     layout.enum_configs.remove(id);
     if let Some((_, node_id, _)) = layout.enum_nodes.remove(id) {
+        detach_type_node_refs(server, &node_id)?;
         delete_has_property_children(server, &node_id);
         server
             .delete_node(&node_id)
@@ -3798,6 +3815,7 @@ pub(crate) fn update_struct_node(
 pub(crate) fn remove_struct_node(server: &Server, layout: &mut NodeLayout, id: &str) -> Result<()> {
     layout.struct_configs.remove(id);
     if let Some((ns, node_id, _)) = layout.struct_types.remove(id) {
+        detach_type_node_refs(server, &node_id)?;
         let encoding_node_id = ua::NodeId::string(ns, &format!("{id}__Encoding_DefaultBinary"));
         let _ = server.delete_node(&encoding_node_id);
         server
@@ -3930,6 +3948,7 @@ pub(crate) fn remove_object_type_node(
     id: &str,
 ) -> Result<()> {
     if let Some((_, node_id)) = layout.object_types.remove(id) {
+        detach_type_node_refs(server, &node_id)?;
         delete_aggregate_children(server, &node_id);
         server
             .delete_node(&node_id)
@@ -4029,6 +4048,7 @@ pub(crate) fn remove_variable_type_node(
     id: &str,
 ) -> Result<()> {
     if let Some((_, node_id)) = layout.variable_types.remove(id) {
+        detach_type_node_refs(server, &node_id)?;
         delete_aggregate_children(server, &node_id);
         server
             .delete_node(&node_id)
@@ -4153,11 +4173,22 @@ pub(crate) fn update_object_type_node(
     }
     if before.super_type != after.super_type {
         let old_super =
-            object_type_super_node(layout, ns, before.super_type.as_deref(), &after.id)?;
+            match object_type_super_node(layout, ns, before.super_type.as_deref(), &after.id) {
+                Ok(node) => node,
+                Err(error) => match before.super_type.as_deref() {
+                    Some(text)
+                        if !layout.object_types.contains_key(text)
+                            && text.parse::<ua::NodeId>().is_err() =>
+                    {
+                        ua::NodeId::string(ns, text)
+                    }
+                    _ => return Err(error),
+                },
+            };
         let new_super = object_type_super_node(layout, ns, after.super_type.as_deref(), &after.id)?;
         if old_super != new_super {
             server
-                .delete_reference(
+                .delete_reference_if_exists(
                     &old_super,
                     &ua::NodeId::ns0(UA_NS0ID_HASSUBTYPE),
                     &node_id.clone().into(),
@@ -4239,12 +4270,23 @@ pub(crate) fn update_variable_type_node(
     }
     if before.super_type != after.super_type {
         let old_super =
-            variable_type_super_node(layout, ns, before.super_type.as_deref(), &after.id)?;
+            match variable_type_super_node(layout, ns, before.super_type.as_deref(), &after.id) {
+                Ok(node) => node,
+                Err(error) => match before.super_type.as_deref() {
+                    Some(text)
+                        if !layout.variable_types.contains_key(text)
+                            && text.parse::<ua::NodeId>().is_err() =>
+                    {
+                        ua::NodeId::string(ns, text)
+                    }
+                    _ => return Err(error),
+                },
+            };
         let new_super =
             variable_type_super_node(layout, ns, after.super_type.as_deref(), &after.id)?;
         if old_super != new_super {
             server
-                .delete_reference(
+                .delete_reference_if_exists(
                     &old_super,
                     &ua::NodeId::ns0(UA_NS0ID_HASSUBTYPE),
                     &node_id.clone().into(),

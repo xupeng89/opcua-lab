@@ -294,6 +294,49 @@ pub(crate) fn apply_points_delta(
         &mut old_struct_specs,
     )?;
 
+    // 同一 ID 跨节点类别切换（如枚举→结构、VariableType→点位）时，旧类型节点与新节点
+    // 共用 NodeId：在注册任何新节点前先摘除旧类型引用并删除，避免 AddNode 报 BadNodeIdExists。
+    let mut incoming_node_ids: HashSet<&str> = HashSet::new();
+    incoming_node_ids.extend(delta.enums_added.iter().map(|item| item.id.as_str()));
+    incoming_node_ids.extend(delta.structs_added.iter().map(|item| item.id.as_str()));
+    incoming_node_ids.extend(delta.object_types_added.iter().map(|item| item.id.as_str()));
+    incoming_node_ids.extend(
+        delta
+            .variable_types_added
+            .iter()
+            .map(|item| item.id.as_str()),
+    );
+    incoming_node_ids.extend(delta.event_types_added.iter().map(|item| item.id.as_str()));
+    incoming_node_ids.extend(delta.objects_added.iter().map(|item| item.id.as_str()));
+    incoming_node_ids.extend(delta.added.iter().map(|item| item.id.as_str()));
+    incoming_node_ids.extend(delta.methods_added.iter().map(|item| item.id.as_str()));
+    incoming_node_ids.extend(delta.views_added.iter().map(|item| item.id.as_str()));
+    for item in &delta.enums_removed {
+        if incoming_node_ids.contains(item.id.as_str()) {
+            remove_enum_node(server, layout, &item.id)?;
+        }
+    }
+    for item in &delta.structs_removed {
+        if incoming_node_ids.contains(item.id.as_str()) {
+            remove_struct_node(server, layout, &item.id)?;
+        }
+    }
+    for item in &delta.object_types_removed {
+        if incoming_node_ids.contains(item.id.as_str()) {
+            remove_object_type_node(server, layout, &item.id)?;
+        }
+    }
+    for item in &delta.variable_types_removed {
+        if incoming_node_ids.contains(item.id.as_str()) {
+            remove_variable_type_node(server, layout, &item.id)?;
+        }
+    }
+    for item in &delta.event_types_removed {
+        if incoming_node_ids.contains(item.id.as_str()) {
+            remove_event_type_node(server, layout, item)?;
+        }
+    }
+
     // 命名空间暴露状态切换隐藏的节点在依赖它们的对象/点位已移除后再删除类型节点；
     // 子类型先于父类型，避免 open62541 因仍有子类型或实例拒绝删除。
     for item in &exposure.hide_object_types {

@@ -5957,3 +5957,305 @@ access = "read_write"
     let _ = server.wait();
     Ok(())
 }
+
+/// 同一配置 ID 跨节点类别切换：旧类型节点先摘除子类型/实例引用并删除，再注册新类别节点；
+/// 枚举→结构、VariableType→点位、ObjectType→对象、ObjectType→VariableType、EventType→枚举
+/// 均增量完成，关联点位/对象同步更新类型定义与成员。
+#[tokio::test]
+async fn same_id_node_kind_transitions_hot_reload_incrementally() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let initial = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+[[points]]
+id = "Keep"
+parent = "Process"
+browse_name = "Keep"
+display_name = "Keep"
+data_type = "double"
+initial_value = 1.5
+access = "read_write"
+
+[[enums]]
+id = "Mode"
+display_name = "模式"
+variants = [
+  { name = "Idle", value = 0 },
+  { name = "Run", value = 1 },
+]
+
+[[points]]
+id = "ModePoint"
+parent = "Process"
+browse_name = "ModePoint"
+display_name = "模式点位"
+data_type = "enum"
+enum_type = "Mode"
+initial_value = "Run"
+access = "read_write"
+
+[[variable_types]]
+id = "SignalType"
+display_name = "信号类型"
+data_type = "double"
+members = [
+  { browse_name = "Offset", display_name = "偏移", data_type = "double" },
+]
+
+[[points]]
+id = "Bound"
+parent = "Process"
+browse_name = "Bound"
+display_name = "绑定点位"
+data_type = "double"
+initial_value = 2.0
+type_definition = "SignalType"
+access = "read_write"
+
+[[object_types]]
+id = "DeviceType"
+display_name = "设备类型"
+members = [
+  { browse_name = "Setpoint", display_name = "设定值", data_type = "double" },
+]
+
+[[objects]]
+id = "Device"
+parent = "Process"
+browse_name = "Device"
+display_name = "设备"
+type_definition = "DeviceType"
+
+[[object_types]]
+id = "SwapType"
+display_name = "切换类型"
+
+[[object_types]]
+id = "LegacyBaseType"
+display_name = "旧父类型"
+
+[[object_types]]
+id = "LegacyDerivedType"
+display_name = "旧子类型"
+super_type = "LegacyBaseType"
+
+[[event_types]]
+id = "LegacyEvent"
+display_name = "旧事件"
+fields = [
+  { name = "LegacyField", data_type = "double" },
+]
+"#;
+    let updated = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+[[points]]
+id = "Keep"
+parent = "Process"
+browse_name = "Keep"
+display_name = "Keep"
+data_type = "double"
+initial_value = 1.5
+access = "read_write"
+
+[[struct_types]]
+id = "Mode"
+display_name = "模式结构"
+fields = [
+  { name = "value", data_type = "int32" },
+]
+
+[[points]]
+id = "ModePoint"
+parent = "Process"
+browse_name = "ModePoint"
+display_name = "模式点位"
+data_type = "structure"
+struct_type = "Mode"
+initial_value = { value = 7 }
+access = "read_write"
+
+[[points]]
+id = "SignalType"
+parent = "Process"
+browse_name = "SignalType"
+display_name = "信号点位"
+data_type = "double"
+initial_value = 3.5
+access = "read_write"
+
+[[points]]
+id = "Bound"
+parent = "Process"
+browse_name = "Bound"
+display_name = "绑定点位"
+data_type = "double"
+initial_value = 2.0
+access = "read_write"
+
+[[objects]]
+id = "DeviceType"
+parent = "Process"
+browse_name = "DeviceType"
+display_name = "设备对象"
+
+[[objects]]
+id = "Device"
+parent = "Process"
+browse_name = "Device"
+display_name = "设备"
+
+[[variable_types]]
+id = "SwapType"
+display_name = "切换类型"
+data_type = "double"
+
+[[points]]
+id = "SwapBound"
+parent = "Process"
+browse_name = "SwapBound"
+display_name = "切换绑定点位"
+data_type = "double"
+initial_value = 4.0
+type_definition = "SwapType"
+access = "read_write"
+
+[[points]]
+id = "LegacyBaseType"
+parent = "Process"
+browse_name = "LegacyBaseType"
+display_name = "旧父类型点位"
+data_type = "double"
+initial_value = 5.0
+access = "read_write"
+
+[[object_types]]
+id = "LegacyDerivedType"
+display_name = "旧子类型"
+
+[[enums]]
+id = "LegacyEvent"
+display_name = "旧事件枚举"
+variants = [
+  { name = "Off", value = 0 },
+  { name = "On", value = 1 },
+]
+
+[[points]]
+id = "LegacyEventPoint"
+parent = "Process"
+browse_name = "LegacyEventPoint"
+display_name = "旧事件枚举点位"
+data_type = "enum"
+enum_type = "LegacyEvent"
+initial_value = "On"
+access = "read_write"
+"#;
+    let config = TempConfig::write(port, &common::server_toml(port), initial)?;
+    let points_file = config.dir().join("config").join("points.toml");
+    let (mut server, mut logs) = spawn_server_capture(config.dir())?;
+
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, "urn:dtsp:opcua:lab").await?;
+    let mode_point = ua::NodeId::string(ns, "ModePoint");
+    assert_eq!(read_typed_value(&client, &mode_point).await?, "1");
+
+    std::fs::write(&points_file, updated)?;
+    let applied = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+
+    // 枚举 Mode → 结构 Mode：引用它的 ModePoint 当前值重置为新结构初始值并可读写。
+    let (schema, text) = read_struct_schema_value(&client, &mode_point).await?;
+    assert_eq!(schema.fields.len(), 1);
+    assert_eq!(schema.fields[0].name, "value");
+    assert_eq!(schema.fields[0].kind, StructFieldKind::Int32);
+    assert!(text.contains("\"value\":7"), "{text}");
+    write_typed_value(&client, &mode_point, r#"{"value":9}"#).await?;
+    let (_, text) = read_struct_schema_value(&client, &mode_point).await?;
+    assert!(text.contains("\"value\":9"), "{text}");
+
+    // VariableType SignalType → 点位 SignalType：原绑定点位改回默认类型定义并移除旧成员。
+    let signal_type = ua::NodeId::string(ns, "SignalType");
+    assert_eq!(read_typed_value(&client, &signal_type).await?, "3.500");
+    let bound = ua::NodeId::string(ns, "Bound");
+    assert_eq!(read_typed_value(&client, &bound).await?, "2.000");
+    assert_eq!(
+        type_definition_of(&client, &bound).await?,
+        Some(ua::NodeId::ns0(
+            open62541_sys::UA_NS0ID_BASEDATAVARIABLETYPE
+        ))
+    );
+    assert!(
+        !child_names(&client, &bound)
+            .await?
+            .iter()
+            .any(|name| name == "Offset")
+    );
+
+    // ObjectType DeviceType → 对象 DeviceType：原对象改回默认类型定义并移除旧成员。
+    let device_type = ua::NodeId::string(ns, "DeviceType");
+    assert_eq!(
+        read_browse_name_text(&client, &device_type)
+            .await?
+            .as_deref(),
+        Some("DeviceType")
+    );
+    let device = ua::NodeId::string(ns, "Device");
+    assert_eq!(
+        type_definition_of(&client, &device).await?,
+        Some(ua::NodeId::ns0(open62541_sys::UA_NS0ID_BASEOBJECTTYPE))
+    );
+    assert!(
+        child_names(&client, &device)
+            .await?
+            .iter()
+            .all(|name| name != "Setpoint")
+    );
+
+    // ObjectType SwapType → VariableType SwapType，并可直接被同批新增点位引用。
+    let swap_type = ua::NodeId::string(ns, "SwapType");
+    assert_eq!(
+        read_browse_name_text(&client, &swap_type).await?.as_deref(),
+        Some("SwapType")
+    );
+    let swap_bound = ua::NodeId::string(ns, "SwapBound");
+    assert_eq!(read_typed_value(&client, &swap_bound).await?, "4.000");
+    assert_eq!(
+        type_definition_of(&client, &swap_bound).await?,
+        Some(swap_type)
+    );
+
+    // ObjectType LegacyBaseType → 点位 LegacyBaseType：原派生子类型改挂默认父类型继续保留。
+    let legacy_base = ua::NodeId::string(ns, "LegacyBaseType");
+    assert_eq!(read_typed_value(&client, &legacy_base).await?, "5.000");
+    let legacy_derived = ua::NodeId::string(ns, "LegacyDerivedType");
+    assert_eq!(
+        read_browse_name_text(&client, &legacy_derived)
+            .await?
+            .as_deref(),
+        Some("LegacyDerivedType")
+    );
+
+    // EventType LegacyEvent → 枚举 LegacyEvent，新枚举点位可直接引用。
+    let legacy_event = ua::NodeId::string(ns, "LegacyEvent");
+    let legacy_point = ua::NodeId::string(ns, "LegacyEventPoint");
+    assert_eq!(
+        read_data_type(&client, &legacy_point).await?,
+        legacy_event,
+        "LegacyEventPoint 的 DataType 应指向同 ID 新枚举节点"
+    );
+    assert_eq!(read_typed_value(&client, &legacy_point).await?, "1");
+
+    let keep = ua::NodeId::string(ns, "Keep");
+    assert_eq!(read_typed_value(&client, &keep).await?, "1.500");
+
+    let _ = client.disconnect().await;
+    let _ = server.kill();
+    let _ = server.wait();
+    Ok(())
+}

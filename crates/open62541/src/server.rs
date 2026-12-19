@@ -16,7 +16,8 @@ use std::{
 use derive_more::Debug;
 use open62541_sys::{
     UA_Array_delete, UA_Array_new, UA_CertificateGroup_AcceptAll, UA_GlobalNodeLifecycle,
-    UA_NodeClass, UA_NodeId, UA_STATUSCODE_BADNOTFOUND, UA_TYPES, UA_TYPES_UINT32,
+    UA_NodeClass, UA_NodeId, UA_STATUSCODE_BADNODEIDUNKNOWN, UA_STATUSCODE_BADNOTFOUND,
+    UA_STATUSCODE_UNCERTAINREFERENCENOTDELETED, UA_TYPES, UA_TYPES_UINT32,
     UA_Server, UA_Server_addCallbackValueSourceVariableNode, UA_Server_addDataTypeNode,
     UA_Server_addMethodNodeEx, UA_Server_addNamespace, UA_Server_addNode_begin,
     UA_Server_addNode_finish, UA_Server_addReference, UA_Server_browse, UA_Server_browseNext,
@@ -2217,6 +2218,43 @@ impl Server {
                 delete_bidirectional,
             )
         });
+        Error::verify_good(&status_code)
+    }
+
+    /// 与 [`Self::delete_reference`] 相同，但引用已不存在时视为成功。
+    ///
+    /// 用于节点类别切换等场景：旧类型节点提前删除时已摘除关联引用，后续配置更新
+    /// 不再需要因这条引用已不存在而失败。
+    pub fn delete_reference_if_exists(
+        &self,
+        source_node_id: &ua::NodeId,
+        reference_type_id: &ua::NodeId,
+        target_node_id: &ua::ExpandedNodeId,
+        is_forward: bool,
+        delete_bidirectional: bool,
+    ) -> Result<()> {
+        let status_code = ua::StatusCode::new(unsafe {
+            UA_Server_deleteReference(
+                // SAFETY: Cast to `mut` pointer, function is marked `UA_THREADSAFE`.
+                self.as_mut_ptr(),
+                // SAFETY: The `NodeId` values are used to find internal pointers, are not modified
+                // and no references to these variables exist beyond this function call. Passing by
+                // value is safe here.
+                DataType::to_raw_copy(source_node_id),
+                DataType::to_raw_copy(reference_type_id),
+                is_forward,
+                DataType::to_raw_copy(target_node_id),
+                delete_bidirectional,
+            )
+        });
+        if matches!(
+            status_code.code(),
+            UA_STATUSCODE_BADNOTFOUND
+                | UA_STATUSCODE_BADNODEIDUNKNOWN
+                | UA_STATUSCODE_UNCERTAINREFERENCENOTDELETED
+        ) {
+            return Ok(());
+        }
         Error::verify_good(&status_code)
     }
 
