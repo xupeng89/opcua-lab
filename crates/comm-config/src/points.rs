@@ -190,6 +190,41 @@ impl VariableTypeConfig {
     pub fn browse_name(&self) -> &str {
         self.browse_name.as_deref().unwrap_or(&self.id)
     }
+
+    /// 判断点位的数据类型是否满足该 VariableType 的 DataType 约束。
+    ///
+    /// `data_type = None` 对应 BaseDataType（不限类型）；内置类型、枚举与结构类型按精确类型匹配。
+    pub fn accepts_point(&self, point: &PointConfig) -> bool {
+        match self.data_type {
+            None => true,
+            Some(PointDataType::Enum) => {
+                point.data_type == PointDataType::Enum && point.enum_type == self.enum_type
+            }
+            Some(PointDataType::Structure) => {
+                point.data_type == PointDataType::Structure && point.struct_type == self.struct_type
+            }
+            Some(PointDataType::Struct) => false,
+            Some(data_type) => point.data_type == data_type,
+        }
+    }
+
+    /// 判断子类型的 DataType 是否为父类型 DataType 的兼容收窄（相同或更具体）。
+    ///
+    /// `data_type = None` 代表 BaseDataType，可接受任意子类型；具体类型按精确类型匹配。
+    pub fn accepts_subtype(&self, child: &VariableTypeConfig) -> bool {
+        match self.data_type {
+            None => true,
+            Some(PointDataType::Enum) => {
+                child.data_type == Some(PointDataType::Enum) && child.enum_type == self.enum_type
+            }
+            Some(PointDataType::Structure) => {
+                child.data_type == Some(PointDataType::Structure)
+                    && child.struct_type == self.struct_type
+            }
+            Some(PointDataType::Struct) => false,
+            Some(data_type) => child.data_type == Some(data_type),
+        }
+    }
 }
 
 /// 配置级枚举类型定义；服务端注册为 `Enumeration` 子类型 DataType 节点。
@@ -426,6 +461,101 @@ impl PointsConfig {
         self.points = expanded;
         Ok(self)
     }
+
+    /// 按配置 ID 或字符串 NodeId 文本（如 `ns=2;s=TemperatureType`）查找配置内 VariableType。
+    pub fn variable_type_by_reference(&self, reference: &str) -> Option<&VariableTypeConfig> {
+        self.variable_types
+            .iter()
+            .find(|variable_type| variable_type.id == reference)
+            .or_else(|| {
+                node_id_string_identifier(reference).and_then(|identifier| {
+                    self.variable_types
+                        .iter()
+                        .find(|variable_type| variable_type.id == identifier)
+                })
+            })
+    }
+
+    /// 判断点位显式 `type_definition` 引用配置内 VariableType 时，其 DataType 约束是否接受当前 DataType。
+    ///
+    /// 未显式引用配置内 VariableType（默认类型或内置 NodeId）时返回 true。
+    pub fn point_type_definition_accepts(&self, point: &PointConfig) -> bool {
+        let Some(reference) = point.type_definition.as_deref() else {
+            return true;
+        };
+        self.variable_type_by_reference(reference)
+            .is_none_or(|variable_type| variable_type.accepts_point(point))
+    }
+
+    /// 判断类型引用（配置内类型 ID 或字符串 NodeId 文本）是否经 `super_type` 链指向目标 VariableType。
+    pub fn variable_type_reference_contains(&self, reference: Option<&str>, target: &str) -> bool {
+        let Some(reference) = reference else {
+            return false;
+        };
+        if variable_type_chain_contains(&self.variable_types, Some(reference), target) {
+            return true;
+        }
+        let Some(identifier) = node_id_string_identifier(reference) else {
+            return false;
+        };
+        identifier == target
+            || variable_type_chain_contains(&self.variable_types, Some(identifier), target)
+    }
+
+    /// 判断该 VariableType 当前的 DataType 是否与所有继续引用它的子类型与点位实例兼容。
+    pub fn variable_type_dependents_compatible(&self, type_id: &str) -> bool {
+        let Some(variable_type) = self.variable_types.iter().find(|item| item.id == type_id) else {
+            return false;
+        };
+        let has_incompatible_subtype = self.variable_types.iter().any(|item| {
+            item.id != type_id
+                && self.variable_type_reference_contains(item.super_type.as_deref(), type_id)
+                && !variable_type.accepts_subtype(item)
+        });
+        if has_incompatible_subtype {
+            return false;
+        }
+        !self.points.iter().any(|point| {
+            self.variable_type_reference_contains(point.type_definition.as_deref(), type_id)
+                && !variable_type.accepts_point(point)
+        })
+    }
+}
+
+/// 从字符串 NodeId 文本中提取标识符，例如 `ns=2;s=TemperatureType` → `TemperatureType`。
+fn node_id_string_identifier(reference: &str) -> Option<&str> {
+    let text = reference.trim();
+    let identifier = if let Some(identifier) = text.strip_prefix("s=") {
+        identifier
+    } else {
+        let index = text.find(";s=")?;
+        &text[index + 3..]
+    };
+    (!identifier.is_empty()).then_some(identifier)
+}
+
+/// 判断 `start` 沿 `super_type` 链是否包含目标类型；超出类型数量即停止，避免异常环无限循环。
+fn variable_type_chain_contains(
+    types: &[VariableTypeConfig],
+    start: Option<&str>,
+    target: &str,
+) -> bool {
+    let mut current = start;
+    let mut depth = 0usize;
+    while let Some(id) = current {
+        if id == target {
+            return true;
+        }
+        depth += 1;
+        if depth > types.len() + 1 {
+            break;
+        }
+        current = types
+            .iter()
+            .find(|item| item.id == id)
+            .and_then(|item| item.super_type.as_deref());
+    }
+    false
 }
 
 /// 一个自定义 OPC UA View。

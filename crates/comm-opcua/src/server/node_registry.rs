@@ -5,13 +5,12 @@
 //! 仅在数组为单元素时双向无损往返（标量展开为单元素数组、单元素数组解包为标量）；结构点位与
 //! 非结构类型互转时当前值重置为新配置 `initial_value`，同结构类型布局变化仍按字段名迁移；
 //! 其余类型切换优先无损迁移当前值，无法无损表示时也重置为新配置 `initial_value` 并继续增量
-//! 更新。其余点位只刷新 metadata、保留当前值，避免重载把业务状态冲掉。Methods 节点随整代
-//! Server 重建，配置变更随点位重载一起生效。
+//! 更新。其余点位只刷新 metadata、保留当前值，避免重载把业务状态冲掉。Methods 与 Views 节点
+//! 支持新增、修改、删除的增量热更新，配置变更随点位重载一起生效。
 
 use anyhow::{Context, Result};
-use comm_config::{PointAccess, PointConfig, PointDataType, PointsConfig, VariableTypeConfig};
+use comm_config::{PointAccess, PointConfig, PointDataType, PointsConfig};
 use comm_core::{PointError, PointMetadata, PointStore, PointValue};
-use open62541::ua;
 
 use super::values::{migrate_structure_value, point_initial_value, write_limits};
 
@@ -36,27 +35,6 @@ pub(crate) fn point_data_type_change_supported(old: PointDataType, next: PointDa
     supported(old) && supported(next)
 }
 
-/// 判断点位的数据类型是否满足 VariableType 的 DataType 约束。
-///
-/// `data_type = None` 对应 BaseDataType（不限类型）；内置类型、枚举与结构类型按精确类型匹配。
-pub(crate) fn variable_type_data_type_matches_point(
-    variable_type: &VariableTypeConfig,
-    point: &PointConfig,
-) -> bool {
-    match variable_type.data_type {
-        None => true,
-        Some(PointDataType::Enum) => {
-            point.data_type == PointDataType::Enum && point.enum_type == variable_type.enum_type
-        }
-        Some(PointDataType::Structure) => {
-            point.data_type == PointDataType::Structure
-                && point.struct_type == variable_type.struct_type
-        }
-        Some(PointDataType::Struct) => false,
-        Some(data_type) => point.data_type == data_type,
-    }
-}
-
 /// 判断点位显式 `type_definition` 引用配置内 VariableType 时，其 DataType 约束是否接受当前 DataType。
 ///
 /// 未显式引用配置内 VariableType（默认类型或内置 NodeId）时返回 true。
@@ -64,126 +42,14 @@ pub(crate) fn point_type_definition_data_type_matches(
     points: &PointsConfig,
     point: &PointConfig,
 ) -> bool {
-    let Some(reference) = point.type_definition.as_deref() else {
-        return true;
-    };
-    let configured = points
-        .variable_types
-        .iter()
-        .find(|variable_type| variable_type.id == reference)
-        .or_else(|| {
-            let identifier = reference.parse::<ua::NodeId>().ok().and_then(|node_id| {
-                node_id
-                    .as_string()
-                    .and_then(|(_, value)| value.as_str().map(str::to_owned))
-            });
-            identifier.and_then(|identifier| {
-                points
-                    .variable_types
-                    .iter()
-                    .find(|variable_type| variable_type.id == identifier)
-            })
-        });
-    configured
-        .is_none_or(|variable_type| variable_type_data_type_matches_point(variable_type, point))
-}
-
-/// 判断 VariableType 的父类型链是否包含目标类型。
-fn variable_type_chain_contains(
-    types: &[VariableTypeConfig],
-    start: Option<&str>,
-    target: &str,
-) -> bool {
-    let mut current = start;
-    let mut depth = 0usize;
-    while let Some(id) = current {
-        if id == target {
-            return true;
-        }
-        depth += 1;
-        if depth > types.len() + 1 {
-            break;
-        }
-        current = types
-            .iter()
-            .find(|item| item.id == id)
-            .and_then(|item| item.super_type.as_deref());
-    }
-    false
-}
-
-/// 判断类型引用（配置内类型 ID 或对应字符串 NodeId 文本）是否经 `super_type` 链指向目标 VariableType。
-pub(crate) fn variable_type_reference_contains(
-    types: &[VariableTypeConfig],
-    reference: Option<&str>,
-    target: &str,
-) -> bool {
-    let Some(reference) = reference else {
-        return false;
-    };
-    if variable_type_chain_contains(types, Some(reference), target) {
-        return true;
-    }
-    let Ok(node_id) = reference.parse::<ua::NodeId>() else {
-        return false;
-    };
-    let Some(identifier) = node_id
-        .as_string()
-        .and_then(|(_, value)| value.as_str().map(str::to_owned))
-    else {
-        return false;
-    };
-    identifier == target || variable_type_chain_contains(types, Some(&identifier), target)
-}
-
-/// 判断子类型的 DataType 是否为父类型 DataType 的兼容收窄（相同或更具体）。
-///
-/// `data_type = None` 代表 BaseDataType，可接受任意子类型；具体类型按精确类型匹配。
-fn variable_type_data_type_allows_subtype(
-    parent: &VariableTypeConfig,
-    child: &VariableTypeConfig,
-) -> bool {
-    match parent.data_type {
-        None => true,
-        Some(PointDataType::Enum) => {
-            child.data_type == Some(PointDataType::Enum) && child.enum_type == parent.enum_type
-        }
-        Some(PointDataType::Structure) => {
-            child.data_type == Some(PointDataType::Structure)
-                && child.struct_type == parent.struct_type
-        }
-        Some(PointDataType::Struct) => false,
-        Some(data_type) => child.data_type == Some(data_type),
-    }
+    points.point_type_definition_accepts(point)
 }
 
 /// open62541 不允许直接修改仍有子类型或实例的 VariableType 的 DataType，在线更新走同 NodeId 重建。
 /// 所有继续引用它的子类型（含配置内派生链）与点位实例的数据类型都与新 DataType 兼容时才可安全
 /// 重建；存在不兼容实例或子类型时返回 false，由调用方拒绝本次变更。
 pub(crate) fn variable_type_data_type_change_is_safe(next: &PointsConfig, type_id: &str) -> bool {
-    let Some(next_type) = next.variable_types.iter().find(|item| item.id == type_id) else {
-        return false;
-    };
-    let has_incompatible_subtype = next.variable_types.iter().any(|item| {
-        item.id != type_id
-            && variable_type_reference_contains(
-                &next.variable_types,
-                item.super_type.as_deref(),
-                type_id,
-            )
-            && !variable_type_data_type_allows_subtype(next_type, item)
-    });
-    if has_incompatible_subtype {
-        return false;
-    }
-    let has_incompatible_instance = next.points.iter().any(|point| {
-        variable_type_reference_contains(
-            &next.variable_types,
-            point.type_definition.as_deref(),
-            type_id,
-        ) && !variable_type_data_type_matches_point(next_type, point)
-    });
-    !has_incompatible_instance
+    next.variable_type_dependents_compatible(type_id)
 }
 
 /// 已有点位的数据类型变化仅支持可无损迁移的标量数值/枚举切换，且需满足显式类型定义约束；

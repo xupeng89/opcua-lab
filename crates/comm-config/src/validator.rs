@@ -1192,6 +1192,23 @@ pub fn validate_points(config: &PointsConfig) -> Result<()> {
             .map(|item| (item.id.as_str(), item.super_type.as_deref()))
             .collect::<Vec<_>>(),
     )?;
+    for variable_type in &config.variable_types {
+        let has_incompatible_subtype = config.variable_types.iter().any(|child| {
+            child.id != variable_type.id
+                && child.data_type.is_some()
+                && config.variable_type_reference_contains(
+                    child.super_type.as_deref(),
+                    &variable_type.id,
+                )
+                && !variable_type.accepts_subtype(child)
+        });
+        if has_incompatible_subtype {
+            bail!(
+                "{}: VariableType 的 data_type 与子类型不兼容",
+                variable_type.id
+            );
+        }
+    }
 
     validate_struct_types(config, &mut ids)?;
     validate_event_types(config, &mut ids)?;
@@ -1379,6 +1396,13 @@ pub fn validate_points(config: &PointsConfig) -> Result<()> {
             {
                 bail!(
                     "点位 {} 不能实例化抽象 VariableType {}",
+                    point.id,
+                    type_definition
+                );
+            }
+            if !config.point_type_definition_accepts(point) {
+                bail!(
+                    "点位 {} 的 data_type 与类型定义 {} 不兼容",
                     point.id,
                     type_definition
                 );
@@ -3777,6 +3801,41 @@ type_definition = "TemperatureType"
             "type_definition = \"i=2368\"",
         );
         validate_points(&parse(&node_id_text)).expect("NodeId 文本 type_definition 应通过");
+
+        // 字符串 NodeId 文本仍可指向配置内自定义 VariableType，并沿用同一数据类型约束。
+        let node_id_custom = TYPE_POINTS.replace(
+            "type_definition = \"TemperatureType\"",
+            "type_definition = \"ns=2;s=TemperatureType\"",
+        );
+        validate_points(&parse(&node_id_custom))
+            .expect("字符串 NodeId 指向配置内 VariableType 应通过");
+    }
+
+    #[test]
+    fn variable_type_and_point_data_type_constraints_validate() {
+        let incompatible_point = TYPE_POINTS.replace(
+            "data_type = \"double\"\ninitial_value = 25.0",
+            "data_type = \"int32\"\ninitial_value = 25",
+        );
+        let error = validate_points(&parse(&incompatible_point))
+            .expect_err("点位数据类型与显式 VariableType 约束不兼容应报错");
+        assert!(error.to_string().contains("类型定义"), "{error}");
+
+        let incompatible_point_node_id = incompatible_point.replace(
+            "type_definition = \"TemperatureType\"",
+            "type_definition = \"ns=2;s=TemperatureType\"",
+        );
+        let error = validate_points(&parse(&incompatible_point_node_id))
+            .expect_err("字符串 NodeId 指向自定义 VariableType 也应校验数据类型约束");
+        assert!(error.to_string().contains("类型定义"), "{error}");
+
+        let incompatible_hierarchy = TYPE_POINTS.replace(
+            "id = \"TemperatureType\"\ndisplay_name = \"温度类型\"\nsuper_type = \"i=63\"\ndata_type = \"double\"",
+            "id = \"BaseTempType\"\ndisplay_name = \"基础温度类型\"\nsuper_type = \"i=63\"\ndata_type = \"int32\"\n\n[[variable_types]]\nid = \"TemperatureType\"\ndisplay_name = \"温度类型\"\nsuper_type = \"BaseTempType\"\ndata_type = \"double\"",
+        );
+        let error = validate_points(&parse(&incompatible_hierarchy))
+            .expect_err("子类型数据类型超出父类型范围应报错");
+        assert!(error.to_string().contains("VariableType"), "{error}");
     }
 
     #[test]

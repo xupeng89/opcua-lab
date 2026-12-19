@@ -160,4 +160,4 @@ cargo clippy --workspace --all-targets -- -D warnings
 - TUI 事件面板已验证真实回调、入队与渲染；队列在 10000 条注入下保持 1024 上限并正确累计 dropped；真实网络压测见 §5 第 9 条（约 1024 条/秒，收到 97.5%）。
 - 自定义 EventType 支持沿配置内 `super_type` 链继承字段，也支持 NodeId 文本父类型；字段支持标量与一维 `Double[]` / `Int32[]`，不支持结构体字段；事件历史支持标准七字段 + 自定义字段（需调用 `read_event_history_with_fields` / `read_event_history_with_filter_and_fields` 显式声明字段名），历史 WhereClause 支持自定义数值/字符串/布尔字段比较、字符串 Like（`%`/`_`/`\` 转义/`[...]` 字符列表）、数值 Between、多值 InList、基于 ElementOperand 的 AND/OR/NOT，以及用 `NOT(Equals(...))` 表达布尔/数组非等值；仍未覆盖 Bitwise/Cast/IsNull 等其余操作符与文本字段 Between。
 - 启动与新建对象时 `EventNotifier` 只对配置中显式引用的事件源对象打开；增量热更新新增事件源时会在线打开，移除规则后属性保持为真（不产生事件，避免在已有事件订阅时修改该属性触发 open62541 断言）。
-- 自定义 EventType 自身支持增量热更新：DisplayName/Description、字段集合随配置在线增删，`super_type` 在 NodeId 与配置内父类型之间切换时更新 HasSubtype 父类型引用，`browse_name` 变化时按同 NodeId 重建类型节点并恢复子类型引用；同一批新增的父子类型自动拓扑注册；仅 `namespace` 变化需回退整代重建。
+- 自定义 EventType 自身支持增量热更新：DisplayName/Description、字段集合随配置在线增删，`super_type` 在 NodeId 与配置内父类型之间切换时更新 HasSubtype 父类型引用，`browse_name` 变化时按同 NodeId 重建类型节点并恢复子类型引用；同一批新增的父子类型自动拓扑注册；`namespace` 在已暴露命名空间之间变化时原位迁移类型节点与字段属性节点，切换到未暴露命名空间时增量删除、重新暴露时重新注册，均无需回退整代重建。
