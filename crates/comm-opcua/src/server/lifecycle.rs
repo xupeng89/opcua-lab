@@ -220,7 +220,8 @@ fn run_generation(
         }
 
         // 主线程轮询停止标志与文件指纹；points.toml 变化先尝试增量应用（会话与订阅
-        // 保持），不适用或失败才结束本代 Server 回退整代重建。其余变更直接重建。
+        // 保持），配置无效或类型约束不兼容时直接拒绝本次变更并继续当前代；仅在增量
+        // 应用过程出现预期外失败时才结束本代 Server 回退整代重建。其余变更直接重建。
         let mut current_points = context.points.clone();
         let mut baseline = baseline;
         let mut end = GenerationEnd::Shutdown;
@@ -255,10 +256,16 @@ fn run_generation(
                             );
                             continue;
                         }
-                        IncrementalOutcome::NotApplicable(reason) => {
-                            comm_core::log_out!(
-                                "[ConfigReload] 增量不适用，回退整代重建: {reason}"
+                        IncrementalOutcome::Rejected(reason) => {
+                            comm_core::log_err!(
+                                "[ConfigReload] 拒绝 points.toml 变更: {reason}；继续使用旧配置"
                             );
+                            baseline = Baseline::current(
+                                context.connections,
+                                context.points_path,
+                                context.server_path,
+                            );
+                            continue;
                         }
                         IncrementalOutcome::Failed(error) => {
                             comm_core::log_err!(

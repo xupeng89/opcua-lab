@@ -61,7 +61,7 @@ pub(crate) fn ensure_compatible_points(current: &PointsConfig, next: &PointsConf
         {
             if !point_data_type_change_supported(old.data_type, point.data_type) {
                 anyhow::bail!(
-                    "点位 {} 数据类型变化（{:?} -> {:?}）需要重启进程",
+                    "点位 {} 数据类型变化（{:?} -> {:?}）不受支持，变更被拒绝并继续使用旧配置",
                     point.id,
                     old.data_type,
                     point.data_type
@@ -69,7 +69,7 @@ pub(crate) fn ensure_compatible_points(current: &PointsConfig, next: &PointsConf
             }
             if !point_type_definition_data_type_matches(next, point) {
                 anyhow::bail!(
-                    "点位 {} 的数据类型变化与类型定义 {} 不兼容，需要重启进程",
+                    "点位 {} 的数据类型变化与类型定义 {} 不兼容，变更被拒绝并继续使用旧配置",
                     point.id,
                     point.type_definition.as_deref().unwrap_or_default()
                 );
@@ -90,7 +90,7 @@ pub(crate) fn ensure_compatible_points(current: &PointsConfig, next: &PointsConf
             && !variable_type_data_type_change_is_safe(next, &variable_type.id)
         {
             anyhow::bail!(
-                "VariableType {} 数据类型变化与点位实例或子类型不兼容，需要重启进程",
+                "VariableType {} 数据类型变化与点位实例或子类型不兼容，变更被拒绝并继续使用旧配置",
                 variable_type.id
             );
         }
@@ -433,7 +433,7 @@ pub(crate) fn convert_point_store_data_types(
         let converted = if old.data_type != point.data_type {
             if !point_data_type_change_supported(old.data_type, point.data_type) {
                 anyhow::bail!(
-                    "点位 {} 数据类型变化（{:?} -> {:?}）需要重启进程",
+                    "点位 {} 数据类型变化（{:?} -> {:?}）不受支持，变更被拒绝并继续使用旧配置",
                     point.id,
                     old.data_type,
                     point.data_type

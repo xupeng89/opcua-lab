@@ -1,5 +1,5 @@
 //! 运行时在线增删点位（增量热更新）的进程级回归：
-//! 会话与订阅保持、增删点位与元数据更新生效、不兼容变更回退整代重建。
+//! 会话与订阅保持、增删点位与元数据更新生效、不兼容变更被拒绝且不重启 Server。
 
 mod common;
 
@@ -1363,7 +1363,7 @@ members = [
 }
 
 /// VariableType 存在子类型时，父子类型的数据类型同步切换到兼容类型可在线重建并保持实例引用；
-/// 不兼容变更在回退校验阶段被拒绝并继续使用旧配置。
+/// 不兼容变更在线拒绝并继续使用旧配置，不重建 Server、不断开会话与订阅。
 #[tokio::test]
 async fn variable_type_data_type_change_with_compatible_subtype_hot_reloads_incrementally()
 -> Result<()> {
@@ -1547,15 +1547,11 @@ type_definition = "ChildTempType"
     .unwrap_or(false);
     assert!(notified, "父类型放宽后原订阅应继续收到 TypedTemp 更新");
 
-    // 父类型收窄到 Int32 而子类型仍为 Double 不兼容：拒绝变更并继续使用旧配置。
-    let _ = client.disconnect().await;
-    drop(subscription);
+    // 父类型收窄到 Int32 而子类型仍为 Double 不兼容：在线拒绝变更，保留旧配置与当前会话订阅。
     std::fs::write(&points_file, &incompatible)?;
     let rejected = wait_for_line(&mut logs, "[ConfigReload]", "拒绝 points.toml 变更").await?;
     assert!(rejected.contains("VariableType"), "{rejected}");
     assert!(server.try_wait()?.is_none(), "配置被拒绝后进程不应退出");
-
-    let client = wait_connectable(&endpoint).await?;
     assert_eq!(
         read_data_type(&client, &base_type).await?,
         ua::NodeId::ns0(open62541_sys::UA_NS0ID_BASEDATATYPE),
@@ -1567,7 +1563,29 @@ type_definition = "ChildTempType"
     );
     assert_eq!(read_typed_value(&client, &typed_temp).await?, "3.500");
 
+    write_typed_value(&client, &typed_temp, "4.5").await?;
+    let notified = timeout(Duration::from_secs(5), async {
+        while let Some(update) = sub_rx.recv().await {
+            if update.point_id == "TypedTemp"
+                && update
+                    .value
+                    .as_deref()
+                    .is_some_and(|value| value.starts_with("4.5"))
+            {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    assert!(
+        notified,
+        "被拒绝的配置变更不应重建 Server，原订阅应继续收到 TypedTemp 更新"
+    );
+
     let _ = client.disconnect().await;
+    drop(subscription);
     let _ = server.kill();
     let _ = server.wait();
     Ok(())

@@ -5,7 +5,7 @@
 //! 结构类型字段可增量更新（新版自定义 DataType 前置注册，迁移结构点位当前值、数据源与类型成员
 //! 实例值）；已暴露命名空间之间的对象/点位/自定义类型 namespace 变化会原位迁移 NodeId、引用、
 //! 数据类型与成员值，目标 URI 未暴露时按依赖关系级联隐藏相关节点，重新暴露时按新配置恢复并
-//! 保留 PointStore 当前值；无法安全增量应用的字段变化返回 `NotApplicable`，由调用方回退整代重建。
+//! 保留 PointStore 当前值；配置解析/校验失败或不兼容的类型约束变更返回 `Rejected`，保留旧配置且不中断会话。
 
 use crate::authorization::Authorization;
 use crate::data_source::WriteStats;
@@ -155,8 +155,8 @@ pub(crate) struct LiveServer {
 pub(crate) enum IncrementalOutcome {
     /// 应用成功，返回新的点位配置。
     Applied(Box<PointsConfig>),
-    /// 变更不适合增量应用，回退整代重建（原因写入日志）。
-    NotApplicable(String),
+    /// 配置无效或变更被拒绝：保留旧配置并继续当前 Server 代，不重建、不断开会话。
+    Rejected(String),
     /// 增量应用过程中失败，回退整代重建。
     Failed(anyhow::Error),
 }
@@ -752,7 +752,8 @@ fn object_depth(object: &ObjectConfig, points: &PointsConfig) -> usize {
 /// 尝试对运行中的 Server 做点位增量热更新（不重建 Server、不断开会话与订阅）。
 ///
 /// 读取并校验磁盘上的 `points.toml`，分类后把增删改应用到所有实例、按需迁移点位当前值表示、
-/// 换入新的历史存储并更新共享点位配置。返回 `NotApplicable`/`Failed` 时调用方应回退整代重建。
+/// 换入新的历史存储并更新共享点位配置。返回 `Rejected` 时保留旧配置继续运行，
+/// 返回 `Failed` 时调用方应回退整代重建。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn try_apply_points_reload(
     points_path: &Path,
@@ -769,17 +770,17 @@ pub(crate) fn try_apply_points_reload(
 ) -> IncrementalOutcome {
     let next = match load_points(points_path) {
         Ok(next) => next,
-        Err(error) => return IncrementalOutcome::NotApplicable(format!("{error:#}")),
+        Err(error) => return IncrementalOutcome::Rejected(format!("{error:#}")),
     };
     if let Err(error) = validate_points(&next) {
-        return IncrementalOutcome::NotApplicable(format!("{error:#}"));
+        return IncrementalOutcome::Rejected(format!("{error:#}"));
     }
     if let Err(error) = ensure_compatible_points(current_points, &next) {
-        return IncrementalOutcome::NotApplicable(format!("{error:#}"));
+        return IncrementalOutcome::Rejected(format!("{error:#}"));
     }
     let delta = match classify_points_delta(current_points, &next) {
         Ok(delta) => delta,
-        Err(error) => return IncrementalOutcome::NotApplicable(format!("{error:#}")),
+        Err(error) => return IncrementalOutcome::Rejected(format!("{error:#}")),
     };
 
     // 先完成所有可迁移点位的当前值表示转换（整批预检后再写入，失败自动回滚），
@@ -1021,7 +1022,7 @@ fn classify_custom_types(
                     && !variable_type_data_type_change_is_safe(next, &item.id)
                 {
                     bail!(
-                        "VariableType {} 仍被不兼容实例或子类型引用，数据类型变更需整代重建",
+                        "VariableType {} 仍被不兼容实例或子类型引用，数据类型变更被拒绝并继续使用旧配置",
                         item.id
                     );
                 }
@@ -1621,7 +1622,7 @@ fn ensure_compatible_point(
     if old.data_type != next.data_type {
         if !point_data_type_change_supported(old.data_type, next.data_type) {
             bail!(
-                "点位 {} 数据类型变化（{:?} -> {:?}）需要重启进程",
+                "点位 {} 数据类型变化（{:?} -> {:?}）不受支持，变更被拒绝并继续使用旧配置",
                 next.id,
                 old.data_type,
                 next.data_type
@@ -1629,7 +1630,7 @@ fn ensure_compatible_point(
         }
         if !point_type_definition_data_type_matches(points, next) {
             bail!(
-                "点位 {} 的数据类型变化与类型定义 {} 不兼容，需要重启进程",
+                "点位 {} 的数据类型变化与类型定义 {} 不兼容，变更被拒绝并继续使用旧配置",
                 next.id,
                 next.type_definition.as_deref().unwrap_or_default()
             );
