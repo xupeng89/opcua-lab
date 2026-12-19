@@ -1,8 +1,9 @@
 //! 点位注册表同步：热重载时校验兼容性，并把配置落到 `PointStore`。
 //!
-//! 数值标量（含枚举底层 Int32）与数值数组（DoubleArray/Int32Array）之间的数据类型切换可在线
-//! 迁移当前值；其余不支持的数据类型变化仍然拒绝。其余点位只刷新 metadata、保留当前值，避免
-//! 重载把业务状态冲掉。Methods 节点随整代 Server 重建，配置变更随点位重载一起生效。
+//! 标量（Boolean/Int32/Int64/Double/Enum/String，字符串按规范文本往返）与数值数组
+//! （DoubleArray/Int32Array）的数据类型切换可在线无损迁移当前值；其余不支持的数据类型变化
+//! 仍然拒绝。其余点位只刷新 metadata、保留当前值，避免重载把业务状态冲掉。Methods 节点随
+//! 整代 Server 重建，配置变更随点位重载一起生效。
 
 use anyhow::{Context, Result};
 use comm_config::{PointAccess, PointConfig, PointDataType, PointsConfig, VariableTypeConfig};
@@ -11,21 +12,31 @@ use open62541::ua;
 
 use super::values::{migrate_structure_value, point_initial_value, write_limits};
 
-/// 支持在线迁移当前值的数据类型范围：标量数值（Int32/Int64/Double）/枚举底层 Int32，
-/// 以及一维数值数组（DoubleArray/Int32Array）；要求切换前后 ValueRank 一致。
+/// 支持在线迁移当前值的数据类型范围：标量（Boolean/Int32/Int64/Double/Enum/String）与
+/// 一维数值数组（DoubleArray/Int32Array）；要求切换前后 ValueRank 一致。
 pub(crate) fn point_data_type_change_supported(old: PointDataType, next: PointDataType) -> bool {
-    let supported = |data_type| {
+    let scalar = |data_type| {
         matches!(
             data_type,
-            PointDataType::Int32
+            PointDataType::Boolean
+                | PointDataType::Int32
                 | PointDataType::Int64
                 | PointDataType::Double
                 | PointDataType::Enum
-                | PointDataType::DoubleArray
-                | PointDataType::Int32Array
+                | PointDataType::String
         )
     };
-    supported(old) && supported(next) && old.value_rank() == next.value_rank()
+    let array = |data_type| {
+        matches!(
+            data_type,
+            PointDataType::DoubleArray | PointDataType::Int32Array
+        )
+    };
+    match (old.value_rank(), next.value_rank()) {
+        (Some(-1), Some(-1)) => scalar(old) && scalar(next),
+        (Some(1), Some(1)) => array(old) && array(next),
+        _ => false,
+    }
 }
 
 /// 判断点位的数据类型是否满足 VariableType 的 DataType 约束。
@@ -233,14 +244,19 @@ fn convert_point_value(
     if old.value_rank() == Some(1) || next.value_rank() == Some(1) {
         return convert_array_value(old, next, value);
     }
+    if old == PointDataType::String || next == PointDataType::String {
+        return convert_string_value(old, next, value);
+    }
 
     enum Numeric {
+        Bool(bool),
         I32(i32),
         I64(i64),
         F64(f64),
     }
 
     let source = match (old, value) {
+        (PointDataType::Boolean, PointValue::Boolean(value)) => Numeric::Bool(*value),
         (PointDataType::Int32 | PointDataType::Enum, PointValue::Int32(value)) => {
             Numeric::I32(*value)
         }
@@ -250,7 +266,19 @@ fn convert_point_value(
     };
 
     match next {
+        PointDataType::Boolean => match source {
+            Numeric::Bool(value) => Ok(PointValue::Boolean(value)),
+            Numeric::I32(value) if value == 0 || value == 1 => Ok(PointValue::Boolean(value == 1)),
+            Numeric::I64(value) if value == 0 || value == 1 => Ok(PointValue::Boolean(value == 1)),
+            Numeric::F64(value) if value == 0.0 || value == 1.0 => {
+                Ok(PointValue::Boolean(value == 1.0))
+            }
+            Numeric::I32(value) => anyhow::bail!("Int32 当前值 {value} 无法无损转换为 Boolean"),
+            Numeric::I64(value) => anyhow::bail!("Int64 当前值 {value} 无法无损转换为 Boolean"),
+            Numeric::F64(value) => anyhow::bail!("Double 当前值 {value} 无法无损转换为 Boolean"),
+        },
         PointDataType::Int32 | PointDataType::Enum => match source {
+            Numeric::Bool(value) => Ok(PointValue::Int32(if value { 1 } else { 0 })),
             Numeric::I32(value) => Ok(PointValue::Int32(value)),
             Numeric::I64(value) => {
                 let converted = i32::try_from(value)
@@ -269,6 +297,7 @@ fn convert_point_value(
             }
         },
         PointDataType::Int64 => match source {
+            Numeric::Bool(value) => Ok(PointValue::Int64(if value { 1 } else { 0 })),
             Numeric::I32(value) => Ok(PointValue::Int64(i64::from(value))),
             Numeric::I64(value) => Ok(PointValue::Int64(value)),
             Numeric::F64(value) => {
@@ -284,12 +313,88 @@ fn convert_point_value(
             }
         },
         PointDataType::Double => match source {
+            Numeric::Bool(value) => Ok(PointValue::Double(if value { 1.0 } else { 0.0 })),
             Numeric::I32(value) => Ok(PointValue::Double(f64::from(value))),
             Numeric::I64(value) => Ok(PointValue::Double(value as f64)),
             Numeric::F64(value) => Ok(PointValue::Double(value)),
         },
         _ => anyhow::bail!("不支持的目标数据类型 {next:?}"),
     }
+}
+
+/// 在 String 与其他标量类型之间按规范文本无损转换：
+/// Boolean 使用 `"true"`/`"false"`；整数/枚举与 Double 使用对应类型 `to_string()` 的规范十进制文本，
+/// 反向解析后必须能还原为同一规范文本，带前导零、正号或多余小数位的输入会被拒绝。
+fn convert_string_value(
+    old: PointDataType,
+    next: PointDataType,
+    value: &PointValue,
+) -> Result<PointValue> {
+    if old == PointDataType::String {
+        let PointValue::String(text) = value else {
+            anyhow::bail!("旧数据类型 String 与当前值 {value:?} 不一致");
+        };
+        return match next {
+            PointDataType::Boolean => match text.as_str() {
+                "true" => Ok(PointValue::Boolean(true)),
+                "false" => Ok(PointValue::Boolean(false)),
+                _ => anyhow::bail!("String 当前值 {text:?} 无法无损转换为 Boolean"),
+            },
+            PointDataType::Int32 | PointDataType::Enum => {
+                let parsed = text
+                    .parse::<i32>()
+                    .map_err(|_| anyhow::anyhow!("String 当前值 {text:?} 无法解析为 Int32"))?;
+                if parsed.to_string() != *text {
+                    anyhow::bail!("String 当前值 {text:?} 不是规范的 Int32 文本");
+                }
+                Ok(PointValue::Int32(parsed))
+            }
+            PointDataType::Int64 => {
+                let parsed = text
+                    .parse::<i64>()
+                    .map_err(|_| anyhow::anyhow!("String 当前值 {text:?} 无法解析为 Int64"))?;
+                if parsed.to_string() != *text {
+                    anyhow::bail!("String 当前值 {text:?} 不是规范的 Int64 文本");
+                }
+                Ok(PointValue::Int64(parsed))
+            }
+            PointDataType::Double => {
+                let parsed = text
+                    .parse::<f64>()
+                    .map_err(|_| anyhow::anyhow!("String 当前值 {text:?} 无法解析为 Double"))?;
+                if !parsed.is_finite() || parsed.to_string() != *text {
+                    anyhow::bail!("String 当前值 {text:?} 不是有限且规范的 Double 文本");
+                }
+                Ok(PointValue::Double(parsed))
+            }
+            _ => anyhow::bail!("不支持从 String 转换到 {next:?}"),
+        };
+    }
+
+    debug_assert_eq!(next, PointDataType::String);
+    let text = match old {
+        PointDataType::Boolean => match value {
+            PointValue::Boolean(value) => value.to_string(),
+            _ => anyhow::bail!("旧数据类型 Boolean 与当前值 {value:?} 不一致"),
+        },
+        PointDataType::Int32 | PointDataType::Enum => match value {
+            PointValue::Int32(value) => value.to_string(),
+            _ => anyhow::bail!("旧数据类型 {old:?} 与当前值 {value:?} 不一致"),
+        },
+        PointDataType::Int64 => match value {
+            PointValue::Int64(value) => value.to_string(),
+            _ => anyhow::bail!("旧数据类型 Int64 与当前值 {value:?} 不一致"),
+        },
+        PointDataType::Double => match value {
+            PointValue::Double(value) if value.is_finite() => value.to_string(),
+            PointValue::Double(value) => {
+                anyhow::bail!("Double 当前值 {value} 非有限值，无法无损转换为 String")
+            }
+            _ => anyhow::bail!("旧数据类型 Double 与当前值 {value:?} 不一致"),
+        },
+        _ => anyhow::bail!("不支持从 {old:?} 转换到 String"),
+    };
+    Ok(PointValue::String(text))
 }
 
 /// 在 DoubleArray 与 Int32Array 之间逐元素无损转换；Int32→Double 精确可表示，
@@ -540,8 +645,8 @@ value = 0
     #[test]
     fn unsupported_point_type_changes_are_still_rejected() {
         let current = config("Reset", "int64");
-        let next = config("Reset", "string");
-        let err = ensure_compatible_points(&current, &next).expect_err("非标量数值切换必须拒绝");
+        let next = config("Reset", "double_array");
+        let err = ensure_compatible_points(&current, &next).expect_err("跨 ValueRank 切换必须拒绝");
         assert!(err.to_string().contains("数据类型变化"));
     }
 
@@ -635,7 +740,7 @@ value = 0
             )
             .is_err()
         );
-        assert!(!point_data_type_change_supported(
+        assert!(point_data_type_change_supported(
             PointDataType::Boolean,
             PointDataType::String
         ));
@@ -651,6 +756,135 @@ value = 0
             PointDataType::Int32Array,
             PointDataType::DoubleArray
         ));
+        assert!(point_data_type_change_supported(
+            PointDataType::Boolean,
+            PointDataType::Double
+        ));
+        assert!(point_data_type_change_supported(
+            PointDataType::String,
+            PointDataType::Int64
+        ));
+        assert!(!point_data_type_change_supported(
+            PointDataType::Boolean,
+            PointDataType::Int32Array
+        ));
+    }
+
+    #[test]
+    fn converts_boolean_and_canonical_strings_losslessly() {
+        let value = |old, next, value| convert_point_value(old, next, &value);
+        assert_eq!(
+            value(
+                PointDataType::Boolean,
+                PointDataType::Int32,
+                PointValue::Boolean(true)
+            )
+            .unwrap(),
+            PointValue::Int32(1)
+        );
+        assert_eq!(
+            value(
+                PointDataType::Double,
+                PointDataType::Boolean,
+                PointValue::Double(0.0)
+            )
+            .unwrap(),
+            PointValue::Boolean(false)
+        );
+        assert_eq!(
+            value(
+                PointDataType::Boolean,
+                PointDataType::String,
+                PointValue::Boolean(true)
+            )
+            .unwrap(),
+            PointValue::String("true".to_owned())
+        );
+        assert_eq!(
+            value(
+                PointDataType::String,
+                PointDataType::Boolean,
+                PointValue::String("false".to_owned())
+            )
+            .unwrap(),
+            PointValue::Boolean(false)
+        );
+        assert_eq!(
+            value(
+                PointDataType::String,
+                PointDataType::Int32,
+                PointValue::String("-42".to_owned())
+            )
+            .unwrap(),
+            PointValue::Int32(-42)
+        );
+        assert_eq!(
+            value(
+                PointDataType::Int64,
+                PointDataType::String,
+                PointValue::Int64(42)
+            )
+            .unwrap(),
+            PointValue::String("42".to_owned())
+        );
+        assert_eq!(
+            value(
+                PointDataType::Double,
+                PointDataType::String,
+                PointValue::Double(1.5)
+            )
+            .unwrap(),
+            PointValue::String("1.5".to_owned())
+        );
+        assert_eq!(
+            value(
+                PointDataType::String,
+                PointDataType::Double,
+                PointValue::String("1.5".to_owned())
+            )
+            .unwrap(),
+            PointValue::Double(1.5)
+        );
+        assert!(
+            value(
+                PointDataType::Int32,
+                PointDataType::Boolean,
+                PointValue::Int32(2)
+            )
+            .is_err()
+        );
+        assert!(
+            value(
+                PointDataType::String,
+                PointDataType::Int32,
+                PointValue::String("01".to_owned())
+            )
+            .is_err()
+        );
+        assert!(
+            value(
+                PointDataType::String,
+                PointDataType::Double,
+                PointValue::String("1.0".to_owned())
+            )
+            .is_err()
+        );
+        assert!(
+            value(
+                PointDataType::String,
+                PointDataType::Boolean,
+                PointValue::String("TRUE".to_owned())
+            )
+            .is_err()
+        );
+        assert!(
+            value(
+                PointDataType::Boolean,
+                PointDataType::String,
+                PointValue::Boolean(true)
+            )
+            .is_ok()
+        );
     }
 
     #[test]

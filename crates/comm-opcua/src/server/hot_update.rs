@@ -1846,7 +1846,7 @@ access = "read_only""#,
     fn rejects_incompatible_existing_point_changes() {
         let current = parse(BASE);
         let cases: Vec<(&str, String)> = vec![(
-            "unsupported data_type",
+            "cross value rank data_type",
             BASE.replace(
                 r#"browse_name = "Pressure"
 display_name = "Pressure"
@@ -1854,8 +1854,8 @@ data_type = "double"
 initial_value = 1.2"#,
                 r#"browse_name = "Pressure"
 display_name = "Pressure"
-data_type = "string"
-initial_value = "1""#,
+data_type = "double_array"
+initial_value = [1.0]"#,
             ),
         )];
         for (name, text) in cases {
@@ -1877,7 +1877,7 @@ data_type = "int32"
 initial_value = 1"#,
         ));
         let delta =
-            classify_points_delta(&current, &scalar_changed).expect("数值标量数据类型切换应可增量");
+            classify_points_delta(&current, &scalar_changed).expect("标量数据类型切换应可增量");
         assert_eq!(delta.updated.len(), 1);
         assert_eq!(delta.updated[0].id, "Pressure");
         assert_eq!(

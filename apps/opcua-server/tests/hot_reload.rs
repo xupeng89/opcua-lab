@@ -4034,6 +4034,154 @@ access = "read_write"
     Ok(())
 }
 
+/// 标量 Boolean/String 点位与其他标量之间按规范文本无损切换：迁移当前值、在线更新
+/// DataType 与数据源，保持原会话与点位节点不重建。
+#[tokio::test]
+async fn bool_and_string_point_data_type_changes_hot_reload_incrementally() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let initial = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "DTSP Process"
+
+[[points]]
+id = "Flag"
+parent = "Process"
+browse_name = "Flag"
+display_name = "开关"
+data_type = "boolean"
+initial_value = true
+access = "read_write"
+
+[[points]]
+id = "Label"
+parent = "Process"
+browse_name = "Label"
+display_name = "标签"
+data_type = "string"
+initial_value = "42"
+access = "read_write"
+
+[[points]]
+id = "Ratio"
+parent = "Process"
+browse_name = "Ratio"
+display_name = "比例"
+data_type = "double"
+initial_value = 1.5
+access = "read_write"
+
+[[points]]
+id = "TextNumber"
+parent = "Process"
+browse_name = "TextNumber"
+display_name = "文本数值"
+data_type = "string"
+initial_value = "1.5"
+access = "read_write"
+"#;
+    let updated = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "DTSP Process"
+
+[[points]]
+id = "Flag"
+parent = "Process"
+browse_name = "Flag"
+display_name = "开关"
+data_type = "int32"
+initial_value = 0
+access = "read_write"
+
+[[points]]
+id = "Label"
+parent = "Process"
+browse_name = "Label"
+display_name = "标签"
+data_type = "int64"
+initial_value = 0
+access = "read_write"
+
+[[points]]
+id = "Ratio"
+parent = "Process"
+browse_name = "Ratio"
+display_name = "比例"
+data_type = "string"
+initial_value = "0"
+access = "read_write"
+
+[[points]]
+id = "TextNumber"
+parent = "Process"
+browse_name = "TextNumber"
+display_name = "文本数值"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+"#;
+    let config = TempConfig::write(port, &common::server_toml(port), initial)?;
+    let points_file = config.dir().join("config").join("points.toml");
+    let (mut server, mut logs) = spawn_server_capture(config.dir())?;
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, "urn:dtsp:opcua:lab").await?;
+    let flag = ua::NodeId::string(ns, "Flag");
+    let label = ua::NodeId::string(ns, "Label");
+    let ratio = ua::NodeId::string(ns, "Ratio");
+    let text_number = ua::NodeId::string(ns, "TextNumber");
+
+    assert_eq!(read_typed_value(&client, &flag).await?, "true");
+    assert_eq!(read_typed_value(&client, &label).await?, "42");
+    assert_eq!(read_typed_value(&client, &ratio).await?, "1.500");
+    assert_eq!(read_typed_value(&client, &text_number).await?, "1.5");
+
+    std::fs::write(&points_file, updated)?;
+    let applied = wait_for_line(
+        &mut logs,
+        "[ConfigReload]",
+        "点位配置已增量应用（+0 -0 ~4）",
+    )
+    .await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+
+    assert_eq!(
+        read_data_type(&client, &flag).await?,
+        ua::NodeId::ns0(open62541_sys::UA_NS0ID_INT32)
+    );
+    assert_eq!(
+        read_data_type(&client, &label).await?,
+        ua::NodeId::ns0(open62541_sys::UA_NS0ID_INT64)
+    );
+    assert_eq!(
+        read_data_type(&client, &ratio).await?,
+        ua::NodeId::ns0(open62541_sys::UA_NS0ID_STRING)
+    );
+    assert_eq!(
+        read_data_type(&client, &text_number).await?,
+        ua::NodeId::ns0(open62541_sys::UA_NS0ID_DOUBLE)
+    );
+    assert_eq!(read_typed_value(&client, &flag).await?, "1");
+    assert_eq!(read_typed_value(&client, &label).await?, "42");
+    assert_eq!(read_typed_value(&client, &ratio).await?, "1.5");
+    assert_eq!(read_typed_value(&client, &text_number).await?, "1.500");
+
+    write_typed_value(&client, &flag, "0").await?;
+    assert_eq!(read_typed_value(&client, &flag).await?, "0");
+    write_typed_value(&client, &label, "7").await?;
+    assert_eq!(read_typed_value(&client, &label).await?, "7");
+    write_typed_value(&client, &ratio, "2.5").await?;
+    assert_eq!(read_typed_value(&client, &ratio).await?, "2.5");
+    write_typed_value(&client, &text_number, "2.5").await?;
+    assert_eq!(read_typed_value(&client, &text_number).await?, "2.500");
+
+    let _ = client.disconnect().await;
+    let _ = server.kill();
+    let _ = server.wait();
+    Ok(())
+}
+
 /// 结构类型字段重排与增删：增量前置新版自定义 UA_DataType，迁移结构点位当前值、数据源与
 /// 类型成员声明/实例成员值，已有订阅继续收到更新。
 #[tokio::test]
