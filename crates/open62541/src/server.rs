@@ -23,9 +23,10 @@ use open62541_sys::{
     UA_Server_deleteNode, UA_Server_deleteReference, UA_Server_getConfig,
     UA_NodeId_clear, UA_NodeId_copy, UA_Server_getNamespaceByIndex, UA_Server_getNamespaceByName,
     UA_Server_getNodeContext, UA_Server_getStatistics,
-    UA_Server_read, UA_Server_readObjectProperty, UA_Server_readValue, UA_Server_run_iterate,
+    UA_Server_read, UA_Server_readDataType, UA_Server_readObjectProperty, UA_Server_readValue, UA_Server_run_iterate,
     UA_Server_run_shutdown,
     UA_Server_setNodeContext, UA_Server_setVariableNode_callbackValueSource,
+    UA_Server_setVariableNode_internalValueSource,
     UA_Server_writeAccessLevel,
     UA_Server_writeDataType,
     UA_Server_writeDescription, UA_Server_writeDisplayName, UA_Server_writeEventNotifier,
@@ -54,20 +55,20 @@ impl Drop for RawServerLock {
 /// `UA_Node` 公共头部前三个字段的内存布局前缀（nodeId / nodeClass / browseName）。
 #[repr(C)]
 struct RawNodeHeadPrefix {
-    _node_id: open62541_sys::UA_NodeId,
+    node_id: open62541_sys::UA_NodeId,
     _node_class: open62541_sys::UA_NodeClass,
     browse_name: open62541_sys::UA_QualifiedName,
 }
 
-/// `UA_Nodestore` 函数表到 `replaceNode` 为止的内存布局前缀。
+/// `UA_Nodestore` 函数表到 `removeNode` 为止的内存布局前缀。
 ///
 /// `open62541-sys` 未包含 `plugin/nodestore.h`，这里按 C 头文件布局声明所需回调；
-/// 其余函数指针槽位用不透明指针占位，保证 `replaceNode` 偏移一致。
+/// 其余函数指针槽位用不透明指针占位，保证各回调偏移一致。
 #[repr(C)]
 struct RawNodestorePrefix {
     _free: *const c_void,
     _new_node: *const c_void,
-    _delete_node: *const c_void,
+    delete_node: unsafe extern "C" fn(*mut open62541_sys::UA_Nodestore, *mut c_void),
     _get_node: *const c_void,
     _get_node_from_ptr: *const c_void,
     _get_edit_node: *const c_void,
@@ -78,10 +79,18 @@ struct RawNodestorePrefix {
         *const open62541_sys::UA_NodeId,
         *mut *mut c_void,
     ) -> open62541_sys::UA_StatusCode,
-    _insert_node: *const c_void,
+    insert_node: unsafe extern "C" fn(
+        *mut open62541_sys::UA_Nodestore,
+        *mut c_void,
+        *mut open62541_sys::UA_NodeId,
+    ) -> open62541_sys::UA_StatusCode,
     replace_node: unsafe extern "C" fn(
         *mut open62541_sys::UA_Nodestore,
         *mut c_void,
+    ) -> open62541_sys::UA_StatusCode,
+    remove_node: unsafe extern "C" fn(
+        *mut open62541_sys::UA_Nodestore,
+        *const open62541_sys::UA_NodeId,
     ) -> open62541_sys::UA_StatusCode,
 }
 
@@ -794,6 +803,27 @@ impl CustomDataType {
         }
         variant
     }
+    /// Reads the raw `Int32` value of a scalar enum variant without requiring the caller to know
+    /// which registered enum `UA_DataType` pointer produced the variant.
+    #[must_use]
+    pub fn enum_i32_scalar(variant: &ua::Variant) -> Option<i32> {
+        // SAFETY: Only reads the variant header and the 4-byte scalar payload after validating
+        // that the variant is a scalar variable carrying an enumeration data type.
+        unsafe {
+            let raw = &*variant.as_ptr();
+            if raw.type_.is_null() || raw.arrayLength != 0 || raw.data.is_null() {
+                return None;
+            }
+            let data_type = &*raw.type_;
+            if data_type.typeKind()
+                != open62541_sys::UA_DataTypeKind::UA_DATATYPEKIND_ENUM.0
+                || data_type.memSize() != 4
+            {
+                return None;
+            }
+            Some(ptr::read(raw.data.cast::<open62541_sys::UA_Int32>()))
+        }
+    }
 }
 
 impl Server {
@@ -1090,6 +1120,100 @@ impl Server {
             let status = (table.replace_node)(nodestore, out_node);
             Error::verify_good(&ua::StatusCode::new(status))
         }
+    }
+
+    /// Moves a node to a new `NodeId` while preserving attributes, callbacks, node context and
+    /// value storage.
+    ///
+    /// References must be detached and restored by the caller around this operation: open62541
+    /// stores both sides of a reference explicitly. When `old_id` equals `new_id`, this updates the
+    /// BrowseName namespace in place instead of moving the node. When `browse_ns_rewrite` matches
+    /// the current BrowseName namespace, that namespace index is rewritten as part of the same
+    /// nodestore copy.
+    ///
+    /// # Safety of runtime state
+    ///
+    /// Runtime associations such as monitored items are not migrated. Unlike
+    /// [`Self::replace_node_browse_name`], moving changes the NodeId referenced by existing
+    /// monitored items, so callers must treat subscriptions targeting the moved node as invalidated.
+    ///
+    /// # Errors
+    ///
+    /// This fails when the old node does not exist, the target NodeId already exists, or the
+    /// nodestore rejects the copy/insert/remove operation.
+    pub fn relocate_node(
+        &self,
+        old_id: &ua::NodeId,
+        new_id: &ua::NodeId,
+        browse_ns_rewrite: Option<(u16, u16)>,
+    ) -> Result<()> {
+        let moving = old_id != new_id;
+        let mut out_node: *mut c_void = ptr::null_mut();
+        // SAFETY: 持有服务器锁期间访问 nodestore。副本由 insert/replace/deleteNode 三者之一接管；
+        // 迁移引用由调用方在本函数前后完成。
+        unsafe {
+            lockServer(self.as_mut_ptr());
+            let _guard = RawServerLock(self.as_mut_ptr());
+            let config = UA_Server_getConfig(self.as_mut_ptr());
+            let nodestore = (*config).nodestore;
+            let table = &*nodestore.cast::<RawNodestorePrefix>();
+
+            let status = (table.get_node_copy)(nodestore, old_id.as_ptr(), &raw mut out_node);
+            Error::verify_good(&ua::StatusCode::new(status))?;
+
+            let head = &mut *out_node.cast::<RawNodeHeadPrefix>();
+            let mut browse_changed = false;
+            if let Some((from_ns, to_ns)) = browse_ns_rewrite
+                && from_ns != to_ns
+                && head.browse_name.namespaceIndex == from_ns
+            {
+                head.browse_name.namespaceIndex = to_ns;
+                browse_changed = true;
+            }
+
+            if !moving {
+                if browse_changed {
+                    let status = (table.replace_node)(nodestore, out_node);
+                    Error::verify_good(&ua::StatusCode::new(status))?;
+                } else {
+                    (table.delete_node)(nodestore, out_node);
+                }
+                return Ok(());
+            }
+
+            let raw_new_id = new_id.clone().into_raw();
+            open62541_sys::UA_NodeId_clear(&raw mut head.node_id);
+            head.node_id = raw_new_id;
+
+            let status = (table.insert_node)(nodestore, out_node, ptr::null_mut());
+            Error::verify_good(&ua::StatusCode::new(status))?;
+
+            let status = (table.remove_node)(nodestore, old_id.as_ptr());
+            if let Err(error) = Error::verify_good(&ua::StatusCode::new(status)) {
+                let _ = (table.remove_node)(nodestore, new_id.as_ptr());
+                return Err(error);
+            }
+            Ok(())
+        }
+    }
+
+    /// Reads the `DataType` attribute of a variable node.
+    ///
+    /// # Errors
+    ///
+    /// This fails when the node does not exist or has no `DataType` attribute.
+    pub fn read_data_type(&self, node_id: &ua::NodeId) -> Result<ua::NodeId> {
+        let mut out = ua::NodeId::null();
+        let status_code = ua::StatusCode::new(unsafe {
+            UA_Server_readDataType(
+                // SAFETY: Cast to `mut` pointer, function is marked `UA_THREADSAFE`.
+                self.as_mut_ptr(),
+                DataType::to_raw_copy(node_id),
+                out.as_mut_ptr(),
+            )
+        });
+        Error::verify_good(&status_code)?;
+        Ok(out)
     }
 
     /// Writes node display name.
@@ -1664,6 +1788,29 @@ impl Server {
             }
             self.push_custom_data_type(data_type)
         }
+    }
+
+    /// Registers a custom DataType description and returns its live handle.
+    ///
+    /// Uses [`Self::add_data_type_from_description`] for a new type ID and
+    /// [`Self::add_data_type_version`] when a definition with the same type ID already exists
+    /// (for example after a namespace moved back to a previously used namespace index).
+    ///
+    /// # Errors
+    ///
+    /// This fails when the description is invalid or the type cannot be registered.
+    pub fn register_data_type_description(
+        &self,
+        type_id: &ua::NodeId,
+        description: &ua::ExtensionObject,
+    ) -> Result<CustomDataType> {
+        if self.find_custom_data_type(type_id).is_some() {
+            return self.add_data_type_version(description);
+        }
+        self.add_data_type_from_description(description)?;
+        self.find_custom_data_type(type_id).ok_or_else(|| {
+            Error::internal("custom DataType missing after registration")
+        })
     }
 
     /// Calls `UA_DataType_fromDescription` against the current custom type chain.
@@ -2438,6 +2585,30 @@ impl Server {
     /// # Errors
     ///
     /// This fails when the node does not exist or its value attribute cannot be written.
+    /// 直接替换变量节点的内部值，跳过与当前 DataType 属性的一致性校验。
+    ///
+    /// 仅用于数据类型迁移：先写入新自定义类型的 Variant，再通过 `write_data_type` 更新
+    /// DataType 属性；节点带回调数据源时不应调用此方法。
+    pub fn set_internal_value_unchecked(
+        &self,
+        node_id: &ua::NodeId,
+        value: &ua::Variant,
+    ) -> Result<()> {
+        let data_value = ua::DataValue::new(value.clone());
+        // SAFETY: `UA_DataValue` 透明包装原始类型，引用在调用期间有效；函数内部复制值。
+        let raw_value = unsafe { DataType::as_ref(&data_value) };
+        let status_code = ua::StatusCode::new(unsafe {
+            UA_Server_setVariableNode_internalValueSource(
+                // SAFETY: 函数标记为 UA_THREADSAFE，内部加锁。
+                self.as_mut_ptr(),
+                DataType::to_raw_copy(node_id),
+                raw_value,
+                ptr::null(),
+            )
+        });
+        Error::verify_good(&status_code)
+    }
+
     pub fn write_value(&self, node_id: &ua::NodeId, value: &ua::Variant) -> Result<()> {
         let status_code = ua::StatusCode::new(unsafe {
             UA_Server_writeValue(

@@ -851,3 +851,124 @@ async fn methods_support_array_points_and_arguments() -> Result<()> {
 
     Ok(())
 }
+
+/// 父对象与点位迁移 namespace 时，方法节点先按旧布局移除、随新父对象 NodeId 重新注册，
+/// 已有认证会话保持且方法可继续调用。
+#[tokio::test]
+async fn method_parent_namespace_change_re_registers_incrementally() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let initial = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+[[points]]
+id = "Counter"
+parent = "Process"
+browse_name = "Counter"
+display_name = "Counter"
+data_type = "int64"
+initial_value = 5
+access = "read_write"
+
+[[methods]]
+id = "ResetCounter"
+display_name = "Reset Counter"
+parent = "Process"
+role = "operator"
+target = "Counter"
+value = 0
+output_args = [{ name = "Current", type = "int64" }]
+idempotent = true
+"#;
+    let updated = initial
+        .replace(
+            "id = \"Process\"\n",
+            "id = \"Process\"\nnamespace = \"urn:dtsp:opcua:aux\"\n",
+        )
+        .replace(
+            "id = \"Counter\"\n",
+            "id = \"Counter\"\nnamespace = \"urn:dtsp:opcua:aux\"\n",
+        );
+    assert!(updated.contains(r#"namespace = "urn:dtsp:opcua:aux""#));
+    let (config, settings) =
+        prepare_secure_config(port, &[("operator", "secret", "operator")], initial)?;
+    let server_file = config.dir().join("config").join("server.toml");
+    let server_toml = std::fs::read_to_string(&server_file)?;
+    let multi_ns = server_toml.replace(
+        r#"namespace_uri = "urn:dtsp:opcua:lab""#,
+        r#"namespace_uris = ["urn:dtsp:opcua:lab", "urn:dtsp:opcua:aux"]"#,
+    );
+    assert!(multi_ns.contains("namespace_uris"));
+    std::fs::write(&server_file, multi_ns)?;
+    let points_file = config.dir().join("config").join("points.toml");
+    let (child, mut logs) = spawn_capture(config.dir())?;
+    let _server = TestServer {
+        child,
+        _config: config,
+    };
+
+    let client = wait_connectable(&endpoint, &settings[0]).await?;
+    let lab_ns = resolve_namespace(&client, "urn:dtsp:opcua:lab").await?;
+    let aux_ns = resolve_namespace(&client, "urn:dtsp:opcua:aux").await?;
+    let old_process = ua::NodeId::string(lab_ns, "Process");
+    let old_reset = ua::NodeId::string(lab_ns, "ResetCounter");
+    let old_counter = ua::NodeId::string(lab_ns, "Counter");
+    let outputs = call_method(&client, &old_process, &old_reset, &[], CALL_TIMEOUT).await?;
+    assert_eq!(
+        outputs[0]
+            .to_scalar::<ua::Int64>()
+            .map(|value| value.value()),
+        Some(0)
+    );
+    let _ = wait_audit(&mut logs, "method=ResetCounter").await?;
+
+    std::fs::write(&points_file, &updated)?;
+    let applied = timeout(Duration::from_secs(10), async {
+        while let Some(line) = logs.recv().await {
+            if line.contains("[ConfigReload]") && line.contains("点位配置已增量应用") {
+                return Some(line);
+            }
+        }
+        None
+    })
+    .await
+    .context("等待热重载日志超时")?
+    .context("日志通道提前关闭")?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+
+    let process = ua::NodeId::string(aux_ns, "Process");
+    let reset = ua::NodeId::string(aux_ns, "ResetCounter");
+    let counter = ua::NodeId::string(aux_ns, "Counter");
+    let arguments = read_method_arguments(&client, &reset).await?;
+    assert!(arguments.is_empty());
+    assert!(read_method_arguments(&client, &old_reset).await.is_err());
+    let outputs = call_method(&client, &process, &reset, &[], CALL_TIMEOUT).await?;
+    assert_eq!(
+        outputs[0]
+            .to_scalar::<ua::Int64>()
+            .map(|value| value.value()),
+        Some(0),
+        "迁移后的方法应绑定新命名空间父对象并正常调用"
+    );
+    let value = client.read_value(&counter).await?;
+    assert_eq!(
+        value
+            .value()
+            .and_then(|value| value.to_scalar::<ua::Int64>())
+            .map(|value| value.value()),
+        Some(0)
+    );
+    let outcome = client.read_value(&old_counter).await;
+    assert!(
+        outcome.is_err()
+            || outcome
+                .ok()
+                .and_then(|value| value.value().cloned())
+                .is_none(),
+        "旧命名空间点位应失效"
+    );
+    let _ = client.disconnect().await;
+    Ok(())
+}

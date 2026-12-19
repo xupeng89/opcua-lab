@@ -2757,8 +2757,11 @@ pub(crate) fn update_point_metadata(
     ) else {
         return Ok(());
     };
-    let before_registered = point_node_registered(layout, points_after, before);
     let after_registered = point_node_registered(layout, points_after, after);
+    // 命名空间迁移后 layout 中的父对象/类型已是新 NodeId；旧配置点位只要在新布局下可注册
+    // 且节点已随迁移存在，就视为迁移前已注册。
+    let before_registered = point_node_registered(layout, points_after, before)
+        || (before.namespace != after.namespace && after_registered);
     if !before_registered {
         if after_registered {
             anyhow::bail!(
@@ -3127,14 +3130,18 @@ fn refresh_structure_members_on_node(
                     member.browse_name
                 )
             })?;
-        server
-            .write_value(child_node_id, &new_variant)
-            .with_context(|| {
-                format!(
-                    "更新 {owner_label} 成员 {} 的结构值失败",
-                    member.browse_name
-                )
-            })?;
+        if server.write_value(child_node_id, &new_variant).is_err() {
+            // 自定义结构 NodeId 迁移后节点 DataType 属性仍指向旧节点，先直写内部值，
+            // 再由 refresh_custom_type_member_data_types 更新 DataType 属性。
+            server
+                .set_internal_value_unchecked(child_node_id, &new_variant)
+                .with_context(|| {
+                    format!(
+                        "更新 {owner_label} 成员 {} 的结构值失败",
+                        member.browse_name
+                    )
+                })?;
+        }
     }
     Ok(())
 }
@@ -4520,6 +4527,783 @@ fn add_instance_member(
             unit,
             member.engineering_unit_id.unwrap_or(0),
         )?;
+    }
+    Ok(())
+}
+
+/// 按当前端点的命名空间映射解析配置项实际生效的命名空间索引；未暴露时返回 `None`。
+pub(crate) fn resolve_layout_namespace(
+    layout: &NodeLayout,
+    namespace: Option<&str>,
+) -> Option<u16> {
+    resolve_node_namespace(
+        namespace,
+        &layout.primary,
+        &layout.namespace_uris,
+        &layout.ns_list,
+    )
+}
+
+/// 解析配置项在旧/新配置间实际生效的命名空间索引变化；未变化或未暴露时返回 `None`。
+pub(crate) fn namespace_transition(
+    old: Option<&str>,
+    new: Option<&str>,
+    layout: &NodeLayout,
+) -> Option<(u16, u16)> {
+    if old == new {
+        return None;
+    }
+    let old_ns = resolve_node_namespace(
+        old,
+        &layout.primary,
+        &layout.namespace_uris,
+        &layout.ns_list,
+    )?;
+    let new_ns = resolve_node_namespace(
+        new,
+        &layout.primary,
+        &layout.namespace_uris,
+        &layout.ns_list,
+    )?;
+    (old_ns != new_ns).then_some((old_ns, new_ns))
+}
+
+/// 命名空间增量迁移的附加结果，供后续成员值/DataType 属性刷新使用。
+pub(crate) struct NamespaceRelocation {
+    /// 发生命名空间迁移的枚举：id → 旧自定义 UA_DataType。
+    pub(crate) old_enum_types: HashMap<String, CustomDataType>,
+    /// 是否有枚举或结构类型的 DataType 节点发生 NodeId 迁移。
+    pub(crate) custom_type_nodes_moved: bool,
+}
+
+fn node_id_namespace(node_id: &ua::NodeId) -> Option<u16> {
+    if let Some((ns, _)) = node_id.as_string() {
+        return Some(ns);
+    }
+    if let Some((ns, _)) = node_id.as_numeric() {
+        return Some(ns);
+    }
+    if let Some((ns, _)) = node_id.as_guid() {
+        return Some(ns);
+    }
+    node_id.as_byte_string().map(|(ns, _)| ns)
+}
+
+fn remap_node_id(node_id: &ua::NodeId, old_ns: u16, new_ns: u16) -> Result<ua::NodeId> {
+    let Some(ns) = node_id_namespace(node_id) else {
+        anyhow::bail!("无法识别节点 NodeId 的 namespace: {node_id}");
+    };
+    if ns != old_ns {
+        return Ok(node_id.clone());
+    }
+    if let Some((_, text)) = node_id.as_string() {
+        let text = text
+            .as_str()
+            .with_context(|| format!("节点 {node_id} 的字符串标识无效"))?;
+        return Ok(ua::NodeId::string(new_ns, text));
+    }
+    if let Some((_, numeric)) = node_id.as_numeric() {
+        return Ok(ua::NodeId::numeric(new_ns, numeric));
+    }
+    anyhow::bail!("不支持迁移该标识类型的节点 NodeId: {node_id}");
+}
+
+fn replace_node_id(node_id: &ua::NodeId, old_id: &ua::NodeId, new_id: &ua::NodeId) -> ua::NodeId {
+    if node_id == old_id {
+        new_id.clone()
+    } else {
+        node_id.clone()
+    }
+}
+
+/// 迁移单个节点的 NodeId/BrowseName namespace，同时摘除并恢复全部双向引用，
+/// 让其他节点引用中缓存的目标 BrowseName 哈希同步刷新。
+fn relocate_node_preserving_refs(
+    server: &Server,
+    old_id: &ua::NodeId,
+    new_id: &ua::NodeId,
+    transition: (u16, u16),
+) -> Result<()> {
+    let raw_references = collect_all_node_references(server, old_id)?;
+    let mut detached = Vec::new();
+    let mut seen = HashSet::new();
+    for reference in raw_references {
+        let target = reference.node_id().node_id().clone();
+        if target == *old_id {
+            continue;
+        }
+        let reference_type = reference.reference_type_id().clone();
+        let (source, target) = if reference.is_forward() {
+            (old_id.clone(), target)
+        } else {
+            (target, old_id.clone())
+        };
+        if seen.insert((source.clone(), reference_type.clone(), target.clone())) {
+            detached.push(DetachedNodeRef {
+                source,
+                reference_type,
+                target,
+            });
+        }
+    }
+    for reference in &detached {
+        server
+            .delete_reference(
+                &reference.source,
+                &reference.reference_type,
+                &reference.target.clone().into(),
+                true,
+                false,
+            )
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "摘除待迁移节点 {old_id} 的引用失败 ({} -> {} via {}): {error}",
+                    reference.source, reference.target, reference.reference_type
+                )
+            })?;
+        // 双向引用按方向逐一摘除；部分 ns0 目标节点未保存反向引用时忽略缺失。
+        let _ = server.delete_reference(
+            &reference.target,
+            &reference.reference_type,
+            &reference.source.clone().into(),
+            false,
+            false,
+        );
+    }
+    server
+        .relocate_node(old_id, new_id, Some(transition))
+        .with_context(|| format!("迁移节点 {old_id} -> {new_id} 失败"))?;
+    for reference in &detached {
+        let source = replace_node_id(&reference.source, old_id, new_id);
+        let target = replace_node_id(&reference.target, old_id, new_id);
+        server
+            .add_reference(
+                &source,
+                &reference.reference_type,
+                &target.into(),
+                true,
+            )
+            .with_context(|| format!("恢复待迁移节点 {new_id} 的引用失败"))?;
+    }
+    Ok(())
+}
+
+/// 递归收集某个配置节点拥有的聚合子树（成员声明、实例成员、元数据属性等），
+/// 仅跟踪本命名空间节点与 open62541 自动生成 numeric ns0 成员节点。
+fn plan_owned_subtree(
+    server: &Server,
+    root: &ua::NodeId,
+    transition: (u16, u16),
+    planned: &mut HashMap<ua::NodeId, (ua::NodeId, (u16, u16))>,
+    order: &mut Vec<ua::NodeId>,
+) -> Result<()> {
+    let mut stack = vec![root.clone()];
+    while let Some(old_id) = stack.pop() {
+        let new_id = remap_node_id(&old_id, transition.0, transition.1)?;
+        if let Some((existing_new, existing_transition)) = planned.get(&old_id) {
+            anyhow::ensure!(
+                *existing_new == new_id && *existing_transition == transition,
+                "节点 {old_id} 的命名空间迁移冲突"
+            );
+            continue;
+        }
+        planned.insert(old_id.clone(), (new_id, transition));
+        order.push(old_id.clone());
+        let (references, _) = server
+            .browse(
+                4096,
+                &ua::BrowseDescription::default()
+                    .with_node_id(&old_id)
+                    .with_browse_direction(&ua::BrowseDirection::FORWARD)
+                    .with_reference_type_id(&ua::NodeId::ns0(UA_NS0ID_AGGREGATES))
+                    .with_include_subtypes(true),
+            )
+            .with_context(|| format!("浏览待迁移节点 {old_id} 的聚合子节点失败"))?;
+        for reference in references {
+            let child = reference.node_id().node_id().clone();
+            if child == old_id {
+                continue;
+            }
+            let Some(ns) = node_id_namespace(&child) else {
+                continue;
+            };
+            if ns == transition.0 || (ns == 0 && child.is_numeric()) {
+                stack.push(child);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn rebuild_variable_type_node(
+    server: &Server,
+    layout: &NodeLayout,
+    variable_type: &VariableTypeConfig,
+) -> Result<()> {
+    let Some((ns, node_id)) = layout.variable_types.get(&variable_type.id).cloned() else {
+        return Ok(());
+    };
+    let super_type = variable_type_super_node(
+        layout,
+        ns,
+        variable_type.super_type.as_deref(),
+        &variable_type.id,
+    )?;
+    let detached = detach_type_node_refs(server, &node_id)?;
+    delete_aggregate_children(server, &node_id);
+    server
+        .delete_node(&node_id)
+        .with_context(|| format!("重建 VariableType {} 前删除旧节点失败", variable_type.id))?;
+    add_variable_type_node(
+        server,
+        ns,
+        super_type,
+        variable_type,
+        &layout_member_resolver(layout),
+    )?;
+    restore_type_node_refs(server, &node_id, &detached)?;
+    Ok(())
+}
+
+/// 把本次重载中发生实际命名空间索引变化的节点迁移到新 namespace：
+/// 原位迁移 NodeId/BrowseName 并保留节点上下文与引用，更新布局索引与自定义 UA_DataType，
+/// 重建引用了被迁移自定义类型的 ObjectType/VariableType 声明，刷新被迁移点位的数据源与授权。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn relocate_namespaces(
+    server: &Server,
+    layout: &mut NodeLayout,
+    points_before: &PointsConfig,
+    points_after: &PointsConfig,
+    point_store: &PointStore,
+    write_stats: &Arc<WriteStats>,
+    write_back: Option<&comm_core::WriteBackQueue>,
+    history: &HistorySlot,
+    authorization: Option<&Authorization>,
+    old_struct_specs: &mut HashMap<String, StructureSpec>,
+) -> Result<NamespaceRelocation> {
+    let mut roots: Vec<(ua::NodeId, (u16, u16))> = Vec::new();
+    let mut moved_objects: Vec<(String, u16, ua::NodeId)> = Vec::new();
+    let mut moved_object_types: Vec<(String, u16, ua::NodeId)> = Vec::new();
+    let mut moved_variable_types: Vec<(String, u16, ua::NodeId)> = Vec::new();
+    let mut moved_event_types: Vec<(String, u16, ua::NodeId)> = Vec::new();
+    let mut moved_enums: Vec<(String, u16, ua::NodeId)> = Vec::new();
+    let mut moved_structs: Vec<(String, u16, ua::NodeId)> = Vec::new();
+    let mut relocated_points = HashSet::new();
+    let mut old_point_nodes: HashMap<String, ua::NodeId> = HashMap::new();
+    let mut old_enum_types: HashMap<String, CustomDataType> = HashMap::new();
+
+    // 先捕获旧结构规格：字段变化、结构自身迁移、或字段引用枚举迁移都会改变 UA_DataType 指针。
+    for item in &points_after.struct_types {
+        if let Some(before) = points_before
+            .struct_types
+            .iter()
+            .find(|old| old.id == item.id)
+            && before.fields != item.fields
+            && let Some((_, _, spec)) = layout.struct_types.get(&item.id)
+        {
+            old_struct_specs
+                .entry(item.id.clone())
+                .or_insert_with(|| spec.clone());
+        }
+    }
+
+    for object in &points_after.objects {
+        let Some(before) = points_before
+            .objects
+            .iter()
+            .find(|old| old.id == object.id)
+        else {
+            continue;
+        };
+        let Some(transition) =
+            namespace_transition(before.namespace.as_deref(), object.namespace.as_deref(), layout)
+        else {
+            continue;
+        };
+        let Some((old_ns, old_node)) = layout.objects.get(&object.id).cloned() else {
+            continue;
+        };
+        anyhow::ensure!(
+            old_ns == transition.0,
+            "对象 {} 布局命名空间与旧配置不一致",
+            object.id
+        );
+        moved_objects.push((
+            object.id.clone(),
+            transition.1,
+            ua::NodeId::string(transition.1, &object.id),
+        ));
+        roots.push((old_node, transition));
+    }
+
+    for point in &points_after.points {
+        let Some(before) = points_before
+            .points
+            .iter()
+            .find(|old| old.id == point.id)
+        else {
+            continue;
+        };
+        let Some(transition) =
+            namespace_transition(before.namespace.as_deref(), point.namespace.as_deref(), layout)
+        else {
+            continue;
+        };
+        if !point_node_registered(layout, points_before, before) {
+            continue;
+        }
+        let old_node = ua::NodeId::string(transition.0, &point.id);
+        relocated_points.insert(point.id.clone());
+        old_point_nodes.insert(point.id.clone(), old_node.clone());
+        roots.push((old_node, transition));
+    }
+
+    for item in &points_after.enums {
+        let Some(before) = points_before.enums.iter().find(|old| old.id == item.id) else {
+            continue;
+        };
+        let Some(transition) =
+            namespace_transition(before.namespace.as_deref(), item.namespace.as_deref(), layout)
+        else {
+            continue;
+        };
+        let Some((old_ns, old_node, old_custom)) = layout.enum_nodes.get(&item.id).cloned() else {
+            continue;
+        };
+        anyhow::ensure!(
+            old_ns == transition.0,
+            "枚举 {} 布局命名空间与旧配置不一致",
+            item.id
+        );
+        old_enum_types.insert(item.id.clone(), old_custom);
+        moved_enums.push((
+            item.id.clone(),
+            transition.1,
+            ua::NodeId::string(transition.1, &item.id),
+        ));
+        roots.push((old_node, transition));
+    }
+
+    for item in &points_after.struct_types {
+        let Some(before) = points_before
+            .struct_types
+            .iter()
+            .find(|old| old.id == item.id)
+        else {
+            continue;
+        };
+        let Some(transition) =
+            namespace_transition(before.namespace.as_deref(), item.namespace.as_deref(), layout)
+        else {
+            continue;
+        };
+        let Some((old_ns, old_node, old_spec)) = layout.struct_types.get(&item.id).cloned() else {
+            continue;
+        };
+        anyhow::ensure!(
+            old_ns == transition.0,
+            "结构类型 {} 布局命名空间与旧配置不一致",
+            item.id
+        );
+        old_struct_specs
+            .entry(item.id.clone())
+            .or_insert_with(|| old_spec.clone());
+        let encoding_old = ua::NodeId::string(
+            old_ns,
+            &format!("{}__Encoding_DefaultBinary", item.id),
+        );
+        moved_structs.push((
+            item.id.clone(),
+            transition.1,
+            ua::NodeId::string(transition.1, &item.id),
+        ));
+        roots.push((old_node, transition));
+        roots.push((encoding_old, transition));
+    }
+
+    for item in &points_after.object_types {
+        let Some(before) = points_before
+            .object_types
+            .iter()
+            .find(|old| old.id == item.id)
+        else {
+            continue;
+        };
+        let Some(transition) =
+            namespace_transition(before.namespace.as_deref(), item.namespace.as_deref(), layout)
+        else {
+            continue;
+        };
+        let Some((old_ns, old_node)) = layout.object_types.get(&item.id).cloned() else {
+            continue;
+        };
+        anyhow::ensure!(
+            old_ns == transition.0,
+            "ObjectType {} 布局命名空间与旧配置不一致",
+            item.id
+        );
+        moved_object_types.push((
+            item.id.clone(),
+            transition.1,
+            ua::NodeId::string(transition.1, &item.id),
+        ));
+        roots.push((old_node, transition));
+    }
+
+    for item in &points_after.variable_types {
+        let Some(before) = points_before
+            .variable_types
+            .iter()
+            .find(|old| old.id == item.id)
+        else {
+            continue;
+        };
+        let Some(transition) =
+            namespace_transition(before.namespace.as_deref(), item.namespace.as_deref(), layout)
+        else {
+            continue;
+        };
+        let Some((old_ns, old_node)) = layout.variable_types.get(&item.id).cloned() else {
+            continue;
+        };
+        anyhow::ensure!(
+            old_ns == transition.0,
+            "VariableType {} 布局命名空间与旧配置不一致",
+            item.id
+        );
+        moved_variable_types.push((
+            item.id.clone(),
+            transition.1,
+            ua::NodeId::string(transition.1, &item.id),
+        ));
+        roots.push((old_node, transition));
+    }
+
+    for item in &points_after.event_types {
+        let Some(before) = points_before
+            .event_types
+            .iter()
+            .find(|old| old.id == item.id)
+        else {
+            continue;
+        };
+        let Some(transition) =
+            namespace_transition(before.namespace.as_deref(), item.namespace.as_deref(), layout)
+        else {
+            continue;
+        };
+        let Some((old_ns, old_node)) = layout.event_types.get(&item.id).cloned() else {
+            continue;
+        };
+        anyhow::ensure!(
+            old_ns == transition.0,
+            "EventType {} 布局命名空间与旧配置不一致",
+            item.id
+        );
+        moved_event_types.push((
+            item.id.clone(),
+            transition.1,
+            ua::NodeId::string(transition.1, &item.id),
+        ));
+        roots.push((old_node, transition));
+    }
+
+    // 枚举迁移会影响结构字段引用的枚举 DataType NodeId；结构自身未迁移时也需前置新版。
+    let moved_enum_ids: HashSet<String> =
+        moved_enums.iter().map(|(id, _, _)| id.clone()).collect();
+    let moved_struct_ids: HashSet<String> =
+        moved_structs.iter().map(|(id, _, _)| id.clone()).collect();
+    let mut dependent_structs: Vec<(String, StructTypeConfig)> = Vec::new();
+    for item in &points_after.struct_types {
+        if moved_struct_ids.contains(&item.id) {
+            continue;
+        }
+        let Some(before) = points_before
+            .struct_types
+            .iter()
+            .find(|old| old.id == item.id)
+        else {
+            continue;
+        };
+        let references_moved_enum = before.fields.iter().any(|field| {
+            field.data_type == PointDataType::Enum
+                && field
+                    .enum_type
+                    .as_deref()
+                    .is_some_and(|id| moved_enum_ids.contains(id))
+        });
+        if !references_moved_enum {
+            continue;
+        }
+        let Some((_, _, old_spec)) = layout.struct_types.get(&item.id).cloned() else {
+            continue;
+        };
+        old_struct_specs
+            .entry(item.id.clone())
+            .or_insert(old_spec);
+        dependent_structs.push((item.id.clone(), before.clone()));
+    }
+
+    if !roots.is_empty() {
+        let mut planned: HashMap<ua::NodeId, (ua::NodeId, (u16, u16))> = HashMap::new();
+        let mut order = Vec::new();
+        for (root, transition) in &roots {
+            plan_owned_subtree(server, root, *transition, &mut planned, &mut order)?;
+        }
+        for old_id in order {
+            let (new_id, transition) = planned
+                .get(&old_id)
+                .cloned()
+                .with_context(|| format!("缺少节点 {old_id} 的迁移计划"))?;
+            relocate_node_preserving_refs(server, &old_id, &new_id, transition)?;
+        }
+    }
+
+    for (id, new_ns, new_node) in moved_objects {
+        layout.objects.insert(id, (new_ns, new_node));
+    }
+    for (id, new_ns, new_node) in moved_object_types {
+        layout.object_types.insert(id, (new_ns, new_node));
+    }
+    for (id, new_ns, new_node) in moved_variable_types {
+        layout.variable_types.insert(id, (new_ns, new_node));
+    }
+    for (id, new_ns, new_node) in moved_event_types {
+        layout.event_types.insert(id, (new_ns, new_node));
+    }
+
+    for (id, new_ns, new_node) in &moved_enums {
+        let after = points_after
+            .enums
+            .iter()
+            .find(|item| item.id == *id)
+            .with_context(|| format!("找不到枚举 {id} 的新配置"))?;
+        let description = enum_type_description(*new_ns, new_node, after)?;
+        let custom_type = server
+            .register_data_type_description(
+                new_node,
+                &ua::ExtensionObject::new(&description),
+            )
+            .with_context(|| format!("迁移枚举 {id} 的自定义类型失败"))?;
+        layout
+            .enum_nodes
+            .insert(id.clone(), (*new_ns, new_node.clone(), custom_type));
+        layout.enum_configs.insert(id.clone(), after.clone());
+    }
+
+    for (id, new_ns, new_node) in &moved_structs {
+        let after = points_after
+            .struct_types
+            .iter()
+            .find(|item| item.id == *id)
+            .with_context(|| format!("找不到结构类型 {id} 的新配置"))?;
+        let encoding = ua::NodeId::string(*new_ns, &format!("{id}__Encoding_DefaultBinary"));
+        let (description, names, kinds) = struct_type_description(
+            *new_ns,
+            id,
+            new_node,
+            &encoding,
+            after,
+            &layout.enum_nodes,
+        )?;
+        let custom_type = server
+            .register_data_type_description(
+                new_node,
+                &ua::ExtensionObject::new(&description),
+            )
+            .with_context(|| format!("迁移结构类型 {id} 的自定义类型失败"))?;
+        layout.struct_types.insert(
+            id.clone(),
+            (
+                *new_ns,
+                new_node.clone(),
+                StructureSpec {
+                    data_type: custom_type,
+                    names,
+                    kinds,
+                },
+            ),
+        );
+        layout.struct_configs.insert(id.clone(), after.clone());
+    }
+
+    for (id, before) in &dependent_structs {
+        let Some((ns, node_id, _)) = layout.struct_types.get(id).cloned() else {
+            continue;
+        };
+        let encoding = ua::NodeId::string(ns, &format!("{id}__Encoding_DefaultBinary"));
+        let (description, names, kinds) = struct_type_description(
+            ns,
+            id,
+            &node_id,
+            &encoding,
+            before,
+            &layout.enum_nodes,
+        )?;
+        let custom_type = server
+            .add_data_type_version(&ua::ExtensionObject::new(&description))
+            .with_context(|| format!("刷新结构类型 {id} 对迁移枚举的引用失败"))?;
+        let after = points_after
+            .struct_types
+            .iter()
+            .find(|item| item.id == *id);
+        layout.struct_types.insert(
+            id.clone(),
+            (
+                ns,
+                node_id,
+                StructureSpec {
+                    data_type: custom_type,
+                    names,
+                    kinds,
+                },
+            ),
+        );
+        if let Some(after) = after {
+            layout.struct_configs.insert(id.clone(), after.clone());
+        }
+    }
+
+    // ObjectType/VariableType 的成员声明与实例成员由后续刷新逻辑原位更新 DataType 与值；
+    // 仅 VariableType 根节点的 DataType 属性无法在线改写，需要保留引用重建节点本体。
+    for variable_type in &points_after.variable_types {
+        let root_custom_moved = match variable_type.data_type {
+            Some(PointDataType::Enum) => variable_type
+                .enum_type
+                .as_deref()
+                .is_some_and(|id| moved_enum_ids.contains(id)),
+            Some(PointDataType::Structure) => variable_type
+                .struct_type
+                .as_deref()
+                .is_some_and(|id| moved_struct_ids.contains(id)),
+            _ => false,
+        };
+        if root_custom_moved {
+            rebuild_variable_type_node(server, layout, variable_type)?;
+        }
+    }
+
+    for point in &points_after.points {
+        if !relocated_points.contains(&point.id) {
+            continue;
+        }
+        if !point_node_registered(layout, points_after, point) {
+            continue;
+        }
+        let Some(ns) = resolve_node_namespace(
+            point.namespace.as_deref(),
+            &layout.primary,
+            &layout.namespace_uris,
+            &layout.ns_list,
+        ) else {
+            continue;
+        };
+        update_point_data_type_reference(
+            server,
+            layout,
+            point,
+            ns,
+            point_store,
+            write_stats,
+            write_back,
+            history,
+        )
+        .with_context(|| format!("刷新迁移点位 {} 的数据源失败", point.id))?;
+        if let Some(authorization) = authorization {
+            if let Some(old_node) = old_point_nodes.get(&point.id) {
+                authorization.unregister_point(old_node);
+            }
+            authorization.register_point(ua::NodeId::string(ns, &point.id), point);
+        }
+    }
+
+    Ok(NamespaceRelocation {
+        old_enum_types,
+        custom_type_nodes_moved: !moved_enum_ids.is_empty() || !moved_struct_ids.is_empty(),
+    })
+}
+
+/// 命名空间迁移后刷新类型声明与实例成员节点的 DataType 属性；枚举成员值先从旧自定义枚举类型
+/// 重新编码为新类型，结构成员值由 `refresh_structure_member_values` 提前完成迁移。
+pub(crate) fn refresh_custom_type_member_data_types(
+    server: &Server,
+    layout: &NodeLayout,
+    points_after: &PointsConfig,
+    old_enum_types: &HashMap<String, CustomDataType>,
+) -> Result<()> {
+    let resolver = layout_member_resolver(layout);
+    let refreshed = |server: &Server,
+                         owner_node_id: &ua::NodeId,
+                         ns: u16,
+                         members: &[comm_config::TypeMemberConfig]|
+     -> Result<()> {
+        let children = aggregate_children_by_name(server, owner_node_id)?;
+        for member in members {
+            if !matches!(
+                member.data_type,
+                PointDataType::Enum | PointDataType::Structure
+            ) {
+                continue;
+            }
+            let Some(child) = children.get(&member.browse_name) else {
+                continue;
+            };
+            let expected = resolver.data_type(ns, member)?;
+            if server.read_data_type(child)? == expected {
+                continue;
+            }
+            if member.data_type == PointDataType::Enum
+                && let Some(enum_id) = member.enum_type.as_deref()
+                && old_enum_types.contains_key(enum_id)
+                && let Some((_, _, new_enum)) = layout.enum_nodes.get(enum_id)
+                && let Ok(variant) = server.read_value(child)
+                && let Some(raw) = CustomDataType::enum_i32_scalar(&variant)
+            {
+                server
+                    .set_internal_value_unchecked(child, &new_enum.int32_variant(raw))
+                    .with_context(|| format!("重编码成员 {} 的枚举值失败", member.browse_name))?;
+            }
+            server
+                .write_data_type(child, &expected)
+                .with_context(|| format!("刷新成员 {} 的 DataType 失败", member.browse_name))?;
+        }
+        Ok(())
+    };
+
+    for object_type in &points_after.object_types {
+        if let Some((ns, node_id)) = layout.object_types.get(&object_type.id) {
+            refreshed(server, node_id, *ns, &object_type.members)?;
+        }
+    }
+    for variable_type in &points_after.variable_types {
+        if let Some((ns, node_id)) = layout.variable_types.get(&variable_type.id) {
+            refreshed(server, node_id, *ns, &variable_type.members)?;
+        }
+    }
+    for object in &points_after.objects {
+        if let Some((ns, node_id)) = layout.objects.get(&object.id) {
+            let members = collect_object_type_members(points_after, object.type_definition.as_deref());
+            refreshed(server, node_id, *ns, &members)?;
+        }
+    }
+    for point in &points_after.points {
+        if !point_node_registered(layout, points_after, point) {
+            continue;
+        }
+        let Some(ns) = resolve_node_namespace(
+            point.namespace.as_deref(),
+            &layout.primary,
+            &layout.namespace_uris,
+            &layout.ns_list,
+        ) else {
+            continue;
+        };
+        let members = collect_variable_type_members(points_after, point.type_definition.as_deref());
+        if members.is_empty() {
+            continue;
+        }
+        let node_id = ua::NodeId::string(ns, &point.id);
+        refreshed(server, &node_id, ns, &members)?;
     }
     Ok(())
 }

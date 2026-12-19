@@ -4265,6 +4265,337 @@ access = "read_write"
     Ok(())
 }
 
+/// 对象/自定义类型/类型定义/点位整体迁移 namespace：同一会话内增量迁移 NodeId、引用、
+/// 自定义 UA_DataType 与成员值，无关节点的订阅保持，被迁移节点旧 NodeId 失效。
+#[tokio::test]
+async fn namespace_change_migrates_custom_types_and_members_incrementally() -> Result<()> {
+    tokio::task::LocalSet::new()
+        .run_until(Box::pin(
+            namespace_change_migrates_custom_types_and_members_incrementally_inner(),
+        ))
+        .await
+}
+
+async fn namespace_change_migrates_custom_types_and_members_incrementally_inner() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let initial = r#"[[objects]]
+id = "Anchor"
+browse_name = "Anchor"
+display_name = "Anchor"
+
+[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+[[enums]]
+id = "RunMode"
+display_name = "运行模式"
+variants = [ { name = "Idle", value = 0 }, { name = "Run", value = 1 } ]
+
+[[struct_types]]
+id = "RunInfo"
+display_name = "运行信息"
+fields = [
+  { name = "Kp", data_type = "double" },
+  { name = "Mode", data_type = "enum", enum_type = "RunMode" },
+]
+
+[[object_types]]
+id = "DeviceType"
+display_name = "设备类型"
+members = [
+  { browse_name = "Info", display_name = "信息", data_type = "structure", struct_type = "RunInfo", initial_value = { Kp = 1.0, Mode = "Run" }, access = "read_write" },
+  { browse_name = "Mode", display_name = "模式", data_type = "enum", enum_type = "RunMode", initial_value = "Run", access = "read_write" },
+]
+
+[[variable_types]]
+id = "MonitorType"
+display_name = "监视类型"
+data_type = "double"
+members = [
+  { browse_name = "Sample", display_name = "样本", data_type = "structure", struct_type = "RunInfo", initial_value = { Kp = 1.0, Mode = "Run" }, access = "read_write" },
+]
+
+[[variable_types]]
+id = "ModeValueType"
+display_name = "模式值类型"
+data_type = "enum"
+enum_type = "RunMode"
+
+[[event_types]]
+id = "AlarmType"
+display_name = "报警类型"
+fields = [
+  { name = "Message", data_type = "string" },
+]
+
+[[objects]]
+id = "Device"
+parent = "Process"
+browse_name = "Device"
+display_name = "设备"
+type_definition = "DeviceType"
+
+[[points]]
+id = "StablePoint"
+parent = "Anchor"
+browse_name = "StablePoint"
+display_name = "稳定点位"
+data_type = "double"
+initial_value = 1.0
+access = "read_write"
+
+[[points]]
+id = "Counter"
+parent = "Process"
+browse_name = "Counter"
+display_name = "计数"
+data_type = "int64"
+initial_value = 5
+access = "read_write"
+
+[[points]]
+id = "RunInfoPoint"
+parent = "Process"
+browse_name = "RunInfoPoint"
+display_name = "运行信息点"
+data_type = "structure"
+struct_type = "RunInfo"
+initial_value = { Kp = 2.0, Mode = "Run" }
+access = "read_write"
+
+[[points]]
+id = "ModePoint"
+parent = "Process"
+browse_name = "ModePoint"
+display_name = "模式点位"
+data_type = "enum"
+enum_type = "RunMode"
+initial_value = "Run"
+access = "read_write"
+
+[[points]]
+id = "ModeValue"
+parent = "Process"
+browse_name = "ModeValue"
+display_name = "模式值"
+data_type = "enum"
+enum_type = "RunMode"
+type_definition = "ModeValueType"
+initial_value = "Run"
+access = "read_write"
+
+[[points]]
+id = "Monitored"
+parent = "Process"
+browse_name = "Monitored"
+display_name = "监视点位"
+data_type = "double"
+initial_value = 0.0
+type_definition = "MonitorType"
+access = "read_write"
+"#;
+    let moved_ids = [
+        "Process",
+        "Device",
+        "RunMode",
+        "RunInfo",
+        "DeviceType",
+        "MonitorType",
+        "ModeValueType",
+        "AlarmType",
+        "Counter",
+        "RunInfoPoint",
+        "ModePoint",
+        "ModeValue",
+        "Monitored",
+    ];
+    let mut updated = initial.to_owned();
+    for id in moved_ids {
+        let needle = format!("id = \"{id}\"\n");
+        let replacement = format!("id = \"{id}\"\nnamespace = \"urn:dtsp:opcua:aux\"\n");
+        assert!(updated.contains(&needle), "测试配置缺少 {id}");
+        updated = updated.replacen(&needle, &replacement, 1);
+    }
+    let config = TempConfig::write(
+        port,
+        &common::server_toml_with_namespaces(port, &["urn:dtsp:opcua:lab", "urn:dtsp:opcua:aux"]),
+        initial,
+    )?;
+    let points_file = config.dir().join("config").join("points.toml");
+    let (mut server, mut logs) = spawn_server_capture(config.dir())?;
+
+    let client = wait_connectable(&endpoint).await?;
+    let lab_ns = resolve_namespace(&client, "urn:dtsp:opcua:lab").await?;
+    let aux_ns = resolve_namespace(&client, "urn:dtsp:opcua:aux").await?;
+    let old_process = ua::NodeId::string(lab_ns, "Process");
+    let old_device = ua::NodeId::string(lab_ns, "Device");
+    let old_run_mode = ua::NodeId::string(lab_ns, "RunMode");
+    let old_run_info = ua::NodeId::string(lab_ns, "RunInfo");
+    let old_device_type = ua::NodeId::string(lab_ns, "DeviceType");
+    let old_monitor_type = ua::NodeId::string(lab_ns, "MonitorType");
+    let old_alarm_type = ua::NodeId::string(lab_ns, "AlarmType");
+    let old_run_info_point = ua::NodeId::string(lab_ns, "RunInfoPoint");
+    let old_mode_point = ua::NodeId::string(lab_ns, "ModePoint");
+    let stable_point = ua::NodeId::string(lab_ns, "StablePoint");
+
+    let device_info = aggregate_child(&client, &old_device, "Info").await?;
+    let device_mode = aggregate_child(&client, &old_device, "Mode").await?;
+    let device_type_info = aggregate_child(&client, &old_device_type, "Info").await?;
+    let monitor_type_sample = aggregate_child(&client, &old_monitor_type, "Sample").await?;
+    let monitored_sample = aggregate_child(&client, &ua::NodeId::string(lab_ns, "Monitored"), "Sample").await?;
+
+    write_typed_value(&client, &old_run_info_point, r#"{"Kp":5.5,"Mode":"Run"}"#).await?;
+    write_typed_value(&client, &device_info, r#"{"Kp":7.25,"Mode":"Run"}"#).await?;
+    write_typed_value(&client, &device_type_info, r#"{"Kp":3.0,"Mode":"Run"}"#).await?;
+    write_typed_value(&client, &monitor_type_sample, r#"{"Kp":4.0,"Mode":"Run"}"#).await?;
+    write_typed_value(&client, &monitored_sample, r#"{"Kp":6.0,"Mode":"Run"}"#).await?;
+    write_typed_value(&client, &old_mode_point, "Idle").await?;
+    write_typed_value(&client, &device_mode, "Idle").await?;
+
+    let (sub_tx, mut sub_rx) = mpsc::unbounded_channel();
+    let subscription = SubscriptionSession::start(
+        &client,
+        &[("StablePoint".to_owned(), stable_point.clone())],
+        sub_tx,
+        SubscriptionOptions::default(),
+    )
+    .await?;
+
+    std::fs::write(&points_file, &updated)?;
+    let applied = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+
+    let process = ua::NodeId::string(aux_ns, "Process");
+    let device = ua::NodeId::string(aux_ns, "Device");
+    let run_mode = ua::NodeId::string(aux_ns, "RunMode");
+    let run_info = ua::NodeId::string(aux_ns, "RunInfo");
+    let device_type = ua::NodeId::string(aux_ns, "DeviceType");
+    let monitor_type = ua::NodeId::string(aux_ns, "MonitorType");
+    let mode_value_type = ua::NodeId::string(aux_ns, "ModeValueType");
+    let alarm_type = ua::NodeId::string(aux_ns, "AlarmType");
+    let run_info_point = ua::NodeId::string(aux_ns, "RunInfoPoint");
+    let mode_point = ua::NodeId::string(aux_ns, "ModePoint");
+    let mode_value = ua::NodeId::string(aux_ns, "ModeValue");
+    let monitored = ua::NodeId::string(aux_ns, "Monitored");
+
+    // 旧命名空间节点全部失效，新命名空间节点与类型定义可浏览/读取。
+    for old in [
+        &old_process,
+        &old_device,
+        &old_run_mode,
+        &old_run_info,
+        &old_device_type,
+        &old_monitor_type,
+        &old_alarm_type,
+        &old_run_info_point,
+        &old_mode_point,
+    ] {
+        assert_eq!(
+            read_browse_name_text(&client, old).await?,
+            None,
+            "旧节点 {old:?} 应已迁移"
+        );
+    }
+    for moved in [
+        &run_mode,
+        &run_info,
+        &device_type,
+        &monitor_type,
+        &mode_value_type,
+        &alarm_type,
+        &process,
+    ] {
+        assert!(read_browse_name_text(&client, moved).await?.is_some());
+    }
+    let alarm_message = aggregate_child(&client, &alarm_type, "Message").await?;
+    assert_eq!(
+        read_browse_name_text(&client, &alarm_message).await?.as_deref(),
+        Some("Message"),
+        "事件类型字段节点应随类型迁移"
+    );
+    let enum_values = read_enum_values(&client, &run_mode)
+        .await?
+        .context("迁移后的枚举类型应仍带 EnumValues")?;
+    assert_eq!(
+        enum_values
+            .iter()
+            .map(|entry| (entry.value, entry.label.as_str()))
+            .collect::<Vec<_>>(),
+        vec![(0, "Idle"), (1, "Run")]
+    );
+    assert_eq!(
+        read_data_type(&client, &mode_point).await?,
+        run_mode,
+        "枚举点位 DataType 应指向迁移后的枚举节点"
+    );
+    assert_eq!(read_typed_value(&client, &mode_point).await?, "0");
+    write_typed_value(&client, &mode_point, "Run").await?;
+    assert_eq!(read_typed_value(&client, &mode_point).await?, "1");
+    assert_eq!(
+        read_data_type(&client, &mode_value).await?,
+        run_mode,
+        "根类型引用枚举的 VariableType 重建后 DataType 应保持"
+    );
+    assert_eq!(
+        read_data_type(&client, &run_info_point).await?,
+        run_info,
+        "结构点位 DataType 应指向迁移后的结构节点"
+    );
+    let (schema, text) = read_struct_schema_value(&client, &run_info_point).await?;
+    assert_eq!(schema.fields.len(), 2);
+    assert!(text.contains("\"Kp\":5.5"), "{text}");
+    assert!(text.contains("\"Mode\":1"), "{text}");
+
+    let current_device_info = aggregate_child(&client, &device, "Info").await?;
+    let current_device_mode = aggregate_child(&client, &device, "Mode").await?;
+    let current_device_type_info = aggregate_child(&client, &device_type, "Info").await?;
+    let current_monitor_type_sample = aggregate_child(&client, &monitor_type, "Sample").await?;
+    let current_monitored_sample = aggregate_child(&client, &monitored, "Sample").await?;
+    assert_eq!(read_data_type(&client, &current_device_mode).await?, run_mode);
+    assert_eq!(read_typed_value(&client, &current_device_mode).await?, "0");
+    for (node, owner, kp) in [
+        (&current_device_info, "Device.Info", "7.25"),
+        (&current_device_type_info, "DeviceType.Info", "3.0"),
+        (&current_monitor_type_sample, "MonitorType.Sample", "4.0"),
+        (&current_monitored_sample, "Monitored.Sample", "6.0"),
+    ] {
+        assert_eq!(read_data_type(&client, node).await?, run_info, "{owner}");
+        let (_, text) = read_struct_schema_value(&client, node).await?;
+        assert!(text.contains(&format!("\"Kp\":{kp}")), "{owner}: {text}");
+        assert!(text.contains("\"Mode\":1"), "{owner}: {text}");
+    }
+
+    // 无关点位订阅保持，会话仍可正常写入并接收通知。
+    while sub_rx.try_recv().is_ok() {}
+    write_typed_value(&client, &stable_point, "2.0").await?;
+    assert_eq!(read_typed_value(&client, &stable_point).await?, "2.000");
+    let notified = timeout(Duration::from_secs(5), async {
+        while let Some(update) = sub_rx.recv().await {
+            if update.point_id == "StablePoint"
+                && update
+                    .value
+                    .as_deref()
+                    .is_some_and(|value| value.starts_with('2'))
+            {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    assert!(notified, "无关点位订阅应在命名空间迁移后保持生效");
+
+    drop(subscription);
+    let _ = client.disconnect().await;
+    let _ = server.kill();
+    let _ = server.wait();
+    Ok(())
+}
+
 async fn aggregate_child(
     client: &open62541::AsyncClient,
     parent_node_id: &ua::NodeId,
@@ -4339,14 +4670,14 @@ initial_value = 25"#,
         )
         .replace(
             "id = \"Shape\"",
-            "id = \"Shape\"\nnamespace = \"urn:dtsp:opcua:aux\"",
+            "id = \"Shape\"\nnamespace = \"urn:dtsp:opcua:unexposed\"",
         );
     assert!(
         updated.contains(r#"data_type = "int32""#),
         "测试配置替换失败"
     );
     assert!(
-        updated.contains(r#"namespace = "urn:dtsp:opcua:aux""#),
+        updated.contains(r#"namespace = "urn:dtsp:opcua:unexposed""#),
         "测试配置替换失败"
     );
     let config = TempConfig::write(
@@ -4367,7 +4698,7 @@ initial_value = 25"#,
     std::fs::write(&points_file, &updated)?;
     let fallback = wait_for_line(&mut logs, "[ConfigReload]", "增量不适用，回退整代重建").await?;
     assert!(
-        fallback.contains("结构类型 Shape 的 namespace 变更"),
+        fallback.contains("Shape") && fallback.contains("namespace 暴露状态变化"),
         "{fallback}"
     );
     let restarted = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已重载").await?;
@@ -4398,7 +4729,7 @@ initial_value = 25"#,
 }
 
 #[tokio::test]
-async fn object_namespace_change_falls_back_to_full_rebuild() -> Result<()> {
+async fn object_namespace_change_hot_reloads_incrementally() -> Result<()> {
     let port = free_port()?;
     let endpoint = format!("opc.tcp://127.0.0.1:{port}");
     let initial = r#"[[objects]]
@@ -4438,30 +4769,38 @@ access = "read_write"
 
     let client = wait_connectable(&endpoint).await?;
     let ns = resolve_namespace(&client, "urn:dtsp:opcua:lab").await?;
+    let aux_ns = resolve_namespace(&client, "urn:dtsp:opcua:aux").await?;
     let valve = ua::NodeId::string(ns, "Valve");
+    let object_id = ua::NodeId::string(ns, "Process");
     assert_eq!(read_typed_value(&client, &valve).await?, "50.000");
-    let _ = client.disconnect().await;
+    write_typed_value(&client, &valve, "51.0").await?;
 
-    // 对象 namespace 变化仍回退整代重建。
+    // 对象与点位一起迁移 namespace：保持会话增量应用，旧节点失效，新节点可读写并保留当前值。
     std::fs::write(&points_file, &updated)?;
 
-    let fallback = wait_for_line(&mut logs, "[ConfigReload]", "增量不适用，回退整代重建").await?;
-    assert!(
-        fallback.contains("对象 Process 的 namespace 变更"),
-        "{fallback}"
-    );
-    let restarted = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已重载").await?;
-    assert!(restarted.contains("Server 已重启"), "{restarted}");
-
-    let client = wait_connectable(&endpoint).await?;
-    let aux_ns = resolve_namespace(&client, "urn:dtsp:opcua:aux").await?;
+    let applied = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
+    assert!(applied.contains("对象 +0 -0 ~1"), "{applied}");
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
     let moved_valve = ua::NodeId::string(aux_ns, "Valve");
-    assert_eq!(read_typed_value(&client, &moved_valve).await?, "50.000");
+    let moved_object = ua::NodeId::string(aux_ns, "Process");
+    assert_eq!(read_typed_value(&client, &moved_valve).await?, "51.000");
+    write_typed_value(&client, &moved_valve, "1.0").await?;
+    assert_eq!(read_typed_value(&client, &moved_valve).await?, "1.000");
     assert!(
-        write_typed_value(&client, &moved_valve, "1.0")
-            .await
-            .is_ok(),
-        "回退重建后 Valve 仍应可写"
+        read_typed_value(&client, &valve).await.is_err(),
+        "旧 namespace 下点位节点应不可读"
+    );
+    assert_eq!(
+        read_browse_name_text(&client, &moved_object)
+            .await?
+            .as_deref(),
+        Some("Process"),
+        "迁移后对象节点应存在于新 namespace"
+    );
+    assert_eq!(
+        read_browse_name_text(&client, &object_id).await?,
+        None,
+        "旧 namespace 下对象节点应不可读"
     );
     let _ = client.disconnect().await;
     let _ = server.kill();

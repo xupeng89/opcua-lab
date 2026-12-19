@@ -3,8 +3,8 @@
 //! 只处理能在运行中安全应用的变更；已有对象与点位的 BrowseName 均可通过 nodestore 原位替换
 //! 更新并保留子节点/订阅监控项，已有点位可在标量数值/枚举族内无损切换 `data_type` 并迁移当前值；
 //! 结构类型字段可增量更新（新版自定义 DataType 前置注册，迁移结构点位当前值、数据源与类型成员
-//! 实例值）；对象/点位/自定义类型的 namespace 与其他不支持的点位字段变化会返回 `NotApplicable`，
-//! 由调用方回退到整代重建。
+//! 实例值）；对象/点位/自定义类型的 namespace 变化会原位迁移 NodeId、引用、数据类型与成员值；
+//! 仅命名空间从已暴露变为未暴露（或反向）及不支持的字段变化返回 `NotApplicable`，由调用方回退整代重建。
 
 use crate::authorization::Authorization;
 use crate::data_source::WriteStats;
@@ -25,14 +25,15 @@ use std::{
 };
 
 use super::address_space::{
-    NodeLayout, refresh_structure_member_values, refresh_structure_point_data_sources,
-    register_enum_node, register_event_types_added, register_object_node, register_object_types,
-    register_point_node, register_struct_node, register_variable_types, remove_enum_node,
+    NodeLayout, namespace_transition, refresh_custom_type_member_data_types,
+    refresh_structure_member_values, refresh_structure_point_data_sources, register_enum_node,
+    register_event_types_added, register_object_node, register_object_types, register_point_node,
+    register_struct_node, register_variable_types, relocate_namespaces, remove_enum_node,
     remove_event_type_node, remove_object_node, remove_object_type_node, remove_point_node,
-    remove_struct_node, remove_variable_type_node, sync_object_type_instances,
-    sync_variable_type_instances, update_all_historizing, update_enum_node, update_event_type_node,
-    update_object_node, update_object_type_node, update_point_metadata, update_struct_node,
-    update_variable_type_node,
+    remove_struct_node, remove_variable_type_node, resolve_layout_namespace,
+    sync_object_type_instances, sync_variable_type_instances, update_all_historizing,
+    update_enum_node, update_event_type_node, update_object_node, update_object_type_node,
+    update_point_metadata, update_struct_node, update_variable_type_node,
 };
 use super::address_space::{register_view_node, remove_view_node};
 use super::events::EventConfigSlot;
@@ -197,6 +198,61 @@ pub(crate) fn apply_points_delta(
     for object in removed_objects {
         remove_object_node(server, layout, &object.id)?;
     }
+    // 命名空间发生迁移的对象下的既有方法需先按旧布局移除，待对象迁移后重新注册。
+    let mut relocated_object_ids = HashSet::new();
+    for object in &delta.objects_updated {
+        let Some(before) = points_before
+            .objects
+            .iter()
+            .find(|item| item.id == object.id)
+        else {
+            continue;
+        };
+        if namespace_transition(before.namespace.as_deref(), object.namespace.as_deref(), layout)
+            .is_some()
+        {
+            relocated_object_ids.insert(object.id.clone());
+        }
+    }
+    let mut relocated_methods = Vec::new();
+    for method in &points_before.methods {
+        if !relocated_object_ids.contains(&method.parent) {
+            continue;
+        }
+        let handled = delta
+            .methods_removed
+            .iter()
+            .any(|item| item.id == method.id)
+            || delta.methods_added.iter().any(|item| item.id == method.id);
+        if handled {
+            continue;
+        }
+        remove_method_node(
+            server,
+            method,
+            &layout.objects,
+            &layout.skipped_objects,
+            authorization,
+        )?;
+        if let Some(after) = points_after.methods.iter().find(|item| item.id == method.id) {
+            relocated_methods.push(after.clone());
+        }
+    }
+
+    let mut old_struct_specs = HashMap::new();
+    let relocation = relocate_namespaces(
+        server,
+        layout,
+        points_before,
+        points_after,
+        point_store,
+        write_stats,
+        write_back,
+        history,
+        authorization,
+        &mut old_struct_specs,
+    )?;
+
     // 自定义类型先于对象/点位注册：新增类型可在同一次重载中被新节点引用。
     for enum_config in &delta.enums_added {
         register_enum_node(server, layout, enum_config)?;
@@ -211,21 +267,6 @@ pub(crate) fn apply_points_delta(
             continue;
         };
         update_enum_node(server, layout, before, item)?;
-    }
-    let mut old_struct_specs = HashMap::new();
-    for item in &delta.structs_updated {
-        let Some(before) = points_before
-            .struct_types
-            .iter()
-            .find(|old| old.id == item.id)
-        else {
-            continue;
-        };
-        if before.fields != item.fields
-            && let Some((_, _, spec)) = layout.struct_types.get(&item.id)
-        {
-            old_struct_specs.insert(item.id.clone(), spec.clone());
-        }
     }
     for item in &delta.structs_updated {
         let Some(before) = points_before
@@ -334,7 +375,7 @@ pub(crate) fn apply_points_delta(
             authorization,
         )?;
     }
-    for method in &delta.methods_added {
+    for method in delta.methods_added.iter().chain(relocated_methods.iter()) {
         register_method_node(
             server,
             &layout.namespace_uris,
@@ -378,6 +419,14 @@ pub(crate) fn apply_points_delta(
             points_before,
             points_after,
             &old_struct_specs,
+        )?;
+    }
+    if relocation.custom_type_nodes_moved {
+        refresh_custom_type_member_data_types(
+            server,
+            layout,
+            points_after,
+            &relocation.old_enum_types,
         )?;
     }
     for item in &delta.enums_removed {
@@ -501,6 +550,11 @@ pub(crate) fn try_apply_points_reload(
         Ok(delta) => delta,
         Err(error) => return IncrementalOutcome::NotApplicable(format!("{error:#}")),
     };
+    for live in live_servers.iter() {
+        if let Err(error) = ensure_namespace_scope_supported(current_points, &next, &live.layout) {
+            return IncrementalOutcome::NotApplicable(format!("{error:#}"));
+        }
+    }
 
     // 先完成所有可迁移点位的当前值表示转换（整批预检后再写入，失败自动回滚），
     // 后续数据源回调与 DataType 属性写入读取到的都是新类型值。
@@ -596,9 +650,6 @@ pub(crate) fn classify_points_delta(
         match current.objects.iter().find(|item| item.id == object.id) {
             None => delta.objects_added.push(object.clone()),
             Some(old) if old != object => {
-                if old.namespace != object.namespace {
-                    bail!("对象 {} 的 namespace 变更需整代重建", object.id);
-                }
                 delta.objects_updated.push(object.clone());
             }
             Some(_) => {}
@@ -617,9 +668,6 @@ pub(crate) fn classify_points_delta(
         {
             None => delta.event_types_added.push(event_type.clone()),
             Some(old) if old != event_type => {
-                if old.namespace != event_type.namespace {
-                    bail!("EventType {} 的 namespace 变更需整代重建", event_type.id);
-                }
                 delta.event_types_updated.push(event_type.clone());
             }
             Some(_) => {}
@@ -682,10 +730,10 @@ pub(crate) fn classify_points_delta(
     Ok(delta)
 }
 
-/// 自定义类型定义增量分类：支持增删、元数据与 BrowseName 更新、枚举变体更新（原地替换自定义
-/// UA_DataType 并刷新 EnumValues/EnumStrings）、结构字段更新（前置新版自定义 UA_DataType 并迁移
-/// 现有点位/成员值）、ObjectType/VariableType 成员/父类型/属性变化及子类型与现有实例数据类型
-/// 兼容的 VariableType data_type 更新；自定义类型的 namespace 变化仍需整代重建。
+/// 自定义类型定义增量分类：支持增删、元数据与 BrowseName 更新、命名空间迁移、枚举变体更新
+/// （原地替换自定义 UA_DataType 并刷新 EnumValues/EnumStrings）、结构字段更新（前置新版
+/// 自定义 UA_DataType 并迁移现有点位/成员值）、ObjectType/VariableType 成员/父类型/属性变化
+/// 及子类型与现有实例数据类型兼容的 VariableType data_type 更新。
 fn classify_custom_types(
     current: &PointsConfig,
     next: &PointsConfig,
@@ -695,9 +743,6 @@ fn classify_custom_types(
         match current.enums.iter().find(|old| old.id == item.id) {
             None => delta.enums_added.push(item.clone()),
             Some(old) if old != item => {
-                if old.namespace != item.namespace {
-                    bail!("枚举 {} 的 namespace 变更需整代重建", item.id);
-                }
                 delta.enums_updated.push(item.clone());
             }
             Some(_) => {}
@@ -712,9 +757,6 @@ fn classify_custom_types(
         match current.struct_types.iter().find(|old| old.id == item.id) {
             None => delta.structs_added.push(item.clone()),
             Some(old) if old != item => {
-                if old.namespace != item.namespace {
-                    bail!("结构类型 {} 的 namespace 变更需整代重建", item.id);
-                }
                 delta.structs_updated.push(item.clone());
             }
             Some(_) => {}
@@ -729,9 +771,6 @@ fn classify_custom_types(
         match current.object_types.iter().find(|old| old.id == item.id) {
             None => delta.object_types_added.push(item.clone()),
             Some(old) if old != item => {
-                if old.namespace != item.namespace {
-                    bail!("ObjectType {} 的 namespace 变更需整代重建", item.id);
-                }
                 delta.object_types_updated.push(item.clone());
             }
             Some(_) => {}
@@ -756,9 +795,6 @@ fn classify_custom_types(
                         item.id
                     );
                 }
-                if old.namespace != item.namespace {
-                    bail!("VariableType {} 的 namespace 变更需整代重建", item.id);
-                }
                 delta.variable_types_updated.push(item.clone());
             }
             Some(_) => {}
@@ -767,6 +803,101 @@ fn classify_custom_types(
     for old in &current.variable_types {
         if !next.variable_types.iter().any(|item| item.id == old.id) {
             delta.variable_types_removed.push(old.clone());
+        }
+    }
+    Ok(())
+}
+
+/// 命名空间迁移支持同一端点内已暴露 URI 之间的索引切换；从未暴露变为暴露（或反向）
+/// 涉及节点注册/跳过集合变化，继续回退整代重建。
+fn ensure_namespace_scope_supported(
+    current: &PointsConfig,
+    next: &PointsConfig,
+    layout: &NodeLayout,
+) -> Result<()> {
+    let check = |kind: &str, id: &str, old: Option<&str>, new: Option<&str>| -> Result<()> {
+        if old == new {
+            return Ok(());
+        }
+        let old_ns = resolve_layout_namespace(layout, old);
+        let new_ns = resolve_layout_namespace(layout, new);
+        if old_ns.is_some() != new_ns.is_some() {
+            bail!(
+                "{kind} {id} 的 namespace 暴露状态变化需整代重建（{} -> {}）",
+                old.unwrap_or("<未暴露>"),
+                new.unwrap_or("<未暴露>")
+            );
+        }
+        Ok(())
+    };
+    for item in &next.objects {
+        if let Some(old) = current.objects.iter().find(|old| old.id == item.id) {
+            check(
+                "对象",
+                &item.id,
+                old.namespace.as_deref(),
+                item.namespace.as_deref(),
+            )?;
+        }
+    }
+    for item in &next.points {
+        if let Some(old) = current.points.iter().find(|old| old.id == item.id) {
+            check(
+                "点位",
+                &item.id,
+                old.namespace.as_deref(),
+                item.namespace.as_deref(),
+            )?;
+        }
+    }
+    for item in &next.enums {
+        if let Some(old) = current.enums.iter().find(|old| old.id == item.id) {
+            check(
+                "枚举",
+                &item.id,
+                old.namespace.as_deref(),
+                item.namespace.as_deref(),
+            )?;
+        }
+    }
+    for item in &next.struct_types {
+        if let Some(old) = current.struct_types.iter().find(|old| old.id == item.id) {
+            check(
+                "结构类型",
+                &item.id,
+                old.namespace.as_deref(),
+                item.namespace.as_deref(),
+            )?;
+        }
+    }
+    for item in &next.object_types {
+        if let Some(old) = current.object_types.iter().find(|old| old.id == item.id) {
+            check(
+                "ObjectType",
+                &item.id,
+                old.namespace.as_deref(),
+                item.namespace.as_deref(),
+            )?;
+        }
+    }
+    for item in &next.variable_types {
+        if let Some(old) = current.variable_types.iter().find(|old| old.id == item.id) {
+            check(
+                "VariableType",
+                &item.id,
+                old.namespace.as_deref(),
+                item.namespace.as_deref(),
+            )?;
+        }
+    }
+    for item in &next.event_types {
+        if let Some(old) = current.event_types.iter().find(|old| old.id == item.id) {
+            check(
+                "EventType",
+                &item.id,
+                old.namespace.as_deref(),
+                item.namespace.as_deref(),
+            )?;
         }
     }
     Ok(())
@@ -793,9 +924,6 @@ fn ensure_compatible_point(
                 next.type_definition.as_deref().unwrap_or_default()
             );
         }
-    }
-    if old.namespace != next.namespace {
-        bail!("点位 {} 命名空间变化需整代重建", next.id);
     }
     Ok(())
 }
@@ -1240,27 +1368,37 @@ type_definition = "TempType"
             r#"browse_name = "Mode""#,
             "browse_name = \"Mode\"\nnamespace = \"urn:other\"",
         ));
-        assert!(err(&current, &enum_namespace).contains("namespace"));
+        let delta = classify_points_delta(&current, &enum_namespace)
+            .expect("自定义类型 namespace 变更应走增量迁移");
+        assert_eq!(delta.enums_updated.len(), 1);
         let struct_namespace = parse(&TYPES.replace(
             r#"browse_name = "Pid""#,
             "browse_name = \"Pid\"\nnamespace = \"urn:other\"",
         ));
-        assert!(err(&current, &struct_namespace).contains("namespace"));
+        let delta = classify_points_delta(&current, &struct_namespace)
+            .expect("结构 namespace 变更应走增量迁移");
+        assert_eq!(delta.structs_updated.len(), 1);
         let object_type_namespace = parse(&TYPES.replace(
             r#"browse_name = "TankType""#,
             "browse_name = \"TankType\"\nnamespace = \"urn:other\"",
         ));
-        assert!(err(&current, &object_type_namespace).contains("namespace"));
+        let delta = classify_points_delta(&current, &object_type_namespace)
+            .expect("ObjectType namespace 变更应走增量迁移");
+        assert_eq!(delta.object_types_updated.len(), 1);
         let variable_type_namespace = parse(&TYPES.replace(
             r#"browse_name = "TempType""#,
             "browse_name = \"TempType\"\nnamespace = \"urn:other\"",
         ));
-        assert!(err(&current, &variable_type_namespace).contains("namespace"));
+        let delta = classify_points_delta(&current, &variable_type_namespace)
+            .expect("VariableType namespace 变更应走增量迁移");
+        assert_eq!(delta.variable_types_updated.len(), 1);
         let event_type_namespace = parse(&TYPES.replace(
             r#"browse_name = "High""#,
             "browse_name = \"High\"\nnamespace = \"urn:other\"",
         ));
-        assert!(err(&current, &event_type_namespace).contains("namespace"));
+        let delta = classify_points_delta(&current, &event_type_namespace)
+            .expect("EventType namespace 变更应走增量迁移");
+        assert_eq!(delta.event_types_updated.len(), 1);
 
         let changed_fields = parse(&TYPES.replace(
             r#"fields = [ { name = "Kp", data_type = "double" } ]"#,
