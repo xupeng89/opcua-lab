@@ -28,6 +28,7 @@ use open62541_sys::{
 };
 use rusqlite::{Connection, params};
 use std::{
+    cmp::Ordering,
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     ffi::c_void,
     fmt, fs,
@@ -432,40 +433,62 @@ struct HistoryEventPage {
 
 /// `whereClause` 的受支持子集：标量比较、布尔/数组等值、字符串 Like、
 /// 数值 Between、多值 InList，以及基于 ElementOperand 的 AND / OR / NOT 组合。
+///
+/// 保留元素 DAG 原地求值，并对同一条记录按元素索引记忆化，不把 ElementOperand
+/// 展开成表达式树；多个操作数指向同一后续元素时，求值次数仍与元素数线性相关。
 #[derive(Debug)]
 struct EventWhereClause {
-    root: FilterExpr,
+    nodes: Vec<FilterNode>,
+    /// 兼容旧调用方：全部元素都是独立比较且没有逻辑操作时按 AND 合并。
+    legacy_and: bool,
 }
 
 impl EventWhereClause {
     fn matches(&self, record: &HistoryEventRecord) -> bool {
-        self.root.matches(record)
+        if self.nodes.is_empty() {
+            return true;
+        }
+        // 0 = 未求值，1 = false，2 = true；元素数在解析阶段受 MAX_FILTER_ELEMENTS 限制。
+        let mut memo = vec![0u8; self.nodes.len()];
+        if self.legacy_and {
+            return (0..self.nodes.len()).all(|index| self.eval(index, record, &mut memo));
+        }
+        self.eval(0, record, &mut memo)
     }
-}
 
-/// 布尔结果表达式；由 ContentFilter 元素索引构建。
-#[derive(Debug, Clone)]
-enum FilterExpr {
-    Compare(EventFilterClause),
-    BoolField(String),
-    Bool(bool),
-    And(Box<FilterExpr>, Box<FilterExpr>),
-    Or(Box<FilterExpr>, Box<FilterExpr>),
-    Not(Box<FilterExpr>),
-}
+    fn eval(&self, index: usize, record: &HistoryEventRecord, memo: &mut [u8]) -> bool {
+        match memo[index] {
+            1 => return false,
+            2 => return true,
+            _ => {}
+        }
+        let value = match &self.nodes[index] {
+            FilterNode::Compare(clause) => clause.matches(record),
+            FilterNode::And(left, right) => {
+                self.eval_operand(left, record, memo) && self.eval_operand(right, record, memo)
+            }
+            FilterNode::Or(left, right) => {
+                self.eval_operand(left, record, memo) || self.eval_operand(right, record, memo)
+            }
+            FilterNode::Not(inner) => !self.eval_operand(inner, record, memo),
+        };
+        memo[index] = if value { 2 } else { 1 };
+        value
+    }
 
-impl FilterExpr {
-    fn matches(&self, record: &HistoryEventRecord) -> bool {
-        match self {
-            Self::Compare(clause) => clause.matches(record),
-            Self::BoolField(field) => matches!(
+    fn eval_operand(
+        &self,
+        operand: &FilterOperandNode,
+        record: &HistoryEventRecord,
+        memo: &mut [u8],
+    ) -> bool {
+        match operand {
+            FilterOperandNode::Element(index) => self.eval(*index, record, memo),
+            FilterOperandNode::Bool(value) => *value,
+            FilterOperandNode::BoolField(field) => matches!(
                 record.extra_fields.get(field),
                 Some(EventFieldValue::Boolean(true))
             ),
-            Self::Bool(value) => *value,
-            Self::And(left, right) => left.matches(record) && right.matches(record),
-            Self::Or(left, right) => left.matches(record) || right.matches(record),
-            Self::Not(inner) => !inner.matches(record),
         }
     }
 }
@@ -477,6 +500,21 @@ enum FilterNode {
     And(FilterOperandNode, FilterOperandNode),
     Or(FilterOperandNode, FilterOperandNode),
     Not(FilterOperandNode),
+}
+
+impl FilterNode {
+    /// 该节点直接引用的后续元素索引（非 ElementOperand 操作数忽略）。
+    fn element_targets(&self) -> [Option<usize>; 2] {
+        let target = |operand: &FilterOperandNode| match operand {
+            FilterOperandNode::Element(index) => Some(*index),
+            FilterOperandNode::Bool(_) | FilterOperandNode::BoolField(_) => None,
+        };
+        match self {
+            Self::Compare(_) => [None, None],
+            Self::And(left, right) | Self::Or(left, right) => [target(left), target(right)],
+            Self::Not(inner) => [target(inner), None],
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -500,7 +538,8 @@ impl EventFilterClause {
                 let Some(actual) = event_numeric_field(record, &self.field) else {
                     return false;
                 };
-                *min <= actual && actual <= *max
+                compare_numbers(actual, EventFilterOp::GreaterThanOrEqual, *min)
+                    && compare_numbers(actual, EventFilterOp::LessThanOrEqual, *max)
             }
             EventFilterValue::List(candidates) => candidates
                 .iter()
@@ -511,9 +550,11 @@ impl EventFilterClause {
 
     fn matches_scalar(&self, record: &HistoryEventRecord) -> bool {
         match (self.field.as_str(), &self.value) {
-            ("Severity", EventFilterValue::Number(expected)) => {
-                compare_numbers(f64::from(record.severity), self.operator, *expected)
-            }
+            ("Severity", EventFilterValue::Number(expected)) => compare_numbers(
+                EventNumber::Integer(i128::from(record.severity)),
+                self.operator,
+                *expected,
+            ),
             ("SourceName", EventFilterValue::Text(expected)) => {
                 self.operator == EventFilterOp::Equal && record.effective_source_name() == *expected
             }
@@ -525,11 +566,8 @@ impl EventFilterClause {
             }
             ("Message", EventFilterValue::Like(pattern)) => pattern.matches(&record.message),
             (field, EventFilterValue::Number(expected)) => {
-                let actual = match record.extra_fields.get(field) {
-                    Some(EventFieldValue::Int32(value)) => f64::from(*value),
-                    Some(EventFieldValue::Int64(value)) => *value as f64,
-                    Some(EventFieldValue::Double(value)) => *value,
-                    _ => return false,
+                let Some(actual) = event_numeric_field(record, field) else {
+                    return false;
                 };
                 compare_numbers(actual, self.operator, *expected)
             }
@@ -571,14 +609,14 @@ impl EventFilterClause {
     }
 }
 
-fn event_numeric_field(record: &HistoryEventRecord, field: &str) -> Option<f64> {
+fn event_numeric_field(record: &HistoryEventRecord, field: &str) -> Option<EventNumber> {
     if field == "Severity" {
-        return Some(f64::from(record.severity));
+        return Some(EventNumber::Integer(i128::from(record.severity)));
     }
     match record.extra_fields.get(field) {
-        Some(EventFieldValue::Int32(value)) => Some(f64::from(*value)),
-        Some(EventFieldValue::Int64(value)) => Some(*value as f64),
-        Some(EventFieldValue::Double(value)) => Some(*value),
+        Some(EventFieldValue::Int32(value)) => Some(EventNumber::Integer(i128::from(*value))),
+        Some(EventFieldValue::Int64(value)) => Some(EventNumber::Integer(i128::from(*value))),
+        Some(EventFieldValue::Double(value)) => Some(EventNumber::Float(*value)),
         _ => None,
     }
 }
@@ -589,14 +627,17 @@ fn event_field_equals(
     expected: &EventFilterValue,
 ) -> bool {
     match (field, expected) {
-        ("Severity", EventFilterValue::Number(expected)) => f64::from(record.severity) == *expected,
+        ("Severity", EventFilterValue::Number(expected)) => compare_numbers(
+            EventNumber::Integer(i128::from(record.severity)),
+            EventFilterOp::Equal,
+            *expected,
+        ),
         ("SourceName", EventFilterValue::Text(expected)) => {
             record.effective_source_name() == *expected
         }
         ("Message", EventFilterValue::Text(expected)) => record.message == *expected,
-        (field, EventFilterValue::Number(expected)) => {
-            event_numeric_field(record, field) == Some(*expected)
-        }
+        (field, EventFilterValue::Number(expected)) => event_numeric_field(record, field)
+            .is_some_and(|actual| compare_numbers(actual, EventFilterOp::Equal, *expected)),
         (field, EventFilterValue::Text(expected)) => matches!(
             record.extra_fields.get(field),
             Some(EventFieldValue::String(actual)) if actual == expected
@@ -632,16 +673,32 @@ enum EventFilterOp {
 
 #[derive(Debug, Clone)]
 enum EventFilterValue {
-    Number(f64),
+    Number(EventNumber),
     Text(String),
     Like(LikePattern),
     Boolean(bool),
     DoubleArray(Vec<f64>),
     Int32Array(Vec<i32>),
     /// Between 的闭区间上下界（[min, max]）。
-    Range(f64, f64),
+    Range(EventNumber, EventNumber),
     /// InList 的候选值列表。
     List(Vec<EventFilterValue>),
+}
+
+/// 过滤器的数值：整数保留精确值，只有混入 Float/Double 时才提升为 f64。
+#[derive(Debug, Clone, Copy)]
+enum EventNumber {
+    Integer(i128),
+    Float(f64),
+}
+
+impl EventNumber {
+    fn as_f64(self) -> f64 {
+        match self {
+            Self::Integer(value) => value as f64,
+            Self::Float(value) => value,
+        }
+    }
 }
 
 /// OPC UA `Like` 通配符模式：`%` 任意长度、`_` 单字符、`\` 转义、
@@ -782,15 +839,26 @@ impl LikePattern {
     }
 }
 
-fn compare_numbers(actual: f64, operator: EventFilterOp, expected: f64) -> bool {
-    match operator {
-        EventFilterOp::Equal => actual == expected,
-        EventFilterOp::GreaterThan => actual > expected,
-        EventFilterOp::GreaterThanOrEqual => actual >= expected,
-        EventFilterOp::LessThan => actual < expected,
-        EventFilterOp::LessThanOrEqual => actual <= expected,
-        EventFilterOp::Like | EventFilterOp::Between | EventFilterOp::InList => false,
-    }
+/// 数值比较：同为整数时按 i128 精确比较；混合类型按 OPC UA 数值提升规则转为 f64。
+fn compare_numbers(actual: EventNumber, operator: EventFilterOp, expected: EventNumber) -> bool {
+    let ordering = match (actual, expected) {
+        (EventNumber::Integer(left), EventNumber::Integer(right)) => left.partial_cmp(&right),
+        (left, right) => left.as_f64().partial_cmp(&right.as_f64()),
+    };
+    matches!(
+        (operator, ordering),
+        (EventFilterOp::Equal, Some(Ordering::Equal))
+            | (EventFilterOp::GreaterThan, Some(Ordering::Greater))
+            | (
+                EventFilterOp::GreaterThanOrEqual,
+                Some(Ordering::Greater | Ordering::Equal)
+            )
+            | (EventFilterOp::LessThan, Some(Ordering::Less))
+            | (
+                EventFilterOp::LessThanOrEqual,
+                Some(Ordering::Less | Ordering::Equal)
+            )
+    )
 }
 
 /// 所有 Server 实例共享的历史缓冲。键是点位配置里的 `point.id`，与 NodeId 字符串一致。
@@ -3194,12 +3262,20 @@ unsafe extern "C" fn read_event(
         }
     };
     let where_clause = match event_where_clause(&details.filter) {
-        Some(filter) => filter,
-        None => {
+        Ok(filter) => filter,
+        Err(error) => {
+            let status = match error {
+                EventWhereClauseError::Unsupported => {
+                    open62541_sys::UA_STATUSCODE_BADHISTORYOPERATIONUNSUPPORTED
+                }
+                EventWhereClauseError::FilterNotAllowed => {
+                    open62541_sys::UA_STATUSCODE_BADFILTERNOTALLOWED
+                }
+            };
             for index in 0..nodes_to_read_size {
                 // SAFETY: 结果数组按 `nodes_to_read_size` 分配。
                 let result = unsafe { &mut *(*response).results.add(index) };
-                result.statusCode = open62541_sys::UA_STATUSCODE_BADHISTORYOPERATIONUNSUPPORTED;
+                result.statusCode = status;
             }
             return;
         }
@@ -3316,19 +3392,38 @@ unsafe fn event_field_name(clause: &UA_SimpleAttributeOperand) -> Option<&str> {
     ua::String::raw_ref(&qualified_name.name).as_str()
 }
 
-/// 解析 `whereClause` 的受支持子集；不支持时返回 `None`，由调用方统一报错。
+/// whereClause 资源预算：防止小型请求用重复 ElementOperand 制造指数级求值/展开。
+const MAX_FILTER_ELEMENTS: usize = 64;
+const MAX_FILTER_DEPTH: usize = 32;
+const MAX_FILTER_EXPANDED_NODES: usize = 1024;
+
+/// whereClause 解析错误：区分“不支持的特性”和“超出资源预算”两种状态码。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EventWhereClauseError {
+    /// 过滤器使用了不支持的操作符、字段或字段类型（沿用原有语义）。
+    Unsupported,
+    /// 过滤器超出元素数、深度或展开节点数预算。
+    FilterNotAllowed,
+}
+
+/// 解析 `whereClause` 的受支持子集；不支持时返回 `Unsupported`，
+/// 超出资源预算时返回 `FilterNotAllowed`，由调用方映射为对应状态码。
 ///
 /// 标准 ContentFilter 以元素 0 为根，ElementOperand 只能引用后续元素（索引更大）。
 /// 为兼容早期调用方，若全部元素都是独立比较且没有逻辑操作，仍按 AND 合并。
-fn event_where_clause(filter: &UA_EventFilter) -> Option<EventWhereClause> {
+fn event_where_clause(filter: &UA_EventFilter) -> Result<EventWhereClause, EventWhereClauseError> {
     let where_clause = &filter.whereClause;
     if where_clause.elementsSize == 0 {
-        return Some(EventWhereClause {
-            root: FilterExpr::Bool(true),
+        return Ok(EventWhereClause {
+            nodes: Vec::new(),
+            legacy_and: false,
         });
     }
     if where_clause.elements.is_null() {
-        return None;
+        return Err(EventWhereClauseError::Unsupported);
+    }
+    if where_clause.elementsSize > MAX_FILTER_ELEMENTS {
+        return Err(EventWhereClauseError::FilterNotAllowed);
     }
 
     // SAFETY: open62541 保证 elements 按 elementsSize 指向有效数组。
@@ -3336,54 +3431,51 @@ fn event_where_clause(filter: &UA_EventFilter) -> Option<EventWhereClause> {
         unsafe { std::slice::from_raw_parts(where_clause.elements, where_clause.elementsSize) };
     let mut nodes = Vec::with_capacity(elements.len());
     for (index, element) in elements.iter().enumerate() {
-        nodes.push(event_filter_node(element, index, elements.len())?);
+        let node = event_filter_node(element, index, elements.len())
+            .ok_or(EventWhereClauseError::Unsupported)?;
+        nodes.push(node);
     }
-    let root = if nodes
+    let legacy_and = nodes
         .iter()
-        .all(|node| matches!(node, FilterNode::Compare(_)))
-    {
-        let mut comparisons = Vec::with_capacity(nodes.len());
-        for node in &nodes {
-            let FilterNode::Compare(clause) = node else {
-                unreachable!("所有节点均为比较");
-            };
-            comparisons.push(FilterExpr::Compare(clause.clone()));
+        .all(|node| matches!(node, FilterNode::Compare(_)));
+    if !filter_within_budget(&nodes, legacy_and) {
+        return Err(EventWhereClauseError::FilterNotAllowed);
+    }
+    Ok(EventWhereClause { nodes, legacy_and })
+}
+
+/// 按 ElementOperand 引用估算“若展开成树”的节点数与最大深度，超限返回 false。
+/// ElementOperand 只引用后续元素，按索引正序传播一次即可。
+fn filter_within_budget(nodes: &[FilterNode], legacy_and: bool) -> bool {
+    if legacy_and || nodes.is_empty() {
+        return true;
+    }
+    let mut expanded = vec![0usize; nodes.len()];
+    let mut depth = vec![0usize; nodes.len()];
+    expanded[0] = 1;
+    depth[0] = 1;
+    for (index, node) in nodes.iter().enumerate() {
+        let weight = expanded[index];
+        if weight == 0 {
+            continue;
         }
-        let mut iter = comparisons.into_iter();
-        let first = iter.next()?;
-        iter.fold(first, |left, right| {
-            FilterExpr::And(Box::new(left), Box::new(right))
-        })
-    } else {
-        build_filter_expr(&nodes, 0)?
-    };
-    Some(EventWhereClause { root })
-}
-
-fn build_filter_expr(nodes: &[FilterNode], index: usize) -> Option<FilterExpr> {
-    let node = nodes.get(index)?;
-    match node {
-        FilterNode::Compare(clause) => Some(FilterExpr::Compare(clause.clone())),
-        FilterNode::And(left, right) => Some(FilterExpr::And(
-            Box::new(build_filter_operand(nodes, left)?),
-            Box::new(build_filter_operand(nodes, right)?),
-        )),
-        FilterNode::Or(left, right) => Some(FilterExpr::Or(
-            Box::new(build_filter_operand(nodes, left)?),
-            Box::new(build_filter_operand(nodes, right)?),
-        )),
-        FilterNode::Not(inner) => Some(FilterExpr::Not(Box::new(build_filter_operand(
-            nodes, inner,
-        )?))),
+        let current_depth = depth[index];
+        if current_depth > MAX_FILTER_DEPTH {
+            return false;
+        }
+        for target in node.element_targets().into_iter().flatten() {
+            let Some(next_weight) = expanded.get_mut(target) else {
+                return false;
+            };
+            *next_weight = (*next_weight).saturating_add(weight);
+            let next_depth = &mut depth[target];
+            *next_depth = (*next_depth).max(current_depth + 1);
+        }
     }
-}
-
-fn build_filter_operand(nodes: &[FilterNode], operand: &FilterOperandNode) -> Option<FilterExpr> {
-    match operand {
-        FilterOperandNode::Element(index) => build_filter_expr(nodes, *index),
-        FilterOperandNode::Bool(value) => Some(FilterExpr::Bool(*value)),
-        FilterOperandNode::BoolField(field) => Some(FilterExpr::BoolField(field.clone())),
-    }
+    let expanded_nodes = expanded
+        .into_iter()
+        .fold(0usize, |total, weight| total.saturating_add(weight));
+    expanded_nodes <= MAX_FILTER_EXPANDED_NODES
 }
 
 fn event_filter_node(
@@ -3603,30 +3695,34 @@ unsafe fn event_filter_value(operand: &UA_ExtensionObject) -> Option<EventFilter
             return Some(EventFilterValue::Boolean(*value.data.cast::<bool>()));
         }
         if ptr::eq(value.type_, &UA_TYPES[UA_TYPES_UINT16 as usize]) {
-            return Some(EventFilterValue::Number(f64::from(
+            return Some(EventFilterValue::Number(EventNumber::Integer(i128::from(
                 *value.data.cast::<u16>(),
-            )));
+            ))));
         }
         if ptr::eq(value.type_, &UA_TYPES[UA_TYPES_UINT32 as usize]) {
-            return Some(EventFilterValue::Number(f64::from(
+            return Some(EventFilterValue::Number(EventNumber::Integer(i128::from(
                 *value.data.cast::<u32>(),
-            )));
+            ))));
         }
         if ptr::eq(value.type_, &UA_TYPES[UA_TYPES_INT32 as usize]) {
-            return Some(EventFilterValue::Number(f64::from(
+            return Some(EventFilterValue::Number(EventNumber::Integer(i128::from(
                 *value.data.cast::<i32>(),
-            )));
+            ))));
         }
         if ptr::eq(value.type_, &UA_TYPES[UA_TYPES_INT64 as usize]) {
-            return Some(EventFilterValue::Number(*value.data.cast::<i64>() as f64));
+            return Some(EventFilterValue::Number(EventNumber::Integer(i128::from(
+                *value.data.cast::<i64>(),
+            ))));
         }
         if ptr::eq(value.type_, &UA_TYPES[UA_TYPES_FLOAT as usize]) {
-            return Some(EventFilterValue::Number(f64::from(
+            return Some(EventFilterValue::Number(EventNumber::Float(f64::from(
                 *value.data.cast::<f32>(),
-            )));
+            ))));
         }
         if ptr::eq(value.type_, &UA_TYPES[UA_TYPES_DOUBLE as usize]) {
-            return Some(EventFilterValue::Number(*value.data.cast::<f64>()));
+            return Some(EventFilterValue::Number(EventNumber::Float(
+                *value.data.cast::<f64>(),
+            )));
         }
         if ptr::eq(value.type_, &UA_TYPES[UA_TYPES_STRING as usize]) {
             let text = ua::String::raw_ref(&*value.data.cast::<UA_String>());
@@ -4243,6 +4339,177 @@ mod tests {
         assert!(!LikePattern::parse("Main%").unwrap().matches("main%"));
         assert!(LikePattern::parse("[").is_none());
         assert!(LikePattern::parse("[z-a]").is_none());
+    }
+
+    fn event_filter_field(name: &str) -> ua::SimpleAttributeOperand {
+        ua::SimpleAttributeOperand::init()
+            .with_type_definition_id(ua::NodeId::ns0(open62541_sys::UA_NS0ID_BASEEVENTTYPE))
+            .with_browse_path(&[ua::QualifiedName::new(0, name)])
+            .with_attribute_id(&ua::AttributeId::VALUE)
+    }
+
+    fn event_filter_record(message: &str) -> HistoryEventRecord {
+        HistoryEventRecord {
+            source: "Process".to_owned(),
+            source_name: "DTSP Process".to_owned(),
+            time_ns: 0,
+            receive_time_ns: 0,
+            severity: 0,
+            message: message.to_owned(),
+            extra_fields: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn event_where_clause_rejects_exponential_element_operands() {
+        use open62541::{DataType as _, FilterOperand};
+
+        let reference = |index: u32| -> Box<dyn FilterOperand> {
+            Box::new(ua::ElementOperand::init().with_index(index))
+        };
+        // 29 个 OR(ElementOperand(i+1), ElementOperand(i+1)) + 末尾普通比较：
+        // 展开成树时末节点会被复制 2^29 次，解析阶段必须在展开前拒绝。
+        let mut elements: Vec<_> = (0..29u32)
+            .map(|index| {
+                ua::ContentFilterElement::init()
+                    .with_filter_operator(ua::FilterOperator::OR)
+                    .with_filter_operands(&[reference(index + 1), reference(index + 1)])
+            })
+            .collect();
+        elements.push(
+            ua::ContentFilterElement::init()
+                .with_filter_operator(ua::FilterOperator::EQUALS)
+                .with_filter_operands(&[
+                    Box::new(event_filter_field("Message")) as Box<dyn FilterOperand>,
+                    Box::new(ua::LiteralOperand::new(ua::Variant::scalar(
+                        ua::String::new("x").unwrap(),
+                    ))),
+                ]),
+        );
+        let filter = ua::EventFilter::init()
+            .with_where_clause(ua::ContentFilter::init().with_elements(&elements));
+        // SAFETY: `to_raw_copy` 只做浅拷贝，`filter` 在调用期间保持存活。
+        let raw = unsafe { open62541::DataType::to_raw_copy(&filter) };
+        let started = std::time::Instant::now();
+        let result = event_where_clause(&raw);
+        assert_eq!(
+            result.unwrap_err(),
+            EventWhereClauseError::FilterNotAllowed,
+            "重复引用制造指数展开的过滤器应被预算拒绝"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "超预算过滤器应在有界时间内被拒绝"
+        );
+    }
+
+    #[test]
+    fn event_where_clause_evaluates_shared_element_operands() {
+        use open62541::{DataType as _, FilterOperand};
+
+        let reference = |index: u32| -> Box<dyn FilterOperand> {
+            Box::new(ua::ElementOperand::init().with_index(index))
+        };
+        let equals = |message: &str| {
+            ua::ContentFilterElement::init()
+                .with_filter_operator(ua::FilterOperator::EQUALS)
+                .with_filter_operands(&[
+                    Box::new(event_filter_field("Message")) as Box<dyn FilterOperand>,
+                    Box::new(ua::LiteralOperand::new(ua::Variant::scalar(
+                        ua::String::new(message).unwrap(),
+                    ))),
+                ])
+        };
+        // 0: AND(1, 2)  1: OR(3, 3)  2: NOT(4)  3: Message = "x"  4: Message = "y"
+        let elements = [
+            ua::ContentFilterElement::init()
+                .with_filter_operator(ua::FilterOperator::AND)
+                .with_filter_operands(&[reference(1), reference(2)]),
+            ua::ContentFilterElement::init()
+                .with_filter_operator(ua::FilterOperator::OR)
+                .with_filter_operands(&[reference(3), reference(3)]),
+            ua::ContentFilterElement::init()
+                .with_filter_operator(ua::FilterOperator::NOT)
+                .with_filter_operands(&[reference(4)]),
+            equals("x"),
+            equals("y"),
+        ];
+        let filter = ua::EventFilter::init()
+            .with_where_clause(ua::ContentFilter::init().with_elements(&elements));
+        // SAFETY: `to_raw_copy` 只做浅拷贝，`filter` 在调用期间保持存活。
+        let raw = unsafe { open62541::DataType::to_raw_copy(&filter) };
+        let clause = event_where_clause(&raw).unwrap();
+        assert!(clause.matches(&event_filter_record("x")));
+        assert!(!clause.matches(&event_filter_record("y")));
+        assert!(!clause.matches(&event_filter_record("z")));
+    }
+
+    #[test]
+    fn event_filter_int64_comparison_keeps_precision() {
+        use open62541::{DataType as _, FilterOperand};
+
+        const LOWER: i64 = 9_007_199_254_740_992;
+        const HIGHER: i64 = 9_007_199_254_740_993;
+
+        let int_literal = |value: i64| -> Box<dyn FilterOperand> {
+            Box::new(ua::LiteralOperand::new(ua::Variant::scalar(
+                ua::Int64::new(value),
+            )))
+        };
+        let make_filter = |operator: ua::FilterOperator, operands: &[Box<dyn FilterOperand>]| {
+            let element = ua::ContentFilterElement::init()
+                .with_filter_operator(operator)
+                .with_filter_operands(operands);
+            ua::EventFilter::init()
+                .with_where_clause(ua::ContentFilter::init().with_elements(&[element]))
+        };
+        let record = |value: i64| {
+            let mut record = event_filter_record("m");
+            record
+                .extra_fields
+                .insert("Counter".to_owned(), EventFieldValue::Int64(value));
+            record
+        };
+        let matches = |filter: &ua::EventFilter, value: i64| {
+            // SAFETY: 浅拷贝只在 `filter` 存活期间使用。
+            let raw = unsafe { open62541::DataType::to_raw_copy(filter) };
+            event_where_clause(&raw).unwrap().matches(&record(value))
+        };
+
+        let equal = make_filter(
+            ua::FilterOperator::EQUALS,
+            &[Box::new(event_filter_field("Counter")), int_literal(HIGHER)],
+        );
+        assert!(!matches(&equal, LOWER), "Equal 不应命中相邻 Int64 值");
+        assert!(matches(&equal, HIGHER), "Equal 应命中精确 Int64 值");
+
+        let less_equal = make_filter(
+            ua::FilterOperator::LESSTHANOREQUAL,
+            &[Box::new(event_filter_field("Counter")), int_literal(LOWER)],
+        );
+        assert!(matches(&less_equal, LOWER));
+        assert!(
+            !matches(&less_equal, HIGHER),
+            "LessThanOrEqual 不应把 HIGHER 舍入成 LOWER"
+        );
+
+        let between = make_filter(
+            ua::FilterOperator::BETWEEN,
+            &[
+                Box::new(event_filter_field("Counter")),
+                int_literal(HIGHER),
+                int_literal(HIGHER),
+            ],
+        );
+        assert!(!matches(&between, LOWER), "Between 不应命中区间外相邻值");
+        assert!(matches(&between, HIGHER));
+
+        let in_list = make_filter(
+            ua::FilterOperator::INLIST,
+            &[Box::new(event_filter_field("Counter")), int_literal(HIGHER)],
+        );
+        assert!(!matches(&in_list, LOWER), "InList 不应命中相邻 Int64 值");
+        assert!(matches(&in_list, HIGHER));
     }
 
     #[test]

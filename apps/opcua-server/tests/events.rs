@@ -183,6 +183,55 @@ event_type = "Process.HighTemperatureDerived"
 fields = { CurrentValue = "{value}", Point = "{point}", LimitLabel = "inherited-parent", Samples = "[{value}, 2.5]", Active = true }
 "#;
 
+const INT64_EVENT_POINTS: &str = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "DTSP Process"
+
+[[points]]
+id = "Temperature"
+parent = "Process"
+browse_name = "Temperature"
+display_name = "Temperature"
+data_type = "double"
+initial_value = 25.0
+access = "read_write"
+
+[[event_types]]
+id = "Process.BigCounter"
+display_name = "Big Counter"
+fields = [
+  { name = "Counter", data_type = "int64", description = "精确计数值" },
+]
+
+[[events]]
+id = "CounterEven"
+display_name = "Counter Even"
+source = "Process"
+point = "Temperature"
+condition = "above"
+threshold = 30.0
+severity = 700
+message = "Counter even alarm"
+event_type = "Process.BigCounter"
+fields = { Counter = 9007199254740992 }
+
+[[events]]
+id = "CounterOdd"
+display_name = "Counter Odd"
+source = "Process"
+point = "Temperature"
+condition = "above"
+threshold = 50.0
+severity = 700
+message = "Counter odd alarm"
+event_type = "Process.BigCounter"
+fields = { Counter = 9007199254740993 }
+
+[history]
+sqlite_path = "history-int64.sqlite3"
+"#;
+
 #[tokio::test]
 async fn custom_event_type_inherits_configured_parent_fields() -> Result<()> {
     let port = free_port()?;
@@ -805,6 +854,219 @@ async fn event_history_persists_custom_event_fields_and_filters() -> Result<()> 
             .is_some_and(|value| value.starts_with("41")),
         "重启后自定义字段值应保持: {persisted_extras:?}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn event_history_int64_filter_keeps_precision() -> Result<()> {
+    const LOWER: i64 = 9_007_199_254_740_992;
+    const HIGHER: i64 = 9_007_199_254_740_993;
+
+    let port = free_port()?;
+    let (endpoint, _server) = TestServer::start(port, INT64_EVENT_POINTS)?;
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, NAMESPACE_URI).await?;
+    let process = ua::NodeId::string(ns, "Process");
+    let temperature = ua::NodeId::string(ns, "Temperature");
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let options = EventOptions {
+        extra_fields: vec!["Counter".into()],
+        ..EventOptions::default()
+    };
+    let _events = EventSession::start(&client, &process, tx, options).await?;
+    write_typed_value(&client, &temperature, "35").await?;
+    let first = wait_event(&mut rx).await?;
+    assert_eq!(first.message, "Counter even alarm");
+    write_typed_value(&client, &temperature, "55").await?;
+    let second = wait_event(&mut rx).await?;
+    assert_eq!(second.message, "Counter odd alarm");
+    disconnect(client).await;
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .context("系统时间早于 Unix epoch")?
+        .as_nanos();
+    let start = ua::DateTime::try_from_unix_timestamp_nanos(i128::try_from(now)? - 60_000_000_000)?;
+    let end = ua::DateTime::try_from_unix_timestamp_nanos(i128::try_from(now)? + 60_000_000_000)?;
+    let extra_names = vec!["Counter".to_owned()];
+    let mut history = connect_sync(&endpoint, &SecuritySettings::default())?;
+
+    use open62541::{DataType as _, FilterOperand};
+    let operand = |name: &str| {
+        ua::SimpleAttributeOperand::init()
+            .with_type_definition_id(ua::NodeId::ns0(open62541_sys::UA_NS0ID_BASEEVENTTYPE))
+            .with_browse_path(&[ua::QualifiedName::new(0, name)])
+            .with_attribute_id(&ua::AttributeId::VALUE)
+    };
+    let int_literal = |value: i64| -> Box<dyn FilterOperand> {
+        Box::new(ua::LiteralOperand::new(ua::Variant::scalar(
+            ua::Int64::new(value),
+        )))
+    };
+    let messages = |events: Vec<comm_opcua::client::EventNotification>| {
+        events
+            .into_iter()
+            .map(|event| event.message)
+            .collect::<Vec<_>>()
+    };
+    let mut query = |filter: ua::EventFilter| {
+        read_event_history_with_filter_and_fields(
+            &mut history,
+            &process,
+            &start,
+            &end,
+            0,
+            &filter,
+            &extra_names,
+        )
+    };
+
+    let equal_high = ua::ContentFilterElement::init()
+        .with_filter_operator(ua::FilterOperator::EQUALS)
+        .with_filter_operands(&[
+            Box::new(operand("Counter")) as Box<dyn FilterOperand>,
+            int_literal(HIGHER),
+        ]);
+    let hits = query(
+        event_history_filter_with_fields(0, &extra_names)
+            .with_where_clause(ua::ContentFilter::init().with_elements(&[equal_high])),
+    )?;
+    assert_eq!(
+        messages(hits),
+        vec!["Counter odd alarm".to_owned()],
+        "Equal 9007199254740993 只应命中 HIGHER 事件"
+    );
+
+    let less_equal_low = ua::ContentFilterElement::init()
+        .with_filter_operator(ua::FilterOperator::LESSTHANOREQUAL)
+        .with_filter_operands(&[
+            Box::new(operand("Counter")) as Box<dyn FilterOperand>,
+            int_literal(LOWER),
+        ]);
+    let hits = query(
+        event_history_filter_with_fields(0, &extra_names)
+            .with_where_clause(ua::ContentFilter::init().with_elements(&[less_equal_low])),
+    )?;
+    assert_eq!(
+        messages(hits),
+        vec!["Counter even alarm".to_owned()],
+        "LessThanOrEqual 9007199254740992 不应把 HIGHER 舍入后纳入"
+    );
+
+    let between_high = ua::ContentFilterElement::init()
+        .with_filter_operator(ua::FilterOperator::BETWEEN)
+        .with_filter_operands(&[
+            Box::new(operand("Counter")) as Box<dyn FilterOperand>,
+            int_literal(HIGHER),
+            int_literal(HIGHER),
+        ]);
+    let hits = query(
+        event_history_filter_with_fields(0, &extra_names)
+            .with_where_clause(ua::ContentFilter::init().with_elements(&[between_high])),
+    )?;
+    assert_eq!(
+        messages(hits),
+        vec!["Counter odd alarm".to_owned()],
+        "Between [HIGHER, HIGHER] 只应命中 HIGHER 事件"
+    );
+
+    let inlist_high = ua::ContentFilterElement::init()
+        .with_filter_operator(ua::FilterOperator::INLIST)
+        .with_filter_operands(&[
+            Box::new(operand("Counter")) as Box<dyn FilterOperand>,
+            int_literal(HIGHER),
+        ]);
+    let hits = query(
+        event_history_filter_with_fields(0, &extra_names)
+            .with_where_clause(ua::ContentFilter::init().with_elements(&[inlist_high])),
+    )?;
+    assert_eq!(
+        messages(hits),
+        vec!["Counter odd alarm".to_owned()],
+        "InList [HIGHER] 只应命中 HIGHER 事件"
+    );
+
+    let inlist_low = ua::ContentFilterElement::init()
+        .with_filter_operator(ua::FilterOperator::INLIST)
+        .with_filter_operands(&[
+            Box::new(operand("Counter")) as Box<dyn FilterOperand>,
+            int_literal(LOWER),
+        ]);
+    let hits = query(
+        event_history_filter_with_fields(0, &extra_names)
+            .with_where_clause(ua::ContentFilter::init().with_elements(&[inlist_low])),
+    )?;
+    assert_eq!(
+        messages(hits),
+        vec!["Counter even alarm".to_owned()],
+        "InList [LOWER] 只应命中 LOWER 事件"
+    );
+
+    drop(query);
+    history.disconnect();
+    Ok(())
+}
+
+#[tokio::test]
+async fn event_history_rejects_exponential_where_clause() -> Result<()> {
+    let port = free_port()?;
+    let (endpoint, _server) = TestServer::start(port, POINTS)?;
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, NAMESPACE_URI).await?;
+    let process = ua::NodeId::string(ns, "Process");
+    disconnect(client).await;
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .context("系统时间早于 Unix epoch")?
+        .as_nanos();
+    let start = ua::DateTime::try_from_unix_timestamp_nanos(i128::try_from(now)? - 60_000_000_000)?;
+    let end = ua::DateTime::try_from_unix_timestamp_nanos(i128::try_from(now)? + 60_000_000_000)?;
+    let mut history = connect_sync(&endpoint, &SecuritySettings::default())?;
+
+    use open62541::{DataType as _, FilterOperand};
+    let operand = |name: &str| {
+        ua::SimpleAttributeOperand::init()
+            .with_type_definition_id(ua::NodeId::ns0(open62541_sys::UA_NS0ID_BASEEVENTTYPE))
+            .with_browse_path(&[ua::QualifiedName::new(0, name)])
+            .with_attribute_id(&ua::AttributeId::VALUE)
+    };
+    let reference = |index: u32| -> Box<dyn FilterOperand> {
+        Box::new(ua::ElementOperand::init().with_index(index))
+    };
+    // 29 个 OR(ElementOperand(i+1), ElementOperand(i+1)) + 末尾普通比较。
+    let mut elements: Vec<_> = (0..29u32)
+        .map(|index| {
+            ua::ContentFilterElement::init()
+                .with_filter_operator(ua::FilterOperator::OR)
+                .with_filter_operands(&[reference(index + 1), reference(index + 1)])
+        })
+        .collect();
+    elements.push(
+        ua::ContentFilterElement::init()
+            .with_filter_operator(ua::FilterOperator::EQUALS)
+            .with_filter_operands(&[
+                Box::new(operand("Message")) as Box<dyn FilterOperand>,
+                Box::new(ua::LiteralOperand::new(ua::Variant::scalar(
+                    ua::String::new("x")?,
+                ))),
+            ]),
+    );
+    let filter = event_history_filter_with_fields(0, &[])
+        .with_where_clause(ua::ContentFilter::init().with_elements(&elements));
+    let started = std::time::Instant::now();
+    let error = read_event_history_with_filter(&mut history, &process, &start, &end, 0, &filter)
+        .expect_err("超预算 WhereClause 应返回错误状态");
+    assert!(
+        error.to_string().contains("BadFilterNotAllowed"),
+        "应返回 BadFilterNotAllowed: {error:#}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "服务端应在有界时间内拒绝超预算过滤器"
+    );
+    history.disconnect();
     Ok(())
 }
 
