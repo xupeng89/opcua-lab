@@ -26,15 +26,16 @@ use std::{
 };
 
 use super::address_space::{
-    NodeLayout, namespace_transition, point_node_registered, refresh_custom_type_member_data_types,
-    refresh_structure_member_values, refresh_structure_point_data_sources, register_enum_node,
-    register_event_types_added, register_object_node, register_object_types, register_point_node,
-    register_struct_node, register_variable_types, relocate_namespaces, remove_enum_node,
-    remove_event_type_node, remove_object_node, remove_object_type_node, remove_point_node,
-    remove_struct_node, remove_variable_type_node, resolve_layout_namespace,
-    sync_object_type_instances, sync_variable_type_instances, update_all_historizing,
-    update_enum_node, update_event_type_node, update_object_node, update_object_type_node,
-    update_point_metadata, update_struct_node, update_variable_type_node,
+    NodeLayout, detach_reparented_children_before_object_removal, namespace_transition,
+    point_node_registered, refresh_custom_type_member_data_types, refresh_structure_member_values,
+    refresh_structure_point_data_sources, register_enum_node, register_event_types_added,
+    register_object_node, register_object_types, register_point_node, register_struct_node,
+    register_variable_types, relocate_namespaces, remove_enum_node, remove_event_type_node,
+    remove_object_node, remove_object_type_node, remove_point_node, remove_struct_node,
+    remove_variable_type_node, resolve_layout_namespace, sync_object_type_instances,
+    sync_variable_type_instances, update_all_historizing, update_enum_node, update_event_type_node,
+    update_object_node, update_object_type_node, update_point_metadata, update_struct_node,
+    update_variable_type_node,
 };
 use super::address_space::{register_view_node, remove_view_node};
 use super::events::EventConfigSlot;
@@ -223,6 +224,13 @@ pub(crate) fn apply_points_delta(
         .collect::<Vec<_>>();
     removed_objects.sort_by_key(|object| std::cmp::Reverse(object_depth(object, points_before)));
     for object in removed_objects {
+        detach_reparented_children_before_object_removal(
+            server,
+            layout,
+            points_before,
+            points_after,
+            &object.id,
+        )?;
         remove_object_node(server, layout, &object.id)?;
         if hidden_objects.contains(object.id.as_str()) {
             layout.skipped_objects.insert(object.id.clone());

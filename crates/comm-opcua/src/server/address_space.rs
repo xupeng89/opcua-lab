@@ -2153,10 +2153,21 @@ pub(crate) fn update_object_node(
     }
 
     if before.parent != after.parent {
-        let old_parent = resolve_object_parent_node(layout, before, ns)?;
+        let old_parent = match resolve_object_parent_node(layout, before, ns) {
+            Ok(node) => node,
+            Err(error) => match before.parent.as_deref() {
+                Some(parent)
+                    if !layout.objects.contains_key(parent)
+                        && !layout.skipped_objects.contains(parent) =>
+                {
+                    ua::NodeId::string(ns, parent)
+                }
+                _ => return Err(error),
+            },
+        };
         let new_parent = resolve_object_parent_node(layout, after, ns)?;
         server
-            .delete_reference(
+            .delete_reference_if_exists(
                 &old_parent,
                 &ua::NodeId::ns0(UA_NS0ID_ORGANIZES),
                 &node_id.clone().into(),
@@ -2305,6 +2316,81 @@ fn rename_node_browse_name(
                 true,
             )
             .with_context(|| format!("恢复节点 {node_id} 的引用失败"))?;
+    }
+    Ok(())
+}
+
+/// 删除被移除对象前，先摘除仍存活但改挂到新父对象的子对象/点位层级引用。
+///
+/// open62541 的 `deleteNode` 会级联删除没有其他层级父引用的子节点；若子对象/点位只是
+/// 改挂父对象而非被删除，需先断开旧父引用，避免被旧父对象级联删除。
+pub(crate) fn detach_reparented_children_before_object_removal(
+    server: &Server,
+    layout: &NodeLayout,
+    points_before: &PointsConfig,
+    points_after: &PointsConfig,
+    object_id: &str,
+) -> Result<()> {
+    let Some((parent_ns, parent_node_id)) = layout.objects.get(object_id).cloned() else {
+        return Ok(());
+    };
+    for old in &points_before.objects {
+        if old.parent.as_deref() != Some(object_id) {
+            continue;
+        }
+        let Some(next) = points_after.objects.iter().find(|item| item.id == old.id) else {
+            continue;
+        };
+        if next.parent == old.parent {
+            continue;
+        }
+        let Some((child_ns, child_node_id)) = layout.objects.get(&old.id).cloned() else {
+            continue;
+        };
+        if child_ns != parent_ns {
+            continue;
+        }
+        server
+            .delete_reference_if_exists(
+                &parent_node_id,
+                &ua::NodeId::ns0(UA_NS0ID_ORGANIZES),
+                &child_node_id.into(),
+                true,
+                true,
+            )
+            .with_context(|| format!("摘除对象 {object_id} 下子对象 {} 的旧父引用失败", old.id))?;
+    }
+    for old in &points_before.points {
+        if old.parent != object_id {
+            continue;
+        }
+        let Some(next) = points_after.points.iter().find(|item| item.id == old.id) else {
+            continue;
+        };
+        if next.parent == old.parent {
+            continue;
+        }
+        let Some(ns) = resolve_node_namespace(
+            old.namespace.as_deref(),
+            &layout.primary,
+            &layout.namespace_uris,
+            &layout.ns_list,
+        ) else {
+            continue;
+        };
+        if ns != parent_ns {
+            continue;
+        }
+        let child_node_id = ua::NodeId::string(ns, &old.id);
+        server
+            .delete_reference_if_exists(
+                &parent_node_id,
+                &ua::NodeId::ns0(UA_NS0ID_HASCOMPONENT),
+                &child_node_id.into(),
+                true,
+                true,
+            )
+            .with_context(|| format!("摘除对象 {object_id} 下点位 {} 的旧父引用失败", old.id))?;
     }
     Ok(())
 }
@@ -2890,19 +2976,21 @@ pub(crate) fn update_point_metadata(
     }
 
     if before.parent != after.parent {
-        let (old_parent_ns, old_parent_node) = layout
-            .objects
-            .get(&before.parent)
-            .with_context(|| format!("找不到点位 {} 的旧父对象 {}", after.id, before.parent))?;
-        anyhow::ensure!(*old_parent_ns == ns, "旧父对象与点位的 namespace 不一致");
+        let old_parent_node = match layout.objects.get(&before.parent) {
+            Some((old_parent_ns, old_parent_node)) => {
+                anyhow::ensure!(*old_parent_ns == ns, "旧父对象与点位的 namespace 不一致");
+                old_parent_node.clone()
+            }
+            None => ua::NodeId::string(ns, &before.parent),
+        };
         let (new_parent_ns, new_parent_node) = layout
             .objects
             .get(&after.parent)
             .with_context(|| format!("找不到点位 {} 的新父对象 {}", after.id, after.parent))?;
         anyhow::ensure!(*new_parent_ns == ns, "新父对象与点位的 namespace 不一致");
         server
-            .delete_reference(
-                old_parent_node,
+            .delete_reference_if_exists(
+                &old_parent_node,
                 &ua::NodeId::ns0(UA_NS0ID_HASCOMPONENT),
                 &node_id.clone().into(),
                 true,

@@ -6259,3 +6259,121 @@ access = "read_write"
     let _ = server.wait();
     Ok(())
 }
+
+/// 同一次重载删除旧父对象，并将存活子对象与点位改挂到新父对象：
+/// 旧父引用已随父对象删除而消失，更新父引用时应容错跳过并建立新父引用。
+#[tokio::test]
+async fn parent_removal_with_child_reparenting_hot_reloads_incrementally() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let initial = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+[[objects]]
+id = "OldParent"
+parent = "Process"
+browse_name = "OldParent"
+display_name = "旧父对象"
+
+[[objects]]
+id = "ChildObject"
+parent = "OldParent"
+browse_name = "ChildObject"
+display_name = "子对象"
+
+[[points]]
+id = "ChildPoint"
+parent = "OldParent"
+browse_name = "ChildPoint"
+display_name = "子点位"
+data_type = "double"
+initial_value = 6.5
+access = "read_write"
+"#;
+    let updated = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+[[objects]]
+id = "NewParent"
+parent = "Process"
+browse_name = "NewParent"
+display_name = "新父对象"
+
+[[objects]]
+id = "ChildObject"
+parent = "NewParent"
+browse_name = "ChildObject"
+display_name = "子对象"
+
+[[points]]
+id = "ChildPoint"
+parent = "NewParent"
+browse_name = "ChildPoint"
+display_name = "子点位"
+data_type = "double"
+initial_value = 6.5
+access = "read_write"
+"#;
+    let config = TempConfig::write(port, &common::server_toml(port), initial)?;
+    let points_file = config.dir().join("config").join("points.toml");
+    let (mut server, mut logs) = spawn_server_capture(config.dir())?;
+
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, "urn:dtsp:opcua:lab").await?;
+    let old_parent = ua::NodeId::string(ns, "OldParent");
+    let new_parent = ua::NodeId::string(ns, "NewParent");
+    assert_eq!(
+        child_names(&client, &old_parent).await?,
+        vec!["ChildPoint".to_owned()]
+    );
+    assert_eq!(
+        read_browse_name_text(&client, &new_parent).await?,
+        None,
+        "新父对象初始不应存在"
+    );
+    assert_eq!(
+        read_browse_name_text(&client, &ua::NodeId::string(ns, "ChildObject")).await?,
+        Some("ChildObject".to_owned())
+    );
+
+    std::fs::write(&points_file, updated)?;
+    let applied = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+
+    assert_eq!(
+        read_browse_name_text(&client, &old_parent).await?,
+        None,
+        "旧父对象应已删除"
+    );
+    assert_eq!(
+        child_names(&client, &new_parent).await?,
+        vec!["ChildPoint".to_owned()]
+    );
+    let (organized, _) = client
+        .browse(
+            &ua::BrowseDescription::default()
+                .with_node_id(&new_parent)
+                .with_reference_type_id(&ua::NodeId::ns0(open62541_sys::UA_NS0ID_ORGANIZES))
+                .with_include_subtypes(true),
+        )
+        .await?;
+    assert!(
+        organized
+            .iter()
+            .any(|reference| { reference.browse_name().name().as_str() == Some("ChildObject") }),
+        "ChildObject 应已改挂到 NewParent 下"
+    );
+    let child_point = ua::NodeId::string(ns, "ChildPoint");
+    assert_eq!(read_typed_value(&client, &child_point).await?, "6.500");
+    write_typed_value(&client, &child_point, "7.5").await?;
+    assert_eq!(read_typed_value(&client, &child_point).await?, "7.500");
+
+    let _ = client.disconnect().await;
+    let _ = server.kill();
+    let _ = server.wait();
+    Ok(())
+}
