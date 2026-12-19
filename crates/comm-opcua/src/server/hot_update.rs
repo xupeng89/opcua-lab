@@ -791,6 +791,7 @@ pub(crate) fn try_apply_points_reload(
         Err(error) => return IncrementalOutcome::Failed(error),
     };
 
+    let previous_history = current_store(history_slot);
     let next_history = match HistoryStore::from_config(
         &next.history,
         history_point_configs(&next),
@@ -799,15 +800,16 @@ pub(crate) fn try_apply_points_reload(
         Ok(store) => Arc::new(store),
         Err(error) => {
             restore_point_store_values(point_store, &converted_values);
-            return IncrementalOutcome::Failed(error);
+            return IncrementalOutcome::Rejected(format!("初始化历史存储失败: {error:#}"));
         }
     };
-    next_history.merge_from(&current_store(history_slot));
+    next_history.merge_from(&previous_history);
     // 先换入新历史存储：新点位的 `Historizing` 判定与数据源回调都要看到新 store。
-    *history_slot.write().unwrap_or_else(|err| err.into_inner()) = next_history;
+    *history_slot.write().unwrap_or_else(|err| err.into_inner()) = Arc::clone(&next_history);
 
     if let Err(error) = apply_points_store(point_store, &next) {
         restore_point_store_values(point_store, &converted_values);
+        *history_slot.write().unwrap_or_else(|err| err.into_inner()) = previous_history;
         return IncrementalOutcome::Failed(error);
     }
 
@@ -827,6 +829,7 @@ pub(crate) fn try_apply_points_reload(
             &live.event_types,
         ) {
             restore_point_store_values(point_store, &converted_values);
+            *history_slot.write().unwrap_or_else(|err| err.into_inner()) = previous_history;
             return IncrementalOutcome::Failed(error);
         }
         let count = u32::try_from(next.points.len()).unwrap_or(u32::MAX);

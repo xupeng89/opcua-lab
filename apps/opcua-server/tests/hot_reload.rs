@@ -2763,7 +2763,7 @@ retention_secs = 3600
 
     // 仅调整全局历史参数：增量应用不重建，已有历史窗口保留。
     let adjusted = updated.replace("capacity = 16", "capacity = 24");
-    std::fs::write(&points_file, adjusted)?;
+    std::fs::write(&points_file, &adjusted)?;
     let applied = wait_for_line(
         &mut logs,
         "[ConfigReload]",
@@ -2773,6 +2773,61 @@ retention_secs = 3600
     assert!(applied.contains("对象 +0 -0 ~0"), "{applied}");
     assert!(applied.contains("会话与订阅保持"), "{applied}");
     assert_eq!(read_typed_value(&client, &temperature).await?, "32.000");
+
+    // 历史 SQLite 路径不可打开：在线拒绝本次变更，旧配置、历史窗口与会话订阅保持，不重建 Server。
+    let blocked_path = config.dir().join("config").join("blocked-history.sqlite3");
+    std::fs::create_dir_all(&blocked_path)?;
+    let blocked = adjusted.replace(
+        "retention_secs = 3600",
+        "retention_secs = 3600\nsqlite_path = \"blocked-history.sqlite3\"",
+    );
+    assert!(
+        blocked.contains("blocked-history.sqlite3"),
+        "测试配置替换失败"
+    );
+    std::fs::write(&points_file, &blocked)?;
+    let rejected = wait_for_line(&mut logs, "[ConfigReload]", "拒绝 points.toml 变更").await?;
+    assert!(
+        rejected.contains("初始化历史存储失败"),
+        "历史存储不可用应作为配置拒绝: {rejected}"
+    );
+    assert!(server.try_wait()?.is_none(), "配置被拒绝后进程不应退出");
+    assert_eq!(
+        read_typed_value(&client, &temperature).await?,
+        "32.000",
+        "被拒绝的历史配置不应影响既有点位"
+    );
+    let attr = client
+        .read_attribute(&temperature, ua::AttributeId::HISTORIZING_T)
+        .await?;
+    assert_eq!(
+        attr.value()
+            .and_then(|variant| variant.to_scalar::<ua::Boolean>())
+            .map(|value| value.value()),
+        Some(true),
+        "被拒绝的历史配置不应回滚旧历史开关"
+    );
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .context("系统时间早于 epoch")?
+        .as_nanos() as i128;
+    let start = ua::DateTime::try_from_unix_timestamp_nanos(now - 60_000_000_000)
+        .context("构造 HistoryRead 起始时间失败")?;
+    let end = ua::DateTime::try_from_unix_timestamp_nanos(now + 60_000_000_000)
+        .context("构造 HistoryRead 结束时间失败")?;
+    let mut history_client = open62541::Client::new(&endpoint)?;
+    let values = read_raw_history(&mut history_client, &temperature, &start, &end, 0)?;
+    history_client.disconnect();
+    let doubles: Vec<f64> = values
+        .iter()
+        .filter_map(|value| value.value())
+        .filter_map(|variant| variant.to_scalar::<ua::Double>())
+        .map(|value| value.value())
+        .collect();
+    assert!(
+        doubles.ends_with(&[31.0, 32.0]),
+        "被拒绝的历史配置不应丢失已记录的历史样本: {doubles:?}"
+    );
 
     let _ = server.kill();
     let _ = server.wait();
