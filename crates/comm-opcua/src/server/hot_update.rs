@@ -444,7 +444,7 @@ pub(crate) fn apply_points_delta(
         if before.members != item.members || before.super_type != item.super_type {
             object_membership_changed = true;
         }
-        update_object_type_node(server, layout, points_before, before, item)?;
+        update_object_type_node(server, layout, points_before, points_after, before, item)?;
     }
     let mut variable_membership_changed = false;
     for item in &delta.variable_types_updated {
@@ -637,7 +637,14 @@ pub(crate) fn apply_points_delta(
     let object_type_supers: HashMap<String, Option<String>> = points_before
         .object_types
         .iter()
-        .map(|item| (item.id.clone(), item.super_type.clone()))
+        .map(|item| {
+            let parent = item
+                .super_type
+                .as_deref()
+                .and_then(|super_type| points_before.object_type_by_reference(super_type))
+                .map(|parent| parent.id.clone());
+            (item.id.clone(), parent)
+        })
         .collect();
     let mut removed_object_types: Vec<&ObjectTypeConfig> =
         delta.object_types_removed.iter().collect();
@@ -1209,11 +1216,8 @@ fn plan_namespace_exposure(
                 continue;
             }
             if let Some(super_type) = item.super_type.as_deref()
-                && points_after
-                    .object_types
-                    .iter()
-                    .any(|candidate| candidate.id == super_type)
-                && !object_types.contains(super_type)
+                && let Some(parent) = points_after.object_type_by_reference(super_type)
+                && !object_types.contains(&parent.id)
             {
                 continue;
             }
@@ -1311,11 +1315,8 @@ fn plan_namespace_exposure(
                 }
             }
             if let Some(type_definition) = item.type_definition.as_deref()
-                && points_after
-                    .object_types
-                    .iter()
-                    .any(|candidate| candidate.id == type_definition)
-                && !object_types.contains(type_definition)
+                && let Some(parent) = points_after.object_type_by_reference(type_definition)
+                && !object_types.contains(&parent.id)
             {
                 continue;
             }
@@ -1598,7 +1599,14 @@ fn plan_namespace_exposure(
     let object_type_supers: HashMap<String, Option<String>> = points_before
         .object_types
         .iter()
-        .map(|item| (item.id.clone(), item.super_type.clone()))
+        .map(|item| {
+            let parent = item
+                .super_type
+                .as_deref()
+                .and_then(|super_type| points_before.object_type_by_reference(super_type))
+                .map(|parent| parent.id.clone());
+            (item.id.clone(), parent)
+        })
         .collect();
     plan.hide_object_types
         .sort_by_key(|item| std::cmp::Reverse(super_depth(&item.id, &object_type_supers)));

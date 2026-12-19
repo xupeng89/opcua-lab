@@ -472,19 +472,41 @@ fn validate_super_type_cycles(kind: &str, types: &[(&str, Option<&str>)]) -> Res
     Ok(())
 }
 
+/// `super_type` 链不能成环；ObjectType 的父引用同时支持配置内类型 ID 与按标识符映射的
+/// 字符串 NodeId，环检测按同一映射归一化后再沿父类型链遍历。
+fn validate_object_type_super_type_cycles(config: &PointsConfig) -> Result<()> {
+    let types = &config.object_types;
+    for item in types {
+        let mut seen = HashSet::new();
+        let mut current = Some(item.id.as_str());
+        while let Some(value) = current {
+            if !seen.insert(value) {
+                bail!("{}: ObjectType 的 super_type 存在循环依赖", item.id);
+            }
+            current = types
+                .iter()
+                .find(|candidate| candidate.id == value)
+                .and_then(|candidate| candidate.super_type.as_deref())
+                .and_then(|super_type| {
+                    config
+                        .object_type_by_reference(super_type)
+                        .map(|parent| parent.id.as_str())
+                });
+        }
+    }
+    Ok(())
+}
+
 /// `super_type` 链不能成环；VariableType 的父引用同时支持配置内类型 ID 与按标识符映射的
 /// 字符串 NodeId，环检测按同一映射归一化后再沿父类型链遍历。
 fn validate_variable_type_super_type_cycles(config: &PointsConfig) -> Result<()> {
     let types = &config.variable_types;
-    for (id, _) in types
-        .iter()
-        .map(|item| (item.id.as_str(), item.super_type.as_deref()))
-    {
+    for item in types {
         let mut seen = HashSet::new();
-        let mut current = Some(id);
+        let mut current = Some(item.id.as_str());
         while let Some(value) = current {
             if !seen.insert(value) {
-                bail!("{id}: VariableType 的 super_type 存在循环依赖");
+                bail!("{}: VariableType 的 super_type 存在循环依赖", item.id);
             }
             current = types
                 .iter()
@@ -1092,6 +1114,12 @@ pub fn validate_points(config: &PointsConfig) -> Result<()> {
         }
         if let Some(super_type) = object_type.super_type.as_deref() {
             validate_super_type("ObjectType", &object_type.id, super_type, &object_type_ids)?;
+            if config
+                .object_type_by_reference(super_type)
+                .is_some_and(|parent| parent.id == object_type.id)
+            {
+                bail!("{}: ObjectType 的 super_type 不能指向自身", object_type.id);
+            }
         }
         validate_type_members(
             "ObjectType",
@@ -1101,14 +1129,7 @@ pub fn validate_points(config: &PointsConfig) -> Result<()> {
             &config.struct_types,
         )?;
     }
-    validate_super_type_cycles(
-        "ObjectType",
-        &config
-            .object_types
-            .iter()
-            .map(|item| (item.id.as_str(), item.super_type.as_deref()))
-            .collect::<Vec<_>>(),
-    )?;
+    validate_object_type_super_type_cycles(config)?;
     for variable_type in &config.variable_types {
         validate_type_definition_common(
             "VariableType",
@@ -1313,16 +1334,13 @@ pub fn validate_points(config: &PointsConfig) -> Result<()> {
 
         if let Some(type_definition) = object.type_definition.as_deref() {
             validate_type_reference("Object", &object.id, type_definition, &object_type_ids)?;
-            if let Some(object_type) = config
-                .object_types
-                .iter()
-                .find(|item| item.id == type_definition)
+            if let Some(object_type) = config.object_type_by_reference(type_definition)
                 && object_type.is_abstract
             {
                 bail!(
                     "对象 {} 不能实例化抽象 ObjectType {}",
                     object.id,
-                    type_definition
+                    object_type.id
                 );
             }
         }
@@ -2251,21 +2269,23 @@ pub fn validate_namespaces_for_endpoint(
             continue;
         }
         if let Some(super_type) = item.super_type.as_deref()
-            && let Some(&super_ns) = object_type_ns.get(super_type)
+            && let Some(parent) = points.object_type_by_reference(super_type)
+            && let Some(&super_ns) = object_type_ns.get(parent.id.as_str())
         {
             if !exposed.contains(super_ns) {
                 warn_skipped(
                     "ObjectType",
                     &item.id,
                     own,
-                    &format!("的父类型 {super_type} 的 namespace {super_ns} 未暴露"),
+                    &format!("的父类型 {} 的 namespace {super_ns} 未暴露", parent.id),
                 );
                 continue;
             }
             if own != super_ns {
                 bail!(
-                    "端点 {endpoint_id}: ObjectType {} 的 namespace {own} 与父类型 {super_type} 的 namespace {super_ns} 不一致",
-                    item.id
+                    "端点 {endpoint_id}: ObjectType {} 的 namespace {own} 与父类型 {} 的 namespace {super_ns} 不一致",
+                    item.id,
+                    parent.id
                 );
             }
         }
@@ -2413,21 +2433,23 @@ pub fn validate_namespaces_for_endpoint(
             continue;
         }
         if let Some(type_definition) = object.type_definition.as_deref()
-            && let Some(&type_ns) = object_type_ns.get(type_definition)
+            && let Some(object_type) = points.object_type_by_reference(type_definition)
+            && let Some(&type_ns) = object_type_ns.get(object_type.id.as_str())
         {
             if !exposed.contains(type_ns) {
                 warn_skipped(
                     "Object",
                     &object.id,
                     own,
-                    &format!("的类型 {type_definition} 的 namespace {type_ns} 未暴露"),
+                    &format!("的类型 {} 的 namespace {type_ns} 未暴露", object_type.id),
                 );
                 continue;
             }
             if own != type_ns {
                 bail!(
-                    "端点 {endpoint_id}: Object {} 的 namespace {own} 与类型 {type_definition} 的 namespace {type_ns} 不一致",
-                    object.id
+                    "端点 {endpoint_id}: Object {} 的 namespace {own} 与类型 {} 的 namespace {type_ns} 不一致",
+                    object.id,
+                    object_type.id
                 );
             }
         }
@@ -3885,6 +3907,14 @@ type_definition = "TemperatureType"
             validate_points(&parse(&with_object)).expect_err("抽象 ObjectType 不应可实例化");
         assert!(error.to_string().contains("抽象 ObjectType"), "{error}");
 
+        let with_object_node_id = with_object.replace(
+            "type_definition = \"TankType\"",
+            "type_definition = \"ns=2;s=TankType\"",
+        );
+        let error = validate_points(&parse(&with_object_node_id))
+            .expect_err("字符串 NodeId 引用抽象 ObjectType 也不应可实例化");
+        assert!(error.to_string().contains("抽象 ObjectType"), "{error}");
+
         let abstract_variable_type = TYPE_POINTS.replace(
             "super_type = \"i=63\"\ndata_type = \"double\"",
             "super_type = \"i=63\"\ndata_type = \"double\"\nis_abstract = true",
@@ -4100,6 +4130,49 @@ data_type = "double"
         )
         .expect_err("字符串 NodeId 父类型跨命名空间应报错");
         assert!(error.to_string().contains("父类型 BaseTemp"), "{error}");
+
+        let cross_object = r#"
+[[object_types]]
+id = "TankType"
+display_name = "储罐类型"
+
+[[objects]]
+id = "Tank1"
+namespace = "urn:other"
+browse_name = "Tank1"
+display_name = "1 号罐"
+type_definition = "ns=2;s=TankType"
+"#;
+        let config = parse(cross_object);
+        validate_points(&config).expect("points 校验不解析默认主命名空间");
+        let error = validate_namespaces_for_endpoint(
+            &config,
+            &["urn:dtsp:opcua:lab".to_string(), "urn:other".to_string()],
+            "opcua-main",
+        )
+        .expect_err("字符串 NodeId 对象类型跨命名空间应报错");
+        assert!(error.to_string().contains("类型 TankType"), "{error}");
+
+        let cross_object_super = r#"
+[[object_types]]
+id = "BaseTank"
+display_name = "储罐基类"
+
+[[object_types]]
+id = "TankType"
+namespace = "urn:other"
+display_name = "储罐类型"
+super_type = "ns=2;s=BaseTank"
+"#;
+        let config = parse(cross_object_super);
+        validate_points(&config).expect("points 校验不解析默认主命名空间");
+        let error = validate_namespaces_for_endpoint(
+            &config,
+            &["urn:dtsp:opcua:lab".to_string(), "urn:other".to_string()],
+            "opcua-main",
+        )
+        .expect_err("字符串 NodeId 对象父类型跨命名空间应报错");
+        assert!(error.to_string().contains("父类型 BaseTank"), "{error}");
     }
 
     #[test]
@@ -4154,6 +4227,34 @@ super_type = "BaseTemp"
         let unknown = valid.replace("super_type = \"BaseTank\"", "super_type = \"NoSuch\"");
         let error = validate_points(&parse(&unknown)).expect_err("未知 super_type 应报错");
         assert!(error.to_string().contains("super_type"), "{error}");
+
+        let object_string_ref = valid.replace(
+            "id = \"TankType\"\ndisplay_name = \"储罐类型\"\nsuper_type = \"BaseTank\"",
+            "id = \"TankType\"\ndisplay_name = \"储罐类型\"\nsuper_type = \"ns=2;s=BaseTank\"",
+        );
+        validate_points(&parse(&object_string_ref))
+            .expect("字符串 NodeId super_type 映射配置内 ObjectType 应通过校验");
+
+        let object_string_self = valid.replace(
+            "id = \"TankType\"\ndisplay_name = \"储罐类型\"\nsuper_type = \"BaseTank\"",
+            "id = \"TankType\"\ndisplay_name = \"储罐类型\"\nsuper_type = \"ns=2;s=TankType\"",
+        );
+        let error = validate_points(&parse(&object_string_self))
+            .expect_err("对象字符串 NodeId 自引用应报错");
+        assert!(error.to_string().contains("不能指向自身"), "{error}");
+
+        let object_string_cycle = valid
+            .replace(
+                "id = \"BaseTank\"\ndisplay_name = \"储罐基类\"",
+                "id = \"BaseTank\"\ndisplay_name = \"储罐基类\"\nsuper_type = \"ns=2;s=TankType\"",
+            )
+            .replace(
+                "id = \"TankType\"\ndisplay_name = \"储罐类型\"\nsuper_type = \"BaseTank\"",
+                "id = \"TankType\"\ndisplay_name = \"储罐类型\"\nsuper_type = \"ns=2;s=BaseTank\"",
+            );
+        let error = validate_points(&parse(&object_string_cycle))
+            .expect_err("对象字符串 NodeId 循环 super_type 应报错");
+        assert!(error.to_string().contains("循环依赖"), "{error}");
 
         let string_ref = valid.replace(
             "id = \"TempType\"\ndisplay_name = \"温度类型\"\nsuper_type = \"BaseTemp\"",

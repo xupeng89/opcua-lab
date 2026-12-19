@@ -7370,3 +7370,198 @@ type_definition = "ns=2;s=AuxChild"
     let _ = server.wait();
     Ok(())
 }
+
+#[tokio::test]
+async fn node_id_string_object_type_references_hot_reload_incrementally() -> Result<()> {
+    tokio::task::LocalSet::new()
+        .run_until(Box::pin(
+            node_id_string_object_type_references_hot_reloads_incrementally_inner(),
+        ))
+        .await
+}
+
+async fn node_id_string_object_type_references_hot_reloads_incrementally_inner() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let initial = r#"[[objects]]
+id = "AuxRoot"
+namespace = "urn:dtsp:opcua:aux"
+browse_name = "AuxRoot"
+display_name = "AuxRoot"
+
+[[object_types]]
+id = "AuxBaseA"
+namespace = "urn:dtsp:opcua:aux"
+display_name = "AuxBaseA"
+members = [
+  { browse_name = "BaseAProp", display_name = "Base A Prop", data_type = "double", property = true },
+]
+
+[[object_types]]
+id = "AuxChild"
+namespace = "urn:dtsp:opcua:aux"
+display_name = "AuxChild"
+super_type = "ns=2;s=AuxBaseA"
+members = [
+  { browse_name = "ChildProp", display_name = "Child Prop", data_type = "double", property = true },
+]
+
+[[objects]]
+id = "AuxDevice"
+namespace = "urn:dtsp:opcua:aux"
+parent = "AuxRoot"
+browse_name = "AuxDevice"
+display_name = "AuxDevice"
+type_definition = "ns=2;s=AuxChild"
+"#;
+    let updated = initial
+        .replace("AuxBaseA", "AuxBaseB")
+        .replace("BaseAProp", "BaseBProp")
+        .replace("Base A Prop", "Base B Prop");
+    assert!(
+        updated.contains("super_type = \"ns=2;s=AuxBaseB\""),
+        "测试配置替换失败"
+    );
+    assert!(updated.contains("BaseBProp"), "测试配置替换失败");
+    let switched = format!(
+        "{}\n[[object_types]]\nid = \"AuxAlt\"\nnamespace = \"urn:dtsp:opcua:aux\"\ndisplay_name = \"AuxAlt\"\nmembers = [\n  {{ browse_name = \"AltProp\", display_name = \"Alt Prop\", data_type = \"double\", property = true }},\n]\n",
+        updated.replace(
+            "type_definition = \"ns=2;s=AuxChild\"",
+            "type_definition = \"ns=2;s=AuxAlt\""
+        )
+    );
+    assert!(
+        switched.contains("type_definition = \"ns=2;s=AuxAlt\""),
+        "测试配置替换失败"
+    );
+    let hidden = switched
+        .replace(
+            "id = \"AuxBaseB\"\nnamespace = \"urn:dtsp:opcua:aux\"\n",
+            "id = \"AuxBaseB\"\nnamespace = \"urn:dtsp:opcua:unexposed\"\n",
+        )
+        .replace(
+            "id = \"AuxChild\"\nnamespace = \"urn:dtsp:opcua:aux\"\n",
+            "id = \"AuxChild\"\nnamespace = \"urn:dtsp:opcua:unexposed\"\n",
+        )
+        .replace(
+            "id = \"AuxAlt\"\nnamespace = \"urn:dtsp:opcua:aux\"\n",
+            "id = \"AuxAlt\"\nnamespace = \"urn:dtsp:opcua:unexposed\"\n",
+        )
+        .replace(
+            "id = \"AuxDevice\"\nnamespace = \"urn:dtsp:opcua:aux\"\n",
+            "id = \"AuxDevice\"\nnamespace = \"urn:dtsp:opcua:unexposed\"\n",
+        );
+    assert!(hidden.contains("id = \"AuxBaseB\"\nnamespace = \"urn:dtsp:opcua:unexposed\""));
+    assert!(hidden.contains("id = \"AuxDevice\"\nnamespace = \"urn:dtsp:opcua:unexposed\""));
+
+    let config = TempConfig::write(
+        port,
+        &common::server_toml_with_namespaces(port, &["urn:dtsp:opcua:lab", "urn:dtsp:opcua:aux"]),
+        initial,
+    )?;
+    let points_file = config.dir().join("config").join("points.toml");
+    let (mut server, mut logs) = spawn_server_capture(config.dir())?;
+
+    let client = wait_connectable(&endpoint).await?;
+    let aux_ns = resolve_namespace(&client, "urn:dtsp:opcua:aux").await?;
+    let aux_child = ua::NodeId::string(aux_ns, "AuxChild");
+    let aux_base_a = ua::NodeId::string(aux_ns, "AuxBaseA");
+    let aux_base_b = ua::NodeId::string(aux_ns, "AuxBaseB");
+    let aux_alt = ua::NodeId::string(aux_ns, "AuxAlt");
+    let aux_device = ua::NodeId::string(aux_ns, "AuxDevice");
+
+    assert_eq!(
+        subtype_parents(&client, &aux_child).await?,
+        vec![aux_base_a],
+        "字符串 NodeId ObjectType.super_type 应指向 aux 中真实父类型节点"
+    );
+    assert_eq!(
+        type_definition_refs(&client, &aux_device).await?,
+        vec![aux_child.clone()],
+        "字符串 NodeId 对象 type_definition 应指向 aux 中真实类型节点"
+    );
+    let children = child_names(&client, &aux_device).await?;
+    assert!(
+        children.iter().any(|name| name == "BaseAProp")
+            && children.iter().any(|name| name == "ChildProp"),
+        "对象应实例化父链上的 BaseAProp 与 ChildProp: {children:?}"
+    );
+
+    std::fs::write(&points_file, &updated)?;
+    let applied = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+    assert_eq!(
+        subtype_parents(&client, &aux_child).await?,
+        vec![aux_base_b.clone()],
+        "切换字符串 NodeId 父类型后 ObjectType.super_type 应指向 AuxBaseB"
+    );
+    assert_eq!(
+        type_definition_refs(&client, &aux_device).await?,
+        vec![aux_child.clone()],
+        "父类型切换后对象应仍指向 AuxChild"
+    );
+    let children = child_names(&client, &aux_device).await?;
+    assert!(
+        children.iter().any(|name| name == "BaseBProp")
+            && children.iter().any(|name| name == "ChildProp"),
+        "父类型切换后对象应同步 BaseBProp 与 ChildProp: {children:?}"
+    );
+    assert!(
+        !children.iter().any(|name| name == "BaseAProp"),
+        "父类型切换后不应残留 BaseAProp: {children:?}"
+    );
+
+    std::fs::write(&points_file, &switched)?;
+    let applied = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+    assert_eq!(
+        type_definition_refs(&client, &aux_device).await?,
+        vec![aux_alt.clone()],
+        "切换字符串 NodeId 对象 type_definition 后应指向 AuxAlt"
+    );
+    let children = child_names(&client, &aux_device).await?;
+    assert!(
+        children.iter().any(|name| name == "AltProp"),
+        "切换对象类型后应同步 AltProp: {children:?}"
+    );
+    assert!(
+        !children.iter().any(|name| name == "ChildProp")
+            && !children.iter().any(|name| name == "BaseBProp"),
+        "切换对象类型后不应残留旧类型成员: {children:?}"
+    );
+
+    std::fs::write(&points_file, &hidden)?;
+    let applied = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+    for node in [&aux_child, &aux_base_b, &aux_alt, &aux_device] {
+        assert_eq!(
+            read_browse_name_text(&client, node).await?,
+            None,
+            "命名空间隐藏后节点 {node:?} 应被删除"
+        );
+    }
+
+    std::fs::write(&points_file, &switched)?;
+    let applied = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+    assert_eq!(
+        subtype_parents(&client, &aux_child).await?,
+        vec![aux_base_b],
+        "重新暴露后字符串 super_type 子类型应恢复 HasSubtype 引用"
+    );
+    assert_eq!(
+        type_definition_refs(&client, &aux_device).await?,
+        vec![aux_alt],
+        "重新暴露后对象应恢复字符串 NodeId 类型定义引用"
+    );
+    let children = child_names(&client, &aux_device).await?;
+    assert!(
+        children.iter().any(|name| name == "AltProp"),
+        "重新暴露后对象应恢复类型成员: {children:?}"
+    );
+
+    let _ = client.disconnect().await;
+    let _ = server.kill();
+    let _ = server.wait();
+    Ok(())
+}

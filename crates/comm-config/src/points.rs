@@ -462,6 +462,20 @@ impl PointsConfig {
         Ok(self)
     }
 
+    /// 按配置 ID 或字符串 NodeId 文本（如 `ns=2;s=DeviceType`）查找配置内 ObjectType。
+    pub fn object_type_by_reference(&self, reference: &str) -> Option<&ObjectTypeConfig> {
+        self.object_types
+            .iter()
+            .find(|object_type| object_type.id == reference)
+            .or_else(|| {
+                node_id_string_identifier(reference).and_then(|identifier| {
+                    self.object_types
+                        .iter()
+                        .find(|object_type| object_type.id == identifier)
+                })
+            })
+    }
+
     /// 按配置 ID 或字符串 NodeId 文本（如 `ns=2;s=TemperatureType`）查找配置内 VariableType。
     pub fn variable_type_by_reference(&self, reference: &str) -> Option<&VariableTypeConfig> {
         self.variable_types

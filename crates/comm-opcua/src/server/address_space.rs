@@ -1498,21 +1498,22 @@ pub(crate) fn configure_server(
             let super_type = match object_type.super_type.as_deref() {
                 None => ua::NodeId::ns0(UA_NS0ID_BASEOBJECTTYPE),
                 Some(text) => {
-                    if let Some((super_ns, super_node)) = object_types.get(text) {
-                        anyhow::ensure!(
-                            *super_ns == ns,
-                            "ObjectType {} 与父类型 {} 的 namespace 不一致",
-                            object_type.id,
-                            text
-                        );
-                        super_node.clone()
-                    } else if points.object_types.iter().any(|item| item.id == text) {
-                        if skipped_object_types.contains(text) {
+                    if let Some(parent) = points.object_type_by_reference(text) {
+                        if let Some((super_ns, super_node)) = object_types.get(&parent.id) {
+                            anyhow::ensure!(
+                                *super_ns == ns,
+                                "ObjectType {} 与父类型 {} 的 namespace 不一致",
+                                object_type.id,
+                                parent.id
+                            );
+                            super_node.clone()
+                        } else if skipped_object_types.contains(&parent.id) {
                             skipped_object_types.insert(object_type.id.clone());
                             continue;
+                        } else {
+                            unresolved.push(object_type);
+                            continue;
                         }
-                        unresolved.push(object_type);
-                        continue;
                     } else {
                         text.parse::<ua::NodeId>().with_context(|| {
                             format!(
@@ -1738,22 +1739,24 @@ pub(crate) fn configure_server(
 
             let display_name = ua::LocalizedText::new("zh-CN", &object.display_name)?;
 
-            // 自定义 ObjectType：可引用配置内 [[object_types]] 的 id，也可填 NodeId 文本。
+            // 自定义 ObjectType：可引用配置内 [[object_types]] 的 id 或按标识符映射的字符串 NodeId，也可填外部 NodeId 文本。
             let type_definition = match object.type_definition.as_deref() {
                 None => ua::NodeId::ns0(UA_NS0ID_BASEOBJECTTYPE),
                 Some(text) => {
-                    if let Some((type_ns, type_node_id)) = object_types.get(text) {
-                        anyhow::ensure!(
-                            *type_ns == ns,
-                            "Object {} 与类型 {} 的 namespace 不一致",
-                            object.id,
-                            text
-                        );
-                        type_node_id.clone()
-                    } else if points.object_types.iter().any(|item| item.id == text) {
-                        // 类型定义所在 ns 未暴露，对象无法注册；子节点随父对象一起跳过。
-                        skipped_objects.insert(object.id.clone());
-                        continue;
+                    if let Some(parent) = points.object_type_by_reference(text) {
+                        if let Some((type_ns, type_node_id)) = object_types.get(&parent.id) {
+                            anyhow::ensure!(
+                                *type_ns == ns,
+                                "Object {} 与类型 {} 的 namespace 不一致",
+                                object.id,
+                                parent.id
+                            );
+                            type_node_id.clone()
+                        } else {
+                            // 类型定义所在 ns 未暴露，对象无法注册；子节点随父对象一起跳过。
+                            skipped_objects.insert(object.id.clone());
+                            continue;
+                        }
                     } else {
                         text.parse().with_context(|| {
                             format!("Object {} 的 type_definition 无法解析: {text}", object.id)
@@ -2037,7 +2040,8 @@ pub(crate) fn register_object_node(
     Ok(())
 }
 
-/// 解析对象 `type_definition` 对应的类型节点；None 表示引用的自定义 ObjectType 被跳过。
+/// 解析对象 `type_definition` 对应的类型节点；配置内 ObjectType 支持按标识符映射的字符串
+/// NodeId，引用类型被跳过时返回 None。
 fn resolve_object_type_node(
     layout: &NodeLayout,
     points: &PointsConfig,
@@ -2047,16 +2051,17 @@ fn resolve_object_type_node(
     match object.type_definition.as_deref() {
         None => Ok(Some(ua::NodeId::ns0(UA_NS0ID_BASEOBJECTTYPE))),
         Some(text) => {
-            if let Some((type_ns, type_node_id)) = layout.object_types.get(text) {
+            if let Some(parent) = points.object_type_by_reference(text) {
+                let Some((type_ns, type_node_id)) = layout.object_types.get(&parent.id) else {
+                    return Ok(None);
+                };
                 anyhow::ensure!(
                     *type_ns == object_ns,
                     "Object {} 与类型 {} 的 namespace 不一致",
                     object.id,
-                    text
+                    parent.id
                 );
                 Ok(Some(type_node_id.clone()))
-            } else if points.object_types.iter().any(|item| item.id == text) {
-                Ok(None)
             } else {
                 Ok(Some(text.parse().with_context(|| {
                     format!("Object {} 的 type_definition 无法解析: {text}", object.id)
@@ -2101,27 +2106,12 @@ fn resolve_old_object_type_node(
     match before.type_definition.as_deref() {
         None => Ok(ua::NodeId::ns0(UA_NS0ID_BASEOBJECTTYPE)),
         Some(text) => {
-            if let Some((_, node_id)) = layout.object_types.get(text) {
-                return Ok(node_id.clone());
-            }
-            if let Ok(node_id) = text.parse::<ua::NodeId>() {
-                if let Some(identifier) = node_id
-                    .as_string()
-                    .and_then(|(_, value)| value.as_str().map(str::to_owned))
-                {
-                    if let Some((_, migrated)) = layout.object_types.get(&identifier) {
-                        return Ok(migrated.clone());
-                    }
+            if let Some(parent) = points_before.object_type_by_reference(text) {
+                if let Some((_, node_id)) = layout.object_types.get(&parent.id) {
+                    return Ok(node_id.clone());
                 }
-                return Ok(node_id);
-            }
-            if points_before
-                .object_types
-                .iter()
-                .any(|item| item.id == text)
-            {
                 let ns = old_config_namespace(layout, before.namespace.as_deref(), fallback_ns);
-                return Ok(ua::NodeId::string(ns, text));
+                return Ok(ua::NodeId::string(ns, &parent.id));
             }
             text.parse::<ua::NodeId>().with_context(|| {
                 format!("Object {} 的 type_definition 无法解析: {text}", before.id)
@@ -4128,21 +4118,22 @@ pub(crate) fn register_object_types(
             let super_type = match object_type.super_type.as_deref() {
                 None => ua::NodeId::ns0(UA_NS0ID_BASEOBJECTTYPE),
                 Some(text) => {
-                    if let Some((super_ns, super_node)) = layout.object_types.get(text) {
-                        anyhow::ensure!(
-                            *super_ns == ns,
-                            "ObjectType {} 与父类型 {} 的 namespace 不一致",
-                            object_type.id,
-                            text
-                        );
-                        super_node.clone()
-                    } else if all_points.object_types.iter().any(|item| item.id == text) {
-                        if skipped.contains(text) {
+                    if let Some(parent) = all_points.object_type_by_reference(text) {
+                        if let Some((super_ns, super_node)) = layout.object_types.get(&parent.id) {
+                            anyhow::ensure!(
+                                *super_ns == ns,
+                                "ObjectType {} 与父类型 {} 的 namespace 不一致",
+                                object_type.id,
+                                parent.id
+                            );
+                            super_node.clone()
+                        } else if skipped.contains(&parent.id) {
                             skipped.insert(object_type.id.clone());
                             continue;
+                        } else {
+                            unresolved.push(object_type);
+                            continue;
                         }
-                        unresolved.push(object_type);
-                        continue;
                     } else {
                         text.parse::<ua::NodeId>().with_context(|| {
                             format!(
@@ -4354,9 +4345,11 @@ fn resolve_old_type_super_node(
     }
 }
 
-/// 解析 ObjectType 的父类型节点：配置内自定义类型优先，否则按 NodeId 解析。
+/// 解析 ObjectType 的父类型节点：配置内自定义类型（含按标识符映射的字符串 NodeId）优先，
+/// 否则按 NodeId 解析。
 fn object_type_super_node(
     layout: &NodeLayout,
+    points: &PointsConfig,
     ns: u16,
     super_type: Option<&str>,
     owner_id: &str,
@@ -4364,10 +4357,15 @@ fn object_type_super_node(
     match super_type {
         None => Ok(ua::NodeId::ns0(UA_NS0ID_BASEOBJECTTYPE)),
         Some(text) => {
-            if let Some((super_ns, super_node)) = layout.object_types.get(text) {
+            if let Some(parent) = points.object_type_by_reference(text) {
+                let (super_ns, super_node) =
+                    layout.object_types.get(&parent.id).with_context(|| {
+                        format!("ObjectType {owner_id} 的父类型 {} 未注册", parent.id)
+                    })?;
                 anyhow::ensure!(
                     *super_ns == ns,
-                    "ObjectType {owner_id} 与父类型 {text} 的 namespace 不一致"
+                    "ObjectType {owner_id} 与父类型 {} 的 namespace 不一致",
+                    parent.id
                 );
                 Ok(super_node.clone())
             } else {
@@ -4417,6 +4415,7 @@ pub(crate) fn update_object_type_node(
     server: &Server,
     layout: &NodeLayout,
     points_before: &PointsConfig,
+    points_after: &PointsConfig,
     before: &ObjectTypeConfig,
     after: &ObjectTypeConfig,
 ) -> Result<()> {
@@ -4424,8 +4423,13 @@ pub(crate) fn update_object_type_node(
         return Ok(());
     };
     if before.browse_name() != after.browse_name() {
-        let super_type =
-            object_type_super_node(layout, ns, after.super_type.as_deref(), &after.id)?;
+        let super_type = object_type_super_node(
+            layout,
+            points_after,
+            ns,
+            after.super_type.as_deref(),
+            &after.id,
+        )?;
         let detached = detach_type_node_refs(server, &node_id)?;
         delete_aggregate_children(server, &node_id);
         server
@@ -4457,12 +4461,7 @@ pub(crate) fn update_object_type_node(
         let old_super = resolve_old_type_super_node(
             layout,
             &layout.object_types,
-            |text| {
-                points_before
-                    .object_types
-                    .iter()
-                    .any(|item| item.id == text)
-            },
+            |text| points_before.object_type_by_reference(text).is_some(),
             before.namespace.as_deref(),
             before.super_type.as_deref(),
             UA_NS0ID_BASEOBJECTTYPE,
@@ -4470,7 +4469,13 @@ pub(crate) fn update_object_type_node(
             &after.id,
             ns,
         )?;
-        let new_super = object_type_super_node(layout, ns, after.super_type.as_deref(), &after.id)?;
+        let new_super = object_type_super_node(
+            layout,
+            points_after,
+            ns,
+            after.super_type.as_deref(),
+            &after.id,
+        )?;
         if old_super != new_super {
             server
                 .delete_reference_if_exists(
@@ -4698,6 +4703,7 @@ pub(crate) fn sync_variable_type_instances(
 }
 
 /// 收集对象类型（含配置内父类型链）最终生效的成员声明；同名成员由子类型覆盖。
+/// 类型定义与链上 `super_type` 均支持配置内类型 ID 或按标识符映射的字符串 NodeId。
 fn collect_object_type_members(
     points: &PointsConfig,
     type_definition: Option<&str>,
@@ -4705,20 +4711,18 @@ fn collect_object_type_members(
     let mut chain: Vec<&comm_config::ObjectTypeConfig> = Vec::new();
     let mut current = type_definition;
     let mut visited = HashSet::new();
-    while let Some(id) = current {
-        if !visited.insert(id.to_owned()) {
+    while let Some(reference) = current {
+        let Some(definition) = points.object_type_by_reference(reference) else {
+            break;
+        };
+        if !visited.insert(definition.id.clone()) {
             break;
         }
-        let Some(definition) = points.object_types.iter().find(|item| item.id == id) else {
-            break;
-        };
         chain.push(definition);
-        current = match definition.super_type.as_deref() {
-            Some(super_type) if points.object_types.iter().any(|item| item.id == super_type) => {
-                Some(super_type)
-            }
-            _ => None,
-        };
+        current = definition
+            .super_type
+            .as_deref()
+            .filter(|super_type| points.object_type_by_reference(super_type).is_some());
     }
     flatten_type_members(chain.into_iter().rev().flat_map(|item| item.members.iter()))
 }
