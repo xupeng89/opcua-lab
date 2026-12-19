@@ -1388,16 +1388,13 @@ pub fn validate_points(config: &PointsConfig) -> Result<()> {
 
         if let Some(type_definition) = point.type_definition.as_deref() {
             validate_type_reference("Point", &point.id, type_definition, &variable_type_ids)?;
-            if let Some(variable_type) = config
-                .variable_types
-                .iter()
-                .find(|item| item.id == type_definition)
+            if let Some(variable_type) = config.variable_type_by_reference(type_definition)
                 && variable_type.is_abstract
             {
                 bail!(
                     "点位 {} 不能实例化抽象 VariableType {}",
                     point.id,
-                    type_definition
+                    variable_type.id
                 );
             }
             if !config.point_type_definition_accepts(point) {
@@ -2504,21 +2501,26 @@ pub fn validate_namespaces_for_endpoint(
             }
         }
         if let Some(type_definition) = point.type_definition.as_deref()
-            && let Some(&type_ns) = variable_type_ns.get(type_definition)
+            && let Some(variable_type) = points.variable_type_by_reference(type_definition)
+            && let Some(&type_ns) = variable_type_ns.get(variable_type.id.as_str())
         {
             if !exposed.contains(type_ns) {
                 warn_skipped(
                     "Point",
                     &point.id,
                     own,
-                    &format!("的变量类型 {type_definition} 的 namespace {type_ns} 未暴露"),
+                    &format!(
+                        "的变量类型 {} 的 namespace {type_ns} 未暴露",
+                        variable_type.id
+                    ),
                 );
                 continue;
             }
             if own != type_ns {
                 bail!(
-                    "端点 {endpoint_id}: Point {} 的 namespace {own} 与变量类型 {type_definition} 的 namespace {type_ns} 不一致",
-                    point.id
+                    "端点 {endpoint_id}: Point {} 的 namespace {own} 与变量类型 {} 的 namespace {type_ns} 不一致",
+                    point.id,
+                    variable_type.id
                 );
             }
         }
@@ -3858,6 +3860,14 @@ type_definition = "TemperatureType"
         let error = validate_points(&parse(&abstract_variable_type))
             .expect_err("抽象 VariableType 不应可实例化");
         assert!(error.to_string().contains("抽象 VariableType"), "{error}");
+
+        let abstract_variable_type_node_id = abstract_variable_type.replace(
+            "type_definition = \"TemperatureType\"",
+            "type_definition = \"ns=2;s=TemperatureType\"",
+        );
+        let error = validate_points(&parse(&abstract_variable_type_node_id))
+            .expect_err("字符串 NodeId 引用抽象 VariableType 也不应可实例化");
+        assert!(error.to_string().contains("抽象 VariableType"), "{error}");
     }
 
     #[test]
@@ -4020,6 +4030,20 @@ struct_type = "PidParam"
             "opcua-main",
         )
         .expect_err("跨命名空间引用变量类型应报错");
+        assert!(error.to_string().contains("变量类型"), "{error}");
+
+        let cross_node_id = cross.replace(
+            "type_definition = \"TemperatureType\"",
+            "type_definition = \"ns=2;s=TemperatureType\"",
+        );
+        let config = parse(&cross_node_id);
+        validate_points(&config).expect("points 校验不解析默认主命名空间");
+        let error = validate_namespaces_for_endpoint(
+            &config,
+            &["urn:dtsp:opcua:lab".to_string(), "urn:other".to_string()],
+            "opcua-main",
+        )
+        .expect_err("字符串 NodeId 引用配置内变量类型跨命名空间也应报错");
         assert!(error.to_string().contains("变量类型"), "{error}");
     }
 
