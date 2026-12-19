@@ -29,7 +29,7 @@ use super::address_space::{
     NodeLayout, detach_reparented_children_before_object_removal, namespace_transition,
     point_node_registered, refresh_custom_type_member_data_types, refresh_structure_member_values,
     refresh_structure_point_data_sources, register_enum_node, register_event_types_added,
-    register_object_node, register_object_types, register_point_node, register_struct_node,
+    register_object_node, register_object_types, register_point_node, register_struct_types,
     register_variable_types, relocate_namespaces, remove_enum_node, remove_event_type_node,
     remove_object_node, remove_object_type_node, remove_point_node, remove_struct_node,
     remove_variable_type_node, resolve_layout_namespace, sync_object_type_instances,
@@ -357,7 +357,11 @@ pub(crate) fn apply_points_delta(
     for item in &exposure.hide_event_types {
         remove_event_type_node(server, layout, item)?;
     }
-    for item in &exposure.hide_structs {
+    let before_struct_supers = struct_supers(points_before);
+    let mut hidden_structs: Vec<&StructTypeConfig> = exposure.hide_structs.iter().collect();
+    hidden_structs
+        .sort_by_key(|item| std::cmp::Reverse(super_depth(&item.id, &before_struct_supers)));
+    for item in hidden_structs {
         remove_struct_node(server, layout, &item.id)?;
     }
     for item in &exposure.hide_enums {
@@ -368,12 +372,14 @@ pub(crate) fn apply_points_delta(
     for enum_config in delta.enums_added.iter().chain(exposure.show_enums.iter()) {
         register_enum_node(server, layout, enum_config)?;
     }
-    for struct_type in delta
+    let added_structs: Vec<StructTypeConfig> = delta
         .structs_added
         .iter()
         .chain(exposure.show_structs.iter())
-    {
-        register_struct_node(server, layout, struct_type)?;
+        .cloned()
+        .collect();
+    if !added_structs.is_empty() {
+        register_struct_types(server, layout, points_after, &added_structs)?;
     }
     let added_object_types: Vec<ObjectTypeConfig> = delta
         .object_types_added
@@ -413,7 +419,7 @@ pub(crate) fn apply_points_delta(
         else {
             continue;
         };
-        update_struct_node(server, layout, before, item)?;
+        update_struct_node(server, layout, points_before, points_after, before, item)?;
     }
     if !old_struct_specs.is_empty() {
         let changed_structs: HashSet<String> = old_struct_specs.keys().cloned().collect();
@@ -609,24 +615,9 @@ pub(crate) fn apply_points_delta(
     for item in &delta.enums_removed {
         remove_enum_node(server, layout, &item.id)?;
     }
-    let struct_node_ids: HashMap<String, String> = layout
-        .struct_types
-        .iter()
-        .map(|(id, (_, node_id, _))| (node_id.to_string(), id.clone()))
-        .collect();
-    let struct_supers: HashMap<String, Option<String>> = points_before
-        .struct_types
-        .iter()
-        .map(|item| {
-            let parent = item
-                .super_type
-                .as_deref()
-                .and_then(|text| struct_node_ids.get(text).cloned());
-            (item.id.clone(), parent)
-        })
-        .collect();
     let mut removed_structs: Vec<&StructTypeConfig> = delta.structs_removed.iter().collect();
-    removed_structs.sort_by_key(|item| std::cmp::Reverse(super_depth(&item.id, &struct_supers)));
+    removed_structs
+        .sort_by_key(|item| std::cmp::Reverse(super_depth(&item.id, &before_struct_supers)));
     for item in removed_structs {
         remove_struct_node(server, layout, &item.id)?;
     }
@@ -1171,6 +1162,21 @@ fn view_registered_in_layout(
     true
 }
 
+fn struct_supers(points: &PointsConfig) -> HashMap<String, Option<String>> {
+    points
+        .struct_types
+        .iter()
+        .map(|item| {
+            let parent = item
+                .super_type
+                .as_deref()
+                .and_then(|reference| points.struct_type_by_reference(reference))
+                .map(|parent| parent.id.clone());
+            (item.id.clone(), parent)
+        })
+        .collect()
+}
+
 fn super_depth(id: &str, supers: &HashMap<String, Option<String>>) -> usize {
     let mut depth = 0usize;
     let mut current = supers.get(id).and_then(|value| value.as_deref());
@@ -1206,21 +1212,35 @@ fn plan_namespace_exposure(
         .filter(|item| namespace_visible(item.namespace.as_deref()))
         .map(|item| item.id.clone())
         .collect();
-    let structs: HashSet<String> = points_after
-        .struct_types
-        .iter()
-        .filter(|item| {
-            namespace_visible(item.namespace.as_deref())
-                && item.fields.iter().all(|field| {
-                    field.data_type != comm_config::PointDataType::Enum
-                        || field
-                            .enum_type
-                            .as_deref()
-                            .is_some_and(|id| enums.contains(id))
-                })
-        })
-        .map(|item| item.id.clone())
-        .collect();
+    let mut structs = HashSet::new();
+    loop {
+        let mut changed = false;
+        for item in &points_after.struct_types {
+            if structs.contains(&item.id) || !namespace_visible(item.namespace.as_deref()) {
+                continue;
+            }
+            if let Some(super_type) = item.super_type.as_deref()
+                && let Some(parent) = points_after.struct_type_by_reference(super_type)
+                && !structs.contains(&parent.id)
+            {
+                continue;
+            }
+            if !item.fields.iter().all(|field| {
+                field.data_type != comm_config::PointDataType::Enum
+                    || field
+                        .enum_type
+                        .as_deref()
+                        .is_some_and(|id| enums.contains(id))
+            }) {
+                continue;
+            }
+            structs.insert(item.id.clone());
+            changed = true;
+        }
+        if !changed {
+            break;
+        }
+    }
 
     let mut object_types = HashSet::new();
     loop {

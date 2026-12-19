@@ -1380,103 +1380,66 @@ pub(crate) fn configure_server(
     }
 
     // 配置级 Structure DataType：DataType 节点 + 默认二进制编码节点 + StructureDescription 注册。
-    // 所属 namespace 未暴露时跳过（validator 已输出 warning）。
+    // super_type 可引用配置内同类结构类型，按依赖顺序创建；所属 namespace 未暴露时跳过
+    // （validator 已输出 warning）。
     let mut struct_types: HashMap<String, (u16, ua::NodeId, StructureSpec)> = HashMap::new();
-    for struct_type in &points.struct_types {
-        let Some(ns) = resolve_node_namespace(
-            struct_type.namespace.as_deref(),
-            primary,
-            &opcua.namespace_uris,
-            &ns_list,
-        ) else {
-            continue;
-        };
-        let super_type = match struct_type.super_type.as_deref() {
-            Some(text) => text.parse::<ua::NodeId>().with_context(|| {
-                format!(
-                    "StructType {} 的 super_type 无法解析: {text}",
-                    struct_type.id
-                )
-            })?,
-            None => ua::NodeId::ns0(UA_NS0ID_STRUCTURE),
-        };
-        let node_id = ua::NodeId::string(ns, &struct_type.id);
-        let display_name = ua::LocalizedText::new("zh-CN", &struct_type.display_name)?;
-        let mut attributes = ua::DataTypeAttributes::default().with_display_name(&display_name);
-        if let Some(description) = struct_type.description.as_deref() {
-            attributes =
-                attributes.with_description(&ua::LocalizedText::new("zh-CN", description)?);
+    let mut skipped_structs: HashSet<String> = HashSet::new();
+    let mut pending_structs: Vec<&comm_config::StructTypeConfig> =
+        points.struct_types.iter().collect();
+    while !pending_structs.is_empty() {
+        let before = pending_structs.len();
+        let mut unresolved = Vec::new();
+        for struct_type in pending_structs {
+            if skipped_structs.contains(&struct_type.id) {
+                continue;
+            }
+            let Some(ns) = resolve_node_namespace(
+                struct_type.namespace.as_deref(),
+                primary,
+                &opcua.namespace_uris,
+                &ns_list,
+            ) else {
+                skipped_structs.insert(struct_type.id.clone());
+                continue;
+            };
+            let super_type = match struct_type.super_type.as_deref() {
+                None => ua::NodeId::ns0(UA_NS0ID_STRUCTURE),
+                Some(text) => {
+                    if let Some(parent) = points.struct_type_by_reference(text) {
+                        if let Some((super_ns, super_node, _)) = struct_types.get(&parent.id) {
+                            anyhow::ensure!(
+                                *super_ns == ns,
+                                "StructType {} 与父类型 {} 的 namespace 不一致",
+                                struct_type.id,
+                                parent.id
+                            );
+                            super_node.clone()
+                        } else if skipped_structs.contains(&parent.id) {
+                            skipped_structs.insert(struct_type.id.clone());
+                            continue;
+                        } else {
+                            unresolved.push(struct_type);
+                            continue;
+                        }
+                    } else {
+                        text.parse::<ua::NodeId>().with_context(|| {
+                            format!(
+                                "StructType {} 的 super_type 无法解析: {text}",
+                                struct_type.id
+                            )
+                        })?
+                    }
+                }
+            };
+            let (node_id, spec) =
+                add_struct_type_registered(&server, ns, super_type, struct_type, &enum_nodes)?;
+            struct_types.insert(struct_type.id.clone(), (ns, node_id, spec));
         }
-        server
-            .add_data_type_node(DataTypeNode {
-                requested_new_node_id: Some(node_id.clone()),
-                parent_node_id: super_type,
-                reference_type_id: ua::NodeId::ns0(UA_NS0ID_HASSUBTYPE),
-                browse_name: ua::QualifiedName::new(ns, struct_type.browse_name()),
-                attributes,
-            })
-            .with_context(|| format!("注册结构类型 {} 失败", struct_type.id))?;
-
-        // 默认二进制编码节点：无层级父节点（与标准 NodeSet 一致），
-        // 只通过 DataType --HasEncoding--> Encoding 引用关联。
-        let encoding_id = format!("{}__Encoding_DefaultBinary", struct_type.id);
-        let encoding_node_id = ua::NodeId::string(ns, &encoding_id);
-        let encoding_display = ua::LocalizedText::new("zh-CN", "Default Binary")?;
-        server
-            .add_object_node(ObjectNode {
-                requested_new_node_id: Some(encoding_node_id.clone()),
-                parent_node_id: ua::NodeId::null(),
-                reference_type_id: ua::NodeId::null(),
-                browse_name: ua::QualifiedName::new(0, "Default Binary"),
-                type_definition: ua::NodeId::ns0(UA_NS0ID_DATATYPEENCODINGTYPE),
-                attributes: ua::ObjectAttributes::default().with_display_name(&encoding_display),
-            })
-            .with_context(|| format!("注册结构类型 {} 的编码节点失败", struct_type.id))?;
-        server
-            .add_reference(
-                &node_id,
-                &ua::NodeId::ns0(UA_NS0ID_HASENCODING),
-                &ua::ExpandedNodeId::from(encoding_node_id.clone()),
-                true,
-            )
-            .with_context(|| format!("关联结构类型 {} 的编码节点失败", struct_type.id))?;
-
-        let mut field_nodes = Vec::with_capacity(struct_type.fields.len());
-        let mut names = Vec::with_capacity(struct_type.fields.len());
-        let mut kinds = Vec::with_capacity(struct_type.fields.len());
-        for field in &struct_type.fields {
-            let (kind, data_type_node) =
-                struct_field_ua_type(ns, &struct_type.id, field, &enum_nodes)?;
-            let description = field.description.as_deref().unwrap_or(&field.name);
-            field_nodes.push(
-                ua::StructureField::new(&field.name, &data_type_node, description)
-                    .with_context(|| format!("构造结构字段 {} 失败", field.name))?,
-            );
-            names.push(field.name.clone());
-            kinds.push(kind);
-        }
-        let definition = ua::StructureDefinition::new(
-            ua::Array::from_slice(&field_nodes),
-            encoding_node_id.clone(),
-            ua::NodeId::ns0(UA_NS0ID_STRUCTURE),
+        anyhow::ensure!(
+            unresolved.len() < before,
+            "StructType super_type 无法解析：父类型不存在或存在循环依赖"
         );
-        let description = ua::StructureDescription::new_structure(
-            node_id.clone(),
-            ua::QualifiedName::new(ns, struct_type.browse_name()),
-            definition,
-        );
-        server
-            .add_data_type_from_description(&ua::ExtensionObject::new(&description))
-            .with_context(|| format!("注册结构类型 {} 的自定义类型失败", struct_type.id))?;
-        let custom_type = server
-            .find_custom_data_type(&node_id)
-            .with_context(|| format!("注册后找不到结构类型 {} 的 UA_DataType", struct_type.id))?;
-        let spec = StructureSpec {
-            data_type: custom_type,
-            names,
-            kinds,
-        };
-        struct_types.insert(struct_type.id.clone(), (ns, node_id, spec));
+        pending_structs = unresolved;
     }
 
     let enum_configs: HashMap<String, EnumConfig> = points
@@ -3851,15 +3814,33 @@ pub(crate) fn remove_enum_node(server: &Server, layout: &mut NodeLayout, id: &st
     Ok(())
 }
 
-fn struct_super_node(struct_type: &StructTypeConfig) -> Result<ua::NodeId> {
-    match struct_type.super_type.as_deref() {
-        Some(text) => text.parse::<ua::NodeId>().with_context(|| {
-            format!(
-                "StructType {} 的 super_type 无法解析: {text}",
-                struct_type.id
-            )
-        }),
+fn struct_super_node(
+    layout: &NodeLayout,
+    points: &PointsConfig,
+    ns: u16,
+    super_type: Option<&str>,
+    owner_id: &str,
+) -> Result<ua::NodeId> {
+    match super_type {
         None => Ok(ua::NodeId::ns0(UA_NS0ID_STRUCTURE)),
+        Some(text) => {
+            if let Some(parent) = points.struct_type_by_reference(text) {
+                let (super_ns, super_node, _) =
+                    layout.struct_types.get(&parent.id).with_context(|| {
+                        format!("StructType {owner_id} 的父类型 {} 未注册", parent.id)
+                    })?;
+                anyhow::ensure!(
+                    *super_ns == ns,
+                    "StructType {owner_id} 与父类型 {} 的 namespace 不一致",
+                    parent.id
+                );
+                Ok(super_node.clone())
+            } else {
+                text.parse::<ua::NodeId>().with_context(|| {
+                    format!("StructType {owner_id} 的 super_type 无法解析: {text}")
+                })
+            }
+        }
     }
 }
 
@@ -3948,21 +3929,14 @@ fn struct_type_description(
     Ok((description, names, kinds))
 }
 
-/// 在线注册 Structure DataType 节点、默认二进制编码与自定义 UA_DataType。
-pub(crate) fn register_struct_node(
+/// 注册结构类型节点、编码节点与自定义 UA_DataType，返回节点 ID 与运行时布局。
+fn add_struct_type_registered(
     server: &Server,
-    layout: &mut NodeLayout,
+    ns: u16,
+    super_type: ua::NodeId,
     struct_type: &StructTypeConfig,
-) -> Result<()> {
-    let Some(ns) = resolve_node_namespace(
-        struct_type.namespace.as_deref(),
-        &layout.primary,
-        &layout.namespace_uris,
-        &layout.ns_list,
-    ) else {
-        return Ok(());
-    };
-    let super_type = struct_super_node(struct_type)?;
+    enum_nodes: &EnumNodeIndex,
+) -> Result<(ua::NodeId, StructureSpec)> {
     let (node_id, encoding_node_id) =
         add_struct_data_type_node(server, ns, super_type, struct_type)?;
     let (description, names, kinds) = struct_type_description(
@@ -3971,22 +3945,107 @@ pub(crate) fn register_struct_node(
         &node_id,
         &encoding_node_id,
         struct_type,
-        &layout.enum_nodes,
+        enum_nodes,
     )?;
     let custom_type = server
         .register_data_type_description(&node_id, &ua::ExtensionObject::new(&description))
         .with_context(|| format!("注册结构类型 {} 的自定义类型失败", struct_type.id))?;
-    let spec = StructureSpec {
-        data_type: custom_type,
-        names,
-        kinds,
-    };
-    layout
+    Ok((
+        node_id,
+        StructureSpec {
+            data_type: custom_type,
+            names,
+            kinds,
+        },
+    ))
+}
+
+/// 在线补注册新增的 StructType（支持配置内父子依赖分层）。
+pub(crate) fn register_struct_types(
+    server: &Server,
+    layout: &mut NodeLayout,
+    all_points: &PointsConfig,
+    added: &[StructTypeConfig],
+) -> Result<()> {
+    let mut skipped: HashSet<String> = all_points
         .struct_types
-        .insert(struct_type.id.clone(), (ns, node_id, spec));
-    layout
-        .struct_configs
-        .insert(struct_type.id.clone(), struct_type.clone());
+        .iter()
+        .filter(|item| {
+            !layout.struct_types.contains_key(&item.id)
+                && !added.iter().any(|new_item| new_item.id == item.id)
+        })
+        .map(|item| item.id.clone())
+        .collect();
+    let mut pending: Vec<&StructTypeConfig> = added
+        .iter()
+        .filter(|item| !layout.struct_types.contains_key(&item.id))
+        .collect();
+    while !pending.is_empty() {
+        let before = pending.len();
+        let mut unresolved = Vec::new();
+        for struct_type in pending {
+            if skipped.contains(&struct_type.id) {
+                continue;
+            }
+            let Some(ns) = resolve_node_namespace(
+                struct_type.namespace.as_deref(),
+                &layout.primary,
+                &layout.namespace_uris,
+                &layout.ns_list,
+            ) else {
+                skipped.insert(struct_type.id.clone());
+                continue;
+            };
+            let super_type = match struct_type.super_type.as_deref() {
+                None => ua::NodeId::ns0(UA_NS0ID_STRUCTURE),
+                Some(text) => {
+                    if let Some(parent) = all_points.struct_type_by_reference(text) {
+                        if let Some((super_ns, super_node, _)) = layout.struct_types.get(&parent.id)
+                        {
+                            anyhow::ensure!(
+                                *super_ns == ns,
+                                "StructType {} 与父类型 {} 的 namespace 不一致",
+                                struct_type.id,
+                                parent.id
+                            );
+                            super_node.clone()
+                        } else if skipped.contains(&parent.id) {
+                            skipped.insert(struct_type.id.clone());
+                            continue;
+                        } else {
+                            unresolved.push(struct_type);
+                            continue;
+                        }
+                    } else {
+                        text.parse::<ua::NodeId>().with_context(|| {
+                            format!(
+                                "StructType {} 的 super_type 无法解析: {text}",
+                                struct_type.id
+                            )
+                        })?
+                    }
+                }
+            };
+            let (node_id, spec) = add_struct_type_registered(
+                server,
+                ns,
+                super_type,
+                struct_type,
+                &layout.enum_nodes,
+            )?;
+            layout
+                .struct_types
+                .insert(struct_type.id.clone(), (ns, node_id, spec));
+            layout
+                .struct_configs
+                .insert(struct_type.id.clone(), struct_type.clone());
+        }
+        anyhow::ensure!(
+            unresolved.len() < before,
+            "StructType super_type 无法解析：父类型不存在或存在循环依赖"
+        );
+        pending = unresolved;
+    }
     Ok(())
 }
 
@@ -3996,6 +4055,8 @@ pub(crate) fn register_struct_node(
 pub(crate) fn update_struct_node(
     server: &Server,
     layout: &mut NodeLayout,
+    points_before: &PointsConfig,
+    points_after: &PointsConfig,
     before: &StructTypeConfig,
     after: &StructTypeConfig,
 ) -> Result<()> {
@@ -4003,7 +4064,21 @@ pub(crate) fn update_struct_node(
         return Ok(());
     };
     let browse_changed = before.browse_name() != after.browse_name();
-    let super_changed = struct_super_node(before)? != struct_super_node(after)?;
+    let old_super = struct_super_node(
+        layout,
+        points_before,
+        ns,
+        before.super_type.as_deref(),
+        &before.id,
+    )?;
+    let new_super = struct_super_node(
+        layout,
+        points_after,
+        ns,
+        after.super_type.as_deref(),
+        &after.id,
+    )?;
+    let super_changed = old_super != new_super;
     let fields_changed = before.fields != after.fields;
     if fields_changed {
         let encoding_node_id =
@@ -4040,7 +4115,7 @@ pub(crate) fn update_struct_node(
         server
             .delete_node(&node_id)
             .with_context(|| format!("重建结构类型 {} 前删除旧节点失败", after.id))?;
-        add_struct_data_type_node(server, ns, struct_super_node(after)?, after)?;
+        add_struct_data_type_node(server, ns, new_super, after)?;
         restore_type_node_refs(server, &node_id, &detached)?;
     } else {
         update_type_metadata(

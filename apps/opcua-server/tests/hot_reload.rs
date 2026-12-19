@@ -7765,3 +7765,170 @@ fields = { CurrentValue = "{value}", BaseTag = "base", ChildTag = "child" }
     let _ = server.wait();
     Ok(())
 }
+
+#[tokio::test]
+async fn node_id_string_struct_type_super_type_hot_reloads_incrementally() -> Result<()> {
+    tokio::task::LocalSet::new()
+        .run_until(Box::pin(
+            node_id_string_struct_type_super_type_hot_reloads_incrementally_inner(),
+        ))
+        .await
+}
+
+async fn node_id_string_struct_type_super_type_hot_reloads_incrementally_inner() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    // 子类型声明在父类型之前，覆盖启动与重新暴露时的依赖排序。
+    let initial = r#"[[objects]]
+id = "AuxRoot"
+namespace = "urn:dtsp:opcua:aux"
+browse_name = "AuxRoot"
+display_name = "AuxRoot"
+
+[[points]]
+id = "AuxParam"
+namespace = "urn:dtsp:opcua:aux"
+parent = "AuxRoot"
+browse_name = "AuxParam"
+display_name = "AuxParam"
+data_type = "structure"
+struct_type = "AuxChild"
+initial_value = { Kp = 1.5, Count = 2 }
+access = "read_write"
+
+[[struct_types]]
+id = "AuxChild"
+namespace = "urn:dtsp:opcua:aux"
+display_name = "AuxChild"
+super_type = "ns=2;s=AuxBaseA"
+fields = [
+  { name = "Kp", data_type = "double" },
+  { name = "Count", data_type = "int32" },
+]
+
+[[struct_types]]
+id = "AuxBaseA"
+namespace = "urn:dtsp:opcua:aux"
+display_name = "AuxBaseA"
+fields = [
+  { name = "Kp", data_type = "double" },
+]
+"#;
+    let updated = initial
+        .replace("AuxBaseA", "AuxBaseB")
+        .replace("display_name = \"AuxBaseB\"", "display_name = \"AuxBaseB\"");
+    assert!(
+        updated.contains("super_type = \"ns=2;s=AuxBaseB\""),
+        "测试配置替换失败"
+    );
+    assert!(updated.contains("id = \"AuxBaseB\""), "测试配置替换失败");
+    let hidden = updated
+        .replace(
+            "id = \"AuxBaseB\"\nnamespace = \"urn:dtsp:opcua:aux\"\n",
+            "id = \"AuxBaseB\"\nnamespace = \"urn:dtsp:opcua:unexposed\"\n",
+        )
+        .replace(
+            "id = \"AuxChild\"\nnamespace = \"urn:dtsp:opcua:aux\"\n",
+            "id = \"AuxChild\"\nnamespace = \"urn:dtsp:opcua:unexposed\"\n",
+        )
+        .replace(
+            "id = \"AuxParam\"\nnamespace = \"urn:dtsp:opcua:aux\"\n",
+            "id = \"AuxParam\"\nnamespace = \"urn:dtsp:opcua:unexposed\"\n",
+        );
+    assert!(hidden.contains("id = \"AuxChild\"\nnamespace = \"urn:dtsp:opcua:unexposed\""));
+    assert!(hidden.contains("id = \"AuxParam\"\nnamespace = \"urn:dtsp:opcua:unexposed\""));
+
+    let config = TempConfig::write(
+        port,
+        &common::server_toml_with_namespaces(port, &["urn:dtsp:opcua:lab", "urn:dtsp:opcua:aux"]),
+        initial,
+    )?;
+    let points_file = config.dir().join("config").join("points.toml");
+    let (mut server, mut logs) = spawn_server_capture(config.dir())?;
+
+    let client = wait_connectable(&endpoint).await?;
+    let aux_ns = resolve_namespace(&client, "urn:dtsp:opcua:aux").await?;
+    let aux_child = ua::NodeId::string(aux_ns, "AuxChild");
+    let aux_base_a = ua::NodeId::string(aux_ns, "AuxBaseA");
+    let aux_base_b = ua::NodeId::string(aux_ns, "AuxBaseB");
+    let aux_param = ua::NodeId::string(aux_ns, "AuxParam");
+
+    assert_eq!(
+        subtype_parents(&client, &aux_child).await?,
+        vec![aux_base_a],
+        "字符串 NodeId StructType.super_type 应指向 aux 中真实父类型节点"
+    );
+    assert_eq!(
+        read_data_type(&client, &aux_param).await?,
+        aux_child,
+        "结构点位 DataType 应指向字符串父链子结构类型"
+    );
+    let (schema, value_before) = read_struct_schema_value(&client, &aux_param).await?;
+    assert_eq!(
+        schema
+            .fields
+            .iter()
+            .map(|field| field.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Kp", "Count"],
+        "结构点位字段应与新结构类型一致"
+    );
+    assert!(
+        value_before.contains("1.5") && value_before.contains('2'),
+        "结构点位当前值应保持初始值: {value_before}"
+    );
+
+    std::fs::write(&points_file, &updated)?;
+    let applied = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+    assert_eq!(
+        subtype_parents(&client, &aux_child).await?,
+        vec![aux_base_b.clone()],
+        "切换字符串 NodeId 父类型后 StructType.super_type 应指向 AuxBaseB"
+    );
+    assert_eq!(
+        read_data_type(&client, &aux_param).await?,
+        aux_child,
+        "父类型切换后结构点位应仍指向 AuxChild"
+    );
+    let (_, value_after) = read_struct_schema_value(&client, &aux_param).await?;
+    assert_eq!(
+        value_after, value_before,
+        "父类型切换后结构点位当前值应保持"
+    );
+
+    std::fs::write(&points_file, &hidden)?;
+    let applied = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+    for node in [&aux_child, &aux_base_b, &aux_param] {
+        assert_eq!(
+            read_browse_name_text(&client, node).await?,
+            None,
+            "命名空间隐藏后结构节点 {node:?} 应被删除"
+        );
+    }
+
+    std::fs::write(&points_file, &updated)?;
+    let applied = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+    assert_eq!(
+        subtype_parents(&client, &aux_child).await?,
+        vec![aux_base_b],
+        "重新暴露后字符串 super_type 子结构应恢复 HasSubtype 引用"
+    );
+    assert_eq!(
+        read_data_type(&client, &aux_param).await?,
+        aux_child,
+        "重新暴露后结构点位 DataType 应恢复指向 AuxChild"
+    );
+    let (_, value_restored) = read_struct_schema_value(&client, &aux_param).await?;
+    assert_eq!(
+        value_restored, value_before,
+        "重新暴露后结构点位当前值应由 PointStore 保留"
+    );
+
+    let _ = client.disconnect().await;
+    let _ = server.kill();
+    let _ = server.wait();
+    Ok(())
+}

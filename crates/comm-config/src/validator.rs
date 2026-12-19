@@ -453,6 +453,31 @@ fn validate_member_initial_value(
     Ok(())
 }
 
+/// `super_type` 链不能成环；StructType 的父引用同时支持配置内类型 ID 与按标识符映射的
+/// 字符串 NodeId，环检测按同一映射归一化后再沿父类型链遍历。
+fn validate_struct_type_super_type_cycles(config: &PointsConfig) -> Result<()> {
+    let types = &config.struct_types;
+    for item in types {
+        let mut seen = HashSet::new();
+        let mut current = Some(item.id.as_str());
+        while let Some(value) = current {
+            if !seen.insert(value) {
+                bail!("{}: StructType 的 super_type 存在循环依赖", item.id);
+            }
+            current = types
+                .iter()
+                .find(|candidate| candidate.id == value)
+                .and_then(|candidate| candidate.super_type.as_deref())
+                .and_then(|super_type| {
+                    config
+                        .struct_type_by_reference(super_type)
+                        .map(|parent| parent.id.as_str())
+                });
+        }
+    }
+    Ok(())
+}
+
 /// `super_type` 链不能成环；ObjectType 的父引用同时支持配置内类型 ID 与按标识符映射的
 /// 字符串 NodeId，环检测按同一映射归一化后再沿父类型链遍历。
 fn validate_object_type_super_type_cycles(config: &PointsConfig) -> Result<()> {
@@ -548,6 +573,11 @@ fn validate_type_reference(
 
 /// 配置级 Structure DataType 定义校验。
 fn validate_struct_types<'a>(config: &'a PointsConfig, ids: &mut HashSet<&'a str>) -> Result<()> {
+    let struct_type_ids: HashSet<&str> = config
+        .struct_types
+        .iter()
+        .map(|item| item.id.as_str())
+        .collect();
     for struct_type in &config.struct_types {
         validate_type_definition_common(
             "StructType",
@@ -560,13 +590,14 @@ fn validate_struct_types<'a>(config: &'a PointsConfig, ids: &mut HashSet<&'a str
         if !ids.insert(struct_type.id.as_str()) {
             bail!("节点 ID 重复: {}", struct_type.id);
         }
-        if let Some(super_type) = struct_type.super_type.as_deref()
-            && (super_type.trim().is_empty() || !looks_like_node_id(super_type))
-        {
-            bail!(
-                "{}: StructType 的 super_type 仅支持 NodeId 文本（如 i=22）",
-                struct_type.id
-            );
+        if let Some(super_type) = struct_type.super_type.as_deref() {
+            validate_super_type("StructType", &struct_type.id, super_type, &struct_type_ids)?;
+            if config
+                .struct_type_by_reference(super_type)
+                .is_some_and(|parent| parent.id == struct_type.id)
+            {
+                bail!("{}: StructType 的 super_type 不能指向自身", struct_type.id);
+            }
         }
         if struct_type.fields.is_empty() {
             bail!("{}: StructType fields 不能为空", struct_type.id);
@@ -1268,6 +1299,7 @@ pub fn validate_points(config: &PointsConfig) -> Result<()> {
     }
 
     validate_struct_types(config, &mut ids)?;
+    validate_struct_type_super_type_cycles(config)?;
     validate_event_types(config, &mut ids)?;
 
     // 枚举类型定义：与对象/点位/方法/视图共用节点 ID 空间。
@@ -2367,6 +2399,27 @@ pub fn validate_namespaces_for_endpoint(
                 "未在该端点 namespace_uris 中暴露",
             );
             continue;
+        }
+        if let Some(super_type) = item.super_type.as_deref()
+            && let Some(parent) = points.struct_type_by_reference(super_type)
+            && let Some(&super_ns) = struct_type_ns.get(parent.id.as_str())
+        {
+            if !exposed.contains(super_ns) {
+                warn_skipped(
+                    "StructType",
+                    &item.id,
+                    own,
+                    &format!("的父类型 {} 的 namespace {super_ns} 未暴露", parent.id),
+                );
+                continue;
+            }
+            if own != super_ns {
+                bail!(
+                    "端点 {endpoint_id}: StructType {} 的 namespace {own} 与父类型 {} 的 namespace {super_ns} 不一致",
+                    item.id,
+                    parent.id
+                );
+            }
         }
         for field in &item.fields {
             let Some(enum_type) = field.enum_type.as_deref() else {
@@ -4203,6 +4256,29 @@ fields = []
         )
         .expect_err("字符串 NodeId 事件父类型跨命名空间应报错");
         assert!(error.to_string().contains("父类型 BaseEvent"), "{error}");
+
+        let cross_struct_super = r#"
+[[struct_types]]
+id = "BaseParam"
+display_name = "基础参数"
+fields = [{ name = "Kp", data_type = "double" }]
+
+[[struct_types]]
+id = "ChildParam"
+namespace = "urn:other"
+display_name = "子参数"
+super_type = "ns=2;s=BaseParam"
+fields = [{ name = "Kp", data_type = "double" }]
+"#;
+        let config = parse(cross_struct_super);
+        validate_points(&config).expect("points 校验不解析默认主命名空间");
+        let error = validate_namespaces_for_endpoint(
+            &config,
+            &["urn:dtsp:opcua:lab".to_string(), "urn:other".to_string()],
+            "opcua-main",
+        )
+        .expect_err("字符串 NodeId 结构父类型跨命名空间应报错");
+        assert!(error.to_string().contains("父类型 BaseParam"), "{error}");
     }
 
     #[test]
@@ -4579,6 +4655,56 @@ access = "read_write"
         let error = validate_points(&parse(&stray_struct_type))
             .expect_err("非 structure 点位不应带 struct_type");
         assert!(error.to_string().contains("struct_type"), "{error}");
+    }
+
+    #[test]
+    fn struct_type_super_type_supports_configured_and_string_node_id_references() {
+        let base = r#"
+[[struct_types]]
+id = "BaseParam"
+display_name = "基础参数"
+fields = [{ name = "Kp", data_type = "double" }]
+
+[[struct_types]]
+id = "ChildParam"
+display_name = "子参数"
+super_type = "SUPER"
+fields = [
+  { name = "Kp", data_type = "double" },
+  { name = "Mode", data_type = "int32" },
+]
+"#;
+        for super_type in ["BaseParam", "ns=2;s=BaseParam"] {
+            let config = parse(&base.replace("SUPER", super_type));
+            validate_points(&config)
+                .unwrap_or_else(|error| panic!("super_type={super_type} 应通过校验: {error}"));
+        }
+
+        for super_type in ["ChildParam", "ns=2;s=ChildParam"] {
+            let self_ref = base.replace("SUPER", super_type);
+            let error = validate_points(&parse(&self_ref)).expect_err("StructType 自引用应报错");
+            assert!(error.to_string().contains("指向自身"), "{error}");
+        }
+
+        let cycle = r#"
+[[struct_types]]
+id = "A"
+display_name = "A"
+super_type = "B"
+fields = [{ name = "X", data_type = "int32" }]
+
+[[struct_types]]
+id = "B"
+display_name = "B"
+super_type = "ns=2;s=A"
+fields = [{ name = "X", data_type = "int32" }]
+"#;
+        let error = validate_points(&parse(cycle)).expect_err("StructType 循环父类型应报错");
+        assert!(error.to_string().contains("循环依赖"), "{error}");
+
+        let unknown = base.replace("SUPER", "MissingParam");
+        let error = validate_points(&parse(&unknown)).expect_err("未知 StructType 父类型应报错");
+        assert!(error.to_string().contains("super_type"), "{error}");
     }
 
     const STRUCTURE_ENUM_POINTS: &str = r#"[[objects]]
