@@ -767,7 +767,7 @@ impl CustomDataType {
         // SAFETY: Only reads the variant header and structure memory after checking its type
         // pointer and scalar layout.
         let raw = unsafe { &*variant.as_ptr() };
-        if raw.type_ != self.0 || raw.arrayLength != 0 || raw.data.is_null() {
+        if raw.type_ != self.0 || !variant.is_scalar() {
             return None;
         }
         let base = raw.data.cast::<u8>();
@@ -831,7 +831,7 @@ impl CustomDataType {
         // that the variant is a scalar variable carrying an enumeration data type.
         unsafe {
             let raw = &*variant.as_ptr();
-            if raw.type_.is_null() || raw.arrayLength != 0 || raw.data.is_null() {
+            if raw.type_.is_null() || !variant.is_scalar() {
                 return None;
             }
             let data_type = &*raw.type_;
@@ -3199,4 +3199,17 @@ unsafe fn set_global_node_lifecycle(
     // alive by `SharedServer` for as long as the server exists; the heap address is stable across the
     // move of the `Box` into `SharedServer`.
     config.nodeLifecycle = &raw mut *global_node_lifecycle.as_mut();
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::ua;
+
+    use super::CustomDataType;
+
+    #[test]
+    fn enum_i32_scalar_rejects_empty_array_sentinel() {
+        let empty = ua::Variant::array(ua::Array::<ua::Enumeration>::from_slice(&[]));
+        assert_eq!(CustomDataType::enum_i32_scalar(&empty), None);
+    }
 }

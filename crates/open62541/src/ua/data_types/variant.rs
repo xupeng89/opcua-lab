@@ -96,13 +96,11 @@ impl Variant {
             (*data_type).typeKind() == open62541_sys::UA_DataTypeKind::UA_DATATYPEKIND_ENUM.0
                 && (*data_type).memSize() == size_of::<i32>() as u32
         };
-        if !is_enum || self.0.arrayLength != 0 {
+        if !is_enum || !self.is_scalar() {
             return None;
         }
-        if self.0.data.is_null() {
-            return None;
-        }
-        // SAFETY: checked above that the payload is a single 4-byte integer.
+        // SAFETY: checked above that the payload is a scalar 4-byte integer; `is_scalar`
+        // also excludes null and the empty-array sentinel pointer.
         Some(unsafe { *(self.0.data.cast::<i32>()) })
     }
 
@@ -309,6 +307,14 @@ mod tests {
     };
 
     use crate::{DataType as _, ValueType, ua};
+
+    #[test]
+    fn to_enum_i32_rejects_empty_array_sentinel() {
+        let empty = ua::Variant::array(ua::Array::<ua::Enumeration>::from_slice(&[]));
+        assert_eq!(empty.to_enum_i32(), None);
+        let scalar = ua::Variant::scalar(ua::Int32::new(7));
+        assert_eq!(scalar.to_enum_i32(), Some(7));
+    }
 
     #[test]
     fn type_empty() {
