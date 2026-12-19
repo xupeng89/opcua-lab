@@ -3915,6 +3915,125 @@ access = "read_write"
     Ok(())
 }
 
+/// 一维数值数组点位在 DoubleArray 与 Int32Array 之间逐元素无损切换：迁移当前值、在线更新
+/// DataType 与数据源，数组长度与内容保持，原会话与点位节点不重建。
+#[tokio::test]
+async fn array_point_data_type_changes_hot_reload_incrementally() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let initial = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "DTSP Process"
+
+[[points]]
+id = "Samples"
+parent = "Process"
+browse_name = "Samples"
+display_name = "采样"
+data_type = "double_array"
+initial_value = [1.0, 2.0, -3.0]
+access = "read_write"
+
+[[points]]
+id = "Counts"
+parent = "Process"
+browse_name = "Counts"
+display_name = "计数"
+data_type = "int32_array"
+initial_value = [5, -6]
+access = "read_write"
+"#;
+    let updated = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "DTSP Process"
+
+[[points]]
+id = "Samples"
+parent = "Process"
+browse_name = "Samples"
+display_name = "采样"
+data_type = "int32_array"
+initial_value = [0]
+access = "read_write"
+
+[[points]]
+id = "Counts"
+parent = "Process"
+browse_name = "Counts"
+display_name = "计数"
+data_type = "double_array"
+initial_value = [0.0]
+access = "read_write"
+"#;
+    let config = TempConfig::write(port, &common::server_toml(port), initial)?;
+    let points_file = config.dir().join("config").join("points.toml");
+    let (mut server, mut logs) = spawn_server_capture(config.dir())?;
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, "urn:dtsp:opcua:lab").await?;
+    let samples = ua::NodeId::string(ns, "Samples");
+    let counts = ua::NodeId::string(ns, "Counts");
+
+    let read_i32_array = |value: &open62541::DataValue<ua::Variant>| -> Result<Vec<i32>> {
+        Ok(value
+            .value()
+            .and_then(|variant| variant.to_array::<ua::Int32>())
+            .context("点位值不是 Int32[]")?
+            .iter()
+            .map(|value| value.value())
+            .collect())
+    };
+    let read_f64_array = |value: &open62541::DataValue<ua::Variant>| -> Result<Vec<f64>> {
+        Ok(value
+            .value()
+            .and_then(|variant| variant.to_array::<ua::Double>())
+            .context("点位值不是 Double[]")?
+            .iter()
+            .map(|value| value.value())
+            .collect())
+    };
+
+    let initial_samples = client.read_value(&samples).await?;
+    assert_eq!(read_f64_array(&initial_samples)?, vec![1.0, 2.0, -3.0]);
+    let initial_counts = client.read_value(&counts).await?;
+    assert_eq!(read_i32_array(&initial_counts)?, vec![5, -6]);
+
+    std::fs::write(&points_file, updated)?;
+    let applied = wait_for_line(
+        &mut logs,
+        "[ConfigReload]",
+        "点位配置已增量应用（+0 -0 ~2）",
+    )
+    .await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+
+    assert_eq!(
+        read_data_type(&client, &samples).await?,
+        ua::NodeId::ns0(open62541_sys::UA_NS0ID_INT32)
+    );
+    assert_eq!(
+        read_data_type(&client, &counts).await?,
+        ua::NodeId::ns0(open62541_sys::UA_NS0ID_DOUBLE)
+    );
+    let migrated_samples = client.read_value(&samples).await?;
+    assert_eq!(read_i32_array(&migrated_samples)?, vec![1, 2, -3]);
+    let migrated_counts = client.read_value(&counts).await?;
+    assert_eq!(read_f64_array(&migrated_counts)?, vec![5.0, -6.0]);
+
+    write_typed_value(&client, &samples, "[4, 5]").await?;
+    let written_samples = client.read_value(&samples).await?;
+    assert_eq!(read_i32_array(&written_samples)?, vec![4, 5]);
+    write_typed_value(&client, &counts, "[1.5, 2.5]").await?;
+    let written_counts = client.read_value(&counts).await?;
+    assert_eq!(read_f64_array(&written_counts)?, vec![1.5, 2.5]);
+
+    let _ = client.disconnect().await;
+    let _ = server.kill();
+    let _ = server.wait();
+    Ok(())
+}
+
 /// 结构类型字段重排与增删：增量前置新版自定义 UA_DataType，迁移结构点位当前值、数据源与
 /// 类型成员声明/实例成员值，已有订阅继续收到更新。
 #[tokio::test]

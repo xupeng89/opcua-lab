@@ -1,8 +1,8 @@
 //! 点位注册表同步：热重载时校验兼容性，并把配置落到 `PointStore`。
 //!
-//! 数值标量（含枚举底层 Int32）之间的数据类型切换可在线迁移当前值；其余不支持的数据类型变化
-//! 仍然拒绝。其余点位只刷新 metadata、保留当前值，避免重载把业务状态冲掉。Methods 节点随整代
-//! Server 重建，配置变更随点位重载一起生效。
+//! 数值标量（含枚举底层 Int32）与数值数组（DoubleArray/Int32Array）之间的数据类型切换可在线
+//! 迁移当前值；其余不支持的数据类型变化仍然拒绝。其余点位只刷新 metadata、保留当前值，避免
+//! 重载把业务状态冲掉。Methods 节点随整代 Server 重建，配置变更随点位重载一起生效。
 
 use anyhow::{Context, Result};
 use comm_config::{PointAccess, PointConfig, PointDataType, PointsConfig, VariableTypeConfig};
@@ -11,7 +11,8 @@ use open62541::ua;
 
 use super::values::{migrate_structure_value, point_initial_value, write_limits};
 
-/// 支持在线迁移当前值的数据类型范围：标量数值（Int32/Int64/Double）与枚举底层 Int32。
+/// 支持在线迁移当前值的数据类型范围：标量数值（Int32/Int64/Double）/枚举底层 Int32，
+/// 以及一维数值数组（DoubleArray/Int32Array）；要求切换前后 ValueRank 一致。
 pub(crate) fn point_data_type_change_supported(old: PointDataType, next: PointDataType) -> bool {
     let supported = |data_type| {
         matches!(
@@ -20,6 +21,8 @@ pub(crate) fn point_data_type_change_supported(old: PointDataType, next: PointDa
                 | PointDataType::Int64
                 | PointDataType::Double
                 | PointDataType::Enum
+                | PointDataType::DoubleArray
+                | PointDataType::Int32Array
         )
     };
     supported(old) && supported(next) && old.value_rank() == next.value_rank()
@@ -227,6 +230,10 @@ fn convert_point_value(
     next: PointDataType,
     value: &PointValue,
 ) -> Result<PointValue> {
+    if old.value_rank() == Some(1) || next.value_rank() == Some(1) {
+        return convert_array_value(old, next, value);
+    }
+
     enum Numeric {
         I32(i32),
         I64(i64),
@@ -282,6 +289,56 @@ fn convert_point_value(
             Numeric::F64(value) => Ok(PointValue::Double(value)),
         },
         _ => anyhow::bail!("不支持的目标数据类型 {next:?}"),
+    }
+}
+
+/// 在 DoubleArray 与 Int32Array 之间逐元素无损转换；Int32→Double 精确可表示，
+/// Double→Int32 要求每个元素有限、无小数部分且落在 Int32 范围内。
+fn convert_array_value(
+    old: PointDataType,
+    next: PointDataType,
+    value: &PointValue,
+) -> Result<PointValue> {
+    enum ArrayNumeric {
+        I32(Vec<i32>),
+        F64(Vec<f64>),
+    }
+
+    let source = match (old, value) {
+        (PointDataType::DoubleArray, PointValue::DoubleArray(values)) => {
+            ArrayNumeric::F64(values.clone())
+        }
+        (PointDataType::Int32Array, PointValue::Int32Array(values)) => {
+            ArrayNumeric::I32(values.clone())
+        }
+        _ => anyhow::bail!("旧数据类型 {old:?} 与当前值 {value:?} 不一致"),
+    };
+
+    match next {
+        PointDataType::Int32Array => match source {
+            ArrayNumeric::I32(values) => Ok(PointValue::Int32Array(values)),
+            ArrayNumeric::F64(values) => {
+                let mut converted = Vec::with_capacity(values.len());
+                for (index, value) in values.into_iter().enumerate() {
+                    if !value.is_finite()
+                        || value.fract() != 0.0
+                        || value < f64::from(i32::MIN)
+                        || value > f64::from(i32::MAX)
+                    {
+                        anyhow::bail!("DoubleArray 第 {index} 个元素 {value} 无法无损转换为 Int32");
+                    }
+                    converted.push(value as i32);
+                }
+                Ok(PointValue::Int32Array(converted))
+            }
+        },
+        PointDataType::DoubleArray => match source {
+            ArrayNumeric::I32(values) => Ok(PointValue::DoubleArray(
+                values.into_iter().map(f64::from).collect(),
+            )),
+            ArrayNumeric::F64(values) => Ok(PointValue::DoubleArray(values)),
+        },
+        _ => anyhow::bail!("不支持的数组目标数据类型 {next:?}"),
     }
 }
 
@@ -586,6 +643,56 @@ value = 0
             PointDataType::Double,
             PointDataType::DoubleArray
         ));
+        assert!(point_data_type_change_supported(
+            PointDataType::DoubleArray,
+            PointDataType::Int32Array
+        ));
+        assert!(point_data_type_change_supported(
+            PointDataType::Int32Array,
+            PointDataType::DoubleArray
+        ));
+    }
+
+    #[test]
+    fn converts_numeric_arrays_and_rejects_lossy_elements() {
+        let double_to_int = convert_point_value(
+            PointDataType::DoubleArray,
+            PointDataType::Int32Array,
+            &PointValue::DoubleArray(vec![1.0, -2.0, 3.0]),
+        )
+        .unwrap();
+        assert_eq!(double_to_int, PointValue::Int32Array(vec![1, -2, 3]));
+
+        let int_to_double = convert_point_value(
+            PointDataType::Int32Array,
+            PointDataType::DoubleArray,
+            &PointValue::Int32Array(vec![5, -6]),
+        )
+        .unwrap();
+        assert_eq!(int_to_double, PointValue::DoubleArray(vec![5.0, -6.0]));
+
+        for (old, next, value) in [
+            (
+                PointDataType::DoubleArray,
+                PointDataType::Int32Array,
+                PointValue::DoubleArray(vec![1.0, 2.5]),
+            ),
+            (
+                PointDataType::DoubleArray,
+                PointDataType::Int32Array,
+                PointValue::DoubleArray(vec![f64::from(i32::MAX) + 1.0]),
+            ),
+            (
+                PointDataType::DoubleArray,
+                PointDataType::Int32Array,
+                PointValue::DoubleArray(vec![f64::NAN]),
+            ),
+        ] {
+            assert!(
+                convert_point_value(old, next, &value).is_err(),
+                "{value:?} 不应被无损转换"
+            );
+        }
     }
 
     #[test]
