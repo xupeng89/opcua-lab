@@ -6,7 +6,7 @@
 use crate::{
     error::PointError,
     event::{PointEvent, RuntimeEvent},
-    point::{PointMetadata, PointQuality, PointState, PointValue},
+    point::{PointMetadata, PointQuality, PointState, PointValue, StructureFieldValue},
 };
 use std::{
     collections::HashMap,
@@ -269,6 +269,29 @@ fn validate_value(id: &str, value: &PointValue) -> Result<(), PointError> {
             }
             Ok(())
         }
+        PointValue::String(text) => validate_string_value(id, text),
+        PointValue::Structure(structure) => {
+            for field in &structure.fields {
+                if let StructureFieldValue::String(text) = &field.value {
+                    validate_string_value(id, text).map_err(|_| {
+                        PointError::InvalidValue(format!(
+                            "{id}: 结构字段 {} 的字符串不能包含 NUL 字符",
+                            field.name
+                        ))
+                    })?;
+                }
+            }
+            Ok(())
+        }
         _ => Ok(()),
     }
+}
+
+fn validate_string_value(id: &str, text: &str) -> Result<(), PointError> {
+    if text.contains('\0') {
+        return Err(PointError::InvalidValue(format!(
+            "{id}: String 不能包含 NUL 字符"
+        )));
+    }
+    Ok(())
 }

@@ -640,6 +640,9 @@ fn input_point_value(
                 .to_scalar::<ua::String>()
                 .and_then(|value| value.as_str().map(str::to_owned))
                 .ok_or(ua::StatusCode::BADTYPEMISMATCH)?;
+            if text.contains('\0') {
+                return Err(ua::StatusCode::BADINVALIDARGUMENT);
+            }
             if target_type == PointDataType::Enum {
                 // String 参数写枚举：接受变体名称或 display_name（大小写不敏感）。
                 let choices = enum_choices.ok_or(ua::StatusCode::BADTYPEMISMATCH)?;
@@ -744,4 +747,34 @@ fn audit_args(arguments: &[ua::Variant]) -> String {
         text.push('…');
     }
     text
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn string_input_rejects_embedded_nul() {
+        let mut raw = open62541_sys::UA_String {
+            length: 0,
+            data: std::ptr::null_mut(),
+        };
+        let status = unsafe { open62541_sys::UA_ByteString_allocBuffer(&mut raw, 3) };
+        assert_eq!(status, open62541_sys::UA_STATUSCODE_GOOD);
+        unsafe {
+            std::ptr::copy_nonoverlapping(b"a\0b".as_ptr(), raw.data, 3);
+        }
+        let string = unsafe { <ua::String as open62541::DataType>::from_raw(raw) };
+        let variant = ua::Variant::scalar(string);
+        let arg = MethodArgConfig {
+            name: "Value".into(),
+            data_type: MethodArgType::String,
+            description: None,
+        };
+        assert_eq!(
+            input_point_value(&arg, &variant, PointDataType::String, None),
+            Err(ua::StatusCode::BADINVALIDARGUMENT)
+        );
+    }
 }

@@ -1,4 +1,6 @@
-use comm_core::{PointError, PointStore, PointValue};
+use comm_core::{
+    PointError, PointStore, PointValue, StructureField, StructureFieldValue, StructureValue,
+};
 
 #[test]
 fn register_and_read() {
@@ -231,5 +233,45 @@ fn replace_value_preserves_state_and_does_not_broadcast() {
     assert!(matches!(
         receiver.try_recv(),
         Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
+}
+
+
+#[test]
+fn reject_embedded_nul_strings() {
+    let store = PointStore::new(16);
+    let error = store
+        .register("Label", PointValue::String("bad\0text".into()))
+        .expect_err("注册含 NUL 的 String 点位应失败");
+    assert!(matches!(error, PointError::InvalidValue(_)), "{error}");
+
+    store.register("Label", PointValue::String("ok".into())).unwrap();
+    store
+        .register_metadata(
+            "Label".into(),
+            comm_core::PointMetadata {
+                writable: true,
+                min: None,
+                max: None,
+            },
+        )
+        .unwrap();
+    let error = store
+        .write_external("Label", PointValue::String("bad\0text".into()))
+        .expect_err("写入含 NUL 的 String 应失败");
+    assert!(matches!(error, PointError::InvalidValue(_)), "{error}");
+    let state = store.get("Label").unwrap();
+    assert_eq!(state.value, PointValue::String("ok".into()));
+    assert_eq!(state.revision, 0);
+
+    let structure = PointValue::Structure(StructureValue {
+        fields: vec![StructureField {
+            name: "Name".into(),
+            value: StructureFieldValue::String("bad\0text".into()),
+        }],
+    });
+    assert!(matches!(
+        store.register("Struct", structure),
+        Err(PointError::InvalidValue(_))
     ));
 }

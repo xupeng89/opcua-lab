@@ -367,7 +367,7 @@ fn validate_fixed_value(
             .as_float()
             .or_else(|| value.as_integer().map(|number| number as f64))
             .is_some_and(f64::is_finite),
-        PointDataType::String => value.as_str().is_some(),
+        PointDataType::String => value.as_str().is_some_and(|text| !text.contains('\0')),
         PointDataType::DoubleArray => value.as_array().is_some_and(|items| {
             items.iter().all(|item| {
                 item.as_float()
@@ -463,6 +463,41 @@ idempotent = true
         validate_points(&config).expect("固定值方法应通过校验");
         let method = &config.methods[0];
         assert_eq!(method.browse_name(), "ResetCounter");
+    }
+
+    #[test]
+    fn fixed_string_value_rejects_embedded_nul() {
+        let config = |value: &str| -> PointsConfig {
+            toml::from_str(&format!(
+                r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+[[points]]
+id = "Label"
+parent = "Process"
+browse_name = "Label"
+display_name = "Label"
+data_type = "string"
+initial_value = "ok"
+access = "read_write"
+
+[[methods]]
+id = "SetLabel"
+display_name = "Set Label"
+parent = "Process"
+role = "operator"
+target = "Label"
+value = "{value}"
+"#
+            ))
+            .expect("解析点位配置失败")
+        };
+
+        validate_points(&config("good")).expect("合法 String 固定值应通过校验");
+        let error = validate_points(&config("bad\\u0000value")).expect_err("NUL 固定值应被拒绝");
+        assert!(error.to_string().contains("value 与目标点位"), "{error}");
     }
 
     fn enum_points(methods: &str) -> PointsConfig {
