@@ -541,19 +541,64 @@ pub(crate) fn apply_points_delta(
     for item in &delta.enums_removed {
         remove_enum_node(server, layout, &item.id)?;
     }
-    for item in &delta.structs_removed {
+    let struct_node_ids: HashMap<String, String> = layout
+        .struct_types
+        .iter()
+        .map(|(id, (_, node_id, _))| (node_id.to_string(), id.clone()))
+        .collect();
+    let struct_supers: HashMap<String, Option<String>> = points_before
+        .struct_types
+        .iter()
+        .map(|item| {
+            let parent = item
+                .super_type
+                .as_deref()
+                .and_then(|text| struct_node_ids.get(text).cloned());
+            (item.id.clone(), parent)
+        })
+        .collect();
+    let mut removed_structs: Vec<&StructTypeConfig> = delta.structs_removed.iter().collect();
+    removed_structs.sort_by_key(|item| std::cmp::Reverse(super_depth(&item.id, &struct_supers)));
+    for item in removed_structs {
         remove_struct_node(server, layout, &item.id)?;
-    }
-    for item in &delta.object_types_removed {
-        remove_object_type_node(server, layout, &item.id)?;
-    }
-    for item in &delta.variable_types_removed {
-        remove_variable_type_node(server, layout, &item.id)?;
     }
     if points_before.history.enabled != points_after.history.enabled {
         update_all_historizing(server, layout, points_after, points_after.history.enabled)?;
     }
-    for event_type in &delta.event_types_removed {
+    // open62541 拒绝删除仍存在子类型的类型节点：同一次重载删除父子类型链时按子先父后处理。
+    let object_type_supers: HashMap<String, Option<String>> = points_before
+        .object_types
+        .iter()
+        .map(|item| (item.id.clone(), item.super_type.clone()))
+        .collect();
+    let mut removed_object_types: Vec<&ObjectTypeConfig> =
+        delta.object_types_removed.iter().collect();
+    removed_object_types
+        .sort_by_key(|item| std::cmp::Reverse(super_depth(&item.id, &object_type_supers)));
+    for item in removed_object_types {
+        remove_object_type_node(server, layout, &item.id)?;
+    }
+    let variable_type_supers: HashMap<String, Option<String>> = points_before
+        .variable_types
+        .iter()
+        .map(|item| (item.id.clone(), item.super_type.clone()))
+        .collect();
+    let mut removed_variable_types: Vec<&VariableTypeConfig> =
+        delta.variable_types_removed.iter().collect();
+    removed_variable_types
+        .sort_by_key(|item| std::cmp::Reverse(super_depth(&item.id, &variable_type_supers)));
+    for item in removed_variable_types {
+        remove_variable_type_node(server, layout, &item.id)?;
+    }
+    let event_type_supers: HashMap<String, Option<String>> = points_before
+        .event_types
+        .iter()
+        .map(|item| (item.id.clone(), item.super_type.clone()))
+        .collect();
+    let mut removed_event_types: Vec<&EventTypeConfig> = delta.event_types_removed.iter().collect();
+    removed_event_types
+        .sort_by_key(|item| std::cmp::Reverse(super_depth(&item.id, &event_type_supers)));
+    for event_type in removed_event_types {
         remove_event_type_node(server, layout, event_type)?;
     }
     let added_event_types: Vec<EventTypeConfig> = delta

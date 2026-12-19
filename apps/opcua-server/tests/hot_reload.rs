@@ -5814,3 +5814,146 @@ access = "read_write"
     let _ = server.wait();
     Ok(())
 }
+
+/// 同一次重载删除父子类型链：按子类型先于父类型删除，避免 open62541 因仍存在子类型拒绝删除，
+/// 保持会话增量应用。
+#[tokio::test]
+async fn deleting_type_hierarchy_hot_reloads_incrementally() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let initial = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+[[points]]
+id = "Keep"
+parent = "Process"
+browse_name = "Keep"
+display_name = "Keep"
+data_type = "double"
+initial_value = 1.5
+access = "read_write"
+
+[[struct_types]]
+id = "ParentStruct"
+display_name = "父结构"
+fields = [
+  { name = "ParentField", data_type = "double" },
+]
+
+[[struct_types]]
+id = "ChildStruct"
+display_name = "子结构"
+super_type = "ns=2;s=ParentStruct"
+fields = [
+  { name = "ChildField", data_type = "double" },
+]
+
+[[object_types]]
+id = "ParentObjType"
+display_name = "父对象类型"
+members = [
+  { browse_name = "ParentMember", display_name = "父成员", data_type = "double" },
+]
+
+[[object_types]]
+id = "ChildObjType"
+display_name = "子对象类型"
+super_type = "ParentObjType"
+members = [
+  { browse_name = "ChildMember", display_name = "子成员", data_type = "double" },
+]
+
+[[variable_types]]
+id = "ParentVarType"
+display_name = "父变量类型"
+data_type = "double"
+members = [
+  { browse_name = "ParentValue", display_name = "父值", data_type = "double" },
+]
+
+[[variable_types]]
+id = "ChildVarType"
+display_name = "子变量类型"
+super_type = "ParentVarType"
+data_type = "double"
+members = [
+  { browse_name = "ChildValue", display_name = "子值", data_type = "double" },
+]
+
+[[event_types]]
+id = "ParentEvent"
+display_name = "父事件"
+fields = [
+  { name = "ParentField", data_type = "double" },
+]
+
+[[event_types]]
+id = "ChildEvent"
+display_name = "子事件"
+super_type = "ParentEvent"
+fields = [
+  { name = "ChildField", data_type = "double" },
+]
+"#;
+    let without_types = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+[[points]]
+id = "Keep"
+parent = "Process"
+browse_name = "Keep"
+display_name = "Keep"
+data_type = "double"
+initial_value = 1.5
+access = "read_write"
+"#;
+    let config = TempConfig::write(port, &common::server_toml(port), initial)?;
+    let points_file = config.dir().join("config").join("points.toml");
+    let (mut server, mut logs) = spawn_server_capture(config.dir())?;
+
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, "urn:dtsp:opcua:lab").await?;
+    let type_ids = [
+        "ParentStruct",
+        "ChildStruct",
+        "ParentObjType",
+        "ChildObjType",
+        "ParentVarType",
+        "ChildVarType",
+        "ParentEvent",
+        "ChildEvent",
+    ];
+    for id in type_ids {
+        assert!(
+            read_browse_name_text(&client, &ua::NodeId::string(ns, id))
+                .await?
+                .is_some(),
+            "初始配置应注册类型 {id}"
+        );
+    }
+
+    std::fs::write(&points_file, without_types)?;
+    let applied = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+
+    for id in type_ids {
+        assert_eq!(
+            read_browse_name_text(&client, &ua::NodeId::string(ns, id)).await?,
+            None,
+            "删除父子类型链后 {id} 应已移除"
+        );
+    }
+    let keep = ua::NodeId::string(ns, "Keep");
+    assert_eq!(read_typed_value(&client, &keep).await?, "1.500");
+    write_typed_value(&client, &keep, "2.5").await?;
+    assert_eq!(read_typed_value(&client, &keep).await?, "2.500");
+
+    let _ = client.disconnect().await;
+    let _ = server.kill();
+    let _ = server.wait();
+    Ok(())
+}
