@@ -969,6 +969,54 @@ idempotent = true
                 .is_none(),
         "旧命名空间点位应失效"
     );
+
+    // 再切换到端点未暴露的 URI：父对象、点位与方法一起增量隐藏；切回后重新注册并可调用。
+    let hidden = updated.replace("urn:dtsp:opcua:aux", "urn:dtsp:opcua:unexposed");
+    std::fs::write(&points_file, &hidden)?;
+    let applied = timeout(Duration::from_secs(10), async {
+        while let Some(line) = logs.recv().await {
+            if line.contains("[ConfigReload]") && line.contains("点位配置已增量应用") {
+                return Some(line);
+            }
+        }
+        None
+    })
+    .await
+    .context("等待隐藏命名空间热重载日志超时")?
+    .context("日志通道提前关闭")?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+    assert!(read_method_arguments(&client, &reset).await.is_err());
+    let outcome = client.read_value(&counter).await;
+    assert!(
+        outcome.is_err()
+            || outcome
+                .ok()
+                .and_then(|value| value.value().cloned())
+                .is_none(),
+        "未暴露命名空间下的点位应隐藏"
+    );
+
+    std::fs::write(&points_file, &updated)?;
+    let applied = timeout(Duration::from_secs(10), async {
+        while let Some(line) = logs.recv().await {
+            if line.contains("[ConfigReload]") && line.contains("点位配置已增量应用") {
+                return Some(line);
+            }
+        }
+        None
+    })
+    .await
+    .context("等待重新暴露命名空间热重载日志超时")?
+    .context("日志通道提前关闭")?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+    assert!(read_method_arguments(&client, &reset).await?.is_empty());
+    let outputs = call_method(&client, &process, &reset, &[], CALL_TIMEOUT).await?;
+    assert_eq!(
+        outputs[0]
+            .to_scalar::<ua::Int64>()
+            .map(|value| value.value()),
+        Some(0)
+    );
     let _ = client.disconnect().await;
     Ok(())
 }

@@ -4445,7 +4445,8 @@ access = "read_write"
     let device_mode = aggregate_child(&client, &old_device, "Mode").await?;
     let device_type_info = aggregate_child(&client, &old_device_type, "Info").await?;
     let monitor_type_sample = aggregate_child(&client, &old_monitor_type, "Sample").await?;
-    let monitored_sample = aggregate_child(&client, &ua::NodeId::string(lab_ns, "Monitored"), "Sample").await?;
+    let monitored_sample =
+        aggregate_child(&client, &ua::NodeId::string(lab_ns, "Monitored"), "Sample").await?;
 
     write_typed_value(&client, &old_run_info_point, r#"{"Kp":5.5,"Mode":"Run"}"#).await?;
     write_typed_value(&client, &device_info, r#"{"Kp":7.25,"Mode":"Run"}"#).await?;
@@ -4512,7 +4513,9 @@ access = "read_write"
     }
     let alarm_message = aggregate_child(&client, &alarm_type, "Message").await?;
     assert_eq!(
-        read_browse_name_text(&client, &alarm_message).await?.as_deref(),
+        read_browse_name_text(&client, &alarm_message)
+            .await?
+            .as_deref(),
         Some("Message"),
         "事件类型字段节点应随类型迁移"
     );
@@ -4554,7 +4557,10 @@ access = "read_write"
     let current_device_type_info = aggregate_child(&client, &device_type, "Info").await?;
     let current_monitor_type_sample = aggregate_child(&client, &monitor_type, "Sample").await?;
     let current_monitored_sample = aggregate_child(&client, &monitored, "Sample").await?;
-    assert_eq!(read_data_type(&client, &current_device_mode).await?, run_mode);
+    assert_eq!(
+        read_data_type(&client, &current_device_mode).await?,
+        run_mode
+    );
     assert_eq!(read_typed_value(&client, &current_device_mode).await?, "0");
     for (node, owner, kp) in [
         (&current_device_info, "Device.Info", "7.25"),
@@ -4629,57 +4635,145 @@ async fn read_struct_schema_value(
 }
 
 /// 触发整代重建的变更同时包含标量数据类型切换：回退路径也必须完成当前值迁移。
+/// 命名空间暴露状态在已暴露与未暴露 URI 之间切换：增量隐藏旧节点并在重新暴露时按新配置
+/// 重建类型/对象/点位/View，会话与无关点位订阅保持，PointStore 中的点位当前值跨隐藏保持。
 #[tokio::test]
-async fn scalar_data_type_change_with_full_rebuild_migrates_store_value() -> Result<()> {
+async fn namespace_exposure_change_hides_and_restores_nodes_incrementally() -> Result<()> {
+    tokio::task::LocalSet::new()
+        .run_until(Box::pin(
+            namespace_exposure_change_hides_and_restores_nodes_incrementally_inner(),
+        ))
+        .await
+}
+
+async fn namespace_exposure_change_hides_and_restores_nodes_incrementally_inner() -> Result<()> {
     let port = free_port()?;
     let endpoint = format!("opc.tcp://127.0.0.1:{port}");
     let initial = r#"[[objects]]
+id = "Anchor"
+browse_name = "Anchor"
+display_name = "Anchor"
+
+[[objects]]
 id = "Process"
 browse_name = "Process"
-display_name = "DTSP Process"
+display_name = "Process"
+
+[[enums]]
+id = "RunMode"
+display_name = "运行模式"
+variants = [ { name = "Idle", value = 0 }, { name = "Run", value = 1 } ]
+
+[[struct_types]]
+id = "RunInfo"
+display_name = "运行信息"
+fields = [
+  { name = "Kp", data_type = "double" },
+  { name = "Mode", data_type = "enum", enum_type = "RunMode" },
+]
+
+[[object_types]]
+id = "DeviceType"
+display_name = "设备类型"
+members = [
+  { browse_name = "Info", display_name = "信息", data_type = "structure", struct_type = "RunInfo", initial_value = { Kp = 1.0, Mode = "Run" }, access = "read_write" },
+  { browse_name = "Mode", display_name = "模式", data_type = "enum", enum_type = "RunMode", initial_value = "Run", access = "read_write" },
+]
+
+[[variable_types]]
+id = "ModeValueType"
+display_name = "模式值类型"
+data_type = "enum"
+enum_type = "RunMode"
+
+[[event_types]]
+id = "AlarmType"
+display_name = "报警类型"
+fields = [
+  { name = "Message", data_type = "string" },
+]
+
+[[objects]]
+id = "Device"
+parent = "Process"
+browse_name = "Device"
+display_name = "设备"
+type_definition = "DeviceType"
 
 [[points]]
-id = "Temperature"
-parent = "Process"
-browse_name = "Temperature"
-display_name = "Temperature"
+id = "StablePoint"
+parent = "Anchor"
+browse_name = "StablePoint"
+display_name = "稳定点位"
 data_type = "double"
-initial_value = 25.0
+initial_value = 1.0
 access = "read_write"
 
 [[points]]
 id = "Valve"
 parent = "Process"
 browse_name = "Valve"
-display_name = "Valve"
+display_name = "阀门"
 data_type = "double"
 initial_value = 50.0
 access = "read_write"
 
-[[struct_types]]
-id = "Shape"
-display_name = "Shape"
-fields = [ { name = "A", data_type = "double" } ]
+[[points]]
+id = "ModePoint"
+parent = "Process"
+browse_name = "ModePoint"
+display_name = "模式点位"
+data_type = "enum"
+enum_type = "RunMode"
+initial_value = "Run"
+access = "read_write"
+
+[[points]]
+id = "RunInfoPoint"
+parent = "Process"
+browse_name = "RunInfoPoint"
+display_name = "运行信息点"
+data_type = "structure"
+struct_type = "RunInfo"
+initial_value = { Kp = 2.0, Mode = "Run" }
+access = "read_write"
+
+[[points]]
+id = "ModeValue"
+parent = "Process"
+browse_name = "ModeValue"
+display_name = "模式值"
+data_type = "enum"
+enum_type = "RunMode"
+type_definition = "ModeValueType"
+initial_value = "Run"
+access = "read_write"
+
+[[views]]
+id = "ProcessView"
+display_name = "Process View"
+nodes = ["Process"]
 "#;
-    let updated = initial
-        .replace(
-            r#"data_type = "double"
-initial_value = 25.0"#,
-            r#"data_type = "int32"
-initial_value = 25"#,
-        )
-        .replace(
-            "id = \"Shape\"",
-            "id = \"Shape\"\nnamespace = \"urn:dtsp:opcua:unexposed\"",
-        );
-    assert!(
-        updated.contains(r#"data_type = "int32""#),
-        "测试配置替换失败"
-    );
-    assert!(
-        updated.contains(r#"namespace = "urn:dtsp:opcua:unexposed""#),
-        "测试配置替换失败"
-    );
+    let moved_ids = [
+        "Process",
+        "Device",
+        "RunMode",
+        "RunInfo",
+        "DeviceType",
+        "ModeValueType",
+        "AlarmType",
+        "Valve",
+        "ModePoint",
+        "RunInfoPoint",
+        "ModeValue",
+    ];
+    let mut hidden = initial.to_owned();
+    for id in moved_ids {
+        let needle = format!("id = \"{id}\"\n");
+        let replacement = format!("id = \"{id}\"\nnamespace = \"urn:dtsp:opcua:unexposed\"\n");
+        assert!(hidden.contains(&needle), "测试配置缺少 {id}");
+        hidden = hidden.replacen(&needle, &replacement, 1);
+    }
     let config = TempConfig::write(
         port,
         &common::server_toml_with_namespaces(port, &["urn:dtsp:opcua:lab", "urn:dtsp:opcua:aux"]),
@@ -4689,39 +4783,137 @@ initial_value = 25"#,
     let (mut server, mut logs) = spawn_server_capture(config.dir())?;
 
     let client = wait_connectable(&endpoint).await?;
-    let ns = resolve_namespace(&client, "urn:dtsp:opcua:lab").await?;
-    let temperature = ua::NodeId::string(ns, "Temperature");
-    let valve = ua::NodeId::string(ns, "Valve");
-    assert_eq!(read_typed_value(&client, &temperature).await?, "25.000");
-    let _ = client.disconnect().await;
+    let lab_ns = resolve_namespace(&client, "urn:dtsp:opcua:lab").await?;
+    let stable_point = ua::NodeId::string(lab_ns, "StablePoint");
+    let valve = ua::NodeId::string(lab_ns, "Valve");
+    let run_info_point = ua::NodeId::string(lab_ns, "RunInfoPoint");
+    let mode_point = ua::NodeId::string(lab_ns, "ModePoint");
+    let mode_value = ua::NodeId::string(lab_ns, "ModeValue");
+    let device = ua::NodeId::string(lab_ns, "Device");
+    let run_mode = ua::NodeId::string(lab_ns, "RunMode");
+    write_typed_value(&client, &valve, "60.0").await?;
+    write_typed_value(&client, &run_info_point, r#"{"Kp":5.5,"Mode":"Run"}"#).await?;
+    write_typed_value(&client, &mode_point, "Idle").await?;
 
-    std::fs::write(&points_file, &updated)?;
-    let fallback = wait_for_line(&mut logs, "[ConfigReload]", "增量不适用，回退整代重建").await?;
+    let (sub_tx, mut sub_rx) = mpsc::unbounded_channel();
+    let subscription = SubscriptionSession::start(
+        &client,
+        &[("StablePoint".to_owned(), stable_point.clone())],
+        sub_tx,
+        SubscriptionOptions::default(),
+    )
+    .await?;
+
+    // 第一阶段：移动到端点未暴露的 URI，旧节点从地址空间增量移除。
+    std::fs::write(&points_file, &hidden)?;
+    let applied = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+
+    for id in moved_ids {
+        let node = ua::NodeId::string(lab_ns, id);
+        assert_eq!(
+            read_browse_name_text(&client, &node).await?,
+            None,
+            "{id} 在未暴露命名空间下应不可见"
+        );
+    }
+    assert_eq!(
+        read_browse_name_text(&client, &ua::NodeId::string(lab_ns, "ProcessView")).await?,
+        None,
+        "目标对象隐藏后 View 应一并增量移除"
+    );
+    assert_eq!(read_typed_value(&client, &stable_point).await?, "1.000");
+    while sub_rx.try_recv().is_ok() {}
+    write_typed_value(&client, &stable_point, "2.0").await?;
+    let notified = timeout(Duration::from_secs(5), async {
+        while let Some(update) = sub_rx.recv().await {
+            if update.point_id == "StablePoint"
+                && update
+                    .value
+                    .as_deref()
+                    .is_some_and(|value| value.starts_with('2'))
+            {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    assert!(notified, "隐藏无关命名空间时订阅应保持生效");
+
+    // 第二阶段：重新暴露同一 URI，类型/对象/点位/View 按新配置增量恢复，当前值保留。
+    std::fs::write(&points_file, &initial)?;
+    let applied = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+
+    for id in moved_ids {
+        let node = ua::NodeId::string(lab_ns, id);
+        assert!(
+            read_browse_name_text(&client, &node).await?.is_some(),
+            "{id} 重新暴露后应恢复注册"
+        );
+    }
     assert!(
-        fallback.contains("Shape") && fallback.contains("namespace 暴露状态变化"),
-        "{fallback}"
+        read_browse_name_text(&client, &ua::NodeId::string(lab_ns, "ProcessView"))
+            .await?
+            .is_some(),
+        "目标对象恢复后 View 应重新注册"
     );
-    let restarted = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已重载").await?;
-    assert!(restarted.contains("Server 已重启"), "{restarted}");
+    let enum_values = read_enum_values(&client, &run_mode)
+        .await?
+        .context("重新暴露的枚举应带 EnumValues")?;
+    assert_eq!(
+        enum_values
+            .iter()
+            .map(|entry| (entry.value, entry.label.as_str()))
+            .collect::<Vec<_>>(),
+        vec![(0, "Idle"), (1, "Run")]
+    );
+    assert_eq!(read_data_type(&client, &mode_point).await?, run_mode);
+    assert_eq!(read_data_type(&client, &mode_value).await?, run_mode);
+    let device_info = aggregate_child(&client, &device, "Info").await?;
+    let device_mode = aggregate_child(&client, &device, "Mode").await?;
+    assert_eq!(
+        read_data_type(&client, &device_info).await?,
+        ua::NodeId::string(lab_ns, "RunInfo")
+    );
+    assert_eq!(read_data_type(&client, &device_mode).await?, run_mode);
+    let alarm_message =
+        aggregate_child(&client, &ua::NodeId::string(lab_ns, "AlarmType"), "Message").await?;
+    assert!(
+        read_browse_name_text(&client, &alarm_message)
+            .await?
+            .is_some()
+    );
 
-    let client = wait_connectable(&endpoint).await?;
-    assert_eq!(
-        read_data_type(&client, &temperature).await?,
-        ua::NodeId::ns0(UA_NS0ID_INT32)
-    );
-    assert_eq!(read_typed_value(&client, &temperature).await?, "25");
-    assert_eq!(
-        read_browse_name_text(&client, &valve).await?.as_deref(),
-        Some("Valve")
-    );
-    assert_eq!(
-        read_data_type(&client, &valve).await?,
-        ua::NodeId::ns0(open62541_sys::UA_NS0ID_DOUBLE)
-    );
-    assert_eq!(read_typed_value(&client, &valve).await?, "50.000");
-    write_typed_value(&client, &temperature, "30").await?;
-    assert_eq!(read_typed_value(&client, &temperature).await?, "30");
+    assert_eq!(read_typed_value(&client, &valve).await?, "60.000");
+    assert_eq!(read_typed_value(&client, &mode_point).await?, "0");
+    assert_eq!(read_typed_value(&client, &mode_value).await?, "1");
+    let (_, text) = read_struct_schema_value(&client, &run_info_point).await?;
+    assert!(text.contains("\"Kp\":5.5"), "{text}");
+    assert!(text.contains("\"Mode\":1"), "{text}");
 
+    while sub_rx.try_recv().is_ok() {}
+    write_typed_value(&client, &stable_point, "3.0").await?;
+    let notified = timeout(Duration::from_secs(5), async {
+        while let Some(update) = sub_rx.recv().await {
+            if update.point_id == "StablePoint"
+                && update
+                    .value
+                    .as_deref()
+                    .is_some_and(|value| value.starts_with('3'))
+            {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    assert!(notified, "重新暴露命名空间后订阅应继续生效");
+
+    drop(subscription);
     let _ = client.disconnect().await;
     let _ = server.kill();
     let _ = server.wait();

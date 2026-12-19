@@ -3,8 +3,9 @@
 //! 只处理能在运行中安全应用的变更；已有对象与点位的 BrowseName 均可通过 nodestore 原位替换
 //! 更新并保留子节点/订阅监控项，已有点位可在标量数值/枚举族内无损切换 `data_type` 并迁移当前值；
 //! 结构类型字段可增量更新（新版自定义 DataType 前置注册，迁移结构点位当前值、数据源与类型成员
-//! 实例值）；对象/点位/自定义类型的 namespace 变化会原位迁移 NodeId、引用、数据类型与成员值；
-//! 仅命名空间从已暴露变为未暴露（或反向）及不支持的字段变化返回 `NotApplicable`，由调用方回退整代重建。
+//! 实例值）；已暴露命名空间之间的对象/点位/自定义类型 namespace 变化会原位迁移 NodeId、引用、
+//! 数据类型与成员值，目标 URI 未暴露时按依赖关系级联隐藏相关节点，重新暴露时按新配置恢复并
+//! 保留 PointStore 当前值；无法安全增量应用的字段变化返回 `NotApplicable`，由调用方回退整代重建。
 
 use crate::authorization::Authorization;
 use crate::data_source::WriteStats;
@@ -25,7 +26,7 @@ use std::{
 };
 
 use super::address_space::{
-    NodeLayout, namespace_transition, refresh_custom_type_member_data_types,
+    NodeLayout, namespace_transition, point_node_registered, refresh_custom_type_member_data_types,
     refresh_structure_member_values, refresh_structure_point_data_sources, register_enum_node,
     register_event_types_added, register_object_node, register_object_types, register_point_node,
     register_struct_node, register_variable_types, relocate_namespaces, remove_enum_node,
@@ -174,13 +175,27 @@ pub(crate) fn apply_points_delta(
     event_sources: &RwLock<HashMap<String, ua::NodeId>>,
     event_types: &RwLock<HashMap<String, ua::NodeId>>,
 ) -> Result<()> {
+    let exposure = plan_namespace_exposure(layout, points_before, points_after, delta);
     // View 与 Methods 都依赖点位/对象节点：先移除旧 View，再移除旧方法，
     // 然后增删点位，最后注册新方法和新 View。
     for view in &delta.views_removed {
         remove_view_node(server, layout, view)
             .with_context(|| format!("删除 View {} 失败", view.id))?;
     }
+    for view in &exposure.hide_views {
+        remove_view_node(server, layout, view)
+            .with_context(|| format!("隐藏 View {} 失败", view.id))?;
+    }
     for method in &delta.methods_removed {
+        remove_method_node(
+            server,
+            method,
+            &layout.objects,
+            &layout.skipped_objects,
+            authorization,
+        )?;
+    }
+    for method in &exposure.hide_methods {
         remove_method_node(
             server,
             method,
@@ -192,15 +207,33 @@ pub(crate) fn apply_points_delta(
     for point in &delta.removed {
         remove_point_node(server, layout, point, authorization)?;
     }
+    for point in &exposure.hide_points {
+        remove_point_node(server, layout, point, authorization)?;
+    }
     // 删除对象按子先父后排序：open62541 deleteNode 可能级联删除子节点。
-    let mut removed_objects = delta.objects_removed.iter().collect::<Vec<_>>();
+    let hidden_objects: HashSet<&str> = exposure
+        .hide_objects
+        .iter()
+        .map(|object| object.id.as_str())
+        .collect();
+    let mut removed_objects = delta
+        .objects_removed
+        .iter()
+        .chain(exposure.hide_objects.iter())
+        .collect::<Vec<_>>();
     removed_objects.sort_by_key(|object| std::cmp::Reverse(object_depth(object, points_before)));
     for object in removed_objects {
         remove_object_node(server, layout, &object.id)?;
+        if hidden_objects.contains(object.id.as_str()) {
+            layout.skipped_objects.insert(object.id.clone());
+        }
     }
     // 命名空间发生迁移的对象下的既有方法需先按旧布局移除，待对象迁移后重新注册。
     let mut relocated_object_ids = HashSet::new();
     for object in &delta.objects_updated {
+        if !exposure.active_objects.contains(&object.id) {
+            continue;
+        }
         let Some(before) = points_before
             .objects
             .iter()
@@ -208,8 +241,12 @@ pub(crate) fn apply_points_delta(
         else {
             continue;
         };
-        if namespace_transition(before.namespace.as_deref(), object.namespace.as_deref(), layout)
-            .is_some()
+        if namespace_transition(
+            before.namespace.as_deref(),
+            object.namespace.as_deref(),
+            layout,
+        )
+        .is_some()
         {
             relocated_object_ids.insert(object.id.clone());
         }
@@ -234,7 +271,11 @@ pub(crate) fn apply_points_delta(
             &layout.skipped_objects,
             authorization,
         )?;
-        if let Some(after) = points_after.methods.iter().find(|item| item.id == method.id) {
+        if let Some(after) = points_after
+            .methods
+            .iter()
+            .find(|item| item.id == method.id)
+        {
             relocated_methods.push(after.clone());
         }
     }
@@ -253,22 +294,66 @@ pub(crate) fn apply_points_delta(
         &mut old_struct_specs,
     )?;
 
-    // 自定义类型先于对象/点位注册：新增类型可在同一次重载中被新节点引用。
-    for enum_config in &delta.enums_added {
+    // 命名空间暴露状态切换隐藏的节点在依赖它们的对象/点位已移除后再删除类型节点；
+    // 子类型先于父类型，避免 open62541 因仍有子类型或实例拒绝删除。
+    for item in &exposure.hide_object_types {
+        remove_object_type_node(server, layout, &item.id)?;
+    }
+    for item in &exposure.hide_variable_types {
+        remove_variable_type_node(server, layout, &item.id)?;
+    }
+    for item in &exposure.hide_event_types {
+        remove_event_type_node(server, layout, item)?;
+    }
+    for item in &exposure.hide_structs {
+        remove_struct_node(server, layout, &item.id)?;
+    }
+    for item in &exposure.hide_enums {
+        remove_enum_node(server, layout, &item.id)?;
+    }
+
+    // 自定义类型先于对象/点位注册：新增或重新暴露的类型可在同一次重载中被新节点引用。
+    for enum_config in delta.enums_added.iter().chain(exposure.show_enums.iter()) {
         register_enum_node(server, layout, enum_config)?;
     }
-    for struct_type in &delta.structs_added {
+    for struct_type in delta
+        .structs_added
+        .iter()
+        .chain(exposure.show_structs.iter())
+    {
         register_struct_node(server, layout, struct_type)?;
     }
-    register_object_types(server, layout, points_after, &delta.object_types_added)?;
-    register_variable_types(server, layout, points_after, &delta.variable_types_added)?;
+    let added_object_types: Vec<ObjectTypeConfig> = delta
+        .object_types_added
+        .iter()
+        .chain(exposure.show_object_types.iter())
+        .cloned()
+        .collect();
+    if !added_object_types.is_empty() {
+        register_object_types(server, layout, points_after, &added_object_types)?;
+    }
+    let added_variable_types: Vec<VariableTypeConfig> = delta
+        .variable_types_added
+        .iter()
+        .chain(exposure.show_variable_types.iter())
+        .cloned()
+        .collect();
+    if !added_variable_types.is_empty() {
+        register_variable_types(server, layout, points_after, &added_variable_types)?;
+    }
     for item in &delta.enums_updated {
+        if !exposure.active_enums.contains(&item.id) {
+            continue;
+        }
         let Some(before) = points_before.enums.iter().find(|old| old.id == item.id) else {
             continue;
         };
         update_enum_node(server, layout, before, item)?;
     }
     for item in &delta.structs_updated {
+        if !exposure.active_structs.contains(&item.id) {
+            continue;
+        }
         let Some(before) = points_before
             .struct_types
             .iter()
@@ -294,6 +379,9 @@ pub(crate) fn apply_points_delta(
     }
     let mut object_membership_changed = false;
     for item in &delta.object_types_updated {
+        if !exposure.active_object_types.contains(&item.id) {
+            continue;
+        }
         let Some(before) = points_before
             .object_types
             .iter()
@@ -308,6 +396,9 @@ pub(crate) fn apply_points_delta(
     }
     let mut variable_membership_changed = false;
     for item in &delta.variable_types_updated {
+        if !exposure.active_variable_types.contains(&item.id) {
+            continue;
+        }
         let Some(before) = points_before
             .variable_types
             .iter()
@@ -327,8 +418,15 @@ pub(crate) fn apply_points_delta(
         sync_variable_type_instances(server, layout, points_before, points_after)?;
     }
 
-    // 新增对象按父子依赖分层注册（父对象可能也在本次新增集合中）。
-    let mut pending: Vec<&ObjectConfig> = delta.objects_added.iter().collect();
+    // 新增或重新暴露的对象按父子依赖分层注册（父对象可能也在本次集合中）。
+    for object in &exposure.show_objects {
+        layout.skipped_objects.remove(&object.id);
+    }
+    let mut pending: Vec<&ObjectConfig> = delta
+        .objects_added
+        .iter()
+        .chain(exposure.show_objects.iter())
+        .collect();
     while !pending.is_empty() {
         let before = pending.len();
         let mut unresolved = Vec::new();
@@ -353,6 +451,9 @@ pub(crate) fn apply_points_delta(
         pending = unresolved;
     }
     for object in &delta.objects_updated {
+        if !exposure.active_objects.contains(&object.id) {
+            continue;
+        }
         let Some(before) = points_before
             .objects
             .iter()
@@ -362,7 +463,7 @@ pub(crate) fn apply_points_delta(
         };
         update_object_node(server, layout, points_before, points_after, before, object)?;
     }
-    for point in &delta.added {
+    for point in delta.added.iter().chain(exposure.show_points.iter()) {
         register_point_node(
             server,
             layout,
@@ -375,7 +476,12 @@ pub(crate) fn apply_points_delta(
             authorization,
         )?;
     }
-    for method in delta.methods_added.iter().chain(relocated_methods.iter()) {
+    for method in delta
+        .methods_added
+        .iter()
+        .chain(relocated_methods.iter())
+        .chain(exposure.show_methods.iter())
+    {
         register_method_node(
             server,
             &layout.namespace_uris,
@@ -391,10 +497,13 @@ pub(crate) fn apply_points_delta(
             history,
         )?;
     }
-    for view in &delta.views_added {
+    for view in delta.views_added.iter().chain(exposure.show_views.iter()) {
         register_view_node(server, layout, view, points_after)?;
     }
     for point in &delta.updated {
+        if !exposure.active_points.contains(&point.id) {
+            continue;
+        }
         let Some(before) = points_before.points.iter().find(|item| item.id == point.id) else {
             continue;
         };
@@ -447,8 +556,17 @@ pub(crate) fn apply_points_delta(
     for event_type in &delta.event_types_removed {
         remove_event_type_node(server, layout, event_type)?;
     }
-    register_event_types_added(server, layout, &delta.event_types_added)?;
+    let added_event_types: Vec<EventTypeConfig> = delta
+        .event_types_added
+        .iter()
+        .chain(exposure.show_event_types.iter())
+        .cloned()
+        .collect();
+    register_event_types_added(server, layout, &added_event_types)?;
     for event_type in &delta.event_types_updated {
+        if !exposure.active_event_types.contains(&event_type.id) {
+            continue;
+        }
         let Some(before) = points_before
             .event_types
             .iter()
@@ -550,11 +668,6 @@ pub(crate) fn try_apply_points_reload(
         Ok(delta) => delta,
         Err(error) => return IncrementalOutcome::NotApplicable(format!("{error:#}")),
     };
-    for live in live_servers.iter() {
-        if let Err(error) = ensure_namespace_scope_supported(current_points, &next, &live.layout) {
-            return IncrementalOutcome::NotApplicable(format!("{error:#}"));
-        }
-    }
 
     // 先完成所有可迁移点位的当前值表示转换（整批预检后再写入，失败自动回滚），
     // 后续数据源回调与 DataType 属性写入读取到的都是新类型值。
@@ -808,99 +921,579 @@ fn classify_custom_types(
     Ok(())
 }
 
-/// 命名空间迁移支持同一端点内已暴露 URI 之间的索引切换；从未暴露变为暴露（或反向）
-/// 涉及节点注册/跳过集合变化，继续回退整代重建。
-fn ensure_namespace_scope_supported(
-    current: &PointsConfig,
-    next: &PointsConfig,
+/// 命名空间暴露状态变化（已暴露 ↔ 未暴露）涉及的增量删除/注册计划。
+///
+/// 仅统计 `points_before` 与 `points_after` 中都存在且配置 ID 不变的实体；配置新增/删除
+/// 继续走 `PointsDelta` 原有路径。`active_*` 只包含变更前后都处于已注册状态、可走原位更新
+/// 的 ID，其余 ID 的更新循环直接跳过（隐藏→删除、显示→按新配置注册、两边都隐藏→无操作）。
+#[derive(Default)]
+struct NamespaceExposurePlan {
+    active_enums: HashSet<String>,
+    active_structs: HashSet<String>,
+    active_object_types: HashSet<String>,
+    active_variable_types: HashSet<String>,
+    active_event_types: HashSet<String>,
+    active_objects: HashSet<String>,
+    active_points: HashSet<String>,
+    hide_enums: Vec<EnumConfig>,
+    show_enums: Vec<EnumConfig>,
+    hide_structs: Vec<StructTypeConfig>,
+    show_structs: Vec<StructTypeConfig>,
+    hide_object_types: Vec<ObjectTypeConfig>,
+    show_object_types: Vec<ObjectTypeConfig>,
+    hide_variable_types: Vec<VariableTypeConfig>,
+    show_variable_types: Vec<VariableTypeConfig>,
+    hide_event_types: Vec<EventTypeConfig>,
+    show_event_types: Vec<EventTypeConfig>,
+    hide_objects: Vec<ObjectConfig>,
+    show_objects: Vec<ObjectConfig>,
+    hide_points: Vec<PointConfig>,
+    show_points: Vec<PointConfig>,
+    hide_methods: Vec<MethodConfig>,
+    show_methods: Vec<MethodConfig>,
+    hide_views: Vec<ViewConfig>,
+    show_views: Vec<ViewConfig>,
+}
+
+fn type_members_visible(
+    members: &[comm_config::TypeMemberConfig],
+    enums: &HashSet<String>,
+    structs: &HashSet<String>,
+) -> bool {
+    members.iter().all(|member| match member.data_type {
+        comm_config::PointDataType::Enum => member
+            .enum_type
+            .as_deref()
+            .is_some_and(|id| enums.contains(id)),
+        comm_config::PointDataType::Structure => member
+            .struct_type
+            .as_deref()
+            .is_some_and(|id| structs.contains(id)),
+        _ => true,
+    })
+}
+
+fn method_registered_in_layout(
     layout: &NodeLayout,
-) -> Result<()> {
-    let check = |kind: &str, id: &str, old: Option<&str>, new: Option<&str>| -> Result<()> {
-        if old == new {
-            return Ok(());
-        }
-        let old_ns = resolve_layout_namespace(layout, old);
-        let new_ns = resolve_layout_namespace(layout, new);
-        if old_ns.is_some() != new_ns.is_some() {
-            bail!(
-                "{kind} {id} 的 namespace 暴露状态变化需整代重建（{} -> {}）",
-                old.unwrap_or("<未暴露>"),
-                new.unwrap_or("<未暴露>")
-            );
-        }
-        Ok(())
+    points: &PointsConfig,
+    method: &MethodConfig,
+) -> bool {
+    let Some((parent_ns, _)) = layout.objects.get(&method.parent) else {
+        return false;
     };
-    for item in &next.objects {
-        if let Some(old) = current.objects.iter().find(|old| old.id == item.id) {
-            check(
-                "对象",
-                &item.id,
-                old.namespace.as_deref(),
-                item.namespace.as_deref(),
-            )?;
+    let Some(target) = points.points.iter().find(|point| point.id == method.target) else {
+        return false;
+    };
+    if !point_node_registered(layout, points, target) {
+        return false;
+    }
+    resolve_layout_namespace(layout, target.namespace.as_deref()) == Some(*parent_ns)
+}
+
+fn view_registered_in_layout(
+    layout: &NodeLayout,
+    points: &PointsConfig,
+    view: &ViewConfig,
+) -> bool {
+    let Some(view_ns) = resolve_layout_namespace(layout, view.namespace.as_deref()) else {
+        return false;
+    };
+    if view.nodes.is_empty() {
+        return false;
+    }
+    for target in &view.nodes {
+        let target_ns = if let Some((ns, _)) = layout.objects.get(target) {
+            *ns
+        } else if let Some(point) = points.points.iter().find(|point| point.id == *target) {
+            if !point_node_registered(layout, points, point) {
+                return false;
+            }
+            let Some(ns) = resolve_layout_namespace(layout, point.namespace.as_deref()) else {
+                return false;
+            };
+            ns
+        } else {
+            return false;
+        };
+        if target_ns != view_ns {
+            return false;
         }
     }
-    for item in &next.points {
-        if let Some(old) = current.points.iter().find(|old| old.id == item.id) {
-            check(
-                "点位",
-                &item.id,
-                old.namespace.as_deref(),
-                item.namespace.as_deref(),
-            )?;
+    true
+}
+
+fn super_depth(id: &str, supers: &HashMap<String, Option<String>>) -> usize {
+    let mut depth = 0usize;
+    let mut current = supers.get(id).and_then(|value| value.as_deref());
+    while let Some(next) = current {
+        depth += 1;
+        if depth > supers.len() {
+            break;
+        }
+        let Some(parent) = supers.get(next) else {
+            break;
+        };
+        current = parent.as_deref();
+    }
+    depth
+}
+
+/// 计算命名空间暴露状态切换时要删除/重新注册的节点集合。
+///
+/// 依赖关系与启动注册一致：先确定已暴露的自定义类型，再依次推导 ObjectType/VariableType/
+/// EventType、对象、点位、方法、View 的有效可见性；父对象、类型或目标节点隐藏会级联隐藏
+/// 依赖它的子对象、点位、方法与 View。隐藏实体按依赖逆序删除，显示实体按依赖顺序注册。
+fn plan_namespace_exposure(
+    layout: &NodeLayout,
+    points_before: &PointsConfig,
+    points_after: &PointsConfig,
+    delta: &PointsDelta,
+) -> NamespaceExposurePlan {
+    let namespace_visible =
+        |namespace: Option<&str>| resolve_layout_namespace(layout, namespace).is_some();
+    let enums: HashSet<String> = points_after
+        .enums
+        .iter()
+        .filter(|item| namespace_visible(item.namespace.as_deref()))
+        .map(|item| item.id.clone())
+        .collect();
+    let structs: HashSet<String> = points_after
+        .struct_types
+        .iter()
+        .filter(|item| {
+            namespace_visible(item.namespace.as_deref())
+                && item.fields.iter().all(|field| {
+                    field.data_type != comm_config::PointDataType::Enum
+                        || field
+                            .enum_type
+                            .as_deref()
+                            .is_some_and(|id| enums.contains(id))
+                })
+        })
+        .map(|item| item.id.clone())
+        .collect();
+
+    let mut object_types = HashSet::new();
+    loop {
+        let mut changed = false;
+        for item in &points_after.object_types {
+            if object_types.contains(&item.id) || !namespace_visible(item.namespace.as_deref()) {
+                continue;
+            }
+            if let Some(super_type) = item.super_type.as_deref()
+                && points_after
+                    .object_types
+                    .iter()
+                    .any(|candidate| candidate.id == super_type)
+                && !object_types.contains(super_type)
+            {
+                continue;
+            }
+            if !type_members_visible(&item.members, &enums, &structs) {
+                continue;
+            }
+            object_types.insert(item.id.clone());
+            changed = true;
+        }
+        if !changed {
+            break;
         }
     }
-    for item in &next.enums {
-        if let Some(old) = current.enums.iter().find(|old| old.id == item.id) {
-            check(
-                "枚举",
-                &item.id,
-                old.namespace.as_deref(),
-                item.namespace.as_deref(),
-            )?;
+
+    let mut variable_types = HashSet::new();
+    loop {
+        let mut changed = false;
+        for item in &points_after.variable_types {
+            if variable_types.contains(&item.id) || !namespace_visible(item.namespace.as_deref()) {
+                continue;
+            }
+            if let Some(super_type) = item.super_type.as_deref()
+                && points_after
+                    .variable_types
+                    .iter()
+                    .any(|candidate| candidate.id == super_type)
+                && !variable_types.contains(super_type)
+            {
+                continue;
+            }
+            let data_type_visible = match item.data_type {
+                Some(comm_config::PointDataType::Enum) => item
+                    .enum_type
+                    .as_deref()
+                    .is_some_and(|id| enums.contains(id)),
+                Some(comm_config::PointDataType::Structure) => item
+                    .struct_type
+                    .as_deref()
+                    .is_some_and(|id| structs.contains(id)),
+                Some(comm_config::PointDataType::Struct) => false,
+                _ => true,
+            };
+            if !data_type_visible || !type_members_visible(&item.members, &enums, &structs) {
+                continue;
+            }
+            variable_types.insert(item.id.clone());
+            changed = true;
+        }
+        if !changed {
+            break;
         }
     }
-    for item in &next.struct_types {
-        if let Some(old) = current.struct_types.iter().find(|old| old.id == item.id) {
-            check(
-                "结构类型",
-                &item.id,
-                old.namespace.as_deref(),
-                item.namespace.as_deref(),
-            )?;
+
+    let mut event_types = HashSet::new();
+    loop {
+        let mut changed = false;
+        for item in &points_after.event_types {
+            if event_types.contains(&item.id) || !namespace_visible(item.namespace.as_deref()) {
+                continue;
+            }
+            if let Some(super_type) = item.super_type.as_deref()
+                && points_after
+                    .event_types
+                    .iter()
+                    .any(|candidate| candidate.id == super_type)
+                && !event_types.contains(super_type)
+            {
+                continue;
+            }
+            event_types.insert(item.id.clone());
+            changed = true;
+        }
+        if !changed {
+            break;
         }
     }
-    for item in &next.object_types {
-        if let Some(old) = current.object_types.iter().find(|old| old.id == item.id) {
-            check(
-                "ObjectType",
-                &item.id,
-                old.namespace.as_deref(),
-                item.namespace.as_deref(),
-            )?;
+
+    let mut objects = HashSet::new();
+    loop {
+        let mut changed = false;
+        for item in &points_after.objects {
+            if objects.contains(&item.id) || !namespace_visible(item.namespace.as_deref()) {
+                continue;
+            }
+            if let Some(parent) = item.parent.as_deref() {
+                let Some(parent_config) = points_after
+                    .objects
+                    .iter()
+                    .find(|object| object.id == parent)
+                else {
+                    continue;
+                };
+                if !objects.contains(parent)
+                    || resolve_layout_namespace(layout, parent_config.namespace.as_deref())
+                        != resolve_layout_namespace(layout, item.namespace.as_deref())
+                {
+                    continue;
+                }
+            }
+            if let Some(type_definition) = item.type_definition.as_deref()
+                && points_after
+                    .object_types
+                    .iter()
+                    .any(|candidate| candidate.id == type_definition)
+                && !object_types.contains(type_definition)
+            {
+                continue;
+            }
+            objects.insert(item.id.clone());
+            changed = true;
+        }
+        if !changed {
+            break;
         }
     }
-    for item in &next.variable_types {
-        if let Some(old) = current.variable_types.iter().find(|old| old.id == item.id) {
-            check(
-                "VariableType",
-                &item.id,
-                old.namespace.as_deref(),
-                item.namespace.as_deref(),
-            )?;
+
+    let points: HashSet<String> = points_after
+        .points
+        .iter()
+        .filter(|point| {
+            let Some(ns) = resolve_layout_namespace(layout, point.namespace.as_deref()) else {
+                return false;
+            };
+            let Some(parent) = points_after
+                .objects
+                .iter()
+                .find(|object| object.id == point.parent)
+            else {
+                return false;
+            };
+            if !objects.contains(&point.parent)
+                || resolve_layout_namespace(layout, parent.namespace.as_deref()) != Some(ns)
+            {
+                return false;
+            }
+            (match point.data_type {
+                comm_config::PointDataType::Enum => point
+                    .enum_type
+                    .as_deref()
+                    .is_some_and(|id| enums.contains(id)),
+                comm_config::PointDataType::Structure => point
+                    .struct_type
+                    .as_deref()
+                    .is_some_and(|id| structs.contains(id)),
+                _ => true,
+            }) && point.type_definition.as_deref().is_none_or(|reference| {
+                !points_after
+                    .variable_types
+                    .iter()
+                    .any(|candidate| candidate.id == reference)
+                    || variable_types.contains(reference)
+            })
+        })
+        .map(|point| point.id.clone())
+        .collect();
+
+    let methods: HashSet<String> = points_after
+        .methods
+        .iter()
+        .filter(|method| {
+            let Some(parent) = points_after
+                .objects
+                .iter()
+                .find(|object| object.id == method.parent)
+            else {
+                return false;
+            };
+            let Some(target) = points_after
+                .points
+                .iter()
+                .find(|point| point.id == method.target)
+            else {
+                return false;
+            };
+            if !objects.contains(&parent.id) || !points.contains(&target.id) {
+                return false;
+            }
+            let parent_ns = resolve_layout_namespace(layout, parent.namespace.as_deref());
+            let target_ns = resolve_layout_namespace(layout, target.namespace.as_deref());
+            parent_ns.is_some() && parent_ns == target_ns
+        })
+        .map(|method| method.id.clone())
+        .collect();
+
+    let views: HashSet<String> = points_after
+        .views
+        .iter()
+        .filter(|view| {
+            let Some(view_ns) = resolve_layout_namespace(layout, view.namespace.as_deref()) else {
+                return false;
+            };
+            if view.nodes.is_empty() {
+                return false;
+            }
+            view.nodes.iter().all(|target| {
+                if let Some(object) = points_after
+                    .objects
+                    .iter()
+                    .find(|object| object.id == *target)
+                {
+                    objects.contains(target)
+                        && resolve_layout_namespace(layout, object.namespace.as_deref())
+                            == Some(view_ns)
+                } else if let Some(point) =
+                    points_after.points.iter().find(|point| point.id == *target)
+                {
+                    points.contains(target)
+                        && resolve_layout_namespace(layout, point.namespace.as_deref())
+                            == Some(view_ns)
+                } else {
+                    false
+                }
+            })
+        })
+        .map(|view| view.id.clone())
+        .collect();
+
+    let mut plan = NamespaceExposurePlan::default();
+    for old in &points_before.enums {
+        let Some(new) = points_after.enums.iter().find(|item| item.id == old.id) else {
+            continue;
+        };
+        let old_registered = layout.enum_nodes.contains_key(&old.id);
+        let new_registered = enums.contains(&new.id);
+        match (old_registered, new_registered) {
+            (true, true) => {
+                plan.active_enums.insert(old.id.clone());
+            }
+            (true, false) => plan.hide_enums.push(old.clone()),
+            (false, true) => plan.show_enums.push(new.clone()),
+            (false, false) => {}
         }
     }
-    for item in &next.event_types {
-        if let Some(old) = current.event_types.iter().find(|old| old.id == item.id) {
-            check(
-                "EventType",
-                &item.id,
-                old.namespace.as_deref(),
-                item.namespace.as_deref(),
-            )?;
+    for old in &points_before.struct_types {
+        let Some(new) = points_after
+            .struct_types
+            .iter()
+            .find(|item| item.id == old.id)
+        else {
+            continue;
+        };
+        let old_registered = layout.struct_types.contains_key(&old.id);
+        let new_registered = structs.contains(&new.id);
+        match (old_registered, new_registered) {
+            (true, true) => {
+                plan.active_structs.insert(old.id.clone());
+            }
+            (true, false) => plan.hide_structs.push(old.clone()),
+            (false, true) => plan.show_structs.push(new.clone()),
+            (false, false) => {}
         }
     }
-    Ok(())
+    for old in &points_before.object_types {
+        let Some(new) = points_after
+            .object_types
+            .iter()
+            .find(|item| item.id == old.id)
+        else {
+            continue;
+        };
+        let old_registered = layout.object_types.contains_key(&old.id);
+        let new_registered = object_types.contains(&new.id);
+        match (old_registered, new_registered) {
+            (true, true) => {
+                plan.active_object_types.insert(old.id.clone());
+            }
+            (true, false) => plan.hide_object_types.push(old.clone()),
+            (false, true) => plan.show_object_types.push(new.clone()),
+            (false, false) => {}
+        }
+    }
+    for old in &points_before.variable_types {
+        let Some(new) = points_after
+            .variable_types
+            .iter()
+            .find(|item| item.id == old.id)
+        else {
+            continue;
+        };
+        let old_registered = layout.variable_types.contains_key(&old.id);
+        let new_registered = variable_types.contains(&new.id);
+        match (old_registered, new_registered) {
+            (true, true) => {
+                plan.active_variable_types.insert(old.id.clone());
+            }
+            (true, false) => plan.hide_variable_types.push(old.clone()),
+            (false, true) => plan.show_variable_types.push(new.clone()),
+            (false, false) => {}
+        }
+    }
+    for old in &points_before.event_types {
+        let Some(new) = points_after
+            .event_types
+            .iter()
+            .find(|item| item.id == old.id)
+        else {
+            continue;
+        };
+        let old_registered = layout.event_types.contains_key(&old.id);
+        let new_registered = event_types.contains(&new.id);
+        match (old_registered, new_registered) {
+            (true, true) => {
+                plan.active_event_types.insert(old.id.clone());
+            }
+            (true, false) => plan.hide_event_types.push(old.clone()),
+            (false, true) => plan.show_event_types.push(new.clone()),
+            (false, false) => {}
+        }
+    }
+    for old in &points_before.objects {
+        let Some(new) = points_after.objects.iter().find(|item| item.id == old.id) else {
+            continue;
+        };
+        let old_registered = layout.objects.contains_key(&old.id);
+        let new_registered = objects.contains(&new.id);
+        match (old_registered, new_registered) {
+            (true, true) => {
+                plan.active_objects.insert(old.id.clone());
+            }
+            (true, false) => plan.hide_objects.push(old.clone()),
+            (false, true) => plan.show_objects.push(new.clone()),
+            (false, false) => {}
+        }
+    }
+    for old in &points_before.points {
+        let Some(new) = points_after.points.iter().find(|item| item.id == old.id) else {
+            continue;
+        };
+        let old_registered = point_node_registered(layout, points_before, old);
+        let new_registered = points.contains(&new.id);
+        match (old_registered, new_registered) {
+            (true, true) => {
+                plan.active_points.insert(old.id.clone());
+            }
+            (true, false) => plan.hide_points.push(old.clone()),
+            (false, true) => plan.show_points.push(new.clone()),
+            (false, false) => {}
+        }
+    }
+
+    let handled_methods: HashSet<&str> = delta
+        .methods_removed
+        .iter()
+        .map(|method| method.id.as_str())
+        .chain(delta.methods_added.iter().map(|method| method.id.as_str()))
+        .collect();
+    for old in &points_before.methods {
+        let Some(new) = points_after.methods.iter().find(|item| item.id == old.id) else {
+            continue;
+        };
+        if handled_methods.contains(old.id.as_str()) {
+            continue;
+        }
+        let old_registered = method_registered_in_layout(layout, points_before, old);
+        let new_registered = methods.contains(&new.id);
+        match (old_registered, new_registered) {
+            (true, false) => plan.hide_methods.push(old.clone()),
+            (false, true) => plan.show_methods.push(new.clone()),
+            _ => {}
+        }
+    }
+    let handled_views: HashSet<&str> = delta
+        .views_removed
+        .iter()
+        .map(|view| view.id.as_str())
+        .chain(delta.views_added.iter().map(|view| view.id.as_str()))
+        .collect();
+    for old in &points_before.views {
+        let Some(new) = points_after.views.iter().find(|item| item.id == old.id) else {
+            continue;
+        };
+        if handled_views.contains(old.id.as_str()) {
+            continue;
+        }
+        let old_registered = view_registered_in_layout(layout, points_before, old);
+        let new_registered = views.contains(&new.id);
+        match (old_registered, new_registered) {
+            (true, false) => plan.hide_views.push(old.clone()),
+            (false, true) => plan.show_views.push(new.clone()),
+            _ => {}
+        }
+    }
+
+    // 删除顺序按依赖逆序：子对象先于父对象，子类型先于父类型。
+    plan.hide_objects
+        .sort_by_key(|object| std::cmp::Reverse(object_depth(object, points_before)));
+    let object_type_supers: HashMap<String, Option<String>> = points_before
+        .object_types
+        .iter()
+        .map(|item| (item.id.clone(), item.super_type.clone()))
+        .collect();
+    plan.hide_object_types
+        .sort_by_key(|item| std::cmp::Reverse(super_depth(&item.id, &object_type_supers)));
+    let variable_type_supers: HashMap<String, Option<String>> = points_before
+        .variable_types
+        .iter()
+        .map(|item| (item.id.clone(), item.super_type.clone()))
+        .collect();
+    plan.hide_variable_types
+        .sort_by_key(|item| std::cmp::Reverse(super_depth(&item.id, &variable_type_supers)));
+    let event_type_supers: HashMap<String, Option<String>> = points_before
+        .event_types
+        .iter()
+        .map(|item| (item.id.clone(), item.super_type.clone()))
+        .collect();
+    plan.hide_event_types
+        .sort_by_key(|item| std::cmp::Reverse(super_depth(&item.id, &event_type_supers)));
+    plan
 }
 
 fn ensure_compatible_point(
