@@ -3655,7 +3655,7 @@ pub(crate) fn remove_view_node(
             let _ = server.delete_node(&child);
         }
     }
-    let deleted = server.delete_node(&node_id);
+    let deleted = server.delete_node_if_exists(&node_id);
     deleted.with_context(|| format!("删除 View {} 的节点失败", view.id))
 }
 

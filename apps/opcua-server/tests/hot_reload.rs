@@ -5749,6 +5749,42 @@ nodes = ["Process"]
     .unwrap_or(false);
     assert!(notified, "隐藏无关命名空间时订阅应保持生效");
 
+    // 已因目标隐藏而未注册的 View，从配置中删除时应幂等跳过节点删除，不能触发回退重建。
+    let hidden_without_view = hidden
+        .split("\n[[views]]")
+        .next()
+        .context("隐藏配置缺少 View 段")?
+        .to_owned();
+    assert!(
+        !hidden_without_view.contains("ProcessView"),
+        "测试配置未移除 View"
+    );
+    std::fs::write(&points_file, &hidden_without_view)?;
+    let applied = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+    assert_eq!(read_typed_value(&client, &stable_point).await?, "2.000");
+    while sub_rx.try_recv().is_ok() {}
+    write_typed_value(&client, &stable_point, "2.5").await?;
+    let notified = timeout(Duration::from_secs(5), async {
+        while let Some(update) = sub_rx.recv().await {
+            if update.point_id == "StablePoint"
+                && update
+                    .value
+                    .as_deref()
+                    .is_some_and(|value| value.starts_with("2.5"))
+            {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    assert!(
+        notified,
+        "删除未注册的 View 不应重建 Server，原订阅应继续生效"
+    );
+
     // 第二阶段：重新暴露同一 URI，类型/对象/点位/View 按新配置增量恢复，当前值保留。
     std::fs::write(&points_file, &initial)?;
     let applied = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;

@@ -2109,6 +2109,18 @@ impl Server {
         Error::verify_good(&status_code)
     }
 
+    /// Deletes node from address space, treating an already absent node as success.
+    ///
+    /// Used by incremental hot reload paths where a node may never have been registered
+    /// (for example a View or Method skipped because its target namespace was unexposed).
+    pub fn delete_node_if_exists(&self, node_id: &ua::NodeId) -> Result<()> {
+        match self.delete_node(node_id) {
+            Ok(()) => Ok(()),
+            Err(error) if error.status_code() == ua::StatusCode::BADNODEIDUNKNOWN => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Adds a reference from one node to another.
     ///
     /// # Errors

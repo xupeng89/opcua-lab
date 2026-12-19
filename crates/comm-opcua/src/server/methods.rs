@@ -224,7 +224,7 @@ pub(crate) fn remove_method_node(
             let _ = server.delete_node(&child);
         }
     }
-    let deleted = server.delete_node(&node_id);
+    let deleted = server.delete_node_if_exists(&node_id);
     if let Some(authorization) = authorization {
         authorization.unregister_method(&node_id);
     }
