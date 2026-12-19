@@ -461,7 +461,7 @@ pub(crate) fn apply_points_delta(
         if before.members != item.members || before.super_type != item.super_type {
             variable_membership_changed = true;
         }
-        update_variable_type_node(server, layout, points_before, before, item)?;
+        update_variable_type_node(server, layout, points_before, points_after, before, item)?;
     }
     if object_membership_changed {
         sync_object_type_instances(server, layout, points_before, points_after)?;
@@ -649,7 +649,14 @@ pub(crate) fn apply_points_delta(
     let variable_type_supers: HashMap<String, Option<String>> = points_before
         .variable_types
         .iter()
-        .map(|item| (item.id.clone(), item.super_type.clone()))
+        .map(|item| {
+            let parent = item
+                .super_type
+                .as_deref()
+                .and_then(|super_type| points_before.variable_type_by_reference(super_type))
+                .map(|parent| parent.id.clone());
+            (item.id.clone(), parent)
+        })
         .collect();
     let mut removed_variable_types: Vec<&VariableTypeConfig> =
         delta.variable_types_removed.iter().collect();
@@ -1229,11 +1236,8 @@ fn plan_namespace_exposure(
                 continue;
             }
             if let Some(super_type) = item.super_type.as_deref()
-                && points_after
-                    .variable_types
-                    .iter()
-                    .any(|candidate| candidate.id == super_type)
-                && !variable_types.contains(super_type)
+                && let Some(parent) = points_after.variable_type_by_reference(super_type)
+                && !variable_types.contains(&parent.id)
             {
                 continue;
             }
@@ -1601,7 +1605,14 @@ fn plan_namespace_exposure(
     let variable_type_supers: HashMap<String, Option<String>> = points_before
         .variable_types
         .iter()
-        .map(|item| (item.id.clone(), item.super_type.clone()))
+        .map(|item| {
+            let parent = item
+                .super_type
+                .as_deref()
+                .and_then(|super_type| points_before.variable_type_by_reference(super_type))
+                .map(|parent| parent.id.clone());
+            (item.id.clone(), parent)
+        })
         .collect();
     plan.hide_variable_types
         .sort_by_key(|item| std::cmp::Reverse(super_depth(&item.id, &variable_type_supers)));

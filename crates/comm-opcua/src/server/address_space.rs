@@ -1645,21 +1645,22 @@ pub(crate) fn configure_server(
             let super_type = match variable_type.super_type.as_deref() {
                 None => ua::NodeId::ns0(UA_NS0ID_BASEDATAVARIABLETYPE),
                 Some(text) => {
-                    if let Some((super_ns, super_node)) = variable_types.get(text) {
-                        anyhow::ensure!(
-                            *super_ns == ns,
-                            "VariableType {} 与父类型 {} 的 namespace 不一致",
-                            variable_type.id,
-                            text
-                        );
-                        super_node.clone()
-                    } else if points.variable_types.iter().any(|item| item.id == text) {
-                        if skipped_variable_types.contains(text) {
+                    if let Some(parent) = points.variable_type_by_reference(text) {
+                        if let Some((super_ns, super_node)) = variable_types.get(&parent.id) {
+                            anyhow::ensure!(
+                                *super_ns == ns,
+                                "VariableType {} 与父类型 {} 的 namespace 不一致",
+                                variable_type.id,
+                                parent.id
+                            );
+                            super_node.clone()
+                        } else if skipped_variable_types.contains(&parent.id) {
                             skipped_variable_types.insert(variable_type.id.clone());
                             continue;
+                        } else {
+                            unresolved.push(variable_type);
+                            continue;
                         }
-                        unresolved.push(variable_type);
-                        continue;
                     } else {
                         text.parse::<ua::NodeId>().with_context(|| {
                             format!(
@@ -4226,21 +4227,23 @@ pub(crate) fn register_variable_types(
             let super_type = match variable_type.super_type.as_deref() {
                 None => ua::NodeId::ns0(UA_NS0ID_BASEDATAVARIABLETYPE),
                 Some(text) => {
-                    if let Some((super_ns, super_node)) = layout.variable_types.get(text) {
-                        anyhow::ensure!(
-                            *super_ns == ns,
-                            "VariableType {} 与父类型 {} 的 namespace 不一致",
-                            variable_type.id,
-                            text
-                        );
-                        super_node.clone()
-                    } else if all_points.variable_types.iter().any(|item| item.id == text) {
-                        if skipped.contains(text) {
+                    if let Some(parent) = all_points.variable_type_by_reference(text) {
+                        if let Some((super_ns, super_node)) = layout.variable_types.get(&parent.id)
+                        {
+                            anyhow::ensure!(
+                                *super_ns == ns,
+                                "VariableType {} 与父类型 {} 的 namespace 不一致",
+                                variable_type.id,
+                                parent.id
+                            );
+                            super_node.clone()
+                        } else if skipped.contains(&parent.id) {
                             skipped.insert(variable_type.id.clone());
                             continue;
+                        } else {
+                            unresolved.push(variable_type);
+                            continue;
                         }
-                        unresolved.push(variable_type);
-                        continue;
                     } else {
                         text.parse::<ua::NodeId>().with_context(|| {
                             format!(
@@ -4376,9 +4379,11 @@ fn object_type_super_node(
     }
 }
 
-/// 解析 VariableType 的父类型节点：配置内自定义类型优先，否则按 NodeId 解析。
+/// 解析 VariableType 的父类型节点：配置内自定义类型（含按标识符映射的字符串 NodeId）优先，
+/// 否则按 NodeId 解析。
 fn variable_type_super_node(
     layout: &NodeLayout,
+    points: &PointsConfig,
     ns: u16,
     super_type: Option<&str>,
     owner_id: &str,
@@ -4386,10 +4391,15 @@ fn variable_type_super_node(
     match super_type {
         None => Ok(ua::NodeId::ns0(UA_NS0ID_BASEDATAVARIABLETYPE)),
         Some(text) => {
-            if let Some((super_ns, super_node)) = layout.variable_types.get(text) {
+            if let Some(parent) = points.variable_type_by_reference(text) {
+                let (super_ns, super_node) =
+                    layout.variable_types.get(&parent.id).with_context(|| {
+                        format!("VariableType {owner_id} 的父类型 {} 未注册", parent.id)
+                    })?;
                 anyhow::ensure!(
                     *super_ns == ns,
-                    "VariableType {owner_id} 与父类型 {text} 的 namespace 不一致"
+                    "VariableType {owner_id} 与父类型 {} 的 namespace 不一致",
+                    parent.id
                 );
                 Ok(super_node.clone())
             } else {
@@ -4502,6 +4512,7 @@ pub(crate) fn update_variable_type_node(
     server: &Server,
     layout: &NodeLayout,
     points_before: &PointsConfig,
+    points_after: &PointsConfig,
     before: &VariableTypeConfig,
     after: &VariableTypeConfig,
 ) -> Result<()> {
@@ -4515,8 +4526,13 @@ pub(crate) fn update_variable_type_node(
     {
         // open62541 拒绝直接修改 VariableType 的 DataType/BrowseName：
         // 摘除子类型与实例引用后按新属性重建同 NodeId 的类型节点，再恢复引用即可。
-        let super_type =
-            variable_type_super_node(layout, ns, after.super_type.as_deref(), &after.id)?;
+        let super_type = variable_type_super_node(
+            layout,
+            points_after,
+            ns,
+            after.super_type.as_deref(),
+            &after.id,
+        )?;
         let detached = detach_type_node_refs(server, &node_id)?;
         delete_aggregate_children(server, &node_id);
         server
@@ -4548,12 +4564,7 @@ pub(crate) fn update_variable_type_node(
         let old_super = resolve_old_type_super_node(
             layout,
             &layout.variable_types,
-            |text| {
-                points_before
-                    .variable_types
-                    .iter()
-                    .any(|item| item.id == text)
-            },
+            |text| points_before.variable_type_by_reference(text).is_some(),
             before.namespace.as_deref(),
             before.super_type.as_deref(),
             UA_NS0ID_BASEDATAVARIABLETYPE,
@@ -4561,8 +4572,13 @@ pub(crate) fn update_variable_type_node(
             &after.id,
             ns,
         )?;
-        let new_super =
-            variable_type_super_node(layout, ns, after.super_type.as_deref(), &after.id)?;
+        let new_super = variable_type_super_node(
+            layout,
+            points_after,
+            ns,
+            after.super_type.as_deref(),
+            &after.id,
+        )?;
         if old_super != new_super {
             server
                 .delete_reference_if_exists(
@@ -5065,6 +5081,7 @@ fn plan_owned_subtree(
 fn rebuild_variable_type_node(
     server: &Server,
     layout: &NodeLayout,
+    points: &PointsConfig,
     variable_type: &VariableTypeConfig,
 ) -> Result<()> {
     let Some((ns, node_id)) = layout.variable_types.get(&variable_type.id).cloned() else {
@@ -5072,6 +5089,7 @@ fn rebuild_variable_type_node(
     };
     let super_type = variable_type_super_node(
         layout,
+        points,
         ns,
         variable_type.super_type.as_deref(),
         &variable_type.id,
@@ -5564,7 +5582,7 @@ pub(crate) fn relocate_namespaces(
             _ => false,
         };
         if root_custom_moved {
-            rebuild_variable_type_node(server, layout, variable_type)?;
+            rebuild_variable_type_node(server, layout, points_after, variable_type)?;
         }
     }
 

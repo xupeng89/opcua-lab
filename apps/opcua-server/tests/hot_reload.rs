@@ -7214,3 +7214,159 @@ members = [
     let _ = server.wait();
     Ok(())
 }
+
+#[tokio::test]
+async fn node_id_string_variable_type_super_type_hot_reloads_incrementally() -> Result<()> {
+    tokio::task::LocalSet::new()
+        .run_until(Box::pin(
+            node_id_string_variable_type_super_type_hot_reloads_incrementally_inner(),
+        ))
+        .await
+}
+
+async fn node_id_string_variable_type_super_type_hot_reloads_incrementally_inner() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let initial = r#"[[objects]]
+id = "AuxProcess"
+namespace = "urn:dtsp:opcua:aux"
+browse_name = "AuxProcess"
+display_name = "AuxProcess"
+
+[[variable_types]]
+id = "AuxBaseA"
+namespace = "urn:dtsp:opcua:aux"
+display_name = "AuxBaseA"
+data_type = "double"
+members = [
+  { browse_name = "BaseAGain", display_name = "Base A Gain", data_type = "double", property = true },
+]
+
+[[variable_types]]
+id = "AuxChild"
+namespace = "urn:dtsp:opcua:aux"
+display_name = "AuxChild"
+super_type = "ns=2;s=AuxBaseA"
+data_type = "double"
+members = [
+  { browse_name = "ChildGain", display_name = "Child Gain", data_type = "double", property = true },
+]
+
+[[points]]
+id = "AuxValve"
+namespace = "urn:dtsp:opcua:aux"
+parent = "AuxProcess"
+browse_name = "AuxValve"
+display_name = "AuxValve"
+data_type = "double"
+initial_value = 12.5
+access = "read_write"
+type_definition = "ns=2;s=AuxChild"
+"#;
+    let updated = initial
+        .replace("id = \"AuxBaseA\"", "id = \"AuxBaseB\"")
+        .replace("display_name = \"AuxBaseA\"", "display_name = \"AuxBaseB\"")
+        .replace("BaseAGain", "BaseBGain")
+        .replace("Base A Gain", "Base B Gain")
+        .replace("ns=2;s=AuxBaseA", "ns=2;s=AuxBaseB");
+    assert!(
+        updated.contains("super_type = \"ns=2;s=AuxBaseB\""),
+        "测试配置替换失败"
+    );
+    assert!(updated.contains("BaseBGain"), "测试配置替换失败");
+    let hidden = updated
+        .replace(
+            "id = \"AuxBaseB\"\nnamespace = \"urn:dtsp:opcua:aux\"\n",
+            "id = \"AuxBaseB\"\nnamespace = \"urn:dtsp:opcua:unexposed\"\n",
+        )
+        .replace(
+            "id = \"AuxChild\"\nnamespace = \"urn:dtsp:opcua:aux\"\n",
+            "id = \"AuxChild\"\nnamespace = \"urn:dtsp:opcua:unexposed\"\n",
+        )
+        .replace(
+            "id = \"AuxValve\"\nnamespace = \"urn:dtsp:opcua:aux\"\n",
+            "id = \"AuxValve\"\nnamespace = \"urn:dtsp:opcua:unexposed\"\n",
+        );
+    assert!(hidden.contains("id = \"AuxBaseB\"\nnamespace = \"urn:dtsp:opcua:unexposed\""));
+    assert!(hidden.contains("id = \"AuxChild\"\nnamespace = \"urn:dtsp:opcua:unexposed\""));
+    assert!(hidden.contains("id = \"AuxValve\"\nnamespace = \"urn:dtsp:opcua:unexposed\""));
+
+    let config = TempConfig::write(
+        port,
+        &common::server_toml_with_namespaces(port, &["urn:dtsp:opcua:lab", "urn:dtsp:opcua:aux"]),
+        initial,
+    )?;
+    let points_file = config.dir().join("config").join("points.toml");
+    let (mut server, mut logs) = spawn_server_capture(config.dir())?;
+
+    let client = wait_connectable(&endpoint).await?;
+    let aux_ns = resolve_namespace(&client, "urn:dtsp:opcua:aux").await?;
+    let aux_child = ua::NodeId::string(aux_ns, "AuxChild");
+    let aux_base_a = ua::NodeId::string(aux_ns, "AuxBaseA");
+    let aux_base_b = ua::NodeId::string(aux_ns, "AuxBaseB");
+    let aux_valve = ua::NodeId::string(aux_ns, "AuxValve");
+    assert_eq!(
+        subtype_parents(&client, &aux_child).await?,
+        vec![aux_base_a.clone()],
+        "字符串 NodeId super_type 应建立到配置父类型真实 aux 节点的 HasSubtype 引用"
+    );
+    let children = child_names(&client, &aux_valve).await?;
+    assert!(
+        children.iter().any(|name| name == "BaseAGain")
+            && children.iter().any(|name| name == "ChildGain"),
+        "点位应实例化父链上的 BaseAGain 与 ChildGain: {children:?}"
+    );
+    assert_eq!(read_typed_value(&client, &aux_valve).await?, "12.500");
+
+    std::fs::write(&points_file, &updated)?;
+    let applied = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+    assert_eq!(
+        subtype_parents(&client, &aux_child).await?,
+        vec![aux_base_b.clone()],
+        "切换字符串 NodeId super_type 后 HasSubtype 应指向 AuxBaseB"
+    );
+    let children = child_names(&client, &aux_valve).await?;
+    assert!(
+        children.iter().any(|name| name == "BaseBGain")
+            && children.iter().any(|name| name == "ChildGain"),
+        "切换父类型后点位应同步 BaseBGain 与 ChildGain: {children:?}"
+    );
+    assert!(
+        !children.iter().any(|name| name == "BaseAGain"),
+        "切换父类型后不应残留 BaseAGain: {children:?}"
+    );
+    assert_eq!(read_typed_value(&client, &aux_valve).await?, "12.500");
+
+    std::fs::write(&points_file, &hidden)?;
+    let applied = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+    for node in [&aux_child, &aux_base_b, &aux_valve] {
+        assert_eq!(
+            read_browse_name_text(&client, node).await?,
+            None,
+            "命名空间隐藏后节点 {node:?} 应被删除"
+        );
+    }
+
+    std::fs::write(&points_file, &updated)?;
+    let applied = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+    assert_eq!(
+        subtype_parents(&client, &aux_child).await?,
+        vec![aux_base_b.clone()],
+        "重新暴露后字符串 super_type 子类型应恢复 HasSubtype 引用"
+    );
+    let children = child_names(&client, &aux_valve).await?;
+    assert!(
+        children.iter().any(|name| name == "BaseBGain")
+            && children.iter().any(|name| name == "ChildGain"),
+        "重新暴露后点位应恢复父链成员: {children:?}"
+    );
+    assert_eq!(read_typed_value(&client, &aux_valve).await?, "12.500");
+
+    let _ = client.disconnect().await;
+    let _ = server.kill();
+    let _ = server.wait();
+    Ok(())
+}

@@ -472,6 +472,34 @@ fn validate_super_type_cycles(kind: &str, types: &[(&str, Option<&str>)]) -> Res
     Ok(())
 }
 
+/// `super_type` 链不能成环；VariableType 的父引用同时支持配置内类型 ID 与按标识符映射的
+/// 字符串 NodeId，环检测按同一映射归一化后再沿父类型链遍历。
+fn validate_variable_type_super_type_cycles(config: &PointsConfig) -> Result<()> {
+    let types = &config.variable_types;
+    for (id, _) in types
+        .iter()
+        .map(|item| (item.id.as_str(), item.super_type.as_deref()))
+    {
+        let mut seen = HashSet::new();
+        let mut current = Some(id);
+        while let Some(value) = current {
+            if !seen.insert(value) {
+                bail!("{id}: VariableType 的 super_type 存在循环依赖");
+            }
+            current = types
+                .iter()
+                .find(|candidate| candidate.id == value)
+                .and_then(|candidate| candidate.super_type.as_deref())
+                .and_then(|super_type| {
+                    config
+                        .variable_type_by_reference(super_type)
+                        .map(|parent| parent.id.as_str())
+                });
+        }
+    }
+    Ok(())
+}
+
 /// `type_definition` 要么是 NodeId 文本，要么引用已配置的类型 ID。
 fn validate_type_reference(
     kind: &str,
@@ -1100,6 +1128,15 @@ pub fn validate_points(config: &PointsConfig) -> Result<()> {
                 super_type,
                 &variable_type_ids,
             )?;
+            if config
+                .variable_type_by_reference(super_type)
+                .is_some_and(|parent| parent.id == variable_type.id)
+            {
+                bail!(
+                    "{}: VariableType 的 super_type 不能指向自身",
+                    variable_type.id
+                );
+            }
         }
         match variable_type.data_type {
             Some(PointDataType::Struct) => {
@@ -1184,14 +1221,7 @@ pub fn validate_points(config: &PointsConfig) -> Result<()> {
             &config.struct_types,
         )?;
     }
-    validate_super_type_cycles(
-        "VariableType",
-        &config
-            .variable_types
-            .iter()
-            .map(|item| (item.id.as_str(), item.super_type.as_deref()))
-            .collect::<Vec<_>>(),
-    )?;
+    validate_variable_type_super_type_cycles(config)?;
     for variable_type in &config.variable_types {
         let has_incompatible_subtype = config.variable_types.iter().any(|child| {
             child.id != variable_type.id
@@ -2262,21 +2292,23 @@ pub fn validate_namespaces_for_endpoint(
             continue;
         }
         if let Some(super_type) = item.super_type.as_deref()
-            && let Some(&super_ns) = variable_type_ns.get(super_type)
+            && let Some(parent) = points.variable_type_by_reference(super_type)
+            && let Some(&super_ns) = variable_type_ns.get(parent.id.as_str())
         {
             if !exposed.contains(super_ns) {
                 warn_skipped(
                     "VariableType",
                     &item.id,
                     own,
-                    &format!("的父类型 {super_type} 的 namespace {super_ns} 未暴露"),
+                    &format!("的父类型 {} 的 namespace {super_ns} 未暴露", parent.id),
                 );
                 continue;
             }
             if own != super_ns {
                 bail!(
-                    "端点 {endpoint_id}: VariableType {} 的 namespace {own} 与父类型 {super_type} 的 namespace {super_ns} 不一致",
-                    item.id
+                    "端点 {endpoint_id}: VariableType {} 的 namespace {own} 与父类型 {} 的 namespace {super_ns} 不一致",
+                    item.id,
+                    parent.id
                 );
             }
         }
@@ -4045,6 +4077,29 @@ struct_type = "PidParam"
         )
         .expect_err("字符串 NodeId 引用配置内变量类型跨命名空间也应报错");
         assert!(error.to_string().contains("变量类型"), "{error}");
+
+        let cross_super = r#"
+[[variable_types]]
+id = "BaseTemp"
+display_name = "基础温度"
+data_type = "double"
+
+[[variable_types]]
+id = "ChildTemp"
+namespace = "urn:other"
+display_name = "子温度"
+super_type = "ns=2;s=BaseTemp"
+data_type = "double"
+"#;
+        let config = parse(cross_super);
+        validate_points(&config).expect("points 校验不解析默认主命名空间");
+        let error = validate_namespaces_for_endpoint(
+            &config,
+            &["urn:dtsp:opcua:lab".to_string(), "urn:other".to_string()],
+            "opcua-main",
+        )
+        .expect_err("字符串 NodeId 父类型跨命名空间应报错");
+        assert!(error.to_string().contains("父类型 BaseTemp"), "{error}");
     }
 
     #[test]
@@ -4099,6 +4154,55 @@ super_type = "BaseTemp"
         let unknown = valid.replace("super_type = \"BaseTank\"", "super_type = \"NoSuch\"");
         let error = validate_points(&parse(&unknown)).expect_err("未知 super_type 应报错");
         assert!(error.to_string().contains("super_type"), "{error}");
+
+        let string_ref = valid.replace(
+            "id = \"TempType\"\ndisplay_name = \"温度类型\"\nsuper_type = \"BaseTemp\"",
+            "id = \"TempType\"\ndisplay_name = \"温度类型\"\nsuper_type = \"ns=2;s=BaseTemp\"",
+        );
+        validate_points(&parse(&string_ref))
+            .expect("字符串 NodeId super_type 映射配置内 VariableType 应通过校验");
+
+        let string_self = valid.replace(
+            "id = \"TempType\"\ndisplay_name = \"温度类型\"\nsuper_type = \"BaseTemp\"",
+            "id = \"TempType\"\ndisplay_name = \"温度类型\"\nsuper_type = \"ns=2;s=TempType\"",
+        );
+        let error = validate_points(&parse(&string_self)).expect_err("字符串 NodeId 自引用应报错");
+        assert!(error.to_string().contains("不能指向自身"), "{error}");
+
+        let string_cycle = valid
+            .replace(
+                "id = \"BaseTemp\"\ndisplay_name = \"基础温度\"",
+                "id = \"BaseTemp\"\ndisplay_name = \"基础温度\"\nsuper_type = \"ns=2;s=TempType\"",
+            )
+            .replace(
+                "id = \"TempType\"\ndisplay_name = \"温度类型\"\nsuper_type = \"BaseTemp\"",
+                "id = \"TempType\"\ndisplay_name = \"温度类型\"\nsuper_type = \"ns=2;s=BaseTemp\"",
+            );
+        let error = validate_points(&parse(&string_cycle))
+            .expect_err("字符串 NodeId 循环 super_type 应报错");
+        assert!(error.to_string().contains("循环依赖"), "{error}");
+
+        let chained_incompatible = r#"
+[[variable_types]]
+id = "BaseTemp"
+display_name = "基础温度"
+data_type = "double"
+
+[[variable_types]]
+id = "MidTemp"
+display_name = "中间温度"
+super_type = "ns=2;s=BaseTemp"
+data_type = "double"
+
+[[variable_types]]
+id = "LeafTemp"
+display_name = "叶子温度"
+super_type = "MidTemp"
+data_type = "int32"
+"#;
+        let error = validate_points(&parse(chained_incompatible))
+            .expect_err("中间层为字符串 NodeId 时多级子类型的数据类型不兼容仍应报错");
+        assert!(error.to_string().contains("不兼容"), "{error}");
     }
 
     #[test]

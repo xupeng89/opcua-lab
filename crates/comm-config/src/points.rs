@@ -489,17 +489,7 @@ impl PointsConfig {
 
     /// 判断类型引用（配置内类型 ID 或字符串 NodeId 文本）是否经 `super_type` 链指向目标 VariableType。
     pub fn variable_type_reference_contains(&self, reference: Option<&str>, target: &str) -> bool {
-        let Some(reference) = reference else {
-            return false;
-        };
-        if variable_type_chain_contains(&self.variable_types, Some(reference), target) {
-            return true;
-        }
-        let Some(identifier) = node_id_string_identifier(reference) else {
-            return false;
-        };
-        identifier == target
-            || variable_type_chain_contains(&self.variable_types, Some(identifier), target)
+        variable_type_chain_contains(&self.variable_types, reference, target)
     }
 
     /// 判断该 VariableType 当前的 DataType 是否与所有继续引用它的子类型与点位实例兼容。
@@ -534,7 +524,8 @@ fn node_id_string_identifier(reference: &str) -> Option<&str> {
     (!identifier.is_empty()).then_some(identifier)
 }
 
-/// 判断 `start` 沿 `super_type` 链是否包含目标类型；超出类型数量即停止，避免异常环无限循环。
+/// 判断 `start` 沿 `super_type` 链是否包含目标类型；链上每个引用都支持配置内类型 ID 或
+/// 字符串 NodeId（按 `s=<id>` 映射回配置内类型），超出类型数量即停止，避免异常环无限循环。
 fn variable_type_chain_contains(
     types: &[VariableTypeConfig],
     start: Option<&str>,
@@ -542,18 +533,19 @@ fn variable_type_chain_contains(
 ) -> bool {
     let mut current = start;
     let mut depth = 0usize;
-    while let Some(id) = current {
-        if id == target {
+    while let Some(reference) = current {
+        if reference == target {
             return true;
         }
         depth += 1;
         if depth > types.len() + 1 {
             break;
         }
-        current = types
-            .iter()
-            .find(|item| item.id == id)
-            .and_then(|item| item.super_type.as_deref());
+        let definition = types.iter().find(|item| item.id == reference).or_else(|| {
+            node_id_string_identifier(reference)
+                .and_then(|identifier| types.iter().find(|item| item.id == identifier))
+        });
+        current = definition.and_then(|item| item.super_type.as_deref());
     }
     false
 }
