@@ -186,6 +186,8 @@ struct StoredSample {
 struct StoredEvent {
     source: String,
     source_name: String,
+    /// 实际 EventType NodeId；空值表示旧库，读取时回退 BaseEventType。
+    event_type: String,
     timestamp_ns: i128,
     receive_time_ns: i128,
     severity: u16,
@@ -398,6 +400,8 @@ struct HistoryEventRecord {
     source: String,
     /// 事件源对象的 display name；旧库为空时回退到 source ID。
     source_name: String,
+    /// 触发事件的实际 EventType NodeId 文本；旧库为空时回退 BaseEventType。
+    event_type: String,
     /// 事件发生时间（触发点位的源时间戳）。
     time_ns: i128,
     /// 服务端记录事件的时间；旧库为 0 时回退到 time_ns。
@@ -1123,6 +1127,7 @@ impl HistoryStore {
                 writer.send_event(StoredEvent {
                     source: event.source,
                     source_name: event.source_name,
+                    event_type: event.event_type,
                     timestamp_ns: event.time_ns,
                     receive_time_ns: event.receive_time_ns,
                     severity: event.severity,
@@ -1461,12 +1466,14 @@ impl HistoryStore {
         message: &str,
         time_ns: i128,
     ) {
+        let base_event_type = ua::NodeId::ns0(open62541_sys::UA_NS0ID_BASEEVENTTYPE);
         self.record_event_with_fields(
             source,
             source_name,
             severity,
             message,
             time_ns,
+            &base_event_type,
             BTreeMap::new(),
         );
     }
@@ -1480,6 +1487,7 @@ impl HistoryStore {
         severity: u16,
         message: &str,
         time_ns: i128,
+        event_type: &ua::NodeId,
         extra_fields: BTreeMap<String, EventFieldValue>,
     ) {
         if !self.enabled {
@@ -1489,6 +1497,7 @@ impl HistoryStore {
         let record = HistoryEventRecord {
             source: source.to_owned(),
             source_name: source_name.to_owned(),
+            event_type: event_type.to_string(),
             time_ns,
             receive_time_ns: unix_nanos(SystemTime::now()),
             severity,
@@ -1502,6 +1511,7 @@ impl HistoryStore {
             writer.send_event(StoredEvent {
                 source: record.source,
                 source_name: record.source_name,
+                event_type: record.event_type,
                 timestamp_ns: record.time_ns,
                 receive_time_ns: record.receive_time_ns,
                 severity: record.severity,
@@ -2102,6 +2112,7 @@ fn init_schema(connection: &Connection) -> Result<()> {
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 source TEXT NOT NULL,
                 source_name TEXT NOT NULL DEFAULT '',
+                event_type TEXT NOT NULL DEFAULT '',
                 timestamp_ns INTEGER NOT NULL,
                 receive_time_ns INTEGER NOT NULL DEFAULT 0,
                 severity INTEGER NOT NULL,
@@ -2142,6 +2153,7 @@ fn ensure_history_columns(connection: &Connection) -> Result<()> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for (name, definition) in [
         ("source_name", "TEXT NOT NULL DEFAULT ''"),
+        ("event_type", "TEXT NOT NULL DEFAULT ''"),
         ("receive_time_ns", "INTEGER NOT NULL DEFAULT 0"),
         ("extra_fields_json", "TEXT NOT NULL DEFAULT '{}'"),
     ] {
@@ -2256,10 +2268,10 @@ fn load_events(
     let limit = i64::try_from(capacity).unwrap_or(i64::MAX);
     let mut statement = connection.prepare(
         "SELECT source, source_name, timestamp_ns, receive_time_ns, severity, message,
-                extra_fields_json
+                extra_fields_json, event_type
          FROM (
              SELECT source, source_name, timestamp_ns, receive_time_ns, severity, message,
-                    extra_fields_json, id,
+                    extra_fields_json, event_type, id,
                     ROW_NUMBER() OVER (PARTITION BY source ORDER BY id DESC) AS rn
              FROM history_events
              WHERE timestamp_ns >= ?1
@@ -2277,6 +2289,7 @@ fn load_events(
         Ok(HistoryEventRecord {
             source: row.get(0)?,
             source_name: row.get(1)?,
+            event_type: row.get(7)?,
             time_ns: i128::from(row.get::<_, i64>(2)?),
             receive_time_ns: i128::from(row.get::<_, i64>(3)?),
             severity: row.get(4)?,
@@ -2400,11 +2413,13 @@ fn insert_event(connection: &Connection, event: &StoredEvent) -> rusqlite::Resul
     });
     connection.execute(
         "INSERT INTO history_events
-         (source, source_name, timestamp_ns, receive_time_ns, severity, message, extra_fields_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+         (source, source_name, event_type, timestamp_ns, receive_time_ns, severity, message,
+          extra_fields_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             &event.source,
             &event.source_name,
+            &event.event_type,
             to_sqlite_ns(event.timestamp_ns),
             to_sqlite_ns(event.receive_time_ns),
             event.severity,
@@ -3814,9 +3829,13 @@ fn event_field_variant(
             let bytes = record.effective_receive_time_ns().to_be_bytes();
             Some(ua::Variant::scalar(ua::ByteString::new(&bytes)))
         }
-        "EventType" => Some(ua::Variant::scalar(ua::NodeId::ns0(
-            open62541_sys::UA_NS0ID_BASEEVENTTYPE,
-        ))),
+        "EventType" => {
+            let node_id = record
+                .event_type
+                .parse::<ua::NodeId>()
+                .unwrap_or_else(|_| ua::NodeId::ns0(open62541_sys::UA_NS0ID_BASEEVENTTYPE));
+            Some(ua::Variant::scalar(node_id))
+        }
         "SourceNode" => Some(ua::Variant::scalar(source_node.clone())),
         "SourceName" => ua::String::new(record.effective_source_name())
             .ok()
@@ -4362,6 +4381,7 @@ mod tests {
         HistoryEventRecord {
             source: "Process".to_owned(),
             source_name: "DTSP Process".to_owned(),
+            event_type: "i=2041".to_owned(),
             time_ns: 0,
             receive_time_ns: 0,
             severity: 0,
@@ -5398,6 +5418,106 @@ mod tests {
         let reactor = store.read_event_page("Reactor", 0, i128::MAX, 0, 0, None);
         assert_eq!(reactor.events.len(), 2);
         assert_eq!(store.events.lock().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn sqlite_migrates_legacy_events_without_event_type_column() {
+        let dir = std::env::temp_dir().join(format!(
+            "opcua-history-legacy-event-type-{}-{}",
+            std::process::id(),
+            unix_nanos(SystemTime::now())
+        ));
+        fs::create_dir_all(&dir).expect("创建临时目录");
+        {
+            let connection =
+                Connection::open(dir.join("history.sqlite3")).expect("创建旧库连接");
+            connection
+                .execute_batch(
+                    "CREATE TABLE history_events (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        source TEXT NOT NULL,
+                        source_name TEXT NOT NULL DEFAULT '',
+                        timestamp_ns INTEGER NOT NULL,
+                        receive_time_ns INTEGER NOT NULL DEFAULT 0,
+                        severity INTEGER NOT NULL,
+                        message TEXT NOT NULL,
+                        extra_fields_json TEXT NOT NULL DEFAULT '{}'
+                    );
+                    INSERT INTO history_events
+                        (source, source_name, timestamp_ns, receive_time_ns, severity, message)
+                    VALUES ('Process', 'DTSP Process', 100, 100, 600, 'legacy');",
+                )
+                .expect("写入旧库事件");
+        }
+        let config = comm_config::HistoryConfig {
+            capacity: 10,
+            sqlite_path: Some("history.sqlite3".into()),
+            ..comm_config::HistoryConfig::default()
+        };
+        let points = || vec![history_point("Temperature", None, None)];
+        let store = HistoryStore::from_config(&config, points(), &dir).expect("迁移旧库");
+        let page = store.read_event_page("Process", 0, i128::MAX, 0, 0, None);
+        assert_eq!(page.events.len(), 1);
+        assert_eq!(page.events[0].event_type, "");
+        let field = event_field_variant("EventType", &page.events[0], &ua::NodeId::ns0(2041))
+            .and_then(|variant| variant.to_scalar::<ua::NodeId>())
+            .expect("旧事件 EventType 应回退 BaseEventType");
+        assert_eq!(field, ua::NodeId::ns0(open62541_sys::UA_NS0ID_BASEEVENTTYPE));
+        drop(store);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn event_history_preserves_custom_event_type_through_sqlite() {
+        let dir = std::env::temp_dir().join(format!(
+            "opcua-history-event-type-{}-{}",
+            std::process::id(),
+            unix_nanos(SystemTime::now())
+        ));
+        fs::create_dir_all(&dir).expect("创建临时目录");
+        let config = comm_config::HistoryConfig {
+            capacity: 10,
+            sqlite_path: Some("history.sqlite3".into()),
+            ..comm_config::HistoryConfig::default()
+        };
+        let points = || vec![history_point("Temperature", None, None)];
+        let custom_type = ua::NodeId::string(2, "ProcessAlarm");
+        let now = unix_nanos(SystemTime::now());
+
+        {
+            let store =
+                HistoryStore::from_config(&config, points(), &dir).expect("创建 SQLite 历史");
+            store.record_event_with_fields(
+                "Process",
+                "DTSP Process",
+                600,
+                "high",
+                now,
+                &custom_type,
+                BTreeMap::new(),
+            );
+        }
+
+        let store = HistoryStore::from_config(&config, points(), &dir).expect("重开 SQLite 历史");
+        let page = store.read_event_page("Process", 0, i128::MAX, 0, 0, None);
+        assert_eq!(page.events.len(), 1);
+        assert_eq!(page.events[0].event_type, custom_type.to_string());
+        let field = event_field_variant("EventType", &page.events[0], &custom_type)
+            .and_then(|variant| variant.to_scalar::<ua::NodeId>())
+            .expect("EventType 字段应为 NodeId");
+        assert_eq!(field.to_string(), custom_type.to_string());
+
+        // 旧库没有 event_type 值时应回退 BaseEventType。
+        let legacy = HistoryEventRecord {
+            event_type: String::new(),
+            ..event_filter_record("legacy")
+        };
+        let field = event_field_variant("EventType", &legacy, &custom_type)
+            .and_then(|variant| variant.to_scalar::<ua::NodeId>())
+            .expect("旧库 EventType 应回退 BaseEventType");
+        assert_eq!(field, ua::NodeId::ns0(open62541_sys::UA_NS0ID_BASEEVENTTYPE));
+        drop(store);
+        fs::remove_dir_all(dir).ok();
     }
 
     #[test]

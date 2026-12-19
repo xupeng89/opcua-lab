@@ -244,6 +244,7 @@ pub(crate) fn monitor_events(
                                     rule.severity,
                                     &message,
                                     time_ns,
+                                    &event_type_id,
                                     extra_fields.clone(),
                                 );
                                 recorded = true;

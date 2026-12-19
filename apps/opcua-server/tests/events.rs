@@ -315,7 +315,7 @@ async fn event_history_persists_custom_event_fields_and_filters() -> Result<()> 
     };
     let _events = EventSession::start(&client, &process, tx, options).await?;
     write_typed_value(&client, &temperature, "41").await?;
-    let _pushed = wait_event(&mut rx).await?;
+    let pushed = wait_event(&mut rx).await?;
     disconnect(client).await;
 
     let now = SystemTime::now()
@@ -343,6 +343,17 @@ async fn event_history_persists_custom_event_fields_and_filters() -> Result<()> 
         .iter()
         .find(|event| event.message.contains("Derived temperature alarm"))
         .context("事件历史应包含自定义事件")?;
+    assert!(
+        recorded
+            .event_type
+            .contains("Process.HighTemperatureDerived"),
+        "历史事件 EventType 应保留自定义事件类型: {}",
+        recorded.event_type
+    );
+    assert_eq!(
+        recorded.event_type, pushed.event_type,
+        "历史事件 EventType 应与实时事件一致"
+    );
     let extras: std::collections::HashMap<_, _> = recorded.extra_fields.iter().cloned().collect();
     assert_eq!(extras.get("Point").map(String::as_str), Some("Temperature"));
     assert_eq!(
