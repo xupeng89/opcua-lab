@@ -8,14 +8,14 @@ use comm_opcua::client::{
     EventOptions, EventSession, MAX_BROWSE_DEPTH, StructFieldKind, StructSchema,
     SubscriptionOptions, SubscriptionSession, browse_tree, read_data_type, read_enum_values,
     read_point_metadata, read_raw_history, read_typed_value, read_typed_value_with_schema,
-    resolve_namespace, write_typed_value,
+    read_value_rank, resolve_namespace, write_typed_value,
 };
 use common::{TempConfig, free_port, wait_connectable};
 use open62541::ua;
 use open62541_sys::{
-    UA_NS0ID_AGGREGATES, UA_NS0ID_ANALOGITEMTYPE, UA_NS0ID_AUDITEVENTTYPE, UA_NS0ID_EUINFORMATION,
-    UA_NS0ID_FOLDERTYPE, UA_NS0ID_HASSUBTYPE, UA_NS0ID_HASTYPEDEFINITION, UA_NS0ID_INT32,
-    UA_NS0ID_INT64,
+    UA_NS0ID_AGGREGATES, UA_NS0ID_ANALOGITEMTYPE, UA_NS0ID_AUDITEVENTTYPE, UA_NS0ID_DOUBLE,
+    UA_NS0ID_EUINFORMATION, UA_NS0ID_FOLDERTYPE, UA_NS0ID_HASSUBTYPE, UA_NS0ID_HASTYPEDEFINITION,
+    UA_NS0ID_INT32, UA_NS0ID_INT64, UA_NS0ID_STRING,
 };
 use std::{
     io::{BufRead, BufReader},
@@ -4027,6 +4027,213 @@ access = "read_write"
     write_typed_value(&client, &counts, "[1.5, 2.5]").await?;
     let written_counts = client.read_value(&counts).await?;
     assert_eq!(read_f64_array(&written_counts)?, vec![1.5, 2.5]);
+
+    let _ = client.disconnect().await;
+    let _ = server.kill();
+    let _ = server.wait();
+    Ok(())
+}
+
+async fn read_array_dimensions(
+    client: &open62541::AsyncClient,
+    node_id: &ua::NodeId,
+) -> Result<Vec<u32>> {
+    let result = client
+        .read_attribute(node_id, &ua::AttributeId::ARRAYDIMENSIONS)
+        .await?;
+    let variant = result.value().context("ArrayDimensions 属性没有返回值")?;
+    Ok(variant
+        .to_array::<ua::UInt32>()
+        .map(|values| values.iter().map(|value| value.value()).collect())
+        .unwrap_or_default())
+}
+
+/// 标量与单元素数组点位跨 ValueRank 双向切换：展开/解包当前值、原位更新
+/// ValueRank/ArrayDimensions 与 DataType，原有会话与点位节点不重建，并按新形状读写。
+#[tokio::test]
+async fn cross_value_rank_point_data_type_changes_hot_reload_incrementally() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let initial = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "DTSP Process"
+
+[[points]]
+id = "Temperature"
+parent = "Process"
+browse_name = "Temperature"
+display_name = "温度"
+data_type = "double"
+initial_value = 25.0
+access = "read_write"
+limits = { min = 0.0, max = 100.0 }
+
+[[points]]
+id = "Counts"
+parent = "Process"
+browse_name = "Counts"
+display_name = "计数"
+data_type = "int32_array"
+initial_value = [7]
+access = "read_write"
+
+[[points]]
+id = "Flag"
+parent = "Process"
+browse_name = "Flag"
+display_name = "开关"
+data_type = "boolean"
+initial_value = true
+access = "read_write"
+
+[[points]]
+id = "Code"
+parent = "Process"
+browse_name = "Code"
+display_name = "编码"
+data_type = "int32_array"
+initial_value = [42]
+access = "read_write"
+
+[[points]]
+id = "Label"
+parent = "Process"
+browse_name = "Label"
+display_name = "标签"
+data_type = "string"
+initial_value = "1.5"
+access = "read_write"
+"#;
+    let updated = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "DTSP Process"
+
+[[points]]
+id = "Temperature"
+parent = "Process"
+browse_name = "Temperature"
+display_name = "温度"
+data_type = "double_array"
+initial_value = [0.0]
+access = "read_write"
+
+[[points]]
+id = "Counts"
+parent = "Process"
+browse_name = "Counts"
+display_name = "计数"
+data_type = "int32"
+initial_value = 0
+access = "read_write"
+
+[[points]]
+id = "Flag"
+parent = "Process"
+browse_name = "Flag"
+display_name = "开关"
+data_type = "int32_array"
+initial_value = [0]
+access = "read_write"
+
+[[points]]
+id = "Code"
+parent = "Process"
+browse_name = "Code"
+display_name = "编码"
+data_type = "string"
+initial_value = "0"
+access = "read_write"
+
+[[points]]
+id = "Label"
+parent = "Process"
+browse_name = "Label"
+display_name = "标签"
+data_type = "double_array"
+initial_value = [0.0]
+access = "read_write"
+"#;
+    let config = TempConfig::write(port, &common::server_toml(port), initial)?;
+    let points_file = config.dir().join("config").join("points.toml");
+    let (mut server, mut logs) = spawn_server_capture(config.dir())?;
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, "urn:dtsp:opcua:lab").await?;
+    let temperature = ua::NodeId::string(ns, "Temperature");
+    let counts = ua::NodeId::string(ns, "Counts");
+    let flag = ua::NodeId::string(ns, "Flag");
+    let code = ua::NodeId::string(ns, "Code");
+    let label = ua::NodeId::string(ns, "Label");
+
+    assert_eq!(read_value_rank(&client, &temperature).await?, -1);
+    assert_eq!(read_typed_value(&client, &temperature).await?, "25.000");
+    assert_eq!(read_typed_value(&client, &counts).await?, "[7]");
+    assert_eq!(read_typed_value(&client, &flag).await?, "true");
+    assert_eq!(read_typed_value(&client, &code).await?, "[42]");
+    assert_eq!(read_typed_value(&client, &label).await?, "1.5");
+
+    std::fs::write(&points_file, updated)?;
+    let applied = wait_for_line(
+        &mut logs,
+        "[ConfigReload]",
+        "点位配置已增量应用（+0 -0 ~5）",
+    )
+    .await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+
+    for (node_id, rank, dimensions) in [
+        (temperature.clone(), 1, vec![0]),
+        (counts.clone(), -1, Vec::new()),
+        (flag.clone(), 1, vec![0]),
+        (code.clone(), -1, Vec::new()),
+        (label.clone(), 1, vec![0]),
+    ] {
+        assert_eq!(read_value_rank(&client, &node_id).await?, rank);
+        assert_eq!(
+            read_array_dimensions(&client, &node_id).await?,
+            dimensions,
+            "{} 的 ArrayDimensions 不正确",
+            node_id
+        );
+    }
+
+    assert_eq!(
+        read_data_type(&client, &temperature).await?,
+        ua::NodeId::ns0(UA_NS0ID_DOUBLE)
+    );
+    assert_eq!(
+        read_data_type(&client, &counts).await?,
+        ua::NodeId::ns0(UA_NS0ID_INT32)
+    );
+    assert_eq!(
+        read_data_type(&client, &flag).await?,
+        ua::NodeId::ns0(UA_NS0ID_INT32)
+    );
+    assert_eq!(
+        read_data_type(&client, &code).await?,
+        ua::NodeId::ns0(UA_NS0ID_STRING)
+    );
+    assert_eq!(
+        read_data_type(&client, &label).await?,
+        ua::NodeId::ns0(UA_NS0ID_DOUBLE)
+    );
+    assert_eq!(read_typed_value(&client, &temperature).await?, "[25.000]");
+    assert_eq!(read_typed_value(&client, &counts).await?, "7");
+    assert_eq!(read_typed_value(&client, &flag).await?, "[1]");
+    assert_eq!(read_typed_value(&client, &code).await?, "42");
+    assert_eq!(read_typed_value(&client, &label).await?, "[1.500]");
+
+    write_typed_value(&client, &temperature, "[30.5]").await?;
+    assert_eq!(read_typed_value(&client, &temperature).await?, "[30.500]");
+    write_typed_value(&client, &counts, "8").await?;
+    assert_eq!(read_typed_value(&client, &counts).await?, "8");
+    write_typed_value(&client, &flag, "[0]").await?;
+    assert_eq!(read_typed_value(&client, &flag).await?, "[0]");
+    write_typed_value(&client, &code, "99").await?;
+    assert_eq!(read_typed_value(&client, &code).await?, "99");
+    write_typed_value(&client, &label, "[2.5]").await?;
+    assert_eq!(read_typed_value(&client, &label).await?, "[2.500]");
 
     let _ = client.disconnect().await;
     let _ = server.kill();

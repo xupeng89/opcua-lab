@@ -1,9 +1,10 @@
 //! 点位注册表同步：热重载时校验兼容性，并把配置落到 `PointStore`。
 //!
 //! 标量（Boolean/Int32/Int64/Double/Enum/String，字符串按规范文本往返）与数值数组
-//! （DoubleArray/Int32Array）的数据类型切换可在线无损迁移当前值；其余不支持的数据类型变化
-//! 仍然拒绝。其余点位只刷新 metadata、保留当前值，避免重载把业务状态冲掉。Methods 节点随
-//! 整代 Server 重建，配置变更随点位重载一起生效。
+//! （DoubleArray/Int32Array）之间的数据类型切换可在线无损迁移当前值：标量 ↔ 数组仅在数组为
+//! 单元素时双向无损往返（标量展开为单元素数组、单元素数组解包为标量）；其余不支持的数据类型
+//! 变化仍然拒绝。其余点位只刷新 metadata、保留当前值，避免重载把业务状态冲掉。Methods 节点
+//! 随整代 Server 重建，配置变更随点位重载一起生效。
 
 use anyhow::{Context, Result};
 use comm_config::{PointAccess, PointConfig, PointDataType, PointsConfig, VariableTypeConfig};
@@ -13,7 +14,7 @@ use open62541::ua;
 use super::values::{migrate_structure_value, point_initial_value, write_limits};
 
 /// 支持在线迁移当前值的数据类型范围：标量（Boolean/Int32/Int64/Double/Enum/String）与
-/// 一维数值数组（DoubleArray/Int32Array）；要求切换前后 ValueRank 一致。
+/// 一维数值数组（DoubleArray/Int32Array），支持同族切换及标量 ↔ 单元素数组跨 ValueRank 切换。
 pub(crate) fn point_data_type_change_supported(old: PointDataType, next: PointDataType) -> bool {
     let scalar = |data_type| {
         matches!(
@@ -32,11 +33,7 @@ pub(crate) fn point_data_type_change_supported(old: PointDataType, next: PointDa
             PointDataType::DoubleArray | PointDataType::Int32Array
         )
     };
-    match (old.value_rank(), next.value_rank()) {
-        (Some(-1), Some(-1)) => scalar(old) && scalar(next),
-        (Some(1), Some(1)) => array(old) && array(next),
-        _ => false,
-    }
+    (scalar(old) || array(old)) && (scalar(next) || array(next))
 }
 
 /// 判断点位的数据类型是否满足 VariableType 的 DataType 约束。
@@ -241,9 +238,71 @@ fn convert_point_value(
     next: PointDataType,
     value: &PointValue,
 ) -> Result<PointValue> {
-    if old.value_rank() == Some(1) || next.value_rank() == Some(1) {
-        return convert_array_value(old, next, value);
+    match (old.value_rank(), next.value_rank()) {
+        (Some(-1), Some(-1)) => convert_scalar_value(old, next, value),
+        (Some(1), Some(1)) => convert_array_value(old, next, value),
+        (Some(-1), Some(1)) => convert_scalar_to_array(old, next, value),
+        (Some(1), Some(-1)) => convert_array_to_scalar(old, next, value),
+        _ => anyhow::bail!("数据类型 {old:?} -> {next:?} 不支持在线迁移"),
     }
+}
+
+/// 标量 → 单元素数组：先按标量无损规则转换到数组元素类型，再包装成长度为 1 的数组。
+fn convert_scalar_to_array(
+    old: PointDataType,
+    next: PointDataType,
+    value: &PointValue,
+) -> Result<PointValue> {
+    let element_type = match next {
+        PointDataType::DoubleArray => PointDataType::Double,
+        PointDataType::Int32Array => PointDataType::Int32,
+        _ => anyhow::bail!("不支持的数组目标数据类型 {next:?}"),
+    };
+    match (next, convert_scalar_value(old, element_type, value)?) {
+        (PointDataType::DoubleArray, PointValue::Double(element)) => {
+            Ok(PointValue::DoubleArray(vec![element]))
+        }
+        (PointDataType::Int32Array, PointValue::Int32(element)) => {
+            Ok(PointValue::Int32Array(vec![element]))
+        }
+        _ => anyhow::bail!("标量 {value:?} 无法转换为 {next:?} 的单元素数组"),
+    }
+}
+
+/// 单元素数组 → 标量：仅长度为 1 时无损解包为元素标量，再按标量规则转换到目标类型。
+fn convert_array_to_scalar(
+    old: PointDataType,
+    next: PointDataType,
+    value: &PointValue,
+) -> Result<PointValue> {
+    let (element_type, element) = match (old, value) {
+        (PointDataType::DoubleArray, PointValue::DoubleArray(values)) => {
+            anyhow::ensure!(
+                values.len() == 1,
+                "DoubleArray 当前包含 {} 个元素，仅单元素数组可无损转换为标量",
+                values.len()
+            );
+            (PointDataType::Double, PointValue::Double(values[0]))
+        }
+        (PointDataType::Int32Array, PointValue::Int32Array(values)) => {
+            anyhow::ensure!(
+                values.len() == 1,
+                "Int32Array 当前包含 {} 个元素，仅单元素数组可无损转换为标量",
+                values.len()
+            );
+            (PointDataType::Int32, PointValue::Int32(values[0]))
+        }
+        _ => anyhow::bail!("旧数据类型 {old:?} 与当前值 {value:?} 不一致"),
+    };
+    convert_scalar_value(element_type, next, &element)
+}
+
+/// 标量族之间的无损转换（Boolean/Int32/Int64/Double/Enum/String）。
+fn convert_scalar_value(
+    old: PointDataType,
+    next: PointDataType,
+    value: &PointValue,
+) -> Result<PointValue> {
     if old == PointDataType::String || next == PointDataType::String {
         return convert_string_value(old, next, value);
     }
@@ -645,9 +704,24 @@ value = 0
     #[test]
     fn unsupported_point_type_changes_are_still_rejected() {
         let current = config("Reset", "int64");
-        let next = config("Reset", "double_array");
-        let err = ensure_compatible_points(&current, &next).expect_err("跨 ValueRank 切换必须拒绝");
+        let next = config("Reset", "structure");
+        let err = ensure_compatible_points(&current, &next).expect_err("结构类型切换必须拒绝");
         assert!(err.to_string().contains("数据类型变化"));
+    }
+
+    #[test]
+    fn cross_value_rank_point_type_changes_are_allowed() {
+        for (old, next) in [
+            ("double", "double_array"),
+            ("double_array", "double"),
+            ("boolean", "int32_array"),
+            ("int32_array", "string"),
+        ] {
+            let current = config("Reset", old);
+            let next_config = config("Reset", next);
+            ensure_compatible_points(&current, &next_config)
+                .unwrap_or_else(|error| panic!("{old} -> {next} 应允许热重载: {error}"));
+        }
     }
 
     #[test]
@@ -744,9 +818,13 @@ value = 0
             PointDataType::Boolean,
             PointDataType::String
         ));
-        assert!(!point_data_type_change_supported(
+        assert!(point_data_type_change_supported(
             PointDataType::Double,
             PointDataType::DoubleArray
+        ));
+        assert!(point_data_type_change_supported(
+            PointDataType::Int32Array,
+            PointDataType::String
         ));
         assert!(point_data_type_change_supported(
             PointDataType::DoubleArray,
@@ -764,9 +842,13 @@ value = 0
             PointDataType::String,
             PointDataType::Int64
         ));
-        assert!(!point_data_type_change_supported(
+        assert!(point_data_type_change_supported(
             PointDataType::Boolean,
             PointDataType::Int32Array
+        ));
+        assert!(!point_data_type_change_supported(
+            PointDataType::Boolean,
+            PointDataType::Structure
         ));
     }
 
@@ -925,6 +1007,126 @@ value = 0
             assert!(
                 convert_point_value(old, next, &value).is_err(),
                 "{value:?} 不应被无损转换"
+            );
+        }
+    }
+
+    #[test]
+    fn converts_scalar_and_single_element_arrays_losslessly() {
+        let value = |old, next, value| convert_point_value(old, next, &value);
+        assert_eq!(
+            value(
+                PointDataType::Double,
+                PointDataType::DoubleArray,
+                PointValue::Double(1.5)
+            )
+            .unwrap(),
+            PointValue::DoubleArray(vec![1.5])
+        );
+        assert_eq!(
+            value(
+                PointDataType::DoubleArray,
+                PointDataType::Double,
+                PointValue::DoubleArray(vec![1.5])
+            )
+            .unwrap(),
+            PointValue::Double(1.5)
+        );
+        assert_eq!(
+            value(
+                PointDataType::Double,
+                PointDataType::Int32Array,
+                PointValue::Double(2.0)
+            )
+            .unwrap(),
+            PointValue::Int32Array(vec![2])
+        );
+        assert_eq!(
+            value(
+                PointDataType::Int32Array,
+                PointDataType::Boolean,
+                PointValue::Int32Array(vec![1])
+            )
+            .unwrap(),
+            PointValue::Boolean(true)
+        );
+        assert_eq!(
+            value(
+                PointDataType::Boolean,
+                PointDataType::Int32Array,
+                PointValue::Boolean(true)
+            )
+            .unwrap(),
+            PointValue::Int32Array(vec![1])
+        );
+        assert_eq!(
+            value(
+                PointDataType::String,
+                PointDataType::DoubleArray,
+                PointValue::String("1.5".to_owned())
+            )
+            .unwrap(),
+            PointValue::DoubleArray(vec![1.5])
+        );
+        assert_eq!(
+            value(
+                PointDataType::DoubleArray,
+                PointDataType::String,
+                PointValue::DoubleArray(vec![1.5])
+            )
+            .unwrap(),
+            PointValue::String("1.5".to_owned())
+        );
+        assert_eq!(
+            value(
+                PointDataType::Int64,
+                PointDataType::DoubleArray,
+                PointValue::Int64(7)
+            )
+            .unwrap(),
+            PointValue::DoubleArray(vec![7.0])
+        );
+        assert_eq!(
+            value(
+                PointDataType::DoubleArray,
+                PointDataType::Int64,
+                PointValue::DoubleArray(vec![7.0])
+            )
+            .unwrap(),
+            PointValue::Int64(7)
+        );
+
+        for (old, next, current) in [
+            (
+                PointDataType::Double,
+                PointDataType::Int32Array,
+                PointValue::Double(2.5),
+            ),
+            (
+                PointDataType::DoubleArray,
+                PointDataType::Double,
+                PointValue::DoubleArray(vec![1.0, 2.0]),
+            ),
+            (
+                PointDataType::Int32Array,
+                PointDataType::Boolean,
+                PointValue::Int32Array(vec![2]),
+            ),
+            (
+                PointDataType::String,
+                PointDataType::DoubleArray,
+                PointValue::String("hello".to_owned()),
+            ),
+            (
+                PointDataType::Int32Array,
+                PointDataType::String,
+                PointValue::Int32Array(Vec::new()),
+            ),
+        ] {
+            let result = value(old, next, current.clone());
+            assert!(
+                result.is_err(),
+                "{old:?} -> {next:?} 的 {current:?} 不应被无损转换"
             );
         }
     }

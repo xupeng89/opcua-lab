@@ -1846,7 +1846,7 @@ access = "read_only""#,
     fn rejects_incompatible_existing_point_changes() {
         let current = parse(BASE);
         let cases: Vec<(&str, String)> = vec![(
-            "cross value rank data_type",
+            "structure data_type",
             BASE.replace(
                 r#"browse_name = "Pressure"
 display_name = "Pressure"
@@ -1854,8 +1854,8 @@ data_type = "double"
 initial_value = 1.2"#,
                 r#"browse_name = "Pressure"
 display_name = "Pressure"
-data_type = "double_array"
-initial_value = [1.0]"#,
+data_type = "structure"
+initial_value = "{}""#,
             ),
         )];
         for (name, text) in cases {

@@ -2675,8 +2675,9 @@ fn resolve_point_type_node(
     }
 }
 
-/// 切换点位 DataType 或枚举/结构引用：原地替换数据源回调上下文并写 DataType 属性，
-/// 不删除节点，因此已有监控项与订阅保持；当前值类型或结构布局不兼容时返回错误由调用方整代重建。
+/// 切换点位 DataType、枚举/结构引用或 ValueRank：原地替换数据源回调上下文，按需原位更新
+/// ValueRank/ArrayDimensions，再写 DataType 属性；不删除节点，因此已有监控项与订阅保持。
+/// 当前值类型或结构布局不兼容时返回错误由调用方整代重建。
 #[allow(clippy::too_many_arguments)]
 fn update_point_data_type_reference(
     server: &Server,
@@ -2687,6 +2688,7 @@ fn update_point_data_type_reference(
     write_stats: &Arc<WriteStats>,
     write_back: Option<&comm_core::WriteBackQueue>,
     history: &HistorySlot,
+    value_rank_change: Option<i32>,
 ) -> Result<()> {
     let Some((data_type, enum_type, structure)) = resolve_point_data_type(layout, point, ns)?
     else {
@@ -2729,6 +2731,13 @@ fn update_point_data_type_reference(
             },
         )
         .with_context(|| format!("替换点位 {} 的数据源失败", point.id))?;
+    if let Some(value_rank) = value_rank_change {
+        // 先换数据源再更新形状：后续 write_data_type 会按新 ValueRank/ArrayDimensions 校验当前值。
+        let array_dimensions: &[u32] = if value_rank == 1 { &[0] } else { &[] };
+        server
+            .replace_variable_value_rank(&node_id, value_rank, array_dimensions)
+            .with_context(|| format!("更新点位 {} 的 ValueRank/ArrayDimensions 失败", point.id))?;
+    }
     server
         .write_data_type(&node_id, &data_type)
         .with_context(|| format!("更新点位 {} 的 DataType 属性失败", point.id))?;
@@ -2945,6 +2954,13 @@ pub(crate) fn update_point_metadata(
         || before.enum_type != after.enum_type
         || before.struct_type != after.struct_type
     {
+        let value_rank_change = (before.data_type.value_rank() != after.data_type.value_rank())
+            .then(|| {
+                after
+                    .data_type
+                    .value_rank()
+                    .expect("结构体已在配置层展开，不会注册为变量节点")
+            });
         update_point_data_type_reference(
             server,
             layout,
@@ -2954,6 +2970,7 @@ pub(crate) fn update_point_metadata(
             write_stats,
             write_back,
             history,
+            value_rank_change,
         )?;
     }
 
@@ -3015,6 +3032,7 @@ pub(crate) fn refresh_structure_point_data_sources(
             write_stats,
             write_back,
             history,
+            None,
         )
         .with_context(|| format!("刷新结构点位 {} 的数据源失败", point.id))?;
     }
@@ -5182,6 +5200,7 @@ pub(crate) fn relocate_namespaces(
             write_stats,
             write_back,
             history,
+            None,
         )
         .with_context(|| format!("刷新迁移点位 {} 的数据源失败", point.id))?;
         if let Some(authorization) = authorization {

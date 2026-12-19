@@ -15,7 +15,8 @@ use std::{
 
 use derive_more::Debug;
 use open62541_sys::{
-    UA_CertificateGroup_AcceptAll, UA_GlobalNodeLifecycle, UA_NodeId, UA_STATUSCODE_BADNOTFOUND,
+    UA_Array_delete, UA_Array_new, UA_CertificateGroup_AcceptAll, UA_GlobalNodeLifecycle,
+    UA_NodeClass, UA_NodeId, UA_STATUSCODE_BADNOTFOUND, UA_TYPES, UA_TYPES_UINT32,
     UA_Server, UA_Server_addCallbackValueSourceVariableNode, UA_Server_addDataTypeNode,
     UA_Server_addMethodNodeEx, UA_Server_addNamespace, UA_Server_addNode_begin,
     UA_Server_addNode_finish, UA_Server_addReference, UA_Server_browse, UA_Server_browseNext,
@@ -52,12 +53,30 @@ impl Drop for RawServerLock {
     }
 }
 
-/// `UA_Node` 公共头部前三个字段的内存布局前缀（nodeId / nodeClass / browseName）。
+/// `UA_NodeHead` 到 `UA_VariableNode` 形状属性（dataType / valueRank / arrayDimensions）
+/// 的内存布局前缀；字段顺序与 open62541 `plugin/nodestore.h` 一致。
 #[repr(C)]
 struct RawNodeHeadPrefix {
     node_id: open62541_sys::UA_NodeId,
-    _node_class: open62541_sys::UA_NodeClass,
+    node_class: open62541_sys::UA_NodeClass,
     browse_name: open62541_sys::UA_QualifiedName,
+    _display_name: *mut c_void,
+    _description: *mut c_void,
+    _write_mask: u32,
+    _references_size: usize,
+    _references: *mut c_void,
+    _context: *mut c_void,
+    _constructed: bool,
+    _monitored_items: *mut c_void,
+}
+
+#[repr(C)]
+struct RawVariableNodePrefix {
+    head: RawNodeHeadPrefix,
+    _data_type: open62541_sys::UA_NodeId,
+    value_rank: i32,
+    array_dimensions_size: usize,
+    array_dimensions: *mut u32,
 }
 
 /// `UA_Nodestore` 函数表到 `removeNode` 为止的内存布局前缀。
@@ -959,6 +978,72 @@ impl Server {
             )
         });
         Error::verify_good(&status_code)
+    }
+
+    /// 在线修改已存在变量节点的 `ValueRank` 与 `ArrayDimensions`。
+    ///
+    /// open62541 的 `writeValueRank` / `writeArrayDimensions` 都会读取当前值并校验旧属性，
+    /// 无法完成标量 ↔ 一维数组的双向切换；这里在服务器锁内复制节点、同时替换两个形状属性并用
+    /// nodestore 原位替换同一 NodeId 节点，保留数据源回调、节点上下文与订阅监控项。
+    ///
+    /// # Errors
+    ///
+    /// 节点不存在、不是变量节点或 nodestore 替换失败时返回对应状态码。
+    pub fn replace_variable_value_rank(
+        &self,
+        node_id: &ua::NodeId,
+        value_rank: i32,
+        array_dimensions: &[u32],
+    ) -> Result<()> {
+        let mut out_node: *mut c_void = ptr::null_mut();
+        // SAFETY: 持有服务器锁期间访问同一 server 的 nodestore；副本由 replaceNode 接管（失败时
+        // replaceNode 也会释放副本）。旧 arrayDimensions 属于该副本，替换指针前先释放。
+        unsafe {
+            lockServer(self.as_mut_ptr());
+            let _guard = RawServerLock(self.as_mut_ptr());
+            let config = UA_Server_getConfig(self.as_mut_ptr());
+            let nodestore = (*config).nodestore;
+            let table = &*nodestore.cast::<RawNodestorePrefix>();
+
+            let status = (table.get_node_copy)(nodestore, node_id.as_ptr(), &raw mut out_node);
+            Error::verify_good(&ua::StatusCode::new(status))?;
+
+            let node = &mut *out_node.cast::<RawVariableNodePrefix>();
+            if node.head.node_class != UA_NodeClass::UA_NODECLASS_VARIABLE {
+                (table.delete_node)(nodestore, out_node);
+                return Err(Error::internal("node is not a variable"));
+            }
+
+            let old_dimensions = node.array_dimensions;
+            let old_dimensions_size = node.array_dimensions_size;
+            let mut new_dimensions: *mut u32 = ptr::null_mut();
+            if !array_dimensions.is_empty() {
+                let raw = UA_Array_new(
+                    array_dimensions.len(),
+                    &UA_TYPES[UA_TYPES_UINT32 as usize],
+                );
+                if raw.is_null() {
+                    (table.delete_node)(nodestore, out_node);
+                    return Err(Error::internal("failed to allocate array dimensions"));
+                }
+                let slice = std::slice::from_raw_parts_mut(raw.cast::<u32>(), array_dimensions.len());
+                slice.copy_from_slice(array_dimensions);
+                new_dimensions = raw.cast::<u32>();
+            }
+            node.value_rank = value_rank;
+            node.array_dimensions = new_dimensions;
+            node.array_dimensions_size = array_dimensions.len();
+            if !old_dimensions.is_null() {
+                UA_Array_delete(
+                    old_dimensions.cast::<c_void>(),
+                    old_dimensions_size,
+                    &UA_TYPES[UA_TYPES_UINT32 as usize],
+                );
+            }
+
+            let status = (table.replace_node)(nodestore, out_node);
+            Error::verify_good(&ua::StatusCode::new(status))
+        }
     }
 
     /// Replaces the value-source callbacks and node context of an existing variable node.
