@@ -97,10 +97,22 @@ impl EventTypeConfig {
     }
 }
 
+/// 按配置 ID 或字符串 NodeId 文本（如 `ns=2;s=ProcessAlarm`）查找配置内 EventType。
+pub fn event_type_by_reference<'a>(
+    types: &'a [EventTypeConfig],
+    reference: &str,
+) -> Option<&'a EventTypeConfig> {
+    types.iter().find(|item| item.id == reference).or_else(|| {
+        crate::points::node_id_string_identifier(reference)
+            .and_then(|identifier| types.iter().find(|item| item.id == identifier))
+    })
+}
+
 /// 汇总某个 EventType 的有效字段（父类型字段在前，自身字段在后）。
 ///
-/// `super_type` 为配置内 EventType ID 时递归继承；为 NodeId 文本时仅包含自身字段。
-/// 遇到缺失父类型或循环引用时返回当前能收集到的字段，配置校验阶段会拦截非法继承链。
+/// `super_type` 为配置内 EventType ID 或按标识符映射到配置内 EventType 的字符串 NodeId
+/// 时递归继承；为外部 NodeId 文本时仅包含自身字段。遇到缺失父类型或循环引用时返回当前能
+/// 收集到的字段，配置校验阶段会拦截非法继承链。
 pub fn event_type_fields<'a>(
     types: &'a [EventTypeConfig],
     type_id: &str,
@@ -111,16 +123,18 @@ pub fn event_type_fields<'a>(
         visited: &mut HashSet<String>,
         out: &mut Vec<&'a EventFieldConfig>,
     ) {
-        if !visited.insert(type_id.to_owned()) {
-            return;
-        }
-        let Some(type_def) = types.iter().find(|item| item.id == type_id) else {
+        let Some(type_def) = event_type_by_reference(types, type_id) else {
             return;
         };
-        if let Some(super_type) = type_def.super_type.as_deref()
-            && types.iter().any(|item| item.id == super_type)
+        if !visited.insert(type_def.id.clone()) {
+            return;
+        }
+        if let Some(parent) = type_def
+            .super_type
+            .as_deref()
+            .and_then(|super_type| event_type_by_reference(types, super_type))
         {
-            collect(types, super_type, visited, out);
+            collect(types, &parent.id, visited, out);
         }
         out.extend(type_def.fields.iter());
     }

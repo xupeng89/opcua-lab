@@ -453,25 +453,6 @@ fn validate_member_initial_value(
     Ok(())
 }
 
-/// 配置内类型 `super_type` 链不能成环。
-fn validate_super_type_cycles(kind: &str, types: &[(&str, Option<&str>)]) -> Result<()> {
-    for (id, _) in types {
-        let mut seen = HashSet::new();
-        let mut current = Some(*id);
-        while let Some(value) = current {
-            if !seen.insert(value) {
-                bail!("{id}: {kind} 的 super_type 存在循环依赖");
-            }
-            current = types
-                .iter()
-                .find(|(candidate, _)| *candidate == value)
-                .and_then(|(_, super_type)| *super_type)
-                .filter(|super_type| !looks_like_node_id(super_type));
-        }
-    }
-    Ok(())
-}
-
 /// `super_type` 链不能成环；ObjectType 的父引用同时支持配置内类型 ID 与按标识符映射的
 /// 字符串 NodeId，环检测按同一映射归一化后再沿父类型链遍历。
 fn validate_object_type_super_type_cycles(config: &PointsConfig) -> Result<()> {
@@ -490,6 +471,31 @@ fn validate_object_type_super_type_cycles(config: &PointsConfig) -> Result<()> {
                 .and_then(|super_type| {
                     config
                         .object_type_by_reference(super_type)
+                        .map(|parent| parent.id.as_str())
+                });
+        }
+    }
+    Ok(())
+}
+
+/// `super_type` 链不能成环；EventType 的父引用同时支持配置内类型 ID 与按标识符映射的
+/// 字符串 NodeId，环检测按同一映射归一化后再沿父类型链遍历。
+fn validate_event_type_super_type_cycles(config: &PointsConfig) -> Result<()> {
+    let types = &config.event_types;
+    for item in types {
+        let mut seen = HashSet::new();
+        let mut current = Some(item.id.as_str());
+        while let Some(value) = current {
+            if !seen.insert(value) {
+                bail!("{}: EventType 的 super_type 存在循环依赖", item.id);
+            }
+            current = types
+                .iter()
+                .find(|candidate| candidate.id == value)
+                .and_then(|candidate| candidate.super_type.as_deref())
+                .and_then(|super_type| {
+                    config
+                        .event_type_by_reference(super_type)
                         .map(|parent| parent.id.as_str())
                 });
         }
@@ -1701,6 +1707,12 @@ fn validate_event_types<'a>(config: &'a PointsConfig, ids: &mut HashSet<&'a str>
         }
         if let Some(super_type) = event_type.super_type.as_deref() {
             validate_super_type("EventType", &event_type.id, super_type, &event_type_ids)?;
+            if config
+                .event_type_by_reference(super_type)
+                .is_some_and(|parent| parent.id == event_type.id)
+            {
+                bail!("{}: EventType 的 super_type 不能指向自身", event_type.id);
+            }
         }
         let mut names = HashSet::new();
         for field in &event_type.fields {
@@ -1729,14 +1741,7 @@ fn validate_event_types<'a>(config: &'a PointsConfig, ids: &mut HashSet<&'a str>
             }
         }
     }
-    validate_super_type_cycles(
-        "EventType",
-        &config
-            .event_types
-            .iter()
-            .map(|item| (item.id.as_str(), item.super_type.as_deref()))
-            .collect::<Vec<_>>(),
-    )?;
+    validate_event_type_super_type_cycles(config)?;
     for event_type in &config.event_types {
         let effective = crate::events::event_type_fields(&config.event_types, &event_type.id);
         if effective.is_empty() {
@@ -2402,21 +2407,23 @@ pub fn validate_namespaces_for_endpoint(
             continue;
         }
         if let Some(super_type) = item.super_type.as_deref()
-            && let Some(&super_ns) = event_type_ns.get(super_type)
+            && let Some(parent) = points.event_type_by_reference(super_type)
+            && let Some(&super_ns) = event_type_ns.get(parent.id.as_str())
         {
             if !exposed.contains(super_ns) {
                 warn_skipped(
                     "EventType",
                     &item.id,
                     own,
-                    &format!("的父类型 {super_type} 的 namespace {super_ns} 未暴露"),
+                    &format!("的父类型 {} 的 namespace {super_ns} 未暴露", parent.id),
                 );
                 continue;
             }
             if own != super_ns {
                 bail!(
-                    "端点 {endpoint_id}: EventType {} 的 namespace {own} 与父类型 {super_type} 的 namespace {super_ns} 不一致",
-                    item.id
+                    "端点 {endpoint_id}: EventType {} 的 namespace {own} 与父类型 {} 的 namespace {super_ns} 不一致",
+                    item.id,
+                    parent.id
                 );
             }
         }
@@ -4173,6 +4180,29 @@ super_type = "ns=2;s=BaseTank"
         )
         .expect_err("字符串 NodeId 对象父类型跨命名空间应报错");
         assert!(error.to_string().contains("父类型 BaseTank"), "{error}");
+
+        let cross_event_super = r#"
+[[event_types]]
+id = "BaseEvent"
+display_name = "基础事件"
+fields = [{ name = "CurrentValue", data_type = "double" }]
+
+[[event_types]]
+id = "ChildEvent"
+namespace = "urn:other"
+display_name = "子事件"
+super_type = "ns=2;s=BaseEvent"
+fields = []
+"#;
+        let config = parse(cross_event_super);
+        validate_points(&config).expect("points 校验不解析默认主命名空间");
+        let error = validate_namespaces_for_endpoint(
+            &config,
+            &["urn:dtsp:opcua:lab".to_string(), "urn:other".to_string()],
+            "opcua-main",
+        )
+        .expect_err("字符串 NodeId 事件父类型跨命名空间应报错");
+        assert!(error.to_string().contains("父类型 BaseEvent"), "{error}");
     }
 
     #[test]
@@ -4804,6 +4834,13 @@ fields = { CurrentValue = "{value}", Point = "{point}" }"#,
             );
         validate_points(&parse(&inherited)).expect("继承父类型字段应通过校验");
 
+        let inherited_node_id = inherited.replace(
+            "super_type = \"Process.BaseAlarm\"",
+            "super_type = \"ns=2;s=Process.BaseAlarm\"",
+        );
+        validate_points(&parse(&inherited_node_id))
+            .expect("字符串 NodeId super_type 映射配置内父 EventType 并继承字段应通过校验");
+
         let duplicate = event_points("").replace(
             "[[events]]",
             r#"[[event_types]]
@@ -4820,6 +4857,14 @@ fields = [{ name = "CurrentValue", data_type = "double" }]
 [[events]]"#,
         );
         let error = validate_points(&parse(&duplicate)).expect_err("继承链字段重名应报错");
+        assert!(error.to_string().contains("含继承字段"), "{error}");
+
+        let duplicate_node_id = duplicate.replace(
+            "id = \"Process.HighTemperature\"\nsuper_type = \"Process.BaseAlarm\"",
+            "id = \"Process.HighTemperature\"\nsuper_type = \"ns=2;s=Process.BaseAlarm\"",
+        );
+        let error = validate_points(&parse(&duplicate_node_id))
+            .expect_err("字符串 NodeId 继承链字段重名应报错");
         assert!(error.to_string().contains("含继承字段"), "{error}");
 
         let unknown = event_points("").replace(
@@ -4848,6 +4893,20 @@ fields = [{ name = "CurrentValue", data_type = "double" }]
         let error = validate_points(&parse(&self_ref)).expect_err("自引用应报错");
         assert!(error.to_string().contains("不能指向自身"), "{error}");
 
+        let self_ref_node_id = event_points("").replace(
+            "[[events]]",
+            r#"[[event_types]]
+id = "Process.HighTemperature"
+super_type = "ns=2;s=Process.HighTemperature"
+display_name = "High Temperature"
+fields = [{ name = "CurrentValue", data_type = "double" }]
+
+[[events]]"#,
+        );
+        let error =
+            validate_points(&parse(&self_ref_node_id)).expect_err("字符串 NodeId 自引用应报错");
+        assert!(error.to_string().contains("不能指向自身"), "{error}");
+
         let cycle = event_points("").replace(
             "[[events]]",
             r#"[[event_types]]
@@ -4865,6 +4924,19 @@ fields = [{ name = "BValue", data_type = "double" }]
 [[events]]"#,
         );
         let error = validate_points(&parse(&cycle)).expect_err("循环继承应报错");
+        assert!(error.to_string().contains("循环依赖"), "{error}");
+
+        let cycle_node_id = cycle
+            .replace(
+                "id = \"Process.AlarmA\"\nsuper_type = \"Process.AlarmB\"",
+                "id = \"Process.AlarmA\"\nsuper_type = \"ns=2;s=Process.AlarmB\"",
+            )
+            .replace(
+                "id = \"Process.AlarmB\"\nsuper_type = \"Process.AlarmA\"",
+                "id = \"Process.AlarmB\"\nsuper_type = \"ns=2;s=Process.AlarmA\"",
+            );
+        let error =
+            validate_points(&parse(&cycle_node_id)).expect_err("字符串 NodeId 循环继承应报错");
         assert!(error.to_string().contains("循环依赖"), "{error}");
     }
 

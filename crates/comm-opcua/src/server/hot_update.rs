@@ -675,7 +675,14 @@ pub(crate) fn apply_points_delta(
     let event_type_supers: HashMap<String, Option<String>> = points_before
         .event_types
         .iter()
-        .map(|item| (item.id.clone(), item.super_type.clone()))
+        .map(|item| {
+            let parent = item
+                .super_type
+                .as_deref()
+                .and_then(|super_type| points_before.event_type_by_reference(super_type))
+                .map(|parent| parent.id.clone());
+            (item.id.clone(), parent)
+        })
         .collect();
     let mut removed_event_types: Vec<&EventTypeConfig> = delta.event_types_removed.iter().collect();
     removed_event_types
@@ -689,7 +696,7 @@ pub(crate) fn apply_points_delta(
         .chain(exposure.show_event_types.iter())
         .cloned()
         .collect();
-    register_event_types_added(server, layout, &added_event_types)?;
+    register_event_types_added(server, layout, points_after, &added_event_types)?;
     for event_type in &delta.event_types_updated {
         if !exposure.active_event_types.contains(&event_type.id) {
             continue;
@@ -701,7 +708,14 @@ pub(crate) fn apply_points_delta(
         else {
             continue;
         };
-        update_event_type_node(server, layout, points_before, before, event_type)?;
+        update_event_type_node(
+            server,
+            layout,
+            points_before,
+            points_after,
+            before,
+            event_type,
+        )?;
     }
     let next_event_types = layout
         .event_types
@@ -1276,11 +1290,8 @@ fn plan_namespace_exposure(
                 continue;
             }
             if let Some(super_type) = item.super_type.as_deref()
-                && points_after
-                    .event_types
-                    .iter()
-                    .any(|candidate| candidate.id == super_type)
-                && !event_types.contains(super_type)
+                && let Some(parent) = points_after.event_type_by_reference(super_type)
+                && !event_types.contains(&parent.id)
             {
                 continue;
             }
@@ -1627,7 +1638,14 @@ fn plan_namespace_exposure(
     let event_type_supers: HashMap<String, Option<String>> = points_before
         .event_types
         .iter()
-        .map(|item| (item.id.clone(), item.super_type.clone()))
+        .map(|item| {
+            let parent = item
+                .super_type
+                .as_deref()
+                .and_then(|super_type| points_before.event_type_by_reference(super_type))
+                .map(|parent| parent.id.clone());
+            (item.id.clone(), parent)
+        })
         .collect();
     plan.hide_event_types
         .sort_by_key(|item| std::cmp::Reverse(super_depth(&item.id, &event_type_supers)));

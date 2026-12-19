@@ -691,21 +691,32 @@ fn add_event_type_registered(
     Ok(())
 }
 
-/// 解析 EventType 的父类型节点：配置内 EventType ID 优先查已注册索引，
-/// 否则按 NodeId 文本解析；未配置时使用标准 BaseEventType。
+/// 解析 EventType 的父类型节点：配置内 EventType（含按标识符映射的字符串 NodeId）优先查
+/// 已注册索引，否则按 NodeId 文本解析；未配置时使用标准 BaseEventType。
 fn event_type_super_node(
     event_types: &HashMap<String, (u16, ua::NodeId)>,
-    event_type: &EventTypeConfig,
+    points: &PointsConfig,
+    ns: u16,
+    super_type: Option<&str>,
+    owner_id: &str,
 ) -> Result<ua::NodeId> {
-    match event_type.super_type.as_deref() {
+    match super_type {
         None => Ok(ua::NodeId::ns0(UA_NS0ID_BASEEVENTTYPE)),
         Some(text) => {
-            if let Some((_, node_id)) = event_types.get(text) {
-                return Ok(node_id.clone());
+            if let Some(parent) = points.event_type_by_reference(text) {
+                let (super_ns, node_id) = event_types.get(&parent.id).with_context(|| {
+                    format!("EventType {owner_id} 的父类型 {} 未注册", parent.id)
+                })?;
+                anyhow::ensure!(
+                    *super_ns == ns,
+                    "EventType {owner_id} 与父类型 {} 的 namespace 不一致",
+                    parent.id
+                );
+                Ok(node_id.clone())
+            } else {
+                text.parse::<ua::NodeId>()
+                    .with_context(|| format!("EventType {owner_id} 的 super_type 无法解析: {text}"))
             }
-            text.parse::<ua::NodeId>().with_context(|| {
-                format!("EventType {} 的 super_type 无法解析: {text}", event_type.id)
-            })
         }
     }
 }
@@ -714,6 +725,7 @@ fn event_type_super_node(
 pub(crate) fn register_event_type_node(
     server: &Server,
     layout: &mut NodeLayout,
+    points: &PointsConfig,
     event_type: &EventTypeConfig,
 ) -> Result<()> {
     let Some(ns) = resolve_node_namespace(
@@ -724,17 +736,13 @@ pub(crate) fn register_event_type_node(
     ) else {
         return Ok(());
     };
-    if let Some(super_type) = event_type.super_type.as_deref()
-        && let Some((super_ns, _)) = layout.event_types.get(super_type)
-    {
-        anyhow::ensure!(
-            *super_ns == ns,
-            "EventType {} 与父类型 {} 的 namespace 不一致",
-            event_type.id,
-            super_type
-        );
-    }
-    let super_type = event_type_super_node(&layout.event_types, event_type)?;
+    let super_type = event_type_super_node(
+        &layout.event_types,
+        points,
+        ns,
+        event_type.super_type.as_deref(),
+        &event_type.id,
+    )?;
     let node_id = ua::NodeId::string(ns, &event_type.id);
     add_event_type_registered(server, ns, super_type, event_type)?;
     layout
@@ -747,10 +755,10 @@ pub(crate) fn register_event_type_node(
 pub(crate) fn register_event_types_added(
     server: &Server,
     layout: &mut NodeLayout,
+    points: &PointsConfig,
     added: &[EventTypeConfig],
 ) -> Result<()> {
     let mut pending: Vec<&EventTypeConfig> = added.iter().collect();
-    let known_ids: HashSet<&str> = added.iter().map(|item| item.id.as_str()).collect();
     let mut skipped: HashSet<String> = HashSet::new();
     while !pending.is_empty() {
         let before = pending.len();
@@ -759,14 +767,17 @@ pub(crate) fn register_event_types_added(
             if skipped.contains(&event_type.id) {
                 continue;
             }
-            if let Some(super_type) = event_type.super_type.as_deref()
-                && known_ids.contains(super_type)
+            if let Some(parent_id) = event_type
+                .super_type
+                .as_deref()
+                .and_then(|super_type| points.event_type_by_reference(super_type))
+                .map(|parent| parent.id.as_str())
             {
-                if skipped.contains(super_type) {
+                if skipped.contains(parent_id) {
                     skipped.insert(event_type.id.clone());
                     continue;
                 }
-                if !layout.event_types.contains_key(super_type) {
+                if !layout.event_types.contains_key(parent_id) {
                     unresolved.push(event_type);
                     continue;
                 }
@@ -782,7 +793,7 @@ pub(crate) fn register_event_types_added(
                 skipped.insert(event_type.id.clone());
                 continue;
             }
-            register_event_type_node(server, layout, event_type)?;
+            register_event_type_node(server, layout, points, event_type)?;
         }
         anyhow::ensure!(
             unresolved.len() < before,
@@ -1013,6 +1024,7 @@ pub(crate) fn update_event_type_node(
     server: &Server,
     layout: &NodeLayout,
     points_before: &PointsConfig,
+    points_after: &PointsConfig,
     before: &EventTypeConfig,
     after: &EventTypeConfig,
 ) -> Result<()> {
@@ -1020,7 +1032,13 @@ pub(crate) fn update_event_type_node(
         return Ok(());
     };
     if before.browse_name() != after.browse_name() {
-        let super_type = event_type_super_node(&layout.event_types, after)?;
+        let super_type = event_type_super_node(
+            &layout.event_types,
+            points_after,
+            ns,
+            after.super_type.as_deref(),
+            &after.id,
+        )?;
         let detached = detach_type_node_refs(server, &node_id)?;
         delete_has_property_children(server, &node_id);
         server
@@ -1047,7 +1065,7 @@ pub(crate) fn update_event_type_node(
         let old_super = resolve_old_type_super_node(
             layout,
             &layout.event_types,
-            |text| points_before.event_types.iter().any(|item| item.id == text),
+            |text| points_before.event_type_by_reference(text).is_some(),
             before.namespace.as_deref(),
             before.super_type.as_deref(),
             UA_NS0ID_BASEEVENTTYPE,
@@ -1055,7 +1073,13 @@ pub(crate) fn update_event_type_node(
             &after.id,
             ns,
         )?;
-        let new_super = event_type_super_node(&layout.event_types, after)?;
+        let new_super = event_type_super_node(
+            &layout.event_types,
+            points_after,
+            ns,
+            after.super_type.as_deref(),
+            &after.id,
+        )?;
         if old_super != new_super {
             server
                 .delete_reference_if_exists(
@@ -1589,21 +1613,22 @@ pub(crate) fn configure_server(
             let super_type = match event_type.super_type.as_deref() {
                 None => ua::NodeId::ns0(UA_NS0ID_BASEEVENTTYPE),
                 Some(text) => {
-                    if let Some((super_ns, super_node)) = event_type_nodes.get(text) {
-                        anyhow::ensure!(
-                            *super_ns == ns,
-                            "EventType {} 与父类型 {} 的 namespace 不一致",
-                            event_type.id,
-                            text
-                        );
-                        super_node.clone()
-                    } else if points.event_types.iter().any(|item| item.id == text) {
-                        if skipped_event_types.contains(text) {
+                    if let Some(parent) = points.event_type_by_reference(text) {
+                        if let Some((super_ns, super_node)) = event_type_nodes.get(&parent.id) {
+                            anyhow::ensure!(
+                                *super_ns == ns,
+                                "EventType {} 与父类型 {} 的 namespace 不一致",
+                                event_type.id,
+                                parent.id
+                            );
+                            super_node.clone()
+                        } else if skipped_event_types.contains(&parent.id) {
                             skipped_event_types.insert(event_type.id.clone());
                             continue;
+                        } else {
+                            unresolved.push(event_type);
+                            continue;
                         }
-                        unresolved.push(event_type);
-                        continue;
                     } else {
                         text.parse::<ua::NodeId>().with_context(|| {
                             format!("EventType {} 的 super_type 无法解析: {text}", event_type.id)

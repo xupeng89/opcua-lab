@@ -7565,3 +7565,203 @@ type_definition = "ns=2;s=AuxChild"
     let _ = server.wait();
     Ok(())
 }
+
+#[tokio::test]
+async fn node_id_string_event_type_super_type_hot_reloads_incrementally() -> Result<()> {
+    tokio::task::LocalSet::new()
+        .run_until(Box::pin(
+            node_id_string_event_type_super_type_hot_reloads_incrementally_inner(),
+        ))
+        .await
+}
+
+async fn node_id_string_event_type_super_type_hot_reloads_incrementally_inner() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let initial = r#"[[objects]]
+id = "EventProcess"
+namespace = "urn:dtsp:opcua:lab"
+browse_name = "EventProcess"
+display_name = "Event Process"
+
+[[points]]
+id = "Trigger"
+namespace = "urn:dtsp:opcua:lab"
+parent = "EventProcess"
+browse_name = "Trigger"
+display_name = "Trigger"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[event_types]]
+id = "AuxBaseA"
+namespace = "urn:dtsp:opcua:aux"
+display_name = "AuxBaseA"
+fields = [
+  { name = "CurrentValue", data_type = "double" },
+  { name = "BaseTag", data_type = "string" },
+]
+
+[[event_types]]
+id = "AuxChild"
+namespace = "urn:dtsp:opcua:aux"
+display_name = "AuxChild"
+super_type = "ns=2;s=AuxBaseA"
+fields = [
+  { name = "ChildTag", data_type = "string" },
+]
+
+[[events]]
+id = "AuxAlarm"
+display_name = "Aux Alarm"
+source = "EventProcess"
+point = "Trigger"
+condition = "above"
+threshold = 30.0
+severity = 700
+message = "Aux alarm"
+event_type = "AuxChild"
+fields = { CurrentValue = "{value}", BaseTag = "base", ChildTag = "child" }
+"#;
+    let updated = initial
+        .replace("AuxBaseA", "AuxBaseB")
+        .replace("BaseTag", "BaseBTag");
+    assert!(
+        updated.contains("super_type = \"ns=2;s=AuxBaseB\""),
+        "测试配置替换失败"
+    );
+    assert!(updated.contains("BaseBTag = \"base\""), "测试配置替换失败");
+    let hidden_base = updated
+        .replace(
+            "id = \"AuxBaseB\"\nnamespace = \"urn:dtsp:opcua:aux\"\n",
+            "id = \"AuxBaseB\"\nnamespace = \"urn:dtsp:opcua:unexposed\"\n",
+        )
+        .replace(
+            "id = \"AuxChild\"\nnamespace = \"urn:dtsp:opcua:aux\"\n",
+            "id = \"AuxChild\"\nnamespace = \"urn:dtsp:opcua:unexposed\"\n",
+        );
+    let cutoff = hidden_base
+        .find("[[events]]")
+        .context("测试配置缺少 events")?;
+    let hidden = &hidden_base[..cutoff];
+
+    let config = TempConfig::write(
+        port,
+        &common::server_toml_with_namespaces(port, &["urn:dtsp:opcua:lab", "urn:dtsp:opcua:aux"]),
+        initial,
+    )?;
+    let points_file = config.dir().join("config").join("points.toml");
+    let (mut server, mut logs) = spawn_server_capture(config.dir())?;
+
+    let client = wait_connectable(&endpoint).await?;
+    let lab_ns = resolve_namespace(&client, "urn:dtsp:opcua:lab").await?;
+    let aux_ns = resolve_namespace(&client, "urn:dtsp:opcua:aux").await?;
+    let process = ua::NodeId::string(lab_ns, "EventProcess");
+    let trigger = ua::NodeId::string(lab_ns, "Trigger");
+    let aux_child = ua::NodeId::string(aux_ns, "AuxChild");
+    let aux_base_a = ua::NodeId::string(aux_ns, "AuxBaseA");
+    let aux_base_b = ua::NodeId::string(aux_ns, "AuxBaseB");
+
+    assert_eq!(
+        subtype_parents(&client, &aux_child).await?,
+        vec![aux_base_a],
+        "字符串 NodeId EventType.super_type 应指向 aux 中真实父类型节点"
+    );
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let options = EventOptions {
+        extra_fields: vec!["CurrentValue".into(), "BaseTag".into(), "ChildTag".into()],
+        ..EventOptions::default()
+    };
+    let events = EventSession::start(&client, &process, tx, options).await?;
+    write_typed_value(&client, &trigger, "42").await?;
+    let event = timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .context("等待字符串 NodeId 事件类型继承事件超时")?
+        .context("事件通道关闭")?;
+    let extras: std::collections::HashMap<_, _> = event.extra_fields.iter().cloned().collect();
+    assert_eq!(extras.get("BaseTag").map(String::as_str), Some("base"));
+    assert_eq!(extras.get("ChildTag").map(String::as_str), Some("child"));
+    assert!(
+        extras
+            .get("CurrentValue")
+            .is_some_and(|value| value.starts_with("42")),
+        "继承字段 CurrentValue 应携带模板值: {extras:?}"
+    );
+    drop(events);
+
+    std::fs::write(&points_file, &updated)?;
+    let applied = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+    assert_eq!(
+        subtype_parents(&client, &aux_child).await?,
+        vec![aux_base_b.clone()],
+        "切换字符串 NodeId super_type 后 HasSubtype 应指向 AuxBaseB"
+    );
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let options = EventOptions {
+        extra_fields: vec!["CurrentValue".into(), "BaseBTag".into(), "ChildTag".into()],
+        ..EventOptions::default()
+    };
+    let events = EventSession::start(&client, &process, tx, options).await?;
+    write_typed_value(&client, &trigger, "25").await?;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    write_typed_value(&client, &trigger, "45").await?;
+    let event = timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .context("等待切换父类型后事件超时")?
+        .context("事件通道关闭")?;
+    let extras: std::collections::HashMap<_, _> = event.extra_fields.iter().cloned().collect();
+    assert_eq!(extras.get("BaseBTag").map(String::as_str), Some("base"));
+    assert_eq!(extras.get("ChildTag").map(String::as_str), Some("child"));
+    assert!(
+        extras
+            .get("CurrentValue")
+            .is_some_and(|value| value.starts_with("45")),
+        "切换父类型后继承字段应生效: {extras:?}"
+    );
+    drop(events);
+
+    std::fs::write(&points_file, hidden)?;
+    let applied = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+    for node in [&aux_child, &aux_base_b] {
+        assert_eq!(
+            read_browse_name_text(&client, node).await?,
+            None,
+            "命名空间隐藏后事件类型 {node:?} 应被删除"
+        );
+    }
+
+    std::fs::write(&points_file, &updated)?;
+    let applied = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
+    assert!(applied.contains("会话与订阅保持"), "{applied}");
+    assert_eq!(
+        subtype_parents(&client, &aux_child).await?,
+        vec![aux_base_b],
+        "重新暴露后字符串 super_type 事件子类型应恢复 HasSubtype 引用"
+    );
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let options = EventOptions {
+        extra_fields: vec!["CurrentValue".into(), "BaseBTag".into(), "ChildTag".into()],
+        ..EventOptions::default()
+    };
+    let _events = EventSession::start(&client, &process, tx, options).await?;
+    write_typed_value(&client, &trigger, "25").await?;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    write_typed_value(&client, &trigger, "46").await?;
+    let event = timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .context("等待重新暴露后事件超时")?
+        .context("事件通道关闭")?;
+    let extras: std::collections::HashMap<_, _> = event.extra_fields.iter().cloned().collect();
+    assert_eq!(extras.get("BaseBTag").map(String::as_str), Some("base"));
+    assert_eq!(extras.get("ChildTag").map(String::as_str), Some("child"));
+
+    let _ = client.disconnect().await;
+    let _ = server.kill();
+    let _ = server.wait();
+    Ok(())
+}

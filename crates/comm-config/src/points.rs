@@ -476,6 +476,11 @@ impl PointsConfig {
             })
     }
 
+    /// 按配置 ID 或字符串 NodeId 文本（如 `ns=2;s=ProcessAlarm`）查找配置内 EventType。
+    pub fn event_type_by_reference(&self, reference: &str) -> Option<&EventTypeConfig> {
+        crate::events::event_type_by_reference(&self.event_types, reference)
+    }
+
     /// 按配置 ID 或字符串 NodeId 文本（如 `ns=2;s=TemperatureType`）查找配置内 VariableType。
     pub fn variable_type_by_reference(&self, reference: &str) -> Option<&VariableTypeConfig> {
         self.variable_types
@@ -527,7 +532,7 @@ impl PointsConfig {
 }
 
 /// 从字符串 NodeId 文本中提取标识符，例如 `ns=2;s=TemperatureType` → `TemperatureType`。
-fn node_id_string_identifier(reference: &str) -> Option<&str> {
+pub(crate) fn node_id_string_identifier(reference: &str) -> Option<&str> {
     let text = reference.trim();
     let identifier = if let Some(identifier) = text.strip_prefix("s=") {
         identifier
