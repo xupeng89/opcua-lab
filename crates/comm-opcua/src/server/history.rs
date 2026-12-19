@@ -11,7 +11,8 @@ use comm_core::{PointQuality, PointState, PointValue};
 use open62541::{DataType as _, Server, ua};
 use open62541_sys::{
     UA_Array_delete, UA_Array_new, UA_ContentFilterElement, UA_DataValue, UA_DeleteEventDetails,
-    UA_DeleteRawModifiedDetails, UA_ElementOperand, UA_EventFilter, UA_ExtensionObject,
+    UA_DeleteRawModifiedDetails, UA_ElementOperand, UA_EMPTY_ARRAY_SENTINEL, UA_EventFilter,
+    UA_ExtensionObject,
     UA_ExtensionObjectEncoding, UA_FilterOperator, UA_HistoryData, UA_HistoryDatabase,
     UA_HistoryEvent, UA_HistoryEventFieldList, UA_HistoryModifiedData, UA_HistoryReadResponse,
     UA_HistoryReadResult, UA_HistoryReadValueId, UA_HistoryUpdateResult, UA_LiteralOperand,
@@ -3672,17 +3673,26 @@ unsafe fn event_filter_value(operand: &UA_ExtensionObject) -> Option<EventFilter
     if value.data.is_null() || value.type_.is_null() {
         return None;
     }
-    if value.arrayLength != 0 {
-        // SAFETY: 数组 Variant 的 data 指向 arrayLength 个对应类型的元素。
+    // open62541 用非空哨兵指针表示长度为 0 的数组；不能按标量 Variant 解引用该指针。
+    let is_empty_array =
+        value.data.cast_const().cast::<c_void>() == unsafe { UA_EMPTY_ARRAY_SENTINEL };
+    if value.arrayLength != 0 || is_empty_array {
+        // SAFETY: 非空数组 Variant 的 data 指向 arrayLength 个对应类型的元素；空数组不读取 data。
         return unsafe {
             if ptr::eq(value.type_, &UA_TYPES[UA_TYPES_DOUBLE as usize]) {
-                let values =
-                    std::slice::from_raw_parts(value.data.cast::<f64>(), value.arrayLength);
-                Some(EventFilterValue::DoubleArray(values.to_vec()))
+                let values = if is_empty_array {
+                    Vec::new()
+                } else {
+                    std::slice::from_raw_parts(value.data.cast::<f64>(), value.arrayLength).to_vec()
+                };
+                Some(EventFilterValue::DoubleArray(values))
             } else if ptr::eq(value.type_, &UA_TYPES[UA_TYPES_INT32 as usize]) {
-                let values =
-                    std::slice::from_raw_parts(value.data.cast::<i32>(), value.arrayLength);
-                Some(EventFilterValue::Int32Array(values.to_vec()))
+                let values = if is_empty_array {
+                    Vec::new()
+                } else {
+                    std::slice::from_raw_parts(value.data.cast::<i32>(), value.arrayLength).to_vec()
+                };
+                Some(EventFilterValue::Int32Array(values))
             } else {
                 None
             }
@@ -4442,6 +4452,50 @@ mod tests {
         assert!(clause.matches(&event_filter_record("x")));
         assert!(!clause.matches(&event_filter_record("y")));
         assert!(!clause.matches(&event_filter_record("z")));
+    }
+
+    #[test]
+    fn event_where_clause_handles_empty_array_literal() {
+        use open62541::{DataType as _, FilterOperand};
+
+        let make_filter = |literal: Box<dyn FilterOperand>| {
+            let element = ua::ContentFilterElement::init()
+                .with_filter_operator(ua::FilterOperator::EQUALS)
+                .with_filter_operands(&[Box::new(event_filter_field("Samples")), literal]);
+            ua::EventFilter::init()
+                .with_where_clause(ua::ContentFilter::init().with_elements(&[element]))
+        };
+        let double_literal: Box<dyn FilterOperand> = Box::new(ua::LiteralOperand::new(
+            ua::Variant::array(ua::Array::<ua::Double>::from_slice(&[])),
+        ));
+        let double_filter = make_filter(double_literal);
+        // SAFETY: `to_raw_copy` 只做浅拷贝，`double_filter` 在调用期间保持存活。
+        let raw = unsafe { open62541::DataType::to_raw_copy(&double_filter) };
+        let clause = event_where_clause(&raw).unwrap();
+        let mut record = event_filter_record("m");
+        record.extra_fields.insert(
+            "Samples".to_owned(),
+            EventFieldValue::DoubleArray(Vec::new()),
+        );
+        assert!(clause.matches(&record));
+        record.extra_fields.insert(
+            "Samples".to_owned(),
+            EventFieldValue::DoubleArray(vec![1.0]),
+        );
+        assert!(!clause.matches(&record));
+
+        let int_literal: Box<dyn FilterOperand> = Box::new(ua::LiteralOperand::new(
+            ua::Variant::array(ua::Array::<ua::Int32>::from_slice(&[])),
+        ));
+        let int_filter = make_filter(int_literal);
+        // SAFETY: `to_raw_copy` 只做浅拷贝，`int_filter` 在调用期间保持存活。
+        let raw = unsafe { open62541::DataType::to_raw_copy(&int_filter) };
+        let clause = event_where_clause(&raw).unwrap();
+        record.extra_fields.insert(
+            "Samples".to_owned(),
+            EventFieldValue::Int32Array(Vec::new()),
+        );
+        assert!(clause.matches(&record));
     }
 
     #[test]
