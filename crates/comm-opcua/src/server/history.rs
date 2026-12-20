@@ -1089,6 +1089,7 @@ impl HistoryStore {
                 }
                 if events.iter().any(|existing| {
                     existing.source == event.source
+                        && existing.receive_time_ns == event.receive_time_ns
                         && existing.time_ns == event.time_ns
                         && existing.severity == event.severity
                         && existing.message == event.message
@@ -4811,6 +4812,39 @@ mod tests {
         let last = store.read_page("Temperature", 0, i128::MAX, 2, second.next_offset.unwrap());
         assert_eq!(last.samples.len(), 1);
         assert_eq!(last.next_offset, None);
+    }
+
+    #[test]
+    fn merge_from_keeps_events_with_same_time_and_message() {
+        let old = HistoryStore::new(10);
+        let first = HistoryEventRecord {
+            source: "Process".into(),
+            source_name: "DTSP Process".into(),
+            event_type: "BaseEventType".into(),
+            time_ns: 1_000,
+            receive_time_ns: 2_000,
+            severity: 600,
+            message: "High".into(),
+            extra_fields: BTreeMap::from([("Rule".into(), EventFieldValue::String("First".into()))]),
+        };
+        let second = HistoryEventRecord {
+            receive_time_ns: 3_000,
+            extra_fields: BTreeMap::from([("Rule".into(), EventFieldValue::String("Second".into()))]),
+            ..first.clone()
+        };
+        old.events
+            .lock()
+            .unwrap()
+            .extend([first.clone(), second]);
+
+        let target = HistoryStore::new(10);
+        target.events.lock().unwrap().push_back(first);
+        target.merge_from(&old);
+
+        let events = target.events.lock().unwrap();
+        assert_eq!(events.len(), 2, "同一时间与消息的不同事件不能按冲突去重");
+        assert!(events.iter().any(|event| event.receive_time_ns == 2_000));
+        assert!(events.iter().any(|event| event.receive_time_ns == 3_000));
     }
 
     #[test]
