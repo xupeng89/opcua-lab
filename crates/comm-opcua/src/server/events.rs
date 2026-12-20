@@ -110,6 +110,28 @@ fn build_event_fields(
     Ok((Some(ua::KeyValueMap::from_slice(&refs)), extra_fields))
 }
 
+/// 规则热更新后按规则内容继承未变规则的边沿状态，避免编辑其他规则时
+/// 当前仍越限的规则被当成新的上升沿重复触发。
+fn carry_active_rules(
+    previous_rules: &[EventConfig],
+    previous_active: &[bool],
+    next_rules: &[EventConfig],
+) -> Vec<bool> {
+    let previous: HashMap<&str, (&EventConfig, bool)> = previous_rules
+        .iter()
+        .zip(previous_active.iter().copied())
+        .map(|(rule, active)| (rule.id.as_str(), (rule, active)))
+        .collect();
+    next_rules
+        .iter()
+        .map(|rule| {
+            previous
+                .get(rule.id.as_str())
+                .is_some_and(|(old, active)| *old == rule && *active)
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn monitor_events(
     targets: &[EventTarget],
@@ -120,12 +142,14 @@ pub(crate) fn monitor_events(
     running: &AtomicBool,
 ) {
     let mut active = Vec::new();
+    let mut active_rules = Vec::new();
     let mut active_version = u64::MAX;
 
     while running.load(Ordering::Relaxed) {
         let config = config.read().unwrap_or_else(|err| err.into_inner());
         if config.version != active_version {
-            active = vec![false; config.rules.len()];
+            active = carry_active_rules(&active_rules, &active, &config.rules);
+            active_rules = config.rules.clone();
             active_version = config.version;
         }
         let rules = &config.rules;
@@ -274,5 +298,44 @@ pub(crate) fn monitor_events(
         drop(config);
 
         thread::sleep(Duration::from_millis(250));
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use comm_config::EventCondition;
+
+    fn rule(id: &str, threshold: f64) -> EventConfig {
+        EventConfig {
+            id: id.into(),
+            display_name: id.into(),
+            source: "Process".into(),
+            point: "Temperature".into(),
+            condition: EventCondition::Above,
+            threshold,
+            severity: 600,
+            message: None,
+            event_type: None,
+            fields: BTreeMap::new(),
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn carry_active_rules_preserves_unchanged_rules_only() {
+        let high = rule("High", 50.0);
+        let low = rule("Low", 10.0);
+        let previous_rules = vec![high.clone(), low.clone()];
+        let previous_active = vec![true, true];
+
+        let mut changed_low = low.clone();
+        changed_low.threshold = 11.0;
+        let added = rule("Added", 1.0);
+        let next_rules = vec![changed_low, high.clone(), added];
+
+        let active = carry_active_rules(&previous_rules, &previous_active, &next_rules);
+        assert_eq!(active, vec![false, true, false]);
     }
 }
