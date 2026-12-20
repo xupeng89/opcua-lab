@@ -3219,6 +3219,7 @@ fn point_value_from_variant(variant: &ua::Variant) -> Option<PointValue> {
     if let Some(value) = variant.to_scalar::<ua::String>() {
         return value
             .as_str()
+            .filter(|value| !value.contains('\0'))
             .map(|value| PointValue::String(value.to_owned()));
     }
     if let Some(values) = variant.to_array::<ua::Double>() {
@@ -5040,6 +5041,25 @@ mod tests {
         let samples = store.read("Temperature", 0, i128::MAX, 0);
         assert_eq!(samples.len(), 1);
         assert_eq!(samples[0].value, PointValue::Double(1.0));
+    }
+
+    #[test]
+    fn history_update_rejects_embedded_nul_string() {
+        let mut raw = open62541_sys::UA_String {
+            length: 0,
+            data: std::ptr::null_mut(),
+        };
+        let status = unsafe { open62541_sys::UA_ByteString_allocBuffer(&mut raw, 3) };
+        assert_eq!(status, open62541_sys::UA_STATUSCODE_GOOD);
+        unsafe {
+            std::ptr::copy_nonoverlapping(b"a\0b".as_ptr(), raw.data, 3);
+        }
+        let string = unsafe { <ua::String as open62541::DataType>::from_raw(raw) };
+        let variant = ua::Variant::scalar(string);
+        assert!(
+            point_value_from_variant(&variant).is_none(),
+            "HistoryUpdate 写入含 NUL 的字符串应被拒绝"
+        );
     }
 
     #[test]
