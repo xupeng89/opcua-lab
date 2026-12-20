@@ -1218,9 +1218,7 @@ impl HistoryStore {
         if let Some(deadband) = self.point_deadbands.get(point_id).copied()
             && let Some(last) = previous
             && last.quality == state.quality
-            && let (Some(current), Some(previous)) =
-                (numeric_value(&state.value), numeric_value(&last.value))
-            && (current - previous).abs() < deadband
+            && within_deadband(&state.value, &last.value, deadband)
         {
             return;
         }
@@ -2223,6 +2221,19 @@ fn interpolate_value(
             (*before as f64 + (*after as f64 - *before as f64) * ratio).round() as i64,
         )),
         _ => None,
+    }
+}
+
+/// 死区判断：Int64 对先用整数精确求差，避免超过 2^53 的相邻值转 f64 后相等被误丢弃；
+/// 其他数值类型沿用 f64 差值比较。
+fn within_deadband(current: &PointValue, previous: &PointValue, deadband: f64) -> bool {
+    if let (PointValue::Int64(current), PointValue::Int64(previous)) = (current, previous) {
+        let diff = (i128::from(*current) - i128::from(*previous)).unsigned_abs();
+        return (diff as f64) < deadband;
+    }
+    match (numeric_value(current), numeric_value(previous)) {
+        (Some(current), Some(previous)) => (current - previous).abs() < deadband,
+        _ => false,
     }
 }
 
@@ -6028,6 +6039,51 @@ mod tests {
         assert_eq!(field, ua::NodeId::ns0(open62541_sys::UA_NS0ID_BASEEVENTTYPE));
         drop(store);
         fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn int64_deadband_keeps_precision_beyond_f64_range() {
+        let config = comm_config::HistoryConfig::default();
+        let store = HistoryStore::from_config(
+            &config,
+            vec![HistoryPointConfig {
+                id: "Counter".into(),
+                data_type: comm_config::PointDataType::Int64,
+                sample_interval_ms: None,
+                deadband: Some(0.5),
+            }],
+            Path::new("."),
+        )
+        .expect("创建历史");
+        let start = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let base = (1i64 << 53) + 1;
+        for (offset, value) in [(0u64, base), (1, base + 1)] {
+            store.record(
+                "Counter",
+                &PointState {
+                    id: "Counter".into(),
+                    value: PointValue::Int64(value),
+                    quality: PointQuality::Good,
+                    timestamp: start + Duration::from_secs(offset),
+                    revision: offset,
+                },
+            );
+        }
+        let samples = store.read("Counter", 0, i128::MAX, 0);
+        assert_eq!(samples.len(), 2, "超过 2^53 的相邻 Int64 变化不应被死区吞掉");
+        assert_eq!(samples[1].value, PointValue::Int64(base + 1));
+
+        // 真正的死区内变化仍应被过滤。
+        assert!(within_deadband(
+            &PointValue::Int64(base),
+            &PointValue::Int64(base),
+            0.5
+        ));
+        assert!(!within_deadband(
+            &PointValue::Int64(base + 1),
+            &PointValue::Int64(base),
+            0.5
+        ));
     }
 
     #[test]
