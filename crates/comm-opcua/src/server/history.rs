@@ -1881,10 +1881,24 @@ impl HistoryStore {
         let Some(samples) = points.get(point_id) else {
             return HistoryPage::default();
         };
-        let Some(first_ns) = samples.iter().map(|sample| sample.timestamp_ns).min() else {
+        let cutoff_ns = self
+            .retention_ns
+            .map(|retention| unix_nanos(SystemTime::now()).saturating_sub(retention));
+        let available = |timestamp_ns: i128| cutoff_ns.is_none_or(|cutoff| timestamp_ns >= cutoff);
+        let Some(first_ns) = samples
+            .iter()
+            .map(|sample| sample.timestamp_ns)
+            .filter(|timestamp_ns| available(*timestamp_ns))
+            .min()
+        else {
             return HistoryPage::default();
         };
-        let Some(last_ns) = samples.iter().map(|sample| sample.timestamp_ns).max() else {
+        let Some(last_ns) = samples
+            .iter()
+            .map(|sample| sample.timestamp_ns)
+            .filter(|timestamp_ns| available(*timestamp_ns))
+            .max()
+        else {
             return HistoryPage::default();
         };
         // `0` 时间在 HistoryRead 里表示未指定边界；用首尾样本替换哨兵值，避免按
@@ -1907,22 +1921,105 @@ impl HistoryStore {
         }
 
         let max = max.max(1);
+        let bucket_at = |index: usize| {
+            i128::try_from(index)
+                .ok()
+                .and_then(|index| index.checked_mul(interval_ns))
+                .and_then(|delta| start_ns.checked_add(delta))
+        };
+        let empty_page = || HistoryPage {
+            samples: Vec::new(),
+            next_offset: None,
+            anchor: Some((start_ns, end_ns)),
+        };
+        let Some(mut bucket_start) = bucket_at(offset) else {
+            return empty_page();
+        };
         let mut result = Vec::new();
         let mut next_offset = None;
-        let mut bucket_start = start_ns;
-        let mut bucket_index = 0usize;
+        let mut bucket_index = offset;
+        if bucket_start > end_ns {
+            return empty_page();
+        }
+        if matches!(kind, AggregateKind::TimeAverage) {
+            // TimeAverage 在首个可用数值样本之前没有保持值，直接跳到该样本所在桶，
+            // 避免从很早的显式 startTime 开始逐桶空转。
+            let Some(first_usable_ns) = samples
+                .iter()
+                .filter(|sample| available(sample.timestamp_ns))
+                .filter(|sample| config.usable(sample.quality))
+                .filter(|sample| numeric_value(&sample.value).is_some())
+                .map(|sample| sample.timestamp_ns)
+                .min()
+            else {
+                return empty_page();
+            };
+            let first_bucket = if first_usable_ns <= start_ns {
+                0
+            } else {
+                (first_usable_ns - start_ns) / interval_ns
+            };
+            if first_bucket > bucket_index as i128 {
+                let Ok(first_bucket) = usize::try_from(first_bucket) else {
+                    return empty_page();
+                };
+                let Some(first_bucket_start) = bucket_at(first_bucket) else {
+                    return empty_page();
+                };
+                bucket_index = first_bucket;
+                bucket_start = first_bucket_start;
+                if bucket_start > end_ns {
+                    return empty_page();
+                }
+            }
+        }
         while bucket_start <= end_ns {
-            if bucket_index >= offset && result.len() >= max {
+            if result.len() >= max {
                 // TimeAverage 会持续保持上一个样本，空桶后仍可能有结果；其他聚合只在
                 // 还有样本覆盖后续时间时才继续分页。
-                if last_ns >= bucket_start || matches!(kind, AggregateKind::TimeAverage) {
+                let has_more = matches!(kind, AggregateKind::TimeAverage)
+                    || samples.iter().any(|sample| {
+                        available(sample.timestamp_ns)
+                            && sample.timestamp_ns >= bucket_start
+                            && sample.timestamp_ns <= end_ns
+                    });
+                if has_more {
                     next_offset = Some(bucket_index);
                 }
                 break;
             }
 
             let bucket_end = bucket_start.saturating_add(interval_ns);
-            let is_last = bucket_end > end_ns;
+            let is_last = bucket_end > end_ns || bucket_end == i128::MAX;
+            if !matches!(kind, AggregateKind::TimeAverage) {
+                // 非 TimeAverage 聚合只在含样本的桶产出结果，空桶直接跳到下一个
+                // 样本所在桶，避免显式大时间范围下逐桶空转。
+                let next_sample = samples
+                    .iter()
+                    .map(|sample| sample.timestamp_ns)
+                    .find(|timestamp_ns| {
+                        available(*timestamp_ns)
+                            && *timestamp_ns >= bucket_start
+                            && *timestamp_ns <= end_ns
+                    });
+                let Some(next_sample) = next_sample else {
+                    break;
+                };
+                if next_sample >= bucket_end {
+                    let Ok(jump) = usize::try_from((next_sample - start_ns) / interval_ns) else {
+                        break;
+                    };
+                    let Some(jump_start) = bucket_at(jump) else {
+                        break;
+                    };
+                    if jump <= bucket_index || jump_start <= bucket_start {
+                        break;
+                    }
+                    bucket_index = jump;
+                    bucket_start = jump_start;
+                    continue;
+                }
+            }
             if bucket_index >= offset {
                 let mut sum = 0.0;
                 let mut minimum = f64::INFINITY;
@@ -1938,6 +2035,7 @@ impl HistoryStore {
                     let mut iter = samples
                         .iter()
                         .rev()
+                        .filter(|sample| available(sample.timestamp_ns))
                         .filter(|sample| {
                             sample.timestamp_ns <= bucket_start && config.usable(sample.quality)
                         })
@@ -1960,7 +2058,8 @@ impl HistoryStore {
                     let first_ns = samples
                         .iter()
                         .find(|sample| {
-                            sample.timestamp_ns >= bucket_start
+                            available(sample.timestamp_ns)
+                                && sample.timestamp_ns >= bucket_start
                                 && (sample.timestamp_ns < bucket_end
                                     || (is_last && sample.timestamp_ns <= end_ns))
                         })
@@ -1979,7 +2078,8 @@ impl HistoryStore {
                 let mut bucket_samples = samples
                     .iter()
                     .filter(|sample| {
-                        sample.timestamp_ns >= bucket_start
+                        available(sample.timestamp_ns)
+                            && sample.timestamp_ns >= bucket_start
                             && (sample.timestamp_ns < bucket_end
                                 || (is_last && sample.timestamp_ns <= end_ns))
                     })
@@ -2067,10 +2167,10 @@ impl HistoryStore {
                 }
             }
 
-            bucket_index += 1;
             if is_last {
                 break;
             }
+            bucket_index = bucket_index.saturating_add(1);
             bucket_start = bucket_end;
         }
         HistoryPage {
@@ -5088,6 +5188,58 @@ mod tests {
         let samples = store.read("Temperature", 0, i128::MAX, 0);
         assert_eq!(samples.len(), 1);
         assert_eq!(samples[0].value, PointValue::Double(1.0));
+
+        let aggregated = store.aggregate(
+            "Temperature",
+            i128::MIN,
+            i128::MAX,
+            1_000_000_000,
+            AggregateKind::Count,
+        );
+        assert_eq!(aggregated.len(), 1, "聚合结果不应包含过期样本");
+        assert_eq!(aggregated[0].value, PointValue::Double(1.0));
+    }
+
+    #[test]
+    fn aggregate_skips_large_empty_bucket_ranges() {
+        let store = HistoryStore::new(10);
+        let now = SystemTime::now();
+        let now_ns = unix_nanos(now);
+        store.record("Temperature", &state(2.5, now));
+        let start_ns = now_ns - 10_000_000_000_000_000;
+        let end_ns = now_ns + 10_000_000_000_000_000;
+        let interval_ns = 1_000_000;
+
+        let count = store.aggregate_page(
+            "Temperature",
+            start_ns,
+            end_ns,
+            interval_ns,
+            AggregateKind::Count,
+            0,
+            10,
+        );
+        assert_eq!(count.samples.len(), 1);
+        assert_eq!(count.samples[0].timestamp_ns, now_ns);
+        assert_eq!(count.samples[0].value, PointValue::Double(1.0));
+        assert_eq!(count.next_offset, None);
+
+        let time_average = store.aggregate_page(
+            "Temperature",
+            start_ns,
+            end_ns,
+            interval_ns,
+            AggregateKind::TimeAverage,
+            0,
+            10,
+        );
+        assert_eq!(time_average.samples.len(), 10);
+        assert_eq!(time_average.samples[0].timestamp_ns, now_ns);
+        assert_eq!(time_average.samples[0].value, PointValue::Double(2.5));
+        assert_eq!(
+            time_average.next_offset,
+            Some((10_000_000_000_000_000i128 / interval_ns) as usize + 10)
+        );
     }
 
     #[test]
