@@ -189,6 +189,8 @@ pub fn validate_methods(config: &PointsConfig) -> anyhow::Result<()> {
     let mut method_ids = HashSet::new();
 
     for method in &config.methods {
+        crate::validator::reject_nul_text(method.id.as_str(), "Method display_name", &method.display_name)?;
+        crate::validator::reject_nul_text(method.id.as_str(), "Method browse_name", method.browse_name())?;
         if method.id.trim().is_empty() || method.display_name.trim().is_empty() {
             anyhow::bail!("Method ID 和 DisplayName 不能为空");
         }
@@ -219,6 +221,7 @@ pub fn validate_methods(config: &PointsConfig) -> anyhow::Result<()> {
             if trimmed.chars().count() > 200 {
                 anyhow::bail!("{}: description 超过 200 字符", method.id);
             }
+            crate::validator::reject_nul_text(method.id.as_str(), "Method description", description)?;
         }
 
         // 方法/父对象/目标点位的 ns 一致性由端点视角的
@@ -274,6 +277,7 @@ pub fn validate_methods(config: &PointsConfig) -> anyhow::Result<()> {
 
         let mut arg_names = HashSet::new();
         for arg in method.input_args.iter().chain(&method.output_args) {
+            crate::validator::reject_nul_text(method.id.as_str(), "Method 参数 name", &arg.name)?;
             if arg.name.trim().is_empty() {
                 anyhow::bail!("{}: 参数 name 不能为空", method.id);
             }
@@ -288,6 +292,11 @@ pub fn validate_methods(config: &PointsConfig) -> anyhow::Result<()> {
                 if trimmed.chars().count() > 200 {
                     anyhow::bail!("{}: 参数 {} description 超过 200 字符", method.id, arg.name);
                 }
+                crate::validator::reject_nul_text(
+                    method.id.as_str(),
+                    "Method 参数 description",
+                    description,
+                )?;
             }
         }
 
@@ -443,6 +452,53 @@ access = "read_write"
 {methods}"#
         );
         toml::from_str(&text).expect("解析点位配置失败")
+    }
+
+    #[test]
+    fn method_text_fields_reject_embedded_nul() {
+        let valid = r#"
+[[methods]]
+id = "ResetCounter"
+display_name = "Reset Counter"
+parent = "Process"
+role = "operator"
+target = "Counter"
+value = 0
+idempotent = true
+"#;
+        let cases = [
+            (
+                "Method display_name",
+                valid.replace("Reset Counter", "Reset\\u0000Counter"),
+            ),
+            (
+                "Method browse_name",
+                valid.replace(
+                    "display_name = \"Reset Counter\"",
+                    "browse_name = \"Reset\\u0000Counter\"\ndisplay_name = \"Reset Counter\"",
+                ),
+            ),
+            (
+                "Method 参数 name",
+                r#"
+[[methods]]
+id = "SetRunning"
+display_name = "Set Running"
+parent = "Process"
+role = "operator"
+target = "Running"
+input_args = [{ name = "Flag\u0000", type = "boolean" }]
+"#
+                .to_owned(),
+            ),
+        ];
+        for (label, methods) in cases {
+            let error = validate_points(&parse(&methods)).expect_err(label);
+            assert!(
+                error.to_string().contains("NUL"),
+                "{label}: 应报告 NUL，实际为 {error}"
+            );
+        }
     }
 
     #[test]

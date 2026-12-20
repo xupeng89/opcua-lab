@@ -146,6 +146,15 @@ fn looks_like_node_id(text: &str) -> bool {
         .any(|prefix| text.starts_with(prefix))
 }
 
+/// OPC UA 文本属性最终会构造 `UA_String` / `QualifiedName`，内嵌 NUL 会导致
+/// 构造失败甚至 panic，因此配置校验阶段统一拒绝。
+pub(crate) fn reject_nul_text(id: &str, field: &str, value: &str) -> Result<()> {
+    if value.contains('\0') {
+        bail!("{id}: {field} 不能包含 NUL 字符");
+    }
+    Ok(())
+}
+
 /// 类型定义（ObjectType / VariableType）通用字段校验。
 fn validate_type_definition_common(
     kind: &str,
@@ -158,6 +167,8 @@ fn validate_type_definition_common(
     if id.trim().is_empty() {
         bail!("{kind} ID 不能为空");
     }
+    reject_nul_text(id, &format!("{kind} browse_name"), browse_name)?;
+    reject_nul_text(id, &format!("{kind} display_name"), display_name)?;
     if display_name.trim().is_empty() {
         bail!("{id}: {kind} display_name 不能为空");
     }
@@ -175,6 +186,7 @@ fn validate_type_definition_common(
         if trimmed.chars().count() > 200 {
             bail!("{id}: {kind} description 超过 200 字符");
         }
+        reject_nul_text(id, &format!("{kind} description"), description)?;
     }
     validate_node_namespace(kind, id, namespace)
 }
@@ -212,6 +224,8 @@ fn validate_type_members(
     let enum_ids: HashSet<&str> = enums.iter().map(|item| item.id.as_str()).collect();
     let mut names = HashSet::new();
     for member in members {
+        reject_nul_text(id, &format!("{kind} 成员 browse_name"), &member.browse_name)?;
+        reject_nul_text(id, &format!("{kind} 成员 display_name"), member.display_name())?;
         if member.browse_name.trim().is_empty() {
             bail!("{id}: {kind} 成员 browse_name 不能为空");
         }
@@ -312,8 +326,10 @@ fn validate_type_members(
                     member.browse_name
                 );
             }
+            reject_nul_text(id, &format!("{kind} 成员 description"), description)?;
         }
         if let Some(unit) = member.engineering_unit.as_deref() {
+            reject_nul_text(id, &format!("{kind} 成员 engineering_unit"), unit)?;
             let trimmed = unit.trim();
             if trimmed.is_empty() {
                 bail!(
@@ -610,6 +626,7 @@ fn validate_struct_types<'a>(config: &'a PointsConfig, ids: &mut HashSet<&'a str
         }
         let mut names = HashSet::new();
         for field in &struct_type.fields {
+            reject_nul_text(&struct_type.id, "StructType 字段 name", &field.name)?;
             if field.name.trim().is_empty() {
                 bail!("{}: StructType 字段 name 不能为空", struct_type.id);
             }
@@ -679,6 +696,7 @@ fn validate_struct_types<'a>(config: &'a PointsConfig, ids: &mut HashSet<&'a str
                         field.name
                     );
                 }
+                reject_nul_text(&struct_type.id, "StructType 字段 description", description)?;
             }
         }
     }
@@ -1310,6 +1328,8 @@ pub fn validate_points(config: &PointsConfig) -> Result<()> {
 
     // 枚举类型定义：与对象/点位/方法/视图共用节点 ID 空间。
     for enum_config in &config.enums {
+        reject_nul_text(&enum_config.id, "Enum browse_name", enum_config.browse_name())?;
+        reject_nul_text(&enum_config.id, "Enum display_name", &enum_config.display_name)?;
         if enum_config.id.trim().is_empty() {
             bail!("Enum ID 不能为空");
         }
@@ -1327,6 +1347,7 @@ pub fn validate_points(config: &PointsConfig) -> Result<()> {
             if trimmed.chars().count() > 200 {
                 bail!("{}: description 超过 200 字符", enum_config.id);
             }
+            reject_nul_text(&enum_config.id, "Enum description", description)?;
         }
         validate_node_namespace("Enum", &enum_config.id, enum_config.namespace.as_deref())?;
         if !ids.insert(enum_config.id.as_str()) {
@@ -1338,6 +1359,7 @@ pub fn validate_points(config: &PointsConfig) -> Result<()> {
         let mut variant_names = HashSet::new();
         let mut variant_values = HashSet::new();
         for variant in &enum_config.variants {
+            reject_nul_text(&enum_config.id, "枚举变体 name", &variant.name)?;
             if variant.name.trim().is_empty() {
                 bail!("{}: 枚举变体 name 不能为空", enum_config.id);
             }
@@ -1347,19 +1369,22 @@ pub fn validate_points(config: &PointsConfig) -> Result<()> {
             if !variant_values.insert(variant.value) {
                 bail!("{}: 枚举变体值重复: {}", enum_config.id, variant.value);
             }
-            if let Some(display) = variant.display_name.as_deref()
-                && display.trim().is_empty()
-            {
-                bail!(
-                    "{}: 枚举变体 {} display_name 不能为空白",
-                    enum_config.id,
-                    variant.name
-                );
+            if let Some(display) = variant.display_name.as_deref() {
+                reject_nul_text(&enum_config.id, "枚举变体 display_name", display)?;
+                if display.trim().is_empty() {
+                    bail!(
+                        "{}: 枚举变体 {} display_name 不能为空白",
+                        enum_config.id,
+                        variant.name
+                    );
+                }
             }
         }
     }
 
     for object in &config.objects {
+        reject_nul_text(&object.id, "Object browse_name", &object.browse_name)?;
+        reject_nul_text(&object.id, "Object display_name", &object.display_name)?;
         if object.id.trim().is_empty() || object.browse_name.trim().is_empty() {
             bail!("Object ID 和 BrowseName 不能为空");
         }
@@ -1372,6 +1397,7 @@ pub fn validate_points(config: &PointsConfig) -> Result<()> {
             if trimmed.chars().count() > 200 {
                 bail!("{}: description 超过 200 字符", object.id);
             }
+            reject_nul_text(&object.id, "Object description", description)?;
         }
 
         validate_node_namespace("Object", &object.id, object.namespace.as_deref())?;
@@ -1430,6 +1456,8 @@ pub fn validate_points(config: &PointsConfig) -> Result<()> {
     }
 
     for point in &config.points {
+        reject_nul_text(&point.id, "Point browse_name", &point.browse_name)?;
+        reject_nul_text(&point.id, "Point display_name", &point.display_name)?;
         if point.id.trim().is_empty() || point.browse_name.trim().is_empty() {
             bail!("Point ID 和 BrowseName 不能为空");
         }
@@ -1443,6 +1471,7 @@ pub fn validate_points(config: &PointsConfig) -> Result<()> {
             if trimmed.chars().count() > 200 {
                 bail!("{}: description 超过 200 字符", point.id);
             }
+            reject_nul_text(&point.id, "Point description", description)?;
         }
         if point.sample_interval_ms == Some(0) {
             bail!(
@@ -1456,6 +1485,7 @@ pub fn validate_points(config: &PointsConfig) -> Result<()> {
             bail!("{}: deadband 必须是非负有限数", point.id);
         }
         if let Some(unit) = point.engineering_unit.as_deref() {
+            reject_nul_text(&point.id, "Point engineering_unit", unit)?;
             let trimmed = unit.trim();
             if trimmed.is_empty() {
                 bail!("{}: engineering_unit 不能为空白", point.id);
@@ -1673,6 +1703,8 @@ fn validate_views(config: &PointsConfig) -> Result<()> {
     let mut view_ids = HashSet::new();
 
     for view in &config.views {
+        reject_nul_text(&view.id, "View browse_name", view.browse_name())?;
+        reject_nul_text(&view.id, "View display_name", &view.display_name)?;
         if view.id.trim().is_empty() || view.browse_name().trim().is_empty() {
             bail!("View ID 和 BrowseName 不能为空");
         }
@@ -1690,6 +1722,7 @@ fn validate_views(config: &PointsConfig) -> Result<()> {
             if trimmed.chars().count() > 200 {
                 bail!("{}: View description 超过 200 字符", view.id);
             }
+            reject_nul_text(&view.id, "View description", description)?;
         }
 
         validate_node_namespace("View", &view.id, view.namespace.as_deref())?;
@@ -1754,6 +1787,7 @@ fn validate_event_types<'a>(config: &'a PointsConfig, ids: &mut HashSet<&'a str>
         }
         let mut names = HashSet::new();
         for field in &event_type.fields {
+            reject_nul_text(&event_type.id, "EventType 字段名", &field.name)?;
             if field.name.trim().is_empty() {
                 bail!("{}: EventType 字段名不能为空", event_type.id);
             }
@@ -1776,6 +1810,7 @@ fn validate_event_types<'a>(config: &'a PointsConfig, ids: &mut HashSet<&'a str>
                         field.name
                     );
                 }
+                reject_nul_text(&event_type.id, "EventType 字段 description", description)?;
             }
         }
     }
@@ -4645,6 +4680,66 @@ members = [{ browse_name = "Text", display_name = "文本", data_type = "string"
 "#;
         let error = validate_points(&parse(member)).expect_err("NUL 成员初始值应被拒绝");
         assert!(error.to_string().contains("NUL"), "{error}");
+    }
+
+    #[test]
+    fn ua_node_text_fields_reject_embedded_nul() {
+        let cases = [
+            (
+                "Object browse_name",
+                nested_points("Plant").replace(
+                    "browse_name = \"Plant\"",
+                    "browse_name = \"Pl\\u0000ant\"",
+                ),
+            ),
+            (
+                "Object display_name",
+                nested_points("Plant").replace(
+                    "display_name = \"Line 1\"",
+                    "display_name = \"Line\\u00001\"",
+                ),
+            ),
+            (
+                "Point browse_name",
+                nested_points("Plant").replace(
+                    "browse_name = \"Temperature\"",
+                    "browse_name = \"Temp\\u0000erature\"",
+                ),
+            ),
+            (
+                "Point display_name",
+                nested_points("Plant").replace(
+                    "display_name = \"温度\"",
+                    "display_name = \"温\\u0000度\"",
+                ),
+            ),
+            (
+                "Point engineering_unit",
+                nested_points("Plant").replace(
+                    "access = \"read_only\"",
+                    "engineering_unit = \"\\u0000C\"\naccess = \"read_only\"",
+                ),
+            ),
+            (
+                "StructType 字段 name",
+                STRUCTURE_POINTS.replace("name = \"Kp\"", "name = \"K\\u0000p\""),
+            ),
+            (
+                "枚举变体 display_name",
+                ENUM_POINTS.replace(
+                    "display_name = \"运行\"",
+                    "display_name = \"运\\u0000行\"",
+                ),
+            ),
+        ];
+        for (label, toml) in cases {
+            let error = validate_points(&parse(&toml))
+                .expect_err(&format!("{label} 含 NUL 应被配置校验拒绝"));
+            assert!(
+                error.to_string().contains("NUL"),
+                "{label}: 应报告 NUL，实际为 {error}"
+            );
+        }
     }
 
     #[test]
