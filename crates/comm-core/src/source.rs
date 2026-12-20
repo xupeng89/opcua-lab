@@ -16,7 +16,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 /// 数据源要求写入 `PointStore` 的一次点位更新。
@@ -27,6 +27,9 @@ pub struct PointValueUpdate {
     /// 本次采样的质量。正常采样为 `Good`；采集失败（超时、异常码、断链）
     /// 用 `Bad` 推同一个点位，让上层看到「这个值已经不新鲜」而不是继续显示旧值。
     pub quality: PointQuality,
+    /// 采集侧时间戳（值实际被采集的时刻）。`None` 时由生命周期盖本地接收时间；
+    /// `Some` 时作为 SourceTimestamp，使陈旧/缓存样本携带真实采集时间。
+    pub source_time: Option<SystemTime>,
 }
 
 impl PointValueUpdate {
@@ -35,6 +38,7 @@ impl PointValueUpdate {
             point_id: point_id.into(),
             value,
             quality: PointQuality::Good,
+            source_time: None,
         }
     }
 
@@ -48,12 +52,20 @@ impl PointValueUpdate {
             point_id: point_id.into(),
             value,
             quality,
+            source_time: None,
         }
     }
 
     /// 采集侧读失败：沿用上一次的值，只把质量降为 `Bad`。
     pub fn degraded(point_id: impl Into<String>, last_value: PointValue) -> Self {
         Self::with_quality(point_id, last_value, PointQuality::Bad)
+    }
+
+    /// 附带采集侧时间戳（值实际被采集的时刻）。
+    #[must_use]
+    pub fn with_source_time(mut self, source_time: SystemTime) -> Self {
+        self.source_time = Some(source_time);
+        self
     }
 }
 
@@ -150,10 +162,10 @@ pub trait PointValueSource: Send {
     fn run(&mut self, context: &SourceRuntimeContext, sink: &mut PointUpdateSink);
 }
 
-/// 采集侧共享的合并缓存：同一点位只保留最新值。
+/// 采集侧共享的合并缓存：同一点位只保留最新值（及其可选采集时间）。
 #[derive(Default)]
 struct Shared {
-    latest: Mutex<HashMap<String, PointValue>>,
+    latest: Mutex<HashMap<String, (PointValue, Option<SystemTime>)>>,
     stats: CollectorStats,
 }
 
@@ -185,12 +197,26 @@ pub struct CollectorHandle {
 impl CollectorHandle {
     /// 发布一个点位的最新值；不阻塞采集线程（仅短暂持锁写缓存）。
     pub fn publish(&self, point_id: impl Into<String>, value: PointValue) {
+        self.publish_inner(point_id.into(), value, None);
+    }
+
+    /// 发布带采集侧时间戳的最新值；转发后作为 SourceTimestamp。
+    pub fn publish_with_time(
+        &self,
+        point_id: impl Into<String>,
+        value: PointValue,
+        source_time: SystemTime,
+    ) {
+        self.publish_inner(point_id.into(), value, Some(source_time));
+    }
+
+    fn publish_inner(&self, point_id: String, value: PointValue, source_time: Option<SystemTime>) {
         let mut latest = self
             .shared
             .latest
             .lock()
             .unwrap_or_else(|err| err.into_inner());
-        if latest.insert(point_id.into(), value).is_some() {
+        if latest.insert(point_id, (value, source_time)).is_some() {
             self.shared.stats.coalesced.fetch_add(1, Ordering::Relaxed);
         }
         self.shared.stats.published.fetch_add(1, Ordering::Relaxed);
@@ -236,7 +262,7 @@ impl CollectorSource {
     }
 
     /// 取走当前合并缓存（整表换出，锁内不做 IO）。
-    fn drain(&self) -> HashMap<String, PointValue> {
+    fn drain(&self) -> HashMap<String, (PointValue, Option<SystemTime>)> {
         let mut latest = self
             .shared
             .latest
@@ -254,8 +280,12 @@ impl PointValueSource for CollectorSource {
     fn run(&mut self, context: &SourceRuntimeContext, sink: &mut PointUpdateSink) {
         while !context.is_shutdown() {
             thread::sleep(self.forward_interval);
-            for (point_id, value) in self.drain() {
-                if !sink.send(PointValueUpdate::new(point_id, value)) {
+            for (point_id, (value, source_time)) in self.drain() {
+                let mut update = PointValueUpdate::new(point_id, value);
+                if let Some(source_time) = source_time {
+                    update = update.with_source_time(source_time);
+                }
+                if !sink.send(update) {
                     return;
                 }
             }
@@ -276,7 +306,7 @@ mod tests {
             atomic::{AtomicBool, AtomicU64, Ordering},
         },
         thread,
-        time::Duration,
+        time::{Duration, SystemTime},
     };
 
     fn context(shutdown: Arc<AtomicBool>) -> SourceRuntimeContext {
@@ -344,5 +374,30 @@ mod tests {
         let update = PointValueUpdate::degraded("Pressure", PointValue::Double(1.5));
         assert_eq!(update.quality, PointQuality::Bad);
         assert_eq!(update.value, PointValue::Double(1.5));
+    }
+
+    #[test]
+    fn forwards_acquisition_timestamp() {
+        let (source, handle) = CollectorSource::new("Plc");
+        let mut source = source.with_forward_interval(Duration::from_millis(5));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let ctx = context(Arc::clone(&shutdown));
+        let acquired = SystemTime::now() - Duration::from_secs(60);
+        handle.publish_with_time("Pressure", PointValue::Double(1.0), acquired);
+
+        let received = Arc::new(Mutex::new(Vec::<PointValueUpdate>::new()));
+        let sink_received = Arc::clone(&received);
+        let mut sink = PointUpdateSink::new(move |update| {
+            sink_received.lock().unwrap().push(update);
+            true
+        });
+        let worker = thread::spawn(move || source.run(&ctx, &mut sink));
+        thread::sleep(Duration::from_millis(50));
+        shutdown.store(true, Ordering::Relaxed);
+        worker.join().expect("采集数据源线程异常");
+
+        let updates = received.lock().unwrap();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].source_time, Some(acquired));
     }
 }

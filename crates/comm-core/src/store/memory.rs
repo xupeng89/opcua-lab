@@ -191,6 +191,19 @@ impl PointStore {
         value: PointValue,
         quality: PointQuality,
     ) -> Result<PointState, PointError> {
+        self.update_with_quality_at(id, value, quality, None)
+    }
+
+    /// 带采集侧时间戳的更新：`source_time` 为 `Some` 时用它作为 SourceTimestamp（反映值实际
+    /// 被采集的时刻，而非本地接收时刻），为 `None` 时回退本地当前时间。陈旧/缓存样本因此能
+    /// 携带真实采集时间，而不是被盖上接收时间。
+    pub fn update_with_quality_at(
+        &self,
+        id: &str,
+        value: PointValue,
+        quality: PointQuality,
+        source_time: Option<SystemTime>,
+    ) -> Result<PointState, PointError> {
         validate_value(id, &value)?;
 
         let mut points = self
@@ -209,7 +222,7 @@ impl PointStore {
 
         point.value = value;
         point.quality = quality;
-        point.timestamp = SystemTime::now();
+        point.timestamp = source_time.unwrap_or_else(SystemTime::now);
         point.revision += 1;
 
         let state = point.clone();
@@ -303,4 +316,42 @@ fn validate_string_value(id: &str, text: &str) -> Result<(), PointError> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PointQuality, PointStore, PointValue};
+    use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn update_with_source_time_uses_acquisition_timestamp() {
+        let store = PointStore::new(8);
+        store
+            .register("Temperature", PointValue::Double(0.0))
+            .unwrap();
+        // 一小时前采集的陈旧样本：应携带采集时间，而不是被盖上接收时间。
+        let acquired = SystemTime::now() - Duration::from_secs(3600);
+        let state = store
+            .update_with_quality_at(
+                "Temperature",
+                PointValue::Double(25.0),
+                PointQuality::Good,
+                Some(acquired),
+            )
+            .unwrap();
+        assert_eq!(state.timestamp, acquired);
+    }
+
+    #[test]
+    fn update_without_source_time_falls_back_to_receive_time() {
+        let store = PointStore::new(8);
+        store
+            .register("Temperature", PointValue::Double(0.0))
+            .unwrap();
+        let before = SystemTime::now();
+        let state = store
+            .update_with_quality("Temperature", PointValue::Double(25.0), PointQuality::Good)
+            .unwrap();
+        assert!(state.timestamp >= before);
+    }
 }

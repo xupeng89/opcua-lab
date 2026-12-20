@@ -465,7 +465,12 @@ pub fn run_server_with_source(
             }
             // 采集侧读失败时用 Bad 推同一点位：值可能没变，但质量必须体现出来。
             let quality = update.quality;
-            match sink_store.update_with_quality(&update.point_id, update.value, quality) {
+            match sink_store.update_with_quality_at(
+                &update.point_id,
+                update.value,
+                quality,
+                update.source_time,
+            ) {
                 Ok(state) => {
                     let history = sink_history
                         .read()
