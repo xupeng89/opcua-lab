@@ -2575,9 +2575,14 @@ fn write_batch(
                 receive_times_ns,
             } => {
                 for receive_time_ns in receive_times_ns {
+                    // 旧库迁移出的行 receive_time_ns = 0，EventId 回退用 timestamp_ns
+                    // 编码（effective_receive_time_ns）；删除时同样匹配该回退，
+                    // 否则内存已删而 SQLite 残留，重启后事件复活。
                     transaction.execute(
                         "DELETE FROM history_events
-                         WHERE source = ?1 AND receive_time_ns = ?2",
+                         WHERE source = ?1
+                           AND (receive_time_ns = ?2
+                                OR (receive_time_ns = 0 AND timestamp_ns = ?2))",
                         params![source, to_sqlite_ns(*receive_time_ns)],
                     )?;
                 }
@@ -5939,6 +5944,59 @@ mod tests {
         let reactor = store.read_event_page("Reactor", 0, i128::MAX, 0, 0, None);
         assert_eq!(reactor.events.len(), 2);
         assert_eq!(store.events.lock().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn delete_legacy_event_by_event_id_removes_sqlite_row() {
+        let dir = std::env::temp_dir().join(format!(
+            "opcua-history-legacy-delete-{}-{}",
+            std::process::id(),
+            unix_nanos(SystemTime::now())
+        ));
+        fs::create_dir_all(&dir).expect("创建临时目录");
+        let event_time_ns = unix_nanos(SystemTime::now());
+        {
+            // 旧库没有 receive_time_ns 列，迁移后该列为 0，EventId 回退用 Time 编码。
+            let connection =
+                Connection::open(dir.join("history.sqlite3")).expect("创建旧库连接");
+            connection
+                .execute_batch(&format!(
+                    "CREATE TABLE history_events (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        source TEXT NOT NULL,
+                        timestamp_ns INTEGER NOT NULL,
+                        severity INTEGER NOT NULL,
+                        message TEXT NOT NULL
+                    );
+                    INSERT INTO history_events (source, timestamp_ns, severity, message)
+                    VALUES ('Process', {event_time_ns}, 600, 'legacy');"
+                ))
+                .expect("写入旧库事件");
+        }
+        let config = comm_config::HistoryConfig {
+            capacity: 10,
+            sqlite_path: Some("history.sqlite3".into()),
+            ..comm_config::HistoryConfig::default()
+        };
+        let points = || vec![history_point("Temperature", None, None)];
+        {
+            let store = HistoryStore::from_config(&config, points(), &dir).expect("迁移旧库");
+            let page = store.read_event_page("Process", 0, i128::MAX, 0, 0, None);
+            assert_eq!(page.events.len(), 1);
+            assert_eq!(
+                page.events[0].effective_receive_time_ns(),
+                event_time_ns,
+                "旧行 EventId 应回退用 Time 编码"
+            );
+            let removed = store.delete_events("Process", &[event_time_ns]);
+            assert!(removed.contains(&event_time_ns), "内存中应删除该事件");
+        }
+
+        let store = HistoryStore::from_config(&config, points(), &dir).expect("重开 SQLite 历史");
+        let page = store.read_event_page("Process", 0, i128::MAX, 0, 0, None);
+        assert!(page.events.is_empty(), "重启后旧事件不应复活");
+        drop(store);
+        fs::remove_dir_all(dir).ok();
     }
 
     #[test]
