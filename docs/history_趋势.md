@@ -22,13 +22,13 @@
   - `install()`：把 `UA_HistoryDatabase { readRaw, readModified, readEvent, readProcessed, readAtTime, updateData, deleteRawModified, clear, context }` 写入 `UA_ServerConfig`；
   - `read_raw`：在 open62541 服务线程内同步读取内存，填充 `UA_HistoryData`；
   - `read_page`：按 offset 返回一页，并把下一页 offset 编码进 continuation point；
-  - `read_processed`：按 `processingInterval` 分桶，返回 Average/Minimum/Maximum/TimeAverage/Count 聚合值，空桶跳过；支持 AggregateConfiguration 的 `treatUncertainAsBad`、`percentDataBad`、`percentDataGood`（按桶内数据持续时间加权）和 TimeAverage 的 `useSlopedExtrapolation`，每页最多 1000 个桶，超过时通过 continuation point 续读；
-  - `read_at_time`：按请求时间返回样本；`useSimpleBounds=true` 时保持前值，`false` 时在前后同类型数值之间线性插值，末尾之后按 stepped 外推；早于首条样本返回 `BadNoData`；每次最多处理 1000 个时间点，超过时通过 continuation point 续读；
+  - `read_processed`：按 `processingInterval` 分桶，返回 Average/Minimum/Maximum/TimeAverage/Count 聚合值，空桶跳过（非 TimeAverage 直接跳到下一个样本所在桶、TimeAverage 跳到首个可用数值样本所在桶，避免显式大时间范围下逐桶空转），聚合同样按 `retention_secs` 过滤过期样本；支持 AggregateConfiguration 的 `treatUncertainAsBad`、`percentDataBad`、`percentDataGood`（按桶内数据持续时间加权）和 TimeAverage 的 `useSlopedExtrapolation`，每页最多 1000 个桶，超过时通过 continuation point 续读；
+  - `read_at_time`：按请求时间返回样本；`useSimpleBounds=true` 时保持前值，`false` 时在前后同类型数值之间线性插值（插值结果溢出为非有限值时回退保持前值），末尾之后按 stepped 外推；早于首条样本返回 `BadNoData`；每次最多处理 1000 个时间点，超过时通过 continuation point 续读；
   - `read_modified`：把历史样本连同 `UA_ModificationInfo` 返回；普通样本按 INSERT，`updateData` 写入的样本带 REPLACE / UPDATE 类型；修改元信息随样本写入 SQLite，重启后加载回内存；复用 raw 分页；
-  - `read_event`：从事件环形缓冲读取事件源的历史事件，按记录顺序分页；按请求过滤器构造标准字段（EventId/EventType/SourceName/Severity/Time/Message/ReceiveTime；其中 EventType 返回记录时的实际 EventType NodeId，旧库回退 BaseEventType）及自定义 EventType 字段（来自记录的 `extra_fields`，缺失时返回空 Variant），并支持 `whereClause` 的受限子集（无逻辑元素时多个二元比较按 AND 组合，标准 ContentFilter 以元素 0 为根并支持 ElementOperand 前向引用 + AND/OR/NOT；Severity 支持 =/>=/>/<=/<，SourceName/Message 与自定义字符串字段支持 = 和 Like，自定义 Int32/Int64/Double 字段支持数值比较、数值 Between 与多值 InList，布尔字段与 Int32/Double 数组字段支持 = 和 InList，布尔/数组非等值可用 `NOT(Equals(...))`；整数与整数按完整精度比较，仅混入 Float/Double 时提升为 f64；whereClause 限制元素数 64、深度 32、展开节点数 1024，超限返回 BadFilterNotAllowed），复用 continuation point；字段语义与 live 事件对齐：SourceName 返回事件源对象的 display name（而非配置 source ID），Time 为触发点位的源时间戳，ReceiveTime 为服务端记录时间；SourceName 等值过滤按 display name 匹配；
+  - `read_event`：从事件环形缓冲读取事件源的历史事件，按 (Time, ReceiveTime) 升序分页（事件按时间有序插入，乱序补录不影响读取顺序）；按请求过滤器构造标准字段（EventId/EventType/SourceName/Severity/Time/Message/ReceiveTime；其中 EventType 返回记录时的实际 EventType NodeId，旧库回退 BaseEventType）及自定义 EventType 字段（来自记录的 `extra_fields`，缺失时返回空 Variant），并支持 `whereClause` 的受限子集（无逻辑元素时多个二元比较按 AND 组合，标准 ContentFilter 以元素 0 为根并支持 ElementOperand 前向引用 + AND/OR/NOT；Severity 支持 =/>=/>/<=/<，SourceName/Message 与自定义字符串字段支持 = 和 Like，自定义 Int32/Int64/Double 字段支持数值比较、数值 Between 与多值 InList，布尔字段与 Int32/Double 数组字段支持 = 和 InList，布尔/数组非等值可用 `NOT(Equals(...))`；整数与整数按完整精度比较，仅混入 Float/Double 时提升为 f64；whereClause 限制元素数 64、深度 32、展开节点数 1024，超限返回 BadFilterNotAllowed），复用 continuation point；字段语义与 live 事件对齐：SourceName 返回事件源对象的 display name（而非配置 source ID），Time 为触发点位的源时间戳，ReceiveTime 为服务端记录时间；SourceName 等值过滤按 display name 匹配；
   - `record_event_with_fields`：事件监控线程在 `create_event_with_fields` 成功后写一条事件记录，同时记录 source_name（对象 display name）、time_ns（点位源时间戳）、receive_time_ns（记录时刻）与类型化自定义字段 `extra_fields`（标准事件为空表）；事件历史容量与样本容量一致；配置 SQLite 时通过同一写队列批量落盘（`extra_fields_json` 列），启动时恢复最近事件；旧库缺列时 source_name 回退 source ID、receive_time_ns 回退 time_ns、extra_fields_json 缺省 `{}`；
-  - `delete_event`：按 EventId（ReceiveTime 即服务端记录时间的 16 字节大端编码）删除事件源的事件，每个 ID 单独返回 Good / BadEventIdUnknown，空列表返回 BadNothingToDo；删除按 receive_time_ns 匹配并通过写队列同步到 SQLite，重启后不恢复；权限复用 HistoryUpdate 的 write_roles 校验；
-  - `update_data` / `delete_raw_modified`：解析 `UA_UpdateDataDetails` / `UA_DeleteRawModifiedDetails`，在内存环形缓冲中插入、替换、更新或删除样本，并维护修改信息；变更通过 `HistoryCommand` 投递给 SQLite 后台线程，Replace/Update 先删同时间戳旧行再插入，同时写入 `update_type` / `modification_time_ns` / `user_name`；
+  - `delete_event`：按 EventId（ReceiveTime 即服务端记录时间的 16 字节大端编码）删除事件源的事件，每个 ID 单独返回 Good / BadEventIdUnknown，空列表返回 BadNothingToDo；删除按 receive_time_ns 匹配（旧库迁移行 receive_time_ns=0 时回退按 timestamp_ns 匹配，与 EventId 的回退编码一致，避免内存删除成功但 SQLite 删不中导致重启复活）并通过写队列同步到 SQLite，重启后不恢复；权限复用 HistoryUpdate 的 write_roles 校验；
+  - `update_data` / `delete_raw_modified`：解析 `UA_UpdateDataDetails` / `UA_DeleteRawModifiedDetails`，在内存环形缓冲中插入、替换、更新或删除样本，并维护修改信息；`update_data` 样本按点位配置 `data_type` 校验（不符返回 `BadTypeMismatch`），含 NUL 的字符串与非有限 Double 在解析阶段拒绝，早于 `retention_secs` 保留期的时间戳返回 `BadInvalidArgument`；`delete_raw_modified` 对已启用但尚无样本的点位视为成功空操作（不再误报 `BadNodeIdUnknown`）；变更通过 `HistoryCommand` 投递给 SQLite 后台线程，Replace/Update 先删同时间戳旧行再插入，同时写入 `update_type` / `modification_time_ns` / `user_name`；
   - `at_time_sample` / `aggregate_page`：在锁内完成按时点查找、插值和分桶计算，`offset`/`max` 控制分页。
 - `crates/comm-opcua/src/data_source.rs`
   - 外部写入成功后记录一条历史；
@@ -55,11 +55,11 @@
 ## 线程与锁
 
 - HistoryRead 回调运行在 open62541 服务线程，只做 `Mutex<HashMap>` 的短查询和值拷贝，不跨 await、不访问网络。
-- 写路径在数据源线程/外部写入回调中加锁追加，单次操作是 `VecDeque` 的 `pop_front` + `push_back`；SQLite 写入只投递到有界队列，不阻塞回调。
+- 写路径在数据源线程/外部写入回调中加锁追加：样本与事件均按时间戳有序插入（`partition_point` 定位，`HistoryUpdate` 补录与事件乱序到达都不会阻塞后续实时记录），容量淘汰移除最旧时间戳；SQLite 写入只投递到有界队列，不阻塞回调。
 - 读路径在锁内完成过滤和克隆，单次上限 1000 条；比写路径重，但 spike 阶段先保证语义正确。
 - SQLite 后台线程每批最多 64 条变更事务写入，每 128 条清理一次超出容量/保留时长的行；队列满时丢弃最旧变更，保留最新趋势，并累计计数/定期告警。
 - `history_samples` 保存 `point_id`、`timestamp_ns`、`value_json`、`quality`、`update_type`、`modification_time_ns`、`user_name`；`user_name` 取自 HistoryUpdate 的登录会话，匿名会话为空；旧库启动时通过 `PRAGMA table_info` 检查并按列名 `ALTER TABLE` 补列，已有 raw 样本按 INSERT 解释，不需要手工迁移。
-- `history_events` 保存 `source`、`source_name`、`timestamp_ns`、`receive_time_ns`、`severity`、`message`；事件容量按 `source` 分区各保留 `[history].capacity` 条（内存与 SQLite 裁剪均按 `PARTITION BY source`），`retention_secs` 同时作用于事件和样本。
+- `history_events` 保存 `source`、`source_name`、`timestamp_ns`、`receive_time_ns`、`severity`、`message`；事件容量按 `source` 分区各保留 `[history].capacity` 条（内存与 SQLite 裁剪均按 `PARTITION BY source`，并按 `timestamp_ns DESC, receive_time_ns DESC, id DESC` 保留最新时间窗口，与内存有序插入对齐），`retention_secs` 同时作用于事件和样本。
 - 停服时 open62541 调用 `UA_HistoryDatabase.clear`，通过 `Arc::from_raw` 释放回调上下文强引用；`ServerRuntime` 同时持有 `Arc`，避免回调期间悬空。
 - 服务端注册一个 20 ms 的空心跳回调，把 `UA_Server_run_iterate(waitInternal = true)` 的等待上限压到 20 ms，避免 open62541 内部最长 10 s 的等待拖慢 SIGTERM 停机和配置重载；空闲时仍由回调驱动，不忙等。
 - 测试启动服务端时通过 `pre_exec` 清空继承的信号掩码；否则测试进程被阻塞的 SIGTERM 会让优雅停机退化到 10 s 后强杀。
@@ -114,7 +114,7 @@ capacity = 1024
 - `capacity` 缺省 1024，校验范围 `1..=1_000_000`；样本按点位、事件按事件源分别计数，总内存上限约为 `capacity × 点位数`（样本）与 `capacity × 事件源数`（事件）。
 - `retention_secs` 省略表示不按时间淘汰；设置后不能为 0。
 - `sample_interval_ms` 是全局最小采样间隔；省略表示记录每次更新，设置后不能为 0。点位可用同名 `sample_interval_ms` 覆盖全局值。
-- 点位 `deadband` 是绝对死区，仅数值型标量生效；与上一条已记录样本比较，小于死区且质量未变化时跳过，质量变化始终记录。
+- 点位 `deadband` 是绝对死区，仅数值型标量生效；与上一条已记录样本比较，小于死区且质量未变化时跳过，质量变化始终记录。Int64 对按整数（i128）精确求差，避免超过 2^53 的相邻变化转 f64 后相等被误判为死区内而丢弃。
 - `sqlite_path` 省略时只使用内存；相对路径按 `points.toml` 所在目录解析。
 - 点位可通过 `history = false` 单独关闭历史，缺省 `true`。
 - `points.toml` 热重载会创建新的 `HistoryStore`，并把旧存储中仍启用点位的内存样本、修改元信息和事件合并过去；同一 SQLite 路径从库恢复。SQLite 路径变更时，合并进的内存窗口会经新存储写队列同步落盘到新库（样本统一 Upsert，避免容量收缩等场景重复行），切换后重启不丢历史；旧存储写队列在 Drop 时先排空落盘到旧库再 join，紧接写入之后切换也不丢写入。局限：只迁移旧内存窗口（capacity 内），旧库中已被淘汰出内存的历史不迁移到新库。
