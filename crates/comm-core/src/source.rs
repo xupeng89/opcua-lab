@@ -293,10 +293,66 @@ impl PointValueSource for CollectorSource {
     }
 }
 
+/// 复合数据源：把多个独立数据源并行跑起来，汇聚到同一个生命周期 sink。
+///
+/// 适用「不同采集端各喂不同点位」的场景（如 Modbus PLC + OPC UA 客户端 + 模拟器同时
+/// 向一个 Server 供值）。每个子源在独立线程运行，经 mpsc 通道把更新汇聚到单一 sink，
+/// 由生命周期按到达顺序写入共享 `PointStore`。子源之间互不阻塞；任一子源退出（停止或
+/// sink 拒绝）不影响其它子源，全部退出后本复合源返回。
+///
+/// 注意：这是「并行供值」，不做同一点位的多源冗余仲裁/质量合成——同一点位被多个子源
+/// 写入时按到达顺序覆盖，冗余切换策略需另行设计。
+pub struct MultiSource {
+    name: String,
+    children: Vec<Box<dyn PointValueSource>>,
+}
+
+impl MultiSource {
+    pub fn new(name: impl Into<String>, children: Vec<Box<dyn PointValueSource>>) -> Self {
+        Self {
+            name: name.into(),
+            children,
+        }
+    }
+}
+
+impl PointValueSource for MultiSource {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn run(&mut self, context: &SourceRuntimeContext, sink: &mut PointUpdateSink) {
+        if self.children.is_empty() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<PointValueUpdate>();
+        std::thread::scope(|scope| {
+            for mut child in self.children.drain(..) {
+                let tx = tx.clone();
+                scope.spawn(move || {
+                    let mut child_sink = PointUpdateSink::new(move |update| {
+                        // 汇聚通道关闭（生命周期停止）时返回 false，让子源退出。
+                        tx.send(update).is_ok()
+                    });
+                    child.run(context, &mut child_sink);
+                });
+            }
+            // 子源各持一份 tx；drop 原始 tx 后，rx 在全部子源结束时断开。
+            drop(tx);
+            for update in rx {
+                if !sink.send(update) {
+                    break;
+                }
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        CollectorSource, PointUpdateSink, PointValueSource, PointValueUpdate, SourceRuntimeContext,
+        CollectorSource, MultiSource, PointUpdateSink, PointValueSource, PointValueUpdate,
+        SourceRuntimeContext,
     };
     use crate::{PointQuality, PointStore, PointValue};
     use comm_config::PointsConfig;
@@ -399,5 +455,60 @@ mod tests {
         let updates = received.lock().unwrap();
         assert_eq!(updates.len(), 1);
         assert_eq!(updates[0].source_time, Some(acquired));
+    }
+
+    #[test]
+    fn multi_source_aggregates_parallel_children() {
+        let (src_a, handle_a) = CollectorSource::new("PlcA");
+        let (src_b, handle_b) = CollectorSource::new("PlcB");
+        let mut multi = MultiSource::new(
+            "Multi",
+            vec![
+                Box::new(src_a.with_forward_interval(Duration::from_millis(5))),
+                Box::new(src_b.with_forward_interval(Duration::from_millis(5))),
+            ],
+        );
+        handle_a.publish("Temperature", PointValue::Double(25.0));
+        handle_b.publish("Pressure", PointValue::Double(1.5));
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let ctx = context(Arc::clone(&shutdown));
+        let received = Arc::new(Mutex::new(Vec::<PointValueUpdate>::new()));
+        let sink_received = Arc::clone(&received);
+        let mut sink = PointUpdateSink::new(move |update| {
+            sink_received.lock().unwrap().push(update);
+            true
+        });
+        let worker = thread::spawn(move || multi.run(&ctx, &mut sink));
+        thread::sleep(Duration::from_millis(80));
+        shutdown.store(true, Ordering::Relaxed);
+        worker.join().expect("复合数据源线程异常");
+
+        let updates = received.lock().unwrap();
+        let ids: std::collections::HashSet<&str> =
+            updates.iter().map(|u| u.point_id.as_str()).collect();
+        assert!(ids.contains("Temperature"), "子源 A 的点位应汇聚");
+        assert!(ids.contains("Pressure"), "子源 B 的点位应汇聚");
+    }
+
+    #[test]
+    fn multi_source_exits_when_sink_rejects() {
+        let (src, handle) = CollectorSource::new("Plc");
+        let mut multi = MultiSource::new(
+            "Multi",
+            vec![Box::new(
+                src.with_forward_interval(Duration::from_millis(5)),
+            )],
+        );
+        handle.publish("Temperature", PointValue::Double(1.0));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let ctx = context(Arc::clone(&shutdown));
+        // sink 拒绝时置停止标志（与生命周期一致），子源据此退出，复合源不挂起。
+        let sink_shutdown = Arc::clone(&shutdown);
+        let mut sink = PointUpdateSink::new(move |_| {
+            sink_shutdown.store(true, Ordering::Relaxed);
+            false
+        });
+        multi.run(&ctx, &mut sink);
     }
 }

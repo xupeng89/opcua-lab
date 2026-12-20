@@ -27,8 +27,8 @@ pub use point::{
 pub mod source;
 pub mod write_back;
 pub use source::{
-    CollectorHandle, CollectorSource, CollectorStats, PointUpdateSink, PointValueSource,
-    PointValueUpdate, SourceRuntimeContext,
+    CollectorHandle, CollectorSource, CollectorStats, MultiSource, PointUpdateSink,
+    PointValueSource, PointValueUpdate, SourceRuntimeContext,
 };
 pub use store::PointStore;
 pub use write_back::{PointWriteRequest, WriteBackQueue};
