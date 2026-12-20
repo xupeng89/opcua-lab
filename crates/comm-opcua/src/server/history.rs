@@ -2644,7 +2644,10 @@ fn prune(
          WHERE id NOT IN (
              SELECT id FROM (
                  SELECT id,
-                        ROW_NUMBER() OVER (PARTITION BY point_id ORDER BY id DESC) AS rn
+                        ROW_NUMBER() OVER (
+                            PARTITION BY point_id
+                            ORDER BY timestamp_ns DESC, id DESC
+                        ) AS rn
                  FROM history_samples
              ) WHERE rn <= ?1
          )",
@@ -5653,6 +5656,79 @@ mod tests {
         assert_eq!(samples.len(), 2);
         assert_eq!(samples[0].value, PointValue::Double(1.0));
         assert_eq!(samples[1].value, PointValue::Double(2.0));
+
+        drop(store);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn sqlite_capacity_prune_keeps_latest_timestamps_after_backfill() {
+        let dir = std::env::temp_dir().join(format!(
+            "opcua-history-backfill-{}-{}",
+            std::process::id(),
+            unix_nanos(SystemTime::now())
+        ));
+        fs::create_dir_all(&dir).expect("创建临时目录");
+        let config = comm_config::HistoryConfig {
+            capacity: 3,
+            sqlite_path: Some("history.sqlite3".into()),
+            ..comm_config::HistoryConfig::default()
+        };
+        let now = SystemTime::now();
+        let expected;
+        {
+            let store = HistoryStore::from_config(
+                &config,
+                vec![history_point("Temperature", None, None)],
+                &dir,
+            )
+            .expect("创建 SQLite 历史");
+            for (offset_ms, value) in [(0, 1.0), (1_000, 2.0), (2_000, 3.0)] {
+                store.record(
+                    "Temperature",
+                    &state(value, now + Duration::from_millis(offset_ms)),
+                );
+            }
+            for (offset_ms, value) in [(-1_000, 0.0), (1_500, 4.0)] {
+                assert_eq!(
+                    store.apply_update(
+                        "Temperature",
+                        unix_nanos(now) + i128::from(offset_ms) * 1_000_000,
+                        PointValue::Double(value),
+                        PointQuality::Good,
+                        HistoryUpdateType::Insert,
+                        "operator",
+                    ),
+                    open62541_sys::UA_STATUSCODE_GOOD
+                );
+            }
+            expected = store
+                .read("Temperature", 0, i128::MAX, 0)
+                .into_iter()
+                .map(|sample| sample.value)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                expected,
+                vec![
+                    PointValue::Double(2.0),
+                    PointValue::Double(4.0),
+                    PointValue::Double(3.0),
+                ]
+            );
+        }
+
+        let store = HistoryStore::from_config(
+            &config,
+            vec![history_point("Temperature", None, None)],
+            &dir,
+        )
+        .expect("重新打开 SQLite 历史");
+        let restored = store
+            .read("Temperature", 0, i128::MAX, 0)
+            .into_iter()
+            .map(|sample| sample.value)
+            .collect::<Vec<_>>();
+        assert_eq!(restored, expected, "重启后应按时间戳保留同一窗口");
 
         drop(store);
         fs::remove_dir_all(dir).ok();
