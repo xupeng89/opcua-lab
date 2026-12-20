@@ -31,6 +31,9 @@ pub async fn run_client(connections: &OpcuaConnections, points: &PointsConfig) -
     let security = SecuritySettings::from_config(opcua)?;
     let policy = RetryPolicy::default();
     let mut connection = ConnectionStateMachine::new();
+    // 跨重连的点位映射缓存（point.id → 上一会话解析的 NodeId）；重连时校验复用，避免重复发现。
+    let mut node_cache: std::collections::HashMap<String, ua::NodeId> =
+        std::collections::HashMap::new();
 
     loop {
         connection.begin_connect();
@@ -68,6 +71,7 @@ pub async fn run_client(connections: &OpcuaConnections, points: &PointsConfig) -
             subscription_options,
             settings,
             &security,
+            &mut node_cache,
         )
         .await;
 
@@ -124,13 +128,14 @@ async fn run_connected_session(
     options: SubscriptionOptions,
     settings: ReliabilitySettings,
     security: &SecuritySettings,
+    cache: &mut std::collections::HashMap<String, ua::NodeId>,
 ) -> Result<SessionOutcome> {
     let mut security_watcher = SecurityFileWatcher::new(security);
     let local = LocalSet::new();
 
     local
         .run_until(async {
-            let init = initialize_session(client, opcua, points).await?;
+            let init = initialize_session(client, opcua, points, cache).await?;
             let SessionInit {
                 mapper,
                 mapping,
@@ -229,17 +234,94 @@ enum InitOutcome {
     MissingPoint(String),
 }
 
+/// 把 NodeId 重映射到新的命名空间索引（保留标识符）。重连后 NamespaceArray 下标可能变化，
+/// 缓存的 NodeId 需按 URI 对应的新索引重建后才能复用。
+fn remap_namespace(node_id: &ua::NodeId, new_index: u16) -> Option<ua::NodeId> {
+    if node_id.namespace_index() == new_index {
+        return Some(node_id.clone());
+    }
+    if let Some((_, numeric)) = node_id.as_numeric() {
+        Some(ua::NodeId::numeric(new_index, numeric))
+    } else if let Some((_, text)) = node_id.as_string() {
+        Some(ua::NodeId::string(new_index, text.as_str()?))
+    } else if let Some((_, guid)) = node_id.as_guid() {
+        Some(ua::NodeId::guid(new_index, guid.clone()))
+    } else if let Some((_, bytes)) = node_id.as_byte_string() {
+        Some(ua::NodeId::byte_string(new_index, bytes.as_bytes()?))
+    } else {
+        None
+    }
+}
+
+/// 缓存快路径：复用上一会话解析的点位 NodeId。按新命名空间索引重映射后，一次批量读
+/// `UserAccessLevel` 校验节点仍存在且当前用户可读；通过的直接复用，未通过的交回主路径重解析。
+/// 相比重新 TranslateBrowsePaths（1 次请求 + 逐点读访问级别），这里只需 1 次批量读。
+async fn verify_cached_nodes(
+    client: &AsyncClient,
+    scope: &crate::client::NamespaceScope,
+    opcua: &OpcuaConfig,
+    points: &PointsConfig,
+    cache: &std::collections::HashMap<String, ua::NodeId>,
+) -> std::collections::HashMap<String, ua::NodeId> {
+    let mut candidates: Vec<(String, ua::NodeId)> = Vec::new();
+    for point in &points.points {
+        let Some(cached) = cache.get(&point.id) else {
+            continue;
+        };
+        let point_uri = point
+            .namespace
+            .as_deref()
+            .unwrap_or_else(|| opcua.primary_namespace());
+        let Some(binding) = scope.bindings().iter().find(|b| b.uri == point_uri) else {
+            continue;
+        };
+        let Some(remapped) = remap_namespace(cached, binding.index) else {
+            continue;
+        };
+        candidates.push((point.id.clone(), remapped));
+    }
+
+    let mut verified = std::collections::HashMap::new();
+    if candidates.is_empty() {
+        return verified;
+    }
+
+    let attributes: Vec<(ua::NodeId, ua::AttributeId)> = candidates
+        .iter()
+        .map(|(_, node)| (node.clone(), ua::AttributeId::USERACCESSLEVEL))
+        .collect();
+    let Ok(data_values) = client.read_many_attributes(&attributes).await else {
+        return verified;
+    };
+    for ((point_id, node), data_value) in candidates.into_iter().zip(data_values) {
+        // 节点级错误（如 BadNodeIdUnknown）说明缓存失效，交回重解析。
+        if data_value.status().is_some_and(|status| !status.is_good()) {
+            continue;
+        }
+        let readable = data_value
+            .value()
+            .and_then(|variant| variant.to_scalar::<ua::Byte>())
+            .is_some_and(|level| level.value() & 0x01 != 0);
+        if readable {
+            verified.insert(point_id, node);
+        }
+    }
+    verified
+}
+
 /// 主路径：用 `TranslateBrowsePathsToNodeIds` 按配置父链的 BrowseName 直接解析点位 NodeId。
 ///
 /// 相比全量递归浏览（对地址空间每个节点读 DataType/AccessLevel/元数据），这里只针对配置点位
 /// 构造 BrowsePath 并一次性批量解析，大地址空间下显著减少请求与往返。返回 `point.id → NodeId`；
 /// 无法解析（父链缺失、状态码非 Good、命名空间不符或当前用户不可读）的点位不入表，由调用方
-/// 回退全量浏览。服务整体失败时返回 `Err`，调用方按空表处理即回退。
+/// 回退全量浏览。服务整体失败时返回 `Err`，调用方按空表处理即回退。`skip` 中的点位（已由缓存
+/// 快路径命中）不再重复解析。
 async fn resolve_points_via_translate(
     client: &AsyncClient,
     scope: &crate::client::NamespaceScope,
     opcua: &OpcuaConfig,
     points: &PointsConfig,
+    skip: &std::collections::HashSet<String>,
 ) -> Result<std::collections::HashMap<String, ua::NodeId>> {
     use comm_config::{ObjectConfig, PointConfig};
     use open62541::DataType as _;
@@ -255,6 +337,9 @@ async fn resolve_points_via_translate(
     let mut path_points: Vec<(&PointConfig, u16)> = Vec::new();
 
     for point in &points.points {
+        if skip.contains(&point.id) {
+            continue;
+        }
         let point_uri = point
             .namespace
             .as_deref()
@@ -354,17 +439,24 @@ async fn initialize_session(
     client: &AsyncClient,
     opcua: &OpcuaConfig,
     points: &PointsConfig,
+    cache: &mut std::collections::HashMap<String, ua::NodeId>,
 ) -> Result<InitOutcome> {
     // 每次建连/重连都重新解析索引，绝不沿用上一会话的 NamespaceArray 下标。
     let indices = crate::client::resolve_namespaces(client, &opcua.namespace_uris).await?;
     let scope = crate::client::NamespaceScope::from_config(opcua, &indices)?;
 
-    // 主路径：TranslateBrowsePaths 按配置层级直接解析点位 NodeId；仅当有点位未解析时才回退
-    // 全量递归浏览（服务不支持/路径缺失/不可读等）。全部命中时跳过全量浏览，省去对地址空间
-    // 每个节点的属性读取。服务整体失败按空表处理，等价于回退全量浏览。
-    let mut translated = resolve_points_via_translate(client, &scope, opcua, points)
-        .await
-        .unwrap_or_default();
+    // 缓存快路径：重连时复用上一会话的 NodeId（按新 ns 索引重映射 + 一次批量校验仍有效可读）。
+    let mut translated = verify_cached_nodes(client, &scope, opcua, points, cache).await;
+    // 缓存未命中的点位走 TranslateBrowsePaths 主路径；仅当仍有点位未解析时才回退全量递归浏览
+    // （服务不支持/路径缺失/不可读等）。全部命中时跳过全量浏览，省去对地址空间每个节点的属性读取。
+    let skip: std::collections::HashSet<String> = translated.keys().cloned().collect();
+    if skip.len() < points.points.len() {
+        translated.extend(
+            resolve_points_via_translate(client, &scope, opcua, points, &skip)
+                .await
+                .unwrap_or_default(),
+        );
+    }
     let discovered_nodes = if points
         .points
         .iter()
@@ -419,6 +511,8 @@ async fn initialize_session(
             return Ok(InitOutcome::MissingPoint(point.id.clone()));
         };
 
+        // 无论经缓存/TranslateBrowsePaths/全量浏览哪条路径解析，都写入缓存供下次重连复用。
+        cache.insert(point.id.clone(), node_id.clone());
         mapping.insert(mapper.mapping(&point.id, &node_id)?)?;
         node_ids.push(node_id);
     }
@@ -430,4 +524,31 @@ async fn initialize_session(
         mapping,
         node_ids,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::remap_namespace;
+    use open62541::ua;
+
+    #[test]
+    fn remap_namespace_preserves_identifier_across_index_change() {
+        // 数值标识符：索引变化时重建，标识符不变。
+        let numeric = ua::NodeId::numeric(1, 42);
+        let remapped = remap_namespace(&numeric, 2).unwrap();
+        assert_eq!(remapped.namespace_index(), 2);
+        assert_eq!(remapped.to_string(), "ns=2;i=42");
+
+        // 字符串标识符同理。
+        let text = ua::NodeId::string(1, "Temperature");
+        let remapped = remap_namespace(&text, 3).unwrap();
+        assert_eq!(remapped.to_string(), "ns=3;s=Temperature");
+    }
+
+    #[test]
+    fn remap_namespace_same_index_returns_unchanged() {
+        let numeric = ua::NodeId::numeric(2, 42);
+        let remapped = remap_namespace(&numeric, 2).unwrap();
+        assert_eq!(remapped.to_string(), numeric.to_string());
+    }
 }
