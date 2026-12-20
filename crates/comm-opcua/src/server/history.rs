@@ -1422,12 +1422,14 @@ impl HistoryStore {
         if !self.point_enabled(point_id) {
             return open62541_sys::UA_STATUSCODE_BADNODEIDUNKNOWN;
         }
-        let mut points = self.points.lock().unwrap_or_else(|err| err.into_inner());
-        let Some(samples) = points.get_mut(point_id) else {
-            return open62541_sys::UA_STATUSCODE_BADNODEIDUNKNOWN;
-        };
-        samples.retain(|sample| sample.timestamp_ns < start_ns || sample.timestamp_ns > end_ns);
-        drop(points);
+        {
+            let mut points = self.points.lock().unwrap_or_else(|err| err.into_inner());
+            if let Some(samples) = points.get_mut(point_id) {
+                samples.retain(|sample| {
+                    sample.timestamp_ns < start_ns || sample.timestamp_ns > end_ns
+                });
+            }
+        }
 
         let mut modifications = self
             .modifications
@@ -1453,11 +1455,6 @@ impl HistoryStore {
         if !self.point_enabled(point_id) {
             return open62541_sys::UA_STATUSCODE_BADNODEIDUNKNOWN;
         }
-        let points = self.points.lock().unwrap_or_else(|err| err.into_inner());
-        if !points.contains_key(point_id) {
-            return open62541_sys::UA_STATUSCODE_BADNODEIDUNKNOWN;
-        }
-        drop(points);
 
         let mut modifications = self
             .modifications
@@ -5178,6 +5175,33 @@ mod tests {
         assert!(
             drifted.samples.is_empty(),
             "未带锚点时第二页会按当前首样本重新对齐，示例应落在空桶"
+        );
+    }
+
+    #[test]
+    fn delete_on_enabled_point_without_samples_succeeds() {
+        let config = comm_config::HistoryConfig::default();
+        let store = HistoryStore::from_config(
+            &config,
+            vec![history_point("Temperature", None, None)],
+            Path::new("."),
+        )
+        .expect("创建历史");
+        assert_eq!(
+            store.delete_range("Temperature", 0, i128::MAX),
+            open62541_sys::UA_STATUSCODE_GOOD
+        );
+        assert_eq!(
+            store.delete_modified_range("Temperature", 0, i128::MAX),
+            open62541_sys::UA_STATUSCODE_GOOD
+        );
+        assert_eq!(
+            store.delete_range("Missing", 0, i128::MAX),
+            open62541_sys::UA_STATUSCODE_BADNODEIDUNKNOWN
+        );
+        assert_eq!(
+            store.delete_modified_range("Missing", 0, i128::MAX),
+            open62541_sys::UA_STATUSCODE_BADNODEIDUNKNOWN
         );
     }
 
