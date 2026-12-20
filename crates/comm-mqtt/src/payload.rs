@@ -189,15 +189,27 @@ fn as_bool(raw: &Value) -> Result<bool> {
 
 fn as_i64(raw: &Value) -> Result<i64> {
     match raw {
-        Value::Number(number) => number
-            .as_i64()
-            .or_else(|| {
-                number
-                    .as_f64()
-                    .filter(|v| v.fract() == 0.0)
-                    .map(|v| v as i64)
-            })
-            .with_context(|| format!("不是整数: {number}")),
+        Value::Number(number) => {
+            if let Some(value) = number.as_i64() {
+                return Ok(value);
+            }
+            let value = number
+                .as_f64()
+                .with_context(|| format!("不是整数: {number}"))?;
+            // 整数值浮点（如 42.0）可接受，但超出 i64 范围一律拒绝，避免 `as i64`
+            // 静默饱和成 i64::MAX/MIN（如 1e20），与字符串路径 parse::<i64>() 的
+            // 严格语义一致。注：浮点字面量在 serde_json 解析阶段即按 f64 舍入，
+            // 超过 2^53 的十进制整数精度损失发生在解析期，需整数字面量或字符串传入。
+            anyhow::ensure!(
+                value.is_finite() && value.fract() == 0.0,
+                "不是整数: {number}"
+            );
+            anyhow::ensure!(
+                value >= i64::MIN as f64 && value < 9223372036854775808.0,
+                "超出 Int64 范围: {number}"
+            );
+            Ok(value as i64)
+        }
         Value::String(text) => text
             .trim()
             .parse::<i64>()
@@ -396,6 +408,42 @@ mod tests {
                 "非法结构下行应被拒绝: {invalid}"
             );
         }
+    }
+
+    #[test]
+    fn int64_float_fallback_rejects_out_of_range_saturation() {
+        let current = PointValue::Int64(0);
+        // 超出 Int64 范围的整数值浮点必须拒绝，不能 `as i64` 静默饱和成 i64::MAX/MIN。
+        assert!(decode_value("1e20", &current).is_err());
+        assert!(decode_value("9223372036854775808.0", &current).is_err()); // 2^63
+        assert!(decode_value("-1e20", &current).is_err());
+        // 带小数部分的浮点仍拒绝。
+        assert!(decode_value("3.7", &current).is_err());
+        // 可精确表示的整数值浮点与整数仍正常接受。
+        assert_eq!(
+            decode_value("42.0", &current).unwrap(),
+            PointValue::Int64(42)
+        );
+        assert_eq!(
+            decode_value("9007199254740992.0", &current).unwrap(), // 2^53 可精确表示
+            PointValue::Int64(9007199254740992)
+        );
+        assert_eq!(
+            decode_value("-9223372036854775808", &current).unwrap(), // i64::MIN
+            PointValue::Int64(i64::MIN)
+        );
+        assert_eq!(
+            decode_value("9007199254740993", &current).unwrap(), // 整数字面量按 i64 精确解析
+            PointValue::Int64(9007199254740993)
+        );
+        // 结构内 Int64 字段走同一 as_i64，同样拒绝饱和。
+        let structure = PointValue::Structure(comm_core::StructureValue {
+            fields: vec![comm_core::StructureField {
+                name: "Count".into(),
+                value: comm_core::StructureFieldValue::Int64(0),
+            }],
+        });
+        assert!(decode_value(r#"{"Count":1e20}"#, &structure).is_err());
     }
 
     #[test]
