@@ -69,6 +69,7 @@ const HISTORY_BATCH_SIZE: usize = 64;
 #[derive(Debug, Clone)]
 pub(crate) struct HistoryPointConfig {
     pub(crate) id: String,
+    pub(crate) data_type: comm_config::PointDataType,
     pub(crate) sample_interval_ms: Option<u64>,
     pub(crate) deadband: Option<f64>,
 }
@@ -866,6 +867,23 @@ fn compare_numbers(actual: EventNumber, operator: EventFilterOp, expected: Event
     )
 }
 
+fn point_value_matches_data_type(
+    value: &PointValue,
+    data_type: comm_config::PointDataType,
+) -> bool {
+    use comm_config::PointDataType as T;
+    matches!(
+        (data_type, value),
+        (T::Boolean, PointValue::Boolean(_))
+            | (T::Int32 | T::Enum, PointValue::Int32(_))
+            | (T::Int64, PointValue::Int64(_))
+            | (T::Double, PointValue::Double(_))
+            | (T::String, PointValue::String(_))
+            | (T::DoubleArray, PointValue::DoubleArray(_))
+            | (T::Int32Array, PointValue::Int32Array(_))
+    )
+}
+
 /// 所有 Server 实例共享的历史缓冲。键是点位配置里的 `point.id`，与 NodeId 字符串一致。
 #[derive(Debug)]
 pub(crate) struct HistoryStore {
@@ -876,6 +894,7 @@ pub(crate) struct HistoryStore {
     point_sample_intervals: HashMap<String, i128>,
     point_deadbands: HashMap<String, f64>,
     enabled_points: Option<HashSet<String>>,
+    point_data_types: Option<HashMap<String, comm_config::PointDataType>>,
     points: Mutex<HashMap<String, VecDeque<HistorySample>>>,
     modifications: Mutex<HashMap<(String, i128), HistoryModification>>,
     /// 事件按时间有序存放；容量按事件源（source）独立计数，单源风暴不会挤掉其他源。
@@ -926,6 +945,7 @@ impl HistoryStore {
             point_sample_intervals: HashMap::new(),
             point_deadbands: HashMap::new(),
             enabled_points: None,
+            point_data_types: None,
             points: Mutex::new(HashMap::new()),
             modifications: Mutex::new(HashMap::new()),
             events: Mutex::new(VecDeque::new()),
@@ -970,6 +990,12 @@ impl HistoryStore {
                 .map(|point| point.id.clone())
                 .collect::<HashSet<_>>(),
         );
+        let point_data_types = Some(
+            point_configs
+                .iter()
+                .map(|point| (point.id.clone(), point.data_type))
+                .collect::<HashMap<_, _>>(),
+        );
         let mut points = HashMap::new();
         let mut modifications = HashMap::new();
         let mut events = VecDeque::new();
@@ -1011,6 +1037,7 @@ impl HistoryStore {
             point_sample_intervals,
             point_deadbands,
             enabled_points,
+            point_data_types,
             points: Mutex::new(points),
             modifications: Mutex::new(modifications),
             events: Mutex::new(events),
@@ -1267,6 +1294,14 @@ impl HistoryStore {
     ) -> open62541_sys::UA_StatusCode {
         if !self.point_enabled(point_id) {
             return open62541_sys::UA_STATUSCODE_BADNODEIDUNKNOWN;
+        }
+        if let Some(data_type) = self
+            .point_data_types
+            .as_ref()
+            .and_then(|types| types.get(point_id).copied())
+            && !point_value_matches_data_type(&value, data_type)
+        {
+            return open62541_sys::UA_STATUSCODE_BADTYPEMISMATCH;
         }
         let cutoff_ns = self
             .retention_ns
@@ -5044,6 +5079,42 @@ mod tests {
     }
 
     #[test]
+    fn history_update_rejects_mismatched_value_type() {
+        let config = comm_config::HistoryConfig::default();
+        let store = HistoryStore::from_config(
+            &config,
+            vec![history_point("Temperature", None, None)],
+            Path::new("."),
+        )
+        .expect("创建历史");
+        let timestamp = unix_nanos(SystemTime::now());
+        assert_eq!(
+            store.apply_update(
+                "Temperature",
+                timestamp,
+                PointValue::String("wrong".into()),
+                PointQuality::Good,
+                HistoryUpdateType::Insert,
+                "operator",
+            ),
+            open62541_sys::UA_STATUSCODE_BADTYPEMISMATCH
+        );
+        assert_eq!(store.len("Temperature"), 0);
+        assert_eq!(
+            store.apply_update(
+                "Temperature",
+                timestamp,
+                PointValue::Double(1.5),
+                PointQuality::Good,
+                HistoryUpdateType::Insert,
+                "operator",
+            ),
+            open62541_sys::UA_STATUSCODE_GOOD
+        );
+        assert_eq!(store.len("Temperature"), 1);
+    }
+
+    #[test]
     fn history_update_rejects_embedded_nul_string() {
         let mut raw = open62541_sys::UA_String {
             length: 0,
@@ -5100,6 +5171,7 @@ mod tests {
     ) -> HistoryPointConfig {
         HistoryPointConfig {
             id: id.into(),
+            data_type: comm_config::PointDataType::Double,
             sample_interval_ms,
             deadband,
         }

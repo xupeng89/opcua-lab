@@ -132,6 +132,7 @@ pub(crate) fn history_point_configs(points: &PointsConfig) -> Vec<HistoryPointCo
         .filter(|point| point.history && point.data_type != comm_config::PointDataType::Structure)
         .map(|point| HistoryPointConfig {
             id: point.id.clone(),
+            data_type: point.data_type,
             sample_interval_ms: point.sample_interval_ms,
             deadband: point.deadband,
         })
