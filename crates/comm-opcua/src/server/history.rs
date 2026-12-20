@@ -1128,7 +1128,7 @@ impl HistoryStore {
             }
             events
                 .make_contiguous()
-                .sort_unstable_by_key(|event| event.time_ns);
+                .sort_unstable_by_key(|event| (event.time_ns, event.receive_time_ns));
             trim_events(&mut events, self.capacity);
         }
 
@@ -1555,7 +1555,12 @@ impl HistoryStore {
             message: message.to_owned(),
             extra_fields,
         };
-        events.push_back(record.clone());
+        // 事件 Time 取点位源时间戳，可能早于已记录事件（多点位监控同一轮触发）；
+        // 按 (Time, ReceiveTime) 有序插入，保证 ReadEvent 与重启后的时间顺序一致。
+        let insert_at = events.partition_point(|existing| {
+            (existing.time_ns, existing.receive_time_ns) <= (record.time_ns, record.receive_time_ns)
+        });
+        events.insert(insert_at, record.clone());
         trim_events(&mut events, self.capacity);
         drop(events);
         if let Some(writer) = &self.writer {
@@ -1572,7 +1577,7 @@ impl HistoryStore {
         }
     }
 
-    /// 读取一个事件源的事件，按记录顺序分页。
+    /// 读取一个事件源的事件，按 (Time, ReceiveTime) 升序分页。
     fn read_event_page(
         &self,
         source: &str,
@@ -2435,12 +2440,15 @@ fn load_events(
          FROM (
              SELECT source, source_name, timestamp_ns, receive_time_ns, severity, message,
                     extra_fields_json, event_type, id,
-                    ROW_NUMBER() OVER (PARTITION BY source ORDER BY id DESC) AS rn
+                    ROW_NUMBER() OVER (
+                        PARTITION BY source
+                        ORDER BY timestamp_ns DESC, receive_time_ns DESC, id DESC
+                    ) AS rn
              FROM history_events
              WHERE timestamp_ns >= ?1
          )
          WHERE rn <= ?2
-         ORDER BY id ASC",
+         ORDER BY timestamp_ns ASC, receive_time_ns ASC, id ASC",
     )?;
     let rows = statement.query_map(params![cutoff, limit], |row| {
         let raw: String = row.get(6)?;
@@ -2671,7 +2679,10 @@ fn prune(
          WHERE id NOT IN (
              SELECT id FROM (
                  SELECT id,
-                        ROW_NUMBER() OVER (PARTITION BY source ORDER BY id DESC) AS rn
+                        ROW_NUMBER() OVER (
+                            PARTITION BY source
+                            ORDER BY timestamp_ns DESC, receive_time_ns DESC, id DESC
+                        ) AS rn
                  FROM history_events
              ) WHERE rn <= ?1
          )",
@@ -6015,6 +6026,65 @@ mod tests {
             .and_then(|variant| variant.to_scalar::<ua::NodeId>())
             .expect("旧库 EventType 应回退 BaseEventType");
         assert_eq!(field, ua::NodeId::ns0(open62541_sys::UA_NS0ID_BASEEVENTTYPE));
+        drop(store);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn events_are_ordered_by_time_when_recorded_out_of_order() {
+        let store = HistoryStore::new(2);
+        let now = unix_nanos(SystemTime::now());
+        store.record_event("Process", "DTSP Process", 600, "t3", now + 3_000_000_000);
+        store.record_event("Process", "DTSP Process", 600, "t1", now + 1_000_000_000);
+        store.record_event("Process", "DTSP Process", 600, "t2", now + 2_000_000_000);
+
+        let page = store.read_event_page("Process", 0, i128::MAX, 0, 0, None);
+        let messages: Vec<_> = page.events.iter().map(|e| e.message.as_str()).collect();
+        assert_eq!(messages, vec!["t2", "t3"], "应按 Time 升序返回且按时间淘汰最旧");
+    }
+
+    #[test]
+    fn sqlite_events_keep_time_order_and_window_after_backfill() {
+        let dir = std::env::temp_dir().join(format!(
+            "opcua-history-event-order-{}-{}",
+            std::process::id(),
+            unix_nanos(SystemTime::now())
+        ));
+        fs::create_dir_all(&dir).expect("创建临时目录");
+        let config = comm_config::HistoryConfig {
+            capacity: 2,
+            sqlite_path: Some("history.sqlite3".into()),
+            ..comm_config::HistoryConfig::default()
+        };
+        let points = || vec![history_point("Temperature", None, None)];
+        let now = SystemTime::now();
+        {
+            let store =
+                HistoryStore::from_config(&config, points(), &dir).expect("创建 SQLite 历史");
+            store.record_event("Process", "DTSP Process", 600, "t0", unix_nanos(now));
+            store.record_event(
+                "Process",
+                "DTSP Process",
+                600,
+                "t2",
+                unix_nanos(now + Duration::from_secs(2)),
+            );
+            store.record_event(
+                "Process",
+                "DTSP Process",
+                600,
+                "t1",
+                unix_nanos(now + Duration::from_secs(1)),
+            );
+            let page = store.read_event_page("Process", 0, i128::MAX, 0, 0, None);
+            let messages: Vec<_> = page.events.iter().map(|e| e.message.as_str()).collect();
+            assert_eq!(messages, vec!["t1", "t2"]);
+        }
+
+        let store = HistoryStore::from_config(&config, points(), &dir).expect("重开 SQLite 历史");
+        let page = store.read_event_page("Process", 0, i128::MAX, 0, 0, None);
+        let messages: Vec<_> = page.events.iter().map(|e| e.message.as_str()).collect();
+        assert_eq!(messages, vec!["t1", "t2"], "重启后事件窗口与顺序应与内存一致");
         drop(store);
         fs::remove_dir_all(dir).ok();
     }
