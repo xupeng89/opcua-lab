@@ -466,6 +466,45 @@ impl AsyncClient {
         Ok(results)
     }
 
+    /// Translates browse paths to node IDs.
+    ///
+    /// This issues a single `TranslateBrowsePathsToNodeIds` request. Each [`ua::BrowsePath`] starts
+    /// from a node and follows a [`ua::RelativePath`] of browse names; the corresponding
+    /// [`ua::BrowsePathResult`] carries the matched target node IDs, or a status code when the path
+    /// could not be resolved.
+    ///
+    /// The size and order of the result list matches the size and order of the given browse paths.
+    ///
+    /// # Errors
+    ///
+    /// This fails only when the entire request fails. When a path cannot be resolved, the
+    /// corresponding inner result carries a bad status code.
+    pub async fn translate_browse_paths_to_node_ids(
+        &self,
+        browse_paths: &[ua::BrowsePath],
+    ) -> Result<Vec<ua::BrowsePathResult>> {
+        let request =
+            ua::TranslateBrowsePathsToNodeIdsRequest::init().with_browse_paths(browse_paths);
+
+        let response = self.service_request(request).await?;
+
+        let Some(results) = response.results() else {
+            return Err(Error::internal(
+                "translate browse paths should return results",
+            ));
+        };
+
+        // The OPC UA specification states that the resulting list has the same number of elements as
+        // the request list. If not, we would not be able to match elements in the two lists anyway.
+        if results.len() != browse_paths.len() {
+            return Err(Error::internal(
+                "unexpected number of translate browse paths results",
+            ));
+        }
+
+        Ok(results.iter().cloned().collect())
+    }
+
     /// Creates new [subscription](AsyncSubscription).
     ///
     /// # Errors

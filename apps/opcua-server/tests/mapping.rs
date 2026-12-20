@@ -90,6 +90,75 @@ async fn subscription_resolves_local_id_from_mapping() -> Result<()> {
 }
 
 #[tokio::test]
+async fn translate_browse_paths_resolves_configured_point() -> Result<()> {
+    use open62541::DataType as _;
+    use open62541::ua;
+
+    let port = free_port()?;
+    let config = TempConfig::write(port, &server_toml(port), POINTS)?;
+    let mut server = spawn_server(config.dir())?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let client = wait_connectable(&endpoint).await?;
+
+    let ns = resolve_namespace(&client, NAMESPACE_URI).await?;
+
+    // 按配置父链 BrowseName 构造 BrowsePath：ObjectsFolder → Process → Temperature。
+    let element = |name: &str| {
+        ua::RelativePathElement::init()
+            .with_reference_type_id(&ua::NodeId::ns0(33)) // HierarchicalReferences
+            .with_include_subtypes(true)
+            .with_is_inverse(false)
+            .with_target_name(&ua::QualifiedName::new(ns, name))
+    };
+    let good_path = ua::BrowsePath::init()
+        .with_starting_node(&ua::NodeId::numeric(0, 85))
+        .with_relative_path(
+            &ua::RelativePath::init().with_elements(&[element("Process"), element("Temperature")]),
+        );
+    let bad_path = ua::BrowsePath::init()
+        .with_starting_node(&ua::NodeId::numeric(0, 85))
+        .with_relative_path(
+            &ua::RelativePath::init().with_elements(&[element("Process"), element("NoSuchPoint")]),
+        );
+
+    let results = client
+        .translate_browse_paths_to_node_ids(&[good_path, bad_path])
+        .await?;
+    ensure!(results.len() == 2, "应返回与请求等长的结果列表");
+    ensure!(
+        results[0].status_code().is_good(),
+        "合法路径应解析成功，实际 {:?}",
+        results[0].status_code()
+    );
+    let targets = results[0].targets().context("合法路径缺少 targets")?;
+    let target = targets.iter().next().context("合法路径 targets 为空")?;
+    let resolved = target.target_id().node_id().clone();
+    ensure!(resolved.namespace_index() == ns, "解析结果命名空间不符");
+
+    // 与全量浏览结果比对，证明 TranslateBrowsePaths 主路径解析到同一节点。
+    let discovered = browse_objects(&client, ns).await?;
+    let expected = discovered
+        .get("Process.Temperature")
+        .context("未发现 Process.Temperature")?;
+    ensure!(
+        &resolved == expected,
+        "TranslateBrowsePaths 与浏览结果不一致"
+    );
+
+    // 不存在的路径不应解析出有效目标（open62541 返回 BadNoMatch）。
+    let bad_resolved = results[1].status_code().is_good()
+        && results[1]
+            .targets()
+            .map(|targets| targets.len() > 0)
+            .unwrap_or(false);
+    ensure!(!bad_resolved, "不存在的路径不应解析出目标");
+
+    let _ = timeout(Duration::from_secs(5), client.disconnect()).await;
+    let _ = server.kill();
+    Ok(())
+}
+
+#[tokio::test]
 async fn unmapped_node_is_rejected_before_subscribing() -> Result<()> {
     let port = free_port()?;
     let config = TempConfig::write(port, &server_toml(port), POINTS)?;

@@ -229,6 +229,122 @@ enum InitOutcome {
     MissingPoint(String),
 }
 
+/// 主路径：用 `TranslateBrowsePathsToNodeIds` 按配置父链的 BrowseName 直接解析点位 NodeId。
+///
+/// 相比全量递归浏览（对地址空间每个节点读 DataType/AccessLevel/元数据），这里只针对配置点位
+/// 构造 BrowsePath 并一次性批量解析，大地址空间下显著减少请求与往返。返回 `point.id → NodeId`；
+/// 无法解析（父链缺失、状态码非 Good、命名空间不符或当前用户不可读）的点位不入表，由调用方
+/// 回退全量浏览。服务整体失败时返回 `Err`，调用方按空表处理即回退。
+async fn resolve_points_via_translate(
+    client: &AsyncClient,
+    scope: &crate::client::NamespaceScope,
+    opcua: &OpcuaConfig,
+    points: &PointsConfig,
+) -> Result<std::collections::HashMap<String, ua::NodeId>> {
+    use comm_config::{ObjectConfig, PointConfig};
+    use open62541::DataType as _;
+    use open62541_sys::UA_NS0ID_HIERARCHICALREFERENCES;
+
+    let objects: std::collections::HashMap<&str, &ObjectConfig> = points
+        .objects
+        .iter()
+        .map(|object| (object.id.as_str(), object))
+        .collect();
+
+    let mut browse_paths = Vec::new();
+    let mut path_points: Vec<(&PointConfig, u16)> = Vec::new();
+
+    for point in &points.points {
+        let point_uri = point
+            .namespace
+            .as_deref()
+            .unwrap_or_else(|| opcua.primary_namespace());
+        let Some(binding) = scope.bindings().iter().find(|b| b.uri == point_uri) else {
+            continue;
+        };
+
+        // 沿父链收集 BrowseName（根在前）；父对象缺失或超深度则放弃该点，交回全量浏览。
+        let mut segments = vec![point.browse_name.clone()];
+        let mut parent = Some(point.parent.clone());
+        let mut depth = 0usize;
+        let mut complete = true;
+        while let Some(parent_id) = parent {
+            if depth >= crate::client::MAX_BROWSE_DEPTH {
+                complete = false;
+                break;
+            }
+            let Some(object) = objects.get(parent_id.as_str()) else {
+                complete = false;
+                break;
+            };
+            segments.push(object.browse_name.clone());
+            parent = object.parent.clone();
+            depth += 1;
+        }
+        if !complete {
+            continue;
+        }
+        segments.reverse();
+
+        // 配置校验保证父子同命名空间，整条路径用点位所属命名空间索引构造 BrowseName。
+        let elements: Vec<ua::RelativePathElement> = segments
+            .iter()
+            .map(|name| {
+                ua::RelativePathElement::init()
+                    .with_reference_type_id(&ua::NodeId::ns0(UA_NS0ID_HIERARCHICALREFERENCES))
+                    .with_include_subtypes(true)
+                    .with_is_inverse(false)
+                    .with_target_name(&ua::QualifiedName::new(binding.index, name))
+            })
+            .collect();
+        let relative_path = ua::RelativePath::init().with_elements(&elements);
+        browse_paths.push(
+            ua::BrowsePath::init()
+                .with_starting_node(&ua::NodeId::numeric(0, 85))
+                .with_relative_path(&relative_path),
+        );
+        path_points.push((point, binding.index));
+    }
+
+    let mut resolved = std::collections::HashMap::new();
+    if browse_paths.is_empty() {
+        return Ok(resolved);
+    }
+
+    let results = client
+        .translate_browse_paths_to_node_ids(&browse_paths)
+        .await?;
+    for ((point, ns_index), result) in path_points.iter().zip(results) {
+        if !result.status_code().is_good() {
+            continue;
+        }
+        let Some(targets) = result.targets() else {
+            continue;
+        };
+        let Some(target) = targets.iter().next() else {
+            continue;
+        };
+        let expanded = target.target_id();
+        if expanded.server_index() != 0 || !expanded.namespace_uri().is_null() {
+            continue;
+        }
+        let node_id = expanded.node_id().clone();
+        if node_id.namespace_index() != *ns_index {
+            continue;
+        }
+        // 与全量浏览一致：过滤当前用户不可读的点位，避免订阅整体 BadUserAccessDenied。
+        let access = crate::client::attributes::read_user_access_level(client, &node_id)
+            .await
+            .unwrap_or(0);
+        if access & 0x01 == 0 {
+            continue;
+        }
+        resolved.insert(point.id.clone(), node_id);
+    }
+
+    Ok(resolved)
+}
+
 /// 连接初始化：解析命名空间 → 发现节点 → 建立「本地点位 ↔ 远程节点」映射。
 ///
 /// 映射建立的顺序决定可观测性：配置里的 `point.id` 是 local_id，发现结果的 NodeId 是外部节点，
@@ -242,7 +358,22 @@ async fn initialize_session(
     // 每次建连/重连都重新解析索引，绝不沿用上一会话的 NamespaceArray 下标。
     let indices = crate::client::resolve_namespaces(client, &opcua.namespace_uris).await?;
     let scope = crate::client::NamespaceScope::from_config(opcua, &indices)?;
-    let discovered_nodes = crate::client::browse_objects_scoped(client, &scope).await?;
+
+    // 主路径：TranslateBrowsePaths 按配置层级直接解析点位 NodeId；仅当有点位未解析时才回退
+    // 全量递归浏览（服务不支持/路径缺失/不可读等）。全部命中时跳过全量浏览，省去对地址空间
+    // 每个节点的属性读取。服务整体失败按空表处理，等价于回退全量浏览。
+    let mut translated = resolve_points_via_translate(client, &scope, opcua, points)
+        .await
+        .unwrap_or_default();
+    let discovered_nodes = if points
+        .points
+        .iter()
+        .all(|point| translated.contains_key(&point.id))
+    {
+        std::collections::HashMap::new()
+    } else {
+        crate::client::browse_objects_scoped(client, &scope).await?
+    };
 
     let mapper = NodeMapper::from_scope(&opcua.endpoint, &scope);
     let mut mapping = PointRegistry::new();
@@ -270,17 +401,20 @@ async fn initialize_session(
         } else {
             point.id.clone()
         };
-        // 发现结果按层级路径命名；找不到路径名时按 NodeId 兜底匹配（兼容自定义 BrowseName），
-        // 兜底必须同时校验命名空间索引，避免跨 ns 的同名 NodeId 误匹配。
-        let node_id = discovered_nodes
-            .get(&qualified_id)
-            .or_else(|| {
-                discovered_nodes.values().find(|node_id| {
-                    node_id.namespace_index() == binding.index
-                        && node_id.to_string().ends_with(&format!(";s={}", point.id))
+        // 优先用 TranslateBrowsePaths 的解析结果；未命中再走全量浏览：发现结果按层级路径命名，
+        // 找不到路径名时按 NodeId 兜底匹配（兼容自定义 BrowseName），兜底必须同时校验命名空间
+        // 索引，避免跨 ns 的同名 NodeId 误匹配。
+        let node_id = translated.remove(&point.id).or_else(|| {
+            discovered_nodes
+                .get(&qualified_id)
+                .or_else(|| {
+                    discovered_nodes.values().find(|node_id| {
+                        node_id.namespace_index() == binding.index
+                            && node_id.to_string().ends_with(&format!(";s={}", point.id))
+                    })
                 })
-            })
-            .cloned();
+                .cloned()
+        });
         let Some(node_id) = node_id else {
             return Ok(InitOutcome::MissingPoint(point.id.clone()));
         };
