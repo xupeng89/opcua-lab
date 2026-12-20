@@ -2201,7 +2201,15 @@ fn interpolate_value(
     let ratio = (timestamp_ns - before_ns) as f64 / span as f64;
     match (before, after) {
         (PointValue::Double(before), PointValue::Double(after)) => {
-            Some(PointValue::Double(before + (after - before) * ratio))
+            let delta = after - before;
+            // 两端接近 ±f64::MAX 时差值与加法可能溢出为 Infinity；改用凸组合并拒绝
+            // 非有限结果，避免 ReadAtTime 生成违反写入约束的 NaN/Infinity。
+            let value = if delta.is_finite() {
+                before + delta * ratio
+            } else {
+                before * (1.0 - ratio) + after * ratio
+            };
+            value.is_finite().then_some(PointValue::Double(value))
         }
         (PointValue::Int32(before), PointValue::Int32(after)) => Some(PointValue::Int32(
             (f64::from(*before) + (f64::from(*after) - f64::from(*before)) * ratio).round() as i32,
@@ -4502,6 +4510,32 @@ mod tests {
             timestamp,
             revision: 0,
         }
+    }
+
+    #[test]
+    fn at_time_interpolation_of_large_finite_doubles_stays_finite() {
+        let store = HistoryStore::new(10);
+        let start = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        store.record(
+            "Temperature",
+            &state(f64::MAX, start),
+        );
+        store.record(
+            "Temperature",
+            &state(-f64::MAX, start + Duration::from_secs(2)),
+        );
+        let sample = store
+            .at_time_sample(
+                "Temperature",
+                unix_nanos(start) + 1_000_000_000,
+                false,
+            )
+            .expect("应返回插值样本");
+        let PointValue::Double(value) = sample.value else {
+            panic!("插值结果应为 Double");
+        };
+        assert!(value.is_finite(), "插值结果不应为 NaN/Infinity: {value}");
+        assert!(value.abs() < 1.0, "中点插值应接近 0，实际为 {value}");
     }
 
     #[test]
