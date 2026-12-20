@@ -1199,16 +1199,24 @@ impl HistoryStore {
 
         let mut points = self.points.lock().unwrap_or_else(|err| err.into_inner());
         let samples = points.entry(point_id.to_owned()).or_default();
+        // 样本始终按时间戳有序（HistoryUpdate 可补录任意时间），用插入点前一条样本
+        // 做采样间隔和死区判断，避免未来或乱序时间戳阻塞后续实时记录。
+        let insert_at = samples.partition_point(|sample| sample.timestamp_ns <= timestamp_ns);
+        let previous = samples
+            .iter()
+            .take(insert_at)
+            .rev()
+            .find(|sample| cutoff_ns.is_none_or(|cutoff| sample.timestamp_ns >= cutoff));
 
         if let Some(interval) = self.effective_sample_interval(point_id)
-            && let Some(last) = samples.back().map(|sample| sample.timestamp_ns)
-            && timestamp_ns.saturating_sub(last) < interval
+            && let Some(last) = previous
+            && timestamp_ns.saturating_sub(last.timestamp_ns) < interval
         {
             return;
         }
 
         if let Some(deadband) = self.point_deadbands.get(point_id).copied()
-            && let Some(last) = samples.back()
+            && let Some(last) = previous
             && last.quality == state.quality
             && let (Some(current), Some(previous)) =
                 (numeric_value(&state.value), numeric_value(&last.value))
@@ -1233,11 +1241,15 @@ impl HistoryStore {
         {
             evicted.push(sample.timestamp_ns);
         }
-        samples.push_back(HistorySample {
-            timestamp_ns,
-            value: state.value.clone(),
-            quality: state.quality,
-        });
+        let insert_at = samples.partition_point(|sample| sample.timestamp_ns <= timestamp_ns);
+        samples.insert(
+            insert_at,
+            HistorySample {
+                timestamp_ns,
+                value: state.value.clone(),
+                quality: state.quality,
+            },
+        );
         drop(points);
 
         let modification = HistoryModification {
@@ -5076,6 +5088,40 @@ mod tests {
         let samples = store.read("Temperature", 0, i128::MAX, 0);
         assert_eq!(samples.len(), 1);
         assert_eq!(samples[0].value, PointValue::Double(1.0));
+    }
+
+    #[test]
+    fn future_history_update_does_not_block_live_records() {
+        let config = comm_config::HistoryConfig {
+            sample_interval_ms: Some(1_000),
+            ..comm_config::HistoryConfig::default()
+        };
+        let store = HistoryStore::from_config(
+            &config,
+            vec![history_point("Temperature", None, None)],
+            Path::new("."),
+        )
+        .expect("创建历史");
+        let now = SystemTime::now();
+        let future = unix_nanos(now + Duration::from_secs(3_600));
+        assert_eq!(
+            store.apply_update(
+                "Temperature",
+                future,
+                PointValue::Double(9.0),
+                PointQuality::Good,
+                HistoryUpdateType::Insert,
+                "operator",
+            ),
+            open62541_sys::UA_STATUSCODE_GOOD
+        );
+        store.record(
+            "Temperature",
+            &state(1.0, now + Duration::from_millis(10)),
+        );
+        let samples = store.read("Temperature", 0, i128::MAX, 0);
+        assert_eq!(samples.len(), 2);
+        assert!(samples[0].timestamp_ns < samples[1].timestamp_ns);
     }
 
     #[test]
