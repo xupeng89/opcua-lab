@@ -240,7 +240,15 @@ fn convert_scalar_value(
         PointDataType::Double => match source {
             Numeric::Bool(value) => Ok(PointValue::Double(if value { 1.0 } else { 0.0 })),
             Numeric::I32(value) => Ok(PointValue::Double(f64::from(value))),
-            Numeric::I64(value) => Ok(PointValue::Double(value as f64)),
+            Numeric::I64(value) => {
+                let converted = value as f64;
+                // 超过 2^53 的整数未必能被 f64 精确表示，回转校验拒绝精度丢失；
+                // f64→i64 的 `as` 在 2^63 处饱和，需额外排除上边界误判。
+                if converted as i64 != value || converted >= 9_223_372_036_854_775_808.0 {
+                    anyhow::bail!("Int64 当前值 {value} 无法无损转换为 Double");
+                }
+                Ok(PointValue::Double(converted))
+            }
             Numeric::F64(value) => Ok(PointValue::Double(value)),
         },
         _ => anyhow::bail!("不支持的目标数据类型 {next:?}"),
@@ -640,6 +648,33 @@ value = 0
             PointDataType::Structure,
             PointDataType::Struct
         ));
+    }
+
+    #[test]
+    fn int64_to_double_conversion_rejects_precision_loss() {
+        let to_double = |value: i64| {
+            convert_point_value(PointDataType::Int64, PointDataType::Double, &PointValue::Int64(value))
+        };
+        assert_eq!(to_double(42).unwrap(), PointValue::Double(42.0));
+        // 2^53+2 是偶数，可被 f64 精确表示；2^53+1 不可。
+        assert_eq!(
+            to_double((1i64 << 53) + 2).unwrap(),
+            PointValue::Double(((1i64 << 53) + 2) as f64)
+        );
+        assert!(to_double((1i64 << 53) + 1).is_err());
+        assert!(to_double(i64::MAX).is_err(), "2^63 饱和边界不应误判为无损");
+        assert_eq!(
+            to_double(i64::MIN).unwrap(),
+            PointValue::Double(-9_223_372_036_854_775_808.0),
+            "i64::MIN 可被 f64 精确表示"
+        );
+        // 标量→单元素数组走同一转换规则。
+        assert!(convert_point_value(
+            PointDataType::Int64,
+            PointDataType::DoubleArray,
+            &PointValue::Int64((1i64 << 53) + 1)
+        )
+        .is_err());
     }
 
     #[test]
