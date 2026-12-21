@@ -397,6 +397,7 @@ sequenceDiagram
 | 频繁误判断线 | 放宽 `max_heartbeat_failures` / 拉长 `heartbeat_timeout_ms` | 先确认网络抖动，不要靠重连掩盖 |
 | 写入被拒 | 查 `points.toml` 的 `access`、`limits`、`write_roles` | 业务拒绝是设计而非故障 |
 | 新增点位 | `points.toml` 加 `[[points]]` | 改后热重载，无需重启进程 |
+| 重启后跳过首次点位发现 | `client.toml` 的 `[connections.opcua] mapping_cache_path = "cache/client_mapping.json"` | 缓存 `point.id→NodeId`，启动加载、发现后写回；复用前仍按新 ns 索引重映射并批量校验有效性，文件缺失/损坏自动回退重新发现；多实例各配独立路径 |
 | 让其他客户端发现本机 Server | Server 配置的 `[connections.opcua.lds_server]`（安全档公共项在 `server_common.toml` 的 `[defaults.opcua.lds_server]`，单实例覆盖写进 `server_8840.toml`） | 独立端口，不能与 `endpoint` 相同；配了 `discovery.lds` 则不再自动注入 |
 
 ---
