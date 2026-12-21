@@ -35,7 +35,7 @@
         - 初次基线失败：`cargo fmt --all --check` 报 `crates/comm-core/tests/point_store_test.rs` 两处格式差异；`cargo clippy --workspace --all-targets -- -D warnings` 报 7 处 lint（`comm-opcua/src/server/address_space.rs` 3 处：`type_complexity`、`too_many_arguments`、`collapsible_if`；`comm-opcua/src/server/values.rs` 1 处：`match_like_matches_macro`；`apps/opcua-server/tests/mapping.rs` 1 处：`len_zero`；`apps/opcua-server/tests/hot_reload.rs` 2 处：`needless_borrows_for_generic_args`、`no_effect_replace`）；`cargo build --workspace --all-targets` 通过；`cargo test --workspace` 两次分别失败于 `opcua-server --test hot_reload` 的 `inherited_event_type_hot_reloads_incrementally`（5s 事件等待超时）与 `opcua-server --test history` 的 `history_read_processed_honors_sloped_extrapolation`（30s 连接等待超时，`BadConnectionRejected`），两条用例单独重跑及所属测试目标整跑均通过（并发负载下的偶发失败，单独记录，未改动测试断言）。
         - 修复后复跑：`cargo fmt --all --check` 通过；`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo build --workspace --all-targets` 通过；`cargo test --workspace` 通过：**766 passed / 0 failed / 7 ignored**（36 个测试二进制 + 8 个 doc-test 目标，耗时 4m27s）。
 
-- [ ] **T0.2 建立任务分支**
+- [x] **T0.2 建立任务分支**
     - 执行：
         ```bash
         git switch main
@@ -43,7 +43,7 @@
         git switch -c feat/reliability-hardening
         ```
     - 验收：后续 P0 改动不直接堆在 `main` 上；每个任务独立提交，便于回滚和审查。
-    - 执行记录（2026-12-21，待审核确认后勾选）：`git switch main` 时已在 `main`；`git pull --ff-only` 输出 `Already up to date.`；`git switch -c feat/reliability-hardening` 创建并切换到新分支成功，HEAD 为 `b2321ce`（已包含 T0.1 提交）。
+    - 执行记录（2026-12-21，已审核通过）：`git switch main` 时已在 `main`；`git pull --ff-only` 输出 `Already up to date.`；`git switch -c feat/reliability-hardening` 创建并切换到新分支成功，HEAD 为 `b2321ce`（已包含 T0.1 提交）。
 
 ---
 
@@ -65,16 +65,22 @@
 
 ### T1.1 调整排队数据模型，保存稳定身份而非只保存 NodeId
 
-- [ ] 为 `QueuedWrite` 增加可重解析的目标身份：
+- [x] 为 `QueuedWrite` 增加可重解析的目标身份：
     - Server 身份：至少记录 endpoint/ApplicationUri（以当前连接配置能稳定取得的字段为准）。
     - 节点身份：优先保存 `namespace_uri + identifier + identifier_type`；若来源是配置点位，再保存业务点位路径/配置 ID。
     - 保留原始 `PreparedWrite` 作为当前会话快速发送缓存，但不能把它作为跨 Server 重启后的唯一依据。
-- [ ] 为写入条目增加创建时间、入队原因和过期策略；不要无界持久化或无限期重放旧命令。
-- [ ] 队列条目必须明确区分 `Pending`、`Retryable`、`Rejected`、`Unknown`、`Expired`、`TargetChanged` 等结果语义；可以沿用现有枚举并扩展，不要求机械照搬名称。
+- [x] 为写入条目增加创建时间、入队原因和过期策略；不要无界持久化或无限期重放旧命令。
+- [x] 队列条目必须明确区分 `Pending`、`Retryable`、`Rejected`、`Unknown`、`Expired`、`TargetChanged` 等结果语义；可以沿用现有枚举并扩展，不要求机械照搬名称。
 - 验收：
     - 序列化/反序列化后仍能恢复稳定节点身份与写入值。
     - 不把超时或通信中断后的 `Unknown` 写入重新标记为可重试。
     - 切换到不同 Server 时旧队列不会被发送到新 Server。
+- 实施记录（2026-12-21，已审核通过）：
+    - 数据模型：`QueuedWrite` 新增 `ServerIdentity`（endpoint + 可选 Server ApplicationUri）、`WriteTarget`（`namespace_uri` + `identifier_type` + `identifier` + `point_path`）、`reason`、`created_at`、`state`；`write: PreparedWrite` 保留为当前会话快速发送缓存；新增 `WriteQueueState`（`Pending` / `Retryable` / `Rejected` / `Unknown` / `Expired` / `TargetChanged`）。
+    - 过期与发送约束：`WriteQueue::with_max_age` 支持配置有效期（默认 `DEFAULT_WRITE_QUEUE_MAX_AGE = 300s`）；`flush_one` 增加 `&ServerIdentity` 参数，发送前丢弃终态、过期、目标 Server 变化（`TargetChanged`）的条目；`Unknown`/超时/拒绝直接 `Dropped`，终态条目不可 `mark_retryable`。TUI 入队时由 `NamespaceScope` 取 namespace URI、点位名作业务点位路径，会话持有 `ServerIdentity`（启用端点发现时取 `EndpointInfo.server_application_uri`）。
+    - 序列化：`QueuedWrite::to_json/from_json` 恢复稳定身份、时间、状态、缓存 NodeId 与写入值（Boolean/Int32/UInt32/Int64/Double/String、Double/Int32/Boolean/String 数组、ExtensionObject 结构值）。
+    - 修改文件：`crates/comm-opcua/src/client/write_queue.rs`、`crates/comm-opcua/src/client/mod.rs`、`crates/comm-tui/src/runtime.rs`、`apps/opcua-server/tests/write_queue.rs`、`docs/成熟度与演进路线.md`、`TODO.md`。
+    - 验证：`cargo fmt --all --check`、`cargo check --workspace`、`cargo clippy --workspace --all-targets -- -D warnings` 全部通过；`cargo test -p comm-opcua --lib write_queue` 10 passed；`cargo test -p opcua-server --test write_queue` 3 passed；`cargo test -p comm-tui` 95 passed；`cargo test --workspace` 通过：**774 passed / 0 failed / 7 ignored**（36 个测试二进制 + 8 个 doc-test，耗时 4m49s）。
 
 ### T1.2 重连后重新解析 Namespace 与 NodeId
 

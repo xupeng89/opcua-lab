@@ -11,11 +11,11 @@ use comm_opcua::{
     DiscoveryConfig, DiscoveryScanConfig, SERVER_STATUS_STATE_NODE_ID,
     client::{
         DEFAULT_CALL_TIMEOUT, EventOptions, EventSession, MAX_BROWSE_DEPTH, MethodCallError,
-        NamespaceScope, PointUpdate, PreparedWrite, QueuedWrite, ScanReport, StructSchema,
-        SubscriptionOptions, SubscriptionSession, WriteFailureKind, WriteQueueOutcome,
-        browse_objects_scoped, browse_tree_scoped, call_method, classify_write_error,
-        connect_with_discovery, data_type_name, discover_event_sources, flush_one,
-        prepare_struct_field_write, prepare_typed_write, read_method_arguments,
+        NamespaceScope, PointUpdate, PreparedWrite, QueuedWrite, ScanReport, ServerIdentity,
+        StructSchema, SubscriptionOptions, SubscriptionSession, WriteFailureKind,
+        WriteQueueOutcome, WriteTarget, browse_objects_scoped, browse_tree_scoped, call_method,
+        classify_write_error, connect_with_discovery, data_type_name, discover_event_sources,
+        flush_one, prepare_struct_field_write, prepare_typed_write, read_method_arguments,
         read_server_metrics, read_typed_value, read_typed_value_with_schema,
         read_values_with_schemas, resolve_namespaces, scan_lan, scan_target_cidr,
         unavailable_updates, write_prepared,
@@ -26,7 +26,10 @@ use comm_opcua::{
 };
 use crossterm::event;
 use open62541::{AsyncClient, ua};
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::HashMap,
+    time::{Duration, SystemTime},
+};
 use tokio::sync::mpsc;
 
 /// 会话绘制出口：单连接 TUI 直接画终端，多 Server Workspace 把快照发回主循环。
@@ -220,11 +223,16 @@ async fn read_session_count(
 }
 
 /// 尝试补发队首的待写项；每个会话周期最多补一条，避免积压时长时间占用心跳循环。
-async fn flush_queued_write(client: &AsyncClient, app: &mut App, timeout: Duration) {
+async fn flush_queued_write(
+    client: &AsyncClient,
+    app: &mut App,
+    server: &ServerIdentity,
+    timeout: Duration,
+) {
     if app.write_queue.is_empty() {
         return;
     }
-    let Some(outcome) = flush_one(client, &mut app.write_queue, timeout).await else {
+    let Some(outcome) = flush_one(client, &mut app.write_queue, server, timeout).await else {
         return;
     };
     match outcome {
@@ -232,17 +240,38 @@ async fn flush_queued_write(client: &AsyncClient, app: &mut App, timeout: Durati
             app.write_queue_blocked = false;
             app.log(format!("Queued write applied: {label}"));
         }
-        WriteQueueOutcome::Dropped { label, reason } => {
+        WriteQueueOutcome::Dropped {
+            label,
+            state,
+            reason,
+        } => {
             app.write_queue_blocked = false;
-            app.log(format!("Queued write dropped: {label}: {reason}"));
+            app.log(format!("Queued write dropped ({state}): {label}: {reason}"));
         }
-        WriteQueueOutcome::Blocked { label, reason } => {
+        WriteQueueOutcome::Blocked {
+            label,
+            state,
+            reason,
+        } => {
             if !app.write_queue_blocked {
                 app.write_queue_blocked = true;
-                app.log(format!("Queued write waiting: {label}: {reason}"));
+                app.log(format!("Queued write waiting ({state}): {label}: {reason}"));
             }
         }
     }
+}
+
+/// 当前会话的 Server 身份与命名空间作用域：用于构造可重解析的队列目标身份。
+struct WriteSessionContext<'a> {
+    server: &'a ServerIdentity,
+    scope: &'a NamespaceScope,
+}
+
+/// 写入日志标签与业务点位路径。
+struct WriteRequest<'a> {
+    point_path: &'a str,
+    target: &'a str,
+    value: &'a str,
 }
 
 /// 提交已预检的写入（整值或结构字段）：成功记日志；Retryable 进重连队列；
@@ -251,37 +280,70 @@ async fn commit_prepared_write(
     app: &mut App,
     client: &AsyncClient,
     timeout: Duration,
+    context: &WriteSessionContext<'_>,
+    request: WriteRequest<'_>,
     prepared: PreparedWrite,
-    target: String,
-    value: String,
 ) {
+    let label = format!("{} = {}", request.target, request.value);
     match tokio::time::timeout(timeout, write_prepared(client, &prepared)).await {
-        Ok(Ok(())) => app.log(format!("Write requested: {target} = {value}")),
+        Ok(Ok(())) => app.log(format!("Write requested: {label}")),
         Ok(Err(error)) => match classify_write_error(&error) {
             WriteFailureKind::Retryable => {
-                let label = format!("{target} = {value}");
-                if app.write_queue.push(QueuedWrite {
-                    label,
-                    write: prepared,
-                }) {
+                let Some(namespace_uri) = context.scope.uri_of(prepared.node_id.namespace_index())
+                else {
                     app.log(format!(
-                        "Write {target} queued for retry after reconnect: {error:#}"
+                        "Write {} cannot be queued: namespace index {} is not declared; dropped: {error:#}",
+                        request.target,
+                        prepared.node_id.namespace_index()
+                    ));
+                    return;
+                };
+                let target = match WriteTarget::from_node_id(
+                    &prepared.node_id,
+                    namespace_uri,
+                    Some(request.point_path.to_owned()),
+                ) {
+                    Ok(target) => target,
+                    Err(target_error) => {
+                        app.log(format!(
+                            "Write {} cannot be queued ({target_error:#}); dropped: {error:#}",
+                            request.target
+                        ));
+                        return;
+                    }
+                };
+                let item = QueuedWrite::new(
+                    label,
+                    prepared,
+                    target,
+                    context.server.clone(),
+                    format!("{error:#}"),
+                    SystemTime::now(),
+                );
+                if app.write_queue.push(item) {
+                    app.log(format!(
+                        "Write {} queued for retry after reconnect: {error:#}",
+                        request.target
                     ));
                 } else {
                     app.log(format!(
-                        "Write {target} failed and queue is full; dropped: {error:#}"
+                        "Write {} failed and queue is full; dropped: {error:#}",
+                        request.target
                     ));
                 }
             }
             WriteFailureKind::Unknown => app.log(format!(
-                "Write {target} result unknown; not retried: {error:#}"
+                "Write {} result unknown; not retried: {error:#}",
+                request.target
             )),
-            WriteFailureKind::Rejected => {
-                app.log(format!("Write {target} rejected/failed: {error:#}"))
-            }
+            WriteFailureKind::Rejected => app.log(format!(
+                "Write {} rejected/failed: {error:#}",
+                request.target
+            )),
         },
         Err(_) => app.log(format!(
-            "Write {target} timed out; result may be unknown, not retried"
+            "Write {} timed out; result may be unknown, not retried",
+            request.target
         )),
     }
 }
@@ -291,6 +353,7 @@ async fn commit_prepared_write(
 #[allow(clippy::too_many_arguments)]
 async fn session<U: SessionUi>(
     endpoint: &str,
+    server: &ServerIdentity,
     namespace_uris: &[String],
     namespace_aliases: &HashMap<String, String>,
     role: &str,
@@ -312,6 +375,10 @@ async fn session<U: SessionUi>(
     discovery_rx: &mut mpsc::UnboundedReceiver<DiscoveryOutcome>,
 ) -> Result<()> {
     let (points, scope) = connect(namespace_uris, namespace_aliases, client, app).await?;
+    let write_context = WriteSessionContext {
+        server,
+        scope: &scope,
+    };
     let ns = scope.primary_index();
     app.connected = true;
     app.status = "Connected".into();
@@ -714,9 +781,13 @@ async fn session<U: SessionUi>(
                                 app,
                                 client,
                                 settings.heartbeat_timeout,
+                                &write_context,
+                                WriteRequest {
+                                    point_path: &name,
+                                    target: &name,
+                                    value: &value,
+                                },
                                 prepared,
-                                name,
-                                value,
                             )
                             .await;
                         }
@@ -749,9 +820,13 @@ async fn session<U: SessionUi>(
                                 app,
                                 client,
                                 settings.heartbeat_timeout,
+                                &write_context,
+                                WriteRequest {
+                                    point_path: &name,
+                                    target: &target,
+                                    value: &value,
+                                },
                                 prepared,
-                                target,
-                                value,
                             )
                             .await;
                         }
@@ -899,7 +974,7 @@ async fn session<U: SessionUi>(
                 }
             }
             _ = write_flush.tick() => {
-                flush_queued_write(client, app, settings.heartbeat_timeout).await;
+                flush_queued_write(client, app, server, settings.heartbeat_timeout).await;
             }
             _ = process_sample.tick() => {
                 app.sample_process();
@@ -1333,8 +1408,15 @@ pub async fn run<U: SessionUi>(
                 app.connected = true;
                 app.status = "Connected (discovering)".into();
                 ui.draw(app, &active_endpoint, role)?;
+                let server_identity = ServerIdentity::new(
+                    active_endpoint.clone(),
+                    discovered
+                        .as_ref()
+                        .map(|info| info.server_application_uri.clone()),
+                );
                 let result = session(
                     &active_endpoint,
+                    &server_identity,
                     namespace_uris,
                     namespace_aliases,
                     role,

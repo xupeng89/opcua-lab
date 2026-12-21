@@ -86,5 +86,6 @@ pub use write::{
     write_failure_kind, write_prepared, write_typed_value, write_values,
 };
 pub use write_queue::{
-    DEFAULT_WRITE_QUEUE_CAPACITY, QueuedWrite, WriteQueue, WriteQueueOutcome, flush_one,
+    DEFAULT_WRITE_QUEUE_CAPACITY, DEFAULT_WRITE_QUEUE_MAX_AGE, NodeIdentifierType, QueuedWrite,
+    ServerIdentity, WriteQueue, WriteQueueOutcome, WriteQueueState, WriteTarget, flush_one,
 };
