@@ -43,6 +43,9 @@ use crate::data_source::StructureSpec;
 /// 配置内枚举的注册索引：id -> (namespace 索引, DataType 节点, 自定义 UA_DataType)。
 type EnumNodeIndex = HashMap<String, (u16, ua::NodeId, CustomDataType)>;
 
+/// 点位解析出的 DataType 节点、自定义枚举类型与结构编码规格。
+type ResolvedPointDataType = (ua::NodeId, Option<CustomDataType>, Option<StructureSpec>);
+
 /// 类型成员解析上下文：枚举 DataType 索引与枚举配置（解析 initial_value 变体名）。
 struct TypeMemberResolver<'a> {
     enum_nodes: &'a EnumNodeIndex,
@@ -2442,7 +2445,7 @@ fn resolve_point_data_type(
     layout: &NodeLayout,
     point: &PointConfig,
     ns: u16,
-) -> Result<Option<(ua::NodeId, Option<CustomDataType>, Option<StructureSpec>)>> {
+) -> Result<Option<ResolvedPointDataType>> {
     if point.data_type == PointDataType::Enum {
         let enum_name = point
             .enum_type
@@ -3226,6 +3229,7 @@ fn aggregate_children_by_name(
 /// 结构字段变化后迁移已存在的类型成员声明与实例成员节点保存的值：旧布局字段保留，新字段按
 /// 成员新初始值补齐，并按新版自定义 `UA_DataType` 重写 Variant；已使用新类型的节点（新注册
 /// 或因成员配置变化重建的节点）自动跳过。
+#[allow(clippy::too_many_arguments)]
 fn refresh_structure_members_on_node(
     server: &Server,
     owner_node_id: &ua::NodeId,
@@ -4428,10 +4432,9 @@ fn resolve_old_type_super_node(
                 if let Some(identifier) = node_id
                     .as_string()
                     .and_then(|(_, value)| value.as_str().map(str::to_owned))
+                    && let Some((_, migrated)) = current_types.get(&identifier)
                 {
-                    if let Some((_, migrated)) = current_types.get(&identifier) {
-                        return Ok(migrated.clone());
-                    }
+                    return Ok(migrated.clone());
                 }
                 return Ok(node_id);
             }

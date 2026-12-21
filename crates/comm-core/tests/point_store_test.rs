@@ -236,7 +236,6 @@ fn replace_value_preserves_state_and_does_not_broadcast() {
     ));
 }
 
-
 #[test]
 fn reject_embedded_nul_strings() {
     let store = PointStore::new(16);
@@ -245,7 +244,9 @@ fn reject_embedded_nul_strings() {
         .expect_err("注册含 NUL 的 String 点位应失败");
     assert!(matches!(error, PointError::InvalidValue(_)), "{error}");
 
-    store.register("Label", PointValue::String("ok".into())).unwrap();
+    store
+        .register("Label", PointValue::String("ok".into()))
+        .unwrap();
     store
         .register_metadata(
             "Label".into(),

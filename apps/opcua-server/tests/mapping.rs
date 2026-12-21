@@ -149,7 +149,7 @@ async fn translate_browse_paths_resolves_configured_point() -> Result<()> {
     let bad_resolved = results[1].status_code().is_good()
         && results[1]
             .targets()
-            .map(|targets| targets.len() > 0)
+            .map(|targets| !targets.is_empty())
             .unwrap_or(false);
     ensure!(!bad_resolved, "不存在的路径不应解析出目标");
 

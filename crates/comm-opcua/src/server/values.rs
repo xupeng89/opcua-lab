@@ -309,14 +309,17 @@ fn zero_structure_field_value(field: &StructTypeFieldConfig) -> StructureFieldVa
 }
 
 fn field_value_matches(field: &StructTypeFieldConfig, value: &StructureFieldValue) -> bool {
-    match (field.data_type, value) {
+    matches!(
+        (field.data_type, value),
         (PointDataType::Boolean, StructureFieldValue::Boolean(_))
-        | (PointDataType::Int32 | PointDataType::Enum, StructureFieldValue::Int32(_))
-        | (PointDataType::Int64, StructureFieldValue::Int64(_))
-        | (PointDataType::Double, StructureFieldValue::Double(_))
-        | (PointDataType::String, StructureFieldValue::String(_)) => true,
-        _ => false,
-    }
+            | (
+                PointDataType::Int32 | PointDataType::Enum,
+                StructureFieldValue::Int32(_)
+            )
+            | (PointDataType::Int64, StructureFieldValue::Int64(_))
+            | (PointDataType::Double, StructureFieldValue::Double(_))
+            | (PointDataType::String, StructureFieldValue::String(_))
+    )
 }
 
 fn fields_are_compatible(old: &StructTypeFieldConfig, next: &StructTypeFieldConfig) -> bool {

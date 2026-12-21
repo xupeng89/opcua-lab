@@ -12,12 +12,12 @@
 - 当前主分支：`main`
 - 工作区已有：`comm-core`、`comm-config`、`comm-points`、`comm-opcua`、`comm-mqtt`、`comm-modbus`、`comm-simulation`、`comm-tui`。
 - 已实现：OPC UA Server/Client、Browse/Read/Write、Subscription、重连、写入队列、认证与 ACL、Methods、Events、History、LDS/mDNS、运行时 NodeManagement 增量热更新、MQTT/Modbus 适配、Server/Client TUI。
-- 最近文档记录的回归基线：`cargo test --workspace` 为 **613 passed / 0 failed / 7 ignored**（2026-12-17）。这不是对之后每次提交的保证；开始新任务前应重新运行基线。
+- 最近一次本机回归基线（T0.1，2026-12-21，macOS 27.3 arm64 / rustc 1.100.1 / commit `8e95508` + 工作区 T0.1 lint/格式修复）：`cargo test --workspace` 为 **766 passed / 0 failed / 7 ignored**。这不是对之后每次提交的保证；开始新任务前应重新运行基线。
 - 本清单不把已经落地的 FreshnessPolicy、CollectorSource 框架、MultiSource、MQTT/Modbus 适配、订阅统计、点位热更新再次列为待开发项。
 
 ## 0. 开工前：确认当前基线
 
-- [ ] **T0.1 重新运行格式、静态检查和全量测试**
+- [x] **T0.1 重新运行格式、静态检查和全量测试**
     - 位置：整个 workspace。
     - 执行：
         ```bash
@@ -30,6 +30,10 @@
         - 四条命令全部成功。
         - 记录测试总数、passed/failed/ignored、运行平台、Rust 版本和 commit SHA。
         - 如果当前基线失败，先修复或单独记录已有失败，不要把失败归因于后续任务。
+    - 基线记录（2026-12-21，已审核通过）：
+        - 环境：macOS 27.3（arm64），rustc 1.100.1 / cargo 1.100.1，基线 commit `8e95508`，工作区另含本次 T0.1 修复（未提交）。
+        - 初次基线失败：`cargo fmt --all --check` 报 `crates/comm-core/tests/point_store_test.rs` 两处格式差异；`cargo clippy --workspace --all-targets -- -D warnings` 报 7 处 lint（`comm-opcua/src/server/address_space.rs` 3 处：`type_complexity`、`too_many_arguments`、`collapsible_if`；`comm-opcua/src/server/values.rs` 1 处：`match_like_matches_macro`；`apps/opcua-server/tests/mapping.rs` 1 处：`len_zero`；`apps/opcua-server/tests/hot_reload.rs` 2 处：`needless_borrows_for_generic_args`、`no_effect_replace`）；`cargo build --workspace --all-targets` 通过；`cargo test --workspace` 两次分别失败于 `opcua-server --test hot_reload` 的 `inherited_event_type_hot_reloads_incrementally`（5s 事件等待超时）与 `opcua-server --test history` 的 `history_read_processed_honors_sloped_extrapolation`（30s 连接等待超时，`BadConnectionRejected`），两条用例单独重跑及所属测试目标整跑均通过（并发负载下的偶发失败，单独记录，未改动测试断言）。
+        - 修复后复跑：`cargo fmt --all --check` 通过；`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo build --workspace --all-targets` 通过；`cargo test --workspace` 通过：**766 passed / 0 failed / 7 ignored**（36 个测试二进制 + 8 个 doc-test 目标，耗时 4m27s）。
 
 - [ ] **T0.2 建立任务分支**
     - 执行：

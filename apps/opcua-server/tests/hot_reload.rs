@@ -5786,7 +5786,7 @@ nodes = ["Process"]
     );
 
     // 第二阶段：重新暴露同一 URI，类型/对象/点位/View 按新配置增量恢复，当前值保留。
-    std::fs::write(&points_file, &initial)?;
+    std::fs::write(&points_file, initial)?;
     let applied = wait_for_line(&mut logs, "[ConfigReload]", "点位配置已增量应用").await?;
     assert!(applied.contains("会话与订阅保持"), "{applied}");
 
@@ -7814,9 +7814,7 @@ fields = [
   { name = "Kp", data_type = "double" },
 ]
 "#;
-    let updated = initial
-        .replace("AuxBaseA", "AuxBaseB")
-        .replace("display_name = \"AuxBaseB\"", "display_name = \"AuxBaseB\"");
+    let updated = initial.replace("AuxBaseA", "AuxBaseB");
     assert!(
         updated.contains("super_type = \"ns=2;s=AuxBaseB\""),
         "测试配置替换失败"
