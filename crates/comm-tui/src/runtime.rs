@@ -11,8 +11,8 @@ use comm_opcua::{
     DiscoveryConfig, DiscoveryScanConfig, SERVER_STATUS_STATE_NODE_ID,
     client::{
         DEFAULT_CALL_TIMEOUT, EventOptions, EventSession, MAX_BROWSE_DEPTH, MethodCallError,
-        NamespaceScope, PointUpdate, PreparedWrite, QueuedWrite, ScanReport, ServerIdentity,
-        StructSchema, SubscriptionOptions, SubscriptionSession, WriteFailureKind,
+        NamespaceScope, PointUpdate, PreparedWrite, QueuedWrite, ReplayPolicy, ScanReport,
+        ServerIdentity, StructSchema, SubscriptionOptions, SubscriptionSession, WriteFailureKind,
         WriteQueueOutcome, WriteTarget, browse_objects_scoped, browse_tree_scoped, call_method,
         classify_write_error, connect_with_discovery, data_type_name, discover_event_sources,
         flush_one, prepare_struct_field_write, prepare_typed_write, read_method_arguments,
@@ -274,10 +274,11 @@ struct WriteRequest<'a> {
     point_path: &'a str,
     target: &'a str,
     value: &'a str,
+    replay_policy: ReplayPolicy,
 }
 
-/// 提交已预检的写入（整值或结构字段）：成功记日志；Retryable 进重连队列；
-/// Unknown/Rejected 不重放，与整值写入同一失败分类语义。
+/// 提交已预检的写入（整值或结构字段）：成功记日志；Retryable 且声明幂等时进重连队列；
+/// 非幂等、Unknown、Rejected 均不重放，与整值写入同一失败分类语义。
 async fn commit_prepared_write(
     app: &mut App,
     client: &AsyncClient,
@@ -291,6 +292,13 @@ async fn commit_prepared_write(
         Ok(Ok(())) => app.log(format!("Write requested: {label}")),
         Ok(Err(error)) => match classify_write_error(&error) {
             WriteFailureKind::Retryable => {
+                if !request.replay_policy.allows_replay() {
+                    app.log(format!(
+                        "Write {} is non-idempotent; not queued for replay: {error:#}",
+                        request.target
+                    ));
+                    return;
+                }
                 let Some(namespace_uri) = context.scope.uri_of(prepared.node_id.namespace_index())
                 else {
                     app.log(format!(
@@ -322,7 +330,8 @@ async fn commit_prepared_write(
                     context.server.clone(),
                     format!("{error:#}"),
                     SystemTime::now(),
-                );
+                )
+                .with_replay_policy(request.replay_policy);
                 if app.write_queue.push(item) {
                     app.log(format!(
                         "Write {} queued for retry after reconnect: {error:#}",
@@ -330,8 +339,9 @@ async fn commit_prepared_write(
                     ));
                 } else {
                     app.log(format!(
-                        "Write {} failed and queue is full; dropped: {error:#}",
-                        request.target
+                        "Write {} failed and queue is full ({}); dropped: {error:#}",
+                        request.target,
+                        app.write_queue.capacity()
                     ));
                 }
             }
@@ -789,6 +799,7 @@ async fn session<U: SessionUi>(
                                     point_path: &name,
                                     target: &name,
                                     value: &value,
+                                    replay_policy: ReplayPolicy::Idempotent,
                                 },
                                 prepared,
                             )
@@ -828,6 +839,8 @@ async fn session<U: SessionUi>(
                                     point_path: &name,
                                     target: &target,
                                     value: &value,
+                                    // 结构字段写入是先读整值再合并的读-改-写，重放可能覆盖并发修改。
+                                    replay_policy: ReplayPolicy::NonIdempotent,
                                 },
                                 prepared,
                             )

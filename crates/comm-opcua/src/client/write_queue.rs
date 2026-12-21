@@ -153,6 +153,39 @@ impl WriteTarget {
     }
 }
 
+/// 写入重放安全策略：默认不自动重放，只有业务明确声明为幂等时才允许入队补发。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReplayPolicy {
+    /// 非幂等（默认）：不自动重放；典型如读-改-写或带副作用的操作。
+    #[default]
+    NonIdempotent,
+    /// 幂等：重复提交同一绝对写入可证明安全，例如把点位设置为固定值。
+    Idempotent,
+}
+
+impl ReplayPolicy {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NonIdempotent => "non_idempotent",
+            Self::Idempotent => "idempotent",
+        }
+    }
+
+    #[must_use]
+    pub fn allows_replay(self) -> bool {
+        matches!(self, Self::Idempotent)
+    }
+
+    fn parse(text: &str) -> Result<Self> {
+        match text {
+            "idempotent" => Ok(Self::Idempotent),
+            "non_idempotent" => Ok(Self::NonIdempotent),
+            other => bail!("未知写入重放策略: {other}"),
+        }
+    }
+}
+
 /// 队列条目状态语义；只有 `Pending` / `Retryable` 允许自动补发。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WriteQueueState {
@@ -162,6 +195,7 @@ pub enum WriteQueueState {
     Unknown,
     Expired,
     TargetChanged,
+    NonIdempotent,
 }
 
 impl WriteQueueState {
@@ -174,6 +208,7 @@ impl WriteQueueState {
             Self::Unknown => "unknown",
             Self::Expired => "expired",
             Self::TargetChanged => "target_changed",
+            Self::NonIdempotent => "non_idempotent",
         }
     }
 
@@ -190,6 +225,7 @@ impl WriteQueueState {
             "unknown" => Ok(Self::Unknown),
             "expired" => Ok(Self::Expired),
             "target_changed" => Ok(Self::TargetChanged),
+            "non_idempotent" => Ok(Self::NonIdempotent),
             other => bail!("未知写入队列状态: {other}"),
         }
     }
@@ -216,6 +252,8 @@ pub struct QueuedWrite {
     pub created_at: SystemTime,
     /// 当前状态语义；终态条目不会被重新标为可重试。
     pub state: WriteQueueState,
+    /// 重放安全策略；默认非幂等，只有明确启用才允许自动补发。
+    pub replay_policy: ReplayPolicy,
     pub write: PreparedWrite,
 }
 
@@ -236,6 +274,7 @@ impl QueuedWrite {
             reason: reason.into(),
             created_at,
             state: WriteQueueState::Pending,
+            replay_policy: ReplayPolicy::NonIdempotent,
             write,
         }
     }
@@ -243,6 +282,13 @@ impl QueuedWrite {
     #[must_use]
     pub fn with_state(mut self, state: WriteQueueState) -> Self {
         self.state = state;
+        self
+    }
+
+    /// 显式声明重放策略；默认非幂等，只有业务确认可安全重放时才设为 [`ReplayPolicy::Idempotent`]。
+    #[must_use]
+    pub fn with_replay_policy(mut self, replay_policy: ReplayPolicy) -> Self {
+        self.replay_policy = replay_policy;
         self
     }
 
@@ -295,6 +341,7 @@ impl QueuedWrite {
             "reason": &self.reason,
             "created_at_unix_ms": system_time_to_unix_ms(self.created_at)?,
             "state": self.state.as_str(),
+            "replay_policy": self.replay_policy.as_str(),
             "cached_node_id": self.write.node_id.to_string(),
             "value": encode_variant(value)?,
         }))
@@ -349,6 +396,10 @@ impl QueuedWrite {
             reason: required_str(object, "reason")?.to_owned(),
             created_at,
             state: WriteQueueState::parse(required_str(object, "state")?)?,
+            replay_policy: match optional_str(object, "replay_policy")? {
+                Some(text) => ReplayPolicy::parse(&text)?,
+                None => ReplayPolicy::NonIdempotent,
+            },
             write: PreparedWrite {
                 node_id: cached_node_id,
                 value: ua::DataValue::new(decode_variant(required_value(object, "value")?)?),
@@ -440,6 +491,14 @@ impl WriteQueue {
                 label,
                 state,
                 reason: format!("条目状态为 {state}，不可自动重放"),
+            });
+        }
+        if !item.replay_policy.allows_replay() {
+            item.state = WriteQueueState::NonIdempotent;
+            return TakeOutcome::Dropped(WriteQueueOutcome::Dropped {
+                label,
+                state: item.state,
+                reason: "写入未声明为幂等，默认不自动重放".into(),
             });
         }
         if !item.server.matches(server) {
@@ -1079,6 +1138,7 @@ mod tests {
             "连接中断",
             UNIX_EPOCH + Duration::from_millis(1_700_000_000_000),
         )
+        .with_replay_policy(ReplayPolicy::Idempotent)
     }
 
     #[test]
@@ -1224,7 +1284,8 @@ mod tests {
                 server("opc.tcp://127.0.0.1:4840", Some("urn:server:a")),
                 "BadServerNotConnected",
                 UNIX_EPOCH + Duration::from_millis(1_700_000_000_123),
-            );
+            )
+            .with_replay_policy(ReplayPolicy::Idempotent);
             let json = original.to_json().unwrap();
             let restored = QueuedWrite::from_json(&json).unwrap();
             assert_eq!(restored.label, original.label);
@@ -1233,6 +1294,7 @@ mod tests {
             assert_eq!(restored.reason, original.reason);
             assert_eq!(restored.created_at, original.created_at);
             assert_eq!(restored.state, original.state);
+            assert_eq!(restored.replay_policy, original.replay_policy);
             assert_eq!(restored.write.node_id, original.write.node_id);
             let original_value = encode_variant(original.write.value.value().unwrap()).unwrap();
             let restored_value = encode_variant(restored.write.value.value().unwrap()).unwrap();
@@ -1257,6 +1319,7 @@ mod tests {
             WriteQueueState::Unknown,
             WriteQueueState::Expired,
             WriteQueueState::TargetChanged,
+            WriteQueueState::NonIdempotent,
         ] {
             let mut entry = item("terminal").with_state(state);
             assert!(!entry.mark_retryable(), "{state} 不应能被标为可重试");
@@ -1333,5 +1396,49 @@ mod tests {
             TakeOutcome::Send(entry) => assert_eq!(entry.label, "fresh"),
             outcome => panic!("未过期条目应可发送，实际: {outcome:?}"),
         }
+    }
+
+    #[test]
+    fn default_policy_is_non_idempotent_and_never_replayed() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_000);
+        let current = server("opc.tcp://127.0.0.1:4840", Some("urn:server:a"));
+        let mut entry = QueuedWrite::new(
+            "struct field write",
+            PreparedWrite {
+                node_id: ua::NodeId::numeric(2, 1001),
+                value: ua::DataValue::new(ua::Variant::scalar(ua::Double::new(1.0))),
+            },
+            target(),
+            current.clone(),
+            "连接中断",
+            now,
+        );
+        assert_eq!(entry.replay_policy, ReplayPolicy::NonIdempotent);
+        assert!(!entry.replay_policy.allows_replay());
+        entry.created_at = now;
+        let mut queue = WriteQueue::new(4);
+        assert!(queue.push(entry));
+
+        match queue.take_sendable(&current, now) {
+            TakeOutcome::Dropped(WriteQueueOutcome::Dropped { state, reason, .. }) => {
+                assert_eq!(state, WriteQueueState::NonIdempotent);
+                assert!(
+                    reason.contains("非幂等") || reason.contains("默认不自动重放"),
+                    "{reason}"
+                );
+            }
+            outcome => panic!("非幂等条目不得自动重放，实际: {outcome:?}"),
+        }
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn old_json_without_replay_policy_defaults_to_non_idempotent() {
+        let original = item("legacy").with_replay_policy(ReplayPolicy::Idempotent);
+        let mut value: Value = serde_json::from_str(&original.to_json().unwrap()).unwrap();
+        value.as_object_mut().unwrap().remove("replay_policy");
+        let restored = QueuedWrite::from_json(&value.to_string()).unwrap();
+        assert_eq!(restored.replay_policy, ReplayPolicy::NonIdempotent);
+        assert!(!restored.replay_policy.allows_replay());
     }
 }

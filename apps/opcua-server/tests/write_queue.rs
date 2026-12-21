@@ -4,9 +4,10 @@ mod common;
 
 use anyhow::{Context, Result};
 use comm_opcua::client::{
-    NamespaceScope, QueuedWrite, ServerIdentity, WriteFailureKind, WriteQueue, WriteQueueOutcome,
-    WriteQueueState, WriteTarget, browse_objects, browse_objects_scoped, classify_write_error,
-    flush_one, prepare_typed_write, read_typed_value, resolve_namespaces, write_prepared,
+    NamespaceScope, QueuedWrite, ReplayPolicy, ServerIdentity, WriteFailureKind, WriteQueue,
+    WriteQueueOutcome, WriteQueueState, WriteTarget, browse_objects, browse_objects_scoped,
+    classify_write_error, flush_one, prepare_typed_write, read_typed_value, resolve_namespaces,
+    write_prepared,
 };
 use common::{
     TempConfig, free_port, server_toml, server_toml_with_namespaces, spawn_server, wait_connectable,
@@ -125,14 +126,17 @@ fn queue_write(
     server: &ServerIdentity,
 ) {
     assert!(
-        queue.push(QueuedWrite::new(
-            label,
-            prepared,
-            target,
-            server.clone(),
-            "disconnected",
-            SystemTime::now(),
-        )),
+        queue.push(
+            QueuedWrite::new(
+                label,
+                prepared,
+                target,
+                server.clone(),
+                "disconnected",
+                SystemTime::now(),
+            )
+            .with_replay_policy(ReplayPolicy::Idempotent)
+        ),
         "队列未满时应入队"
     );
 }
@@ -600,5 +604,56 @@ async fn target_without_write_permission_is_dropped() -> Result<()> {
     assert_eq!(value, 25.0, "权限不足时值必须保持不变");
 
     stop_server(&mut second_server).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn non_idempotent_entry_is_not_replayed_to_server() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let config = TempConfig::write(port, &server_toml(port), POINTS)?;
+    let mut server = spawn_server(config.dir())?;
+    let client = wait_connectable(&endpoint).await?;
+    let scope = scope_for(&client, &[LAB_URI]).await?;
+    let discovered = browse_objects(&client, scope.primary_index()).await?;
+    let temperature = discovered
+        .get("Process.Temperature")
+        .context("未发现 Temperature")?;
+    let prepared = prepare_typed_write(&client, temperature, "77").await?;
+    let target =
+        WriteTarget::from_node_id(temperature, LAB_URI, Some("Process.Temperature".into()))?;
+    let server_identity = ServerIdentity::new(endpoint.clone(), None);
+
+    let mut queue = WriteQueue::new(4);
+    assert!(queue.push(QueuedWrite::new(
+        "Temperature = 77",
+        prepared,
+        target,
+        server_identity.clone(),
+        "disconnected",
+        SystemTime::now(),
+    )));
+
+    let outcome = flush_one(
+        &client,
+        &mut queue,
+        &server_identity,
+        &scope,
+        Duration::from_secs(2),
+    )
+    .await
+    .context("队列非空时应返回丢弃结果")?;
+    match outcome {
+        WriteQueueOutcome::Dropped { state, reason, .. } => {
+            assert_eq!(state, WriteQueueState::NonIdempotent);
+            assert!(reason.contains("非幂等") || reason.contains("默认不自动重放"));
+        }
+        other => panic!("未声明幂等的条目应被丢弃，实际: {other:?}"),
+    }
+    assert!(queue.is_empty());
+    let value: f64 = read_typed_value(&client, temperature).await?.parse()?;
+    assert_eq!(value, 25.0, "非幂等写入不得自动补发");
+
+    stop_server(&mut server).await;
     Ok(())
 }

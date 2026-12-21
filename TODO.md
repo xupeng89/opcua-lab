@@ -102,13 +102,19 @@
 
 ### T1.3 明确队列持久化与命令安全策略
 
-- [ ] 先实现进程内跨会话恢复；持久化到磁盘作为单独决策，不要未经设计就把控制命令写入普通配置文件。
-- [ ] 对“非幂等写入”明确策略：默认不自动重放；仅在业务明确允许且可证明安全时启用。
-- [ ] 队列满、条目过期、Server 身份变化、目标重新解析失败均必须有可见日志/诊断信息。
+- [x] 先实现进程内跨会话恢复；持久化到磁盘作为单独决策，不要未经设计就把控制命令写入普通配置文件。
+- [x] 对“非幂等写入”明确策略：默认不自动重放；仅在业务明确允许且可证明安全时启用。
+- [x] 队列满、条目过期、Server 身份变化、目标重新解析失败均必须有可见日志/诊断信息。
 - 验收：
     - 每种丢弃/阻塞原因均有可定位的日志或 TUI 状态。
     - 队列满时不会静默丢弃。
     - `Unknown` 结果绝不自动重放。
+- 实施记录（2026-12-21，已审核通过）：
+    - 进程内跨会话恢复：确认队列由 TUI `App` 跨会话持有、仅驻留进程内存；本期不实现磁盘持久化，也不把控制命令写入普通配置文件，该决策已同步到 `docs/成熟度与演进路线.md`。
+    - 非幂等策略：`write_queue.rs` 新增 `ReplayPolicy`（`NonIdempotent` 默认 / `Idempotent`），随条目 JSON 序列化；旧 JSON 缺少字段时按非幂等处理。`WriteQueueState` 新增 `NonIdempotent`，`take_sendable` 对未声明幂等的条目直接丢弃并给出原因。TUI 整值写入显式声明 `Idempotent`，结构字段读-改-写写入保持 `NonIdempotent` 并在 `Retryable` 失败时直接记录“不入队补发”日志。
+    - 可见日志/诊断：队列满日志补充容量；过期、Server 身份变化、目标重解析失败、拒绝、Unknown、连接阻塞沿用 `WriteQueueOutcome` 的 state + reason 日志；端点切换清空队列保留丢弃数量日志。
+    - 修改文件：`crates/comm-opcua/src/client/write_queue.rs`、`crates/comm-opcua/src/client/mod.rs`、`crates/comm-tui/src/runtime.rs`、`apps/opcua-server/tests/write_queue.rs`、`docs/成熟度与演进路线.md`、`TODO.md`。
+    - 验证：`cargo test -p comm-opcua --lib client::write_queue` 12 passed（新增默认非幂等丢弃、旧 JSON 默认非幂等用例）；`cargo test -p opcua-server --test write_queue` 8 passed（新增非幂等条目真实 Server 不补发用例）；fmt/check/clippy/workspace 全量结果见审核报告。
 
 ### T1.4 增加端到端回归测试
 
