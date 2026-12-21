@@ -1,0 +1,459 @@
+# OPC UA Lab — TODO
+
+> 本清单以 `main` 分支当前代码与 `docs/opcua_能力补全计划.md`、`docs/成熟度与演进路线.md`、`docs/CI-与性能基准.md` 为基准整理。
+>
+> **目标不是补齐 OPC UA 全部规范，而是把当前 OPC UA DA + 常用服务子集做成可长期运行、可集成 DTSP 的通信组件。**
+>
+> 状态标记：`[ ]` 未开始 · `[x]` 已完成 · `[~]` 进行中 · `[?]` 需要业务决策  
+> 优先级：`P0` 正确性/安全边界 · `P1` 业务集成 · `P2` 稳定性/性能 · `P3` 交付运维
+
+## 当前基线
+
+- 当前主分支：`main`
+- 工作区已有：`comm-core`、`comm-config`、`comm-points`、`comm-opcua`、`comm-mqtt`、`comm-modbus`、`comm-simulation`、`comm-tui`。
+- 已实现：OPC UA Server/Client、Browse/Read/Write、Subscription、重连、写入队列、认证与 ACL、Methods、Events、History、LDS/mDNS、运行时 NodeManagement 增量热更新、MQTT/Modbus 适配、Server/Client TUI。
+- 最近文档记录的回归基线：`cargo test --workspace` 为 **613 passed / 0 failed / 7 ignored**（2026-12-17）。这不是对之后每次提交的保证；开始新任务前应重新运行基线。
+- 本清单不把已经落地的 FreshnessPolicy、CollectorSource 框架、MultiSource、MQTT/Modbus 适配、订阅统计、点位热更新再次列为待开发项。
+
+## 0. 开工前：确认当前基线
+
+- [ ] **T0.1 重新运行格式、静态检查和全量测试**
+  - 位置：整个 workspace。
+  - 执行：
+    ```bash
+    cargo fmt --all --check
+    cargo clippy --workspace --all-targets -- -D warnings
+    cargo build --workspace --all-targets
+    cargo test --workspace
+    ```
+  - 验收：
+    - 四条命令全部成功。
+    - 记录测试总数、passed/failed/ignored、运行平台、Rust 版本和 commit SHA。
+    - 如果当前基线失败，先修复或单独记录已有失败，不要把失败归因于后续任务。
+
+- [ ] **T0.2 建立任务分支**
+  - 执行：
+    ```bash
+    git switch main
+    git pull --ff-only
+    git switch -c feat/reliability-hardening
+    ```
+  - 验收：后续 P0 改动不直接堆在 `main` 上；每个任务独立提交，便于回滚和审查。
+
+---
+
+## 1. P0 — 客户端写入队列跨服务端重启恢复
+
+**现状与问题**
+
+当前队列位于 `crates/comm-opcua/src/client/write_queue.rs`。`PreparedWrite` 保存的是已经解析的 `NodeId`。同一 Server 进程内断线重连可继续补发；如果 Server 重启后 NamespaceIndex 发生变化，原 NodeId 可能指向错误节点。当前文档已明确记录此限制。
+
+**涉及代码**
+
+- `crates/comm-opcua/src/client/write.rs`
+- `crates/comm-opcua/src/client/write_queue.rs`
+- `crates/comm-opcua/src/client/namespace.rs`
+- `crates/comm-opcua/src/client/browse.rs`
+- `apps/opcua-client-tui/src/`（队列由 TUI App 跨会话持有）
+- `apps/opcua-server/tests/write_queue.rs`
+- `apps/opcua-server/tests/reconnect.rs`
+
+### T1.1 调整排队数据模型，保存稳定身份而非只保存 NodeId
+
+- [ ] 为 `QueuedWrite` 增加可重解析的目标身份：
+  - Server 身份：至少记录 endpoint/ApplicationUri（以当前连接配置能稳定取得的字段为准）。
+  - 节点身份：优先保存 `namespace_uri + identifier + identifier_type`；若来源是配置点位，再保存业务点位路径/配置 ID。
+  - 保留原始 `PreparedWrite` 作为当前会话快速发送缓存，但不能把它作为跨 Server 重启后的唯一依据。
+- [ ] 为写入条目增加创建时间、入队原因和过期策略；不要无界持久化或无限期重放旧命令。
+- [ ] 队列条目必须明确区分 `Pending`、`Retryable`、`Rejected`、`Unknown`、`Expired`、`TargetChanged` 等结果语义；可以沿用现有枚举并扩展，不要求机械照搬名称。
+- 验收：
+  - 序列化/反序列化后仍能恢复稳定节点身份与写入值。
+  - 不把超时或通信中断后的 `Unknown` 写入重新标记为可重试。
+  - 切换到不同 Server 时旧队列不会被发送到新 Server。
+
+### T1.2 重连后重新解析 Namespace 与 NodeId
+
+- [ ] 在连接恢复流程中重新读取 NamespaceArray，按 NamespaceUri 获取当前 NamespaceIndex。
+- [ ] 用稳定节点身份重新构造 NodeId；对配置路径目标，使用现有 `TranslateBrowsePathsToNodeIds` 主路径，必要时回退 Browse。
+- [ ] 对重新解析出的节点执行一次属性/权限校验，确认目标仍存在、数据类型兼容、当前用户可写。
+- [ ] 无法唯一解析、目标被删除、数据类型改变或权限不足时，将该条目标记为不可自动发送并显示原因。
+- 验收：
+  - 测试 Server 重启后故意改变 Namespace 注册顺序，队列仍写入正确点位。
+  - 删除目标点位或改变目标类型时，不会误写到其他节点。
+  - 重连补发顺序保持 FIFO。
+
+### T1.3 明确队列持久化与命令安全策略
+
+- [ ] 先实现进程内跨会话恢复；持久化到磁盘作为单独决策，不要未经设计就把控制命令写入普通配置文件。
+- [ ] 对“非幂等写入”明确策略：默认不自动重放；仅在业务明确允许且可证明安全时启用。
+- [ ] 队列满、条目过期、Server 身份变化、目标重新解析失败均必须有可见日志/诊断信息。
+- 验收：
+  - 每种丢弃/阻塞原因均有可定位的日志或 TUI 状态。
+  - 队列满时不会静默丢弃。
+  - `Unknown` 结果绝不自动重放。
+
+### T1.4 增加端到端回归测试
+
+- [ ] 扩展 `apps/opcua-server/tests/write_queue.rs`：
+  - 同一 Server 断线重连补发。
+  - Server 重启且 NamespaceIndex 改变后补发。
+  - Server 重启且目标点位删除。
+  - 目标数据类型改变。
+  - 切换到不同 endpoint。
+  - 写请求超时/中途断线，验证 `Unknown` 不重放。
+  - 队列容量耗尽与过期。
+- 执行：
+  ```bash
+  cargo test -p opcua-server --test write_queue -- --nocapture
+  cargo test -p opcua-server --test reconnect -- --nocapture
+  cargo test --workspace
+  ```
+- 完成标准：以上场景全部通过，并在测试中断言最终目标值，不能只断言队列长度或连接状态。
+
+---
+
+## 2. P0 — Browse 权限信息泄露边界
+
+**现状与问题**
+
+`crates/comm-opcua/src/client/browse.rs` 的客户端浏览逻辑会检查 `UserAccessLevel`，但这不等于服务端对 Browse 引用进行了权限裁剪。当前能力文档明确指出：受限子节点可能仍通过父节点 Browse 暴露 NodeId/BrowseName。直接 Browse、属性读取和 `TranslateBrowsePaths` 的权限控制已有部分保护，但父节点枚举仍需验证。
+
+**涉及代码**
+
+- `crates/comm-opcua/src/server/address_space.rs`
+- `crates/comm-opcua/src/server/node_registry.rs`
+- `crates/comm-opcua/src/server/builder.rs`
+- `crates/comm-opcua/src/client/browse.rs`
+- `apps/opcua-server/tests/`（新增独立 ACL/Browse 集成测试）
+
+### T2.1 固化安全行为测试矩阵
+
+- [ ] 创建至少两个用户/角色：允许访问、拒绝访问。
+- [ ] 建立一个父对象，下面包含公开点位和受限点位。
+- [ ] 分别验证：
+  - Browse 父对象；
+  - 直接 Browse 受限节点；
+  - Read 受限节点属性和值；
+  - TranslateBrowsePaths 查询受限节点；
+  - 订阅受限节点；
+  - 通过 TUI 节点树浏览。
+- 验收：
+  - 测试明确区分“节点不可读”和“节点身份不可见”。
+  - 记录每个服务实际返回的 StatusCode 与引用内容。
+  - 不以客户端过滤结果作为服务端安全验证结论。
+
+### T2.2 选择并实现服务端裁剪方案
+
+- [ ] 先确认当前 open62541 版本/绑定是否有可用的 Browse 回调或服务层拦截点。
+- [ ] 若没有合适的底层钩子，评估在 `comm-opcua` 上层代理 Browse 的可行性；必须覆盖 BrowseNext/ContinuationPoint，不能只裁剪第一页。
+- [ ] 若无法在当前架构中可靠裁剪，明确记录风险，并将“节点存在性/NodeId 可见性”作为已知安全限制；不要宣称 ACL 已完全隐藏节点。
+- [ ] 不要为解决单一限制贸然替换整个 open62541 栈；先做最小 PoC 并测量兼容性。
+- 验收：
+  - 未授权用户通过父对象 Browse 和 BrowseNext 均无法获得受限节点的 NodeId/BrowseName（如果方案目标是隐藏节点）。
+  - 授权用户仍能正常浏览、读取、订阅。
+  - UaExpert/asyncua 互操作测试行为一致。
+
+### T2.3 回归验证
+
+- 执行：
+  ```bash
+  cargo test -p opcua-server --test auth -- --nocapture
+  cargo test -p opcua-server --test interop -- --ignored --nocapture
+  cargo test --workspace
+  ```
+- 完成标准：安全测试矩阵通过；文档准确描述“拒绝读取”与“隐藏节点”之间的差别。
+
+---
+
+## 3. P1 — 将真实 DTSP 数据源接入 CollectorSource
+
+**现状与问题**
+
+数据源抽象已经存在于 `comm-core::source`，`comm-simulation` 已有 `SimulationSource`、`StaticSource`、`CollectorSource`、`MultiSource`。`comm-modbus` 和 `comm-mqtt` 也已具备协议适配能力。当前缺少的是 DTSP 真实运行时数据源适配，而不是再造一套 Source trait。
+
+**涉及代码**
+
+- `crates/comm-core/src/source.rs`
+- `crates/comm-simulation/src/lib.rs`
+- `crates/comm-points/src/points.rs`
+- `crates/comm-points/src/validator.rs`
+- `crates/comm-modbus/src/`
+- `crates/comm-mqtt/src/`
+- `apps/opcua-server/src/main.rs`
+- 建议新增：`crates/comm-dtsp-source/`（仅在 DTSP 依赖边界明确后创建）
+
+### T3.1 定义 DTSP 点位映射契约
+
+- [ ] 先列出 DTSP 数据模型到 `PointValue` 的映射表：
+  - DTSP 点位唯一 ID；
+  - OPC UA 点位 ID/路径；
+  - 数据类型；
+  - 读写权限；
+  - 采样周期；
+  - 质量码映射；
+  - 源时间戳来源；
+  - 写入回调/命令下发入口。
+- [ ] 明确哪些值由 DTSP 仿真核心提供、哪些值允许 OPC UA Client 写回。
+- [ ] 明确单位、枚举、数组、结构体字段的映射规则。
+- 验收：提供一份可评审的映射表和至少 10 个代表性点位样例；没有映射规则前不开始批量接入。
+
+### T3.2 实现适配器，不侵入 OPC UA 协议层
+
+- [ ] 适配器实现 `PointValueSource`，使用 `CollectorHandle::publish` / `publish_with_time` 推送值。
+- [ ] 通过 `PointUpdateSink` 写入共享 PointStore；不要让 DTSP 适配器直接操作 `UA_Server`。
+- [ ] 通过现有 `WriteBackQueue` 或明确的 DTSP 命令接口接收 OPC UA 写入，不在采集回调线程里同步等待长计算。
+- [ ] 点位配置 generation 变化时重建/刷新映射；删除点位后停止继续发布。
+- [ ] 采集失败时发布 Bad 质量；恢复后恢复真实质量，不用旧值伪装成新值。
+- 验收：
+  - 采集线程不被 OPC UA 网络操作阻塞。
+  - 高频同点位更新可以合并，内存不会随生产速率无限增长。
+  - 热重载后新增、删除、类型变更点位均有明确行为。
+  - 每个点位保持单一权威来源；本项目不实现同点位多源仲裁。
+
+### T3.3 建立 DTSP 适配器集成测试
+
+- [ ] 用 fake DTSP producer 测试正常更新、Bad 质量、源时间戳、断开恢复、写回。
+- [ ] 增加真实 OPC UA Client 端到端测试：读值、订阅通知、客户端 Write 触发 DTSP 回调。
+- [ ] 测试热更新时旧映射不再写入新点位。
+- 执行：
+  ```bash
+  cargo test -p opcua-server --test source -- --nocapture
+  cargo test -p comm-core
+  cargo test --workspace
+  ```
+- 完成标准：不依赖真实 DTSP 环境也能通过 fake producer 测试；真实 DTSP 环境另做手工验收记录。
+
+---
+
+## 4. P1 — FreshnessPolicy 的工业时间语义
+
+**现状与问题**
+
+`crates/comm-core/src/point/freshness.rs` 已实现陈旧质量判定；`PointValueUpdate.source_time` 已用于 OPC UA SourceTimestamp。但文档指出，陈旧判定仍主要基于本地接收时间，没有按点位阈值与设备时钟偏差校准。不能简单用设备时间直接替代本地单调时钟，否则设备时钟漂移/回拨会造成错误判定。
+
+### T4.1 明确时间字段语义
+
+- [ ] 区分并记录：
+  - `source_time`：设备实际采样时刻；
+  - `received_at`：本进程收到样本时刻（建议单调时钟用于 elapsed 判定，同时保留 wall-clock 用于展示）；
+  - OPC UA SourceTimestamp / ServerTimestamp。
+- [ ] 明确设备时间在未来、时间回拨、无时间戳、重复时间戳、时钟漂移时的策略。
+- 验收：文档给出时间语义和状态转换表；不把设备时钟偏差误判为链路断开。
+
+### T4.2 增加按点位/数据源配置的陈旧阈值
+
+- [ ] 在 `comm-points` 配置模型中设计可选 `stale_after_ms`，优先级建议：点位配置 > 数据源配置 > 全局 `reliability.stale_after_ms` > 默认值。
+- [ ] 校验 0 值、过大值与配置热更新行为。
+- [ ] 保持现有默认值与旧配置兼容。
+- 验收：
+  - 不配置时行为与当前版本一致。
+  - 不同点位可以使用不同阈值。
+  - 修改阈值热更新后无需重启 Server。
+
+### T4.3 增加时间边界测试
+
+- [ ] 覆盖：采样周期接近阈值、发布间隔大于采样周期、设备时间落后/超前、时钟回拨、断线后旧缓存样本到达、Bad 恢复 Good。
+- 执行：
+  ```bash
+  cargo test -p comm-core
+  cargo test -p opcua-server --test source -- --nocapture
+  cargo test --workspace
+  ```
+- 完成标准：质量转换与时间戳行为有自动化测试，不依赖人工观察 TUI。
+
+---
+
+## 5. P1 — 补齐类型系统的明确边界（按 DTSP 需求裁剪）
+
+**现状与问题**
+
+当前已有标量、枚举、一维数组、结构体、自定义 Structure DataType、ObjectType/VariableType 等能力。仍有结构嵌套、结构数组、Optional/Union、结构历史记录等限制。此项不应为了规范覆盖率一次性全部实现。
+
+### T5.1 先确定 DTSP 必须支持的类型集合
+
+- [ ] 从 DTSP 实际模型收集类型样本，按“必须支持/暂不支持”分类。
+- [ ] 至少确认：嵌套结构、结构数组、可选字段、联合类型、结构体历史、类型成员嵌套对象/方法是否真实需要。
+- [ ] 输出类型兼容矩阵：配置解析、UA DataType、读、写、订阅、History、MQTT/Modbus 映射、TUI 展示。
+- 验收：没有真实业务样本支撑的类型能力先标记为延期，不进入开发。
+
+### T5.2 优先补齐被确认的类型切片
+
+- [ ] 每次只实现一种类型能力，禁止同时改动全部编码/历史/桥接链路。
+- [ ] 若实现结构体数组/嵌套结构，先完成 `comm-points` 类型模型与验证，再接入 `comm-opcua` DataType 编码。
+- [ ] 结构点历史若进入范围，明确存储格式、Schema 版本、查询/更新语义与旧数据兼容策略。
+- 验收：
+  - 每种新增类型有配置解析、非法配置、UA 编码/解码、读写、订阅、热更新测试。
+  - 支持范围写入 README 的项目能力介绍之外的独立能力文档；README 继续保持简洁项目介绍。
+
+---
+
+## 6. P2 — 工业级长时间运行与并发验证
+
+**现状**
+
+已有 `apps/opcua-server/tests/stress.rs`，包括 1k/10k 点位完整链路和 ignored soak；已有 `scripts/monitor-process.sh`；CI 当前覆盖 Ubuntu 与 macOS，不覆盖 Windows。
+
+### T6.1 建立可重复的 1 小时 Soak 基线
+
+- [ ] 在专用机器运行：
+  ```bash
+  STRESS_SOAK_SECS=3600 cargo test -p opcua-server --test stress soak -- --ignored --nocapture
+  ```
+- [ ] 同时采集 Server 进程资源：
+  ```bash
+  ./scripts/monitor-process.sh "$(pgrep -n opcua-server)" 1 3600 > soak-1h.csv
+  ```
+- [ ] 若测试会启动/停止子进程，先确认 `pgrep` 取到的是被测 Server PID；必要时用测试日志打印 PID 后再监控。
+- 验收：
+  - 记录 CPU 平均/峰值、RSS 平均/峰值、测试期间错误数、重连次数。
+  - 无持续增长的 RSS 趋势、无残留任务/线程、无重复订阅。
+  - 1 小时结束后 Server 与 Client 可正常退出。
+
+### T6.2 增加 24 小时运行计划（非每次 PR 必跑）
+
+- [ ] 将 24h soak 作为手动/夜间任务，不阻塞普通 CI。
+- [ ] 场景至少包括：稳定订阅、批量读取、低频写入、周期性断网恢复、Server 重启、点位增量热更新。
+- [ ] 保存 CSV、日志、commit SHA、机器规格与配置文件副本。
+- 验收：形成可比较的历史报告；发现资源增长时必须定位到任务/订阅/缓存，而不是只记录“内存变大”。
+
+### T6.3 扩展多客户端与故障组合场景
+
+- [ ] 逐步增加 1/5/20 个客户端并发读写订阅。
+- [ ] 组合验证：单客户端断开、Server 重启、证书轮换、热更新、慢消费者、客户端退出。
+- [ ] 检查写入顺序、订阅恢复、会话清理、监控项释放和资源曲线。
+- 验收：每个场景有明确通过条件与结果记录；性能数字与纯 PointStore Criterion 基准分开统计。
+
+### T6.4 完善性能指标
+
+- [ ] 在现有 stress 测试输出中统一统计：
+  - 启动到可连接时间；
+  - Browse/点位发现时间；
+  - 单点/批量 Read、Write 延迟；
+  - Subscription 首次通知延迟与变更通知延迟；
+  - 多客户端吞吐与错误率。
+- [ ] 统一输出 CSV 或 JSON，方便跨 commit 对比。
+- 验收：至少有 1k/10k 点位基线；性能退化能关联到 commit 和运行环境。
+
+---
+
+## 7. P2 — Client TUI 订阅管理视图
+
+**现状**
+
+订阅统计与通知计数已落地；当前缺少面向用户的 Subscription/MonitoredItem 管理视图。
+
+- [ ] 展示当前 Session 下的 Subscription 列表：Subscription ID、Publishing Interval、Lifetime/KeepAlive（若 API 可取得）、监控项数量、通知数、最后通知时间。
+- [ ] 展示 MonitoredItem：NodeId/业务路径、Sampling Interval、Queue Size、监控状态、最近 StatusCode。
+- [ ] 支持单个 MonitoredItem 暂停/恢复或移除；如果底层绑定不支持，明确显示不可操作，不做假按钮。
+- [ ] 支持按点位路径过滤和查看订阅失败原因。
+- 涉及位置：
+  - `crates/comm-opcua/src/client/subscription.rs`
+  - `crates/comm-opcua/src/client/diagnostics.rs`
+  - `apps/opcua-client-tui/src/`
+- 验收：
+  - 新建/移除监控项后，服务端与客户端计数一致。
+  - 切换 Server、断线重连、退出 TUI 后不残留监控项。
+  - pty 冒烟测试覆盖主要按键与视图切换。
+- 执行：
+  ```bash
+  cargo test -p comm-opcua
+  cargo test --workspace
+  ```
+
+---
+
+## 8. P3 — 安全能力观察项（有客户/项目需求再启动）
+
+以下项目不是当前主线阻塞项。没有互操作或客户需求时，不排期。
+
+### T8.1 外部 GDS 集成（优先于自建 GDS Server）
+
+- [ ] 选定一个外部 GDS 实现，验证注册、证书申请、签发、信任列表分发与撤销流程。
+- [ ] 定义与当前本地 CA/CSR 审批流程的边界，避免维护两套证书权威。
+- 验收：完成至少一套端到端证书生命周期演练。
+
+### T8.2 ECC 安全策略与 X509 User Token
+
+- [ ] 先确认 open62541 版本、绑定与目标设备的策略兼容性。
+- [ ] 增加安全策略协商和拒绝降级测试。
+- [ ] 增加 X509 User Token 的身份映射、证书信任与 ACL 测试。
+- 验收：至少与一个独立 OPC UA Server/Client 完成互操作；不能只以本项目自连成功作为验收。
+
+### T8.3 TransferSubscriptions
+
+- [ ] 评估当前会话重建/会话重激活策略是否已满足 DTSP 需求。
+- [ ] 只有在跨 Session 转移确有需求时，才实现并测试 TransferSubscriptions。
+- 验收：定义 Session 失效、SecureChannel 续期、Server 重启三种不同故障下的预期语义。
+
+---
+
+## 9. P3 — 部署、可观测性与平台交付
+
+### T9.1 外部可观测性
+
+- [ ] 将现有诊断指标整理为稳定的指标命名与标签规范。
+- [ ] 增加 Prometheus exporter（可独立 crate 或独立 HTTP 监听，不要把 HTTP 服务塞进协议热路径）。
+- [ ] 指标至少覆盖：连接/Session 数、订阅/MonitoredItem 数、通知数、Bad 通知数、PointStore 点位数、写回队列长度、采集异常数、热更新成功/失败数。
+- [ ] 日志统一包含 timestamp、level、component、connection/server identity、correlation id（可取得时）。
+- 验收：可用 Prometheus 抓取；指标不会因 NodeId/点位 ID 无限增长而造成高基数。
+
+### T9.2 进程生命周期与配置恢复
+
+- [ ] 定义 Server 优雅关闭顺序：停止接入新操作 → 停止采集源 → 结束订阅/Session → flush 历史/审计/配置 → 释放 UA Server。
+- [ ] 定义异常退出后的恢复策略与外部进程守护方式；不要在应用内部实现复杂进程管理器。
+- [ ] 为关键配置、证书、信任列表、历史数据库定义备份/恢复说明。
+- 验收：SIGINT/SIGTERM 后无数据文件损坏；重启后配置与证书状态可恢复；未完成写入的语义明确。
+
+### T9.3 Windows 支持评估与验证
+
+- [ ] 单独处理 `scripts/gen-dev-certs.sh` 的 Windows 路径（PowerShell 或 Git Bash）。
+- [ ] 验证 open62541 bundled CMake、bindgen、LLVM/Clang 与 MSVC 工具链。
+- [ ] 增加 Windows GitHub Actions runner，只有在本地与 CI 都稳定后再启用必需检查。
+- 验收：Windows 能完成 `cargo build --workspace --all-targets` 和 `cargo test --workspace`；不以“能编译某一个 crate”作为支持完成。
+
+---
+
+## 10. 暂不纳入本轮计划
+
+以下事项明确延期，除非 DTSP 或目标客户提出需求：
+
+- [ ] PubSub（当前 Client/Server DA + 常用服务子集不依赖它）。
+- [ ] Server Redundancy（需要明确冗余拓扑、状态同步与切换语义后再做）。
+- [ ] 自建完整 GDS Server。
+- [ ] OPC UA 全量信息模型/全部服务集覆盖。
+- [ ] Methods 长任务/异步作业框架（当前短动作同步调用已满足基础命令下发）。
+- [ ] 同一点位多源冗余仲裁（当前约束是每个点位一个权威来源）。
+- [ ] 为 TUI 做大规模重构；TUI 以验证通信行为和日常运维为目标，不作为通信核心架构中心。
+
+---
+
+## 推荐执行顺序
+
+| 顺序 | 任务 | 交付物 | 阻塞关系 |
+|---|---|---|---|
+| 1 | T0 基线确认 | 新的测试基线记录 | 无 |
+| 2 | T1 写入队列稳定身份与重映射 | 代码 + Server 重启测试 | 无 |
+| 3 | T2 Browse ACL 泄露验证/裁剪决策 | 安全测试矩阵 + 结论 | 无 |
+| 4 | T4 时间语义与点位陈旧阈值 | 配置 + 单元/集成测试 | 可与 T1/T2 并行 |
+| 5 | T3 DTSP 数据源映射与适配 | 映射表 + Adapter + E2E | 需要 DTSP 接口信息 |
+| 6 | T6 Soak/多客户端验证 | CSV + 稳定性报告 | T1/T3 完成后更有价值 |
+| 7 | T7 TUI 订阅管理 | 交互视图 + pty 测试 | 不阻塞核心通信 |
+| 8 | T9 运维与平台交付 | 部署/监控/Windows 文档 | 进入交付阶段再做 |
+| 9 | T8 GDS/ECC/TransferSubscriptions | 互操作报告 | 需求触发 |
+
+## 每个任务的完成规则
+
+一个任务只有同时满足以下条件，才允许从 `[ ]` 改为 `[x]`：
+
+1. **代码完成**：实现位于正确 crate，协议层与业务层边界没有被破坏。
+2. **自动化验证**：至少有针对新增行为的单元测试或真实 Server/Client 集成测试。
+3. **回归通过**：相关测试通过；最终合并前执行 `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`。
+4. **失败语义明确**：超时、断线、权限拒绝、目标不存在、配置错误均有可解释结果，不允许静默吞错。
+5. **文档同步**：更新对应专题文档和验收结果；不要把详细架构/路线图塞回 README。
+6. **可回滚**：每个独立能力尽量单独提交，不把无关重构混入功能提交。
+
+## 变更记录
+
+| 日期 | 变更 | 说明 |
+|---|---|---|
+| 2026-12-21 | 初版 | 根据 `main` 当前文档与代码目录整理；未声称已在本地执行测试。 |
