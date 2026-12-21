@@ -205,6 +205,13 @@
     cargo test --workspace
     ```
 - 完成标准：安全测试矩阵通过；文档准确描述“拒绝读取”与“隐藏节点”之间的差别。
+- 实施记录（2026-12-21，已审核通过）：
+    - 回归执行：未修改代码、测试或配置，仅按 T2.3 要求执行回归命令并核对文档。
+    - `cargo test -p opcua-server --test auth -- --nocapture`：2 passed / 0 failed / 0 ignored（35.64s）；viewer 父对象 Browse 与每页 1 条 BrowseNext 均仅返回 `Temperature`，直接 Browse、6 项属性读取、TranslateBrowsePaths 与订阅通知均按矩阵拒绝；operator 浏览、读取与订阅正常，TUI viewer 树仅含 `Process.Temperature`。
+    - `ASYNCUA_PYTHON=/tmp/opcua_interop_venv/bin/python cargo test -p opcua-server --test interop -- --ignored --nocapture`（临时 venv 为 asyncua 2.2.0）：2 passed / 0 failed / 0 ignored（2.08s）；`our_client_against_asyncua_server` 与 `asyncua_client_against_our_server` 通过，输出 `BROWSE_OK`、`READ 25.0`、`WRITE_OK 30.5`、`SUBSCRIBE_OK`、`CLIENT_OK`。
+    - `cargo test --workspace`：首次出现 `history_read_processed_average` 的 `server 在 30s 内未变为可连接`（并发启动环境超时；未修改测试或断言）；单独运行 `cargo test -p opcua-server --test history` 为 19 passed / 0 failed（12.00s），随后再次执行 `cargo test --workspace` 为 788 passed / 0 failed / 7 ignored（EXIT 0）。
+    - 文档核对：`docs/安全配置与多实例.md` 的矩阵与结论边界已明确区分“节点不可读”（直接 Browse、属性/值读取、路径解析与订阅通知均被拒）与“节点身份不可见”（父对象引用枚举及 BrowseNext 续页均由服务端裁剪）；`docs/成熟度与演进路线.md` 第 4 条已同步服务端裁剪与内部布局依赖。未发现残留“父对象 Browse 仍泄露受限节点”的当前结论；UaExpert 未安装，手工验证仍未执行（已在 T2.2 记录）。
+    - 修改文件：`TODO.md`（仅追加 T2.3 实施记录）。
 
 ---
 
