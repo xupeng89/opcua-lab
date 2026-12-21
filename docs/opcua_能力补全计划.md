@@ -195,15 +195,15 @@
 - 多 Server 绘制开销收口：一次发布内的点位更新/事件先合并再画一帧；快照按标签 250ms 节流、通道有界（8 份）、主循环每轮只取最新一份；10,000 点位克隆基线约 0.8ms/次（debug），日志 120 条与事件队列 1024 条均有上限。基线用例 `app_clone_cost_at_ten_thousand_points`（`--ignored` 手动跑）。
 - 键位收敛：大写作用于工作区/当前 Server 的监听范围，小写只作用于会话；`Ctrl-C` 一律整体退出（不再只结束当前标签），分组面板不再响应 `d` 扫描；完整分层表见 `docs/TUI-使用与测试.md` 的「快捷键」。
 
-## 6.3 服务端 TUI 监控面板（已完成，2026-12-04）
+## 6.3 服务端 TUI 监控面板（已完成，2026-12-04；2026-12-21 重构为两页）
 
-服务端 TUI 不再复用客户端的三列调试布局，而是以服务端身份和运行状态为主：
+服务端 TUI 以服务端身份和运行状态为主，分两个主页面（`F1`/`F2` 切换，默认 F1 首页）；Client TUI 不分页。`App.server_monitor` / `App.server_id` 作为模式开关，`App.server_page` 记录当前页：
 
-- `App.server_monitor` / `App.server_id` 作为模式开关；顶部 `Server overview` 显示实例/端点、连接状态、Sessions、Points、Browse 方式与质量统计，宽屏追加 Uptime、Sim updates、Writes、Rejects 和进程 CPU/RSS，终端高度不足 30 行时进入 compact。
-- 右侧上半 `Server instances` 显示 `--server` 主实例和其他启用实例（`St` / `Cli` 列，`Cli` 扣除监控连接自身），下半 `Point details` 复用原有节点详情。
-- 底部默认 `Server log`，接入子进程 stdout/stderr；`e` 聚焦当前页签，`Tab` 在 `Server log` / `UA events` 间切换。日志面板高度随终端高度伸缩。
-- Controls 固定两行，窄屏也能完整显示 `e log`、`Tab disc`、`X clear`、`A all` 等动作；列宽在 80 列下仍能显示 `opcua-secondary`。
-- 已通过 `cargo test -p comm-tui -p opcua-server-tui`，并在真实 PTY 的 120x40 与 80x24 下冒烟；服务端实例表、日志、Point details 与 compact header 均正常。
+- **F1 Overview（首页，默认）**：顶部连接/运行摘要（实例/端点、连接状态、Sessions、Points、Browse 方式与质量统计，宽屏追加 Uptime、Sim updates、Writes、Rejects 和进程 CPU/RSS，终端高度不足 30 行进入 compact）；`Configuration (read-only)` 只读配置摘要（profile、连接 ID、server 配置路径、points.toml 路径、数据源、安全策略/模式、用户认证、证书路径，启动快照、运行期不可编辑）；`Server instances` 显示 `--server` 主实例和其他启用实例（`St` / `Cli` 列，`Cli` 扣除监控连接自身）；`Server log` 占满剩余高度、恒聚焦，方向键直接滚动，`Tab` 切 `UA events`，`e`/`Esc` 不退出焦点。首页不放节点树。
+- **F2 Points（次页）**：三列 Nodes / Live values / `Point details`（右列整列给详情，实例表已移到首页）；节点树导航、`r/w/c` 读写、`1/2/3` 浏览方式、`g` Watch Views、`/` 过滤、`Tab` 发现列表只在本页生效；不画底部日志面板，只在 Controls 上方留一行 `Last: <最近一条日志>`（有未读/丢弃 UA 事件时变黄并尾注 `Events: N unread · M dropped (F1)`），完整日志按 `F1` 回首页看，`e`/`x` 在次页不作用于日志。
+- `S` 安全页与 `i` Point page 仍是覆盖层，在两页之上弹出；切页（`set_server_page`）会清空模态/输入态与日志滚动偏移。
+- Controls：首页单行（`F1/F2 switch · ↑↓/jk scroll · Tab log/events · x clear · S security · q quit`），次页两行（含 `F1 log/home`）；80 列下仍能显示 `opcua-secondary`。
+- 已通过 `cargo test -p comm-tui -p opcua-server-tui`（含首页/次页布局与 F1/F2 切页用例），并在 120x40 与 80x24 下验证两页均不越界。
 
 ## 7. P3：History 趋势（已完成）
 

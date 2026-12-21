@@ -1,4 +1,4 @@
-use crate::state::{App, BrowseMode, Entry, EventPaneTab, InputMode, ServerSummary};
+use crate::state::{App, BrowseMode, Entry, EventPaneTab, InputMode, ServerPage, ServerSummary};
 use comm_core::PointQuality;
 use comm_opcua::client::ServerMetrics;
 use ratatui::{
@@ -543,6 +543,225 @@ fn build_device_rows(app: &App) -> DeviceWindow {
     }
 }
 
+/// 日志/事件面板：Overview 页占满主体，Points 页作为底部窄条。
+/// 标题随页签/聚焦/滚动位置变化；聚焦时边框青色高亮。
+/// 按显示宽度把一条日志硬折成多行（CJK 等宽字符按 2 列计，口径与 ratatui 渲染一致）。
+///
+/// 返回的每一行宽度都 ≤ `width`，渲染时不会因 ratatui 自动折行多占行；制表符按 4 个空格展开。
+fn wrap_log_line(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    let mut used = 0usize;
+    for ch in text.replace('\t', "    ").chars() {
+        let ch_width = Span::raw(ch.to_string()).width();
+        if used + ch_width > width && !current.is_empty() {
+            lines.push(std::mem::take(&mut current));
+            used = 0;
+        }
+        current.push(ch);
+        used += ch_width;
+    }
+    if !current.is_empty() || lines.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
+/// 日志面板的可见窗口：按显示宽度预折行后从最新一条向上填满 `row_height` 行。
+///
+/// 返回 `(entry_start, entry_end, lines)`：`[entry_start, entry_end)` 是窗口内的日志条目
+/// 下标（标题 `起-止/总数` 用）；`lines` 是已折好的显示行（旧→新）。最新一条日志总在最
+/// 底部，除非单条自身超过整屏，否则完整显示；只有最旧那条放不下时从头部截掉，保持底部对齐。
+fn log_panel_view(app: &App, width: usize, row_height: usize) -> (usize, usize, Vec<String>) {
+    let total = app.logs.len();
+    if total == 0 || row_height == 0 {
+        return (total, total, Vec::new());
+    }
+    // log_scroll 按日志条目计：0 为跟随最新，1 为向上翻一条。
+    let end = total - app.log_scroll.min(total.saturating_sub(1));
+    let width = width.max(1);
+    let mut blocks: Vec<Vec<String>> = Vec::new();
+    let mut used = 0usize;
+    let mut cursor = end;
+    while cursor > 0 {
+        let wrapped = wrap_log_line(&app.logs[cursor - 1], width);
+        let remaining = row_height - used;
+        if wrapped.len() <= remaining {
+            used += wrapped.len();
+            blocks.push(wrapped);
+            cursor -= 1;
+        } else {
+            // 放不下整条：若是窗口最旧一条则只显示其尾部，填满剩余高度并保持底部对齐。
+            if remaining > 0 {
+                blocks.push(wrapped[wrapped.len() - remaining..].to_vec());
+                cursor -= 1;
+            }
+            break;
+        }
+    }
+    let mut lines = Vec::with_capacity(used);
+    for block in blocks.into_iter().rev() {
+        lines.extend(block);
+    }
+    (cursor, end, lines)
+}
+
+/// 单行预览：超出 `width` 时从尾部截断并补 `…`，明确提示还有内容（完整日志看 F1）。
+fn preview_line(text: &str, width: usize) -> String {
+    if Line::raw(text).width() <= width {
+        return text.to_owned();
+    }
+    if width == 0 {
+        return String::new();
+    }
+    // 留 1 列给省略号。
+    let limit = width.saturating_sub(1);
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in text.replace('\t', "    ").chars() {
+        let ch_width = Span::raw(ch.to_string()).width();
+        if used + ch_width > limit {
+            break;
+        }
+        out.push(ch);
+        used += ch_width;
+    }
+    out.push('…');
+    out
+}
+
+fn draw_event_panel(frame: &mut Frame, app: &App, area: Rect) {
+    let inner_width = usize::from(area.width.saturating_sub(2)).max(1);
+    let inner_height = usize::from(area.height.saturating_sub(2)).max(1);
+    // 日志按显示宽度预折行、从底部向上填满面板：避免自动折行把最新几条挤出可视区。
+    let log_view = (app.event_tab == EventPaneTab::Logs)
+        .then(|| log_panel_view(app, inner_width, inner_height));
+    let event_title = match (app.event_tab, app.event_focus) {
+        (EventPaneTab::Events, true) if app.server_monitor => " UA events [focus] ".to_owned(),
+        (EventPaneTab::Events, true) => " Events [focus] ".to_owned(),
+        (EventPaneTab::Logs, focus) => {
+            let base = match (focus, app.server_monitor) {
+                (true, true) => "Server log [focus]",
+                (true, false) => "Logs [focus]",
+                (false, true) => "Server log",
+                (false, false) => "Logs",
+            };
+            match (&log_view, app.log_scroll > 0 && !app.logs.is_empty()) {
+                (Some((start, end, _)), true) => {
+                    format!(" {base} {}-{}/{} ", start + 1, end, app.logs.len())
+                }
+                _ => format!(" {base} "),
+            }
+        }
+        (EventPaneTab::Events, false) => {
+            let mut title = " Events ".to_owned();
+            if app.unread_events > 0 {
+                title = format!(" Events ({} unread) ", app.unread_events);
+            }
+            if app.events_dropped > 0 {
+                title.push_str(&format!("{} dropped ", app.events_dropped));
+            }
+            title
+        }
+    };
+    let event_style = if app.event_focus {
+        Style::default().fg(Color::Cyan)
+    } else {
+        Style::default()
+    };
+    let event_body = match app.event_tab {
+        EventPaneTab::Events => event_panel_lines(app, inner_height),
+        EventPaneTab::Logs => log_view
+            .map(|(_, _, lines)| lines.into_iter().map(Line::raw).collect())
+            .unwrap_or_default(),
+    };
+    frame.render_widget(
+        Paragraph::new(event_body)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(event_style)
+                    .title(event_title),
+            )
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+/// Server TUI 首页（F1 Overview）：连接/运行摘要 + 只读配置摘要 + 实例列表，
+/// 日志/事件占满剩余高度。点位浏览移到 F2 Points 页，首页不放节点树。
+fn draw_server_overview(
+    frame: &mut Frame,
+    app: &App,
+    endpoint: &str,
+    now: Instant,
+    peers: &[ServerSummary],
+    compact: bool,
+) {
+    let area = frame.area();
+    let header_height = server_header_height(app, compact);
+    // 配置摘要行数有限；小屏裁剪到 4 行，把高度让给日志（完整配置仍在配置文件里）。
+    let config_lines = app.server_config.len().max(1);
+    let config_cap = if compact { 4 } else { 8 };
+    let config_height = 2 + (config_lines as u16).min(config_cap);
+    // 实例表：选中行 + peers + 表头 + 边框；小屏上限收紧。
+    let instances_height = ((peers.len() + 4) as u16).clamp(5, if compact { 6 } else { 10 });
+    let vertical = Layout::vertical([
+        Constraint::Length(header_height),
+        Constraint::Length(config_height),
+        Constraint::Length(instances_height),
+        Constraint::Min(4),
+        Constraint::Length(3),
+    ])
+    .split(area);
+
+    let header = Paragraph::new(server_header_lines(app, endpoint, now, compact)).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title(" Server · Overview [F1] "),
+    );
+    frame.render_widget(header, vertical[0]);
+
+    // 只读配置摘要：启动快照（profile/路径/数据源/安全策略），运行期不可编辑。
+    let mut config_body: Vec<Line> = if app.server_config.is_empty() {
+        vec![Line::styled(
+            "no config summary (host did not inject one)",
+            Style::default().fg(Color::DarkGray),
+        )]
+    } else {
+        app.server_config
+            .iter()
+            .map(|(label, value)| {
+                Line::from(vec![
+                    Span::styled(format!("{label:<12}"), Style::default().fg(Color::Cyan)),
+                    Span::styled(value.clone(), Style::default().fg(Color::White)),
+                ])
+            })
+            .collect()
+    };
+    config_body.truncate(config_cap as usize);
+    frame.render_widget(
+        Paragraph::new(config_body).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" Configuration (read-only) "),
+        ),
+        vertical[1],
+    );
+
+    frame.render_widget(server_instances_table(app, peers), vertical[2]);
+    draw_event_panel(frame, app, vertical[3]);
+
+    let help = "F1/F2 switch · ↑↓/jk scroll · Tab log/events · x clear · S security · q quit";
+    frame.render_widget(
+        Paragraph::new(help)
+            .block(Block::default().borders(Borders::ALL).title(" Controls "))
+            .wrap(Wrap { trim: true }),
+        vertical[4],
+    );
+}
+
 pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
     let peers = app
         .peer_servers
@@ -552,6 +771,21 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
     let now = Instant::now();
     let area = frame.area();
     let compact = area.height < 30;
+    // Server TUI 首页（F1 Overview）走独立布局：连接摘要 + 只读配置 + 实例 + 大幅日志；
+    // 节点树/实时值浏览在 F2 Points 页（下面的通用布局）。Client TUI 恒走通用布局。
+    if app.server_monitor && app.server_page == ServerPage::Overview {
+        draw_server_overview(frame, app, endpoint, now, &peers, compact);
+        if app.batch_panel {
+            draw_batch_panel(frame, app);
+        }
+        if app.struct_write_panel {
+            draw_struct_write_panel(frame, app);
+        }
+        if app.point_page.open {
+            crate::point_page::draw(frame, app);
+        }
+        return;
+    }
     // 发现面板只在扫描中/有设备/有错误时出现：空闲时高度 0，不占常驻空间。
     // 设备行按分组排好，最多展示 DISCOVERY_ROWS 行，多出来的用 ↑/↓ 滚动。
     let device_view = build_device_rows(app);
@@ -604,7 +838,6 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
             + u16::from(app.server_metrics.is_some())
             + u16::from(app.process_cpu.is_some())
     };
-    let event_height = if app.server_monitor && compact { 5 } else { 8 };
     let controls_height = if app.server_monitor { 4 } else { 3 };
     // 分组面板：面板焦点时显示分组列表；勾选模式下常驻显示当前分组与操作提示。
     let group_height: u16 = if app.group_panel {
@@ -614,23 +847,31 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
     } else {
         0
     };
-    // 未聚焦且有未读/丢弃时，在 Events 面板上方加一条非侵入提示；
-    // 聚焦后提示行收起，把高度让给事件列表。
-    let event_hint = !app.event_focus && (app.unread_events > 0 || app.events_dropped > 0);
+    // 走到这里时 Server TUI 必为 F2 Points 页（Overview 已在前面分流）。
+    // Points 页不再画底部日志面板：完整日志在 F1 首页查看，这里只在 Controls 上方
+    // 留一行「最近日志」显示最后一条反馈，把高度让给 Nodes / Live values / Point details。
+    let server_points = app.server_monitor;
+    // Client TUI 保持原有 Events 面板行为：未聚焦且有未读/丢弃时上方加一行提示。
+    let event_hint =
+        !server_points && !app.event_focus && (app.unread_events > 0 || app.events_dropped > 0);
     let mut constraints = vec![
         Constraint::Length(header_height),
         Constraint::Length(discovery_height),
         Constraint::Min(8),
         Constraint::Length(group_height),
     ];
-    if event_hint {
+    if server_points {
         constraints.push(Constraint::Length(1));
+    } else {
+        if event_hint {
+            constraints.push(Constraint::Length(1));
+        }
+        constraints.push(Constraint::Length(8));
     }
-    constraints.push(Constraint::Length(event_height));
     constraints.push(Constraint::Length(controls_height));
     let vertical = Layout::vertical(constraints).split(area);
     let event_index = 4 + usize::from(event_hint);
-    let controls_index = event_index + 1;
+    let controls_index = if server_points { 5 } else { event_index + 1 };
     let lines = if app.server_monitor {
         server_header_lines(app, endpoint, now, compact)
     } else {
@@ -685,7 +926,7 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
 
     let header = Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(
         if app.server_monitor {
-            " Server overview "
+            " Server · Points [F2] "
         } else if app.tabs_line.is_some() {
             " Servers "
         } else {
@@ -860,17 +1101,8 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
     .row_highlight_style(Style::default().fg(Color::Black).bg(Color::Cyan));
     frame.render_stateful_widget(table, columns[1], &mut table_state);
     let detail = point_detail(app, now);
-    let detail_area = if app.server_monitor && columns[2].height >= 6 {
-        let desired = (peers.len() as u16 + 4).clamp(5, 9);
-        let max = columns[2].height.saturating_sub(3);
-        let instances_height = desired.min(max).max(3);
-        let right = Layout::vertical([Constraint::Length(instances_height), Constraint::Min(3)])
-            .split(columns[2]);
-        frame.render_widget(server_instances_table(app, &peers), right[0]);
-        right[1]
-    } else {
-        columns[2]
-    };
+    // 实例列表已移到 F1 Overview 首页；Points 页右列整列留给点位详情。
+    let detail_area = columns[2];
     frame.render_widget(
         Paragraph::new(detail)
             .block(
@@ -916,61 +1148,37 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
             vertical[3],
         );
     }
-    let event_rows = usize::from(vertical[event_index].height.saturating_sub(2)).max(1);
-    let event_title = match (app.event_tab, app.event_focus) {
-        (EventPaneTab::Events, true) if app.server_monitor => " UA events [focus] ".to_owned(),
-        (EventPaneTab::Events, true) => " Events [focus] ".to_owned(),
-        (EventPaneTab::Logs, focus) => {
-            let base = match (focus, app.server_monitor) {
-                (true, true) => "Server log [focus]",
-                (true, false) => "Logs [focus]",
-                (false, true) => "Server log",
-                (false, false) => "Logs",
-            };
-            if app.log_scroll > 0 && !app.logs.is_empty() {
-                let (start, end) = app.log_window(event_rows);
-                format!(" {base} {}-{}/{} ", start + 1, end, app.logs.len())
+    if server_points {
+        // 最近日志：最后一条缓冲文本（超宽时截断并补 `…`，不悄悄丢字）+ 未读/丢弃事件尾注。
+        let last = app
+            .logs
+            .last()
+            .map(String::as_str)
+            .unwrap_or("(no log yet)");
+        let prefix = " Last: ";
+        let suffix = if app.unread_events > 0 || app.events_dropped > 0 {
+            let dropped = if app.events_dropped > 0 {
+                format!(" · {} dropped", app.events_dropped)
             } else {
-                format!(" {base} ")
-            }
-        }
-        (EventPaneTab::Events, false) => {
-            let mut title = " Events ".to_owned();
-            if app.unread_events > 0 {
-                title = format!(" Events ({} unread) ", app.unread_events);
-            }
-            if app.events_dropped > 0 {
-                title.push_str(&format!("{} dropped ", app.events_dropped));
-            }
-            title
-        }
-    };
-    let event_style = if app.event_focus {
-        Style::default().fg(Color::Cyan)
+                String::new()
+            };
+            format!("   |   Events: {} unread{dropped} (F1)", app.unread_events)
+        } else {
+            String::new()
+        };
+        let row_width = usize::from(area.width);
+        let preview_width = row_width
+            .saturating_sub(Line::raw(prefix).width() + Line::raw(suffix.as_str()).width());
+        let text = format!("{prefix}{}{suffix}", preview_line(last, preview_width));
+        let style = if suffix.is_empty() {
+            Style::default().fg(Color::DarkGray)
+        } else {
+            Style::default().fg(Color::Yellow)
+        };
+        frame.render_widget(Paragraph::new(text).style(style), vertical[4]);
     } else {
-        Style::default()
-    };
-    let event_body = match app.event_tab {
-        EventPaneTab::Events => event_panel_lines(app, event_rows),
-        EventPaneTab::Logs => {
-            let (start, end) = app.log_window(event_rows);
-            app.logs[start..end]
-                .iter()
-                .map(|line| Line::raw(line.clone()))
-                .collect()
-        }
-    };
-    frame.render_widget(
-        Paragraph::new(event_body)
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(event_style)
-                    .title(event_title),
-            )
-            .wrap(Wrap { trim: false }),
-        vertical[event_index],
-    );
+        draw_event_panel(frame, app, vertical[event_index]);
+    }
     let help = match (&app.pending_write, &app.pending_call, &app.input) {
         (Some(pending), _, _) => match &pending.field {
             Some(field) => format!(
@@ -1038,7 +1246,7 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
                 "↑↓/jk select | Enter fold | i point | c call | o root | Bksp back | 1/2/3 browse | g views | v view | S save | X clear | A all | e events | Tab discovery | d scan | m mDNS | l LDS | a add | / filter | q quit"
                     .into()
             } else if app.server_monitor {
-                "Nav ↑↓/jk · Enter fold · / filter · 1/2/3 browse · e log · Tab disc\nAct r read · w write · i point · c call · X clear · A all · q quit"
+                "Nav ↑↓/jk · Enter fold · / filter · 1/2/3 browse · Tab disc · F1 log/home\nAct r read · w write · i point · c call · X clear · A all · q quit"
                     .into()
             } else {
                 "↑↓/jk select | Enter fold | i point | c call | o root | Bksp back | 1/2/3 browse | g views | v view | X clear | A all | e events | Tab discovery | d scan | m mDNS | l LDS | a add | / filter | q quit"
@@ -1306,13 +1514,11 @@ fn group_panel_lines(app: &App, start: usize, end: usize) -> Vec<Line<'static>> 
 #[cfg(test)]
 mod tests {
     use super::{
-        cpu_sparkline, draw, format_bytes, format_uptime, live_point_indices, metrics,
-        point_detail, process_line, server_header_height, server_header_lines, server_metrics_line,
-        summary_style, visible_window,
+        cpu_sparkline, draw, format_bytes, format_uptime, live_point_indices, log_panel_view,
+        metrics, point_detail, preview_line, process_line, server_header_height,
+        server_header_lines, server_metrics_line, summary_style, visible_window, wrap_log_line,
     };
-    use crate::state::{
-        App, Entry, EventPaneTab, InputMode, LiveValue, STALE_AFTER, ServerSummary,
-    };
+    use crate::state::{App, Entry, InputMode, LiveValue, STALE_AFTER, ServerPage, ServerSummary};
     use comm_core::PointQuality;
     use comm_opcua::client::ServerMetrics;
     use open62541::ua;
@@ -1623,18 +1829,30 @@ mod tests {
 
     #[test]
     fn focus_help_fits_80_columns_without_clipping() {
-        // Server TUI：Controls 内高 2 行，首行不得折行挤掉第二行的 "Act q quit"。
+        // Server TUI Points 页：Controls 两行，首行不得折行挤掉第二行的 "Act q quit"。
         let mut server = App::new();
         server.server_monitor = true;
-        server.event_tab = EventPaneTab::Logs;
-        server.toggle_event_focus();
+        server.set_server_page(ServerPage::Points);
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         terminal
             .draw(|frame| draw(frame, &server, "opc.tcp://127.0.0.1:0", "SERVER"))
             .unwrap();
         let compact: String = buffer_text(&terminal).split_whitespace().collect();
-        assert!(compact.contains("Escclose"), "{compact}");
-        assert!(compact.contains("Actqquit"), "{compact}");
+        assert!(compact.contains("F1log/home"), "{compact}");
+        assert!(compact.contains("Actrread"), "{compact}");
+        assert!(compact.contains("qquit"), "{compact}");
+
+        // Server TUI Overview 首页：Controls 单行，80 列内不换行截断。
+        let mut overview = App::new();
+        overview.server_monitor = true;
+        overview.set_server_page(ServerPage::Overview);
+        terminal
+            .draw(|frame| draw(frame, &overview, "opc.tcp://127.0.0.1:0", "SERVER"))
+            .unwrap();
+        let compact: String = buffer_text(&terminal).split_whitespace().collect();
+        assert!(compact.contains("F1/F2switch"), "{compact}");
+        assert!(compact.contains("Ssecurity"), "{compact}");
+        assert!(compact.contains("qquit"), "{compact}");
 
         // Client TUI：Controls 内高 1 行且不换行，必须整行落在 80 列内。
         let mut client = App::new();
@@ -1943,7 +2161,7 @@ mod tests {
     }
 
     #[test]
-    fn server_dashboard_renders_overview_instances_and_log() {
+    fn server_overview_page_renders_config_instances_and_big_log() {
         let mut app = App::new();
         app.server_monitor = true;
         app.server_id = Some("opcua-main".into());
@@ -1961,7 +2179,10 @@ mod tests {
         });
         app.process_cpu = Some(1.5);
         app.process_rss = Some(64 * 1024 * 1024);
-        app.event_tab = EventPaneTab::Logs;
+        app.server_config = vec![
+            ("Source".into(), "simulation".into()),
+            ("Security".into(), "None (no encryption)".into()),
+        ];
         app.logs.push("[server] session audit".into());
         app.peer_servers.lock().unwrap().push(ServerSummary {
             id: "opcua-secondary".into(),
@@ -1970,6 +2191,8 @@ mod tests {
             sessions: Some(1),
             status: "Connected".into(),
         });
+        // 首页：F1 Overview，日志恒聚焦。
+        app.set_server_page(ServerPage::Overview);
 
         let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
         terminal
@@ -1984,12 +2207,107 @@ mod tests {
             .unwrap();
         let compact: String = buffer_text(&terminal).split_whitespace().collect();
 
-        assert!(compact.contains("Serveroverview"), "{compact}");
+        assert!(compact.contains("Overview[F1]"), "首页页指示: {compact}");
+        assert!(compact.contains("Configuration(read-only)"), "{compact}");
+        assert!(
+            compact.contains("simulation"),
+            "配置摘要应展示数据源: {compact}"
+        );
         assert!(compact.contains("Serverinstances"), "{compact}");
         assert!(compact.contains("opcua-secondary"), "{compact}");
-        assert!(compact.contains("Serverlog"), "{compact}");
+        assert!(
+            compact.contains("Serverlog[focus]"),
+            "首页日志恒聚焦: {compact}"
+        );
         assert!(compact.contains("Uptime00:42"), "{compact}");
-        assert!(compact.contains("Controls"), "{compact}");
+        assert!(compact.contains("F1/F2switch"), "首页快捷键提示: {compact}");
+        // 首页不放节点树/实时值表（那些在 F2 Points 页）。
+        assert!(
+            !compact.contains("Livevalues"),
+            "首页不应有实时值表: {compact}"
+        );
+        assert!(
+            !compact.contains("Pointdetails"),
+            "首页不应有点位详情: {compact}"
+        );
+    }
+
+    #[test]
+    fn server_points_page_renders_tree_values_without_instances() {
+        let mut app = App::new();
+        app.server_monitor = true;
+        app.server_id = Some("opcua-main".into());
+        app.connected = true;
+        app.entries = vec![Entry {
+            name: "Process.Temperature".into(),
+            depth: 0,
+            node_id: ua::NodeId::string(1, "Temperature"),
+            data_type: "Double".into(),
+            writable: true,
+            metadata: Default::default(),
+        }];
+        app.browse_entries = app.entries.clone();
+        app.refresh_visible();
+        app.peer_servers.lock().unwrap().push(ServerSummary {
+            id: "opcua-secondary".into(),
+            endpoint: "opc.tcp://127.0.0.1:8841".into(),
+            connected: true,
+            sessions: Some(1),
+            status: "Connected".into(),
+        });
+        app.set_server_page(ServerPage::Points);
+        app.log("write ok: Process.Temperature");
+        app.push_event(comm_opcua::client::EventNotification {
+            event_id: "event-1".into(),
+            event_id_bytes: Vec::new(),
+            event_type: "BaseEventType".into(),
+            source_name: "Process".into(),
+            severity: 600,
+            time: None,
+            receive_time: None,
+            message: "Temperature over limit".into(),
+            extra_fields: Vec::new(),
+            raw_fields: vec!["event-1".into()],
+        });
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &app, "opc.tcp://127.0.0.1:8840", "SERVER"))
+            .unwrap();
+        let compact: String = buffer_text(&terminal).split_whitespace().collect();
+
+        assert!(compact.contains("Points[F2]"), "次页页指示: {compact}");
+        assert!(compact.contains("Nodes"), "次页应有节点树: {compact}");
+        assert!(
+            compact.contains("Livevalues"),
+            "次页应有实时值表: {compact}"
+        );
+        assert!(
+            compact.contains("Pointdetails"),
+            "次页应有点位详情: {compact}"
+        );
+        assert!(
+            compact.contains("F1log/home"),
+            "次页应提示完整日志在首页: {compact}"
+        );
+        // 实例列表已移到首页，次页右列整列给详情。
+        assert!(
+            !compact.contains("Serverinstances"),
+            "次页不应有实例表: {compact}"
+        );
+        // 次页不再有底部日志面板，只有一行最近日志（带最近一条反馈 + 未读事件提示）。
+        assert!(
+            !compact.contains("Serverlog"),
+            "次页不应有日志面板: {compact}"
+        );
+        assert!(
+            compact.contains("Last:writeok:Process.Temperature"),
+            "次页应显示最近一条日志: {compact}"
+        );
+        assert!(
+            compact.contains("1unread"),
+            "次页应在最近日志行提示未读事件: {compact}"
+        );
     }
 
     #[test]
@@ -2004,5 +2322,96 @@ mod tests {
         assert!(line.contains('▁') && line.contains('█'), "{line}");
         assert_eq!(format_bytes(2 * 1024 * 1024 * 1024), "2.0G");
         assert_eq!(cpu_sparkline(&std::collections::VecDeque::new()), "");
+    }
+
+    #[test]
+    fn wrap_log_line_counts_wide_chars_as_two_columns() {
+        use ratatui::text::Line;
+        for (text, width) in [("中文abc", 4usize), ("abcdef", 4), ("a中b文c", 5)] {
+            let wrapped = wrap_log_line(text, width);
+            assert!(
+                wrapped
+                    .iter()
+                    .all(|line| Line::raw(line.as_str()).width() <= width)
+            );
+            assert_eq!(wrapped.concat(), text, "折行不能丢字");
+        }
+        assert_eq!(wrap_log_line("中文abc", 4), vec!["中文", "abc"]);
+        // 制表符展开为空格，不产生不可见宽度的占位。
+        assert_eq!(wrap_log_line("a\tb", 8), vec!["a    b"]);
+    }
+
+    #[test]
+    fn log_panel_view_wraps_from_bottom_keeping_newest_lines_complete() {
+        let mut app = App::new();
+        app.logs.push("old-0".into());
+        app.logs
+            .push("a very long log line that wraps into three rows at width 20?".into());
+        app.logs.push("newest short".into());
+
+        // 内宽 20、4 行：最新一条完整显示，前面放不下的旧条目整体不占位（或只余最旧一条）。
+        let (start, end, lines) = log_panel_view(&app, 20, 4);
+        assert_eq!(end, 3);
+        assert!(lines.len() <= 4, "{lines:?}");
+        assert!(lines.last().unwrap().contains("newest short"), "{lines:?}");
+        assert!(
+            lines.concat().replace(' ', "").contains("newestshort"),
+            "{lines:?}"
+        );
+        assert!(start <= 2);
+        // 每条渲染行都不超过内宽，Paragraph 不会再自动折行把底部挤出面板。
+        for line in &lines {
+            assert!(
+                ratatui::text::Line::raw(line.as_str()).width() <= 20,
+                "超宽: {line}"
+            );
+        }
+
+        // 单条日志超过整屏高度时，从底部对齐展示它的尾部。
+        let mut huge = App::new();
+        huge.logs.push("0123456789012345".into());
+        let (start, end, lines) = log_panel_view(&huge, 8, 1);
+        assert_eq!((start, end), (0, 1));
+        assert_eq!(lines, vec!["89012345"]);
+    }
+
+    #[test]
+    fn preview_line_truncates_with_explicit_ellipsis() {
+        use ratatui::text::Line;
+        assert_eq!(preview_line("short", 10), "short");
+        assert_eq!(preview_line("abcdef", 4), "abc…");
+        assert!(Line::raw(preview_line("中文中文中文", 6)).width() <= 6);
+        assert_eq!(preview_line("abc", 0), "");
+    }
+
+    #[test]
+    fn overview_keeps_newest_log_text_visible_at_80x24() {
+        let mut app = App::new();
+        app.server_monitor = true;
+        app.set_server_page(ServerPage::Overview);
+        // 模拟启动日志：长行折行后如果按条数开窗，最新几行会被挤出面板。
+        app.log("old log line that is long enough to wrap in an eighty column terminal window");
+        app.log("[server] [Source] 数据源: Simulation");
+        app.log("Point page: i inspects/edits /Users/xupeng/Documents/rustWorkspace/opcua-lab/config/points.toml (marked * fields write back)");
+        app.log("Monitoring Server connection opcua-main (opc.tcp://127.0.0.1:8840); --server <id> selects another");
+        app.log("Server process started; OPC UA monitor uses a local client connection");
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &app, "opc.tcp://127.0.0.1:8840", "SERVER"))
+            .unwrap();
+        let compact: String = buffer_text(&terminal).split_whitespace().collect();
+        assert!(
+            compact.contains("localclientconnection"),
+            "最新一条日志必须完整可见: {compact}"
+        );
+        assert!(
+            compact.contains("id>selectsanother"),
+            "折行后的最新日志尾部不能丢: {compact}"
+        );
+        assert!(
+            compact.contains("*fieldswriteback)"),
+            "长日志折行后应保留尾部文本: {compact}"
+        );
     }
 }

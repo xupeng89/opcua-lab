@@ -16,7 +16,7 @@ use comm_opcua::{
 use comm_tui::{
     input::spawn_keyboard,
     runtime::{SessionUi, is_noisy_server_log, run},
-    state::{App, BrowseMode, BrowseRoot, EventPaneTab, ServerSummary, parse_browse_root},
+    state::{App, BrowseMode, BrowseRoot, ServerPage, ServerSummary, parse_browse_root},
     terminal::TerminalGuard,
     view,
 };
@@ -445,8 +445,42 @@ fn main() -> Result<()> {
     // 绿色只在出现外部客户端时显示；仅自身监控连接时为黄色。
     app.server_monitor = true;
     app.server_id = Some(connection_id.to_owned());
-    // 服务端监控端默认展示子进程日志；按 e 聚焦，Tab 再切到 UA Events。
-    app.event_tab = EventPaneTab::Logs;
+    // 首页只读配置摘要：启动快照，运行期不可编辑（改配置走文件 + 热重载/重启）。
+    let source_label = source_args
+        .last()
+        .map(String::as_str)
+        .unwrap_or("simulation");
+    let security_label = if opcua.security_policy == "none" {
+        "None (no encryption)".to_owned()
+    } else {
+        format!("{} / {}", opcua.security_policy, opcua.security_mode)
+    };
+    let user_label = opcua
+        .security
+        .as_ref()
+        .and_then(|sec| sec.username.clone())
+        .map(|name| format!("username ({name})"))
+        .unwrap_or_else(|| "anonymous".to_owned());
+    let cert_label = opcua
+        .security
+        .as_ref()
+        .and_then(|sec| sec.certificate.clone())
+        .unwrap_or_else(|| "(auto-created)".to_owned());
+    app.server_config = vec![
+        (
+            "Profile".into(),
+            profile.clone().unwrap_or_else(|| "default".into()),
+        ),
+        ("Connection".into(), connection_id.clone()),
+        ("Config".into(), config_path.display().to_string()),
+        ("Points".into(), points_path.display().to_string()),
+        ("Source".into(), source_label.to_owned()),
+        ("Security".into(), security_label),
+        ("User auth".into(), user_label),
+        ("Certificate".into(), cert_label),
+    ];
+    // 默认停在 F1 Overview 首页：连接摘要 + 只读配置 + 实例 + 大幅日志；F2 进入点位浏览。
+    app.set_server_page(ServerPage::Overview);
     if let Some(root) = browse_root {
         app.log(format!("Browse root: {}", root.label()));
         app.browse_mode = match &root {
@@ -493,6 +527,10 @@ fn main() -> Result<()> {
             let mut typing = false;
             while let Some(key) = raw_rx.recv().await {
                 let code = key.code;
+                // 切页（F1/F2）复位输入启发式，避免首页残留 typing 态挡住 S 安全页。
+                if matches!(code, KeyCode::F(1) | KeyCode::F(2)) {
+                    typing = false;
+                }
                 let panel_open = panel_for_keys.lock().is_ok_and(|panel| panel.is_open());
                 let consumed = if panel_open {
                     panel_for_keys

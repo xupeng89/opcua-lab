@@ -1,6 +1,7 @@
 use crate::point_page;
 use crate::state::{
     App, BrowseMode, BrowseRoot, Device, DeviceSource, EventPaneTab, InputMode, PendingWrite,
+    ServerPage,
 };
 use comm_opcua::client::parse_method_arguments;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -128,6 +129,22 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
         app.pending_call = None;
         app.quit = true;
         return None;
+    }
+
+    // Server TUI 切页：F1 Overview 首页 / F2 Points 浏览。功能键不参与文本输入，
+    // 放在最前保证任何状态（含输入态/覆盖层）都能切页；set_server_page 会清空模态。
+    if app.server_monitor {
+        match key.code {
+            KeyCode::F(1) => {
+                app.set_server_page(ServerPage::Overview);
+                return None;
+            }
+            KeyCode::F(2) => {
+                app.set_server_page(ServerPage::Points);
+                return None;
+            }
+            _ => {}
+        }
     }
 
     // 写入确认：只有 y 提交，其他任意键取消。
@@ -496,15 +513,24 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
     }
 
     // Events 面板：e 打开/关闭；聚焦后方向键只动事件列表，不穿透到节点树。
+    // Server TUI 不走这里：F1 首页日志恒聚焦、F2 无日志面板（只有一行最近日志），
+    // 完整日志统一按 F1 看，e 在服务端两页都不切换焦点。
     if key.code == KeyCode::Char('e') {
-        app.toggle_event_focus();
+        if !app.server_monitor {
+            app.toggle_event_focus();
+        }
         return None;
     }
     if app.event_focus {
         // 日志页签：↑/Home/PgUp 往更早翻，↓/End/PgDn 往更新翻，回到 0 恢复跟随最新。
         let logs_tab = app.event_tab == EventPaneTab::Logs;
         match key.code {
-            KeyCode::Esc => app.toggle_event_focus(),
+            KeyCode::Esc => {
+                // Overview 首页保持日志聚焦；Esc 不退出焦点（切页用 F1/F2）。
+                if !(app.server_monitor && app.server_page == ServerPage::Overview) {
+                    app.toggle_event_focus();
+                }
+            }
             KeyCode::Char('q') => app.quit = true,
             KeyCode::Tab | KeyCode::Char('t') => app.cycle_event_tab(),
             KeyCode::Up | KeyCode::Char('k') => {
@@ -924,15 +950,16 @@ mod tests {
     }
 
     #[test]
-    fn server_log_tab_scrolls_with_keys_and_clears_only_logs() {
+    fn server_overview_log_scrolls_with_keys_and_clears_only_logs() {
         let mut app = App::new();
         app.server_monitor = true;
+        // F1 首页日志恒聚焦，方向键直接滚动，无需先按 e。
+        app.set_server_page(ServerPage::Overview);
         app.event_tab = EventPaneTab::Logs;
         for i in 0..20 {
             app.log(format!("line-{i}"));
         }
 
-        handle_key(&mut app, key(KeyCode::Char('e')));
         assert!(app.event_focus);
         assert_eq!(app.log_scroll, 0);
 
@@ -952,6 +979,44 @@ mod tests {
         handle_key(&mut app, key(KeyCode::Char('x')));
         assert_eq!(app.logs, vec!["Logs cleared".to_owned()]);
         assert_eq!(app.log_scroll, 0);
+    }
+
+    #[test]
+    fn server_f1_f2_switch_pages_and_overview_log_always_focused() {
+        let mut app = App::new();
+        app.server_monitor = true;
+        app.set_server_page(ServerPage::Overview);
+        for i in 0..20 {
+            app.log(format!("line-{i}"));
+        }
+        // Overview 首页日志恒聚焦：方向键直接滚动，无需先按 e。
+        assert!(app.event_focus);
+        handle_key(&mut app, key(KeyCode::Up));
+        assert_eq!(app.log_scroll, 1);
+        // e/Esc 在首页不退出焦点；i 等树导航键被吞掉，不会打开 Point page。
+        handle_key(&mut app, key(KeyCode::Char('e')));
+        assert!(app.event_focus);
+        handle_key(&mut app, key(KeyCode::Esc));
+        assert!(app.event_focus);
+        handle_key(&mut app, key(KeyCode::Char('i')));
+        assert!(!app.point_page.open);
+        // F2 切到 Points，恢复树导航（焦点释放）。
+        handle_key(&mut app, key(KeyCode::F(2)));
+        assert_eq!(app.server_page, ServerPage::Points);
+        assert!(!app.event_focus);
+        // F2 没有日志面板：e 不再聚焦日志，方向键用于节点树而不是滚日志，x 也不清日志。
+        let before_logs = app.logs.clone();
+        handle_key(&mut app, key(KeyCode::Char('e')));
+        assert!(!app.event_focus);
+        handle_key(&mut app, key(KeyCode::Up));
+        assert_eq!(app.log_scroll, 0);
+        handle_key(&mut app, key(KeyCode::Char('x')));
+        assert_eq!(app.logs, before_logs);
+        // F1 回到首页，日志重新聚焦并停在 Logs 页签。
+        handle_key(&mut app, key(KeyCode::F(1)));
+        assert_eq!(app.server_page, ServerPage::Overview);
+        assert!(app.event_focus);
+        assert_eq!(app.event_tab, EventPaneTab::Logs);
     }
 
     #[test]

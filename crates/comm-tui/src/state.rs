@@ -245,6 +245,18 @@ pub enum EventPaneTab {
     Logs,
 }
 
+/// Server TUI 的两个主页面（`F1`/`F2` 切换）：
+/// - `Overview`：首页，连接/运行摘要 + 只读配置摘要 + 实例 + 大幅日志，默认页；
+/// - `Points`：次页，节点树 + 实时值 + 点位详情，浏览/读写键只在此页生效。
+///
+/// Client TUI 不使用该字段（恒为默认 `Overview`，但 client 布局不读它）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ServerPage {
+    #[default]
+    Overview,
+    Points,
+}
+
 /// 通用 TUI（客户端调试端）日志缓冲默认容量。
 ///
 /// Server TUI 的日志条数由 `active.toml` 的 `[tui].log_lines` 注入（默认 20），不在这里下调共享默认值。
@@ -316,6 +328,11 @@ pub struct App {
     pub attempt: u64,
     /// Server TUI：绿色表示存在外部客户端，而不是只有监控连接自身。
     pub server_monitor: bool,
+    /// Server TUI 当前主页面（F1 Overview / F2 Points）；Client TUI 不读取。
+    pub server_page: ServerPage,
+    /// Server TUI 首页的只读配置摘要（label, value），由宿主在启动时注入；
+    /// 展示 profile/配置路径/点位文件/数据源/安全策略等启动快照，运行期不可编辑。
+    pub server_config: Vec<(String, String)>,
     /// 同进程其他 Server 实例的状态汇总，由后台监控任务更新。
     pub peer_servers: Arc<Mutex<Vec<ServerSummary>>>,
     /// Server TUI：服务端内部指标，外部 Server 或未暴露诊断节点时为 None。
@@ -440,6 +457,8 @@ impl App {
             client_sessions: None,
             attempt: 0,
             server_monitor: false,
+            server_page: ServerPage::Overview,
+            server_config: Vec::new(),
             peer_servers: Arc::new(Mutex::new(Vec::new())),
             server_metrics: None,
             subscription: None,
@@ -552,6 +571,39 @@ impl App {
             }
             EventPaneTab::Logs => EventPaneTab::Events,
         };
+    }
+
+    /// 切换 Server TUI 主页面（`F1` Overview / `F2` Points）。
+    ///
+    /// Overview 复用事件面板的聚焦机制：日志占满主体、方向键直接滚动，因此强制
+    /// `event_focus=true` 并停在 Logs 页签；Points 恢复树导航（`event_focus=false`）。
+    /// 切页同时关闭 Point page 覆盖层，避免模态状态跨页残留。
+    pub fn set_server_page(&mut self, page: ServerPage) {
+        self.server_page = page;
+        // 切页清空模态/输入态，避免覆盖层或半截输入跨页残留。
+        self.point_page = PointPageState::default();
+        self.batch_panel = false;
+        self.struct_write_panel = false;
+        self.group_panel = false;
+        self.active_group = None;
+        self.discovery_focus = false;
+        self.input = None;
+        self.pending_write = None;
+        self.pending_call = None;
+        match page {
+            ServerPage::Overview => {
+                self.event_focus = true;
+                self.event_tab = EventPaneTab::Logs;
+                self.unread_events = 0;
+                self.event_selected = 0;
+                self.log_scroll = 0;
+            }
+            ServerPage::Points => {
+                self.event_focus = false;
+                // F2 没有日志面板，清掉 F1 留下的滚动偏移，切回首页时从最新开始。
+                self.log_scroll = 0;
+            }
+        }
     }
 
     /// 清空事件队列与 dropped 计数；只影响界面缓存，不影响服务端。
