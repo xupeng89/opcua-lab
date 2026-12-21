@@ -88,7 +88,7 @@ cargo run -p opcua-server-tui -- --root views
 
 ## 快捷键
 
-按键分两层，按大小写区分：**大写字母作用于整个工作区或当前 Server 的监听范围，小写字母只作用于当前会话**。正在输入文字时（过滤、写入值、方法参数、设备地址、视图名）所有按键都进入输入框，只有 `Enter` / `Esc` / `Backspace` 例外；`Ctrl-C` 任何时候都退出整个 Workspace（先放弃未完成的输入与待确认操作）。`q` 是唯一的小写全局键。
+按键分两层，按大小写区分：**大写字母作用于整个工作区或当前 Server 的监听范围，小写字母只作用于当前会话**。正在输入文字时（过滤、写入值、方法参数、设备地址、视图名、点位页字段编辑）所有按键都进入输入框，只有 `Enter` / `Esc` / `Backspace` 例外；`Ctrl-C` 任何时候都退出整个 Workspace（先放弃未完成的输入与待确认操作）。`q` 是唯一的小写全局键。
 
 工作区级（所有 Server 标签共用，输入状态下不生效）：
 
@@ -112,6 +112,7 @@ cargo run -p opcua-server-tui -- --root views
 | 区域 | 按键与作用 |
 | --- | --- |
 | 节点树 | `↑↓` / `j k` 选中；`Home/End`、`PgUp/PgDn` 跳转；`Enter` 或空格折叠/展开对象节点（`▾` 展开、`▸` 折叠），勾选 Watch View 时空格把当前节点或整棵子树加入/移出该视图，`Esc` 结束勾选；`/` 输入过滤条件（`Enter` 应用、`Esc` 清除）；`o` 把选中的对象/View 设为浏览根，`Backspace` 回到上一个根（标题里的 `Nodes · <根名>` 显示当前根）；`1` / `2` / `3` 切换 Objects / Views / Watch；`v` 在 Watch 视图与完整 Browse 树之间切换 |
+| 点位页 | 选中任意节点按 `i` 打开全屏 Point page：按 `Runtime` / `Config` / `Labels` / `Authorization` / `Simulation` / `Limits` / `History` / `Modbus` / `Structure` 分区展示；`↑↓` / `jk` / `PgUp` / `PgDn` / `Home` / `End` 滚动，`Esc` 或 `i` 关闭，`q` 退出。Server TUI 启动时加载 `--points` 指向的原始 `points.toml`（不展开结构体），带 `*` 的字段按 `Enter` 进入编辑：`Enter` 保存、`Esc` 取消；可编辑 `display_name`、`description`、`point_kind`、`engineering_unit` / `engineering_unit_id`、`access`、`read_roles` / `write_roles`、`simulation.*`（仅已配置 `[points.simulation]` 的点位）、`limits`（仅 Double/Int32/Int64）、`history` / `sample_interval_ms` / `deadband`。写回用 `toml_edit` 就地改表（保留注释与其他点位），校验通过后备份 `points.toml.bak` 并原子替换，约 1 秒内由服务端热重载，页脚提示结果；校验失败保留输入并在页脚显示原因。Client TUI 不加载点位配置，页面只读（仅运行时与 UA 元数据）。角色名必须在服务端 `security.users` 中已配置，否则热重载会被服务端拒绝并在 Server log 报错。 |
 | 读写 | `r` 读取选中点位；`R` 一次批量读取当前视图里的全部点位（对象/方法自动跳过，日志给 good/bad 汇总）；`p` 循环发布间隔（100/250/500/1000/2000/5000ms，按当前订阅范围重建订阅后生效，顶部 `Pub` 显示新值）；`b` 打开批量读取面板（空格勾选、`a` 全选、`n` 清空、`Enter` 读取勾选点位，`b`/`Esc` 关闭）；`w` 输入写入值，`Enter` 后按 `y` 确认提交，其他键取消（结构点位先弹出字段面板：首行 `* whole value (JSON)` 整值写入，之后各字段行预填当前值，按字段写走客户端读-改-写）；`c` 调用选中的方法，输入参数后 `Enter`，再按 `y` 下发，其他键取消 |
 | 监听范围 | `g` 打开 Watch Views 面板；面板内 `↑↓` 选择、空格切换 All points 或某个视图、`Enter` 应用（只重建订阅范围，不重连）、`n` 新建视图并输入名称、`x` 删除选中的视图、`Esc` 或 `g` 关闭面板 |
 | 服务器发现 | `d` 局域网探测、`m` mDNS 浏览、`l` LDS 查询、`a` 手动添加 `host[:port]`；节点树里按 `Tab`（已有设备时）进入设备列表，`↑↓` 选择、`Enter` 连接选中的服务器（只换端点，安全配置不变）、`Esc` 或 `Tab` 回到节点树 |
@@ -127,11 +128,11 @@ cargo run -p opcua-server-tui -- --root views
 Server TUI 复用 Client TUI 的节点树、Live values、Discover、Watch View 与输入处理，只在 `App.server_monitor` 为真时切换布局：
 
 - 顶部 `Server overview` 替代客户端的三行连接摘要；实例/端点、会话数、点位数、质量统计始终可见，Uptime/Sim updates/Writes/Rejects 与进程 CPU/RSS 仅在高度足够的宽屏显示。
-- 主区域仍是三列：Nodes、Live values、右侧上半 `Server instances` + 下半 `Point details`；实例表只列 `--server` 主实例和本进程拉起的其他启用 Server。
+- 主区域仍是三列：Nodes、Live values、右侧上半 `Server instances` + 下半 `Point details`；实例表只列 `--server` 主实例和本进程拉起的其他启用 Server。`Point details` 是选中节点的紧凑摘要（末尾提示 `[i] Point page`），按 `i` 打开全屏 Point page 查看完整信息并编辑 `points.toml` 字段；Server TUI 通过 `--points` 同源路径加载配置，编辑写盘后约 1 秒热重载，外部改动的 `points.toml` 也会在 500ms 重绘周期内刷新到页面。
 - 底部 `Server log` 默认展示子进程日志与 `[server]` 前缀行；按 `e` 聚焦、`Tab` 切到 `UA events`。日志默认保留最近 20 条（`config/active.toml` 的 `[tui].log_lines` 可调，最小 1），面板只显示其中一屏（常规 8 行、compact 5 行，含边框），聚焦后 `↑↓` / `PgUp/PgDn` / `Home/End` 滚动查看历史、`x` 清空日志、`Esc` 离开；滚回最新位置后继续自动跟随新日志。
 - Controls 在服务端固定为两行，窄屏也能看到 `e log`、`Tab disc`、`X clear`、`A all` 等动作。
 - 启动前安全预检：证书/私钥/信任目录/用户配置有致命问题时停在预检页，`c` 可先建本地根 CA 并分发到信任目录，`i` 初始化（生成证书/用 CA 签发并写回当前 profile 的实例文件 `server_8840.toml` / `server_8841.toml`，留 `.bak`）、`Enter` 仍要继续、`q` 退出。运行中按 `S` 打开安全页：显示当前证书摘要（CN、签发者、到期日、指纹、SAN）、证书路径、信任目录（信任证书数量与最近到期日）、rejected 目录与被拒证书列表；`a` 输入待签发的 CSR 路径，按 `y` 用本地 CA 签发为 `<csr>.der`；`i` 输入外部 CA 已签发的证书/私钥路径，校验后回填并写回当前 profile 的实例文件；`↑↓` 选择、`t` 选择信任方式、`R` 轮换叶子证书、`y` 二次确认（信任/轮换/导入）、`n` 取消、`r` 刷新、`c` 写回 `rejected_dir` 默认路径、`Esc`/`S` 关闭。信任操作不会删除 rejected 原文件；轮换会先备份旧证书/私钥，有 `pki/ca` 时用现有 CA 签发，否则自签名。两者写入后约 1 秒配置热重载，轮换期间客户端会短暂断线并需重新验证信任。
-- 80x24 已验证不越界；120x40 已验证实例表、日志和 Point details 完整显示。
+- 80x24 已验证不越界；120x40 已验证实例表、日志和 Point details 完整显示；Point page 在 100x34 与小窗口（40x8）均不越界。
 
 ## 压力与长期运行测试
 
@@ -208,8 +209,10 @@ ASYNCUA_PYTHON=/tmp/opcua-lab-asyncua/bin/python \
 
 Server TUI 顶部是 `Server overview`：第一行显示实例 ID 与 endpoint，第二行是连接状态、`Sessions`、`Points` 与当前 Browse 方式，第三行是 Good/Uncertain/Bad/Stale 与最近更新时间。宽屏再追加 Uptime、Sim updates、Writes、Rejects 以及进程 CPU/RSS；终端高度不足 30 行时进入 compact，只保留前三行。`Sessions` 已扣除本 TUI 自身的监控连接，表示**其他客户端数量**；连接状态绿色表示存在外部客户端，仅有自身监控连接时为黄色。
 
-右侧 `Server instances` 第一行是 `--server` 选中的实例，下面每行汇总其他启用的 Server，由独立的后台监控连接更新状态；`Cli` 同样扣除了该监控连接自身。`Point details` 在实例表下方，显示当前选中节点的类型、质量、时间戳和元数据。
+右侧 `Server instances` 第一行是 `--server` 选中的实例，下面每行汇总其他启用的 Server，由独立的后台监控连接更新状态；`Cli` 同样扣除了该监控连接自身。`Point details` 在实例表下方，显示当前选中节点的类型、质量、时间戳和元数据；按 `i` 打开全屏 Point page，详情见后文「重要边界」与快捷键表的点位页一行。
 
 底部默认显示 `Server log`：接入子进程 stdout/stderr（前缀 `[server]`）并过滤周期性的 `[Source:*] ... revision=` 数据源更新行（频率由点位 `interval_ms` 决定），写入、错误和安全相关日志保留。日志缓冲默认保留最近 20 条（`config/active.toml` 的 `[tui].log_lines`，默认 20；超出丢弃最旧一条，0 按 1 处理）；按 `e` 聚焦当前页签，`↑↓`/`PgUp/PgDn`/`Home/End` 滚动历史，滚到最新后恢复自动跟随，`x` 清空当前页签，`Tab` 在 `Server log` 与 `UA events` 之间切换；有未读 UA 事件时面板上方出现提示，切到 `UA events` 后标题显示未读计数。会话列表尚未接入事件区。
 
 关闭窗口、`Ctrl-C`、`kill`（SIGTERM）都会走正常退出流程，向服务端发送 `CloseSession`；`kill -9` 无法拦截，服务端会保留该会话直到超时。
+
+Server TUI 的 Point page（`i`）是监控界面里唯一会写本地文件的功能：它直接改启动参数 `--points`（缺省由 `active.toml` / profile 解析出的 `points.toml`），不经过 OPC UA 写服务，而是走 `comm_points::update_point_field` 的就地 TOML 写回（写前校验、`.bak` 备份、原子替换、写后重新解析并校验，失败回滚并保留编辑输入）。因此 `i` 页面上的 `access` / `read_roles` / `write_roles` / `simulation` / `limits` 等修改需要等待服务端约 1 秒热重载后才会反映到 UA 节点，页面顶部不会立即变；Server log 出现 `[ConfigReload]` 行表示重载成功，若角色不存在等校验失败会由服务端日志给出原因并继续使用旧配置。

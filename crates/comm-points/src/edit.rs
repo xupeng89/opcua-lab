@@ -1,0 +1,570 @@
+//! 点位字段写回：只修改 `[[points]]` 里 `id` 匹配的那一项。
+//!
+//! 与 `comm-config` 的安全页写回同一套做法：用 `toml_edit` 就地改表，保留注释与
+//! 其他字段；写前校验、备份 `.bak`、原子替换，写后重新加载校验，失败回滚原文件。
+//! 服务端监听 `points.toml` 约 1 秒后热重载这些字段。
+
+use crate::{
+    loader::load_points_raw,
+    points::{LimitsConfig, PointAccess, PointKind, PointsConfig},
+    validator::validate_points,
+};
+use anyhow::{Context, Result, ensure};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process,
+};
+
+/// 一个可写回的点位字段及其新值。
+#[derive(Clone, Debug, PartialEq)]
+pub enum PointField {
+    DisplayName(String),
+    /// `None` 表示删除该字段。
+    Description(Option<String>),
+    EngineeringUnit(Option<String>),
+    EngineeringUnitId(Option<i32>),
+    PointKind(PointKind),
+    Access(PointAccess),
+    ReadRoles(Option<Vec<String>>),
+    WriteRoles(Option<Vec<String>>),
+    History(bool),
+    SampleIntervalMs(Option<u64>),
+    Deadband(Option<f64>),
+    Limits(Option<LimitsConfig>),
+    /// 以下字段要求点位已配置 `[points.simulation]`。
+    SimulationEnabled(bool),
+    SimulationIntervalMs(u64),
+    SimulationStep(f64),
+    SimulationMin(f64),
+    SimulationMax(f64),
+}
+
+impl PointField {
+    /// 配置里的字段名（用于日志与提示）。
+    pub const fn key(&self) -> &'static str {
+        match self {
+            Self::DisplayName(_) => "display_name",
+            Self::Description(_) => "description",
+            Self::EngineeringUnit(_) => "engineering_unit",
+            Self::EngineeringUnitId(_) => "engineering_unit_id",
+            Self::PointKind(_) => "point_kind",
+            Self::Access(_) => "access",
+            Self::ReadRoles(_) => "read_roles",
+            Self::WriteRoles(_) => "write_roles",
+            Self::History(_) => "history",
+            Self::SampleIntervalMs(_) => "sample_interval_ms",
+            Self::Deadband(_) => "deadband",
+            Self::Limits(_) => "limits",
+            Self::SimulationEnabled(_) => "simulation.enabled",
+            Self::SimulationIntervalMs(_) => "simulation.interval_ms",
+            Self::SimulationStep(_) => "simulation.step",
+            Self::SimulationMin(_) => "simulation.min",
+            Self::SimulationMax(_) => "simulation.max",
+        }
+    }
+}
+
+/// 一次点位字段写回的结果。
+#[derive(Clone, Debug, PartialEq)]
+pub struct PointEditResult {
+    /// 值本来就一致时为 `false`，此时不写盘也不产生备份。
+    pub changed: bool,
+    /// 写盘前的 `.bak` 备份路径。
+    pub backup: Option<PathBuf>,
+    /// 写回后从磁盘重新加载的原始点位配置（不展开结构体）。
+    pub config: PointsConfig,
+}
+
+/// 更新指定点位的一个字段，返回写回后的原始点位配置。
+pub fn update_point_field(
+    path: &Path,
+    point_id: &str,
+    field: &PointField,
+) -> Result<PointEditResult> {
+    ensure!(!point_id.trim().is_empty(), "点位 ID 不能为空");
+
+    let original = fs::read_to_string(path)
+        .with_context(|| format!("读取点位配置失败: {}", path.display()))?;
+    let mut document: toml_edit::DocumentMut = original
+        .parse()
+        .with_context(|| format!("TOML 解析失败: {}", path.display()))?;
+    let before = document.to_string();
+
+    let points = document
+        .get_mut("points")
+        .and_then(toml_edit::Item::as_array_of_tables_mut)
+        .with_context(|| format!("点位配置缺少 points 数组: {}", path.display()))?;
+    let table = points
+        .iter_mut()
+        .find(|table| table.get("id").and_then(toml_edit::Item::as_str) == Some(point_id))
+        .with_context(|| format!("找不到点位: {point_id}"))?;
+
+    apply_field(table, point_id, field)?;
+
+    let edited = document.to_string();
+    if edited == before {
+        return Ok(PointEditResult {
+            changed: false,
+            backup: None,
+            config: load_points_raw(path)?,
+        });
+    }
+    validate_edited(&edited, path)?;
+
+    let backup = backup_path(path);
+    fs::write(&backup, original.as_bytes())
+        .with_context(|| format!("备份点位配置失败: {}", backup.display()))?;
+    if let Err(error) = write_atomic(path, edited.as_bytes()) {
+        let _ = fs::write(path, original.as_bytes());
+        return Err(error).with_context(|| format!("写回点位配置失败: {}", path.display()));
+    }
+
+    // 写后重新加载并校验：磁盘上的文件必须仍然是合法点位配置。
+    match load_and_validate(path) {
+        Ok(config) => Ok(PointEditResult {
+            changed: true,
+            backup: Some(backup),
+            config,
+        }),
+        Err(error) => {
+            let _ = fs::write(path, original.as_bytes());
+            Err(error).context("写回后点位配置校验失败，已恢复原文件")
+        }
+    }
+}
+
+fn apply_field(table: &mut toml_edit::Table, point_id: &str, field: &PointField) -> Result<()> {
+    match field {
+        PointField::DisplayName(value) => {
+            ensure!(!value.trim().is_empty(), "display_name 不能为空");
+            table.insert("display_name", toml_edit::value(value.as_str()));
+        }
+        PointField::Description(value) => {
+            set_optional_string(table, "description", value.as_deref())
+        }
+        PointField::EngineeringUnit(value) => {
+            set_optional_string(table, "engineering_unit", value.as_deref())
+        }
+        PointField::EngineeringUnitId(value) => match value {
+            Some(value) => {
+                let value = i64::from(*value);
+                table.insert("engineering_unit_id", toml_edit::value(value));
+            }
+            None => {
+                table.remove("engineering_unit_id");
+            }
+        },
+        PointField::PointKind(kind) => {
+            table.insert("point_kind", toml_edit::value(kind_value(*kind)));
+        }
+        PointField::Access(access) => {
+            table.insert("access", toml_edit::value(access_value(access)));
+        }
+        PointField::ReadRoles(roles) => set_roles(table, "read_roles", roles.as_deref()),
+        PointField::WriteRoles(roles) => set_roles(table, "write_roles", roles.as_deref()),
+        PointField::History(enabled) => {
+            table.insert("history", toml_edit::value(*enabled));
+        }
+        PointField::SampleIntervalMs(value) => match value {
+            Some(value) => {
+                let value = i64::try_from(*value).context("sample_interval_ms 超出范围")?;
+                table.insert("sample_interval_ms", toml_edit::value(value));
+            }
+            None => {
+                table.remove("sample_interval_ms");
+            }
+        },
+        PointField::Deadband(value) => match value {
+            Some(value) => {
+                table.insert("deadband", toml_edit::value(*value));
+            }
+            None => {
+                table.remove("deadband");
+            }
+        },
+        PointField::Limits(limits) => match limits {
+            Some(limits) => {
+                let mut inline = toml_edit::InlineTable::new();
+                inline.insert("min", limits.min.into());
+                inline.insert("max", limits.max.into());
+                table.insert(
+                    "limits",
+                    toml_edit::Item::Value(toml_edit::Value::InlineTable(inline)),
+                );
+            }
+            None => {
+                table.remove("limits");
+            }
+        },
+        PointField::SimulationEnabled(value) => {
+            simulation_table(table, point_id)?.insert("enabled", toml_edit::value(*value));
+        }
+        PointField::SimulationIntervalMs(value) => {
+            let value = i64::try_from(*value).context("simulation.interval_ms 超出范围")?;
+            simulation_table(table, point_id)?.insert("interval_ms", toml_edit::value(value));
+        }
+        PointField::SimulationStep(value) => {
+            simulation_table(table, point_id)?.insert("step", toml_edit::value(*value));
+        }
+        PointField::SimulationMin(value) => {
+            simulation_table(table, point_id)?.insert("min", toml_edit::value(*value));
+        }
+        PointField::SimulationMax(value) => {
+            simulation_table(table, point_id)?.insert("max", toml_edit::value(*value));
+        }
+    }
+    Ok(())
+}
+
+fn simulation_table<'a>(
+    table: &'a mut toml_edit::Table,
+    point_id: &str,
+) -> Result<&'a mut toml_edit::Table> {
+    table
+        .get_mut("simulation")
+        .and_then(toml_edit::Item::as_table_mut)
+        .with_context(|| format!("点位 {point_id} 未配置 [points.simulation]"))
+}
+
+fn set_optional_string(table: &mut toml_edit::Table, key: &str, value: Option<&str>) {
+    match value.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(value) => {
+            table.insert(key, toml_edit::value(value));
+        }
+        None => {
+            table.remove(key);
+        }
+    }
+}
+
+fn set_roles(table: &mut toml_edit::Table, key: &str, roles: Option<&[String]>) {
+    match roles.filter(|roles| !roles.is_empty()) {
+        Some(roles) => {
+            let mut array = toml_edit::Array::new();
+            for role in roles {
+                array.push(role.as_str());
+            }
+            table.insert(key, toml_edit::Item::Value(toml_edit::Value::Array(array)));
+        }
+        None => {
+            table.remove(key);
+        }
+    }
+}
+
+const fn kind_value(kind: PointKind) -> &'static str {
+    match kind {
+        PointKind::Telemetry => "telemetry",
+        PointKind::Setpoint => "setpoint",
+        PointKind::Status => "status",
+        PointKind::Command => "command",
+    }
+}
+
+fn access_value(access: &PointAccess) -> &'static str {
+    match access {
+        PointAccess::ReadOnly => "read_only",
+        PointAccess::ReadWrite => "read_write",
+    }
+}
+
+fn validate_edited(contents: &str, path: &Path) -> Result<()> {
+    let raw: PointsConfig = toml::from_str(contents)
+        .with_context(|| format!("写回后的点位配置解析失败: {}", path.display()))?;
+    let expanded = raw
+        .expand_structs()
+        .map_err(|message| anyhow::anyhow!("{}: {message}", path.display()))?;
+    validate_points(&expanded)
+}
+
+fn load_and_validate(path: &Path) -> Result<PointsConfig> {
+    let raw = load_points_raw(path)?;
+    let expanded = raw
+        .clone()
+        .expand_structs()
+        .map_err(|message| anyhow::anyhow!("{}: {message}", path.display()))?;
+    validate_points(&expanded)?;
+    Ok(raw)
+}
+
+fn backup_path(config_path: &Path) -> PathBuf {
+    let file_name = config_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("points.toml");
+    config_path.with_file_name(format!("{file_name}.bak"))
+}
+
+fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("创建点位配置目录失败: {}", parent.display()))?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("points.toml");
+    let temporary = path.with_file_name(format!(".{file_name}.tmp.{}", process::id()));
+    fs::write(&temporary, contents)
+        .with_context(|| format!("写入临时点位配置失败: {}", temporary.display()))?;
+    #[cfg(windows)]
+    if path.exists() {
+        fs::remove_file(path).with_context(|| format!("移除旧点位配置失败: {}", path.display()))?;
+    }
+    if let Err(error) = fs::rename(&temporary, path) {
+        let _ = fs::remove_file(&temporary);
+        return Err(error).with_context(|| format!("替换点位配置失败: {}", path.display()));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    const BASE: &str = r#"# 顶部注释必须保留
+[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+# 点位注释必须保留
+[[points]]
+id = "Temperature"
+parent = "Process"
+browse_name = "Temperature"
+display_name = "Temperature"
+description = "旧描述"
+point_kind = "telemetry"
+engineering_unit = "°C"
+engineering_unit_id = 4408652
+data_type = "double"
+initial_value = 25.0
+access = "read_write"
+read_roles = ["operator"]
+write_roles = ["operator", "admin"]
+history = true
+sample_interval_ms = 500
+deadband = 0.5
+limits = { min = 0.0, max = 100.0 }
+
+[points.simulation]
+enabled = true
+interval_ms = 1000
+mode = "increment"
+step = 1.0
+min = 0.0
+max = 100.0
+
+[[points]]
+id = "Pressure"
+parent = "Process"
+browse_name = "Pressure"
+display_name = "Pressure"
+data_type = "double"
+initial_value = 1.2
+access = "read_only"
+"#;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("系统时间应晚于 UNIX_EPOCH")
+            .as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("opcua-points-{name}-{}-{nanos}", process::id()));
+        fs::create_dir_all(&path).expect("创建临时目录失败");
+        path
+    }
+
+    fn write_base(name: &str) -> (PathBuf, PathBuf) {
+        let directory = temp_dir(name);
+        let path = directory.join("points.toml");
+        fs::write(&path, BASE).unwrap();
+        (directory, path)
+    }
+
+    #[test]
+    fn writes_display_name_and_preserves_comments_and_other_points() {
+        let (directory, path) = write_base("display");
+        let result = update_point_field(
+            &path,
+            "Temperature",
+            &PointField::DisplayName("温度".into()),
+        )
+        .unwrap();
+
+        assert!(result.changed);
+        assert_eq!(result.backup, Some(directory.join("points.toml.bak")));
+        assert_eq!(
+            fs::read_to_string(result.backup.as_ref().unwrap()).unwrap(),
+            BASE
+        );
+        let edited = fs::read_to_string(&path).unwrap();
+        assert!(edited.contains("# 顶部注释必须保留"));
+        assert!(edited.contains("# 点位注释必须保留"));
+        assert!(edited.contains("display_name = \"温度\""));
+        assert!(edited.contains("id = \"Pressure\""));
+        assert!(!edited.contains("display_name = \"Temperature\""));
+        let config = result.config;
+        assert_eq!(config.points.len(), 2);
+        assert_eq!(config.points[0].display_name, "温度");
+        assert_eq!(config.points[1].display_name, "Pressure");
+
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn unchanged_value_does_not_write_or_backup() {
+        let (directory, path) = write_base("unchanged");
+        let result = update_point_field(
+            &path,
+            "Temperature",
+            &PointField::DisplayName("Temperature".into()),
+        )
+        .unwrap();
+
+        assert!(!result.changed);
+        assert_eq!(result.backup, None);
+        assert_eq!(fs::read_to_string(&path).unwrap(), BASE);
+        assert!(!directory.join("points.toml.bak").exists());
+
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn updates_authorization_and_optional_fields() {
+        let (directory, path) = write_base("auth");
+
+        update_point_field(
+            &path,
+            "Temperature",
+            &PointField::Access(PointAccess::ReadOnly),
+        )
+        .unwrap();
+        update_point_field(
+            &path,
+            "Temperature",
+            &PointField::ReadRoles(Some(vec!["operator".into(), "viewer".into()])),
+        )
+        .unwrap();
+        update_point_field(&path, "Temperature", &PointField::WriteRoles(None)).unwrap();
+        update_point_field(
+            &path,
+            "Temperature",
+            &PointField::PointKind(PointKind::Setpoint),
+        )
+        .unwrap();
+        update_point_field(&path, "Temperature", &PointField::Description(None)).unwrap();
+        update_point_field(&path, "Temperature", &PointField::EngineeringUnitId(None)).unwrap();
+        let result = update_point_field(&path, "Temperature", &PointField::History(false)).unwrap();
+
+        let point = &result.config.points[0];
+        assert_eq!(point.access, PointAccess::ReadOnly);
+        assert_eq!(
+            point.read_roles,
+            Some(vec!["operator".to_owned(), "viewer".to_owned()])
+        );
+        assert_eq!(point.write_roles, None);
+        assert_eq!(point.point_kind, PointKind::Setpoint);
+        assert_eq!(point.description, None);
+        assert_eq!(point.engineering_unit_id, None);
+        assert!(!point.history);
+        let edited = fs::read_to_string(&path).unwrap();
+        assert!(edited.contains("point_kind = \"setpoint\""));
+        assert!(edited.contains("access = \"read_only\""));
+        assert!(!edited.contains("write_roles"));
+        assert!(!edited.contains("engineering_unit_id"));
+
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn updates_history_limits_and_simulation_fields() {
+        let (directory, path) = write_base("simulation");
+
+        update_point_field(
+            &path,
+            "Temperature",
+            &PointField::SampleIntervalMs(Some(250)),
+        )
+        .unwrap();
+        update_point_field(&path, "Temperature", &PointField::Deadband(Some(1.25))).unwrap();
+        update_point_field(
+            &path,
+            "Temperature",
+            &PointField::Limits(Some(LimitsConfig {
+                min: -10.0,
+                max: 120.0,
+            })),
+        )
+        .unwrap();
+        update_point_field(&path, "Temperature", &PointField::SimulationEnabled(false)).unwrap();
+        update_point_field(&path, "Temperature", &PointField::SimulationIntervalMs(500)).unwrap();
+        let result =
+            update_point_field(&path, "Temperature", &PointField::SimulationMax(150.0)).unwrap();
+
+        let point = &result.config.points[0];
+        assert_eq!(point.sample_interval_ms, Some(250));
+        assert_eq!(point.deadband, Some(1.25));
+        let limits = point.limits.unwrap();
+        assert_eq!((limits.min, limits.max), (-10.0, 120.0));
+        let simulation = point.simulation.as_ref().unwrap();
+        assert!(!simulation.enabled);
+        assert_eq!(simulation.interval_ms, 500);
+        assert_eq!(simulation.max, 150.0);
+        let edited = fs::read_to_string(&path).unwrap();
+        assert!(edited.contains("limits = { min = -10.0, max = 120.0 }"));
+        assert!(edited.contains("[points.simulation]"));
+
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn simulation_patch_requires_existing_table() {
+        let (directory, path) = write_base("no-sim");
+        let error =
+            update_point_field(&path, "Pressure", &PointField::SimulationStep(2.0)).unwrap_err();
+        assert!(error.to_string().contains("未配置"), "{error}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), BASE);
+
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn invalid_result_is_rejected_without_touching_file() {
+        let (directory, path) = write_base("invalid");
+        // read_only 点位写 write_roles 校验不通过？用空 display_name 必然不通过。
+        let error = update_point_field(&path, "Temperature", &PointField::DisplayName("  ".into()))
+            .unwrap_err();
+        assert!(error.to_string().contains("display_name"), "{error}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), BASE);
+        assert!(!directory.join("points.toml.bak").exists());
+
+        // 校验器拒绝的写入：只配 engineering_unit_id 不配工程单位会被拦截。
+        let edited_before = fs::read_to_string(&path).unwrap();
+        let error =
+            update_point_field(&path, "Pressure", &PointField::EngineeringUnitId(Some(123)))
+                .unwrap_err();
+        assert!(error.to_string().contains("engineering_unit_id"), "{error}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), edited_before);
+        assert!(!directory.join("points.toml.bak").exists());
+
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn unknown_point_is_rejected() {
+        let (directory, path) = write_base("unknown");
+        let error =
+            update_point_field(&path, "Missing", &PointField::DisplayName("x".into())).unwrap_err();
+        assert!(error.to_string().contains("找不到点位"), "{error}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), BASE);
+
+        let _ = fs::remove_dir_all(directory);
+    }
+}

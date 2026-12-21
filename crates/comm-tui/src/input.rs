@@ -1,3 +1,4 @@
+use crate::point_page;
 use crate::state::{
     App, BrowseMode, BrowseRoot, Device, DeviceSource, EventPaneTab, InputMode, PendingWrite,
 };
@@ -345,6 +346,68 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
                 }
                 _ => app.input = Some(InputMode::StructField { field, text }),
             },
+        }
+        return None;
+    }
+
+    // Point page：模态覆盖层，带输入态时优先吞掉编辑按键；否则处理滚动/进入编辑。
+    if app.point_page.open {
+        if app.point_page.editing.is_some() {
+            match key.code {
+                KeyCode::Esc => {
+                    app.point_page.editing = None;
+                }
+                KeyCode::Enter => point_page::commit_edit(app),
+                KeyCode::Backspace => {
+                    if let Some(editing) = app.point_page.editing.as_mut() {
+                        editing.text.pop();
+                        editing.error = None;
+                    }
+                }
+                KeyCode::Char(c) => {
+                    if let Some(editing) = app.point_page.editing.as_mut() {
+                        editing.text.push(c);
+                        editing.error = None;
+                    }
+                }
+                _ => {}
+            }
+            return None;
+        }
+        let rows = app
+            .point_page
+            .entry
+            .clone()
+            .map(|entry| {
+                point_page::build_rows(
+                    app,
+                    &entry,
+                    &app.point_page.value_key,
+                    std::time::Instant::now(),
+                )
+                .len()
+            })
+            .unwrap_or(0);
+        let last = rows.saturating_sub(1);
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('i') => point_page::close(app),
+            KeyCode::Char('q') => app.quit = true,
+            KeyCode::Up | KeyCode::Char('k') => {
+                app.point_page.selected = app.point_page.selected.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                app.point_page.selected = (app.point_page.selected + 1).min(last);
+            }
+            KeyCode::Home => app.point_page.selected = 0,
+            KeyCode::End => app.point_page.selected = last,
+            KeyCode::PageUp => {
+                app.point_page.selected = app.point_page.selected.saturating_sub(10);
+            }
+            KeyCode::PageDown => {
+                app.point_page.selected = (app.point_page.selected + 10).min(last);
+            }
+            KeyCode::Enter => point_page::start_edit(app),
+            _ => {}
         }
         return None;
     }
@@ -790,6 +853,7 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
                 method_id: entry.node_id,
             });
         }
+        KeyCode::Char('i') => point_page::open_for_selected(app),
         KeyCode::Char('w') => {
             if let Some(e) = app.selected_entry() {
                 if e.writable && app.connected {

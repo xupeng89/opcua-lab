@@ -1,3 +1,4 @@
+use crate::point_page::{PointPageState, PointsConfigSnapshot};
 use crate::process::ProcessSampler;
 use comm_core::{DataFreshness, FreshnessPolicy, PointQuality};
 use comm_opcua::client::{
@@ -422,6 +423,10 @@ pub struct App {
     pub event_tab: EventPaneTab,
     /// 事件列表选中下标，0 为最新一条。
     pub event_selected: usize,
+    /// Server TUI 加载的原始 points.toml 快照（结构体未展开）；Client TUI 为 None。
+    pub points_config: Option<PointsConfigSnapshot>,
+    /// Point page（`i`）覆盖层状态。
+    pub point_page: PointPageState,
     pub quit: bool,
 }
 impl App {
@@ -497,6 +502,8 @@ impl App {
             event_focus: false,
             event_tab: EventPaneTab::Events,
             event_selected: 0,
+            points_config: None,
+            point_page: PointPageState::default(),
             quit: false,
         }
     }

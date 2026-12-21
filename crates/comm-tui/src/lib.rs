@@ -1,4 +1,5 @@
 pub mod input;
+pub mod point_page;
 pub mod process;
 pub mod runtime;
 pub mod state;

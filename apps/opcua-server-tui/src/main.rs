@@ -26,7 +26,10 @@ use std::{
     io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -85,10 +88,16 @@ fn forward_server_logs<R: Read + Send + 'static>(reader: R, tx: mpsc::UnboundedS
 struct SecurityUi<'a> {
     terminal: &'a mut TerminalGuard,
     panel: Arc<Mutex<security_panel::SecurityPanel>>,
+    /// comm-tui 正在输入文本（输入框/Point page）时置位，避免 `S` 等字符误触安全页热键。
+    capture_keys: Arc<AtomicBool>,
 }
 
 impl SessionUi for SecurityUi<'_> {
     fn draw(&mut self, app: &App, endpoint: &str, role: &str) -> Result<()> {
+        self.capture_keys.store(
+            app.point_page.open || app.input.is_some(),
+            Ordering::Relaxed,
+        );
         let panel = self
             .panel
             .lock()
@@ -425,6 +434,7 @@ fn main() -> Result<()> {
         &application_uri,
         &security,
     )));
+    let capture_keys = Arc::new(AtomicBool::new(false));
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -448,6 +458,13 @@ fn main() -> Result<()> {
     if let Ok(mut peers) = app.peer_servers.lock() {
         *peers = summaries;
     }
+    app.attach_points_config(points_path.clone());
+    if app.points_config.is_some() {
+        app.log(format!(
+            "Point page: i inspects/edits {} (marked * fields write back)",
+            points_path.display()
+        ));
+    }
     app.log("Server process started; OPC UA monitor uses a local client connection");
     app.log("Session counts exclude this TUI's own monitor connection");
     app.log(format!(
@@ -468,6 +485,7 @@ fn main() -> Result<()> {
     let role = format!("OPC UA SERVER MONITOR [{connection_id}]");
     local.block_on(&runtime, async move {
         let panel_for_keys = Arc::clone(&panel);
+        let capture_for_keys = Arc::clone(&capture_keys);
         let mut keys_rx = keys_rx;
         tokio::spawn(async move {
             let mut raw_rx = raw_rx;
@@ -475,7 +493,16 @@ fn main() -> Result<()> {
             let mut typing = false;
             while let Some(key) = raw_rx.recv().await {
                 let code = key.code;
-                let consumed = if typing {
+                let panel_open = panel_for_keys.lock().is_ok_and(|panel| panel.is_open());
+                let consumed = if panel_open {
+                    panel_for_keys
+                        .lock()
+                        .map(|mut panel| panel.handle_key(key))
+                        .unwrap_or(false)
+                } else if capture_for_keys.load(Ordering::Relaxed) {
+                    // comm-tui 正在输入（输入框或 Point page）：所有键原样交给普通 TUI。
+                    false
+                } else if typing {
                     if matches!(code, KeyCode::Enter | KeyCode::Esc) {
                         typing = false;
                     }
@@ -510,6 +537,7 @@ fn main() -> Result<()> {
         let mut ui = SecurityUi {
             terminal: &mut terminal,
             panel,
+            capture_keys,
         };
         tokio::select! {
             result = run(&endpoint, &namespace_uris, &namespace_aliases, &role, &mut app, &mut keys_rx, &mut ui, SubscriptionOptions::default(), EventOptions::default(), ReliabilitySettings::default(), Some(&mut server_logs), security, discovery, None, None, None) => result,

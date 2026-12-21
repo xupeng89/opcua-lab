@@ -408,6 +408,7 @@ async fn session<U: SessionUi>(
     let mut failures = 0u32;
 
     loop {
+        app.refresh_points_config_if_changed();
         ui.draw(app, endpoint, role)?;
         tokio::select! {
             discovery = discovery_rx.recv() => apply_discovery(app, discovery),

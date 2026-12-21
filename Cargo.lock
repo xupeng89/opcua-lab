@@ -357,6 +357,7 @@ dependencies = [
  "criterion",
  "serde",
  "toml",
+ "toml_edit",
 ]
 
 [[package]]
@@ -375,11 +376,13 @@ dependencies = [
  "anyhow",
  "comm-core",
  "comm-opcua",
+ "comm-points",
  "crossterm",
  "libc",
  "open62541",
  "ratatui",
  "tokio",
+ "toml",
 ]
 
 [[package]]

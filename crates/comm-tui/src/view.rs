@@ -65,7 +65,7 @@ fn other_sessions(sessions: Option<usize>) -> String {
 }
 
 /// 只渲染选中项附近的一屏，避免 10k 节点时每帧构造全部行。
-fn visible_window(total: usize, selected: usize, height: usize) -> (usize, usize) {
+pub(crate) fn visible_window(total: usize, selected: usize, height: usize) -> (usize, usize) {
     if total == 0 || height == 0 {
         return (0, 0);
     }
@@ -403,7 +403,7 @@ fn point_detail(app: &App, now: Instant) -> String {
     let point_kind = e.metadata.point_kind.as_deref().unwrap_or("-");
     let engineering_unit = e.metadata.engineering_unit.as_deref().unwrap_or("-");
     format!(
-        "Name: {}\nType: {}\nKind: {}\nUnit: {}\nDescription: {}\nAccess: {}\nNamespace: {}\nNode: {:?}\nValue: {}\nQuality: {}\nUpdated: {}\nSource: {}",
+        "Name: {}\nType: {}\nKind: {}\nUnit: {}\nDescription: {}\nAccess: {}\nNamespace: {}\nNode: {:?}\nValue: {}\nQuality: {}\nUpdated: {}\nSource: {}\n[i] Point page",
         e.name,
         e.data_type,
         point_kind,
@@ -1032,16 +1032,16 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
                 "↑↓/jk select | Enter connect | Esc/Tab back to tree | d scan | m mDNS | l LDS | a add device | q quit"
                     .into()
             } else if app.group_view {
-                "Watch view | v browse tree | g watch views | ↑↓/jk select | Enter fold | Tab discovery | q quit"
+                "Watch view | v browse tree | g watch views | ↑↓/jk select | Enter fold | i point | Tab discovery | q quit"
                     .into()
             } else if app.tabs_line.is_some() {
-                "↑↓/jk select | Enter fold | c call | o root | Bksp back | 1/2/3 browse | g views | v view | S save | X clear | A all | e events | Tab discovery | d scan | m mDNS | l LDS | a add | / filter | q quit"
+                "↑↓/jk select | Enter fold | i point | c call | o root | Bksp back | 1/2/3 browse | g views | v view | S save | X clear | A all | e events | Tab discovery | d scan | m mDNS | l LDS | a add | / filter | q quit"
                     .into()
             } else if app.server_monitor {
-                "Nav ↑↓/jk · Enter fold · / filter · 1/2/3 browse · e log · Tab disc\nAct r read · w write · c call · X clear · A all · q quit"
+                "Nav ↑↓/jk · Enter fold · / filter · 1/2/3 browse · e log · Tab disc\nAct r read · w write · i point · c call · X clear · A all · q quit"
                     .into()
             } else {
-                "↑↓/jk select | Enter fold | c call | o root | Bksp back | 1/2/3 browse | g views | v view | X clear | A all | e events | Tab discovery | d scan | m mDNS | l LDS | a add | / filter | q quit"
+                "↑↓/jk select | Enter fold | i point | c call | o root | Bksp back | 1/2/3 browse | g views | v view | X clear | A all | e events | Tab discovery | d scan | m mDNS | l LDS | a add | / filter | q quit"
                     .into()
             }
         }
@@ -1060,6 +1060,9 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
     }
     if app.struct_write_panel {
         draw_struct_write_panel(frame, app);
+    }
+    if app.point_page.open {
+        crate::point_page::draw(frame, app);
     }
 }
 
