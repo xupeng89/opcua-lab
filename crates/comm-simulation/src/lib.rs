@@ -1,20 +1,17 @@
-//! 内置数据源实现。
+//! 模拟与静态数据源实现。
 //!
 //! 数据源抽象（[`PointValueSource`] / [`PointUpdateSink`] / [`PointValueUpdate`] /
-//! [`SourceRuntimeContext`]）已上移到 `comm-core::source`：采集端（Modbus / PLC）
-//! 不该为了共用这套 trait 反向依赖 OPC UA 协议层。这里保留原有的导出路径，
-//! 并继续提供模拟与静态两个内置实现。
+//! [`SourceRuntimeContext`]）在 `comm-core::source`；本 crate 只负责产生模拟值，
+//! 不依赖 OPC UA 协议层，由 `apps/opcua-server` 启动时注入。
 
-use comm_config::{PointDataType, PointsConfig};
+use comm_core::source::{
+    PointUpdateSink, PointValueSource, PointValueUpdate, SourceRuntimeContext,
+};
 use comm_core::{PointStore, PointValue};
+use comm_points::{PointDataType, PointsConfig};
 use std::{
     thread,
     time::{Duration, Instant},
-};
-
-// 保持原有 import 路径可用：`comm_opcua::server::simulation::PointValueSource` 等。
-pub use comm_core::source::{
-    PointUpdateSink, PointValueSource, PointValueUpdate, SourceRuntimeContext,
 };
 
 /// 默认数据源：按 `[points.simulation]` 做增量模拟。
@@ -134,8 +131,8 @@ impl PointValueSource for StaticSource {
 #[cfg(test)]
 mod tests {
     use super::SimulationSource;
-    use comm_config::PointsConfig;
     use comm_core::{PointStore, PointValue};
+    use comm_points::PointsConfig;
     use std::{thread, time::Duration};
 
     fn config(simulation: &str) -> PointsConfig {

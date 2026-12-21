@@ -35,8 +35,7 @@ pub const SERVER_STATUS_STATE_NODE_ID: u32 = 2259;
 pub use comm_config::{DiscoveryConfig, DiscoveryScanConfig, MdnsConfig};
 pub use server::{
     CollectorHandle, CollectorSource, CollectorStats, LdsServer, PointUpdateSink, PointValueSource,
-    PointValueUpdate, SimulationSource, SourceRuntimeContext, StaticSource, run_server,
-    run_server_with_source,
+    PointValueUpdate, SourceRuntimeContext, run_server_with_source,
 };
 pub mod reliability;
 pub mod security;

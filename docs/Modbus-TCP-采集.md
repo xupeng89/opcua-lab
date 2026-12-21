@@ -14,7 +14,7 @@ Modbus PLC ──► comm-modbus（协议 + 采集）
               comm-opcua（对外 OPC UA）
 ```
 
-关键约束：`comm-modbus` **只依赖 `comm-core` 与 `comm-config`**，不依赖 `comm-opcua`。为此数据源抽象（`PointValueSource` / `PointUpdateSink` / `PointValueUpdate` / `SourceRuntimeContext` / `CollectorHandle`）已从 `comm-opcua` 上移到 `comm-core::source`——采集端为了共用一套 trait 去反向依赖 OPC UA 是不合理的。`comm_opcua::PointValueSource` 等旧路径仍然可用（re-export）。
+关键约束：`comm-modbus` **只依赖 `comm-core`、`comm-points` 与 `comm-config`**，不依赖 `comm-opcua`。为此数据源抽象（`PointValueSource` / `PointUpdateSink` / `PointValueUpdate` / `SourceRuntimeContext` / `CollectorHandle`）已从 `comm-opcua` 上移到 `comm-core::source`——采集端为了共用一套 trait 去反向依赖 OPC UA 是不合理的。`comm_opcua::PointValueSource` 等旧路径仍然可用（re-export）。
 
 ## 配置
 

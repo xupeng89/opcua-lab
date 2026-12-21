@@ -283,7 +283,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "criterion",
- "open62541-sys",
  "serde",
  "toml",
  "toml_edit",
@@ -293,7 +292,7 @@ dependencies = [
 name = "comm-core"
 version = "0.1.0"
 dependencies = [
- "comm-config",
+ "comm-points",
  "criterion",
  "serde",
  "serde_json",
@@ -309,6 +308,7 @@ dependencies = [
  "anyhow",
  "comm-config",
  "comm-core",
+ "comm-points",
  "toml",
 ]
 
@@ -334,6 +334,7 @@ dependencies = [
  "anyhow",
  "comm-config",
  "comm-core",
+ "comm-points",
  "futures-util",
  "if-addrs",
  "libc",
@@ -346,6 +347,25 @@ dependencies = [
  "tokio",
  "toml",
  "x509-parser",
+]
+
+[[package]]
+name = "comm-points"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "criterion",
+ "serde",
+ "toml",
+]
+
+[[package]]
+name = "comm-simulation"
+version = "0.1.0"
+dependencies = [
+ "comm-core",
+ "comm-points",
+ "toml",
 ]
 
 [[package]]
@@ -1120,6 +1140,8 @@ dependencies = [
  "comm-core",
  "comm-modbus",
  "comm-opcua",
+ "comm-points",
+ "comm-simulation",
  "comm-tui",
  "libc",
  "open62541",

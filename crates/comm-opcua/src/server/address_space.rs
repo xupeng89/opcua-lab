@@ -8,12 +8,12 @@ use crate::authorization::Authorization;
 use crate::data_source::{PointDataSource, WriteStats};
 use crate::security::SecuritySettings;
 use anyhow::{Context, Result};
-use comm_config::{
-    EnumConfig, EventFieldType, EventTypeConfig, ObjectConfig, ObjectTypeConfig, OpcuaConfig,
-    PointAccess, PointConfig, PointDataType, PointsConfig, StructTypeConfig, VariableTypeConfig,
-    ViewConfig,
-};
+use comm_config::OpcuaConfig;
 use comm_core::{PointStore, PointValue};
+use comm_points::{
+    EnumConfig, EventFieldType, EventTypeConfig, ObjectConfig, ObjectTypeConfig, PointAccess,
+    PointConfig, PointDataType, PointsConfig, StructTypeConfig, VariableTypeConfig, ViewConfig,
+};
 use open62541::{
     Attributes, CustomDataType, DataTypeNode, Node, ObjectNode, Server, ServerRunner, VariableNode,
     ua,
@@ -53,7 +53,7 @@ struct TypeMemberResolver<'a> {
 
 impl TypeMemberResolver<'_> {
     /// 成员变量的 UA DataType：内置类型直接映射，枚举/结构按配置引用查已注册节点。
-    fn data_type(&self, ns: u16, member: &comm_config::TypeMemberConfig) -> Result<ua::NodeId> {
+    fn data_type(&self, ns: u16, member: &comm_points::TypeMemberConfig) -> Result<ua::NodeId> {
         match member.data_type {
             PointDataType::Enum => {
                 let enum_type = member.enum_type.as_deref().with_context(|| {
@@ -158,7 +158,7 @@ impl TypeMemberResolver<'_> {
     /// 成员可选 initial_value 对应的 UA Variant；枚举/结构按自定义类型编码。
     fn initial_variant(
         &self,
-        member: &comm_config::TypeMemberConfig,
+        member: &comm_points::TypeMemberConfig,
     ) -> Result<Option<ua::Variant>> {
         let Some(value) =
             super::values::member_initial_value(member, self.enum_configs, self.struct_configs)?
@@ -231,7 +231,7 @@ impl TypeMemberResolver<'_> {
 fn struct_field_ua_type(
     ns: u16,
     struct_type_id: &str,
-    field: &comm_config::StructTypeFieldConfig,
+    field: &comm_points::StructTypeFieldConfig,
     enum_nodes: &EnumNodeIndex,
 ) -> Result<(open62541::StructureScalarKind, ua::NodeId)> {
     let kind = StructureSpec::kind_for(field.data_type).with_context(|| {
@@ -413,7 +413,7 @@ fn add_range_property(
     ns: u16,
     parent_node_id: &ua::NodeId,
     owner_id: &str,
-    limits: &comm_config::LimitsConfig,
+    limits: &comm_points::LimitsConfig,
 ) -> Result<()> {
     let meta_id = format!("{owner_id}.__meta.{}", crate::PROPERTY_EURANGE);
     let node_id = ua::NodeId::string(ns, &meta_id);
@@ -453,7 +453,7 @@ fn add_enum_values_property(
     ns: u16,
     type_node_id: &ua::NodeId,
     enum_id: &str,
-    ordered: &[&comm_config::EnumVariantConfig],
+    ordered: &[&comm_points::EnumVariantConfig],
 ) -> Result<()> {
     let values_id = format!("{enum_id}.EnumValues");
     let node_id = ua::NodeId::string(ns, &values_id);
@@ -502,7 +502,7 @@ fn add_enum_strings_property(
     ns: u16,
     type_node_id: &ua::NodeId,
     enum_id: &str,
-    ordered: &[&comm_config::EnumVariantConfig],
+    ordered: &[&comm_points::EnumVariantConfig],
 ) -> Result<()> {
     let strings_id = format!("{enum_id}.EnumStrings");
     let node_id = ua::NodeId::string(ns, &strings_id);
@@ -545,7 +545,7 @@ fn add_enum_strings_property(
 }
 
 /// `EnumStrings` 按下标对应枚举值，只有取值恰为 `0..n-1` 时语义才成立。
-fn enum_values_are_contiguous(ordered: &[&comm_config::EnumVariantConfig]) -> bool {
+fn enum_values_are_contiguous(ordered: &[&comm_points::EnumVariantConfig]) -> bool {
     ordered
         .iter()
         .enumerate()
@@ -561,7 +561,7 @@ fn add_type_member(
     ns: u16,
     type_node_id: &ua::NodeId,
     owner_id: &str,
-    member: &comm_config::TypeMemberConfig,
+    member: &comm_points::TypeMemberConfig,
     resolver: &TypeMemberResolver<'_>,
 ) -> Result<()> {
     let data_type = resolver.data_type(ns, member)?;
@@ -1188,7 +1188,7 @@ pub(crate) fn configure_server(
 
     // 端点视角的校验：同一份 points.toml 可按不同 URI 子集暴露给多个端点。
     for warning in
-        comm_config::validate_namespaces_for_endpoint(points, &opcua.namespace_uris, connection_id)?
+        comm_points::validate_namespaces_for_endpoint(points, &opcua.namespace_uris, connection_id)?
     {
         comm_core::log_err!("[Server:{connection_id}] {warning}");
     }
@@ -1347,7 +1347,7 @@ pub(crate) fn configure_server(
 
         // 注册枚举的 UA_DataType：客户端写入的 Int32 会被调整成该枚举类型，
         // 同时 DataTypeDefinition 属性可读（UaExpert 1.04 据此显示 EnumDefinition）。
-        let mut ordered: Vec<&comm_config::EnumVariantConfig> =
+        let mut ordered: Vec<&comm_points::EnumVariantConfig> =
             enum_config.variants.iter().collect();
         ordered.sort_by_key(|variant| variant.value);
         let fields = ordered
@@ -1384,7 +1384,7 @@ pub(crate) fn configure_server(
     // （validator 已输出 warning）。
     let mut struct_types: HashMap<String, (u16, ua::NodeId, StructureSpec)> = HashMap::new();
     let mut skipped_structs: HashSet<String> = HashSet::new();
-    let mut pending_structs: Vec<&comm_config::StructTypeConfig> =
+    let mut pending_structs: Vec<&comm_points::StructTypeConfig> =
         points.struct_types.iter().collect();
     while !pending_structs.is_empty() {
         let before = pending_structs.len();
@@ -1464,7 +1464,7 @@ pub(crate) fn configure_server(
     // （validator 已输出 warning），引用它的对象/点位在下面也会被跳过。
     let mut object_types: HashMap<String, (u16, ua::NodeId)> = HashMap::new();
     let mut skipped_object_types: HashSet<String> = HashSet::new();
-    let mut pending_types: Vec<&comm_config::ObjectTypeConfig> =
+    let mut pending_types: Vec<&comm_points::ObjectTypeConfig> =
         points.object_types.iter().collect();
     while !pending_types.is_empty() {
         let before = pending_types.len();
@@ -1555,7 +1555,7 @@ pub(crate) fn configure_server(
     let mut event_type_nodes: HashMap<String, (u16, ua::NodeId)> = HashMap::new();
     let mut event_types: HashMap<String, ua::NodeId> = HashMap::new();
     let mut skipped_event_types: HashSet<String> = HashSet::new();
-    let mut pending_event_types: Vec<&comm_config::EventTypeConfig> =
+    let mut pending_event_types: Vec<&comm_points::EventTypeConfig> =
         points.event_types.iter().collect();
     while !pending_event_types.is_empty() {
         let before = pending_event_types.len();
@@ -1613,7 +1613,7 @@ pub(crate) fn configure_server(
 
     let mut variable_types: HashMap<String, (u16, ua::NodeId)> = HashMap::new();
     let mut skipped_variable_types: HashSet<String> = HashSet::new();
-    let mut pending_types: Vec<&comm_config::VariableTypeConfig> =
+    let mut pending_types: Vec<&comm_points::VariableTypeConfig> =
         points.variable_types.iter().collect();
     while !pending_types.is_empty() {
         let before = pending_types.len();
@@ -3230,13 +3230,13 @@ fn refresh_structure_members_on_node(
     server: &Server,
     owner_node_id: &ua::NodeId,
     owner_label: &str,
-    members: &[comm_config::TypeMemberConfig],
+    members: &[comm_points::TypeMemberConfig],
     points_before: &PointsConfig,
     points_after: &PointsConfig,
     old_struct_specs: &HashMap<String, StructureSpec>,
     new_struct_specs: &HashMap<String, StructureSpec>,
 ) -> Result<()> {
-    let structured_members: Vec<&comm_config::TypeMemberConfig> = members
+    let structured_members: Vec<&comm_points::TypeMemberConfig> = members
         .iter()
         .filter(|member| {
             member.data_type == PointDataType::Structure
@@ -3672,8 +3672,8 @@ fn add_enum_data_type_node(
     Ok(node_id)
 }
 
-fn sorted_enum_variants(enum_config: &EnumConfig) -> Vec<&comm_config::EnumVariantConfig> {
-    let mut ordered: Vec<&comm_config::EnumVariantConfig> = enum_config.variants.iter().collect();
+fn sorted_enum_variants(enum_config: &EnumConfig) -> Vec<&comm_points::EnumVariantConfig> {
+    let mut ordered: Vec<&comm_points::EnumVariantConfig> = enum_config.variants.iter().collect();
     ordered.sort_by_key(|variant| variant.value);
     ordered
 }
@@ -3683,7 +3683,7 @@ fn add_enum_properties(
     ns: u16,
     node_id: &ua::NodeId,
     enum_config: &EnumConfig,
-    ordered: &[&comm_config::EnumVariantConfig],
+    ordered: &[&comm_points::EnumVariantConfig],
 ) -> Result<()> {
     add_enum_values_property(server, ns, node_id, &enum_config.id, ordered)?;
     if enum_values_are_contiguous(ordered) {
@@ -4807,8 +4807,8 @@ pub(crate) fn sync_variable_type_instances(
 fn collect_object_type_members(
     points: &PointsConfig,
     type_definition: Option<&str>,
-) -> Vec<comm_config::TypeMemberConfig> {
-    let mut chain: Vec<&comm_config::ObjectTypeConfig> = Vec::new();
+) -> Vec<comm_points::TypeMemberConfig> {
+    let mut chain: Vec<&comm_points::ObjectTypeConfig> = Vec::new();
     let mut current = type_definition;
     let mut visited = HashSet::new();
     while let Some(reference) = current {
@@ -4831,8 +4831,8 @@ fn collect_object_type_members(
 fn collect_variable_type_members(
     points: &PointsConfig,
     type_definition: Option<&str>,
-) -> Vec<comm_config::TypeMemberConfig> {
-    let mut chain: Vec<&comm_config::VariableTypeConfig> = Vec::new();
+) -> Vec<comm_points::TypeMemberConfig> {
+    let mut chain: Vec<&comm_points::VariableTypeConfig> = Vec::new();
     let mut current = type_definition;
     let mut visited = HashSet::new();
     while let Some(reference) = current {
@@ -4852,9 +4852,9 @@ fn collect_variable_type_members(
 }
 
 fn flatten_type_members<'a>(
-    members: impl Iterator<Item = &'a comm_config::TypeMemberConfig>,
-) -> Vec<comm_config::TypeMemberConfig> {
-    let mut result: Vec<comm_config::TypeMemberConfig> = Vec::new();
+    members: impl Iterator<Item = &'a comm_points::TypeMemberConfig>,
+) -> Vec<comm_points::TypeMemberConfig> {
+    let mut result: Vec<comm_points::TypeMemberConfig> = Vec::new();
     for member in members {
         if let Some(existing) = result
             .iter_mut()
@@ -4874,8 +4874,8 @@ fn replace_type_members(
     ns: u16,
     instance_node_id: &ua::NodeId,
     owner_id: &str,
-    old_members: &[comm_config::TypeMemberConfig],
-    new_members: &[comm_config::TypeMemberConfig],
+    old_members: &[comm_points::TypeMemberConfig],
+    new_members: &[comm_points::TypeMemberConfig],
     resolver: &TypeMemberResolver<'_>,
 ) -> Result<()> {
     if old_members == new_members {
@@ -4919,7 +4919,7 @@ fn add_instance_member(
     ns: u16,
     parent_node_id: &ua::NodeId,
     owner_id: &str,
-    member: &comm_config::TypeMemberConfig,
+    member: &comm_points::TypeMemberConfig,
     resolver: &TypeMemberResolver<'_>,
 ) -> Result<()> {
     let data_type = resolver.data_type(ns, member)?;
@@ -5743,7 +5743,7 @@ pub(crate) fn refresh_custom_type_member_data_types(
     let refreshed = |server: &Server,
                      owner_node_id: &ua::NodeId,
                      ns: u16,
-                     members: &[comm_config::TypeMemberConfig]|
+                     members: &[comm_points::TypeMemberConfig]|
      -> Result<()> {
         let children = aggregate_children_by_name(server, owner_node_id)?;
         for member in members {

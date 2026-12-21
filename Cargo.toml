@@ -2,13 +2,15 @@
 resolver = "2"
 members = [
     "crates/comm-config",
+    "crates/comm-points",
     "crates/comm-core",
+    "crates/comm-simulation",
     "crates/comm-opcua",
     "crates/comm-mqtt",
     "crates/comm-modbus",
+    "crates/comm-tui",
     "apps/opcua-server",
     "apps/opcua-client",
-    "crates/comm-tui",
     "apps/opcua-client-tui",
     "apps/opcua-server-tui",
 ]
@@ -19,17 +21,42 @@ members = [
 #   cargo check --manifest-path crates/open62541/Cargo.toml
 exclude = ["crates/open62541"]
 
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
 [workspace.dependencies]
+# 内部 crate（路径集中在此，成员一律 foo.workspace = true）
+comm-config = { path = "crates/comm-config" }
+comm-core = { path = "crates/comm-core" }
+comm-modbus = { path = "crates/comm-modbus" }
+comm-opcua = { path = "crates/comm-opcua" }
+comm-points = { path = "crates/comm-points" }
+comm-simulation = { path = "crates/comm-simulation" }
+comm-tui = { path = "crates/comm-tui" }
+
+# 第三方
 anyhow = "1"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-toml = "0.9"
-thiserror = "2"
-rusqlite = { version = "0.43", features = ["bundled"] }
-tokio = { version = "1", features = ["full"] }
+criterion = { version = "0.5", features = ["html_reports"] }
+crossterm = "0.28"
+futures-util = "0.3"
+if-addrs = "0.15"
+libc = "0.2"
+mdns-sd = "0.22.0"
 open62541 = { version = "=0.12.1", features = ["mbedtls"] }
 open62541-sys = "=0.6.5"
-criterion = { version = "0.5", features = ["html_reports"] }
+ratatui = "0.29"
+rumqttc = "0.24"
+rusqlite = { version = "0.43", features = ["bundled"] }
+rustls-native-certs = "0.7"
+rustls-pemfile = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+toml = "0.9"
+toml_edit = "0.25"
+x509-parser = { version = "0.18.1", features = ["verify"] }
 
 # open62541 0.12.1 的事件回调仍按旧版 UA_Variant 数组解析；open62541 1.4 实际传入
 # UA_KeyValueMap，导致客户端事件订阅在回调中崩溃。此补丁仅修正该回调签名与取值。

@@ -10,11 +10,11 @@
 use crate::authorization::Authorization;
 use crate::data_source::WriteStats;
 use anyhow::{Context, Result, bail};
-use comm_config::{
+use comm_core::{PointStore, WriteBackQueue};
+use comm_points::{
     EnumConfig, EventTypeConfig, MethodConfig, ObjectConfig, ObjectTypeConfig, PointConfig,
     PointsConfig, StructTypeConfig, VariableTypeConfig, ViewConfig, load_points, validate_points,
 };
-use comm_core::{PointStore, WriteBackQueue};
 use open62541::{Server, ua};
 use std::{
     collections::{HashMap, HashSet},
@@ -129,7 +129,7 @@ pub(crate) fn history_point_configs(points: &PointsConfig) -> Vec<HistoryPointCo
     points
         .points
         .iter()
-        .filter(|point| point.history && point.data_type != comm_config::PointDataType::Structure)
+        .filter(|point| point.history && point.data_type != comm_points::PointDataType::Structure)
         .map(|point| HistoryPointConfig {
             id: point.id.clone(),
             data_type: point.data_type,
@@ -1097,16 +1097,16 @@ struct NamespaceExposurePlan {
 }
 
 fn type_members_visible(
-    members: &[comm_config::TypeMemberConfig],
+    members: &[comm_points::TypeMemberConfig],
     enums: &HashSet<String>,
     structs: &HashSet<String>,
 ) -> bool {
     members.iter().all(|member| match member.data_type {
-        comm_config::PointDataType::Enum => member
+        comm_points::PointDataType::Enum => member
             .enum_type
             .as_deref()
             .is_some_and(|id| enums.contains(id)),
-        comm_config::PointDataType::Structure => member
+        comm_points::PointDataType::Structure => member
             .struct_type
             .as_deref()
             .is_some_and(|id| structs.contains(id)),
@@ -1227,7 +1227,7 @@ fn plan_namespace_exposure(
                 continue;
             }
             if !item.fields.iter().all(|field| {
-                field.data_type != comm_config::PointDataType::Enum
+                field.data_type != comm_points::PointDataType::Enum
                     || field
                         .enum_type
                         .as_deref()
@@ -1281,15 +1281,15 @@ fn plan_namespace_exposure(
                 continue;
             }
             let data_type_visible = match item.data_type {
-                Some(comm_config::PointDataType::Enum) => item
+                Some(comm_points::PointDataType::Enum) => item
                     .enum_type
                     .as_deref()
                     .is_some_and(|id| enums.contains(id)),
-                Some(comm_config::PointDataType::Structure) => item
+                Some(comm_points::PointDataType::Structure) => item
                     .struct_type
                     .as_deref()
                     .is_some_and(|id| structs.contains(id)),
-                Some(comm_config::PointDataType::Struct) => false,
+                Some(comm_points::PointDataType::Struct) => false,
                 _ => true,
             };
             if !data_type_visible || !type_members_visible(&item.members, &enums, &structs) {
@@ -1380,11 +1380,11 @@ fn plan_namespace_exposure(
                 return false;
             }
             (match point.data_type {
-                comm_config::PointDataType::Enum => point
+                comm_points::PointDataType::Enum => point
                     .enum_type
                     .as_deref()
                     .is_some_and(|id| enums.contains(id)),
-                comm_config::PointDataType::Structure => point
+                comm_points::PointDataType::Structure => point
                     .struct_type
                     .as_deref()
                     .is_some_and(|id| structs.contains(id)),
@@ -2059,7 +2059,7 @@ initial_value = 1"#,
         assert_eq!(delta.updated[0].id, "Pressure");
         assert_eq!(
             delta.updated[0].data_type,
-            comm_config::PointDataType::Int32
+            comm_points::PointDataType::Int32
         );
     }
 

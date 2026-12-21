@@ -89,7 +89,7 @@ idempotent = true
 
 ## 4. 代码位置
 
-- 配置模型与校验：`crates/comm-config/src/methods.rs`
+- 配置模型与校验：`crates/comm-points/src/methods.rs`
 - 服务端方法节点与回调：`crates/comm-opcua/src/server/methods.rs`
 - 地址空间装配：`crates/comm-opcua/src/server/address_space.rs`
 - 角色授权：`crates/comm-opcua/src/authorization.rs`
@@ -111,7 +111,7 @@ idempotent = true
 ## 6. 验证
 
 ```bash
-cargo test -p comm-config methods --lib
+cargo test -p comm-points methods --lib
 cargo test -p comm-opcua call:: --lib
 cargo test -p opcua-server --test methods
 cargo test -p comm-tui

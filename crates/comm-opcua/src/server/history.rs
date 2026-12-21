@@ -6,17 +6,16 @@
 
 use crate::authorization::Authorization;
 use anyhow::{Context, Result};
-use comm_config::EventFieldValue;
 use comm_core::{PointQuality, PointState, PointValue};
+use comm_points::EventFieldValue;
 use open62541::{DataType as _, Server, ua};
 use open62541_sys::{
     UA_Array_delete, UA_Array_new, UA_ContentFilterElement, UA_DataValue, UA_DeleteEventDetails,
-    UA_DeleteRawModifiedDetails, UA_ElementOperand, UA_EMPTY_ARRAY_SENTINEL, UA_EventFilter,
-    UA_ExtensionObject,
-    UA_ExtensionObjectEncoding, UA_FilterOperator, UA_HistoryData, UA_HistoryDatabase,
-    UA_HistoryEvent, UA_HistoryEventFieldList, UA_HistoryModifiedData, UA_HistoryReadResponse,
-    UA_HistoryReadResult, UA_HistoryReadValueId, UA_HistoryUpdateResult, UA_LiteralOperand,
-    UA_LocalizedText, UA_ModificationInfo, UA_NS0ID_AGGREGATEFUNCTION_AVERAGE,
+    UA_DeleteRawModifiedDetails, UA_EMPTY_ARRAY_SENTINEL, UA_ElementOperand, UA_EventFilter,
+    UA_ExtensionObject, UA_ExtensionObjectEncoding, UA_FilterOperator, UA_HistoryData,
+    UA_HistoryDatabase, UA_HistoryEvent, UA_HistoryEventFieldList, UA_HistoryModifiedData,
+    UA_HistoryReadResponse, UA_HistoryReadResult, UA_HistoryReadValueId, UA_HistoryUpdateResult,
+    UA_LiteralOperand, UA_LocalizedText, UA_ModificationInfo, UA_NS0ID_AGGREGATEFUNCTION_AVERAGE,
     UA_NS0ID_AGGREGATEFUNCTION_COUNT, UA_NS0ID_AGGREGATEFUNCTION_MAXIMUM,
     UA_NS0ID_AGGREGATEFUNCTION_MINIMUM, UA_NS0ID_AGGREGATEFUNCTION_TIMEAVERAGE,
     UA_ReadAtTimeDetails, UA_ReadEventDetails, UA_ReadProcessedDetails, UA_ReadRawModifiedDetails,
@@ -56,7 +55,7 @@ struct HistoryContext {
 
 /// 每个点位保留的样本数；与 TUI 事件队列一样，用固定上限防止长期运行吃满内存。
 #[cfg(test)]
-pub(crate) const DEFAULT_HISTORY_CAPACITY: usize = comm_config::DEFAULT_HISTORY_CAPACITY;
+pub(crate) const DEFAULT_HISTORY_CAPACITY: usize = comm_points::DEFAULT_HISTORY_CAPACITY;
 /// 单次 HistoryRead 最多返回的样本数；客户端传 0 时也按这个上限截断。
 pub(crate) const MAX_VALUES_PER_READ: usize = 1000;
 /// SQLite 写队列长度；磁盘慢时丢最旧样本，绝不阻塞采集/服务线程。
@@ -69,7 +68,7 @@ const HISTORY_BATCH_SIZE: usize = 64;
 #[derive(Debug, Clone)]
 pub(crate) struct HistoryPointConfig {
     pub(crate) id: String,
-    pub(crate) data_type: comm_config::PointDataType,
+    pub(crate) data_type: comm_points::PointDataType,
     pub(crate) sample_interval_ms: Option<u64>,
     pub(crate) deadband: Option<f64>,
 }
@@ -869,9 +868,9 @@ fn compare_numbers(actual: EventNumber, operator: EventFilterOp, expected: Event
 
 fn point_value_matches_data_type(
     value: &PointValue,
-    data_type: comm_config::PointDataType,
+    data_type: comm_points::PointDataType,
 ) -> bool {
-    use comm_config::PointDataType as T;
+    use comm_points::PointDataType as T;
     matches!(
         (data_type, value),
         (T::Boolean, PointValue::Boolean(_))
@@ -894,7 +893,7 @@ pub(crate) struct HistoryStore {
     point_sample_intervals: HashMap<String, i128>,
     point_deadbands: HashMap<String, f64>,
     enabled_points: Option<HashSet<String>>,
-    point_data_types: Option<HashMap<String, comm_config::PointDataType>>,
+    point_data_types: Option<HashMap<String, comm_points::PointDataType>>,
     points: Mutex<HashMap<String, VecDeque<HistorySample>>>,
     modifications: Mutex<HashMap<(String, i128), HistoryModification>>,
     /// 事件按时间有序存放；容量按事件源（source）独立计数，单源风暴不会挤掉其他源。
@@ -954,7 +953,7 @@ impl HistoryStore {
     }
 
     pub(crate) fn from_config<I>(
-        config: &comm_config::HistoryConfig,
+        config: &comm_points::HistoryConfig,
         enabled_points: I,
         base_dir: &Path,
     ) -> Result<Self>
@@ -1994,14 +1993,15 @@ impl HistoryStore {
             if !matches!(kind, AggregateKind::TimeAverage) {
                 // 非 TimeAverage 聚合只在含样本的桶产出结果，空桶直接跳到下一个
                 // 样本所在桶，避免显式大时间范围下逐桶空转。
-                let next_sample = samples
-                    .iter()
-                    .map(|sample| sample.timestamp_ns)
-                    .find(|timestamp_ns| {
-                        available(*timestamp_ns)
-                            && *timestamp_ns >= bucket_start
-                            && *timestamp_ns <= end_ns
-                    });
+                let next_sample =
+                    samples
+                        .iter()
+                        .map(|sample| sample.timestamp_ns)
+                        .find(|timestamp_ns| {
+                            available(*timestamp_ns)
+                                && *timestamp_ns >= bucket_start
+                                && *timestamp_ns <= end_ns
+                        });
                 let Some(next_sample) = next_sample else {
                     break;
                 };
@@ -4543,20 +4543,13 @@ mod tests {
     fn at_time_interpolation_of_large_finite_doubles_stays_finite() {
         let store = HistoryStore::new(10);
         let start = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-        store.record(
-            "Temperature",
-            &state(f64::MAX, start),
-        );
+        store.record("Temperature", &state(f64::MAX, start));
         store.record(
             "Temperature",
             &state(-f64::MAX, start + Duration::from_secs(2)),
         );
         let sample = store
-            .at_time_sample(
-                "Temperature",
-                unix_nanos(start) + 1_000_000_000,
-                false,
-            )
+            .at_time_sample("Temperature", unix_nanos(start) + 1_000_000_000, false)
             .expect("应返回插值样本");
         let PointValue::Double(value) = sample.value else {
             panic!("插值结果应为 Double");
@@ -4705,9 +4698,12 @@ mod tests {
             ua::EventFilter::init()
                 .with_where_clause(ua::ContentFilter::init().with_elements(&[element]))
         };
-        let double_literal: Box<dyn FilterOperand> = Box::new(ua::LiteralOperand::new(
-            ua::Variant::array(ua::Array::<ua::Double>::from_slice(&[])),
-        ));
+        let double_literal: Box<dyn FilterOperand> =
+            Box::new(ua::LiteralOperand::new(ua::Variant::array(ua::Array::<
+                ua::Double,
+            >::from_slice(
+                &[]
+            ))));
         let double_filter = make_filter(double_literal);
         // SAFETY: `to_raw_copy` 只做浅拷贝，`double_filter` 在调用期间保持存活。
         let raw = unsafe { open62541::DataType::to_raw_copy(&double_filter) };
@@ -4724,9 +4720,12 @@ mod tests {
         );
         assert!(!clause.matches(&record));
 
-        let int_literal: Box<dyn FilterOperand> = Box::new(ua::LiteralOperand::new(
-            ua::Variant::array(ua::Array::<ua::Int32>::from_slice(&[])),
-        ));
+        let int_literal: Box<dyn FilterOperand> =
+            Box::new(ua::LiteralOperand::new(ua::Variant::array(ua::Array::<
+                ua::Int32,
+            >::from_slice(
+                &[]
+            ))));
         let int_filter = make_filter(int_literal);
         // SAFETY: `to_raw_copy` 只做浅拷贝，`int_filter` 在调用期间保持存活。
         let raw = unsafe { open62541::DataType::to_raw_copy(&int_filter) };
@@ -5034,17 +5033,20 @@ mod tests {
             receive_time_ns: 2_000,
             severity: 600,
             message: "High".into(),
-            extra_fields: BTreeMap::from([("Rule".into(), EventFieldValue::String("First".into()))]),
+            extra_fields: BTreeMap::from([(
+                "Rule".into(),
+                EventFieldValue::String("First".into()),
+            )]),
         };
         let second = HistoryEventRecord {
             receive_time_ns: 3_000,
-            extra_fields: BTreeMap::from([("Rule".into(), EventFieldValue::String("Second".into()))]),
+            extra_fields: BTreeMap::from([(
+                "Rule".into(),
+                EventFieldValue::String("Second".into()),
+            )]),
             ..first.clone()
         };
-        old.events
-            .lock()
-            .unwrap()
-            .extend([first.clone(), second]);
+        old.events.lock().unwrap().extend([first.clone(), second]);
 
         let target = HistoryStore::new(10);
         target.events.lock().unwrap().push_back(first);
@@ -5241,7 +5243,7 @@ mod tests {
 
     #[test]
     fn delete_on_enabled_point_without_samples_succeeds() {
-        let config = comm_config::HistoryConfig::default();
+        let config = comm_points::HistoryConfig::default();
         let store = HistoryStore::from_config(
             &config,
             vec![history_point("Temperature", None, None)],
@@ -5332,9 +5334,9 @@ mod tests {
 
     #[test]
     fn future_history_update_does_not_block_live_records() {
-        let config = comm_config::HistoryConfig {
+        let config = comm_points::HistoryConfig {
             sample_interval_ms: Some(1_000),
-            ..comm_config::HistoryConfig::default()
+            ..comm_points::HistoryConfig::default()
         };
         let store = HistoryStore::from_config(
             &config,
@@ -5355,10 +5357,7 @@ mod tests {
             ),
             open62541_sys::UA_STATUSCODE_GOOD
         );
-        store.record(
-            "Temperature",
-            &state(1.0, now + Duration::from_millis(10)),
-        );
+        store.record("Temperature", &state(1.0, now + Duration::from_millis(10)));
         let samples = store.read("Temperature", 0, i128::MAX, 0);
         assert_eq!(samples.len(), 2);
         assert!(samples[0].timestamp_ns < samples[1].timestamp_ns);
@@ -5366,7 +5365,7 @@ mod tests {
 
     #[test]
     fn history_update_rejects_mismatched_value_type() {
-        let config = comm_config::HistoryConfig::default();
+        let config = comm_points::HistoryConfig::default();
         let store = HistoryStore::from_config(
             &config,
             vec![history_point("Temperature", None, None)],
@@ -5457,7 +5456,7 @@ mod tests {
     ) -> HistoryPointConfig {
         HistoryPointConfig {
             id: id.into(),
-            data_type: comm_config::PointDataType::Double,
+            data_type: comm_points::PointDataType::Double,
             sample_interval_ms,
             deadband,
         }
@@ -5500,7 +5499,7 @@ mod tests {
 
     #[test]
     fn point_filter_skips_disabled_points() {
-        let config = comm_config::HistoryConfig::default();
+        let config = comm_points::HistoryConfig::default();
         let store = HistoryStore::from_config(
             &config,
             vec![history_point("Temperature", None, None)],
@@ -5517,9 +5516,9 @@ mod tests {
 
     #[test]
     fn sample_interval_limits_records() {
-        let config = comm_config::HistoryConfig {
+        let config = comm_points::HistoryConfig {
             sample_interval_ms: Some(100),
-            ..comm_config::HistoryConfig::default()
+            ..comm_points::HistoryConfig::default()
         };
         let store = HistoryStore::from_config(
             &config,
@@ -5543,9 +5542,9 @@ mod tests {
 
     #[test]
     fn point_sample_interval_overrides_global() {
-        let config = comm_config::HistoryConfig {
+        let config = comm_points::HistoryConfig {
             sample_interval_ms: Some(1000),
-            ..comm_config::HistoryConfig::default()
+            ..comm_points::HistoryConfig::default()
         };
         let store = HistoryStore::from_config(
             &config,
@@ -5577,7 +5576,7 @@ mod tests {
     #[test]
     fn deadband_suppresses_small_numeric_changes() {
         let store = HistoryStore::from_config(
-            &comm_config::HistoryConfig::default(),
+            &comm_points::HistoryConfig::default(),
             vec![history_point("Temperature", None, Some(1.0))],
             Path::new("."),
         )
@@ -5609,7 +5608,7 @@ mod tests {
     #[test]
     fn deadband_ignores_non_numeric_values() {
         let store = HistoryStore::from_config(
-            &comm_config::HistoryConfig::default(),
+            &comm_points::HistoryConfig::default(),
             vec![history_point("Temperature", None, Some(100.0))],
             Path::new("."),
         )
@@ -5626,9 +5625,9 @@ mod tests {
 
     #[test]
     fn disabled_store_records_nothing() {
-        let config = comm_config::HistoryConfig {
+        let config = comm_points::HistoryConfig {
             enabled: false,
-            ..comm_config::HistoryConfig::default()
+            ..comm_points::HistoryConfig::default()
         };
         let store =
             HistoryStore::from_config(&config, Vec::<HistoryPointConfig>::new(), Path::new("."))
@@ -5671,9 +5670,9 @@ mod tests {
                 .expect("旧样本");
         }
 
-        let config = comm_config::HistoryConfig {
+        let config = comm_points::HistoryConfig {
             sqlite_path: Some("history.sqlite3".into()),
-            ..comm_config::HistoryConfig::default()
+            ..comm_points::HistoryConfig::default()
         };
         let store = HistoryStore::from_config(
             &config,
@@ -5709,10 +5708,10 @@ mod tests {
             unix_nanos(SystemTime::now())
         ));
         fs::create_dir_all(&dir).expect("创建临时目录");
-        let config = comm_config::HistoryConfig {
+        let config = comm_points::HistoryConfig {
             capacity: 2,
             sqlite_path: Some("history.sqlite3".into()),
-            ..comm_config::HistoryConfig::default()
+            ..comm_points::HistoryConfig::default()
         };
         let now = SystemTime::now();
 
@@ -5754,10 +5753,10 @@ mod tests {
             unix_nanos(SystemTime::now())
         ));
         fs::create_dir_all(&dir).expect("创建临时目录");
-        let config = comm_config::HistoryConfig {
+        let config = comm_points::HistoryConfig {
             capacity: 3,
             sqlite_path: Some("history.sqlite3".into()),
-            ..comm_config::HistoryConfig::default()
+            ..comm_points::HistoryConfig::default()
         };
         let now = SystemTime::now();
         let expected;
@@ -5828,15 +5827,15 @@ mod tests {
         ));
         fs::create_dir_all(&dir).expect("创建临时目录");
         let points = || vec![history_point("Temperature", None, None)];
-        let config_a = comm_config::HistoryConfig {
+        let config_a = comm_points::HistoryConfig {
             capacity: 100,
             sqlite_path: Some("a.sqlite3".into()),
-            ..comm_config::HistoryConfig::default()
+            ..comm_points::HistoryConfig::default()
         };
-        let config_b = comm_config::HistoryConfig {
+        let config_b = comm_points::HistoryConfig {
             capacity: 100,
             sqlite_path: Some("b.sqlite3".into()),
-            ..comm_config::HistoryConfig::default()
+            ..comm_points::HistoryConfig::default()
         };
         let now = SystemTime::now();
 
@@ -5957,8 +5956,7 @@ mod tests {
         let event_time_ns = unix_nanos(SystemTime::now());
         {
             // 旧库没有 receive_time_ns 列，迁移后该列为 0，EventId 回退用 Time 编码。
-            let connection =
-                Connection::open(dir.join("history.sqlite3")).expect("创建旧库连接");
+            let connection = Connection::open(dir.join("history.sqlite3")).expect("创建旧库连接");
             connection
                 .execute_batch(&format!(
                     "CREATE TABLE history_events (
@@ -5973,10 +5971,10 @@ mod tests {
                 ))
                 .expect("写入旧库事件");
         }
-        let config = comm_config::HistoryConfig {
+        let config = comm_points::HistoryConfig {
             capacity: 10,
             sqlite_path: Some("history.sqlite3".into()),
-            ..comm_config::HistoryConfig::default()
+            ..comm_points::HistoryConfig::default()
         };
         let points = || vec![history_point("Temperature", None, None)];
         {
@@ -6008,8 +6006,7 @@ mod tests {
         ));
         fs::create_dir_all(&dir).expect("创建临时目录");
         {
-            let connection =
-                Connection::open(dir.join("history.sqlite3")).expect("创建旧库连接");
+            let connection = Connection::open(dir.join("history.sqlite3")).expect("创建旧库连接");
             connection
                 .execute_batch(
                     "CREATE TABLE history_events (
@@ -6028,10 +6025,10 @@ mod tests {
                 )
                 .expect("写入旧库事件");
         }
-        let config = comm_config::HistoryConfig {
+        let config = comm_points::HistoryConfig {
             capacity: 10,
             sqlite_path: Some("history.sqlite3".into()),
-            ..comm_config::HistoryConfig::default()
+            ..comm_points::HistoryConfig::default()
         };
         let points = || vec![history_point("Temperature", None, None)];
         let store = HistoryStore::from_config(&config, points(), &dir).expect("迁移旧库");
@@ -6041,7 +6038,10 @@ mod tests {
         let field = event_field_variant("EventType", &page.events[0], &ua::NodeId::ns0(2041))
             .and_then(|variant| variant.to_scalar::<ua::NodeId>())
             .expect("旧事件 EventType 应回退 BaseEventType");
-        assert_eq!(field, ua::NodeId::ns0(open62541_sys::UA_NS0ID_BASEEVENTTYPE));
+        assert_eq!(
+            field,
+            ua::NodeId::ns0(open62541_sys::UA_NS0ID_BASEEVENTTYPE)
+        );
         drop(store);
         fs::remove_dir_all(dir).ok();
     }
@@ -6054,10 +6054,10 @@ mod tests {
             unix_nanos(SystemTime::now())
         ));
         fs::create_dir_all(&dir).expect("创建临时目录");
-        let config = comm_config::HistoryConfig {
+        let config = comm_points::HistoryConfig {
             capacity: 10,
             sqlite_path: Some("history.sqlite3".into()),
-            ..comm_config::HistoryConfig::default()
+            ..comm_points::HistoryConfig::default()
         };
         let points = || vec![history_point("Temperature", None, None)];
         let custom_type = ua::NodeId::string(2, "ProcessAlarm");
@@ -6094,19 +6094,22 @@ mod tests {
         let field = event_field_variant("EventType", &legacy, &custom_type)
             .and_then(|variant| variant.to_scalar::<ua::NodeId>())
             .expect("旧库 EventType 应回退 BaseEventType");
-        assert_eq!(field, ua::NodeId::ns0(open62541_sys::UA_NS0ID_BASEEVENTTYPE));
+        assert_eq!(
+            field,
+            ua::NodeId::ns0(open62541_sys::UA_NS0ID_BASEEVENTTYPE)
+        );
         drop(store);
         fs::remove_dir_all(dir).ok();
     }
 
     #[test]
     fn int64_deadband_keeps_precision_beyond_f64_range() {
-        let config = comm_config::HistoryConfig::default();
+        let config = comm_points::HistoryConfig::default();
         let store = HistoryStore::from_config(
             &config,
             vec![HistoryPointConfig {
                 id: "Counter".into(),
-                data_type: comm_config::PointDataType::Int64,
+                data_type: comm_points::PointDataType::Int64,
                 sample_interval_ms: None,
                 deadband: Some(0.5),
             }],
@@ -6128,7 +6131,11 @@ mod tests {
             );
         }
         let samples = store.read("Counter", 0, i128::MAX, 0);
-        assert_eq!(samples.len(), 2, "超过 2^53 的相邻 Int64 变化不应被死区吞掉");
+        assert_eq!(
+            samples.len(),
+            2,
+            "超过 2^53 的相邻 Int64 变化不应被死区吞掉"
+        );
         assert_eq!(samples[1].value, PointValue::Int64(base + 1));
 
         // 真正的死区内变化仍应被过滤。
@@ -6154,7 +6161,11 @@ mod tests {
 
         let page = store.read_event_page("Process", 0, i128::MAX, 0, 0, None);
         let messages: Vec<_> = page.events.iter().map(|e| e.message.as_str()).collect();
-        assert_eq!(messages, vec!["t2", "t3"], "应按 Time 升序返回且按时间淘汰最旧");
+        assert_eq!(
+            messages,
+            vec!["t2", "t3"],
+            "应按 Time 升序返回且按时间淘汰最旧"
+        );
     }
 
     #[test]
@@ -6165,10 +6176,10 @@ mod tests {
             unix_nanos(SystemTime::now())
         ));
         fs::create_dir_all(&dir).expect("创建临时目录");
-        let config = comm_config::HistoryConfig {
+        let config = comm_points::HistoryConfig {
             capacity: 2,
             sqlite_path: Some("history.sqlite3".into()),
-            ..comm_config::HistoryConfig::default()
+            ..comm_points::HistoryConfig::default()
         };
         let points = || vec![history_point("Temperature", None, None)];
         let now = SystemTime::now();
@@ -6198,7 +6209,11 @@ mod tests {
         let store = HistoryStore::from_config(&config, points(), &dir).expect("重开 SQLite 历史");
         let page = store.read_event_page("Process", 0, i128::MAX, 0, 0, None);
         let messages: Vec<_> = page.events.iter().map(|e| e.message.as_str()).collect();
-        assert_eq!(messages, vec!["t1", "t2"], "重启后事件窗口与顺序应与内存一致");
+        assert_eq!(
+            messages,
+            vec!["t1", "t2"],
+            "重启后事件窗口与顺序应与内存一致"
+        );
         drop(store);
         fs::remove_dir_all(dir).ok();
     }
@@ -6211,10 +6226,10 @@ mod tests {
             unix_nanos(SystemTime::now())
         ));
         fs::create_dir_all(&dir).expect("创建临时目录");
-        let config = comm_config::HistoryConfig {
+        let config = comm_points::HistoryConfig {
             capacity: 3,
             sqlite_path: Some("history.sqlite3".into()),
-            ..comm_config::HistoryConfig::default()
+            ..comm_points::HistoryConfig::default()
         };
         let points = || vec![history_point("Temperature", None, None)];
         let now = SystemTime::now();

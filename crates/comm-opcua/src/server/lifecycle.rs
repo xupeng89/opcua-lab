@@ -5,8 +5,9 @@
 
 use crate::data_source::WriteStats;
 use anyhow::{Context, Result};
-use comm_config::{OpcuaConnections, OpcuaRole, PointsConfig, load_points, validate_points};
+use comm_config::{OpcuaConnections, OpcuaRole};
 use comm_core::{PointStore, PointValue};
+use comm_points::{PointsConfig, load_points, validate_points};
 use open62541::ua;
 use std::{
     path::Path,
@@ -29,8 +30,8 @@ use super::node_registry::{
     restore_point_store_values, unregister_removed_points_store,
 };
 use super::reload::{Baseline, ReloadKind, wait_for_file_change_or_shutdown};
-use super::simulation::{
-    PointUpdateSink, PointValueSource, PointValueUpdate, SimulationSource, SourceRuntimeContext,
+use comm_core::source::{
+    PointUpdateSink, PointValueSource, PointValueUpdate, SourceRuntimeContext,
 };
 
 enum GenerationEnd {
@@ -313,25 +314,6 @@ fn format_value(value: &PointValue) -> String {
     }
 }
 
-pub fn run_server(
-    connections: &OpcuaConnections,
-    points: &PointsConfig,
-    points_path: Option<&Path>,
-    server_path: Option<&Path>,
-) -> Result<()> {
-    run_server_with_source(
-        connections,
-        points,
-        points_path,
-        server_path,
-        Box::new(SimulationSource::default()),
-    )
-}
-
-/// 与 [`run_server`] 相同，但允许注入自定义点位数据源。
-///
-/// 正式采集程序实现 [`PointValueSource`] 后从这里传入，即可复用 Server 生命周期、
-/// 地址空间、订阅与诊断；数据源只负责产生点位值，不直接操作 UA Server。
 /// 等待任一终止信号：Unix 上监听 Ctrl-C / SIGTERM / SIGHUP，其他平台只监听 Ctrl-C。
 ///
 /// 返回信号名仅用于日志；注册失败时退化为只等 Ctrl-C。
@@ -392,6 +374,10 @@ fn spawn_orphan_watchdog(shutdown: Arc<AtomicBool>) {
 #[cfg(not(unix))]
 fn spawn_orphan_watchdog(_shutdown: Arc<AtomicBool>) {}
 
+/// 运行 OPC UA Server，由调用方注入点位数据源。
+///
+/// 正式采集程序实现 [`PointValueSource`] 后从这里传入（如 `comm-modbus`、`comm-simulation`），
+/// 即可复用 Server 生命周期、地址空间、订阅与诊断；数据源只负责产生点位值，不直接操作 UA Server。
 pub fn run_server_with_source(
     connections: &OpcuaConnections,
     points: &PointsConfig,

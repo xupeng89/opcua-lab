@@ -26,23 +26,23 @@
 Actions → Benchmarks → Run workflow → baseline 填 main
 ```
 
-对应命令是 `cargo bench -p comm-core -p comm-config -- --baseline main`，用于「这次改动比上次慢了多少」的回归判断。
+对应命令是 `cargo bench -p comm-core -p comm-config -p comm-points -- --baseline main`，用于「这次改动比上次慢了多少」的回归判断。
 
 ### 本机怎么跑
 
 ```sh
 # 全量基准（criterion 默认采样，约 3–5 分钟）
-cargo bench -p comm-core -p comm-config
+cargo bench -p comm-core -p comm-config -p comm-points
 
 # 只看某一组
 cargo bench -p comm-core -- store_update
-cargo bench -p comm-config -- config_points
+cargo bench -p comm-points -- config_points
 
 # 快速粗测（不写进报告，只用于看数量级）
 cargo bench -p comm-core --bench store -- --sample-size 10 --measurement-time 2 --warm-up-time 1
 ```
 
-只跑 `-p comm-core` 时不会编译 open62541，迭代很快；`-p comm-config` 同样不依赖 C 库。
+只跑 `-p comm-core` 时不会编译 open62541，迭代很快；`-p comm-config` 与 `-p comm-points` 同样不依赖 C 库。
 
 ### 基准覆盖
 

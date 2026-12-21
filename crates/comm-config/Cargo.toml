@@ -1,18 +1,17 @@
 [package]
 name = "comm-config"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 
 [[bench]]
 name = "config"
 harness = false
 
 [dependencies]
+anyhow.workspace = true
 serde.workspace = true
 toml.workspace = true
-toml_edit = "0.25"
-anyhow.workspace = true
-open62541-sys.workspace = true
+toml_edit.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true

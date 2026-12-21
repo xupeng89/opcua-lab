@@ -14,15 +14,9 @@ pub use security_edit::{
     set_security_paths_full,
 };
 
-pub use loader::{load_config, load_points};
+pub use loader::load_config;
 pub use startup::{
     DEFAULT_LOG_LINES, DEFAULT_STARTUP_CONFIG, ResolvedStartup, StartupConfig, StartupProfile,
     TuiConfig, load_startup_config, load_startup_profile, resolve_startup_paths,
 };
-pub use validator::{validate_config, validate_namespaces_for_endpoint, validate_points};
-pub mod events;
-pub mod methods;
-pub mod points;
-pub use events::*;
-pub use methods::*;
-pub use points::*;
+pub use validator::{config_warnings, validate_config};

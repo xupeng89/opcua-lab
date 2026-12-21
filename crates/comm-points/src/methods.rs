@@ -6,10 +6,13 @@
 //! 这样配置可以独立校验，客户端也能通过 `InputArguments` 读到完整签名。
 
 use crate::points::{PointAccess, PointConfig, PointDataType, PointsConfig};
-use open62541_sys::{
-    UA_NS0ID_BOOLEAN, UA_NS0ID_DOUBLE, UA_NS0ID_INT32, UA_NS0ID_INT64, UA_NS0ID_STRING,
-    UA_NS0ID_UINT32,
-};
+/// OPC UA 内置 DataType 的 Numeric NodeId（ns=0，与 open62541 标准一致）。
+const UA_NS0ID_BOOLEAN: u32 = 1;
+const UA_NS0ID_INT32: u32 = 6;
+const UA_NS0ID_UINT32: u32 = 7;
+const UA_NS0ID_INT64: u32 = 8;
+const UA_NS0ID_DOUBLE: u32 = 11;
+const UA_NS0ID_STRING: u32 = 12;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 
@@ -189,8 +192,16 @@ pub fn validate_methods(config: &PointsConfig) -> anyhow::Result<()> {
     let mut method_ids = HashSet::new();
 
     for method in &config.methods {
-        crate::validator::reject_nul_text(method.id.as_str(), "Method display_name", &method.display_name)?;
-        crate::validator::reject_nul_text(method.id.as_str(), "Method browse_name", method.browse_name())?;
+        crate::validator::reject_nul_text(
+            method.id.as_str(),
+            "Method display_name",
+            &method.display_name,
+        )?;
+        crate::validator::reject_nul_text(
+            method.id.as_str(),
+            "Method browse_name",
+            method.browse_name(),
+        )?;
         if method.id.trim().is_empty() || method.display_name.trim().is_empty() {
             anyhow::bail!("Method ID 和 DisplayName 不能为空");
         }
@@ -221,7 +232,11 @@ pub fn validate_methods(config: &PointsConfig) -> anyhow::Result<()> {
             if trimmed.chars().count() > 200 {
                 anyhow::bail!("{}: description 超过 200 字符", method.id);
             }
-            crate::validator::reject_nul_text(method.id.as_str(), "Method description", description)?;
+            crate::validator::reject_nul_text(
+                method.id.as_str(),
+                "Method description",
+                description,
+            )?;
         }
 
         // 方法/父对象/目标点位的 ns 一致性由端点视角的
@@ -827,39 +842,15 @@ value = 0
 
     #[test]
     fn label_matches_node_id() {
-        // 用 open62541-sys 的常量做交叉校验，防止两处枚举分支写错
-        assert_eq!(
-            MethodArgType::Boolean.ua_data_type_id(),
-            open62541_sys::UA_NS0ID_BOOLEAN
-        );
-        assert_eq!(
-            MethodArgType::Int32.ua_data_type_id(),
-            open62541_sys::UA_NS0ID_INT32
-        );
-        assert_eq!(
-            MethodArgType::UInt32.ua_data_type_id(),
-            open62541_sys::UA_NS0ID_UINT32
-        );
-        assert_eq!(
-            MethodArgType::Int64.ua_data_type_id(),
-            open62541_sys::UA_NS0ID_INT64
-        );
-        assert_eq!(
-            MethodArgType::Double.ua_data_type_id(),
-            open62541_sys::UA_NS0ID_DOUBLE
-        );
-        assert_eq!(
-            MethodArgType::String.ua_data_type_id(),
-            open62541_sys::UA_NS0ID_STRING
-        );
-        assert_eq!(
-            MethodArgType::DoubleArray.ua_data_type_id(),
-            open62541_sys::UA_NS0ID_DOUBLE
-        );
-        assert_eq!(
-            MethodArgType::Int32Array.ua_data_type_id(),
-            open62541_sys::UA_NS0ID_INT32
-        );
+        // 锁定参数类型映射到标准 Numeric NodeId，防止枚举分支写错
+        assert_eq!(MethodArgType::Boolean.ua_data_type_id(), 1);
+        assert_eq!(MethodArgType::Int32.ua_data_type_id(), 6);
+        assert_eq!(MethodArgType::UInt32.ua_data_type_id(), 7);
+        assert_eq!(MethodArgType::Int64.ua_data_type_id(), 8);
+        assert_eq!(MethodArgType::Double.ua_data_type_id(), 11);
+        assert_eq!(MethodArgType::String.ua_data_type_id(), 12);
+        assert_eq!(MethodArgType::DoubleArray.ua_data_type_id(), 11);
+        assert_eq!(MethodArgType::Int32Array.ua_data_type_id(), 6);
         assert_eq!(MethodArgType::DoubleArray.value_rank(), 1);
         assert_eq!(MethodArgType::Int32Array.value_rank(), 1);
         assert_eq!(MethodArgType::Double.value_rank(), -1);

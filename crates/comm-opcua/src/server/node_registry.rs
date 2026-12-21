@@ -9,8 +9,8 @@
 //! 支持新增、修改、删除的增量热更新，配置变更随点位重载一起生效。
 
 use anyhow::{Context, Result};
-use comm_config::{PointAccess, PointConfig, PointDataType, PointsConfig};
 use comm_core::{PointError, PointMetadata, PointStore, PointValue};
+use comm_points::{PointAccess, PointConfig, PointDataType, PointsConfig};
 
 use super::values::{migrate_structure_value, point_initial_value, write_limits};
 
@@ -653,7 +653,11 @@ value = 0
     #[test]
     fn int64_to_double_conversion_rejects_precision_loss() {
         let to_double = |value: i64| {
-            convert_point_value(PointDataType::Int64, PointDataType::Double, &PointValue::Int64(value))
+            convert_point_value(
+                PointDataType::Int64,
+                PointDataType::Double,
+                &PointValue::Int64(value),
+            )
         };
         assert_eq!(to_double(42).unwrap(), PointValue::Double(42.0));
         // 2^53+2 是偶数，可被 f64 精确表示；2^53+1 不可。
@@ -669,12 +673,14 @@ value = 0
             "i64::MIN 可被 f64 精确表示"
         );
         // 标量→单元素数组走同一转换规则。
-        assert!(convert_point_value(
-            PointDataType::Int64,
-            PointDataType::DoubleArray,
-            &PointValue::Int64((1i64 << 53) + 1)
-        )
-        .is_err());
+        assert!(
+            convert_point_value(
+                PointDataType::Int64,
+                PointDataType::DoubleArray,
+                &PointValue::Int64((1i64 << 53) + 1)
+            )
+            .is_err()
+        );
     }
 
     #[test]

@@ -7,7 +7,7 @@
 //! - `lifecycle`：按代运行、配置变更重建；
 //! - `values` / `diagnostics` / `reload`：纯转换、内部诊断节点、文件指纹。
 //!
-//! 对外入口是 [`run_server`]；需要替换模拟数据源时用 [`run_server_with_source`]。
+//! 对外入口是 [`run_server_with_source`]，点位数据源由调用方注入（如 `comm-modbus`、`comm-simulation`）。
 
 mod address_space;
 mod builder;
@@ -20,26 +20,24 @@ mod lifecycle;
 mod methods;
 mod node_registry;
 mod reload;
-mod simulation;
 mod values;
 
 #[cfg(test)]
 mod integration_test;
 
-pub use comm_core::source::{CollectorHandle, CollectorSource, CollectorStats};
-pub use lds_server::LdsServer;
-pub use lifecycle::{run_server, run_server_with_source};
-pub use simulation::{
-    PointUpdateSink, PointValueSource, PointValueUpdate, SimulationSource, SourceRuntimeContext,
-    StaticSource,
+pub use comm_core::source::{
+    CollectorHandle, CollectorSource, CollectorStats, PointUpdateSink, PointValueSource,
+    PointValueUpdate, SourceRuntimeContext,
 };
+pub use lds_server::LdsServer;
+pub use lifecycle::run_server_with_source;
 
 #[cfg(test)]
 mod tests {
     use super::values::write_limits;
-    use comm_config::PointsConfig;
+    use comm_points::PointsConfig;
 
-    fn point_with(extra: &str) -> comm_config::PointConfig {
+    fn point_with(extra: &str) -> comm_points::PointConfig {
         let config: PointsConfig = toml::from_str(&format!(
             r#"[[objects]]
 id = "Process"

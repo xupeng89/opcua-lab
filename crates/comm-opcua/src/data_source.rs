@@ -1,10 +1,10 @@
 use crate::authorization::{take_access_context, unix_millis};
 use crate::common::conversion::systemtime_to_ua_datetime;
-use comm_config::PointDataType;
 use comm_core::{
     PointError, PointQuality, PointState, PointStore, PointValue, PointWriteRequest,
     StructureField, StructureFieldValue, StructureValue, WriteBackQueue,
 };
+use comm_points::PointDataType;
 use open62541::{
     CustomDataType, DataSource, DataSourceError, DataSourceReadContext, DataSourceResult,
     DataSourceWriteContext, StructureScalar, StructureScalarKind, ua,

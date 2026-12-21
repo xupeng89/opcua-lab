@@ -1,11 +1,11 @@
 use anyhow::{Context, Result, bail, ensure};
 use comm_config::{
     DEFAULT_STARTUP_CONFIG, OpcuaConnections, OpcuaRole, SecurityPathUpdate, load_config,
-    load_points, resolve_startup_paths, set_security_paths_full, validate_config, validate_points,
+    resolve_startup_paths, set_security_paths_full, validate_config,
 };
 use comm_modbus::{ModbusConnections, ModbusSource};
 use comm_opcua::{
-    LdsServer, PointValueSource, SimulationSource, StaticSource, run_server_with_source,
+    LdsServer, PointValueSource, run_server_with_source,
     security::{
         ApprovalOptions, ApprovalResult, CertificateInfo, RegisteredIdentity,
         ServerSecurityPrecheck, TrustMode, approve_pending_csrs, create_local_ca,
@@ -15,6 +15,8 @@ use comm_opcua::{
         trust_certificate,
     },
 };
+use comm_points::{load_points, validate_points};
+use comm_simulation::{SimulationSource, StaticSource};
 use std::path::{Path, PathBuf};
 
 /// `--approve-csrs --watch` 的默认轮询间隔（秒）。

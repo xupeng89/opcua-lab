@@ -1,11 +1,10 @@
 [package]
 name = "opcua-client"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-tokio = { workspace = true }
-
-comm-config = { path = "../../crates/comm-config" }
-comm-opcua = { path = "../../crates/comm-opcua" }
+comm-config.workspace = true
+comm-opcua.workspace = true
+tokio.workspace = true

@@ -1,0 +1,11 @@
+[package]
+name = "comm-simulation"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+comm-core.workspace = true
+comm-points.workspace = true
+
+[dev-dependencies]
+toml.workspace = true

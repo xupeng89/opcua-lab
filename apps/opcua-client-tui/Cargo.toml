@@ -1,15 +1,16 @@
 [package]
 name = "opcua-client-tui"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
+
 [dependencies]
 anyhow.workspace = true
-tokio = { workspace = true }
-comm-tui = { path = "../../crates/comm-tui" }
-comm-config = { path = "../../crates/comm-config" }
-comm-opcua = { path = "../../crates/comm-opcua" }
-ratatui = "0.29"
-crossterm = "0.28"
+comm-config.workspace = true
+comm-opcua.workspace = true
+comm-tui.workspace = true
+crossterm.workspace = true
+ratatui.workspace = true
+tokio.workspace = true
 
 [dev-dependencies]
-comm-core = { path = "../../crates/comm-core" }
+comm-core.workspace = true

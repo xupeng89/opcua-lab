@@ -15,11 +15,11 @@ use crate::authorization::{
 use crate::common::conversion::variant_to_string;
 use crate::data_source::WriteStats;
 use anyhow::{Context, Result};
-use comm_config::{
+use comm_core::{PointStore, PointValue, WriteBackQueue};
+use comm_points::{
     EnumConfig, MethodArgConfig, MethodArgType, MethodConfig, PointConfig, PointDataType,
     PointsConfig,
 };
-use comm_core::{PointStore, PointValue, WriteBackQueue};
 use open62541::{
     Attributes, DataType as _, MethodCallback, MethodCallbackContext, MethodCallbackError,
     MethodNode, Server, ua,
@@ -748,7 +748,6 @@ fn audit_args(arguments: &[ua::Variant]) -> String {
     }
     text
 }
-
 
 #[cfg(test)]
 mod tests {

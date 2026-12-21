@@ -16,7 +16,7 @@ use std::{
 };
 
 use anyhow::{Result, ensure};
-use comm_config::{MethodConfig, PointConfig, PointsConfig};
+use comm_points::{MethodConfig, PointConfig, PointsConfig};
 use open62541::{AccessControl, DataType as _, Error, ua};
 use open62541_sys::{
     UA_AccessControl, UA_AccessControl_defaultWithLoginCallback, UA_Boolean, UA_Byte,
@@ -871,7 +871,7 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use comm_config::{ObjectConfig, PointAccess, PointConfig, PointDataType};
+    use comm_points::{ObjectConfig, PointAccess, PointConfig, PointDataType};
 
     fn point(id: &str, read_roles: Option<&[&str]>, write_roles: Option<&[&str]>) -> PointConfig {
         PointConfig {
@@ -881,7 +881,7 @@ mod tests {
             browse_name: id.into(),
             display_name: id.into(),
             description: None,
-            point_kind: comm_config::PointKind::Telemetry,
+            point_kind: comm_points::PointKind::Telemetry,
             engineering_unit: None,
             engineering_unit_id: None,
             data_type: PointDataType::Double,
@@ -923,7 +923,7 @@ mod tests {
             object_types: Vec::new(),
             variable_types: Vec::new(),
             struct_types: Vec::new(),
-            history: comm_config::HistoryConfig::default(),
+            history: comm_points::HistoryConfig::default(),
         }
     }
 

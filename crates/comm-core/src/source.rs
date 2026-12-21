@@ -8,7 +8,7 @@
 //! 用一套 trait 去反向依赖 OPC UA 协议层。
 
 use crate::{PointQuality, PointStore, PointValue};
-use comm_config::PointsConfig;
+use comm_points::PointsConfig;
 use std::{
     collections::HashMap,
     sync::{
@@ -355,7 +355,7 @@ mod tests {
         SourceRuntimeContext,
     };
     use crate::{PointQuality, PointStore, PointValue};
-    use comm_config::PointsConfig;
+    use comm_points::PointsConfig;
     use std::{
         sync::{
             Arc, Mutex, RwLock,

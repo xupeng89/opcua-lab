@@ -1,15 +1,15 @@
 [package]
 name = "comm-mqtt"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-tokio = { workspace = true }
-comm-config = { path = "../comm-config" }
-comm-core = { path = "../comm-core" }
-rumqttc = "0.24"
-rustls-native-certs = "0.7"
-rustls-pemfile = "2"
-serde = { workspace = true }
-serde_json = "1"
+comm-config.workspace = true
+comm-core.workspace = true
+rumqttc.workspace = true
+rustls-native-certs.workspace = true
+rustls-pemfile.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

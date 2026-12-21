@@ -16,8 +16,9 @@ use crate::security::SecuritySettings;
 use crate::server::address_space::{ServerRuntime, configure_server};
 use crate::server::history::{DEFAULT_HISTORY_CAPACITY, HistoryStore};
 use crate::server::node_registry::apply_points_store;
-use comm_config::{OpcuaConfig, PointsConfig};
+use comm_config::OpcuaConfig;
 use comm_core::{PointQuality, PointStore, PointValue, WriteBackQueue};
+use comm_points::PointsConfig;
 use open62541::{AsyncClient, ua};
 use open62541_sys::{
     UA_NS0ID_AGGREGATES, UA_NS0ID_ANALOGITEMTYPE, UA_NS0ID_BASEDATAVARIABLETYPE,

@@ -1,7 +1,8 @@
 //! 客户端生命周期：连接 → 初始化会话 → 心跳/订阅保活 → 异常退避重连。
 
 use anyhow::{Context, Result};
-use comm_config::{OpcuaConfig, OpcuaConnections, PointsConfig};
+use comm_config::{OpcuaConfig, OpcuaConnections};
+use comm_points::PointsConfig;
 use open62541::{AsyncClient, ua};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -359,7 +360,7 @@ async fn resolve_points_via_translate(
     points: &PointsConfig,
     skip: &std::collections::HashSet<String>,
 ) -> Result<std::collections::HashMap<String, ua::NodeId>> {
-    use comm_config::{ObjectConfig, PointConfig};
+    use comm_points::{ObjectConfig, PointConfig};
     use open62541::DataType as _;
     use open62541_sys::UA_NS0ID_HIERARCHICALREFERENCES;
 

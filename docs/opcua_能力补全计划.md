@@ -1,20 +1,21 @@
 # OPC UA 能力补全计划（v2）
 
-> 状态：执行中（P0、P1、P2、P3 spike 与客户端 Workspace 完成；P2 事件流、severity 过滤、重连恢复与内置 LDS 服务端已验收）
-> 进度：P0-1、P0-2、P0-3、P0-4、P0-5、P0-6、P0-7 已完成；P1 服务端方法注册、客户端调用与 TUI 入口均已完成；P2 配置校验、服务端事件源、客户端事件订阅与端到端测试已完成，TUI 面板、队列与真实事件回调已验证；severity 下限过滤、重连恢复、内置 LDS 服务端（自注册）与自定义 View（服务端注册 + 浏览测试）均已覆盖；6.2 多 Server Workspace、项目文件（含服务器列表）、快照节流与键位收敛已完成
+> 状态：已完成（P0、P1、P2、6.1–6.3、P3 与 P4 运行时 NodeManagement 增量热重载全部落地；P4 其余观察项与“本期不做”项未排期）
+> 进度：P0-1～P0-7 已完成；P1 服务端方法注册、客户端调用与 TUI 入口已完成；P2 配置校验、服务端事件源、客户端事件订阅、TUI 面板、队列、severity 过滤与重连恢复已完成；6.1 自定义 View、6.2 多 Server Workspace（含项目文件、快照节流与键位收敛）、6.3 服务端 TUI 监控面板已完成；P3 History 已完成（raw、聚合、readAtTime、readModified、Update/Delete、事件历史与 SQLite 持久化）；P4 运行时 NodeManagement（`points.toml` 增量热重载）已完成
+> 未做：P4 观察项 GDS、ECC 安全策略、TransferSubscriptions 跨会话转移（协议层封装已就绪，本端恢复走会话重激活）；本期不做项 PubSub、服务端冗余、GDS 服务端与完整信息模型建模的剩余边界；Methods 长任务 + 状态点位尚未建模
 > 验证：`cargo test --workspace` 全绿、clippy 干净；死区集成测试通过（0.5 变化被抑制、1.5 变化上报）；TUI pty 实测 Details 显示 `Source: 8.0s ago`，Methods 调用 `SetValveOpening(75)` 返回 75；事件端到端测试通过（上升沿触发、持续越限不重复、回落再触发）；客户端 pty 冒烟验证首次会话自动扫描、服务器列表落盘 `client_project.toml` 并在重启后恢复
 > 依据：`docs/成熟度与演进路线.md` + 2026-12-01 对 `crates/comm-opcua`、open62541 源码与绑定 API 的逐项核对
 > v2 修订：按评审意见拆分 P0、补死区语义、安全迁移清单、Methods 契约、事件队列策略、History 线程约束
 
 ## 1. 现状判定
 
-当前项目是 **“OPC UA 数据访问（DA）子集”的完整实现**，不是全服务集实现：
+当前项目是 **“OPC UA 数据访问（DA）+ 常用服务集子集”的实现**，不是全服务集实现：
 
-- 已通：SecureChannel / Session / Read / Write / Browse / Subscription / GetEndpoints / LDS（客户端发现 + 内置 DiscoveryServer 服务端）/ mDNS / 重连 / 点位 ACL / 审计 / 自定义 View（服务端注册，只做地址空间组织）
-- 未通：Methods、Events、History、PubSub、运行时 NodeManagement、复杂类型、TransferSubscriptions、GDS
-- 半通：类型系统（Struct 摊平为 Object）、订阅过滤（无 deadband）、安全（无 ECC / X509 用户令牌）
+- 已通：SecureChannel / Session / Read / Write / Browse / Subscription（含客户端死区）/ GetEndpoints / LDS（客户端发现 + 内置 DiscoveryServer 服务端）/ mDNS / 重连 / 点位 ACL / 审计 / 自定义 View（服务端注册，只做地址空间组织）/ Methods / Events / History（raw、聚合、readAtTime、readModified、Update/Delete、事件历史、SQLite 持久化）/ 运行时 NodeManagement（`points.toml` 增量热重载）/ 配置级枚举、ObjectType、VariableType、自定义 Structure DataType 与标准 `EUInformation`
+- 未通：PubSub、TransferSubscriptions 跨会话转移（协议层封装已就绪，本端恢复走会话重激活）、GDS、ECC 安全策略、X509 用户令牌
+- 半通：类型系统（结构字段不支持嵌套/数组/Optional/Union，结构点不记历史，类型成员仅一级 Mandatory 变量成员）；Methods（仅短动作，不支持结构体参数、嵌套/多维数组、长任务/异步回调）
 
-成熟度自评 60%–70%，与代码核对一致。补全按“先正确性、再业务能力、最后交付级”推进。
+成熟度自评 60%–70%（2026-12-17 实测 613 passed / 0 failed / 7 ignored），与代码核对一致。“先正确性、再业务能力、最后交付级”的前三阶段已完成，P4 交付级观察项按需求触发。
 
 ## 2. 范围
 
@@ -32,8 +33,8 @@
 - PubSub：无业务驱动，库虽编译开启但配置面与测试成本高
 - 服务端冗余（Redundancy）：超出单机 lab 定位
 - 完整信息模型建模（ObjectType / VariableType / 自定义 DataType）：等真实设备模型需求
-  - 已落地一部分：对象可配 `type_definition` 引用已有 ObjectType；`Double + limits` 的点位按 `AnalogItemType` 建模并暴露 `EURange`
-  - 仍未做：在配置里定义类型节点、自定义 Structure DataType、`EUInformation` 形式的工程单位
+  - 已落地：对象/点位可配 `type_definition` 引用已有 ObjectType；`Double + limits` 的点位按 `AnalogItemType` 建模并暴露 `EURange`；配置级 `[[enums]]`、`[[object_types]]`、`[[variable_types]]`、`[[struct_types]]`（自定义 Structure DataType）；标准 `EUInformation` 工程单位
+  - 仍未做：结构字段嵌套/数组/Optional/Union、结构点历史、类型成员仅一级 Mandatory 变量成员（无嵌套对象/方法成员、无可选成员）
 - GDS 服务端：open62541 不提供，需外部 PKI，单独立项
 
 ## 3. P0-A：正确性与一致性（约 1 周）
@@ -118,7 +119,7 @@
   - 仓库内示例配置只有 `config/server.toml` 的安全段，已带 users，无需改数据，只改注释
 - 验收：空用户 + 安全策略启动失败且错误信息明确；带 users 的示例启动通过；现有安全测试全绿
 
-## 5. P1：Methods 命令下发（约 1.5 周）
+## 5. P1：Methods 命令下发（已完成）
 
 ### 5.1 契约（先冻结再写代码）
 
@@ -147,7 +148,7 @@
 - TUI：Method 节点可见，`c` 读取签名、参数输入、`y` 确认，结果进 Events
 - 回归：现有读写/订阅不受影响
 
-## 6. P2：Events 报警（约 1.5 周）
+## 6. P2：Events 报警（已完成）
 
 > 实施状态（2026-12-01）：配置模型/校验、服务端 EventNotifier 与阈值监控、客户端 EventSession、事件端到端测试已完成；TUI 事件面板、1024 条队列、未读/丢弃提示与 Logs 页签已完成。TUI 会话内真实事件回调已验证，事件入队与面板渲染有回归测试；severity 下限过滤与客户端重连后的事件订阅恢复均覆盖集成测试。协议层事件订阅已由 `apps/opcua-server/tests/events.rs` 验证。
 
@@ -175,7 +176,7 @@
 - 校验：View ID 与对象/点位/方法共用命名空间，不能重名；引用目标必须存在且同一 View 内不能重复；`display_name` 必填。
 - 客户端：`opcua-client-tui --root views` 从 Views 文件夹起浏览，`--root s=DataAccess` 直接以 View 为根；UaExpert 看 `Address Space -> Root -> Views`。
 - 边界：open62541 服务端不支持 Browse 请求的 `viewId` 过滤，带 viewId 会返回 `BadViewIdUnknown`，因此只能把 View 节点本身当浏览根；不要把它和 UaExpert 的 `Data Access View` 面板混淆，后者是客户端订阅面板。
-- 验收：`apps/opcua-server/tests/views.rs` 验证 View 出现在 Views 文件夹、只暴露配置引用、原 Objects 层级不受影响；`comm-config` 单测覆盖不存在引用、重复引用与 ID 冲突。
+- 验收：`apps/opcua-server/tests/views.rs` 验证 View 出现在 Views 文件夹、只暴露配置引用、原 Objects 层级不受影响；`comm-points` 单测覆盖不存在引用、重复引用与 ID 冲突。
 
 ## 6.2 客户端 Workspace 与 Watch View（已完成，2026-12-07）
 
@@ -204,14 +205,14 @@
 - Controls 固定两行，窄屏也能完整显示 `e log`、`Tab disc`、`X clear`、`A all` 等动作；列宽在 80 列下仍能显示 `opcua-secondary`。
 - 已通过 `cargo test -p comm-tui -p opcua-server-tui`，并在真实 PTY 的 120x40 与 80x24 下冒烟；服务端实例表、日志、Point details 与 compact header 均正常。
 
-## 7. P3：History 趋势（先 2 人日 spike）
+## 7. P3：History 趋势（已完成）
 
-- 当前状态：spike 最小闭环已完成，详见 [`history_趋势.md`](history_趋势.md)
+- 当前状态：已完成（raw、聚合、readAtTime、readModified、Update/Delete、事件历史与 SQLite 持久化），详见 [`history_趋势.md`](history_趋势.md)
   - 内存环形缓冲 + `UA_HistoryDatabase.readRaw` 已打通；
   - 外部写入、Methods 写入与模拟源更新都会记录；
   - 客户端 raw `HistoryRead` 可按时间范围读回，`numValuesPerNode` 生效；
   - 已支持 continuation point 分页、`[history]` 配置（启用开关、容量、保留时长、采样间隔）、点位级开关、采样间隔与绝对死区、可选 SQLite 持久化（含优雅重启恢复）、批量事务写入、基于 `read_roles` 的 HistoryRead 权限校验，Average/Minimum/Maximum/TimeAverage/Count 聚合读取（含 continuation point，Count 返回 UInt32，AggregateConfiguration 时间加权质量阈值与 TimeAverage 斜率外推）、readAtTime（含 continuation point、useSimpleBounds 与线性插值，返回值设置 Raw/Interpolated 信息位）、readModified、updateData / deleteRawModified（样本变更与修改类型/修改时间/用户名已持久化到 SQLite，旧库自动补列；isDeleteModified=true 只清除修改记录并保留 raw 样本）、readEvent（内部阈值事件、标准 BaseEventType 字段，SourceName=对象 display name、Time=点位源时间戳、ReceiveTime=服务端记录时间，与 live 事件语义对齐；whereClause 的 Severity 比较与 SourceName/Message 等值过滤、分页，事件随 SQLite 持久化）、deleteEvent（按 EventId 删除，EventId 由 ReceiveTime 编码以避免同写多规则碰撞、逐 ID 操作状态、删除随 SQLite 持久化）、事件容量按事件源分区计数（单源风暴不挤占其他源，内存与 SQLite 裁剪一致）、`points.toml` 热重载替换 HistoryStore 并迁移内存数据，以及 DataValue/Historian 信息位（raw、插值、聚合）、聚合分页锚点（retention 淘汰首样本后桶边界不漂移）和并发读写/停服回调验证。
-- 原始现状：open62541-rs 没有 `historyDatabase` 高层绑定，`Service_HistoryRead` 在无后端时直接 `BadNotSupported`
+- 原始现状：open62541-rs 没有 `historyDatabase` 高层绑定，`Service_HistoryRead` 在无后端时直接 `BadNotSupported`（以下为原始方案存档）
 - 方案 A（推荐）：外部时序存储（SQLite 起步，量大换 Timescale）+ 通过 `open62541-sys` 注册原生 `UA_HistoryDatabase` 回调
 - 方案 B：仅客户端本地缓存历史，不实现服务端 History（第三方客户端不可用，不满足“完整”目标）
 - 线程约束（评审补充）：
@@ -220,16 +221,16 @@
   - 写路径通过 `std::sync::mpsc` 投递给采集任务，回调只做内存追加
   - spike 必须测：p99 回调耗时、并发读写下无死锁、服务端停机时回调不悬挂
 - spike 产出：最小 `HistoryRead` raw 返回 N 条，评估 sys 层 unsafe 范围与测试成本
-- 验收（若立项）：`HistoryRead` raw 返回正确条数与时间范围；聚合读取（Avg）作为可选二期
+- 验收（已完成）：`HistoryRead` raw 返回正确条数与时间范围；聚合读取（Avg）已实现
 
 ## 8. P4：交付级观察项
 
-| 项 | 说明 | 触发条件 |
-| --- | --- | --- |
-| TransferSubscriptions | 协议层已通（同用户转移 + `availableSequenceNumbers`）；本端恢复已改用会话重激活，不再依赖本端挂载 | 有跨会话转移需求时 |
-| GDS | 证书颁发、信任列表更新 | 对外多客户交付时 |
-| ECC 安全策略 | 需换 OpenSSL 后端，影响打包 | 客户强制 ECC 时 |
-| 运行时 NodeManagement | 已实现 `points.toml` 增量热重载：在线增删改对象/点位/Methods/Views 与自定义类型（枚举、结构、ObjectType、VariableType、EventType），支持数据类型迁移、命名空间迁移与暴露状态切换；仅不兼容的显式类型定义或 VariableType 数据类型约束变更会被拒绝并保留旧配置（启动校验同步拦截），入口配置与证书变更仍整代重建 | 点位频繁变更场景 |
+| 项 | 状态 | 说明 | 触发条件 |
+| --- | --- | --- | --- |
+| TransferSubscriptions | 部分（协议层已通，本端跨会话转移未启用） | 同用户转移 + `availableSequenceNumbers` 已封装并可调用；本端恢复已改用会话重激活，不再依赖本端挂载 | 有跨会话转移需求时 |
+| GDS | 未做 | 证书颁发、信任列表更新 | 对外多客户交付时 |
+| ECC 安全策略 | 未做 | 需换 OpenSSL 后端，影响打包 | 客户强制 ECC 时 |
+| 运行时 NodeManagement | 已完成 | 已实现 `points.toml` 增量热重载：在线增删改对象/点位/Methods/Views 与自定义类型（枚举、结构、ObjectType、VariableType、EventType），支持数据类型迁移、命名空间迁移与暴露状态切换；仅不兼容的显式类型定义或 VariableType 数据类型约束变更会被拒绝并保留旧配置（启动校验同步拦截），入口配置与证书变更仍整代重建 | 点位频繁变更场景 |
 
 ## 9. 里程碑
 

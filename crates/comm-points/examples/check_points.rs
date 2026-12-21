@@ -1,5 +1,5 @@
 use anyhow::Result;
-use comm_config::{load_points, validate_points};
+use comm_points::{load_points, validate_points};
 
 fn main() -> Result<()> {
     let path = std::env::args()

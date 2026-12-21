@@ -131,7 +131,7 @@ extra_fields = ["CurrentValue", "Threshold", "Point", "Active"]
 ## 5. 测试
 
 ```bash
-cargo test -p comm-config --lib
+cargo test -p comm-points --lib
 cargo test -p opcua-server --test events
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings

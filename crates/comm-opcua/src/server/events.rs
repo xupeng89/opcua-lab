@@ -4,8 +4,8 @@
 //! `ObjectAttributes` 没有对应 builder，这里在 `init()` 之后受控写入 POD 字段。
 
 use crate::data_source::WriteStats;
-use comm_config::{EventConfig, EventFieldValue, EventTypeConfig};
 use comm_core::{PointQuality, PointStore, PointValue};
+use comm_points::{EventConfig, EventFieldValue, EventTypeConfig};
 use open62541::{DataType as _, Server, ua};
 use open62541_sys::{UA_EVENTNOTIFIERTYPE_SUBSCRIBETOEVENTS, UA_NS0ID_BASEEVENTTYPE};
 use std::{
@@ -72,10 +72,10 @@ fn build_event_fields(
     let mut pairs = Vec::new();
     let mut extra_fields = BTreeMap::new();
     for (name, raw) in &rule.fields {
-        let Some(field) = comm_config::event_type_field(event_type_defs, type_id, name) else {
+        let Some(field) = comm_points::event_type_field(event_type_defs, type_id, name) else {
             continue;
         };
-        let resolved = comm_config::resolve_event_field(rule, field, raw, value)?;
+        let resolved = comm_points::resolve_event_field(rule, field, raw, value)?;
         extra_fields.insert(name.clone(), resolved.clone());
         let variant = match resolved {
             EventFieldValue::Boolean(flag) => ua::Variant::scalar(ua::Boolean::new(flag)),
@@ -301,11 +301,10 @@ pub(crate) fn monitor_events(
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use comm_config::EventCondition;
+    use comm_points::EventCondition;
 
     fn rule(id: &str, threshold: f64) -> EventConfig {
         EventConfig {

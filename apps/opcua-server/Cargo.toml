@@ -1,21 +1,22 @@
 [package]
 name = "opcua-server"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-comm-config = { path = "../../crates/comm-config" }
-comm-core = { path = "../../crates/comm-core" }
-comm-modbus = { path = "../../crates/comm-modbus" }
-comm-opcua = { path = "../../crates/comm-opcua" }
+comm-config.workspace = true
+comm-core.workspace = true
+comm-modbus.workspace = true
+comm-opcua.workspace = true
+comm-points.workspace = true
+comm-simulation.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true }
+comm-tui.workspace = true
 open62541.workspace = true
-comm-core = { path = "../../crates/comm-core" }
-comm-tui = { path = "../../crates/comm-tui" }
 open62541-sys.workspace = true
+tokio.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
-libc = "0.2"
+libc.workspace = true

@@ -15,12 +15,14 @@
 
 ```
 crates/
-  comm-config/   配置模型、加载与校验
-  comm-core/     与协议无关的核心：点位、事件、存储、身份
-  comm-opcua/    OPC UA 适配：server 与 client 两端、节点映射、可靠性、安全
-  comm-tui/      终端界面公共实现
-  comm-mqtt/     MQTT 桥接：点位值 ↔ MQTT（上下行、合并节流）
-  comm-modbus/   Modbus TCP 采集：寄存器批量轮询、异常降 Bad
+  comm-config/     应用配置模型、加载与校验（连接、安全、启动、项目）
+  comm-points/     点位配置：points.toml 模型、加载与校验（点位/对象、Methods、Events、Views、自定义类型、History）
+  comm-core/       与协议无关的核心：点位、事件、存储、身份、数据源 trait
+  comm-simulation/ 模拟与静态点位数据源（SimulationSource / StaticSource）
+  comm-opcua/      OPC UA 适配：server 与 client 两端、节点映射、可靠性、安全
+  comm-tui/        终端界面公共实现
+  comm-mqtt/       MQTT 桥接：点位值 ↔ MQTT（上下行、合并节流）
+  comm-modbus/     Modbus TCP 采集：寄存器批量轮询、异常降 Bad
 apps/
   opcua-server/       服务端入口
   opcua-client/       客户端入口
@@ -32,7 +34,7 @@ docs/           设计、操作与演进文档
 ppt-work/       演示说明的ppt
 ```
 
-分层原则：`comm-opcua` 不依赖 DTSP 仿真业务模块，只通过统一的数据源接口与 `comm-core` 的点位存储交互；默认 `SimulationSource` 仅用于本地演示，正式采集通过 `PointValueSource` 注入。协议层只接收自己的配置段，不接收应用级配置。
+分层原则：`comm-opcua` 不依赖 DTSP 仿真业务模块，只通过统一的数据源接口与 `comm-core` 的点位存储交互；`comm-simulation` 的 `SimulationSource` 仅用于本地演示，由 `apps/opcua-server` 启动时注入，正式采集通过 `PointValueSource` 注入。协议层只接收自己的配置段，不接收应用级配置。
 
 ## 快速开始（本机）
 
@@ -356,7 +358,7 @@ cargo run -p comm-opcua --example mdns_check
 ## 已实现能力（摘要）
 
 - **Server**：同一配置内多实例共享 `PointStore`（拆成 `server_8840.toml` / `server_8841.toml` 后是两个进程、各自一份点位存储）、单端点多 Namespace（对象/点位/View 按 URI 归属，方法随父对象，诊断固定主 ns）、安全通道与角色授权、诊断节点、写入/会话审计、点位配置热重载；
-- **可替换点位数据源**：`server/simulation.rs` 定义推送式 `PointValueSource`，数据源自己控制节奏，通过 `PointUpdateSink::send` 交给生命周期写入 `PointStore`；默认 `SimulationSource` 内部按 20ms tick 检查、按点位 `interval_ms` 推送（默认 1s，可配 20ms），入口已打通：`opcua-server --source simulation|static`（Server TUI 同名参数透传），`static` 为不产数的 `StaticSource`；正式采集用 `CollectorSource` 适配器骨架（采集线程 `handle.publish`，按点位合并最新值后转发）或自实现 trait，经 `run_server_with_source` 注入，地址空间、订阅、诊断与热重载全部复用；
+- **可替换点位数据源**：`comm-core::source` 定义推送式 `PointValueSource`，数据源自己控制节奏，通过 `PointUpdateSink::send` 交给生命周期写入 `PointStore`；`comm-simulation` 提供默认 `SimulationSource`（内部按 20ms tick 检查、按点位 `interval_ms` 推送，默认 1s，可配 20ms）与不产数的 `StaticSource`，由 `apps/opcua-server` 启动时注入，入口已打通：`opcua-server --source simulation|static`（Server TUI 同名参数透传）；正式采集用 `CollectorSource` 适配器骨架（采集线程 `handle.publish`，按点位合并最新值后转发）或自实现 trait，经 `run_server_with_source` 注入，地址空间、订阅、诊断与热重载全部复用；
 - **Client**：连接状态机 + 心跳判活 + 指数退避、递归 Browse（多 Namespace 发现与别名前缀）、类型化读写、批处理、订阅重建；
 - **数据质量**：`FreshnessPolicy`（`reliability.stale_after_ms`）把陈旧值降为 `Uncertain`，断线置 `Bad` 并清空值，三条断线路径统一处理；
 - **端点发现**：`GetEndpoints` 封装 + 按安全策略/模式筛选排序，`connect_with_discovery` 发现失败即报错（不回退直连）；

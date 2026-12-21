@@ -8,8 +8,9 @@ use crate::data_source::WriteStats;
 use crate::rejected::RejectedStore;
 use crate::security::SecuritySettings;
 use anyhow::{Context, Result};
-use comm_config::{OpcuaConnections, PointsConfig};
+use comm_config::OpcuaConnections;
 use comm_core::PointStore;
+use comm_points::PointsConfig;
 use open62541::{
     Certificate, DEFAULT_PORT_NUMBER, PrivateKey, Server, ServerBuilder, ServerRunner,
 };

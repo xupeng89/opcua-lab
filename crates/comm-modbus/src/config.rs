@@ -2,9 +2,8 @@
 
 use crate::codec::RegisterKind;
 use anyhow::{Result, bail};
-use comm_config::{
-    AppConfig, ModbusRawType, ModbusRegister, ModbusRole, PointDataType, PointsConfig, WordOrder,
-};
+use comm_config::{AppConfig, ModbusRole};
+use comm_points::{ModbusRawType, ModbusRegister, PointDataType, PointsConfig, WordOrder};
 use std::path::Path;
 use std::time::Duration;
 
@@ -258,10 +257,8 @@ fn group_blocks(bindings: Vec<PointBinding>) -> Result<Vec<ReadBlock>> {
 #[cfg(test)]
 mod tests {
     use super::{ModbusConnections, ModbusPlan};
-    use comm_config::{
-        AppConfig, ApplicationConfig, ConnectionConfig, ModbusConfig, ModbusRawType, ModbusRole,
-        PointDataType, PointsConfig,
-    };
+    use comm_config::{AppConfig, ApplicationConfig, ConnectionConfig, ModbusConfig, ModbusRole};
+    use comm_points::{ModbusRawType, PointDataType, PointsConfig};
 
     fn app(role: ModbusRole, bind: &str, enabled: bool) -> AppConfig {
         AppConfig {

@@ -257,7 +257,11 @@ pub fn resolve_event_field(
         EventFieldType::String => match raw {
             toml::Value::String(_) => {
                 let text = text.unwrap_or_default();
-                anyhow::ensure!(!text.contains('\0'), "字段 {} 的字符串值不能包含 NUL 字符", field.name);
+                anyhow::ensure!(
+                    !text.contains('\0'),
+                    "字段 {} 的字符串值不能包含 NUL 字符",
+                    field.name
+                );
                 Ok(EventFieldValue::String(text))
             }
             _ => anyhow::bail!("字段 {} 需要字符串", field.name),

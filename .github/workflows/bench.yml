@@ -32,14 +32,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: bench-${{ matrix.os }}
-      # comm-core：PointStore 写入/快照吞吐；comm-config：点位解析与校验、CIDR 展开。
+      # comm-core：PointStore 写入/快照吞吐；comm-points：点位解析与校验；comm-config：CIDR 展开。
       - name: Run benchmarks
         run: |
           BASELINE="${{ github.event.inputs.baseline }}"
           if [ -n "$BASELINE" ]; then
-            cargo bench -p comm-core -p comm-config -- --baseline "$BASELINE"
+            cargo bench -p comm-core -p comm-config -p comm-points -- --baseline "$BASELINE"
           else
-            cargo bench -p comm-core -p comm-config
+            cargo bench -p comm-core -p comm-config -p comm-points
           fi
       # stress 的端到端基线（1k/10k 点位启动、发现、批量读写、订阅），
       # 与 docs/成熟度与演进路线.md 里的参考基线口径一致。

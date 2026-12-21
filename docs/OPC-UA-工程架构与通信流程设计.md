@@ -85,27 +85,29 @@ flowchart TB
 | L1 外部工业系统 | 真实 PLC / DCS / 第三方 Server | 由现场提供，本仓库只用 asyncua 做互操作验证 |
 | L2 OPC UA 通信层 | `opcua-server` / `opcua-client`（薄入口）+ `comm-opcua::server` / `comm-opcua::client` | 已实现 |
 | L3 通信管理层 | 仅部分：`Client` 侧的连接/映射（`client/run.rs`、`node_mapping.rs`）与 `server/reload.rs` 的重载循环 | **没有独立的 Connection Manager / Router**，`Point Registry` 只有 OPC UA 侧映射，跨协议层缺失 |
-| L4 统一数据模型 | `comm-core`（PointStore / Point Metadata / RuntimeEvent）+ `comm-config`（配置 DTO） | 已实现（`PointState` 即 PointStore 内的值+质量+时间戳+revision） |
+| L4 统一数据模型 | `comm-core`（PointStore / Point Metadata / RuntimeEvent / 数据源 trait）+ `comm-points`（点位配置 DTO）+ `comm-config`（应用配置 DTO） | 已实现（`PointState` 即 PointStore 内的值+质量+时间戳+revision） |
 | L5 DTSP 仿真业务层 | 外部 DTSP 工程 | 不在本仓库 |
 | L6 基础设施 | `open62541` 0.12 + `mbedtls`、Tokio、`config/pki` 证书、TOML 配置 | 已实现 |
 
 依赖方向（单向、无环，`cargo tree` 可复核）：
 
 ```text
-comm-config  ─┐
-comm-core    ─┴→ comm-opcua → comm-tui → apps/opcua-*-tui
-                   ↑
-        opcua-server / opcua-client（薄入口，只依赖 comm-config + comm-opcua）
+comm-points ─→ comm-core ─┐
+comm-config ──────────────┼→ comm-opcua → comm-tui → apps/opcua-*-tui
+                          │          ↑
+comm-modbus / comm-simulation / comm-mqtt（数据源与桥接，不依赖 comm-opcua）
+                          ↑
+              opcua-server / opcua-client（薄入口，只依赖各配置/协议/数据源 crate）
 ```
 
-`comm-config` 与 `comm-core` 不依赖任何内部 crate；协议层只依赖这两个，`comm-tui` 才引入 `ratatui` 与 open62541。
+`comm-points` 与 `comm-config` 不依赖任何内部 crate；`comm-core` 只依赖 `comm-points`；`comm-modbus` / `comm-simulation` / `comm-mqtt` 只依赖 `comm-core`（及所需配置 DTO），不反向依赖 `comm-opcua`；`comm-opcua` 依赖 `comm-config` + `comm-points` + `comm-core`；`comm-tui` 才引入 `ratatui` 与 open62541。
 
 ### 1.2 两条数据通路
 
 **通路 A：DTSP 向外发布数据**
 
 ```text
-PointValueSource（SimulationSource / 正式采集）
+PointValueSource（comm-simulation 的 SimulationSource / 正式采集）
     ↓  PointUpdateSink::send
 PointStore
     ↓  DataSource 读回调
@@ -528,7 +530,9 @@ flowchart TB
 
 | 模块 | 当前基础 | 后续建设方向 |
 | --- | --- | --- |
-| comm-config | 配置模型 + 加载 + 校验（`validator.rs`） | — |
+| comm-config | 应用配置模型 + 加载 + 校验（连接、安全、启动、项目） | — |
+| comm-points | 点位配置：points.toml 模型、加载与校验（点位/对象、Methods、Events、Views、自定义类型、History） | — |
+| comm-simulation | 模拟与静态数据源实现（SimulationSource / StaticSource） | 更多数据源按需新增独立 crate |
 | comm-core | PointStore、Point Metadata、`ExternalIdentity` / `RemotePointMapping` | 远程点位身份的持久化；跨协议注册表 |
 | comm-opcua / server | 地址空间、权限、安全、诊断、热重载、推送式数据源（`server/` 9 个模块文件 + 集成测试） | 更细粒度的热更新（不重建 UA_Server）；多数据源并行注入 |
 | comm-opcua / data_source | 读写桥接、质量与时间戳映射；`PointValueSource` 推送入口 | 陈旧值判定、断线期间 Bad/Stale 语义；高频源批量合并 |

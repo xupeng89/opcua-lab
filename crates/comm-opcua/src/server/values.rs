@@ -3,11 +3,11 @@
 //! 不依赖 Server 实例与回调，可独立测试。
 
 use anyhow::{Context, Result};
-use comm_config::{
+use comm_core::{PointValue, StructureField, StructureFieldValue, StructureValue};
+use comm_points::{
     EnumConfig, PointConfig, PointDataType, StructTypeConfig, StructTypeFieldConfig,
     TypeMemberConfig,
 };
-use comm_core::{PointValue, StructureField, StructureFieldValue, StructureValue};
 use open62541::ua;
 use open62541_sys::{
     UA_NS0ID_BOOLEAN, UA_NS0ID_DOUBLE, UA_NS0ID_INT32, UA_NS0ID_INT64, UA_NS0ID_STRING,
@@ -414,7 +414,7 @@ pub(crate) fn point_ua_data_type(data_type: PointDataType) -> ua::NodeId {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use comm_config::{PointDataType, PointsConfig};
+    use comm_points::{PointDataType, PointsConfig};
 
     fn single_point(toml_text: &str) -> PointConfig {
         let config: PointsConfig = toml::from_str(&format!(

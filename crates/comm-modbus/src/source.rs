@@ -11,11 +11,11 @@ use crate::client::ModbusClient;
 use crate::codec::ReadResult;
 use crate::config::{ModbusConnection, ModbusPlan, PointBinding, ReadBlock};
 use anyhow::{Context, Result, bail};
-use comm_config::{ModbusRawType, PointDataType, WordOrder};
 use comm_core::source::{
     PointUpdateSink, PointValueSource, PointValueUpdate, SourceRuntimeContext,
 };
 use comm_core::{PointQuality, PointValue, PointWriteRequest};
+use comm_points::{ModbusRawType, PointDataType, WordOrder};
 use std::{collections::HashMap, thread, time::Duration};
 
 /// Modbus 采集数据源。
@@ -509,8 +509,8 @@ mod tests {
     use super::{BlockValues, coil_run, combine_32, decode_binding, encode_binding, split_32};
     use crate::codec::RegisterKind;
     use crate::config::PointBinding;
-    use comm_config::{ModbusRawType, PointDataType, WordOrder};
     use comm_core::{PointValue, PointWriteRequest};
+    use comm_points::{ModbusRawType, PointDataType, WordOrder};
     use std::collections::HashMap;
 
     fn binding(raw: ModbusRawType, data_type: PointDataType, order: WordOrder) -> PointBinding {

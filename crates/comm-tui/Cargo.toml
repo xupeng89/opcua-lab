@@ -1,17 +1,16 @@
 [package]
 name = "comm-tui"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
+
 [dependencies]
 anyhow.workspace = true
+comm-core.workspace = true
+comm-opcua.workspace = true
+crossterm.workspace = true
 open62541.workspace = true
-tokio = { workspace = true }
-
-comm-opcua = { path = "../comm-opcua" }
-comm-core = { path = "../comm-core" }
-
-ratatui = "0.29"
-crossterm = "0.28"
+ratatui.workspace = true
+tokio.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc.workspace = true

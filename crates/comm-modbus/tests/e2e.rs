@@ -2,12 +2,12 @@
 
 mod support;
 
-use comm_config::{PointDataType, PointsConfig};
 use comm_core::source::{PointUpdateSink, PointValueSource, SourceRuntimeContext};
 use comm_core::{
     PointMetadata, PointQuality, PointStore, PointValue, PointWriteRequest, WriteBackQueue,
 };
 use comm_modbus::{ModbusClient, ModbusSource};
+use comm_points::{PointDataType, PointsConfig};
 use std::{
     sync::{
         Arc, RwLock,

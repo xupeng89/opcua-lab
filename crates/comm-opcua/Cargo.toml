@@ -1,23 +1,24 @@
 [package]
 name = "comm-opcua"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+comm-config.workspace = true
+comm-core.workspace = true
+comm-points.workspace = true
+futures-util.workspace = true
+if-addrs.workspace = true
+mdns-sd.workspace = true
 open62541 = { workspace = true, features = ["x509"] }
 open62541-sys.workspace = true
-comm-config = { path = "../comm-config" }
-comm-core = { path = "../comm-core" }
-thiserror.workspace = true
-tokio = { workspace = true }
-futures-util = "0.3"
-mdns-sd = "0.22.0"
-if-addrs = "0.15"
 rusqlite.workspace = true
 serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
 toml.workspace = true
-x509-parser = { version = "0.18.1", features = ["verify"] }
+x509-parser.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc.workspace = true
