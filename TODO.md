@@ -306,12 +306,18 @@
 
 ### T4.1 明确时间字段语义
 
-- [ ] 区分并记录：
+- [x] 区分并记录：
     - `source_time`：设备实际采样时刻；
     - `received_at`：本进程收到样本时刻（建议单调时钟用于 elapsed 判定，同时保留 wall-clock 用于展示）；
     - OPC UA SourceTimestamp / ServerTimestamp。
-- [ ] 明确设备时间在未来、时间回拨、无时间戳、重复时间戳、时钟漂移时的策略。
+- [x] 明确设备时间在未来、时间回拨、无时间戳、重复时间戳、时钟漂移时的策略。
 - 验收：文档给出时间语义和状态转换表；不把设备时钟偏差误判为链路断开。
+- 实施记录（2026-12-21，已审核通过）：
+    - 新增 `docs/时间语义与陈旧判定.md`：定义 `source_time`、`received_at_mono`（本进程 `Instant`，用于 elapsed/陈旧判定）、`received_at_wall`（本机墙钟，用于展示/审计与缺失回退）、`PointState.timestamp`（当前有效源时间字段）、OPC UA SourceTimestamp/ServerTimestamp 以及 Client TUI `LiveValue.updated_at` 的时钟域、产生方、用途和禁止用途。
+    - 明确异常时间策略：无时间戳回退本地接收时间；设备时间超前不判陈旧/不断链；时间回拨/重复按新到达样本刷新本地计时；时钟漂移不自动改变质量或链路状态；无新样本超过阈值仅将 `Good → Uncertain` 且保留值；链路断开只由心跳/会话/传输失败触发 `Bad`，陈旧不把 `Bad` 恢复为 `Uncertain`，恢复必须依赖新合法样本；断线后旧缓存样本到达保留旧 SourceTimestamp、按本地到达重新计时且不误判断开。
+    - 给出完整质量/新鲜度/链路状态转换表、OPC UA 字段映射表、当前实现落点（服务端尚未保存独立 `received_at_mono`/`received_at_wall`，T4.2 按本文补；当前 `FreshnessPolicy` 仅在 Client TUI 展示侧使用，服务端读值直接透传 `PointState.quality`）及 T4.2/T4.3 约束。
+    - 同步 `docs/README.md` 索引与 `docs/成熟度与演进路线.md` 数据质量现状/缺口说明；本任务为文档定义，无生产代码修改。
+    - 验证：既有 `comm-core` 单元测试 `future_timestamp_is_not_stale` 与质量降级测试覆盖文档中未来时间不判陈旧、`Good→Uncertain`、`Bad` 不被陈旧改回等核心规则；执行 `cargo test -p comm-core`、`cargo test --workspace` 与 fmt/check/clippy 均通过（详见审核报告）。
 
 ### T4.2 增加按点位/数据源配置的陈旧阈值
 
