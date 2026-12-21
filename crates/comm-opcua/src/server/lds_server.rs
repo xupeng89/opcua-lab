@@ -30,23 +30,7 @@ use std::{
     time::Duration,
 };
 
-type ServiceCallback =
-    unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void, *mut c_void) -> bool;
-
-/// open62541 内部 `UA_ServiceDescription` 的内存布局（`UA_ENABLE_DIAGNOSTICS=ON`）。
-#[repr(C)]
-struct ServiceDescription {
-    request_type_id: u32,
-    counter_offset: u16,
-    session_required: bool,
-    service_callback: Option<ServiceCallback>,
-    request_type: *const c_void,
-    response_type: *const c_void,
-}
-
-unsafe extern "C" {
-    fn getServiceDescription(request_type_id: u32) -> *mut ServiceDescription;
-}
+use super::service_hook::{ServiceCallback, replace_service_callback};
 
 static PATCH_FIND_SERVERS: Once = Once::new();
 static ORIGINAL_FIND_SERVERS: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
@@ -55,14 +39,12 @@ static LDS_SERVER: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 /// 替换全局 FindServers 回调；只有内置 LDS 请求会去掉 `endpointUrl`。
 fn patch_find_servers() {
     PATCH_FIND_SERVERS.call_once(|| unsafe {
-        let description = getServiceDescription(UA_NS0ID_FINDSERVERSREQUEST_ENCODING_DEFAULTBINARY);
-        if description.is_null() {
-            return;
-        }
-        if let Some(original) = (*description).service_callback {
+        if let Some(original) = replace_service_callback(
+            UA_NS0ID_FINDSERVERSREQUEST_ENCODING_DEFAULTBINARY,
+            lds_find_servers,
+        ) {
             ORIGINAL_FIND_SERVERS.store(original as *mut c_void, Ordering::Release);
         }
-        (*description).service_callback = Some(lds_find_servers);
     });
 }
 

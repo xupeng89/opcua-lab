@@ -6,7 +6,7 @@
 
 mod common;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use comm_opcua::client::{
     MAX_BROWSE_DEPTH, NamespaceScope, browse_tree_scoped, resolve_namespaces,
 };
@@ -175,8 +175,49 @@ fn references_contain(
     })
 }
 
+/// 使用指定页大小显式走 Browse + BrowseNext，返回合并引用、总页数与续点页数。
+async fn browse_all_pages(
+    client: &AsyncClient,
+    node_id: &ua::NodeId,
+    max_references_per_node: u32,
+) -> Result<(Vec<ua::ReferenceDescription>, usize, usize)> {
+    let (mut all, mut continuation) = {
+        let request = ua::BrowseRequest::init()
+            .with_requested_max_references_per_node(max_references_per_node)
+            .with_nodes_to_browse(&[browse_description(node_id)]);
+        let response = client.service_request(request).await?;
+        let results = response.results().context("BrowseResponse 缺少 results")?;
+        let first = results.iter().next().context("BrowseResponse 结果为空")?;
+        ensure!(
+            first.status_code().is_good(),
+            "Browse 状态非 Good: {}",
+            first.status_code().name()
+        );
+        let references = first
+            .references()
+            .map(|references| references.into_vec())
+            .unwrap_or_default();
+        (references, first.continuation_point())
+    };
+    let mut pages = 1;
+    let mut continuation_pages = 0;
+    while let Some(point) = continuation {
+        ensure!(pages < 16, "BrowseNext 分页次数异常");
+        let mut next_pages = client.browse_next(&[point]).await?;
+        let (references, next_point) = next_pages
+            .pop()
+            .context("BrowseNext 结果数量不足")?
+            .context("BrowseNext 页状态非 Good")?;
+        all.extend(references);
+        continuation = next_point;
+        pages += 1;
+        continuation_pages += 1;
+    }
+    Ok((all, pages, continuation_pages))
+}
+
 #[tokio::test]
-async fn acl_service_matrix_distinguishes_unreadable_from_hidden_identity() -> Result<()> {
+async fn acl_service_matrix_denies_access_and_hides_restricted_identity() -> Result<()> {
     let port = free_port()?;
     let endpoint = format!("opc.tcp://127.0.0.1:{port}");
     let (config, settings) = prepare_secure_config(
@@ -231,15 +272,59 @@ async fn acl_service_matrix_distinguishes_unreadable_from_hidden_identity() -> R
         &temperature,
         "Temperature"
     ));
-    // “节点不可读”不等于“节点身份不可见”：viewer 直接读取 Pressure 会被拒，
-    // 但当前 open62541 不裁剪父对象 Browse 引用，受限子节点的 NodeId/BrowseName
-    // 仍会随父对象枚举暴露。T2.1 固化这一基线；T2.2 若实现服务端裁剪需同步更新。
-    let viewer_identity_visible =
-        references_contain(&viewer_raw_refs, &pressure, VIEWER_SHOULD_NOT_READ);
-    println!("[Browse parent][viewer sees restricted identity] {viewer_identity_visible}");
+    // 服务端按会话裁剪引用：viewer 枚举父对象时既不能读到 Pressure，也不得看到
+    // 其 NodeId/BrowseName；operator 仍能看到完整子节点列表。
     assert!(
-        viewer_identity_visible,
-        "当前基线：父对象 Browse 仍暴露受限 Pressure 的 NodeId/BrowseName"
+        !references_contain(&viewer_raw_refs, &pressure, VIEWER_SHOULD_NOT_READ),
+        "viewer 的父对象 Browse 不得暴露受限 Pressure: {:?}",
+        reference_lines(&viewer_raw_refs)
+    );
+    println!(
+        "[Browse parent][viewer sees restricted identity] {}",
+        references_contain(&viewer_raw_refs, &pressure, VIEWER_SHOULD_NOT_READ)
+    );
+
+    // 1b. 以每页 1 条引用强制分页，确保 BrowseNext 续页同样不泄露受限节点。
+    let (operator_paged_refs, operator_pages, operator_continuation_pages) =
+        browse_all_pages(&operator_client, &process, 1).await?;
+    println!(
+        "[Browse paginated][operator] pages={operator_pages} continuation_pages={operator_continuation_pages} refs={:?}",
+        reference_lines(&operator_paged_refs)
+    );
+    assert!(
+        operator_continuation_pages >= 1,
+        "operator 以页大小 1 浏览父对象应触发 BrowseNext"
+    );
+    assert!(references_contain(
+        &operator_paged_refs,
+        &temperature,
+        "Temperature"
+    ));
+    assert!(references_contain(
+        &operator_paged_refs,
+        &pressure,
+        "Pressure"
+    ));
+
+    let (viewer_paged_refs, viewer_pages, viewer_continuation_pages) =
+        browse_all_pages(&viewer_client, &process, 1).await?;
+    println!(
+        "[Browse paginated][viewer] pages={viewer_pages} continuation_pages={viewer_continuation_pages} refs={:?}",
+        reference_lines(&viewer_paged_refs)
+    );
+    assert!(
+        viewer_continuation_pages >= 1,
+        "viewer 的 BrowseNext 续页路径必须被覆盖"
+    );
+    assert!(references_contain(
+        &viewer_paged_refs,
+        &temperature,
+        "Temperature"
+    ));
+    assert!(
+        !references_contain(&viewer_paged_refs, &pressure, VIEWER_SHOULD_NOT_READ),
+        "viewer 的 BrowseNext 续页不得暴露受限 Pressure: {:?}",
+        reference_lines(&viewer_paged_refs)
     );
 
     // 2. 直接 Browse 受限节点。
@@ -357,7 +442,7 @@ async fn acl_service_matrix_distinguishes_unreadable_from_hidden_identity() -> R
 }
 
 #[tokio::test]
-async fn tui_tree_browse_records_restricted_child_behavior() -> Result<()> {
+async fn tui_tree_browse_hides_restricted_child() -> Result<()> {
     let port = free_port()?;
     let endpoint = format!("opc.tcp://127.0.0.1:{port}");
     let (config, settings) = prepare_secure_config(
@@ -408,34 +493,39 @@ async fn tui_tree_browse_records_restricted_child_behavior() -> Result<()> {
             .any(|name| name.ends_with("Process.Pressure"))
     );
 
-    let viewer_result = browse_tree_scoped(
+    let viewer_tree = browse_tree_scoped(
         &viewer_client,
         ua::NodeId::numeric(0, OBJECTS_FOLDER),
         &viewer_scope,
         MAX_BROWSE_DEPTH,
     )
-    .await;
-    match viewer_result {
-        Ok(tree) => {
-            let mut entries = Vec::new();
-            comm_tui::tree::flatten(&tree, 0, viewer_scope.primary_index(), "", &mut entries);
-            let names = entries
-                .into_iter()
-                .map(|entry| entry.name)
-                .collect::<Vec<_>>();
-            panic!("当前基线 TUI 树应因父对象暴露的受限子节点属性读取失败，实际得到: {names:?}");
-        }
-        Err(error) => {
-            let message = error.to_string();
-            println!("[TUI tree][viewer] error={message}");
-            // 父对象 Browse 返回 Pressure 后，TUI 数据路径继续读取其 DataType；
-            // 服务端对属性读取返回 BadUserAccessDenied（无 Value），客户端报错并中断整棵树。
-            assert!(
-                message.contains("DataType 属性没有返回值"),
-                "TUI 树错误应来自受限节点属性读取失败，实际: {message}"
-            );
-        }
-    }
+    .await
+    .context("viewer 整树浏览应在服务端裁剪受限节点后成功")?;
+    let mut viewer_entries = Vec::new();
+    comm_tui::tree::flatten(
+        &viewer_tree,
+        0,
+        viewer_scope.primary_index(),
+        "",
+        &mut viewer_entries,
+    );
+    let viewer_names = viewer_entries
+        .into_iter()
+        .map(|entry| entry.name)
+        .collect::<Vec<_>>();
+    println!("[TUI tree][viewer] entries={viewer_names:#?}");
+    assert!(
+        viewer_names
+            .iter()
+            .any(|name| name.ends_with("Process.Temperature")),
+        "viewer 树应包含公开点位 Temperature: {viewer_names:?}"
+    );
+    assert!(
+        !viewer_names
+            .iter()
+            .any(|name| name.ends_with("Process.Pressure")),
+        "viewer 树不得出现受限点位 Pressure: {viewer_names:?}"
+    );
 
     disconnect(viewer_client).await;
     disconnect(operator_client).await;

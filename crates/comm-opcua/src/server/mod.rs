@@ -10,6 +10,7 @@
 //! 对外入口是 [`run_server_with_source`]，点位数据源由调用方注入（如 `comm-modbus`、`comm-simulation`）。
 
 mod address_space;
+pub(crate) mod browse_acl;
 mod builder;
 mod diagnostics;
 mod events;
@@ -20,6 +21,7 @@ mod lifecycle;
 mod methods;
 mod node_registry;
 mod reload;
+mod service_hook;
 mod values;
 
 #[cfg(test)]

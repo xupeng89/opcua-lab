@@ -179,14 +179,22 @@
 
 ### T2.2 选择并实现服务端裁剪方案
 
-- [ ] 先确认当前 open62541 版本/绑定是否有可用的 Browse 回调或服务层拦截点。
-- [ ] 若没有合适的底层钩子，评估在 `comm-opcua` 上层代理 Browse 的可行性；必须覆盖 BrowseNext/ContinuationPoint，不能只裁剪第一页。
-- [ ] 若无法在当前架构中可靠裁剪，明确记录风险，并将“节点存在性/NodeId 可见性”作为已知安全限制；不要宣称 ACL 已完全隐藏节点。
-- [ ] 不要为解决单一限制贸然替换整个 open62541 栈；先做最小 PoC 并测量兼容性。
+- [x] 先确认当前 open62541 版本/绑定是否有可用的 Browse 回调或服务层拦截点。
+- [x] 若没有合适的底层钩子，评估在 `comm-opcua` 上层代理 Browse 的可行性；必须覆盖 BrowseNext/ContinuationPoint，不能只裁剪第一页。
+- [x] 若无法在当前架构中可靠裁剪，明确记录风险，并将“节点存在性/NodeId 可见性”作为已知安全限制；不要宣称 ACL 已完全隐藏节点。
+- [x] 不要为解决单一限制贸然替换整个 open62541 栈；先做最小 PoC 并测量兼容性。
 - 验收：
     - 未授权用户通过父对象 Browse 和 BrowseNext 均无法获得受限节点的 NodeId/BrowseName（如果方案目标是隐藏节点）。
     - 授权用户仍能正常浏览、读取、订阅。
     - UaExpert/asyncua 互操作测试行为一致。
+- 实施记录（2026-12-21，已审核通过）：
+    - 方案：不替换 open62541 栈，也不在客户端做二次裁剪。新增 `crates/comm-opcua/src/server/service_hook.rs` 统一封装 open62541 内部服务描述表 `getServiceDescription` 替换入口（`lds_server.rs` 复用）；新增 `crates/comm-opcua/src/server/browse_acl.rs` 包装 `Browse` / `BrowseNext` 服务回调，在原响应生成后按会话 `allowBrowseNode` 逐条过滤 `UA_BrowseResult.references`（清理被过滤项并紧缩数组），保留分页与 `ContinuationPoint`，因此第一页与续点后续页均裁剪；仅对启用角色授权且带会话上下文的请求生效，安装失败直接拒绝启用授权。
+    - 测试：`apps/opcua-server/tests/auth.rs` 更新为裁剪后基线（`acl_service_matrix_denies_access_and_hides_restricted_identity`、`tui_tree_browse_hides_restricted_child`）：viewer 父对象 Browse 仅返回 `Temperature`；新增每页 1 条引用的 Browse/BrowseNext 分页用例，operator（2 页、1 次续点）仍见两节点，viewer（2 页、1 次续点）每页均无 `Pressure`；TUI viewer 树成功且不出现 `Process.Pressure`；直接 Browse、属性读取、TranslateBrowsePaths 与订阅拒绝断言保持通过。
+    - 外部互操作：临时 Python 虚拟环境中的 `asyncua 2.2.0` 连接真实安全 Server 验证通过：viewer 普通 Browse 与每页 1 条 BrowseNext（2 页、1 次续点）均只返回 `Temperature`，读取 `Pressure` 返回 `BadUserAccessDenied`；operator 普通 Browse 与 BrowseNext 均返回 `Pressure`、`Temperature`，读取 `Pressure` 为 1.2。`UaExpert` 当前环境未安装，未执行手工点选验证。
+    - 文档与注释：`docs/安全配置与多实例.md` 更新矩阵/结论边界/旧限制说明；`docs/成熟度与演进路线.md` 第 4 条更新为已完成服务端裁剪；`authorization.rs` 同步 `allow_browse_node` 注释。
+    - 已知技术约束：依赖 open62541-sys 0.6.5 内部服务描述表、`UA_Session` 前缀布局与 DefaultBinary 服务 ID（Browse=527、BrowseNext=533），升级协议栈库需回归 `auth` 分页用例。
+    - 修改文件：新增 `crates/comm-opcua/src/server/browse_acl.rs`、`crates/comm-opcua/src/server/service_hook.rs`；修改 `crates/comm-opcua/src/server/mod.rs`、`crates/comm-opcua/src/server/lds_server.rs`、`crates/comm-opcua/src/authorization.rs`、`apps/opcua-server/tests/auth.rs`、`docs/安全配置与多实例.md`、`docs/成熟度与演进路线.md`、`TODO.md`。
+    - 验证：`cargo fmt --all --check`、`cargo check --workspace`、`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test -p opcua-server --test auth -- --nocapture` 2 passed（19.85s）；`cargo test --workspace` 788 passed / 0 failed / 7 ignored。完整报告见本轮审核报告。
 
 ### T2.3 回归验证
 

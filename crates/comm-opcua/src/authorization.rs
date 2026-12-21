@@ -413,6 +413,9 @@ unsafe impl AccessControl for RoleBasedAccessControl {
         if status != UA_STATUSCODE_GOOD {
             return Err(Error::Internal("创建节点级访问控制失败"));
         }
+        if !crate::server::browse_acl::ensure_browse_filter_patch() {
+            return Err(Error::Internal("安装 Browse 引用过滤服务钩子失败"));
+        }
 
         // 默认插件的读写权限全开放（0xFF），这里替换为按角色裁剪的实现。
         config.accessControl.getUserAccessLevel = Some(get_user_access_level);
@@ -725,10 +728,6 @@ unsafe extern "C" fn get_user_access_level(
     level
 }
 
-/// 无读权限的点位不允许直接 Browse 或读取属性（Value 仍走 getUserAccessLevel）。
-///
-/// 注意：open62541 不提供过滤 Browse 结果的回调，父对象 Browse 仍会列出受限节点的
-/// NodeId/BrowseName；这里能阻止的是直接浏览、属性读取与 TranslateBrowsePaths 泄露。
 /// 是否允许把订阅从旧会话转移到新会话（`TransferSubscriptions`）。
 ///
 /// 规范要求新旧会话属于同一用户，否则一个用户能接管别人的订阅、读到无权限的数据。
@@ -750,6 +749,10 @@ unsafe extern "C" fn allow_transfer_subscription(
     old_identity.username == new_identity.username
 }
 
+/// 无读权限的点位不允许直接 Browse 或读取属性（Value 仍走 getUserAccessLevel）。
+///
+/// 父对象引用列表由服务层 Browse/BrowseNext 过滤钩子在响应返回前按本回调逐条裁剪，
+/// 因此受限节点的 NodeId/BrowseName 不会随父对象枚举或续页泄露。
 unsafe extern "C" fn allow_browse_node(
     _server: *mut UA_Server,
     _access_control: *mut UA_AccessControl,
