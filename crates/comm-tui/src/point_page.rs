@@ -5,12 +5,18 @@
 //! 原始 `points.toml`（不展开结构体），因此页面上的标记 `*` 字段可选中后回车编辑，
 //! 写回走 [`comm_points::update_point_field`]（保留注释、校验、`.bak` 备份、原子写）。
 //! Client TUI 没有本地点位配置，只展示运行时与 UA 元数据，字段全部只读。
+//!
+//! 边界：TUI 只做字段级编辑（低风险、可逆的调参）；点位的新增/删除属于工程操作，
+//! 走直接编辑 `points.toml` + 服务端热重载，不在监控界面提供入口
+//! （`comm_points::add_double_point` / `delete_point` 保留为库函数供测试/脚本使用）。
 
 use crate::state::{App, Entry};
 use crate::view::visible_window;
 use comm_opcua::client::{PointMetadata, StructFieldKind, StructFieldMeta};
 use comm_points::{
-    LimitsConfig, PointAccess, PointConfig, PointDataType, PointField, PointKind, PointsConfig,
+    DEFAULT_SIMULATION_INTERVAL_MS, DEFAULT_SIMULATION_MAX, DEFAULT_SIMULATION_MIN,
+    DEFAULT_SIMULATION_STEP, LimitsConfig, PointAccess, PointConfig, PointDataType, PointField,
+    PointKind, PointsConfig,
 };
 use ratatui::{
     prelude::*,
@@ -420,7 +426,48 @@ pub fn build_rows(app: &App, entry: &Entry, value_key: &str, now: Instant) -> Ve
                         PointFieldKey::SimulationMax,
                     ));
                 }
-                None => rows.push(read_only("Simulation", "Simulation", "(not configured)")),
+                None => {
+                    if point.data_type == PointDataType::Double {
+                        rows.push(read_only(
+                            "Simulation",
+                            "Simulation",
+                            "(not configured — 编辑任一字段将按默认值创建)",
+                        ));
+                        rows.push(editable(
+                            "Simulation",
+                            "Enabled",
+                            "true (default)",
+                            PointFieldKey::SimulationEnabled,
+                        ));
+                        rows.push(editable(
+                            "Simulation",
+                            "Interval ms",
+                            format!("{DEFAULT_SIMULATION_INTERVAL_MS} (default)"),
+                            PointFieldKey::SimulationIntervalMs,
+                        ));
+                        rows.push(read_only("Simulation", "Mode", "increment (default)"));
+                        rows.push(editable(
+                            "Simulation",
+                            "Step",
+                            format!("{DEFAULT_SIMULATION_STEP} (default)"),
+                            PointFieldKey::SimulationStep,
+                        ));
+                        rows.push(editable(
+                            "Simulation",
+                            "Min",
+                            format!("{DEFAULT_SIMULATION_MIN} (default)"),
+                            PointFieldKey::SimulationMin,
+                        ));
+                        rows.push(editable(
+                            "Simulation",
+                            "Max",
+                            format!("{DEFAULT_SIMULATION_MAX} (default)"),
+                            PointFieldKey::SimulationMax,
+                        ));
+                    } else {
+                        rows.push(read_only("Simulation", "Simulation", "(not configured)"));
+                    }
+                }
             }
 
             let limits_value = point.limits.map_or_else(
@@ -572,23 +619,23 @@ pub fn field_prefill(point: &PointConfig, field: PointFieldKey) -> String {
         PointFieldKey::SimulationEnabled => point
             .simulation
             .as_ref()
-            .map_or_else(String::new, |sim| sim.enabled.to_string()),
-        PointFieldKey::SimulationIntervalMs => point
-            .simulation
-            .as_ref()
-            .map_or_else(String::new, |sim| sim.interval_ms.to_string()),
-        PointFieldKey::SimulationStep => point
-            .simulation
-            .as_ref()
-            .map_or_else(String::new, |sim| sim.step.to_string()),
-        PointFieldKey::SimulationMin => point
-            .simulation
-            .as_ref()
-            .map_or_else(String::new, |sim| sim.min.to_string()),
-        PointFieldKey::SimulationMax => point
-            .simulation
-            .as_ref()
-            .map_or_else(String::new, |sim| sim.max.to_string()),
+            .map_or_else(|| "true".into(), |sim| sim.enabled.to_string()),
+        PointFieldKey::SimulationIntervalMs => point.simulation.as_ref().map_or_else(
+            || DEFAULT_SIMULATION_INTERVAL_MS.to_string(),
+            |sim| sim.interval_ms.to_string(),
+        ),
+        PointFieldKey::SimulationStep => point.simulation.as_ref().map_or_else(
+            || DEFAULT_SIMULATION_STEP.to_string(),
+            |sim| sim.step.to_string(),
+        ),
+        PointFieldKey::SimulationMin => point.simulation.as_ref().map_or_else(
+            || DEFAULT_SIMULATION_MIN.to_string(),
+            |sim| sim.min.to_string(),
+        ),
+        PointFieldKey::SimulationMax => point.simulation.as_ref().map_or_else(
+            || DEFAULT_SIMULATION_MAX.to_string(),
+            |sim| sim.max.to_string(),
+        ),
     }
 }
 
@@ -789,19 +836,23 @@ pub fn parse_field_input(
         }
         PointFieldKey::SimulationMin => {
             let value = parse_f64(trimmed, "simulation.min")?;
-            if let Some(sim) = &point.simulation
-                && value >= sim.max
-            {
-                return Err(format!("simulation.min 必须小于 max ({})", sim.max));
+            let max = point
+                .simulation
+                .as_ref()
+                .map_or(DEFAULT_SIMULATION_MAX, |sim| sim.max);
+            if value >= max {
+                return Err(format!("simulation.min 必须小于 max ({max})"));
             }
             Ok(PointField::SimulationMin(value))
         }
         PointFieldKey::SimulationMax => {
             let value = parse_f64(trimmed, "simulation.max")?;
-            if let Some(sim) = &point.simulation
-                && value <= sim.min
-            {
-                return Err(format!("simulation.max 必须大于 min ({})", sim.min));
+            let min = point
+                .simulation
+                .as_ref()
+                .map_or(DEFAULT_SIMULATION_MIN, |sim| sim.min);
+            if value <= min {
+                return Err(format!("simulation.max 必须大于 min ({min})"));
             }
             Ok(PointField::SimulationMax(value))
         }
@@ -853,6 +904,16 @@ pub fn start_edit(app: &mut App) {
     });
 }
 
+/// 写回成功后用磁盘校验过的配置刷新内存快照。
+fn store_snapshot(app: &mut App, path: PathBuf, config: PointsConfig) {
+    let modified = fs::metadata(&path).and_then(|meta| meta.modified()).ok();
+    app.points_config = Some(PointsConfigSnapshot {
+        path,
+        config,
+        modified,
+    });
+}
+
 /// 界面用短错误：外层上下文 + 根因，跳过中间重复路径层。
 fn concise_error(error: &anyhow::Error) -> String {
     let outer = error.to_string();
@@ -896,12 +957,7 @@ pub fn commit_edit(app: &mut App) {
 
     match comm_points::update_point_field(&path, &point_id, &field) {
         Ok(result) => {
-            let modified = fs::metadata(&path).and_then(|meta| meta.modified()).ok();
-            app.points_config = Some(PointsConfigSnapshot {
-                path,
-                config: result.config,
-                modified,
-            });
+            store_snapshot(app, path, result.config);
             app.point_page.editing = None;
             let notice = if result.changed {
                 format!("已写回 {}.{}；服务端约 1 秒内热重载", point_id, field.key())
@@ -1186,6 +1242,15 @@ id = "Level"
 data_type = "double"
 initial_value = 0.0
 access = "read_only"
+
+[[points]]
+id = "Pressure"
+parent = "Process"
+browse_name = "Pressure"
+display_name = "Pressure"
+data_type = "double"
+initial_value = 1.2
+access = "read_write"
 "#;
 
     fn temp_path(name: &str) -> (PathBuf, PathBuf) {
@@ -1549,6 +1614,45 @@ access = "read_only"
         let logs_before = app.logs.len();
         app.refresh_points_config_if_changed();
         assert_eq!(app.logs.len(), logs_before, "未变化时不应重复读盘/记日志");
+
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn editing_simulation_on_double_point_without_table_creates_it() {
+        let (directory, path, mut app) = app_with_config("auto-sim");
+        app.entries = vec![point_entry("Pressure")];
+        app.browse_entries = app.entries.clone();
+        app.refresh_visible();
+        handle_key(&mut app, key(KeyCode::Char('i')));
+        let entry = app.point_page.entry.clone().unwrap();
+        let rows = build_rows(&app, &entry, "Pressure", Instant::now());
+        let step_index = rows
+            .iter()
+            .position(|row| row.field == Some(PointFieldKey::SimulationStep))
+            .expect("无模拟段的 double 点位应可编辑 Step");
+        app.point_page.selected = step_index;
+        handle_key(&mut app, key(KeyCode::Enter));
+        assert_eq!(
+            app.point_page.editing.as_ref().unwrap().text,
+            DEFAULT_SIMULATION_STEP.to_string()
+        );
+
+        app.point_page.editing.as_mut().unwrap().text = "2.5".into();
+        handle_key(&mut app, key(KeyCode::Enter));
+        assert!(app.point_page.editing.is_none());
+        let snapshot = app.points_config.as_ref().unwrap();
+        let pressure = snapshot
+            .config
+            .points
+            .iter()
+            .find(|point| point.id == "Pressure")
+            .unwrap();
+        let simulation = pressure.simulation.as_ref().expect("应已创建模拟段");
+        assert_eq!(simulation.step, 2.5);
+        assert_eq!(simulation.interval_ms, DEFAULT_SIMULATION_INTERVAL_MS);
+        let on_disk = fs::read_to_string(&path).unwrap();
+        assert!(on_disk.contains("step = 2.5"), "{on_disk}");
 
         let _ = fs::remove_dir_all(directory);
     }

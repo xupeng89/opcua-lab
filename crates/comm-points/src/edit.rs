@@ -102,7 +102,98 @@ pub fn update_point_field(
 
     apply_field(table, point_id, field)?;
 
-    let edited = document.to_string();
+    commit_document(path, original, before, document.to_string())
+}
+
+/// 在 `points.toml` 末尾追加一个 double 遥测点位（带默认模拟段）。
+///
+/// 库函数，供测试/工程脚本使用：新点位挂在 `parent` 下，
+/// `browse_name` / `display_name` 取 `id`，初值 0.0，可读写。
+/// 点位增删属于工程操作，TUI 监控界面不提供入口（走编辑文件 + 热重载）。
+pub fn add_double_point(
+    path: &Path,
+    id: &str,
+    parent: &str,
+    namespace: Option<&str>,
+) -> Result<PointEditResult> {
+    let id = id.trim();
+    ensure!(!id.is_empty(), "新点位 ID 不能为空");
+    ensure!(!parent.trim().is_empty(), "新点位 parent 不能为空");
+
+    let original = fs::read_to_string(path)
+        .with_context(|| format!("读取点位配置失败: {}", path.display()))?;
+    let mut document: toml_edit::DocumentMut = original
+        .parse()
+        .with_context(|| format!("TOML 解析失败: {}", path.display()))?;
+    let before = document.to_string();
+
+    let points = document
+        .get_mut("points")
+        .and_then(toml_edit::Item::as_array_of_tables_mut)
+        .with_context(|| format!("点位配置缺少 points 数组: {}", path.display()))?;
+    ensure!(
+        !points
+            .iter()
+            .any(|table| table.get("id").and_then(toml_edit::Item::as_str) == Some(id)),
+        "点位 ID 已存在: {id}"
+    );
+
+    let mut table = toml_edit::Table::new();
+    table.insert("id", toml_edit::value(id));
+    if let Some(namespace) = namespace.map(str::trim).filter(|ns| !ns.is_empty()) {
+        table.insert("namespace", toml_edit::value(namespace));
+    }
+    table.insert("parent", toml_edit::value(parent));
+    table.insert("browse_name", toml_edit::value(id));
+    table.insert("display_name", toml_edit::value(id));
+    table.insert("point_kind", toml_edit::value("telemetry"));
+    table.insert("data_type", toml_edit::value("double"));
+    table.insert("initial_value", toml_edit::value(0.0));
+    table.insert("access", toml_edit::value("read_write"));
+    table.insert(
+        "simulation",
+        toml_edit::Item::Table(default_simulation_table()),
+    );
+    points.push(table);
+
+    commit_document(path, original, before, document.to_string())
+}
+
+/// 从 `points.toml` 删除 `id` 匹配的点位条目。
+///
+/// 库函数，供测试/工程脚本使用；TUI 监控界面不提供删除入口。
+/// 结构体父条目删除即整体删除（字段在加载时展开，不在文件里单列）；
+/// 若其他点位仍以被删 ID 为 parent，校验会拒绝并保持原文件。
+pub fn delete_point(path: &Path, point_id: &str) -> Result<PointEditResult> {
+    ensure!(!point_id.trim().is_empty(), "点位 ID 不能为空");
+
+    let original = fs::read_to_string(path)
+        .with_context(|| format!("读取点位配置失败: {}", path.display()))?;
+    let mut document: toml_edit::DocumentMut = original
+        .parse()
+        .with_context(|| format!("TOML 解析失败: {}", path.display()))?;
+    let before = document.to_string();
+
+    let points = document
+        .get_mut("points")
+        .and_then(toml_edit::Item::as_array_of_tables_mut)
+        .with_context(|| format!("点位配置缺少 points 数组: {}", path.display()))?;
+    let index = points
+        .iter()
+        .position(|table| table.get("id").and_then(toml_edit::Item::as_str) == Some(point_id))
+        .with_context(|| format!("找不到点位: {point_id}"))?;
+    points.remove(index);
+
+    commit_document(path, original, before, document.to_string())
+}
+
+/// 校验 → 备份 `.bak` → 原子替换 → 写后重新加载校验，失败回滚原文件。
+fn commit_document(
+    path: &Path,
+    original: String,
+    before: String,
+    edited: String,
+) -> Result<PointEditResult> {
     if edited == before {
         return Ok(PointEditResult {
             changed: false,
@@ -217,14 +308,50 @@ fn apply_field(table: &mut toml_edit::Table, point_id: &str, field: &PointField)
     Ok(())
 }
 
+/// 新建模拟段的默认值；TUI 预填与自动创建共用。
+pub const DEFAULT_SIMULATION_INTERVAL_MS: u64 = 1000;
+pub const DEFAULT_SIMULATION_STEP: f64 = 1.0;
+pub const DEFAULT_SIMULATION_MIN: f64 = 0.0;
+pub const DEFAULT_SIMULATION_MAX: f64 = 100.0;
+
+fn default_simulation_table() -> toml_edit::Table {
+    let mut simulation = toml_edit::Table::new();
+    simulation.insert("enabled", toml_edit::value(true));
+    simulation.insert(
+        "interval_ms",
+        toml_edit::value(
+            i64::try_from(DEFAULT_SIMULATION_INTERVAL_MS).expect("默认间隔在 i64 范围内"),
+        ),
+    );
+    simulation.insert("mode", toml_edit::value("increment"));
+    simulation.insert("step", toml_edit::value(DEFAULT_SIMULATION_STEP));
+    simulation.insert("min", toml_edit::value(DEFAULT_SIMULATION_MIN));
+    simulation.insert("max", toml_edit::value(DEFAULT_SIMULATION_MAX));
+    simulation
+}
+
 fn simulation_table<'a>(
     table: &'a mut toml_edit::Table,
     point_id: &str,
 ) -> Result<&'a mut toml_edit::Table> {
+    if table.get("simulation").is_none() {
+        let data_type = table
+            .get("data_type")
+            .and_then(toml_edit::Item::as_str)
+            .unwrap_or_default();
+        ensure!(
+            data_type == "double",
+            "点位 {point_id} 未配置 [points.simulation]（仅 double 点位可创建）"
+        );
+        table.insert(
+            "simulation",
+            toml_edit::Item::Table(default_simulation_table()),
+        );
+    }
     table
         .get_mut("simulation")
         .and_then(toml_edit::Item::as_table_mut)
-        .with_context(|| format!("点位 {point_id} 未配置 [points.simulation]"))
+        .with_context(|| format!("点位 {point_id} 的 simulation 不是 TOML 表"))
 }
 
 fn set_optional_string(table: &mut toml_edit::Table, key: &str, value: Option<&str>) {
@@ -368,6 +495,15 @@ display_name = "Pressure"
 data_type = "double"
 initial_value = 1.2
 access = "read_only"
+
+[[points]]
+id = "PumpRunning"
+parent = "Process"
+browse_name = "PumpRunning"
+display_name = "PumpRunning"
+data_type = "boolean"
+initial_value = false
+access = "read_only"
 "#;
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -411,7 +547,7 @@ access = "read_only"
         assert!(edited.contains("id = \"Pressure\""));
         assert!(!edited.contains("display_name = \"Temperature\""));
         let config = result.config;
-        assert_eq!(config.points.len(), 2);
+        assert_eq!(config.points.len(), 3);
         assert_eq!(config.points[0].display_name, "温度");
         assert_eq!(config.points[1].display_name, "Pressure");
 
@@ -525,11 +661,102 @@ access = "read_only"
     }
 
     #[test]
-    fn simulation_patch_requires_existing_table() {
-        let (directory, path) = write_base("no-sim");
+    fn simulation_patch_creates_default_table_for_double_point() {
+        let (directory, path) = write_base("auto-sim");
+        let result =
+            update_point_field(&path, "Pressure", &PointField::SimulationStep(2.0)).unwrap();
+
+        assert!(result.changed);
+        let simulation = result.config.points[1].simulation.as_ref().unwrap();
+        assert!(simulation.enabled);
+        assert_eq!(simulation.interval_ms, DEFAULT_SIMULATION_INTERVAL_MS);
+        assert_eq!(simulation.step, 2.0);
+        assert_eq!(simulation.min, DEFAULT_SIMULATION_MIN);
+        assert_eq!(simulation.max, DEFAULT_SIMULATION_MAX);
+        let edited = fs::read_to_string(&path).unwrap();
+        assert!(edited.contains("[points.simulation]"));
+        assert!(edited.contains("# 顶部注释必须保留"));
+
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn simulation_patch_rejected_for_non_double_point() {
+        let (directory, path) = write_base("no-sim-bool");
         let error =
-            update_point_field(&path, "Pressure", &PointField::SimulationStep(2.0)).unwrap_err();
-        assert!(error.to_string().contains("未配置"), "{error}");
+            update_point_field(&path, "PumpRunning", &PointField::SimulationStep(2.0)).unwrap_err();
+        assert!(error.to_string().contains("仅 double"), "{error}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), BASE);
+
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn add_double_point_appends_entry_and_preserves_comments() {
+        let (directory, path) = write_base("add");
+        let result = add_double_point(&path, "Flow", "Process", None).unwrap();
+
+        assert!(result.changed);
+        assert_eq!(result.config.points.len(), 4);
+        let added = result.config.points.last().unwrap();
+        assert_eq!(added.id, "Flow");
+        assert_eq!(added.parent, "Process");
+        assert_eq!(added.browse_name, "Flow");
+        assert_eq!(added.display_name, "Flow");
+        assert_eq!(added.data_type, crate::points::PointDataType::Double);
+        assert_eq!(added.access, PointAccess::ReadWrite);
+        assert!(added.simulation.as_ref().unwrap().enabled);
+        let edited = fs::read_to_string(&path).unwrap();
+        assert!(edited.contains("# 顶部注释必须保留"));
+        assert!(edited.contains("# 点位注释必须保留"));
+        assert!(edited.contains(r#"id = "Temperature""#));
+        assert!(directory.join("points.toml.bak").exists());
+
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn add_double_point_rejects_duplicate_id_and_unknown_parent() {
+        let (directory, path) = write_base("add-invalid");
+        let error = add_double_point(&path, "Temperature", "Process", None).unwrap_err();
+        assert!(error.to_string().contains("已存在"), "{error}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), BASE);
+
+        let error = add_double_point(&path, "Flow", "Missing", None).unwrap_err();
+        assert!(
+            error.to_string().contains("Missing") || error.to_string().contains("父"),
+            "{error:#}"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), BASE);
+
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn delete_point_removes_only_target_entry() {
+        let (directory, path) = write_base("delete");
+        let result = delete_point(&path, "PumpRunning").unwrap();
+
+        assert!(result.changed);
+        assert_eq!(result.config.points.len(), 2);
+        let edited = fs::read_to_string(&path).unwrap();
+        assert!(!edited.contains("PumpRunning"));
+        assert!(edited.contains(r#"id = "Temperature""#));
+        assert!(edited.contains(r#"id = "Pressure""#));
+        assert!(edited.contains("# 点位注释必须保留"));
+        assert_eq!(
+            fs::read_to_string(directory.join("points.toml.bak")).unwrap(),
+            BASE
+        );
+
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn delete_point_rejects_unknown_id() {
+        let (directory, path) = write_base("delete-unknown");
+        let error = delete_point(&path, "Missing").unwrap_err();
+        assert!(error.to_string().contains("找不到点位"), "{error}");
         assert_eq!(fs::read_to_string(&path).unwrap(), BASE);
 
         let _ = fs::remove_dir_all(directory);
