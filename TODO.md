@@ -118,7 +118,7 @@
 
 ### T1.4 增加端到端回归测试
 
-- [ ] 扩展 `apps/opcua-server/tests/write_queue.rs`：
+- [x] 扩展 `apps/opcua-server/tests/write_queue.rs`：
     - 同一 Server 断线重连补发。
     - Server 重启且 NamespaceIndex 改变后补发。
     - Server 重启且目标点位删除。
@@ -133,6 +133,10 @@
     cargo test --workspace
     ```
 - 完成标准：以上场景全部通过，并在测试中断言最终目标值，不能只断言队列长度或连接状态。
+- 实施记录（2026-12-21，已审核通过）：
+    - 场景覆盖：新增 `queued_write_is_replayed_after_same_server_reconnect`（同一 Server 断线后保持队列、重连补发并校验最终值 47.0）；将不同 Server 用例升级为真实双 endpoint 用例 `queued_write_for_other_endpoint_is_not_sent`（断言 `TargetChanged`、丢弃原因含新旧 endpoint、新 endpoint 点位保持 25.0）；新增 `write_timeout_is_unknown_and_not_replayed`（仅停顿 `WriteRequest` 的 TCP 代理触发真实写超时，断言 `Unknown`、队空且仅观察到 1 次 `WriteRequest`，目标值保持 25.0）；新增 `queue_capacity_exhaustion_and_expiration_preserve_target_value`（容量 1 时溢出条目被拒绝、队首写入生效为 51.0，过期条目以 `Expired` 丢弃且目标值保持 51.0）。命名空间重排 FIFO、目标删除、数据类型改变、权限不足继续由既有真实 Server 用例覆盖并断言最终值。
+    - 修改文件：`apps/opcua-server/tests/write_queue.rs`、`docs/成熟度与演进路线.md`、`TODO.md`。
+    - 验证：`cargo test -p opcua-server --test write_queue -- --nocapture` 11 passed（9.06s）；`cargo test -p opcua-server --test reconnect -- --nocapture` 22 passed（74.91s）；`cargo test --workspace` 786 passed / 0 failed / 7 ignored；`cargo fmt --all --check`、`cargo check --workspace`、`cargo clippy --workspace --all-targets -- -D warnings` 均通过。
 
 ---
 
