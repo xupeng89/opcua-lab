@@ -30,6 +30,7 @@ edition = "2024"
 # 内部 crate（路径集中在此，成员一律 foo.workspace = true）
 comm-config = { path = "crates/comm-config" }
 comm-core = { path = "crates/comm-core" }
+comm-dtsp-source = { path = "crates/comm-dtsp-source" }
 comm-modbus = { path = "crates/comm-modbus" }
 comm-opcua = { path = "crates/comm-opcua" }
 comm-points = { path = "crates/comm-points" }

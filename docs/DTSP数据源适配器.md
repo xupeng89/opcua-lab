@@ -1,6 +1,6 @@
-# DTSP 数据源适配器（T3.2）
+# DTSP 数据源适配器（T3.2 / T3.3）
 
-> 状态：**T3.2 已实现并审核通过**。映射契约与规则见 `docs/DTSP-点位映射契约.md`；端到端集成测试与真实 DTSP 手工验收属于 T3.3。
+> 状态：**T3.2 已实现并审核通过；T3.3 fake DTSP producer 集成测试已实现并审核通过**。映射契约与规则见 `docs/DTSP-点位映射契约.md`；真实 DTSP 环境手工验收尚未执行。
 
 ## 1. 边界与依赖
 
@@ -8,7 +8,7 @@
 
 - 适配器不直接操作 `UA_Server`，上行只通过 `CollectorHandle` → `PointUpdateSink` → 生命周期写入共享 `PointStore`；
 - 下行只消费 `comm_core::WriteBackQueue`（OPC UA Write / Methods 在 `PointStore::write_external` 成功后入队），通过 `DtspWriteHandler` 回调下发 DTSP；
-- 真实 DTSP 业务模型与 SDK 不在本仓库，适配层通过发布句柄与写回调 Trait 隔离：真实 DTSP 回调线程调用 `DtspHandle`，DTSP 写入接口实现 `DtspWriteHandler`。T3.3 将用 fake DTSP producer 验证端到端行为。
+- 真实 DTSP 业务模型与 SDK 不在本仓库，适配层通过发布句柄与写回调 Trait 隔离：真实 DTSP 回调线程调用 `DtspHandle`，DTSP 写入接口实现 `DtspWriteHandler`。T3.3 已用 fake DTSP producer 测试子进程与真实 OPC UA Client 验证端到端行为。
 
 ## 2. 代码结构
 
@@ -96,4 +96,15 @@ T3.2 单测（`crates/comm-dtsp-source/src/source.rs`，8 个）：
 
 `comm-core` 新增 2 个单测覆盖完整样本合并与 `discard_pending`；`comm-points` 新增 2 个单测覆盖 `dtsp` 配置校验与结构体字段展开。
 
-尚未完成（T3.3）：fake DTSP producer 的正常更新/Bad/源时间戳/断连恢复/写回测试，真实 OPC UA Client 端到端读值、订阅通知与 Write 触发 DTSP 回调，热更新旧映射不再写入新点位，以及真实 DTSP 环境手工验收记录。
+T3.3 端到端集成测试（`apps/opcua-server/tests/source.rs`，3 个新用例）：
+
+- `dtsp_fake_producer_updates_bad_quality_and_recovers`：真实 OPC UA Server + `DtspSource` + fake DTSP producer 子进程，验证正常更新、Read 返回的 Good/Bad 质量与精确 DTSP 源时间戳、真实 Subscription 通知（值/质量/源时间）、断开时保留最近有效值与源时间且质量降为 Bad、新合法样本恢复 Good 与新源时间。
+- `dtsp_client_write_triggers_dtsp_writeback_callback`：真实 OPC UA Client 写入 `read_write` 设定值点位，验证 `PointStore` 即时更新、独立写回线程触发 fake DTSP 回调并收到正确 `dtsp_id` 与值、DTSP 再次发布权威值后 Read 值与源时间戳更新。
+- `dtsp_hot_reload_drops_stale_writeback_and_stops_old_mapping`：用 gate 阻塞首次写回调制造确定性窗口，验证 `points.toml` 热重载改映射后旧代次待写回请求被丢弃（不写往新映射）、旧 DTSP ID 样本不再更新点位、新 DTSP ID 样本与新写入均路由到新映射。
+
+测试辅助进程 `dtsp_fake_server_process` 作为 `#[ignore]` 入口由测试按需启动，不会在普通 `cargo test` 中单独运行。执行结果：`cargo test -p opcua-server --test source -- --nocapture` 为 5 passed / 0 failed / 1 ignored（含原有 2 个 static/simulation 用例与新增 3 个 DTSP 用例）。
+
+真实 DTSP 环境手工验收（未执行）：
+
+- 当前仓库/执行环境没有真实 DTSP 进程与 SDK，无法执行真实后端联调；未伪造验收通过记录。
+- 接入真实 DTSP 时需替换契约占位 ID，接入真实回调线程调用 `DtspHandle::publish_with_time` / `publish_bad`，实现 `DtspWriteHandler` 对接真实写入接口，并记录：DTSP 版本与配置、正常/断线/恢复、源时间戳精度、写回受理与拒绝、热重载行为及结果。

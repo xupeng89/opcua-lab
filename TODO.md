@@ -277,9 +277,9 @@
 
 ### T3.3 建立 DTSP 适配器集成测试
 
-- [ ] 用 fake DTSP producer 测试正常更新、Bad 质量、源时间戳、断开恢复、写回。
-- [ ] 增加真实 OPC UA Client 端到端测试：读值、订阅通知、客户端 Write 触发 DTSP 回调。
-- [ ] 测试热更新时旧映射不再写入新点位。
+- [x] 用 fake DTSP producer 测试正常更新、Bad 质量、源时间戳、断开恢复、写回。
+- [x] 增加真实 OPC UA Client 端到端测试：读值、订阅通知、客户端 Write 触发 DTSP 回调。
+- [x] 测试热更新时旧映射不再写入新点位。
 - 执行：
     ```bash
     cargo test -p opcua-server --test source -- --nocapture
@@ -287,6 +287,14 @@
     cargo test --workspace
     ```
 - 完成标准：不依赖真实 DTSP 环境也能通过 fake producer 测试；真实 DTSP 环境另做手工验收记录。
+- 实施记录（2026-12-21，已审核通过）：
+    - 新增 `apps/opcua-server/tests/source.rs` 中 3 个真实进程端到端用例：测试进程以自身为宿主启动子进程（`dtsp_fake_server_process`，`#[ignore]` 入口）运行真实 OPC UA Server + `DtspSource` 适配器，fake DTSP producer 通过外部命令文件调用 `DtspHandle::publish_with_time` / `publish_bad`，写回调通过日志文件与可选 gate 观察/控制。
+    - `dtsp_fake_producer_updates_bad_quality_and_recovers`：覆盖正常更新、Read 返回的 Good/Bad 质量与精确 DTSP 源时间戳、真实 `SubscriptionSession` 通知（值/质量/源时间）、断开时保留最近有效值与源时间且质量降为 Bad、新合法样本恢复 Good 与新源时间。
+    - `dtsp_client_write_triggers_dtsp_writeback_callback`：真实 OPC UA Client `write_typed_value` 写可写设定值点位，断言 `PointStore` 即时更新、`WriteBackQueue` 经独立写回线程触发 `DtspWriteHandler::apply_write` 且收到 `line1.valve.opening` 与 73.5、DTSP 再次发布权威值 74.25 后 Read 值与源时间戳更新。
+    - `dtsp_hot_reload_drops_stale_writeback_and_stops_old_mapping`：用 gate 阻塞首次写回调并保留旧 generation 待写回请求，热重载把 `ValveOpening` 映射从 `line1.valve.old` 改为 `line1.valve.new` 后验证旧代次请求 77 被丢弃且不写往新映射、旧 DTSP ID 样本计入 `dropped_unknown` 且点位保持 77、新 DTSP ID 样本 42 更新点位、后续客户端写入 88 路由到新 DTSP ID。
+    - 辅助接线：根 `Cargo.toml` `[workspace.dependencies]` 增加 `comm-dtsp-source`，`apps/opcua-server/Cargo.toml` 的 `[dev-dependencies]` 引用；未修改生产 `opcua-server` 二进制或协议层代码。
+    - 文档：更新 `docs/DTSP数据源适配器.md`（T3.3 测试清单与真实 DTSP 手工验收未执行清单）、`docs/DTSP-点位映射契约.md`、`docs/README.md`、`docs/成熟度与演进路线.md`。
+    - 验证：`cargo test -p opcua-server --test source -- --nocapture` 5 passed / 0 failed / 1 ignored；DTSP 用例重复运行 5 轮稳定通过；`cargo test -p comm-core`、fmt/check/clippy/workspace 结果见审核报告。真实 DTSP 环境手工验收未执行（本环境无真实 DTSP 后端），未伪造通过记录。
 
 ---
 

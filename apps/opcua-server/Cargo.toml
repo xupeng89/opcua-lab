@@ -13,6 +13,7 @@ comm-points.workspace = true
 comm-simulation.workspace = true
 
 [dev-dependencies]
+comm-dtsp-source.workspace = true
 comm-tui.workspace = true
 open62541.workspace = true
 open62541-sys.workspace = true

@@ -1150,6 +1150,7 @@ dependencies = [
  "anyhow",
  "comm-config",
  "comm-core",
+ "comm-dtsp-source",
  "comm-modbus",
  "comm-opcua",
  "comm-points",

@@ -1,6 +1,6 @@
 # DTSP 点位映射契约（T3.1）
 
-> 状态：**T3.1 契约已审核；T3.2 适配器已实现并审核通过**。本文定义 DTSP 数据模型到 `PointValue` / `PointConfig` 的映射规则与代表性样例；适配器实现说明见 `docs/DTSP数据源适配器.md`，T3.3 集成测试待开始。
+> 状态：**T3.1 契约已审核；T3.2 适配器已实现并审核通过；T3.3 fake DTSP producer 集成测试已实现并审核通过**。本文定义 DTSP 数据模型到 `PointValue` / `PointConfig` 的映射规则与代表性样例；适配器实现与集成测试说明见 `docs/DTSP数据源适配器.md`。
 >
 > 事实来源：`crates/comm-core/src/point/model.rs`、`crates/comm-core/src/source.rs`、`crates/comm-core/src/write_back.rs`、`crates/comm-core/src/store/memory.rs`、`crates/comm-points/src/points.rs`、`crates/comm-points/src/validator.rs`、`crates/comm-opcua/src/data_source.rs`、`crates/comm-opcua/src/server/lifecycle.rs`、`docs/点位配置说明.md`、`docs/OPC-UA-工程架构与通信流程设计.md`。
 >
@@ -287,4 +287,4 @@ T3.1 发现的接口差距已由 T3.2 在 `crates/comm-core/src/source.rs` 补�
 - 新增 `crates/comm-dtsp-source`（只依赖 `comm-core`、`comm-points`），不修改 `comm-opcua` 协议实现；适配器实现 `PointValueSource`，通过 `CollectorHandle` / `PointUpdateSink` 供值，不直接操作 `UA_Server`。
 - 回调线程经 `DtspHandle::{publish, publish_with_time, publish_with_quality, publish_bad}` 发布完整样本；写回由 `DtspSource` 内部独立线程消费 `WriteBackQueue` 并调用 `DtspWriteHandler::apply_write`，慢回调不阻塞样本转发。
 - generation 变化时在映射写锁内丢弃旧代次合并样本、重建 `dtsp_id ↔ point_id` 映射并从 `PointStore` 重置最近有效值缓存；写回线程先丢弃旧代次队列，旧请求不发送到新映射。
-- 详细组件、状态语义、测试清单与后续 T3.3 验收见 `docs/DTSP数据源适配器.md`。
+- 详细组件、状态语义、测试清单与 T3.3 集成测试说明见 `docs/DTSP数据源适配器.md`。
