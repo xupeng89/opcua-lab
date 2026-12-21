@@ -234,7 +234,7 @@
 
 ### T3.1 定义 DTSP 点位映射契约
 
-- [ ] 先列出 DTSP 数据模型到 `PointValue` 的映射表：
+- [x] 先列出 DTSP 数据模型到 `PointValue` 的映射表：
     - DTSP 点位唯一 ID；
     - OPC UA 点位 ID/路径；
     - 数据类型；
@@ -243,9 +243,15 @@
     - 质量码映射；
     - 源时间戳来源；
     - 写入回调/命令下发入口。
-- [ ] 明确哪些值由 DTSP 仿真核心提供、哪些值允许 OPC UA Client 写回。
-- [ ] 明确单位、枚举、数组、结构体字段的映射规则。
+- [x] 明确哪些值由 DTSP 仿真核心提供、哪些值允许 OPC UA Client 写回。
+- [x] 明确单位、枚举、数组、结构体字段的映射规则。
 - 验收：提供一份可评审的映射表和至少 10 个代表性点位样例；没有映射规则前不开始批量接入。
+- 实施记录（2026-12-21，已审核通过）：
+    - 新增契约文档 `docs/DTSP-点位映射契约.md`：定义 DTSP 数据模型到 `PointValue`/`PointConfig` 的 8 项映射字段、15 个代表性点位映射表（覆盖 Boolean/Int32/Int64/Double/String/Enum/DoubleArray/Int32Array/`struct` 语法糖展开字段/自定义 `structure`）；明确 DTSP 仿真核心为唯一权威来源，`telemetry`/`status` 只读、`setpoint`/`command` 在 `read_write` 且 DTSP 提供写入口时允许 UA 写回（经 `WriteBackQueue` → `apply_write`），写回成功仅表示通信层受理，最终值以 DTSP 下一次权威发布为准。
+    - 明确单位（仅 `engineering_unit`/`engineering_unit_id` 元数据，v1 无隐式 scale/offset）、枚举（Int32 码、未知码为 `Bad`、不做 ordinal 假设）、一维数组（固定非空长度，不截断/补零）、`struct` 展开子点位与自定义 `structure` 整值字段规则；明确 Good/Uncertain/Bad 三态映射与源时间戳 `publish_with_time` → `PointUpdateSink` → `PointStore.timestamp` → UA `SourceTimestamp`，无样本时间才回退本地接收时间。
+    - 新增可执行校验样例 `docs/dtsp_points_sample.toml`（仅使用当前已有 `points.toml` 字段，15 个展开点位 + `SetValveOpening` Method）；`cargo run -q -p comm-points --example check_points -- docs/dtsp_points_sample.toml` 通过（Object 2 / Variable 15）。
+    - 记录 T3.2 前置差距：当前 `CollectorHandle` 仅缓存 `(PointValue, Option<SystemTime>)`、无法表达 `Bad`/`Uncertain`，T3.2 需在不破坏 `publish`/`publish_with_time` 签名的前提下扩展完整样本（质量+时间+值）原子合并；另注明 `[points.dtsp]` 映射配置与 DTSP 真实 ID/质量码/写回调/采样周期均待审核与 DTSP 侧确认，本任务未修改任何 Rust 代码。
+    - 修改文件：`TODO.md`、`docs/README.md`（文档索引）、新增 `docs/DTSP-点位映射契约.md`、新增 `docs/dtsp_points_sample.toml`。
 
 ### T3.2 实现适配器，不侵入 OPC UA 协议层
 

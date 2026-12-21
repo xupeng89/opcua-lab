@@ -1,0 +1,251 @@
+# T3.1 DTSP 点位映射契约样例（仅用于契约评审与现有配置校验，不是默认真实运行配置）。
+#
+# - 本文件只使用 `points.toml` 当前已有的字段，可直接被 `comm-points` 加载、展开与校验。
+# - DTSP 唯一 ID、采样周期、质量码与写回调入口见 `docs/DTSP-点位映射契约.md` 的映射表；
+#   真实 DTSP 数据模型不在本仓库，本文不伪造 DTSP 配置字段。
+# - 当前 `points.toml` 的 `sample_interval_ms` 只表示历史采样最小间隔，不表示数据源采样周期。
+
+[history]
+enabled = true
+capacity = 1024
+
+[[enums]]
+id = "ProcessMode"
+display_name = "过程运行模式"
+variants = [
+  { name = "Idle", value = 0, display_name = "空闲" },
+  { name = "Running", value = 1, display_name = "运行" },
+  { name = "Fault", value = 2, display_name = "故障" },
+]
+
+[[enums]]
+id = "ValveFault"
+display_name = "阀门故障码"
+variants = [
+  { name = "None", value = 0, display_name = "正常" },
+  { name = "Stuck", value = 1, display_name = "卡涩" },
+  { name = "Leak", value = 2, display_name = "内漏" },
+]
+
+[[struct_types]]
+id = "ValveDiagnosticsType"
+display_name = "阀门诊断数据结构"
+fields = [
+  { name = "Open", data_type = "boolean", description = "阀门开到位反馈" },
+  { name = "Position", data_type = "double", description = "阀位反馈" },
+  { name = "FaultCode", data_type = "enum", enum_type = "ValveFault", description = "故障码" },
+]
+
+[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "DTSP 工艺过程"
+description = "T3.1 DTSP 点位映射契约样例对象"
+
+[[points]]
+id = "ReactorTemperature"
+parent = "Process"
+browse_name = "ReactorTemperature"
+display_name = "反应器温度"
+description = "反应器出口温度（DTSP 仿真核心计算）"
+point_kind = "telemetry"
+engineering_unit = "°C"
+engineering_unit_id = 4408652
+data_type = "double"
+initial_value = 25.0
+access = "read_only"
+read_roles = ["operator", "viewer"]
+
+[[points]]
+id = "Pressure"
+parent = "Process"
+browse_name = "Pressure"
+display_name = "反应器压力"
+description = "反应器炉膛压力（DTSP 仿真核心计算）"
+point_kind = "telemetry"
+engineering_unit = "bar"
+data_type = "double"
+initial_value = 1.2
+access = "read_only"
+read_roles = ["operator", "viewer"]
+
+[[points]]
+id = "FlowRate"
+parent = "Process"
+browse_name = "FlowRate"
+display_name = "主氧流量"
+description = "主氧流量（DTSP 仿真核心计算）"
+point_kind = "telemetry"
+engineering_unit = "m³/h"
+data_type = "double"
+initial_value = 100.0
+access = "read_only"
+
+[[points]]
+id = "ValveOpening"
+parent = "Process"
+browse_name = "ValveOpening"
+display_name = "阀门开度设定"
+description = "阀门开度设定值，UA 写入经写回队列交给 DTSP 应用"
+point_kind = "setpoint"
+engineering_unit = "%"
+data_type = "double"
+initial_value = 50.0
+access = "read_write"
+write_roles = ["operator"]
+
+[points.limits]
+min = 0.0
+max = 100.0
+
+[[points]]
+id = "PumpRunning"
+parent = "Process"
+browse_name = "PumpRunning"
+display_name = "泵运行状态"
+description = "循环泵运行反馈（DTSP 仿真核心 authoritative 状态）"
+point_kind = "status"
+data_type = "boolean"
+initial_value = false
+access = "read_only"
+
+[[points]]
+id = "BatchCount"
+parent = "Process"
+browse_name = "BatchCount"
+display_name = "批次数量"
+description = "本班已完成批次计数（DTSP 仿真核心计算）"
+point_kind = "telemetry"
+engineering_unit = "批"
+data_type = "int32"
+initial_value = 0
+access = "read_only"
+
+[[points]]
+id = "TotalRuntime"
+parent = "Process"
+browse_name = "TotalRuntime"
+display_name = "累计运行秒数"
+description = "设备累计运行时间（Int64 标量样例）"
+point_kind = "telemetry"
+engineering_unit = "s"
+data_type = "int64"
+initial_value = 0
+access = "read_only"
+
+[[points]]
+id = "RecipeName"
+parent = "Process"
+browse_name = "RecipeName"
+display_name = "配方名称"
+description = "当前配方名称设定值；UA 写入为整串覆盖"
+point_kind = "setpoint"
+data_type = "string"
+initial_value = "DefaultRecipe"
+access = "read_write"
+write_roles = ["operator"]
+
+[[points]]
+id = "RunMode"
+parent = "Process"
+browse_name = "RunMode"
+display_name = "运行模式"
+description = "过程运行模式设定；线上按 Int32 枚举值编码"
+point_kind = "setpoint"
+data_type = "enum"
+enum_type = "ProcessMode"
+initial_value = "Running"
+access = "read_write"
+write_roles = ["operator"]
+
+[[points]]
+id = "TemperatureTrend"
+parent = "Process"
+browse_name = "TemperatureTrend"
+display_name = "温度趋势"
+description = "最近 4 个采样周期的温度（一维 Double[] 样例）"
+point_kind = "telemetry"
+engineering_unit = "°C"
+data_type = "double_array"
+initial_value = [25.0, 26.5, 28.0, 27.2]
+access = "read_only"
+
+[[points]]
+id = "BatchSetpoints"
+parent = "Process"
+browse_name = "BatchSetpoints"
+display_name = "批次设定值"
+description = "三组批次设定值（一维 Int32[] 样例，整组写入）"
+point_kind = "setpoint"
+data_type = "int32_array"
+initial_value = [10, 20, 30]
+access = "read_write"
+write_roles = ["operator"]
+
+# data_type = "struct" 是配置语法糖：加载时展开为 Object("Motor") +
+# Motor.Speed / Motor.Current / Motor.Running 三个独立子点位，不产生整体 PointValue。
+[[points]]
+id = "Motor"
+parent = "Process"
+browse_name = "Motor"
+display_name = "主传动电机"
+description = "结构体展开样例"
+data_type = "struct"
+access = "read_only"
+
+[[points.struct.fields]]
+id = "Speed"
+display_name = "转速"
+description = "电机转速设定值（展开为 Motor.Speed）"
+point_kind = "setpoint"
+engineering_unit = "rpm"
+data_type = "double"
+initial_value = 1500.0
+access = "read_write"
+
+[points.struct.fields.limits]
+min = 0.0
+max = 3000.0
+
+[[points.struct.fields]]
+id = "Current"
+display_name = "电流"
+description = "电机电流反馈（展开为 Motor.Current）"
+point_kind = "telemetry"
+engineering_unit = "A"
+data_type = "double"
+initial_value = 12.5
+access = "read_only"
+
+[[points.struct.fields]]
+id = "Running"
+display_name = "运行"
+description = "电机运行反馈（展开为 Motor.Running）"
+point_kind = "status"
+data_type = "boolean"
+initial_value = true
+access = "read_only"
+
+[[points]]
+id = "ValveDiagnostics"
+parent = "Process"
+browse_name = "ValveDiagnostics"
+display_name = "阀门诊断"
+description = "配置级 Structure DataType 整值样例（字段顺序按 ValveDiagnosticsType）"
+point_kind = "telemetry"
+data_type = "structure"
+struct_type = "ValveDiagnosticsType"
+initial_value = { Open = true, Position = 37.5, FaultCode = "None" }
+access = "read_only"
+
+# Methods 写入仍走“写点位 → WriteBackQueue → DTSP apply_write”，不另建命令通道。
+[[methods]]
+id = "SetValveOpening"
+display_name = "设置阀门开度"
+parent = "Process"
+role = "operator"
+description = "写入 ValveOpening 设定值，返回 PointStore 当前值"
+target = "ValveOpening"
+input_args = [{ name = "Opening", type = "double", description = "目标开度 0..100" }]
+output_args = [{ name = "Current", type = "double" }]
+idempotent = true
