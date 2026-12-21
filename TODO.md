@@ -43,6 +43,7 @@
         git switch -c feat/reliability-hardening
         ```
     - 验收：后续 P0 改动不直接堆在 `main` 上；每个任务独立提交，便于回滚和审查。
+    - 执行记录（2026-12-21，待审核确认后勾选）：`git switch main` 时已在 `main`；`git pull --ff-only` 输出 `Already up to date.`；`git switch -c feat/reliability-hardening` 创建并切换到新分支成功，HEAD 为 `b2321ce`（已包含 T0.1 提交）。
 
 ---
 
