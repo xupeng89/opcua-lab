@@ -84,14 +84,21 @@
 
 ### T1.2 重连后重新解析 Namespace 与 NodeId
 
-- [ ] 在连接恢复流程中重新读取 NamespaceArray，按 NamespaceUri 获取当前 NamespaceIndex。
-- [ ] 用稳定节点身份重新构造 NodeId；对配置路径目标，使用现有 `TranslateBrowsePathsToNodeIds` 主路径，必要时回退 Browse。
-- [ ] 对重新解析出的节点执行一次属性/权限校验，确认目标仍存在、数据类型兼容、当前用户可写。
-- [ ] 无法唯一解析、目标被删除、数据类型改变或权限不足时，将该条目标记为不可自动发送并显示原因。
+- [x] 在连接恢复流程中重新读取 NamespaceArray，按 NamespaceUri 获取当前 NamespaceIndex。
+- [x] 用稳定节点身份重新构造 NodeId；对配置路径目标，使用现有 `TranslateBrowsePathsToNodeIds` 主路径，必要时回退 Browse。
+- [x] 对重新解析出的节点执行一次属性/权限校验，确认目标仍存在、数据类型兼容、当前用户可写。
+- [x] 无法唯一解析、目标被删除、数据类型改变或权限不足时，将该条目标记为不可自动发送并显示原因。
 - 验收：
     - 测试 Server 重启后故意改变 Namespace 注册顺序，队列仍写入正确点位。
     - 删除目标点位或改变目标类型时，不会误写到其他节点。
     - 重连补发顺序保持 FIFO。
+- 实施记录（2026-12-21，已审核通过）：
+    - 命名空间重解析：`NamespaceScope` 新增 `index_of(uri)`；`flush_one` 接收每次建连/重连新建的 `NamespaceScope`，按 `WriteTarget.namespace_uri` 取当前索引并用稳定标识符重建 NodeId。
+    - 配置路径校验：新增 `resolve_replay_target`；带 `point_path` 的条目先用 `TranslateBrowsePathsToNodeIds` 解析唯一目标，失败时回退 Browse（`browse.rs` 新增内部 `translate_path` / `browse_path`），并要求路径结果与稳定 NodeId 一致；TUI 入队时去掉多命名空间展示键的 `alias#` 前缀，解析时仍兼容旧条目的前缀。
+    - 属性/权限校验：一次批量读取 `UserAccessLevel` / `DataType` / `ValueRank`，校验目标存在、当前用户可写、Variant 形态与 ValueRank/DataType 兼容（含自定义枚举与结构编码节点校验）。
+    - 安全丢弃：无法唯一解析、目标删除、类型/ValueRank 变化或权限不足时以 `TargetChanged` 出队并在 `reason` 中给出原因；解析超时或连接类错误保留队首等待重试，不丢失 FIFO 顺序。
+    - 修改文件：`crates/comm-opcua/src/client/namespace.rs`、`crates/comm-opcua/src/client/browse.rs`、`crates/comm-opcua/src/client/write_queue.rs`、`crates/comm-opcua/src/client/mod.rs`、`crates/comm-opcua/src/server/integration_test.rs`、`crates/comm-tui/src/runtime.rs`、`apps/opcua-server/tests/write_queue.rs`、`docs/成熟度与演进路线.md`、`TODO.md`。
+    - 验证：`cargo test -p opcua-server --test write_queue` 7 passed（新增命名空间顺序调换 + FIFO、目标删除、类型改变、权限不足用例）；`cargo test -p comm-opcua --lib translate_and_browse_path_resolve_same_target` 1 passed；`cargo test -p comm-opcua --lib client::write_queue` 10 passed；全量 fmt/check/clippy/workspace 测试结果见审核报告。
 
 ### T1.3 明确队列持久化与命令安全策略
 

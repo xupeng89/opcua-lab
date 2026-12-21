@@ -16,7 +16,11 @@ use anyhow::{Context, Result, bail, ensure};
 use open62541::{AsyncClient, ua};
 use serde_json::{Map, Value, json};
 
+use crate::client::attributes::{read_enum_values, read_struct_schema};
+use crate::client::browse::{PathResolution, browse_path, translate_path};
+use crate::client::namespace::NamespaceScope;
 use crate::client::write::{PreparedWrite, WriteFailureKind, classify_write_error, write_prepared};
+use crate::common::conversion::data_type_name;
 use crate::node_mapping::identifier_of;
 
 /// 默认队列容量：足够覆盖一次短暂断线的操作，又不至于在服务端长期不可用时无限堆积。
@@ -488,8 +492,268 @@ pub enum WriteQueueOutcome {
     },
 }
 
+/// 重连后按当前会话的 [`NamespaceScope`] 重新解析并校验写入目标。
+///
+/// 解析步骤：
+/// 1. 按 `target.namespace_uri` 从本次会话的 NamespaceArray 映射中取当前索引，
+///    用稳定标识符重建 NodeId；
+/// 2. 若条目保存了业务点位路径，优先用 `TranslateBrowsePathsToNodeIds` 解析，
+///    无法唯一命中时回退 Browse，并要求路径结果与稳定 NodeId 一致；
+/// 3. 一次批量读取 `UserAccessLevel` / `DataType` / `ValueRank`，确认节点仍存在、
+///    当前用户可写且待写入的 Variant 与当前类型兼容。
+pub async fn resolve_replay_target(
+    client: &AsyncClient,
+    scope: &NamespaceScope,
+    target: &WriteTarget,
+    value: &ua::DataValue,
+) -> Result<ua::NodeId> {
+    let namespace_index = scope
+        .index_of(&target.namespace_uri)
+        .with_context(|| format!("当前 NamespaceArray 中找不到 URI {}", target.namespace_uri))?;
+    let rebuilt = target.to_node_id(namespace_index)?;
+
+    if let Some(point_path) = target
+        .point_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+    {
+        let normalized = scope.strip_alias_prefix(point_path);
+        let path_node = resolve_point_path(client, namespace_index, normalized).await?;
+        ensure!(
+            path_node == rebuilt,
+            "点位路径 {normalized} 解析到 {path_node}，与稳定节点身份重建的 {rebuilt} 不一致"
+        );
+    }
+
+    let variant = value.value().context("队列写入条目缺少写入值")?;
+    validate_replay_target(client, &rebuilt, variant).await?;
+    Ok(rebuilt)
+}
+
+async fn resolve_point_path(
+    client: &AsyncClient,
+    namespace_index: u16,
+    path: &str,
+) -> Result<ua::NodeId> {
+    let segments = path.split('.').collect::<Vec<_>>();
+    ensure!(
+        !segments.is_empty() && segments.iter().all(|segment| !segment.is_empty()),
+        "点位路径格式无效: {path}"
+    );
+    match translate_path(client, namespace_index, &segments).await? {
+        PathResolution::Found(node_id) => Ok(node_id),
+        PathResolution::NotFound(translate_reason) => {
+            match browse_path(client, namespace_index, &segments).await? {
+                PathResolution::Found(node_id) => Ok(node_id),
+                PathResolution::NotFound(browse_reason) => anyhow::bail!(
+                    "点位路径 {path} 无法唯一解析（TranslateBrowsePaths: {translate_reason}; Browse: {browse_reason}）"
+                ),
+            }
+        }
+    }
+}
+
+/// 待写入 Variant 的形态（用于与当前 DataType/ValueRank 做兼容性校验）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreparedValueShape {
+    Boolean,
+    Int32,
+    UInt32,
+    Int64,
+    Double,
+    String,
+    ExtensionObject,
+    BooleanArray,
+    Int32Array,
+    DoubleArray,
+    StringArray,
+}
+
+impl PreparedValueShape {
+    fn of(variant: &ua::Variant) -> Result<Self> {
+        if variant.is_empty() {
+            bail!("队列写入值为空");
+        }
+        if variant.to_scalar::<ua::Boolean>().is_some() {
+            return Ok(Self::Boolean);
+        }
+        if variant.to_scalar::<ua::Int32>().is_some() {
+            return Ok(Self::Int32);
+        }
+        if variant.to_scalar::<ua::UInt32>().is_some() {
+            return Ok(Self::UInt32);
+        }
+        if variant.to_scalar::<ua::Int64>().is_some() {
+            return Ok(Self::Int64);
+        }
+        if variant.to_scalar::<ua::Double>().is_some() {
+            return Ok(Self::Double);
+        }
+        if variant.to_scalar::<ua::String>().is_some() {
+            return Ok(Self::String);
+        }
+        if variant.to_scalar::<ua::ExtensionObject>().is_some() {
+            return Ok(Self::ExtensionObject);
+        }
+        if variant.to_array::<ua::Boolean>().is_some() {
+            return Ok(Self::BooleanArray);
+        }
+        if variant.to_array::<ua::Int32>().is_some() {
+            return Ok(Self::Int32Array);
+        }
+        if variant.to_array::<ua::Double>().is_some() {
+            return Ok(Self::DoubleArray);
+        }
+        if variant.to_array::<ua::String>().is_some() {
+            return Ok(Self::StringArray);
+        }
+        bail!("队列写入值类型不受支持: {variant:?}")
+    }
+
+    fn is_array(self) -> bool {
+        matches!(
+            self,
+            Self::BooleanArray | Self::Int32Array | Self::DoubleArray | Self::StringArray
+        )
+    }
+
+    fn expected_type_name(self) -> Option<&'static str> {
+        match self {
+            Self::Boolean | Self::BooleanArray => Some("Boolean"),
+            Self::Int32 | Self::Int32Array => Some("Int32"),
+            Self::UInt32 => Some("UInt32"),
+            Self::Int64 => Some("Int64"),
+            Self::Double | Self::DoubleArray => Some("Double"),
+            Self::String | Self::StringArray => Some("String"),
+            Self::ExtensionObject => None,
+        }
+    }
+
+    async fn ensure_compatible(
+        self,
+        client: &AsyncClient,
+        data_type: &ua::NodeId,
+        variant: &ua::Variant,
+    ) -> Result<()> {
+        let Some(expected_name) = self.expected_type_name() else {
+            let schema = read_struct_schema(client, data_type)
+                .await?
+                .with_context(|| {
+                    format!("目标节点数据类型已变化：期望结构类型，当前 {data_type}")
+                })?;
+            let extension = variant
+                .to_scalar::<ua::ExtensionObject>()
+                .context("队列中的结构写入值缺失")?;
+            let (type_id, _) = extension
+                .encoded_content_bytestring()
+                .context("队列中的结构写入值缺少二进制编码内容")?;
+            ensure!(
+                schema.encoding_id.as_ref() == Some(type_id),
+                "目标节点结构类型编码已变化（写入编码 {type_id}，当前 {:?}）",
+                schema.encoding_id
+            );
+            return Ok(());
+        };
+
+        if data_type_name(data_type) == expected_name {
+            return Ok(());
+        }
+        // 自定义枚举在线上按 Int32 标量写入。
+        if self == Self::Int32
+            && data_type.namespace_index() != 0
+            && read_enum_values(client, data_type).await?.is_some()
+        {
+            return Ok(());
+        }
+        bail!(
+            "目标节点数据类型已变化（写入值类型 {expected_name}，当前 {data_type} / {}）",
+            data_type_name(data_type)
+        )
+    }
+}
+
+fn good_attribute<'a>(
+    value: &'a open62541::DataValue<ua::Variant>,
+    name: &str,
+) -> Result<&'a ua::Variant> {
+    if let Some(status) = value.status() {
+        ensure!(status.is_good(), "目标节点属性 {name} 读取失败: {status:?}");
+    }
+    value
+        .value()
+        .with_context(|| format!("目标节点属性 {name} 缺失"))
+}
+
+async fn validate_replay_target(
+    client: &AsyncClient,
+    node_id: &ua::NodeId,
+    variant: &ua::Variant,
+) -> Result<()> {
+    let shape = PreparedValueShape::of(variant)?;
+    let attributes = [
+        (node_id.clone(), ua::AttributeId::USERACCESSLEVEL),
+        (node_id.clone(), ua::AttributeId::DATATYPE),
+        (node_id.clone(), ua::AttributeId::VALUERANK),
+    ];
+    let mut values = client.read_many_attributes(&attributes).await?;
+    ensure!(
+        values.len() == attributes.len(),
+        "读取目标属性返回数量不一致（期望 {}，实际 {}）",
+        attributes.len(),
+        values.len()
+    );
+    let value_rank = values.pop().context("缺少 ValueRank 读取结果")?;
+    let data_type = values.pop().context("缺少 DataType 读取结果")?;
+    let user_access = values.pop().context("缺少 UserAccessLevel 读取结果")?;
+
+    let access = good_attribute(&user_access, "UserAccessLevel")?
+        .to_scalar::<ua::Byte>()
+        .context("目标节点 UserAccessLevel 属性类型错误")?
+        .value();
+    ensure!(access & 0x02 != 0, "目标节点当前用户没有写权限");
+    let data_type = good_attribute(&data_type, "DataType")?
+        .to_scalar::<ua::NodeId>()
+        .context("目标节点 DataType 属性类型错误")?
+        .clone();
+    let value_rank = good_attribute(&value_rank, "ValueRank")?
+        .to_scalar::<ua::Int32>()
+        .context("目标节点 ValueRank 属性类型错误")?
+        .value();
+    let expected_rank = if shape.is_array() { 1 } else { -1 };
+    ensure!(
+        value_rank == expected_rank,
+        "目标节点 ValueRank 已变化（写入值要求 {expected_rank}，当前 {value_rank}）"
+    );
+    shape.ensure_compatible(client, &data_type, variant).await
+}
+
+fn block_retryable(
+    queue: &mut WriteQueue,
+    mut item: QueuedWrite,
+    reason: String,
+) -> WriteQueueOutcome {
+    let label = item.label.clone();
+    if !item.mark_retryable() {
+        let state = item.state;
+        return WriteQueueOutcome::Dropped {
+            label,
+            state,
+            reason: format!("条目状态为 {state}，不可重试: {reason}"),
+        };
+    }
+    queue.push_front(item);
+    WriteQueueOutcome::Blocked {
+        label,
+        state: WriteQueueState::Retryable,
+        reason,
+    }
+}
+
 /// 尝试补发队首的一条写入。
 ///
+/// - 先按本次会话的 `scope` 重新解析并校验目标；解析/校验失败时标记为不可自动发送
+///   （`TargetChanged`）并返回 `Dropped`，若只是连接类错误或超时则保持队列顺序等待重试。
 /// - 成功：移除并返回 `Wrote`
 /// - 可重放错误：保留在队首并返回 `Blocked { state: Retryable, .. }`
 /// - 拒绝/结果未知/超时/过期/目标变化：移除并返回 `Dropped`，绝不重放结果未知的写
@@ -497,37 +761,47 @@ pub async fn flush_one(
     client: &AsyncClient,
     queue: &mut WriteQueue,
     server: &ServerIdentity,
+    scope: &NamespaceScope,
     timeout: Duration,
 ) -> Option<WriteQueueOutcome> {
-    let item = match queue.take_sendable(server, SystemTime::now()) {
+    let mut item = match queue.take_sendable(server, SystemTime::now()) {
         TakeOutcome::Empty => return None,
         TakeOutcome::Dropped(outcome) => return Some(outcome),
         TakeOutcome::Send(item) => *item,
     };
     let label = item.label.clone();
 
+    let resolved = match tokio::time::timeout(
+        timeout,
+        resolve_replay_target(client, scope, &item.target, &item.write.value),
+    )
+    .await
+    {
+        Ok(Ok(node_id)) => node_id,
+        Ok(Err(error)) => {
+            if classify_write_error(&error) == WriteFailureKind::Retryable {
+                let reason = format!("重连后目标解析遇到连接错误，未发送: {error:#}");
+                return Some(block_retryable(queue, item, reason));
+            }
+            return Some(WriteQueueOutcome::Dropped {
+                label,
+                state: WriteQueueState::TargetChanged,
+                reason: format!("目标不可自动补发: {error:#}"),
+            });
+        }
+        Err(_) => {
+            let reason = format!("重连后目标解析超时（{}ms），未发送", timeout.as_millis());
+            return Some(block_retryable(queue, item, reason));
+        }
+    };
+    item.write.node_id = resolved;
+
     match tokio::time::timeout(timeout, write_prepared(client, &item.write)).await {
         Ok(Ok(())) => Some(WriteQueueOutcome::Wrote { label }),
         Ok(Err(error)) => {
             let reason = format!("{error:#}");
             match classify_write_error(&error) {
-                WriteFailureKind::Retryable => {
-                    let mut item = item;
-                    if !item.mark_retryable() {
-                        let state = item.state;
-                        return Some(WriteQueueOutcome::Dropped {
-                            label,
-                            state,
-                            reason: format!("条目状态为 {state}，不可重试: {reason}"),
-                        });
-                    }
-                    queue.push_front(item);
-                    Some(WriteQueueOutcome::Blocked {
-                        label,
-                        state: WriteQueueState::Retryable,
-                        reason,
-                    })
-                }
+                WriteFailureKind::Retryable => Some(block_retryable(queue, item, reason)),
                 WriteFailureKind::Rejected => Some(WriteQueueOutcome::Dropped {
                     label,
                     state: WriteQueueState::Rejected,

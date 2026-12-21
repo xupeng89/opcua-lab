@@ -3089,3 +3089,40 @@ async fn structure_subscription_decodes_json_updates() {
     let _ = tokio::time::timeout(Duration::from_secs(5), client.disconnect()).await;
     server.shutdown();
 }
+
+/// T1.2：路径解析主路径与 Browse 回退在真实地址空间中返回同一个唯一节点。
+#[tokio::test]
+async fn translate_and_browse_path_resolve_same_target() {
+    let store = PointStore::new(64);
+    let points: PointsConfig = toml::from_str(POINTS_TOML).unwrap();
+    apply_points_store(&store, &points).unwrap();
+    let server = start_server(&store);
+    let client = wait_connectable(&server.endpoint()).await;
+    let ns = resolve_namespace(&client, NAMESPACE_URI).await.unwrap();
+
+    let translated =
+        crate::client::browse::translate_path(&client, ns, &["Process", "Temperature"])
+            .await
+            .expect("TranslateBrowsePaths 调用失败");
+    let browsed = crate::client::browse::browse_path(&client, ns, &["Process", "Temperature"])
+        .await
+        .expect("Browse 调用失败");
+    let crate::client::browse::PathResolution::Found(translated_id) = translated else {
+        panic!("TranslateBrowsePaths 应找到唯一目标: {translated:?}");
+    };
+    let crate::client::browse::PathResolution::Found(browsed_id) = browsed else {
+        panic!("Browse 应找到唯一目标: {browsed:?}");
+    };
+    assert_eq!(translated_id, browsed_id);
+
+    let missing = crate::client::browse::browse_path(&client, ns, &["Process", "Missing"])
+        .await
+        .expect("Browse 调用失败");
+    assert!(matches!(
+        missing,
+        crate::client::browse::PathResolution::NotFound(_)
+    ));
+
+    client.disconnect().await;
+    server.shutdown();
+}

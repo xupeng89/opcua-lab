@@ -227,12 +227,14 @@ async fn flush_queued_write(
     client: &AsyncClient,
     app: &mut App,
     server: &ServerIdentity,
+    scope: &NamespaceScope,
     timeout: Duration,
 ) {
     if app.write_queue.is_empty() {
         return;
     }
-    let Some(outcome) = flush_one(client, &mut app.write_queue, server, timeout).await else {
+    let Some(outcome) = flush_one(client, &mut app.write_queue, server, scope, timeout).await
+    else {
         return;
     };
     match outcome {
@@ -298,10 +300,11 @@ async fn commit_prepared_write(
                     ));
                     return;
                 };
+                let point_path = context.scope.strip_alias_prefix(request.point_path);
                 let target = match WriteTarget::from_node_id(
                     &prepared.node_id,
                     namespace_uri,
-                    Some(request.point_path.to_owned()),
+                    Some(point_path.to_owned()),
                 ) {
                     Ok(target) => target,
                     Err(target_error) => {
@@ -974,7 +977,7 @@ async fn session<U: SessionUi>(
                 }
             }
             _ = write_flush.tick() => {
-                flush_queued_write(client, app, server, settings.heartbeat_timeout).await;
+                flush_queued_write(client, app, server, &scope, settings.heartbeat_timeout).await;
             }
             _ = process_sample.tick() => {
                 app.sample_process();

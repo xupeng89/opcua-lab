@@ -1,8 +1,8 @@
 //! 地址空间浏览与点位发现。
 
 use anyhow::{Context, Result};
-use open62541::{AsyncClient, ua};
-use open62541_sys::UA_NS0ID_HASPROPERTY;
+use open62541::{AsyncClient, DataType as _, ua};
+use open62541_sys::{UA_NS0ID_HASPROPERTY, UA_NS0ID_HIERARCHICALREFERENCES};
 use std::collections::{HashMap, HashSet};
 
 use crate::client::attributes::{
@@ -243,4 +243,152 @@ pub async fn browse_tree_scoped(
     }
 
     Ok(roots)
+}
+
+/// 层级路径解析结果：唯一命中，或服务可达但路径不存在/不唯一。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PathResolution {
+    Found(ua::NodeId),
+    NotFound(String),
+}
+
+/// 通过 `TranslateBrowsePathsToNodeIds` 从 Objects 根按 `A.B.C` 路径解析唯一目标。
+///
+/// 服务调用本身失败（如断线）返回 `Err`；服务返回非 Good、无目标、多目标或远端目标
+/// 归一为 [`PathResolution::NotFound`]，由调用方决定是否回退 Browse。
+pub(crate) async fn translate_path(
+    client: &AsyncClient,
+    namespace_index: u16,
+    segments: &[&str],
+) -> Result<PathResolution> {
+    if segments.is_empty() || segments.iter().any(|segment| segment.is_empty()) {
+        return Ok(PathResolution::NotFound("路径为空或包含空段".into()));
+    }
+    if segments.len() > MAX_BROWSE_DEPTH {
+        return Ok(PathResolution::NotFound(format!(
+            "路径深度 {} 超过浏览上限 {MAX_BROWSE_DEPTH}",
+            segments.len()
+        )));
+    }
+
+    let elements = segments
+        .iter()
+        .map(|name| {
+            ua::RelativePathElement::init()
+                .with_reference_type_id(&ua::NodeId::ns0(UA_NS0ID_HIERARCHICALREFERENCES))
+                .with_include_subtypes(true)
+                .with_is_inverse(false)
+                .with_target_name(&ua::QualifiedName::new(namespace_index, name))
+        })
+        .collect::<Vec<_>>();
+    let relative_path = ua::RelativePath::init().with_elements(&elements);
+    let browse_path = ua::BrowsePath::init()
+        .with_starting_node(&ua::NodeId::numeric(0, 85))
+        .with_relative_path(&relative_path);
+
+    let mut results = client
+        .translate_browse_paths_to_node_ids(&[browse_path])
+        .await?;
+    let Some(result) = results.pop() else {
+        return Ok(PathResolution::NotFound(
+            "TranslateBrowsePaths 未返回结果".into(),
+        ));
+    };
+    if !result.status_code().is_good() {
+        return Ok(PathResolution::NotFound(format!(
+            "TranslateBrowsePaths 状态 {:?}",
+            result.status_code()
+        )));
+    }
+    let Some(targets) = result.targets() else {
+        return Ok(PathResolution::NotFound(
+            "TranslateBrowsePaths 未返回目标".into(),
+        ));
+    };
+    let mut iter = targets.iter();
+    let Some(target) = iter.next() else {
+        return Ok(PathResolution::NotFound(
+            "TranslateBrowsePaths 未返回目标".into(),
+        ));
+    };
+    if iter.next().is_some() {
+        return Ok(PathResolution::NotFound(
+            "TranslateBrowsePaths 返回多个目标，无法唯一解析".into(),
+        ));
+    }
+    let expanded = target.target_id();
+    if expanded.server_index() != 0 || !expanded.namespace_uri().is_null() {
+        return Ok(PathResolution::NotFound(
+            "TranslateBrowsePaths 返回远端或带 URI 的目标".into(),
+        ));
+    }
+    let node_id = expanded.node_id().clone();
+    if node_id.namespace_index() != namespace_index {
+        return Ok(PathResolution::NotFound(format!(
+            "TranslateBrowsePaths 目标命名空间索引 {} 与期望 {namespace_index} 不一致",
+            node_id.namespace_index()
+        )));
+    }
+    Ok(PathResolution::Found(node_id))
+}
+
+/// 回退 Browse：从 Objects 根逐层匹配 `A.B.C`，必须唯一命中。
+///
+/// 服务调用失败返回 `Err`；无匹配或多于一个匹配返回 [`PathResolution::NotFound`]。
+pub(crate) async fn browse_path(
+    client: &AsyncClient,
+    namespace_index: u16,
+    segments: &[&str],
+) -> Result<PathResolution> {
+    if segments.is_empty() || segments.iter().any(|segment| segment.is_empty()) {
+        return Ok(PathResolution::NotFound("路径为空或包含空段".into()));
+    }
+    if segments.len() > MAX_BROWSE_DEPTH {
+        return Ok(PathResolution::NotFound(format!(
+            "路径深度 {} 超过浏览上限 {MAX_BROWSE_DEPTH}",
+            segments.len()
+        )));
+    }
+
+    let mut current = vec![ua::NodeId::numeric(0, 85)];
+    for (depth, segment) in segments.iter().enumerate() {
+        let mut next = HashSet::new();
+        for parent in &current {
+            for reference in browse_all(client, parent).await? {
+                if reference.reference_type_id() == &ua::NodeId::ns0(UA_NS0ID_HASPROPERTY) {
+                    continue;
+                }
+                let expanded = reference.node_id();
+                if expanded.server_index() != 0 || !expanded.namespace_uri().is_null() {
+                    continue;
+                }
+                let child_id = expanded.node_id().clone();
+                if child_id.namespace_index() != namespace_index {
+                    continue;
+                }
+                if strip_namespace_prefix(&reference.browse_name().to_string()) != *segment {
+                    continue;
+                }
+                next.insert(child_id);
+            }
+        }
+        if next.is_empty() {
+            return Ok(PathResolution::NotFound(format!(
+                "Browse 在第 {} 段未找到 {segment}",
+                depth + 1
+            )));
+        }
+        current = next.into_iter().collect();
+    }
+
+    if current.len() != 1 {
+        return Ok(PathResolution::NotFound(format!(
+            "Browse 返回 {} 个匹配节点，无法唯一解析",
+            current.len()
+        )));
+    }
+    match current.pop() {
+        Some(node_id) => Ok(PathResolution::Found(node_id)),
+        None => Ok(PathResolution::NotFound("Browse 未找到匹配节点".into())),
+    }
 }

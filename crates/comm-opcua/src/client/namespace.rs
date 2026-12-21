@@ -101,6 +101,14 @@ impl NamespaceScope {
             .map(|binding| binding.uri.as_str())
     }
 
+    /// 按 NamespaceUri 查当前会话的 NamespaceIndex；URI 不在本 scope 中时返回 None。
+    pub fn index_of(&self, uri: &str) -> Option<u16> {
+        self.bindings
+            .iter()
+            .find(|binding| binding.uri == uri)
+            .map(|binding| binding.index)
+    }
+
     pub fn alias_of(&self, index: u16) -> Option<&str> {
         self.bindings
             .iter()
@@ -235,6 +243,19 @@ mod tests {
             single.strip_alias_prefix("lab#Temperature"),
             "lab#Temperature"
         );
+    }
+
+    #[test]
+    fn index_of_maps_uri_to_current_index() {
+        let scope = NamespaceScope::new(
+            &["urn:dtsp:opcua:lab".into(), "urn:dtsp:opcua:demo".into()],
+            &[3, 2],
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(scope.index_of("urn:dtsp:opcua:lab"), Some(3));
+        assert_eq!(scope.index_of("urn:dtsp:opcua:demo"), Some(2));
+        assert_eq!(scope.index_of("urn:missing"), None);
     }
 
     #[test]
