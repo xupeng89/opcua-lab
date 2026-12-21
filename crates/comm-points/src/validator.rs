@@ -708,6 +708,7 @@ pub fn validate_points(config: &PointsConfig) -> Result<()> {
 
     let mut ids = HashSet::new();
     let mut object_ids = HashSet::new();
+    let mut dtsp_ids = HashSet::new();
 
     // 配置级类型定义：与对象/点位/方法/视图/枚举共用节点 ID 空间。
     let object_type_ids: HashSet<&str> = config
@@ -1027,6 +1028,24 @@ pub fn validate_points(config: &PointsConfig) -> Result<()> {
         reject_nul_text(&point.id, "Point display_name", &point.display_name)?;
         if point.id.trim().is_empty() || point.browse_name.trim().is_empty() {
             bail!("Point ID 和 BrowseName 不能为空");
+        }
+
+        if let Some(dtsp) = &point.dtsp {
+            reject_nul_text(&point.id, "Point dtsp.id", &dtsp.id)?;
+            if dtsp.id.trim().is_empty() {
+                bail!("{}: dtsp.id 不能为空", point.id);
+            }
+            if !dtsp_ids.insert(dtsp.id.as_str()) {
+                bail!("{}: DTSP 点位 ID 重复: {}", point.id, dtsp.id);
+            }
+            if matches!(point.point_kind, PointKind::Telemetry | PointKind::Status)
+                && point.access == PointAccess::ReadWrite
+            {
+                bail!(
+                    "{}: dtsp 映射的 telemetry/status 点位必须为 read_only",
+                    point.id
+                );
+            }
         }
 
         // 描述/工程单位会写进地址空间，限制长度避免配置失控。
@@ -4434,6 +4453,100 @@ access = "read_only"
                 .iter()
                 .any(|warning| warning.contains("Outside") && warning.contains("urn:missing")),
             "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn dtsp_mapping_rejects_empty_duplicate_and_writable_telemetry() {
+        let base = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+[[points]]
+id = "A"
+parent = "Process"
+browse_name = "A"
+display_name = "A"
+data_type = "double"
+initial_value = 1.0
+access = "read_only"
+
+[points.dtsp]
+id = "{id}"
+"#;
+        validate_points(&parse(&base.replace("{id}", "line.a"))).expect("合法 DTSP 映射应通过");
+
+        let empty =
+            validate_points(&parse(&base.replace("{id}", "  "))).expect_err("空白 ID 应失败");
+        assert!(empty.to_string().contains("dtsp.id 不能为空"), "{empty}");
+
+        let duplicate = format!(
+            "{}\n{}",
+            base.replace("{id}", "line.a"),
+            r#"[[points]]
+id = "B"
+parent = "Process"
+browse_name = "B"
+display_name = "B"
+data_type = "double"
+initial_value = 2.0
+access = "read_only"
+
+[points.dtsp]
+id = "line.a"
+"#
+        );
+        let error = validate_points(&parse(&duplicate)).expect_err("重复 DTSP ID 应失败");
+        assert!(error.to_string().contains("DTSP 点位 ID 重复"), "{error}");
+
+        let writable_telemetry = base
+            .replace("access = \"read_only\"", "access = \"read_write\"")
+            .replace("{id}", "line.a");
+        let error = validate_points(&parse(&writable_telemetry))
+            .expect_err("dtsp 映射的 telemetry 不允许 read_write");
+        assert!(error.to_string().contains("必须为 read_only"), "{error}");
+    }
+
+    #[test]
+    fn dtsp_mapping_survives_struct_field_expansion() {
+        let points = parse(
+            r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+[[points]]
+id = "Motor"
+parent = "Process"
+browse_name = "Motor"
+display_name = "Motor"
+data_type = "struct"
+access = "read_only"
+
+[[points.struct.fields]]
+id = "Speed"
+display_name = "Speed"
+point_kind = "setpoint"
+data_type = "double"
+initial_value = 1.0
+access = "read_write"
+
+[points.struct.fields.dtsp]
+id = "line.motor.speed"
+"#,
+        )
+        .expand_structs()
+        .expect("结构体展开应成功");
+        validate_points(&points).expect("展开后的 DTSP 字段映射应通过");
+        let speed = points
+            .points
+            .iter()
+            .find(|point| point.id == "Motor.Speed")
+            .expect("应展开出 Motor.Speed");
+        assert_eq!(
+            speed.dtsp.as_ref().map(|mapping| mapping.id.as_str()),
+            Some("line.motor.speed")
         );
     }
 

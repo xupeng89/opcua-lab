@@ -1,8 +1,9 @@
-# T3.1 DTSP 点位映射契约样例（仅用于契约评审与现有配置校验，不是默认真实运行配置）。
+# T3.1/T3.2 DTSP 点位映射契约样例（用于契约评审与配置校验，不是默认真实运行配置）。
 #
-# - 本文件只使用 `points.toml` 当前已有的字段，可直接被 `comm-points` 加载、展开与校验。
-# - DTSP 唯一 ID、采样周期、质量码与写回调入口见 `docs/DTSP-点位映射契约.md` 的映射表；
-#   真实 DTSP 数据模型不在本仓库，本文不伪造 DTSP 配置字段。
+# - 本文件使用当前 `points.toml` 字段（含 `[points.dtsp]` / `[points.struct.fields.dtsp]`），
+#   可直接被 `comm-points` 加载、结构展开与校验。
+# - 其中的 DTSP 唯一 ID 是契约占位命名，与 `docs/DTSP-点位映射契约.md` 的映射表一一对应；
+#   真实 DTSP 数据模型不在本仓库，接入前需由 DTSP 侧确认并替换。
 # - 当前 `points.toml` 的 `sample_interval_ms` 只表示历史采样最小间隔，不表示数据源采样周期。
 
 [history]
@@ -56,6 +57,9 @@ initial_value = 25.0
 access = "read_only"
 read_roles = ["operator", "viewer"]
 
+[points.dtsp]
+id = "line1.reactor.temperature"
+
 [[points]]
 id = "Pressure"
 parent = "Process"
@@ -69,6 +73,9 @@ initial_value = 1.2
 access = "read_only"
 read_roles = ["operator", "viewer"]
 
+[points.dtsp]
+id = "line1.reactor.pressure"
+
 [[points]]
 id = "FlowRate"
 parent = "Process"
@@ -80,6 +87,9 @@ engineering_unit = "m³/h"
 data_type = "double"
 initial_value = 100.0
 access = "read_only"
+
+[points.dtsp]
+id = "line1.reactor.flow_rate"
 
 [[points]]
 id = "ValveOpening"
@@ -98,6 +108,9 @@ write_roles = ["operator"]
 min = 0.0
 max = 100.0
 
+[points.dtsp]
+id = "line1.valve.opening"
+
 [[points]]
 id = "PumpRunning"
 parent = "Process"
@@ -108,6 +121,9 @@ point_kind = "status"
 data_type = "boolean"
 initial_value = false
 access = "read_only"
+
+[points.dtsp]
+id = "line1.pump.running"
 
 [[points]]
 id = "BatchCount"
@@ -121,6 +137,9 @@ data_type = "int32"
 initial_value = 0
 access = "read_only"
 
+[points.dtsp]
+id = "line1.batch.count"
+
 [[points]]
 id = "TotalRuntime"
 parent = "Process"
@@ -133,6 +152,9 @@ data_type = "int64"
 initial_value = 0
 access = "read_only"
 
+[points.dtsp]
+id = "line1.system.runtime_seconds"
+
 [[points]]
 id = "RecipeName"
 parent = "Process"
@@ -144,6 +166,9 @@ data_type = "string"
 initial_value = "DefaultRecipe"
 access = "read_write"
 write_roles = ["operator"]
+
+[points.dtsp]
+id = "line1.recipe.name"
 
 [[points]]
 id = "RunMode"
@@ -158,6 +183,9 @@ initial_value = "Running"
 access = "read_write"
 write_roles = ["operator"]
 
+[points.dtsp]
+id = "line1.mode"
+
 [[points]]
 id = "TemperatureTrend"
 parent = "Process"
@@ -169,6 +197,9 @@ engineering_unit = "°C"
 data_type = "double_array"
 initial_value = [25.0, 26.5, 28.0, 27.2]
 access = "read_only"
+
+[points.dtsp]
+id = "line1.reactor.temperature_trend"
 
 [[points]]
 id = "BatchSetpoints"
@@ -184,6 +215,10 @@ write_roles = ["operator"]
 
 # data_type = "struct" 是配置语法糖：加载时展开为 Object("Motor") +
 # Motor.Speed / Motor.Current / Motor.Running 三个独立子点位，不产生整体 PointValue。
+
+[points.dtsp]
+id = "line1.batch.setpoints"
+
 [[points]]
 id = "Motor"
 parent = "Process"
@@ -207,6 +242,9 @@ access = "read_write"
 min = 0.0
 max = 3000.0
 
+[points.struct.fields.dtsp]
+id = "line1.motor.speed"
+
 [[points.struct.fields]]
 id = "Current"
 display_name = "电流"
@@ -217,6 +255,9 @@ data_type = "double"
 initial_value = 12.5
 access = "read_only"
 
+[points.struct.fields.dtsp]
+id = "line1.motor.current"
+
 [[points.struct.fields]]
 id = "Running"
 display_name = "运行"
@@ -225,6 +266,9 @@ point_kind = "status"
 data_type = "boolean"
 initial_value = true
 access = "read_only"
+
+[points.struct.fields.dtsp]
+id = "line1.motor.running"
 
 [[points]]
 id = "ValveDiagnostics"
@@ -239,6 +283,10 @@ initial_value = { Open = true, Position = 37.5, FaultCode = "None" }
 access = "read_only"
 
 # Methods 写入仍走“写点位 → WriteBackQueue → DTSP apply_write”，不另建命令通道。
+
+[points.dtsp]
+id = "line1.valve.diagnostics"
+
 [[methods]]
 id = "SetValveOpening"
 display_name = "设置阀门开度"

@@ -162,10 +162,10 @@ pub trait PointValueSource: Send {
     fn run(&mut self, context: &SourceRuntimeContext, sink: &mut PointUpdateSink);
 }
 
-/// 采集侧共享的合并缓存：同一点位只保留最新值（及其可选采集时间）。
+/// 采集侧共享的合并缓存：同一点位只保留最新完整样本（值、质量、可选采集时间）。
 #[derive(Default)]
 struct Shared {
-    latest: Mutex<HashMap<String, (PointValue, Option<SystemTime>)>>,
+    latest: Mutex<HashMap<String, PointValueUpdate>>,
     stats: CollectorStats,
 }
 
@@ -197,7 +197,7 @@ pub struct CollectorHandle {
 impl CollectorHandle {
     /// 发布一个点位的最新值；不阻塞采集线程（仅短暂持锁写缓存）。
     pub fn publish(&self, point_id: impl Into<String>, value: PointValue) {
-        self.publish_inner(point_id.into(), value, None);
+        self.publish_inner(point_id.into(), value, PointQuality::Good, None);
     }
 
     /// 发布带采集侧时间戳的最新值；转发后作为 SourceTimestamp。
@@ -207,16 +207,47 @@ impl CollectorHandle {
         value: PointValue,
         source_time: SystemTime,
     ) {
-        self.publish_inner(point_id.into(), value, Some(source_time));
+        self.publish_inner(
+            point_id.into(),
+            value,
+            PointQuality::Good,
+            Some(source_time),
+        );
     }
 
-    fn publish_inner(&self, point_id: String, value: PointValue, source_time: Option<SystemTime>) {
+    /// 发布带质量码与可选采集时间戳的完整样本。
+    ///
+    /// 同一点位只保留最后一次调用的完整 `(value, quality, source_time)`，避免
+    /// 高频合并时把旧时间戳或旧质量拼到新值上。
+    pub fn publish_sample(
+        &self,
+        point_id: impl Into<String>,
+        value: PointValue,
+        quality: PointQuality,
+        source_time: Option<SystemTime>,
+    ) {
+        self.publish_inner(point_id.into(), value, quality, source_time);
+    }
+
+    fn publish_inner(
+        &self,
+        point_id: String,
+        value: PointValue,
+        quality: PointQuality,
+        source_time: Option<SystemTime>,
+    ) {
+        let update = PointValueUpdate {
+            point_id: point_id.clone(),
+            value,
+            quality,
+            source_time,
+        };
         let mut latest = self
             .shared
             .latest
             .lock()
             .unwrap_or_else(|err| err.into_inner());
-        if latest.insert(point_id, (value, source_time)).is_some() {
+        if latest.insert(point_id, update).is_some() {
             self.shared.stats.coalesced.fetch_add(1, Ordering::Relaxed);
         }
         self.shared.stats.published.fetch_add(1, Ordering::Relaxed);
@@ -261,14 +292,31 @@ impl CollectorSource {
         self
     }
 
-    /// 取走当前合并缓存（整表换出，锁内不做 IO）。
-    fn drain(&self) -> HashMap<String, (PointValue, Option<SystemTime>)> {
+    /// 取走当前合并缓存中的完整样本（整表换出，锁内不做 IO）。
+    ///
+    /// 普通采集直接用 [`PointValueSource::run`] 即可；需要按配置代次过滤/转换
+    /// `point_id` 的适配器（如 DTSP 数据源）可自行持有 `CollectorSource` 并调用本方法。
+    pub fn drain_pending(&self) -> Vec<PointValueUpdate> {
         let mut latest = self
             .shared
             .latest
             .lock()
             .unwrap_or_else(|err| err.into_inner());
-        std::mem::take(&mut *latest)
+        std::mem::take(&mut *latest).into_values().collect()
+    }
+
+    /// 丢弃尚未转发的合并样本，返回丢弃的点位数。
+    ///
+    /// 用于点位配置 generation 变化时清空旧代次样本，防止旧值落到新映射/新类型点位。
+    pub fn discard_pending(&self) -> usize {
+        let mut latest = self
+            .shared
+            .latest
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let count = latest.len();
+        latest.clear();
+        count
     }
 }
 
@@ -280,11 +328,7 @@ impl PointValueSource for CollectorSource {
     fn run(&mut self, context: &SourceRuntimeContext, sink: &mut PointUpdateSink) {
         while !context.is_shutdown() {
             thread::sleep(self.forward_interval);
-            for (point_id, (value, source_time)) in self.drain() {
-                let mut update = PointValueUpdate::new(point_id, value);
-                if let Some(source_time) = source_time {
-                    update = update.with_source_time(source_time);
-                }
+            for update in self.drain_pending() {
                 if !sink.send(update) {
                     return;
                 }
@@ -423,6 +467,66 @@ mod tests {
         let mut sink = PointUpdateSink::new(|_| false);
         // sink 返回 false：run 应立即返回，而不是等 shutdown。
         source.run(&ctx, &mut sink);
+    }
+
+    #[test]
+    fn publish_sample_coalesces_value_quality_and_source_time_as_one_sample() {
+        let (source, handle) = CollectorSource::new("Plc");
+        let mut source = source.with_forward_interval(Duration::from_millis(5));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let ctx = context(Arc::clone(&shutdown));
+        let earlier = SystemTime::now() - Duration::from_secs(10);
+        let latest = SystemTime::now() - Duration::from_secs(1);
+
+        // 高频发布不同质量/时间：最后保留的必须是最后一份完整样本，不能串值或串时间。
+        handle.publish_sample(
+            "Pressure",
+            PointValue::Double(1.0),
+            PointQuality::Good,
+            Some(earlier),
+        );
+        handle.publish_sample(
+            "Pressure",
+            PointValue::Double(2.0),
+            PointQuality::Uncertain,
+            Some(earlier),
+        );
+        handle.publish_sample(
+            "Pressure",
+            PointValue::Double(2.0),
+            PointQuality::Bad,
+            Some(latest),
+        );
+        assert_eq!(handle.stats().published(), 3);
+        assert_eq!(handle.stats().coalesced(), 2);
+
+        let received = Arc::new(Mutex::new(Vec::<PointValueUpdate>::new()));
+        let sink_received = Arc::clone(&received);
+        let mut sink = PointUpdateSink::new(move |update| {
+            sink_received.lock().unwrap().push(update);
+            true
+        });
+        let worker = thread::spawn(move || source.run(&ctx, &mut sink));
+        thread::sleep(Duration::from_millis(40));
+        shutdown.store(true, Ordering::Relaxed);
+        worker.join().expect("采集数据源线程异常");
+
+        let updates = received.lock().unwrap();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].point_id, "Pressure");
+        assert_eq!(updates[0].value, PointValue::Double(2.0));
+        assert_eq!(updates[0].quality, PointQuality::Bad);
+        assert_eq!(updates[0].source_time, Some(latest));
+    }
+
+    #[test]
+    fn discard_pending_drops_unforwarded_samples() {
+        let (source, handle) = CollectorSource::new("Plc");
+        handle.publish("Temperature", PointValue::Double(25.0));
+        handle.publish("Pressure", PointValue::Double(1.2));
+        assert_eq!(source.discard_pending(), 2);
+        assert!(source.drain_pending().is_empty());
+        assert_eq!(handle.stats().published(), 2);
     }
 
     #[test]

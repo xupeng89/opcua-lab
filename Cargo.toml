@@ -5,6 +5,7 @@ members = [
     "crates/comm-points",
     "crates/comm-core",
     "crates/comm-simulation",
+    "crates/comm-dtsp-source",
     "crates/comm-opcua",
     "crates/comm-mqtt",
     "crates/comm-modbus",

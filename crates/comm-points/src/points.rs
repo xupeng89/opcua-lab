@@ -454,6 +454,7 @@ impl PointsConfig {
                     simulation: None,
                     limits: field.limits,
                     struct_fields: None,
+                    dtsp: field.dtsp.clone(),
                 });
             }
         }
@@ -702,6 +703,19 @@ pub struct PointConfig {
     /// Modbus 侧地址映射；缺省表示该点位不参与 Modbus 采集。
     #[serde(default)]
     pub modbus: Option<ModbusAddressConfig>,
+    /// DTSP 数据源映射；缺省表示该点位不由 DTSP 适配器供值。
+    #[serde(default)]
+    pub dtsp: Option<DtspPointConfig>,
+}
+
+/// DTSP 数据源侧点位映射。
+///
+/// `id` 是 DTSP 数据模型里的稳定唯一标识，适配器只把它当作不透明字符串精确匹配，
+/// 不解析内部格式；同一份配置内不得重复。
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DtspPointConfig {
+    pub id: String,
 }
 
 /// 点位在 Modbus 侧的地址映射。
@@ -831,6 +845,9 @@ pub struct StructFieldConfig {
     pub access: PointAccess,
     #[serde(default)]
     pub limits: Option<LimitsConfig>,
+    /// DTSP 数据源映射；`data_type = "struct"` 的字段展开后成为独立子点位映射。
+    #[serde(default)]
+    pub dtsp: Option<DtspPointConfig>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]

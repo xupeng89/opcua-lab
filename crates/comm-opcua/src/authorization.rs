@@ -903,6 +903,7 @@ mod tests {
             limits: None,
             struct_fields: None,
             modbus: None,
+            dtsp: None,
         }
     }
 

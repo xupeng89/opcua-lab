@@ -1,6 +1,6 @@
 # DTSP 点位映射契约（T3.1）
 
-> 状态：**T3.1 契约草案，待审核**。本文只定义 DTSP 数据模型到 `PointValue` / `PointConfig` 的映射规则与代表性样例，不包含适配器实现（T3.2）和集成测试（T3.3）。
+> 状态：**T3.1 契约已审核；T3.2 适配器已实现并审核通过**。本文定义 DTSP 数据模型到 `PointValue` / `PointConfig` 的映射规则与代表性样例；适配器实现说明见 `docs/DTSP数据源适配器.md`，T3.3 集成测试待开始。
 >
 > 事实来源：`crates/comm-core/src/point/model.rs`、`crates/comm-core/src/source.rs`、`crates/comm-core/src/write_back.rs`、`crates/comm-core/src/store/memory.rs`、`crates/comm-points/src/points.rs`、`crates/comm-points/src/validator.rs`、`crates/comm-opcua/src/data_source.rs`、`crates/comm-opcua/src/server/lifecycle.rs`、`docs/点位配置说明.md`、`docs/OPC-UA-工程架构与通信流程设计.md`。
 >
@@ -70,9 +70,9 @@ OPC UA Client Write 或 Method Call
 | 源时间戳来源 | 本样本在 DTSP 仿真核心被计算/采样出的时刻 | 有 DTSP 样本时间时走 `publish_with_time`，成为 `PointValueUpdate.source_time` → `PointStore.timestamp` → UA `SourceTimestamp`；无样本时间时才回退本地接收时间（见第 5 节） |
 | 写入回调 / 命令下发入口 | 只读点位写“无”；可写点位写 DTSP 写回调语义，如 `apply_write(setpoint, double)` | T3.2 v1 统一经现有 `WriteBackQueue` 投递；不新建持久化命令队列；`[[methods]]` 短动作写点位后走同一队列；执行结果靠下一次 DTSP 权威发布/状态点位回传 |
 
-### 2.1 映射声明方式（T3.2 待实现，T3.1 不改配置模型）
+### 2.1 映射声明方式（T3.2 已实现）
 
-为了不让 OPC UA 点位 ID 与 DTSP 唯一 ID 强绑定，T3.2 建议在 `points.toml` 为点位增加可选映射块：
+为了不让 OPC UA 点位 ID 与 DTSP 唯一 ID 强绑定，`points.toml` 为点位提供可选映射块：
 
 ```toml
 [points.dtsp]
@@ -82,9 +82,9 @@ id = "line1.reactor.temperature"   # 必填；在该配置内唯一
 规则：
 
 - 未配置 `[points.dtsp]` 的点位不由 DTSP 适配器供值（仍可作为静态初始值/本地其他数据源点位，但启动 `--source dtsp` 时不得被两个来源同时更新）。
-- 配置了 `[points.dtsp]` 的点位必须通过校验：`id` 非空、去除首尾空白后非空、不得含 NUL、全表唯一；`point_kind = telemetry/status` 必须 `access = read_only`；`point_kind = setpoint/command` 若 `access = read_write`，适配器初始化必须确认 DTSP 写入口存在，否则拒绝启动并报告缺失点位，不能静默接收写请求后丢弃。
-- `data_type = "struct"` 语法糖字段在配置读取/展开后是独立子点位，每个字段需独立映射（T3.2 需支持 `[points.struct.fields.dtsp]` 或等效字段级映射）；`data_type = "structure"` 自定义 Structure DataType 是一个整值点位，只需一个 `dtsp.id`，其内部字段按 `struct_types.fields` 名称对应。
-- T3.1 样例文件 `docs/dtsp_points_sample.toml` 仅使用现有字段，保证能由当前 `load_points` + `validate_points` 校验；上表 `[points.dtsp]` 是 T3.2 契约扩展，尚未写入样例，避免伪造已实现配置。
+- 配置了 `[points.dtsp]` 的点位必须通过校验：`id` 非空、去除首尾空白后非空、不得含 NUL、全表唯一；`point_kind = telemetry/status` 必须 `access = read_only`。`point_kind = setpoint/command` 的 `access = read_write` 点位由 DTSP 写回调处理；若回调拒绝/失败，适配器按第 7.2 节发布 `Bad`，不能静默吞掉。
+- `data_type = "struct"` 语法糖字段在配置读取/展开后是独立子点位，每个字段可独立映射 `[points.struct.fields.dtsp]`；`data_type = "structure"` 自定义 Structure DataType 是一个整值点位，只需一个 `dtsp.id`，其内部字段按 `struct_types.fields` 名称对应。
+- 样例文件 `docs/dtsp_points_sample.toml` 已为 15 个展开点位的 `[points.dtsp]` / `[points.struct.fields.dtsp]` 填写第 3 节的契约占位 ID，并通过 `check_points`（Object 2 / Variable 15）校验；真实 DTSP ID 待 DTSP 侧确认后替换。
 
 ## 3. 代表性点位映射表（15 个）
 
@@ -214,19 +214,13 @@ id = "line1.reactor.temperature"   # 必填；在该配置内唯一
 - **映射解码失败**：失败样本自身的 DTSP 时间不可信/不完整，不写入 `PointStore`；按上一条使用最近有效样本时间或失败检测时间。
 - **Uncertain 携带新样本**：使用该样本的 DTSP 时间；若只是状态降级无新样本，使用最近有效样本时间并在日志说明。
 
-### 5.4 现有接口差距（T3.2 必须解决的前置）
+### 5.4 完整样本合并接口（T3.2 已补齐）
 
-当前 `crates/comm-core/src/source.rs` 的 `CollectorHandle` 只有：
+T3.1 发现的接口差距已由 T3.2 在 `crates/comm-core/src/source.rs` 补齐：
 
-- `publish(point_id, value)`（质量固定 `Good`，`source_time=None`）
-- `publish_with_time(point_id, value, source_time)`（质量固定 `Good`）
-- 内部缓存 `HashMap<String, (PointValue, Option<SystemTime>)>`
-
-**它目前无法通过 `CollectorHandle` 表达 `PointQuality::Bad`/`Uncertain`**，而 T3.2 要求采集失败时经 `CollectorSource` 发布 `Bad`。因此 T3.1 契约明确 T3.2 的最小扩展要求（本轮不修改代码）：
-
-- 为 `CollectorHandle` 增加带质量且可带时间戳的发布入口（如 `publish_with_quality` / `publish_sample`），内部缓存改为 `(PointValue, PointQuality, Option<SystemTime>)`，同一份完整样本被合并；保留现有 `publish` / `publish_with_time` 签名与默认 `Good` 行为，避免破坏已有测试与调用方。
-- `CollectorSource::run` 从缓存构造 `PointValueUpdate` 时必须同时带 `quality`、`value`、`source_time`，不得只转发 Good。
-- 该扩展属于 T3.2 实现范围，需新增/更新 `comm-core` 单测覆盖高频合并保留最新质量与时间、`Bad` 转发、`source_time` 不串样本。
+- 新增 `CollectorHandle::publish_sample(point_id, value, quality, source_time: Option<SystemTime>)`，内部缓存改为 `HashMap<String, PointValueUpdate>`，同一点位只保留最后一份完整 `(value, quality, source_time)`；原有 `publish` / `publish_with_time` 签名保留并等价于 `Good` 质量的包装。
+- `CollectorSource` 新增 `drain_pending() -> Vec<PointValueUpdate>` 与 `discard_pending() -> usize`；`PointValueSource::run` 直接转发完整 `PointValueUpdate`，DTSP 等需要按 generation 过滤的适配器可自行取走/丢弃合并缓存。
+- `comm-core` 单测覆盖“高频合并保留最新质量与时间、`Bad` 转发、`source_time` 不串样本”与“discard 丢弃未转发样本”。
 
 ## 6. 哪些值由 DTSP 提供、哪些允许 OPC UA Client 写回
 
@@ -281,17 +275,16 @@ id = "line1.reactor.temperature"   # 必填；在该配置内唯一
   ```bash
   cargo run -p comm-points --example check_points -- docs/dtsp_points_sample.toml
   ```
-- 契约评审重点：
+- 待 DTSP 侧确认事项：
   1. DTSP 唯一 ID 命名与真实 DTSP 模型是否一致（本文 ID 为占位示例）；
-  2. DTSP 侧质量码/错误分类是否能归并为 Good/Uncertain/Bad 三态，以及失败事件是否可感知；
-  3. DTSP 写入回调签名、同步/异步受理语义与拒绝回执方式；
+  2. DTSP 侧质量码/错误分类是否能归并为 Good/Uncertain/Bad 三态，以及失败事件是否可感知（适配器入口为 `DtspHandle::publish_bad`）；
+  3. DTSP 写入回调签名、同步/异步受理语义与拒绝回执方式（适配器边界为 `DtspWriteHandler::apply_write`）；
   4. 真实 DTSP 样本时间戳是否可用（决定走 `publish_with_time` 还是回退本地接收时间）；
-  5. T3.2 是否按 2.1 增加 `[points.dtsp]` 映射配置，以及 5.4 对 `CollectorHandle` 的质量扩展；
-  6. 采样周期以 DTSP 为准的边界是否认可（不复用 `sample_interval_ms` 历史采样字段）。
+  5. 采样周期以 DTSP 为准的边界是否认可（不复用 `sample_interval_ms` 历史采样字段）。
 
-## 9. T3.2 实施前置约束（本轮不实现）
+## 9. T3.2 实现落点与约束（已实现，已审核）
 
-- 不修改 `comm-opcua` 协议实现；适配器只实现 `PointValueSource`，通过 `CollectorHandle` / `PointUpdateSink` 供值，不直接操作 `UA_Server`。
-- 先完成 5.4 的完整样本合并能力（质量+时间+值），再接入 `Bad` 发布；不得用绕过 `CollectorSource` 的方式悄悄另建线程模型，除非设计评审明确同意。
-- 写回只消费 `WriteBackQueue`（或按 7.1 设计评审后的明确扩展），不在采集回调里同步等待长计算、不阻塞 OPC UA 网络回调。
-- 所有映射失败、未知点位、旧代次样本、写回拒绝必须有日志与计数口径；内存有界（每点位每映射一份最新样本/缓存，不随生产速率增长）。
+- 新增 `crates/comm-dtsp-source`（只依赖 `comm-core`、`comm-points`），不修改 `comm-opcua` 协议实现；适配器实现 `PointValueSource`，通过 `CollectorHandle` / `PointUpdateSink` 供值，不直接操作 `UA_Server`。
+- 回调线程经 `DtspHandle::{publish, publish_with_time, publish_with_quality, publish_bad}` 发布完整样本；写回由 `DtspSource` 内部独立线程消费 `WriteBackQueue` 并调用 `DtspWriteHandler::apply_write`，慢回调不阻塞样本转发。
+- generation 变化时在映射写锁内丢弃旧代次合并样本、重建 `dtsp_id ↔ point_id` 映射并从 `PointStore` 重置最近有效值缓存；写回线程先丢弃旧代次队列，旧请求不发送到新映射。
+- 详细组件、状态语义、测试清单与后续 T3.3 验收见 `docs/DTSP数据源适配器.md`。

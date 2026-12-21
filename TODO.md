@@ -255,16 +255,25 @@
 
 ### T3.2 实现适配器，不侵入 OPC UA 协议层
 
-- [ ] 适配器实现 `PointValueSource`，使用 `CollectorHandle::publish` / `publish_with_time` 推送值。
-- [ ] 通过 `PointUpdateSink` 写入共享 PointStore；不要让 DTSP 适配器直接操作 `UA_Server`。
-- [ ] 通过现有 `WriteBackQueue` 或明确的 DTSP 命令接口接收 OPC UA 写入，不在采集回调线程里同步等待长计算。
-- [ ] 点位配置 generation 变化时重建/刷新映射；删除点位后停止继续发布。
-- [ ] 采集失败时发布 Bad 质量；恢复后恢复真实质量，不用旧值伪装成新值。
+- [x] 适配器实现 `PointValueSource`，使用 `CollectorHandle::publish` / `publish_with_time` 推送值。
+- [x] 通过 `PointUpdateSink` 写入共享 PointStore；不要让 DTSP 适配器直接操作 `UA_Server`。
+- [x] 通过现有 `WriteBackQueue` 或明确的 DTSP 命令接口接收 OPC UA 写入，不在采集回调线程里同步等待长计算。
+- [x] 点位配置 generation 变化时重建/刷新映射；删除点位后停止继续发布。
+- [x] 采集失败时发布 Bad 质量；恢复后恢复真实质量，不用旧值伪装成新值。
 - 验收：
     - 采集线程不被 OPC UA 网络操作阻塞。
     - 高频同点位更新可以合并，内存不会随生产速率无限增长。
     - 热重载后新增、删除、类型变更点位均有明确行为。
     - 每个点位保持单一权威来源；本项目不实现同点位多源仲裁。
+- 实施记录（2026-12-21，已审核通过）：
+    - 新增独立 Crate `crates/comm-dtsp-source`（仅依赖 `comm-core`/`comm-points`，不修改 `comm-opcua` 协议实现）：`mapping.rs` 按 `PointsConfig` 构建 `dtsp_id ↔ point_id` 映射并校验标量/枚举/数组长度与有限性/Structure 字段顺序、类型和枚举码；`source.rs` 提供 `DtspSource`（实现 `PointValueSource`）、跨线程 `DtspHandle::{publish, publish_with_time, publish_with_quality, publish_bad, stats}`、`DtspWriteHandler::apply_write` 写回边界与统计快照。
+    - `comm-core::source` 完整样本合并：`CollectorHandle::publish_sample(point_id, value, quality, source_time)` 以 `PointValueUpdate` 原子合并 `(值, 质量, 源时间)`，保留 `publish`/`publish_with_time` 为 `Good` 包装；`CollectorSource::{drain_pending, discard_pending}` 支持适配器按 generation 取走或丢弃缓存，`run` 直接转发完整样本。
+    - `comm-points` 新增 `[points.dtsp] id`（`PointConfig` 与 `StructFieldConfig`，`expand_structs` 复制字段映射）；启动校验拒绝空/NUL/重复 `dtsp.id`，并拒绝 `dtsp` 映射的 `telemetry`/`status` 点位为 `read_write`。`docs/dtsp_points_sample.toml` 为 15 个映射补全 `dtsp` 配置，`check_points` 通过（Object 2 / Variable 15）。
+    - 上行：采集回调线程仅做短临界区入队合并，转发循环按节拍经 `PointUpdateSink` 写入共享 `PointStore`，不直接操作 `UA_Server`；非法类型/未知枚举/数组长度或 NaN 校验失败发布 Bad 且不覆盖最近有效值，`publish_bad` 保留最近有效值/源时间并等待新合法样本恢复，内存上限与点位数成正比。
+    - 下行：`DtspSource::run` 以 scoped 独立写回线程消费 `WriteBackQueue`，按映射校验 `read_write` 与类型后调用 `DtspWriteHandler`，慢回调不阻塞样本转发；只读/未知/类型不符/旧代次请求丢弃并计数，回调拒绝发布 Bad。
+    - 热重载：generation 变化时在映射写锁内 `discard_pending`、重建映射并从 `PointStore` 重置最近有效值缓存；写回线程丢弃旧代次队列后再处理新映射，覆盖新增/删除/类型变更点位行为。
+    - 测试：`comm-dtsp-source` 8 个单测、`comm-core` 新增 2 个单测、`comm-points` 新增 2 个单测全部通过；`cargo fmt --all --check`、`cargo check --workspace`、`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace` 为 39 个测试目标、800 passed / 0 failed / 7 ignored（EXIT 0）。
+    - 文档：新增 `docs/DTSP数据源适配器.md`，更新 `docs/DTSP-点位映射契约.md`（状态、2.1/5.4/9 落点）、`docs/README.md`、`docs/点位配置说明.md`、`docs/成熟度与演进路线.md`；真实 DTSP 后端对接与 T3.3 假生产者/OPC UA Client 端到端测试尚未开始。
 
 ### T3.3 建立 DTSP 适配器集成测试
 

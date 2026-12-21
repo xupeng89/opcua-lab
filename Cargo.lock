@@ -302,6 +302,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "comm-dtsp-source"
+version = "0.1.0"
+dependencies = [
+ "comm-core",
+ "comm-points",
+ "toml",
+]
+
+[[package]]
 name = "comm-modbus"
 version = "0.1.0"
 dependencies = [
