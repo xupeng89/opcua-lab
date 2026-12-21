@@ -156,9 +156,9 @@
 
 ### T2.1 固化安全行为测试矩阵
 
-- [ ] 创建至少两个用户/角色：允许访问、拒绝访问。
-- [ ] 建立一个父对象，下面包含公开点位和受限点位。
-- [ ] 分别验证：
+- [x] 创建至少两个用户/角色：允许访问、拒绝访问。
+- [x] 建立一个父对象，下面包含公开点位和受限点位。
+- [x] 分别验证：
     - Browse 父对象；
     - 直接 Browse 受限节点；
     - Read 受限节点属性和值；
@@ -169,6 +169,13 @@
     - 测试明确区分“节点不可读”和“节点身份不可见”。
     - 记录每个服务实际返回的 StatusCode 与引用内容。
     - 不以客户端过滤结果作为服务端安全验证结论。
+- 实施记录（2026-12-21，已审核通过）：
+    - 新增 `apps/opcua-server/tests/auth.rs`（2 个真实安全 Server 集成用例）：
+      - `acl_service_matrix_distinguishes_unreadable_from_hidden_identity`：使用 `operator`/`viewer` 两角色与公开 `Temperature`/受限 `Pressure` 点位，通过原始 open62541 调用断言并打印父对象 Browse 引用、直接 Browse、6 项属性/值读取、TranslateBrowsePaths、订阅通知的实际 StatusCode。实测 viewer 直接 Browse 为 `BadUserAccessDenied`、属性/值均为 `BadUserAccessDenied`（无 Value）、路径查询受限点位为 `BadNoMatch`（targets 空）、受限订阅首个数据通知为 `BadUserAccessDenied` 且无 Value；父对象 Browse 仍返回受限 `Pressure` 的 NodeId/BrowseName（基线限制，已在注释中标记 T2.2 处理）。
+      - `tui_tree_browse_records_restricted_child_behavior`：通过 `browse_tree_scoped` + `comm_tui::tree::flatten` 验证 TUI 节点树数据路径。operator 正常列出 `Process`、`Process.Temperature`、`Process.Pressure`；viewer 当前因父对象暴露 `Pressure` 后读取其 DataType 被拒而整树失败（`DataType 属性没有返回值`），已固化当前基线。
+    - 文档：`docs/安全配置与多实例.md` 新增“ACL / Browse 安全行为测试矩阵（T2.1）”表与结论边界，明确“节点不可读”和“节点身份不可见”的区分，并注明服务端结论只取原始服务调用而非客户端过滤。
+    - 修改文件：`apps/opcua-server/tests/auth.rs`（新增）、`docs/安全配置与多实例.md`、`TODO.md`。
+    - 验证：`cargo test -p opcua-server --test auth -- --nocapture` 2 passed（16.23s）；fmt/check/clippy/workspace 全量结果见审核报告。
 
 ### T2.2 选择并实现服务端裁剪方案
 
