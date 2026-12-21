@@ -172,6 +172,7 @@ fn test_opcua_config(endpoint: String, namespace_uris: Vec<String>) -> OpcuaConf
         discovery: None,
         events: None,
         lds_server: None,
+        mapping_cache_path: None,
     }
 }
 

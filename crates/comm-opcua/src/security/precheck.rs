@@ -319,6 +319,7 @@ mod tests {
             discovery: None,
             events: None,
             lds_server: None,
+            mapping_cache_path: None,
         }
     }
 

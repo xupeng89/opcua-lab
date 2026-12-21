@@ -32,8 +32,12 @@ pub async fn run_client(connections: &OpcuaConnections, points: &PointsConfig) -
     let policy = RetryPolicy::default();
     let mut connection = ConnectionStateMachine::new();
     // 跨重连的点位映射缓存（point.id → 上一会话解析的 NodeId）；重连时校验复用，避免重复发现。
+    // 配置了 mapping_cache_path 时从文件加载，使进程重启也能复用上次解析结果。
     let mut node_cache: std::collections::HashMap<String, ua::NodeId> =
-        std::collections::HashMap::new();
+        match opcua.mapping_cache_path.as_deref() {
+            Some(path) => load_node_cache(path),
+            None => std::collections::HashMap::new(),
+        };
 
     loop {
         connection.begin_connect();
@@ -232,6 +236,38 @@ enum InitOutcome {
     Ready(SessionInit),
     /// 配置里的点位在服务端找不到：重连无法修复，按 Fatal 结束会话。
     MissingPoint(String),
+}
+
+/// 从持久化文件加载点位映射缓存（JSON：point.id → NodeId 字符串）。文件不存在或损坏时
+/// 返回空表，由发现流程重新解析，不阻断启动。
+fn load_node_cache(path: &str) -> std::collections::HashMap<String, ua::NodeId> {
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return std::collections::HashMap::new();
+    };
+    let Ok(raw) = serde_json::from_str::<std::collections::HashMap<String, String>>(&content)
+    else {
+        comm_core::log_err!("[MappingCache] 缓存文件 {path} 解析失败，忽略并重新发现");
+        return std::collections::HashMap::new();
+    };
+    raw.into_iter()
+        .filter_map(|(id, text)| text.parse::<ua::NodeId>().ok().map(|node| (id, node)))
+        .collect()
+}
+
+/// 把点位映射缓存写入持久化文件。写失败仅告警，不影响会话。
+fn save_node_cache(path: &str, cache: &std::collections::HashMap<String, ua::NodeId>) {
+    let raw: std::collections::HashMap<&String, String> = cache
+        .iter()
+        .map(|(id, node)| (id, node.to_string()))
+        .collect();
+    match serde_json::to_string_pretty(&raw) {
+        Ok(json) => {
+            if let Err(error) = std::fs::write(path, json) {
+                comm_core::log_err!("[MappingCache] 缓存文件 {path} 写入失败: {error}");
+            }
+        }
+        Err(error) => comm_core::log_err!("[MappingCache] 缓存序列化失败: {error}"),
+    }
 }
 
 /// 把 NodeId 重映射到新的命名空间索引（保留标识符）。重连后 NamespaceArray 下标可能变化，
@@ -519,6 +555,11 @@ async fn initialize_session(
 
     anyhow::ensure!(!node_ids.is_empty(), "订阅点位为空");
 
+    // 发现成功后写回缓存文件，供进程重启复用（重连同样会刷新）。
+    if let Some(path) = opcua.mapping_cache_path.as_deref() {
+        save_node_cache(path, cache);
+    }
+
     Ok(InitOutcome::Ready(SessionInit {
         mapper,
         mapping,
@@ -550,5 +591,31 @@ mod tests {
         let numeric = ua::NodeId::numeric(2, 42);
         let remapped = remap_namespace(&numeric, 2).unwrap();
         assert_eq!(remapped.to_string(), numeric.to_string());
+    }
+
+    #[test]
+    fn node_cache_persistence_round_trip() {
+        let path =
+            std::env::temp_dir().join(format!("opcua_mapping_cache_{}.json", std::process::id()));
+        let path_str = path.to_str().unwrap();
+        let mut cache = std::collections::HashMap::new();
+        cache.insert("Temperature".to_string(), ua::NodeId::numeric(2, 42));
+        cache.insert("Pressure".to_string(), ua::NodeId::string(3, "Pressure"));
+        super::save_node_cache(path_str, &cache);
+
+        let loaded = super::load_node_cache(path_str);
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded["Temperature"].to_string(), "ns=2;i=42");
+        assert_eq!(loaded["Pressure"].to_string(), "ns=3;s=Pressure");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn load_node_cache_missing_file_returns_empty() {
+        let path =
+            std::env::temp_dir().join(format!("opcua_mapping_absent_{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let loaded = super::load_node_cache(path.to_str().unwrap());
+        assert!(loaded.is_empty());
     }
 }

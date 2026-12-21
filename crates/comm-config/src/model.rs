@@ -160,6 +160,9 @@ pub struct OpcuaConfig {
     pub events: Option<EventSubscriptionConfig>,
     /// 内置 LDS 服务端（仅 Server 角色）；缺省不启动。
     pub lds_server: Option<LdsServerConfig>,
+    /// 客户端点位映射缓存文件（仅 Client 角色）；缺省不持久化。配置后进程重启可复用
+    /// 上次解析的 NodeId（仍会重映射命名空间并批量校验有效性），跳过首次全量发现。
+    pub mapping_cache_path: Option<String>,
 }
 
 impl OpcuaConfig {
@@ -215,6 +218,8 @@ struct OpcuaConfigWire {
     events: Option<EventSubscriptionConfig>,
     #[serde(default)]
     lds_server: Option<LdsServerConfig>,
+    #[serde(default)]
+    mapping_cache_path: Option<String>,
 }
 
 impl TryFrom<OpcuaConfigWire> for OpcuaConfig {
@@ -243,6 +248,7 @@ impl TryFrom<OpcuaConfigWire> for OpcuaConfig {
             discovery: raw.discovery,
             events: raw.events,
             lds_server: raw.lds_server,
+            mapping_cache_path: raw.mapping_cache_path,
         })
     }
 }
@@ -750,6 +756,7 @@ mod tests {
             discovery: None,
             events: None,
             lds_server: None,
+            mapping_cache_path: None,
         }
     }
 
@@ -799,6 +806,31 @@ security_mode = "None"
         assert_eq!(opcua.namespace_uris, vec!["urn:dtsp:opcua:lab"]);
         assert_eq!(opcua.primary_namespace(), "urn:dtsp:opcua:lab");
         assert!(opcua.namespace_aliases.is_empty());
+    }
+
+    #[test]
+    fn mapping_cache_path_parses_and_defaults_none() {
+        let app: AppConfig = toml::from_str(&opcua_app(
+            r#"namespace_uri = "urn:dtsp:opcua:lab""#,
+            r#"mapping_cache_path = "/tmp/opcua_mapping.json""#,
+        ))
+        .expect("mapping_cache_path 应可解析");
+        let (_, opcua) = app
+            .enabled_opcua_connections(OpcuaRole::Server)
+            .next()
+            .unwrap();
+        assert_eq!(
+            opcua.mapping_cache_path.as_deref(),
+            Some("/tmp/opcua_mapping.json")
+        );
+
+        let app: AppConfig =
+            toml::from_str(&opcua_app(r#"namespace_uri = "urn:dtsp:opcua:lab""#, "")).unwrap();
+        let (_, opcua) = app
+            .enabled_opcua_connections(OpcuaRole::Server)
+            .next()
+            .unwrap();
+        assert!(opcua.mapping_cache_path.is_none());
     }
 
     #[test]
