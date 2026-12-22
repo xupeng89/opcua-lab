@@ -29,11 +29,19 @@ pub const DEFAULT_WRITE_QUEUE_CAPACITY: usize = 256;
 /// 队列条目默认有效期：超过后不再补发，避免无限期重放旧命令。
 pub const DEFAULT_WRITE_QUEUE_MAX_AGE: Duration = Duration::from_secs(300);
 
-/// Server 稳定身份：记录 endpoint 与可选的 Server ApplicationUri。
+/// Server 稳定身份：多因素判定，只有全部已知因子一致才视为原 Server。
+///
+/// - `endpoint`：连接目标，必须一致。
+/// - `application_uri`：服务端 ApplicationUri，双方都取得时必须一致。
+/// - `server_certificate`：安全连接下服务端证书 DER，双方都取得时必须一致。
+///
+/// 任一因子不一致，或一侧有值而另一侧缺失（无法确认同一 Server），
+/// 都不允许恢复队列，旧条目按 `TargetChanged` 丢弃。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerIdentity {
     pub endpoint: String,
     pub application_uri: Option<String>,
+    pub server_certificate: Option<Vec<u8>>,
 }
 
 impl ServerIdentity {
@@ -42,19 +50,23 @@ impl ServerIdentity {
         Self {
             endpoint: endpoint.into(),
             application_uri: application_uri.filter(|uri| !uri.trim().is_empty()),
+            server_certificate: None,
         }
     }
 
-    /// 是否为同一 Server：双方都有 ApplicationUri 时以 URI 为准，否则回退 endpoint。
+    /// 附加服务端证书 DER；空证书视为未取得。
+    #[must_use]
+    pub fn with_server_certificate(mut self, certificate: Option<Vec<u8>>) -> Self {
+        self.server_certificate = certificate.filter(|bytes| !bytes.is_empty());
+        self
+    }
+
+    /// 是否为同一 Server：endpoint、ApplicationUri 与服务端证书必须全部确认一致。
     #[must_use]
     pub fn matches(&self, other: &Self) -> bool {
-        match (
-            self.application_uri.as_deref(),
-            other.application_uri.as_deref(),
-        ) {
-            (Some(left), Some(right)) => left == right,
-            _ => self.endpoint == other.endpoint,
-        }
+        self.endpoint == other.endpoint
+            && self.application_uri == other.application_uri
+            && self.server_certificate == other.server_certificate
     }
 }
 
@@ -331,6 +343,11 @@ impl QueuedWrite {
             "server": {
                 "endpoint": &self.server.endpoint,
                 "application_uri": &self.server.application_uri,
+                "server_certificate": self
+                    .server
+                    .server_certificate
+                    .as_deref()
+                    .map(encode_hex),
             },
             "target": {
                 "namespace_uri": &self.target.namespace_uri,
@@ -351,10 +368,14 @@ impl QueuedWrite {
         let object = value.as_object().context("写入队列条目必须是 JSON 对象")?;
 
         let server_object = required_object(object, "server")?;
+        let server_certificate = optional_str(server_object, "server_certificate")?
+            .map(|text| decode_hex(&text))
+            .transpose()?;
         let server = ServerIdentity::new(
             required_str(server_object, "endpoint")?,
             optional_str(server_object, "application_uri")?,
-        );
+        )
+        .with_server_certificate(server_certificate);
         ensure!(
             !server.endpoint.trim().is_empty(),
             "写入队列条目的 server.endpoint 不能为空"
@@ -1115,6 +1136,7 @@ mod tests {
 
     fn server(endpoint: &str, application_uri: Option<&str>) -> ServerIdentity {
         ServerIdentity::new(endpoint, application_uri.map(str::to_owned))
+            .with_server_certificate(Some(vec![0x30, 0x82, 0x01]))
     }
 
     fn target() -> WriteTarget {
@@ -1174,20 +1196,33 @@ mod tests {
     }
 
     #[test]
-    fn server_identity_prefers_application_uri_and_falls_back_to_endpoint() {
+    fn server_identity_requires_endpoint_application_uri_and_certificate() {
         let a = server("opc.tcp://host-a:4840", Some("urn:server:a"));
         let a_alias = server("opc.tcp://10.0.0.2:4840", Some("urn:server:a"));
         let b = server("opc.tcp://host-a:4840", Some("urn:server:b"));
         let fallback = ServerIdentity::new("opc.tcp://host:4840", None);
         let fallback_blank = ServerIdentity::new("opc.tcp://host:4840", Some("  ".into()));
 
-        assert!(a.matches(&a_alias));
+        assert!(a.matches(&a));
+        assert!(!a.matches(&a_alias), "endpoint 不同不能确认是原 Server");
         assert!(
             !a.matches(&b),
             "endpoint 相同但 ApplicationUri 不同应视为不同 Server"
         );
         assert!(fallback.matches(&fallback_blank));
-        assert!(!fallback.matches(&server("opc.tcp://host:4841", None)));
+        assert!(!fallback.matches(&ServerIdentity::new("opc.tcp://host:4841", None)));
+
+        let other_cert = a
+            .clone()
+            .with_server_certificate(Some(vec![0x30, 0x82, 0x02]));
+        assert!(!a.matches(&other_cert), "服务端证书变化应视为不同 Server");
+        assert!(
+            !a.matches(&ServerIdentity::new(
+                "opc.tcp://host-a:4840",
+                Some("urn:server:a".into())
+            )),
+            "一侧缺少证书无法确认同一 Server"
+        );
     }
 
     #[test]
@@ -1287,6 +1322,7 @@ mod tests {
             )
             .with_replay_policy(ReplayPolicy::Idempotent);
             let json = original.to_json().unwrap();
+            assert!(json.contains("\"server_certificate\":\"308201\""));
             let restored = QueuedWrite::from_json(&json).unwrap();
             assert_eq!(restored.label, original.label);
             assert_eq!(restored.server, original.server);
@@ -1345,29 +1381,49 @@ mod tests {
     #[test]
     fn foreign_server_entries_are_dropped_without_sending() {
         let now = UNIX_EPOCH + Duration::from_millis(1_000);
-        let mut entry = item("foreign");
-        entry.created_at = now;
         let mut queue = WriteQueue::new(4);
-        assert!(queue.push(entry));
+        for label in ["foreign-1", "foreign-2"] {
+            let mut entry = item(label);
+            entry.created_at = now;
+            assert!(queue.push(entry));
+        }
 
         let other = server("opc.tcp://127.0.0.1:4841", Some("urn:server:b"));
-        match queue.take_sendable(&other, now) {
-            TakeOutcome::Dropped(WriteQueueOutcome::Dropped {
-                state: WriteQueueState::TargetChanged,
-                ..
-            }) => {}
-            outcome => panic!("不同 Server 的条目应以 TargetChanged 丢弃，实际: {outcome:?}"),
+        for expected in ["foreign-1", "foreign-2"] {
+            match queue.take_sendable(&other, now) {
+                TakeOutcome::Dropped(WriteQueueOutcome::Dropped {
+                    label,
+                    state: WriteQueueState::TargetChanged,
+                    ..
+                }) => assert_eq!(label, expected),
+                outcome => panic!("不同 Server 的条目应以 TargetChanged 丢弃，实际: {outcome:?}"),
+            }
         }
         assert!(queue.is_empty());
 
-        let mut same_entry = item("same-app-uri");
+        let mut alias_entry = item("same-app-uri-alias");
+        alias_entry.created_at = now;
+        assert!(queue.push(alias_entry));
+        let alias = server("opc.tcp://10.0.0.2:4840", Some("urn:server:a"));
+        assert!(
+            matches!(
+                queue.take_sendable(&alias, now),
+                TakeOutcome::Dropped(WriteQueueOutcome::Dropped {
+                    state: WriteQueueState::TargetChanged,
+                    ..
+                })
+            ),
+            "endpoint 不同的同 ApplicationUri 条目也不能自动恢复"
+        );
+
+        let mut same_entry = item("same-server");
         same_entry.created_at = now;
         assert!(queue.push(same_entry));
-        let alias = server("opc.tcp://10.0.0.2:4840", Some("urn:server:a"));
-        assert!(matches!(
-            queue.take_sendable(&alias, now),
-            TakeOutcome::Send(_)
-        ));
+        let same = server("opc.tcp://127.0.0.1:4840", Some("urn:server:a"));
+        match queue.take_sendable(&same, now) {
+            TakeOutcome::Send(entry) => assert_eq!(entry.label, "same-server"),
+            outcome => panic!("同一 Server 的条目应可发送，实际: {outcome:?}"),
+        }
     }
 
     #[test]

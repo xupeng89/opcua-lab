@@ -1641,6 +1641,11 @@ pub async fn run<U: SessionUi>(
                     discovered
                         .as_ref()
                         .map(|info| info.server_application_uri.clone()),
+                )
+                .with_server_certificate(
+                    discovered
+                        .as_ref()
+                        .map(|info| info.server_certificate.clone()),
                 );
                 let result = session(
                     &active_endpoint,
