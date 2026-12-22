@@ -2638,6 +2638,16 @@ pub(crate) fn register_point_node(
         crate::PROPERTY_POINT_KIND,
         point.point_kind.label(),
     )?;
+    if let Some(io_type) = point.io_type {
+        add_text_property(
+            server,
+            ns,
+            &point_node_id,
+            &point.id,
+            crate::PROPERTY_IO_TYPE,
+            io_type.label(),
+        )?;
+    }
     if let Some(unit) = point.engineering_unit.as_deref() {
         add_eu_information_property(
             server,
@@ -2701,6 +2711,7 @@ pub(crate) fn remove_point_node(
     for property in [
         crate::PROPERTY_DESCRIPTION,
         crate::PROPERTY_POINT_KIND,
+        crate::PROPERTY_IO_TYPE,
         crate::PROPERTY_ENGINEERING_UNITS,
         crate::PROPERTY_EURANGE,
     ] {
@@ -2945,7 +2956,7 @@ fn update_point_data_type_reference(
 
 /// 在线更新点位元数据：`DisplayName` 属性、元数据属性子节点、`Historizing`、父引用、类型引用与角色授权。
 ///
-/// 只用于增量热更新允许的字段（`display_name`/`description`/`point_kind`/
+/// 只用于增量热更新允许的字段（`display_name`/`description`/`point_kind`/`io_type`/
 /// `engineering_unit`/`limits` 数值变化、数据类型标量切换与历史开关变化）；点位节点本身与订阅保留。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn update_point_metadata(
@@ -3024,6 +3035,20 @@ pub(crate) fn update_point_metadata(
             crate::PROPERTY_POINT_KIND,
             after.point_kind.label(),
         )?;
+    }
+
+    if before.io_type != after.io_type {
+        delete_meta_property(server, ns, &after.id, crate::PROPERTY_IO_TYPE);
+        if let Some(io_type) = after.io_type {
+            add_text_property(
+                server,
+                ns,
+                &node_id,
+                &after.id,
+                crate::PROPERTY_IO_TYPE,
+                io_type.label(),
+            )?;
+        }
     }
 
     if before.engineering_unit != after.engineering_unit

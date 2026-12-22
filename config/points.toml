@@ -20,6 +20,7 @@ browse_name = "Temperature"
 display_name = "Temperature"
 description = "转炉出口温度（示例工况）"
 point_kind = "telemetry"
+io_type = "ai"
 engineering_unit = "°C"
 data_type = "double"
 initial_value = 25.0

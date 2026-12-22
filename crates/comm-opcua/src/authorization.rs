@@ -885,6 +885,7 @@ mod tests {
             display_name: id.into(),
             description: None,
             point_kind: comm_points::PointKind::Telemetry,
+            io_type: None,
             engineering_unit: None,
             engineering_unit_id: None,
             data_type: PointDataType::Double,

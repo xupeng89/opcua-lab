@@ -59,6 +59,7 @@ browse_name = "Temperature"
 display_name = "Temperature"
 description = "转炉出口温度"
 point_kind = "telemetry"
+io_type = "ai"
 engineering_unit = "°C"
 engineering_unit_id = 4408652
 data_type = "double"
@@ -917,7 +918,7 @@ async fn sparse_enum_uses_enum_values_property() {
     server.shutdown();
 }
 
-/// 元数据：Description / PointKind / EngineeringUnits 作为 HasProperty 子节点可读，
+/// 元数据：Description / PointKind / IoType / EngineeringUnits 作为 HasProperty 子节点可读，
 /// 且不会污染点位发现；ns 索引来自运行期解析的命名空间。
 #[tokio::test]
 async fn point_metadata_properties_are_readable() {
@@ -937,9 +938,27 @@ async fn point_metadata_properties_are_readable() {
         .expect("读取元数据失败");
     assert_eq!(metadata.description.as_deref(), Some("转炉出口温度"));
     assert_eq!(metadata.point_kind.as_deref(), Some("Telemetry"));
+    assert_eq!(metadata.io_type.as_deref(), Some("AI"));
     assert_eq!(metadata.engineering_unit.as_deref(), Some("°C"));
     assert_eq!(metadata.engineering_unit_id, Some(4408652));
     assert_eq!(metadata.namespace_index, ns);
+
+    // IoType 是独立字符串 Property；未配置 io_type 的点位不创建该属性。
+    let io_type_node = ua::NodeId::string(ns, "Temperature.__meta.IoType");
+    let io_type_value = read_typed_value(&client, &io_type_node)
+        .await
+        .expect("读取 IoType 属性失败");
+    assert_eq!(io_type_value, "AI");
+    let pressure = ua::NodeId::string(ns, "Pressure");
+    let pressure_metadata = read_point_metadata(&client, &pressure)
+        .await
+        .expect("读取 Pressure 元数据失败");
+    assert_eq!(pressure_metadata.io_type, None);
+    let pressure_io_type = ua::NodeId::string(ns, "Pressure.__meta.IoType");
+    assert!(
+        read_typed_value(&client, &pressure_io_type).await.is_err(),
+        "未配置 io_type 的点位不应注册 IoType 属性"
+    );
 
     // EngineeringUnits 必须是标准 EUInformation 结构（DataType 887），不是纯字符串。
     let units_node = ua::NodeId::string(ns, "Temperature.__meta.EngineeringUnits");

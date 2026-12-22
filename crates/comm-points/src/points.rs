@@ -44,6 +44,44 @@ impl PointKind {
     }
 }
 
+/// 工业信号类型：模拟量输入/输出、开关量输入/输出，与底层通信协议无关。
+///
+/// UA 侧以字符串属性 `IoType` 暴露（`AI`/`AO`/`DI`/`DO`）；未配置时该属性不创建。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PointIoType {
+    /// 模拟量输入（Analog Input）。
+    Ai,
+    /// 模拟量输出（Analog Output）。
+    Ao,
+    /// 开关量输入（Digital Input）。
+    Di,
+    /// 开关量输出（Digital Output）。
+    Do,
+}
+
+impl PointIoType {
+    /// UA 属性值（大写短名，便于 PLC/DCS 与第三方系统匹配）。
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Ai => "AI",
+            Self::Ao => "AO",
+            Self::Di => "DI",
+            Self::Do => "DO",
+        }
+    }
+
+    /// 中文名，用于文档与 TUI 的辅助展示。
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::Ai => "模拟量输入",
+            Self::Ao => "模拟量输出",
+            Self::Di => "开关量输入",
+            Self::Do => "开关量输出",
+        }
+    }
+}
+
 /// 配置级 Structure DataType 定义（标量字段 + 配置内枚举字段）。
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -439,6 +477,7 @@ impl PointsConfig {
                     modbus: None,
                     stale_after_ms: field.stale_after_ms,
                     point_kind: field.point_kind,
+                    io_type: field.io_type,
                     engineering_unit: field.engineering_unit.clone(),
                     engineering_unit_id: field.engineering_unit_id,
                     data_type: field.data_type,
@@ -663,6 +702,9 @@ pub struct PointConfig {
     /// 点位用途分类；缺省 `telemetry`。
     #[serde(default)]
     pub point_kind: PointKind,
+    /// 工业信号类型（AI/AO/DI/DO）；可选，与 `point_kind` 正交，缺省不配置。
+    #[serde(default)]
+    pub io_type: Option<PointIoType>,
     /// 工程单位（如 `°C`、`bar`、`m³/h`），作为 UA 属性 `EngineeringUnits` 暴露。
     #[serde(default)]
     pub engineering_unit: Option<String>,
@@ -875,6 +917,8 @@ pub struct StructFieldConfig {
     pub description: Option<String>,
     #[serde(default)]
     pub point_kind: PointKind,
+    #[serde(default)]
+    pub io_type: Option<PointIoType>,
     #[serde(default)]
     pub engineering_unit: Option<String>,
     /// 工程单位的 UNECE 码；必须与 `engineering_unit` 同时配置。

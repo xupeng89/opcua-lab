@@ -6,14 +6,16 @@ pub mod lds;
 pub mod managed;
 pub mod mdns;
 
-/// 点位元数据属性：`Description` / `EngineeringUnits` / `PointKind`，以及模拟量的 `EURange`。
+/// 点位元数据属性：`Description` / `EngineeringUnits` / `PointKind` / `IoType`，以及模拟量的 `EURange`。
 ///
 /// open62541 0.12 的 Rust 封装没有暴露 Description 属性的写入入口，
-/// 因此前三者统一用标准 `HasProperty` 子节点承载（属性值可读、可被 UaExpert 展示）。
+/// 因此这些元数据属性统一用标准 `HasProperty` 子节点承载（属性值可读、可被 UaExpert 展示）。
 /// `EURange` 是 `AnalogItemType` 的必选组件，值类型为 UA `Range` 结构。
 pub const PROPERTY_DESCRIPTION: &str = "Description";
 pub const PROPERTY_ENGINEERING_UNITS: &str = "EngineeringUnits";
 pub const PROPERTY_POINT_KIND: &str = "PointKind";
+/// 工业信号类型属性（`AI` / `AO` / `DI` / `DO`）；仅在点位配置了 `io_type` 时创建。
+pub const PROPERTY_IO_TYPE: &str = "IoType";
 pub const PROPERTY_EURANGE: &str = "EURange";
 
 /// UNECE CEFACT 单位码命名空间：`EUInformation.namespaceUri` 使用该 URI（`unitId > 0` 时）。

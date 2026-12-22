@@ -403,12 +403,14 @@ fn point_detail(app: &App, now: Instant) -> String {
         .unwrap_or_else(|| "-".into());
     let description = e.metadata.description.as_deref().unwrap_or("-");
     let point_kind = e.metadata.point_kind.as_deref().unwrap_or("-");
+    let io_type = e.metadata.io_type.as_deref().unwrap_or("-");
     let engineering_unit = e.metadata.engineering_unit.as_deref().unwrap_or("-");
     format!(
-        "Name: {}\nType: {}\nKind: {}\nUnit: {}\nDescription: {}\nAccess: {}\nNamespace: {}\nNode: {:?}\nValue: {}\nQuality: {}\nUpdated: {}\nSource: {}\n[i] Point page",
+        "Name: {}\nType: {}\nKind: {}\nIoType: {}\nUnit: {}\nDescription: {}\nAccess: {}\nNamespace: {}\nNode: {:?}\nValue: {}\nQuality: {}\nUpdated: {}\nSource: {}\n[i] Point page",
         e.name,
         e.data_type,
         point_kind,
+        io_type,
         engineering_unit,
         description,
         if e.writable { "RW" } else { "R" },

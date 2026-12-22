@@ -16,7 +16,7 @@ use comm_opcua::client::{PointMetadata, StructFieldKind, StructFieldMeta};
 use comm_points::{
     DEFAULT_SIMULATION_INTERVAL_MS, DEFAULT_SIMULATION_MAX, DEFAULT_SIMULATION_MIN,
     DEFAULT_SIMULATION_STEP, LimitsConfig, PointAccess, PointConfig, PointDataType, PointField,
-    PointKind, PointsConfig,
+    PointIoType, PointKind, PointsConfig,
 };
 use ratatui::{
     prelude::*,
@@ -74,6 +74,7 @@ pub enum PointFieldKey {
     EngineeringUnit,
     EngineeringUnitId,
     PointKind,
+    IoType,
     Access,
     ReadRoles,
     WriteRoles,
@@ -215,6 +216,11 @@ fn metadata_rows(rows: &mut Vec<PointPageRow>, metadata: &PointMetadata) {
     ));
     rows.push(read_only(
         "Metadata",
+        "Io type",
+        metadata.io_type.as_deref().unwrap_or("-"),
+    ));
+    rows.push(read_only(
+        "Metadata",
         "Unit",
         metadata.engineering_unit.as_deref().unwrap_or("-"),
     ));
@@ -348,6 +354,15 @@ pub fn build_rows(app: &App, entry: &Entry, value_key: &str, now: Instant) -> Ve
                     point.point_kind.label_zh()
                 ),
                 PointFieldKey::PointKind,
+            ));
+            rows.push(editable(
+                "Labels",
+                "Io type",
+                point.io_type.map_or_else(
+                    || "-".into(),
+                    |io_type| format!("{} ({})", io_type.label(), io_type.label_zh()),
+                ),
+                PointFieldKey::IoType,
             ));
             rows.push(editable(
                 "Labels",
@@ -599,6 +614,15 @@ pub fn field_prefill(point: &PointConfig, field: PointFieldKey) -> String {
             PointKind::Command => "command",
         }
         .into(),
+        PointFieldKey::IoType => point.io_type.map_or_else(String::new, |io_type| {
+            match io_type {
+                PointIoType::Ai => "ai",
+                PointIoType::Ao => "ao",
+                PointIoType::Di => "di",
+                PointIoType::Do => "do",
+            }
+            .into()
+        }),
         PointFieldKey::Access => match point.access {
             PointAccess::ReadOnly => "read_only",
             PointAccess::ReadWrite => "read_write",
@@ -647,6 +671,7 @@ pub const fn field_hint(field: PointFieldKey) -> &'static str {
         PointFieldKey::EngineeringUnit => "文本（如 °C、bar）；留空删除字段",
         PointFieldKey::EngineeringUnitId => "非负整数（UNECE 码）；留空删除字段",
         PointFieldKey::PointKind => "telemetry / setpoint / status / command",
+        PointFieldKey::IoType => "ai / ao / di / do；留空删除字段",
         PointFieldKey::Access => "read_only / read_write",
         PointFieldKey::ReadRoles => {
             "逗号分隔角色（须在服务端 security.users 中配置）；留空 = 所有已登录用户"
@@ -750,6 +775,19 @@ pub fn parse_field_input(
                 }
             };
             Ok(PointField::PointKind(kind))
+        }
+        PointFieldKey::IoType => {
+            if trimmed.is_empty() || trimmed == "-" {
+                return Ok(PointField::IoType(None));
+            }
+            let io_type = match trimmed.to_ascii_lowercase().as_str() {
+                "ai" | "模拟量输入" => PointIoType::Ai,
+                "ao" | "模拟量输出" => PointIoType::Ao,
+                "di" | "开关量输入" => PointIoType::Di,
+                "do" | "开关量输出" => PointIoType::Do,
+                _ => return Err("io_type 只能是 ai / ao / di / do".into()),
+            };
+            Ok(PointField::IoType(Some(io_type)))
         }
         PointFieldKey::Access => {
             let access = match trimmed.to_ascii_lowercase().as_str() {
@@ -1280,6 +1318,7 @@ access = "read_write"
                 engineering_unit: Some("°C".into()),
                 engineering_unit_id: Some(4408652),
                 point_kind: Some("Telemetry".into()),
+                io_type: Some("AI".into()),
                 ..Default::default()
             },
         }
@@ -1332,6 +1371,9 @@ access = "read_write"
         let display = rows.iter().find(|row| row.label == "Display name").unwrap();
         assert_eq!(display.field, Some(PointFieldKey::DisplayName));
         assert_eq!(display.value, "Temperature");
+        let io_type = rows.iter().find(|row| row.label == "Io type").unwrap();
+        assert_eq!(io_type.field, Some(PointFieldKey::IoType));
+        assert_eq!(io_type.value, "-");
         let step = rows.iter().find(|row| row.label == "Step").unwrap();
         assert_eq!(step.field, Some(PointFieldKey::SimulationStep));
         let roles = rows.iter().find(|row| row.label == "Read roles").unwrap();
@@ -1385,6 +1427,11 @@ access = "read_write"
         );
         assert!(rows.iter().all(|row| row.field.is_none()));
         assert!(rows.iter().any(|row| row.section == "Metadata"));
+        let io_type = rows
+            .iter()
+            .find(|row| row.section == "Metadata" && row.label == "Io type")
+            .unwrap();
+        assert_eq!(io_type.value, "AI");
         let config = rows.iter().find(|row| row.label == "Config").unwrap();
         assert!(config.value.contains("read-only"), "{}", config.value);
     }
@@ -1408,6 +1455,15 @@ access = "read_write"
             PointField::PointKind(PointKind::Setpoint)
         );
         assert!(parse_field_input(point, PointFieldKey::PointKind, "other").is_err());
+        assert_eq!(
+            parse_field_input(point, PointFieldKey::IoType, "AI").unwrap(),
+            PointField::IoType(Some(PointIoType::Ai))
+        );
+        assert_eq!(
+            parse_field_input(point, PointFieldKey::IoType, "").unwrap(),
+            PointField::IoType(None)
+        );
+        assert!(parse_field_input(point, PointFieldKey::IoType, "analog").is_err());
         assert_eq!(
             parse_field_input(point, PointFieldKey::Access, "RO").unwrap(),
             PointField::Access(PointAccess::ReadOnly)

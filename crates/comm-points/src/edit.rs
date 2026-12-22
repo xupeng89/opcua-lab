@@ -6,7 +6,7 @@
 
 use crate::{
     loader::load_points_raw,
-    points::{LimitsConfig, PointAccess, PointKind, PointsConfig},
+    points::{LimitsConfig, PointAccess, PointIoType, PointKind, PointsConfig},
     validator::validate_points,
 };
 use anyhow::{Context, Result, ensure};
@@ -25,6 +25,7 @@ pub enum PointField {
     EngineeringUnit(Option<String>),
     EngineeringUnitId(Option<i32>),
     PointKind(PointKind),
+    IoType(Option<PointIoType>),
     Access(PointAccess),
     ReadRoles(Option<Vec<String>>),
     WriteRoles(Option<Vec<String>>),
@@ -49,6 +50,7 @@ impl PointField {
             Self::EngineeringUnit(_) => "engineering_unit",
             Self::EngineeringUnitId(_) => "engineering_unit_id",
             Self::PointKind(_) => "point_kind",
+            Self::IoType(_) => "io_type",
             Self::Access(_) => "access",
             Self::ReadRoles(_) => "read_roles",
             Self::WriteRoles(_) => "write_roles",
@@ -249,6 +251,14 @@ fn apply_field(table: &mut toml_edit::Table, point_id: &str, field: &PointField)
         PointField::PointKind(kind) => {
             table.insert("point_kind", toml_edit::value(kind_value(*kind)));
         }
+        PointField::IoType(io_type) => match io_type {
+            Some(io_type) => {
+                table.insert("io_type", toml_edit::value(io_type_value(*io_type)));
+            }
+            None => {
+                table.remove("io_type");
+            }
+        },
         PointField::Access(access) => {
             table.insert("access", toml_edit::value(access_value(access)));
         }
@@ -386,6 +396,15 @@ const fn kind_value(kind: PointKind) -> &'static str {
         PointKind::Setpoint => "setpoint",
         PointKind::Status => "status",
         PointKind::Command => "command",
+    }
+}
+
+const fn io_type_value(io_type: PointIoType) -> &'static str {
+    match io_type {
+        PointIoType::Ai => "ai",
+        PointIoType::Ao => "ao",
+        PointIoType::Di => "di",
+        PointIoType::Do => "do",
     }
 }
 
@@ -615,6 +634,32 @@ access = "read_only"
         assert!(edited.contains("access = \"read_only\""));
         assert!(!edited.contains("write_roles"));
         assert!(!edited.contains("engineering_unit_id"));
+
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn updates_and_clears_io_type() {
+        let (directory, path) = write_base("io-type");
+
+        let result = update_point_field(
+            &path,
+            "Temperature",
+            &PointField::IoType(Some(PointIoType::Ai)),
+        )
+        .unwrap();
+        assert!(result.changed);
+        assert_eq!(result.config.points[0].io_type, Some(PointIoType::Ai));
+        let edited = fs::read_to_string(&path).unwrap();
+        assert!(edited.contains("io_type = \"ai\""));
+        assert!(edited.contains("# 点位注释必须保留"));
+
+        let result = update_point_field(&path, "Temperature", &PointField::IoType(None)).unwrap();
+        assert!(result.changed);
+        assert_eq!(result.config.points[0].io_type, None);
+        let edited = fs::read_to_string(&path).unwrap();
+        assert!(!edited.contains("io_type"));
+        assert!(edited.contains("# 点位注释必须保留"));
 
         let _ = fs::remove_dir_all(directory);
     }

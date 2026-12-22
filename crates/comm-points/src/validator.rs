@@ -3071,6 +3071,33 @@ access = "read_write"
     }
 
     #[test]
+    fn io_type_accepts_only_ai_ao_di_do() {
+        for (raw, expected) in [
+            ("ai", crate::PointIoType::Ai),
+            ("ao", crate::PointIoType::Ao),
+            ("di", crate::PointIoType::Di),
+            ("do", crate::PointIoType::Do),
+        ] {
+            let config = nested_points("Plant").replace(
+                "display_name = \"温度\"",
+                &format!("display_name = \"温度\"\nio_type = \"{raw}\""),
+            );
+            let parsed = parse(&config);
+            validate_points(&parsed).expect("io_type 枚举值应通过校验");
+            assert_eq!(parsed.points[0].io_type, Some(expected));
+        }
+
+        let invalid = nested_points("Plant").replace(
+            "display_name = \"温度\"",
+            "display_name = \"温度\"\nio_type = \"analog\"",
+        );
+        assert!(
+            toml::from_str::<PointsConfig>(&invalid).is_err(),
+            "未定义的 io_type 应在解析阶段被拒绝"
+        );
+    }
+
+    #[test]
     fn engineering_unit_id_requires_unit_and_is_non_negative() {
         let orphan = nested_points("Plant").replace(
             "display_name = \"温度\"",

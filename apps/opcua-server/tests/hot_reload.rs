@@ -63,6 +63,7 @@ parent = "Process"
 browse_name = "Temperature"
 display_name = "温度"
 description = "new description"
+io_type = "ai"
 engineering_unit = "°C"
 data_type = "double"
 initial_value = 25.0
@@ -3566,6 +3567,12 @@ async fn incremental_reload_keeps_subscription_and_applies_add_remove_metadata_i
         read_typed_value(&client, &range_node).await.is_ok(),
         "更新后的 EURange 属性应可读"
     );
+    let io_type_node = ua::NodeId::string(ns, "Temperature.__meta.IoType");
+    assert_eq!(
+        read_typed_value(&client, &io_type_node).await?,
+        "AI",
+        "新增的 IoType 属性应可读"
+    );
 
     // 诊断点位数随增量更新（Temperature + Pressure = 2）。
     let point_count = ua::NodeId::string(ns, comm_opcua::POINT_COUNT_NODE_ID);
@@ -3587,9 +3594,12 @@ async fn incremental_reload_keeps_subscription_and_applies_add_remove_metadata_i
     .context("等待订阅通知超时")?;
     assert!(received, "增量重载后原订阅应继续收到 Temperature 更新");
 
-    // 去掉 Temperature 的 limits：EURange 属性移除、默认类型切回 BaseDataVariableType，订阅保持。
-    let without_limits = POINTS_UPDATED.replace("limits = { min = -10.0, max = 120.0 }\n", "");
+    // 去掉 Temperature 的 limits 与 io_type：IoType/EURange 属性移除、默认类型切回 BaseDataVariableType，订阅保持。
+    let without_limits = POINTS_UPDATED
+        .replace("limits = { min = -10.0, max = 120.0 }\n", "")
+        .replace("io_type = \"ai\"\n", "");
     assert!(!without_limits.contains("limits ="), "测试配置替换失败");
+    assert!(!without_limits.contains("io_type"), "测试配置替换失败");
     std::fs::write(&points_file, &without_limits)?;
     let applied = wait_for_line(
         &mut logs,
@@ -3601,6 +3611,10 @@ async fn incremental_reload_keeps_subscription_and_applies_add_remove_metadata_i
     assert!(
         read_typed_value(&client, &range_node).await.is_err(),
         "去掉 limits 后 EURange 属性不应还可读"
+    );
+    assert!(
+        read_typed_value(&client, &io_type_node).await.is_err(),
+        "去掉 io_type 后 IoType 属性不应还可读"
     );
     let (references, _) = client
         .browse(

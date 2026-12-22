@@ -63,6 +63,8 @@ pub struct PointMetadata {
     /// EUInformation 的 UNECE 单位码；未指定（0）或旧式字符串属性时为 `None`。
     pub engineering_unit_id: Option<i32>,
     pub point_kind: Option<String>,
+    /// 工业信号类型（`AI` / `AO` / `DI` / `DO`）；未配置该属性的点位与对象为 `None`。
+    pub io_type: Option<String>,
     /// 枚举取值与标签（自定义枚举 DataType 的 `EnumValues` / `EnumStrings`）；非枚举点位为 `None`。
     pub enum_values: Option<Vec<EnumValue>>,
     /// 结构字段定义（自定义 Structure DataType）；非结构点位为 `None`。
@@ -159,6 +161,7 @@ pub async fn read_point_metadata_with_data_type(
                 metadata.engineering_unit_id = unit_id;
             }
             crate::PROPERTY_POINT_KIND => metadata.point_kind = Some(variant_to_string(variant)),
+            crate::PROPERTY_IO_TYPE => metadata.io_type = Some(variant_to_string(variant)),
             _ => {}
         }
     }

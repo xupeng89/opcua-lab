@@ -28,7 +28,7 @@ pub struct BrowseNode {
     pub access_level: Option<u8>,
     pub user_access_level: Option<u8>,
     pub value_rank: Option<i32>,
-    /// 点位元数据（Description / EngineeringUnits / PointKind + ns 索引）；仅变量有。
+    /// 点位元数据（Description / EngineeringUnits / PointKind / IoType + ns 索引）；仅变量有。
     pub metadata: Option<PointMetadata>,
 }
 
@@ -147,7 +147,7 @@ pub async fn browse_tree_scoped(
 
         for reference in references {
             // HasProperty 是层级引用的子类型，默认 Browse 会把它带出来。Description /
-            // EngineeringUnits / PointKind 等属性是点位附加信息（由 read_point_metadata
+            // EngineeringUnits / PointKind / IoType 等属性是点位附加信息（由 read_point_metadata
             // 单独读取），不是业务点位，不能进入发现树污染点位列表与订阅。
             if reference.reference_type_id() == &ua::NodeId::ns0(UA_NS0ID_HASPROPERTY) {
                 continue;
