@@ -9,10 +9,11 @@
 
 ## 当前基线
 
-- 当前分支：`feat/reliability-hardening`（当前 HEAD `7f97a7a`；T6.1 的 `apps/opcua-server/tests/stress.rs` 与 `docs/T6.1-1小时Soak基线*` 尚未提交；`main` 仍为 `d4aa2dc`，本地均未 push）
+- 当前分支：`feat/reliability-hardening`（当前 HEAD `61b5105`；T6.2 的 `.gitignore`、`apps/opcua-server/tests/soak_24h.rs`、`scripts/run_soak_24h.ps1`、`docs/T6.2-Windows-24小时Soak运行计划.md` 尚未提交；`main` 仍为 `d4aa2dc`，本地均未 push）
 - 工作区模块：`comm-core`、`comm-config`、`comm-points`、`comm-dtsp-source`、`comm-opcua`、`comm-mqtt`、`comm-modbus`、`comm-simulation`、`comm-tui`。
 - 已落地能力：OPC UA Server/Client、Browse/Read/Write、Subscription、重连与写入队列、认证与 ACL（含服务端 Browse/BrowseNext 裁剪）、Methods、Events、History、LDS/mDNS、运行时 NodeManagement 增量热更新、DTSP 适配器、按点位/数据源 FreshnessPolicy 陈旧判定、MQTT/Modbus 适配、Server/Client TUI。
-- 当前工作区验证（T6.1，2026-12-22，HEAD `7f97a7a` + 未提交 `stress.rs` 改动）：`cargo fmt --all -- --check`、`cargo check --workspace --all-targets` 通过；`cargo test --workspace` 为 **849 passed / 0 failed / 8 ignored**（日志 `/tmp/opcua_t61_workspace_test.log`）；1 小时 Soak 通过（`[1000 点 / 3600s] 完成 3555 轮读写`，报告见 `docs/T6.1-1小时Soak基线.md`）。
+- 当前工作区验证（T6.2，2026-12-22，HEAD `61b5105` + 未提交 T6.2 改动）：`cargo fmt --all -- --check`、`cargo check --workspace --all-targets` 通过；`cargo test --workspace` 为 **849 passed / 0 failed / 9 ignored**（日志 `/tmp/opcua_t62_workspace_test.log`，新增 `soak_24h_mixed` 为 ignored）；macOS 30s 短时冒烟通过（三类故障各 1 次，详见 T6.2 结论与 `docs/T6.2-Windows-24小时Soak运行计划.md`）；Windows 24 小时正式运行与 PowerShell 脚本 Windows 实跑待执行。
+- 前次基线（T6.1，2026-12-22，commit `61b5105`）：`cargo test --workspace` 为 **849 passed / 0 failed / 8 ignored**（日志 `/tmp/opcua_t61_workspace_test.log`）；1 小时 Soak 通过（`[1000 点 / 3600s] 完成 3555 轮读写`，报告见 `docs/T6.1-1小时Soak基线.md`）。
 - 前次全量验证（T6.0 阶段，2026-12-22，分支 `feat/reliability-hardening`，T6.0 提交）：`cargo fmt --all -- --check`、`cargo check --workspace --all-targets` 通过；父提交 `f31fc80` + T6.0 测试夹具改动时 `cargo test --workspace` 连续两轮 **834 passed / 0 failed / 8 ignored**（日志 `/tmp/opcua_t60_round1.log`、`/tmp/opcua_t60_round2.log`），`events` 单独连续 10 轮每轮 14 passed；并行会话提交 `ce21a4c` 收敛后 `cargo test -p opcua-server` 为 **184 passed / 0 failed / 5 ignored**（日志 `/tmp/opcua_t60_server_clean.log`）。注：收敛后尝试全量 `cargo test --workspace`（`/tmp/opcua_t60_round4_clean.log`）时，`comm-opcua --lib` 既有压测 `event_burst_thousand_per_second_keeps_delivery_and_server_responsive` 偶发失败（received=1767/2000 < 90%），单跑复测 1816/2000 通过；该失败在本次未改动的 `comm-opcua` 集成测试中，非 T6.0 测试夹具引入，需后续单独治理后再补干净全量轮。
 - 前次基线（T5.3，2026-12-22，`main`，HEAD `094c200`，工作区干净）：`cargo test --workspace` 为 **832 passed / 0 failed / 8 ignored**（日志 `/tmp/opcua_t53_workspace.log`）。
 - 更早基线（2026-12-22，`c17894b` + 工作区 T7 收尾/T1 身份严格匹配修订）：`cargo fmt --all --check`、`cargo check --workspace`、`cargo clippy --workspace --all-targets -- -D warnings` 全部通过；`cargo test --workspace` 为 **832 passed / 0 failed / 8 ignored**（日志 `/tmp/opcua_t1_identity_workspace.log`）。
@@ -24,6 +25,7 @@
 - [?] **UaExpert 手工互操作验证（关联 T2.2）**：当前已通过 `asyncua 2.2.0` 验证 Browse/BrowseNext ACL 裁剪；本机未安装 UaExpert，需在可用环境补测。
 - [?] **DTSP 真实类型样本确认（关联 T5.1 / T5.2）**：仓库内无真实 DTSP 数据模型，当前以 15 个契约样例为基线；嵌套结构、结构数组、可选字段、联合类型、结构体历史、类型成员嵌套对象/方法均标记延期，待真实业务样本确认后再决定是否进入 T5.2。
 - [?] **Client TUI 逐点阈值同步（关联 T4.2）**：当前服务端 Read/Subscription 已启用逐点/数据源阈值，Client TUI 仍按客户端自身全局 `reliability.stale_after_ms` 展示陈旧状态；需确认是否需要让客户端感知服务端逐点阈值。
+- [?] **Windows 24 小时 Soak 实测（关联 T6.2）**：测试场景、Windows 运行脚本与运行计划已落地；正式 24 小时运行及 PowerShell 脚本冒烟按约定只在 Windows 机器执行，完成后需回填 `summary.txt`/CSV 指标、commit SHA、机器规格、配置副本与证据目录；在此之前不视为 24 小时稳定性已通过。
 
 ---
 
@@ -151,9 +153,12 @@
     - 测试配置修复：T4.2 默认 10s 陈旧阈值会使未持续写入的 999 个静态点在 10s 后按设计降为 `Uncertain`，旧断言将其判为读失败；`stress.rs` 为 Soak 临时配置追加 `[connections.opcua.reliability] stale_after_ms = 604800000`（7 天上限），未改生产代码/断言、未删/忽略测试。
     - 执行环境与证据：本机 macOS 空闲会休眠，首次未防护运行在 1467.02s 因宿主休眠失败（`BadServerNotConnected`，CSV 出现 61s/498s 缺口），有效运行使用 `caffeinate -dimsu -t 3720` 防休眠；本机 `ps -o rss,%cpu` 对后台进程返回 0，改用同 schema 的 `libproc` 采样（`monitor-process-libproc.py`）。证据归档 `docs/T6.1-1小时Soak基线/`（`soak-1h.csv` 3580 样本、`soak-1h.log`、`server.log`、`metadata.txt`、配置副本、`stress.rs.patch`、`attempt1-host-sleep/`），完整报告见 `docs/T6.1-1小时Soak基线.md`。
     - 验证：`cargo fmt --all -- --check`、`cargo check --workspace --all-targets` 通过；`cargo test --workspace` **849 passed / 0 failed / 8 ignored**（T6.0 阶段偶发的 `event_burst_thousand_per_second_keeps_delivery_and_server_responsive` 本轮未复现，该既有偶发问题仍需单独治理）。
-- [ ] **T6.2 增加 24 小时运行计划（非每次 PR 必跑）**
+- [x] **T6.2 增加 24 小时运行计划（非每次 PR 必跑）**
     - 作为手动/夜间任务运行，覆盖稳定订阅、批量读取、低频写入、周期断网恢复、Server 重启、增量热更新。
     - 验收：留存 CSV、日志、commit SHA、机器规格与配置副本；发现资源增长需定位到具体任务/订阅/缓存。
+    - 结论（2026-12-22，HEAD `61b5105` + 未提交 T6.2 改动）：已落地完整运行计划与可执行场景，**正式 24 小时运行按约定只在 Windows 机器执行，尚未执行，不视为 24 小时稳定性已通过**。交付：① `apps/opcua-server/tests/soak_24h.rs`（`soak_24h_mixed`，`#[ignore]`，默认 `SOAK24_SECS=86400` / `SOAK24_POINTS=1000` / 3h 故障轮转）：真实 `opcua-server` + 临时配置与端口 + 可冻结 TCP 代理；全点位 `ManagedConnection` 订阅 + 独立工作连接，每 5s 全点位批量读（任一非 Good 失败）、每 30s 低频写+订阅通知+回读校验、每 600s `progress`；故障按 `network`（冻结 15s→恢复）/`reload`（原子增删 `HotSpare`→验证增量热重载日志、连接/断线/恢复计数不变、点位可发现、订阅持续通知）/`restart`（kill→1s→同配置同端口重启→重连并验证写入通知）轮转，24h 内保证 3 次网络、2 次热更新、2 次重启；写出 `events.log`/`server.pid`/`config_dir.txt`/`points_initial.toml`；临时配置 `stale_after_ms=604800000` 避免静态点按默认 10s 陈旧阈值降级。② `scripts/run_soak_24h.ps1`（纯 ASCII、PowerShell 5.1、Windows-only）：`-ConfigurePower` 关闭 AC 待机/休眠/显示器/磁盘超时；采集 commit/分支/工作区/OS/CPU/内存/Rust/电源元数据；`Start-Process` 启动 `cargo test`，1Hz 采样 `server.pid` 对应进程 CPU 差值（单核 100% 口径）与 `WorkingSet64/1024` 写 `soak-24h.csv`；看门狗 `DurationSeconds + WatchdogSlackSeconds`（默认 +2h）终止本次进程树；`finally` 归档配置与 `server.log` 并输出 `summary.txt`，仅 exit 0 + `phase=complete` + 未触发看门狗才判 PASS；产物目录 `.gitignore` 忽略 `/artifacts/`。③ `docs/T6.2-Windows-24小时Soak运行计划.md`：场景设计、Windows 前置条件、短时冒烟与正式命令、Task Scheduler 示例、产物清单、验收标准、资源增长定位与限制说明。
+    - 验证（macOS 本机短时冒烟 + 静态检查）：30s 冒烟（`SOAK24_FAULT_INTERVAL_SECS=8`、`SOAK24_NETWORK_FAULT_SECS=4`、读写/进度间隔 2s/2s/5s）在 36.53s 内退出码 0，`events.log` 记录 `phase=complete elapsed_s=32 reads=10 read_points=10000 writes=13 good_updates=2013 bad_updates=2000 connected=3 disconnected=1 recovering=2 worker_reconnects=2 network_faults=1 reload_faults=1 restart_faults=1 spare_present=true`；`server.log` 出现增量应用日志且 error/warn/panic/拒绝/失败 为 0，无残留 `opcua-server`/`soak_24h` 进程。`cargo fmt --all -- --check`、`cargo check --workspace --all-targets` 通过；`cargo test --workspace` **849 passed / 0 failed / 9 ignored**（日志 `/tmp/opcua_t62_workspace_test.log`）。PowerShell 脚本已逐行静态审查（修正 `Select-String -Quiet` 布尔判定、嵌套引号与时间戳强转等兼容点），但本机无 PowerShell/Windows，未实际执行，不能声称通过 Windows 验证。
+    - 待执行（外部环境，已在 `[?]` 跟踪）：Windows 上先跑 §3.1 短时冒烟，再执行 `.\scripts\run_soak_24h.ps1 -ConfigurePower` 完成 24 小时运行并归档回填；24h 实测完成前不将本项视为工业级长期稳定验收通过。
 - [ ] **T6.3 扩展多客户端与故障组合场景**
     - 逐步验证 1/5/20 个客户端并发读写订阅，组合单客户端断开、Server 重启、证书轮换、热更新、慢消费者与客户端退出。
     - 验收：检查写入顺序、订阅恢复、会话/监控项清理与资源曲线；与纯 PointStore Criterion 基准分开统计。

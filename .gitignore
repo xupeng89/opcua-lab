@@ -1,3 +1,4 @@
 /target
 /config/pki
 .workbuddy/memory/
+/artifacts/
