@@ -1,6 +1,7 @@
 use serde::Deserialize;
 use std::collections::HashSet;
 
+use crate::domain::{AccessLevel, EngineeringRange, EngineeringUnit, WriteLimits};
 use crate::events::{EventConfig, EventTypeConfig};
 use crate::methods::MethodConfig;
 
@@ -78,6 +79,35 @@ impl PointIoType {
             Self::Ao => "模拟量输出",
             Self::Di => "开关量输入",
             Self::Do => "开关量输出",
+        }
+    }
+
+    /// 与数据类型的基础兼容矩阵（领域校验的唯一来源）。
+    ///
+    /// - `AI` / `AO`：数值标量与数值数组，支持合理的工业整数扩展；
+    /// - `DI` / `DO`：Boolean、整数（位/字状态）、Int32Array 与 Enum（多态离散量）。
+    ///
+    /// `String`、`Struct`、`Structure` 不与任何 IoType 兼容。
+    /// 若现场需要新的特殊组合，在此矩阵统一扩展并补充测试，不在单点配置中静默放行。
+    #[must_use]
+    pub const fn accepts_data_type(self, data_type: PointDataType) -> bool {
+        match self {
+            Self::Ai | Self::Ao => matches!(
+                data_type,
+                PointDataType::Double
+                    | PointDataType::Int32
+                    | PointDataType::Int64
+                    | PointDataType::DoubleArray
+                    | PointDataType::Int32Array
+            ),
+            Self::Di | Self::Do => matches!(
+                data_type,
+                PointDataType::Boolean
+                    | PointDataType::Int32
+                    | PointDataType::Int64
+                    | PointDataType::Int32Array
+                    | PointDataType::Enum
+            ),
         }
     }
 }
@@ -485,13 +515,15 @@ impl PointsConfig {
                     struct_type: None,
                     type_definition: None,
                     initial_value: Some(field.initial_value.clone()),
-                    access: field.access.clone(),
+                    access: field.access,
                     read_roles: point.read_roles.clone(),
                     write_roles: point.write_roles.clone(),
                     history: point.history,
                     sample_interval_ms: point.sample_interval_ms,
                     deadband: point.deadband,
                     simulation: None,
+                    engineering_range: field.engineering_range,
+                    write_limits: field.write_limits,
                     limits: field.limits,
                     struct_fields: None,
                     dtsp: field.dtsp.clone(),
@@ -721,7 +753,7 @@ pub struct PointConfig {
     #[serde(default)]
     pub struct_type: Option<String>,
     /// 变量类型：NodeId 文本（如 `i=2368`）或配置的 `[[variable_types]]` 的 `id`；
-    /// 缺省按数据类型选择（Double + limits 用 AnalogItemType，其余 BaseDataVariableType）。
+    /// 缺省按数据类型选择（数值标量 + 工程量程/旧 limits 用 AnalogItemType，其余 BaseDataVariableType）。
     #[serde(default)]
     pub type_definition: Option<String>,
     /// 标量/数组的初始值；`data_type = "struct"` 时不使用（值在字段里给出）。
@@ -747,7 +779,16 @@ pub struct PointConfig {
     #[serde(default)]
     pub stale_after_ms: Option<u64>,
     pub simulation: Option<SimulationConfig>,
-    /// 外部写入范围；缺省时回退到 simulation 的 min/max（兼容旧配置）。
+    /// 工程量程（EU Range）：仅数值标量有效，映射为 OPC UA `EURange`；不参与写入校验。
+    #[serde(default)]
+    pub engineering_range: Option<EngineeringRange>,
+    /// 外部允许写入的数值范围：仅数值标量有效；缺省回退旧 `limits` 与 simulation 区间（兼容旧配置）。
+    #[serde(default)]
+    pub write_limits: Option<WriteLimits>,
+    /// 旧版工艺限值（已弃用，保留兼容加载）：同时映射为 `engineering_range` 与 `write_limits`。
+    ///
+    /// 不能与 `engineering_range` / `write_limits` 同时配置；建议迁移到两个新字段。
+    #[serde(default)]
     pub limits: Option<LimitsConfig>,
     /// 结构体字段；仅 `data_type = "struct"` 时使用，加载时展开为「对象 + 子点位」。
     #[serde(default, rename = "struct")]
@@ -784,6 +825,45 @@ impl PointConfig {
             .or_else(|| self.source_stale_after_ms())
             .or(global_stale_after_ms)
             .unwrap_or(DEFAULT_STALE_AFTER_MS)
+    }
+
+    /// 点位允许具备的访问能力（`access` 的领域表达）。
+    #[must_use]
+    pub const fn access_level(&self) -> AccessLevel {
+        AccessLevel::from_point_access(self.access)
+    }
+
+    /// 工程单位领域类型：显示名称 + 可选 UNECE 编码（未配置 `engineering_unit_id` 时编码为 0）。
+    #[must_use]
+    pub fn engineering_unit_domain(&self) -> Option<EngineeringUnit> {
+        self.engineering_unit
+            .as_deref()
+            .map(|name| EngineeringUnit::new(name, self.engineering_unit_id.unwrap_or(0)))
+    }
+
+    /// 生效的工程量程：显式 `engineering_range` 优先，其次旧 `limits`（同时映射为量程）。
+    #[must_use]
+    pub fn effective_engineering_range(&self) -> Option<EngineeringRange> {
+        self.engineering_range
+            .or_else(|| self.limits.map(LimitsConfig::as_engineering_range))
+    }
+
+    /// 生效的外部写入限制：显式 `write_limits` > 旧 `limits` > simulation 的 min/max（兼容旧配置）。
+    #[must_use]
+    pub fn effective_write_limits(&self) -> Option<WriteLimits> {
+        self.write_limits
+            .or_else(|| self.limits.map(LimitsConfig::as_write_limits))
+            .or_else(|| {
+                self.simulation
+                    .as_ref()
+                    .map(|simulation| WriteLimits::new(simulation.min, simulation.max))
+            })
+    }
+
+    /// 是否使用了已弃用的旧 `[points.limits]` 配置。
+    #[must_use]
+    pub const fn uses_legacy_limits(&self) -> bool {
+        self.limits.is_some()
     }
 }
 
@@ -930,6 +1010,13 @@ pub struct StructFieldConfig {
     pub enum_type: Option<String>,
     pub initial_value: toml::Value,
     pub access: PointAccess,
+    /// 工程量程（EU Range）；仅数值标量字段有效。
+    #[serde(default)]
+    pub engineering_range: Option<EngineeringRange>,
+    /// 外部写入限制；仅数值标量字段有效。
+    #[serde(default)]
+    pub write_limits: Option<WriteLimits>,
+    /// 旧版工艺限值（已弃用，保留兼容加载）：同时映射为量程与写入限制。
     #[serde(default)]
     pub limits: Option<LimitsConfig>,
     /// 该字段展开点位的陈旧阈值（毫秒）；优先级与顶层点位配置一致。
@@ -938,6 +1025,22 @@ pub struct StructFieldConfig {
     /// DTSP 数据源映射；`data_type = "struct"` 的字段展开后成为独立子点位映射。
     #[serde(default)]
     pub dtsp: Option<DtspPointConfig>,
+}
+
+impl StructFieldConfig {
+    /// 生效的工程量程（显式 `engineering_range` 优先，其次旧 `limits`）。
+    #[must_use]
+    pub fn effective_engineering_range(&self) -> Option<EngineeringRange> {
+        self.engineering_range
+            .or_else(|| self.limits.map(LimitsConfig::as_engineering_range))
+    }
+
+    /// 生效的写入限制（显式 `write_limits` 优先，其次旧 `limits`）。
+    #[must_use]
+    pub fn effective_write_limits(&self) -> Option<WriteLimits> {
+        self.write_limits
+            .or_else(|| self.limits.map(LimitsConfig::as_write_limits))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -969,9 +1072,30 @@ impl PointDataType {
             _ => Some(-1),
         }
     }
+
+    /// 是否为受写入限制/工程量程约束的数值标量类型（Double / Int32 / Int64）。
+    pub const fn is_numeric_scalar(self) -> bool {
+        matches!(self, Self::Double | Self::Int32 | Self::Int64)
+    }
+
+    /// 配置文本名（snake_case），用于日志与错误信息。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Boolean => "boolean",
+            Self::Int32 => "int32",
+            Self::Int64 => "int64",
+            Self::Double => "double",
+            Self::String => "string",
+            Self::DoubleArray => "double_array",
+            Self::Int32Array => "int32_array",
+            Self::Struct => "struct",
+            Self::Enum => "enum",
+            Self::Structure => "structure",
+        }
+    }
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PointAccess {
     ReadOnly,
@@ -998,10 +1122,28 @@ pub enum SimulationMode {
     Increment,
 }
 
-/// 工艺限值：与 simulation 的仿真区间独立，当前用于 Double 外部写入校验。
+/// 旧版工艺限值（已弃用）：兼容旧配置加载。
+///
+/// 旧语义同时承担“工程量程（EURange）”与“外部写入校验”两项职责；新配置请改用
+/// `[points.engineering_range]` 与 `[points.write_limits]`。旧 `limits` 按
+/// **同时映射为工程量程与写入限制**迁移，语义不变。
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LimitsConfig {
     pub min: f64,
     pub max: f64,
+}
+
+impl LimitsConfig {
+    /// 旧 limits 映射出的工程量程。
+    #[must_use]
+    pub const fn as_engineering_range(self) -> crate::domain::EngineeringRange {
+        crate::domain::EngineeringRange::new(self.min, self.max)
+    }
+
+    /// 旧 limits 映射出的写入限制。
+    #[must_use]
+    pub const fn as_write_limits(self) -> crate::domain::WriteLimits {
+        crate::domain::WriteLimits::new(self.min, self.max)
+    }
 }

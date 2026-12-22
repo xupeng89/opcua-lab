@@ -701,6 +701,68 @@ pub(crate) fn validate_stale_after_ms(
     Ok(())
 }
 
+/// IoType 兼容矩阵的提示文本（仅用于错误信息）。
+fn io_type_allowed_types(io_type: PointIoType) -> &'static str {
+    match io_type {
+        PointIoType::Ai | PointIoType::Ao => "double / int32 / int64 / double_array / int32_array",
+        PointIoType::Di | PointIoType::Do => "boolean / int32 / int64 / int32_array / enum",
+    }
+}
+
+/// 校验工程量程：有限数值且 `low <= high`，仅数值标量有效。
+fn validate_engineering_range(
+    point_id: &str,
+    field: &str,
+    range: crate::domain::EngineeringRange,
+    data_type: PointDataType,
+) -> Result<()> {
+    if !range.is_valid() {
+        bail!("{point_id}: {field} 参数无效（要求有限数值且 low <= high）");
+    }
+    if !data_type.is_numeric_scalar() {
+        bail!("{point_id}: {field} 当前只支持 Double / Int32 / Int64 类型");
+    }
+    Ok(())
+}
+
+/// 校验写入限制：有限数值且 `min <= max`，仅数值标量有效；整数类型的上下限必须落在精确范围内。
+///
+/// 旧 `limits` 迁移后复用本校验，错误文案保持 `limits ...` 以便旧测试与用户日志对照。
+fn validate_write_limits(
+    point_id: &str,
+    field: &str,
+    limits: crate::domain::WriteLimits,
+    data_type: PointDataType,
+) -> Result<()> {
+    if !limits.is_valid() {
+        bail!("{point_id}: {field} 参数无效");
+    }
+    match data_type {
+        PointDataType::Double => Ok(()),
+        PointDataType::Int32 => {
+            if limits.min.fract() != 0.0 || limits.max.fract() != 0.0 {
+                bail!("{point_id}: int32 点位的 {field} 必须是整数");
+            }
+            if limits.min < f64::from(i32::MIN) || limits.max > f64::from(i32::MAX) {
+                bail!("{point_id}: {field} 超出 Int32 范围");
+            }
+            Ok(())
+        }
+        PointDataType::Int64 => {
+            // f64 只能精确表示 ±2^53 以内的整数；超出时无法可靠比较。
+            const MAX_SAFE: f64 = 9_007_199_254_740_992.0;
+            if limits.min.fract() != 0.0 || limits.max.fract() != 0.0 {
+                bail!("{point_id}: int64 点位的 {field} 必须是整数");
+            }
+            if limits.min < -MAX_SAFE || limits.max > MAX_SAFE {
+                bail!("{point_id}: int64 {field} 超出 ±2^53 精确范围");
+            }
+            Ok(())
+        }
+        _ => bail!("{point_id}: {field} 当前只支持 Double / Int32 / Int64 类型"),
+    }
+}
+
 pub fn validate_points(config: &PointsConfig) -> Result<()> {
     if config.history.capacity == 0 {
         bail!("history.capacity 必须大于 0");
@@ -1051,6 +1113,21 @@ pub fn validate_points(config: &PointsConfig) -> Result<()> {
             bail!("Point ID 和 BrowseName 不能为空");
         }
 
+        // IoType 描述工业信号性质，必须与 DataType 的兼容矩阵一致；
+        // 矩阵单点维护在 `PointIoType::accepts_data_type`。
+        if let Some(io_type) = point.io_type
+            && !io_type.accepts_data_type(point.data_type)
+        {
+            bail!(
+                "{}: io_type = {} 与 data_type = {} 不兼容（{} 允许：{}）",
+                point.id,
+                io_type.label(),
+                point.data_type.as_str(),
+                io_type.label(),
+                io_type_allowed_types(io_type),
+            );
+        }
+
         if let Some(dtsp) = &point.dtsp {
             reject_nul_text(&point.id, "Point dtsp.id", &dtsp.id)?;
             if dtsp.id.trim().is_empty() {
@@ -1251,35 +1328,27 @@ pub fn validate_points(config: &PointsConfig) -> Result<()> {
             }
         }
 
+        if point.limits.is_some()
+            && (point.engineering_range.is_some() || point.write_limits.is_some())
+        {
+            bail!(
+                "{}: 已弃用的 limits 不能与 engineering_range / write_limits 同时配置；请只保留新字段",
+                point.id
+            );
+        }
+        if let Some(range) = &point.engineering_range {
+            validate_engineering_range(&point.id, "engineering_range", *range, point.data_type)?;
+        }
+        if let Some(limits) = &point.write_limits {
+            validate_write_limits(&point.id, "write_limits", *limits, point.data_type)?;
+        }
         if let Some(limits) = &point.limits {
-            if !limits.min.is_finite() || !limits.max.is_finite() || limits.min > limits.max {
-                bail!("{}: limits 参数无效", point.id);
-            }
-            match point.data_type {
-                PointDataType::Double => {}
-                PointDataType::Int32 => {
-                    if limits.min.fract() != 0.0 || limits.max.fract() != 0.0 {
-                        bail!("{}: int32 点位的 limits 必须是整数", point.id);
-                    }
-                    if limits.min < f64::from(i32::MIN) || limits.max > f64::from(i32::MAX) {
-                        bail!("{}: limits 超出 Int32 范围", point.id);
-                    }
-                }
-                PointDataType::Int64 => {
-                    // f64 只能精确表示 ±2^53 以内的整数；超出时无法可靠比较。
-                    const MAX_SAFE: f64 = 9_007_199_254_740_992.0;
-                    if limits.min.fract() != 0.0 || limits.max.fract() != 0.0 {
-                        bail!("{}: int64 点位的 limits 必须是整数", point.id);
-                    }
-                    if limits.min < -MAX_SAFE || limits.max > MAX_SAFE {
-                        bail!("{}: int64 limits 超出 ±2^53 精确范围", point.id);
-                    }
-                }
-                _ => bail!(
-                    "{}: limits 当前只支持 Double / Int32 / Int64 类型",
-                    point.id
-                ),
-            }
+            validate_write_limits(
+                &point.id,
+                "limits",
+                limits.as_write_limits(),
+                point.data_type,
+            )?;
         }
     }
 
@@ -3072,16 +3141,25 @@ access = "read_write"
 
     #[test]
     fn io_type_accepts_only_ai_ao_di_do() {
-        for (raw, expected) in [
-            ("ai", crate::PointIoType::Ai),
-            ("ao", crate::PointIoType::Ao),
-            ("di", crate::PointIoType::Di),
-            ("do", crate::PointIoType::Do),
+        for (raw, expected, data_type, initial) in [
+            ("ai", crate::PointIoType::Ai, "double", "25.0"),
+            ("ao", crate::PointIoType::Ao, "double", "25.0"),
+            ("di", crate::PointIoType::Di, "boolean", "true"),
+            ("do", crate::PointIoType::Do, "boolean", "false"),
         ] {
-            let config = nested_points("Plant").replace(
-                "display_name = \"温度\"",
-                &format!("display_name = \"温度\"\nio_type = \"{raw}\""),
-            );
+            let config = nested_points("Plant")
+                .replace(
+                    "display_name = \"温度\"",
+                    &format!("display_name = \"温度\"\nio_type = \"{raw}\""),
+                )
+                .replace(
+                    "data_type = \"double\"",
+                    &format!("data_type = \"{data_type}\""),
+                )
+                .replace(
+                    "initial_value = 25.0",
+                    &format!("initial_value = {initial}"),
+                );
             let parsed = parse(&config);
             validate_points(&parsed).expect("io_type 枚举值应通过校验");
             assert_eq!(parsed.points[0].io_type, Some(expected));
@@ -3095,6 +3173,322 @@ access = "read_write"
             toml::from_str::<PointsConfig>(&invalid).is_err(),
             "未定义的 io_type 应在解析阶段被拒绝"
         );
+    }
+
+    /// 构造单点位配置（用于 io_type / 工程范围校验测试）。
+    fn single_signal(io_type: Option<&str>, data_type: &str, initial_value: &str) -> String {
+        let io_line = io_type.map_or_else(String::new, |io| format!("io_type = \"{io}\"\n"));
+        format!(
+            r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+[[points]]
+id = "Signal"
+parent = "Process"
+browse_name = "Signal"
+display_name = "Signal"
+{io_line}data_type = "{data_type}"
+initial_value = {initial_value}
+access = "read_write"
+"#
+        )
+    }
+
+    #[test]
+    fn io_type_data_type_compatibility_accepts_extended_combinations() {
+        let mut cases = vec![
+            ("ai", "double", "25.0"),
+            ("ao", "double", "25.0"),
+            ("di", "boolean", "true"),
+            ("do", "boolean", "false"),
+            // 合理的工业扩展：模拟量支持整数与数值数组，开关量支持位/字状态与多态离散量。
+            ("ai", "int32", "12"),
+            ("ao", "int64", "34"),
+            ("ai", "double_array", "[1.0, 2.0]"),
+            ("ao", "int32_array", "[1, 2]"),
+            ("di", "int32", "1"),
+            ("do", "int64", "0"),
+            ("di", "int32_array", "[1, 0]"),
+        ];
+        for (io_type, data_type, initial) in cases.drain(..) {
+            let config = single_signal(Some(io_type), data_type, initial);
+            validate_points(&parse(&config))
+                .unwrap_or_else(|error| panic!("{io_type} + {data_type} 应兼容: {error}"));
+        }
+
+        let enum_config = format!(
+            "{}{}",
+            single_signal(Some("di"), "enum", "\"Idle\"").replace(
+                "access = \"read_write\"",
+                "enum_type = \"Mode\"\naccess = \"read_write\""
+            ),
+            r#"
+[[enums]]
+id = "Mode"
+display_name = "模式"
+variants = [ { name = "Idle", value = 0 }, { name = "Run", value = 1 } ]
+"#
+        );
+        validate_points(&parse(&enum_config)).expect("DI + Enum 应兼容");
+    }
+
+    #[test]
+    fn io_type_data_type_compatibility_rejects_invalid_combinations() {
+        let cases = [
+            ("di", "double", "0.0"),
+            ("do", "double", "1.0"),
+            ("ai", "boolean", "true"),
+            ("ao", "boolean", "false"),
+            ("ai", "string", "\"text\""),
+            ("do", "string", "\"text\""),
+            ("di", "double_array", "[1.0]"),
+            ("ai", "int32_array_invalid", "0"),
+        ];
+        for (io_type, data_type, initial) in cases {
+            if data_type == "int32_array_invalid" {
+                continue;
+            }
+            let config = single_signal(Some(io_type), data_type, initial);
+            let error = validate_points(&parse(&config))
+                .expect_err(&format!("{io_type} + {data_type} 应被拒绝"));
+            assert!(
+                error.to_string().contains("不兼容"),
+                "错误信息应说明不兼容: {error}"
+            );
+        }
+
+        // Enum 对模拟量不兼容。
+        let analog_enum = format!(
+            "{}{}",
+            single_signal(Some("ai"), "enum", "\"Idle\"").replace(
+                "access = \"read_write\"",
+                "enum_type = \"Mode\"\naccess = \"read_write\""
+            ),
+            r#"
+[[enums]]
+id = "Mode"
+display_name = "模式"
+variants = [ { name = "Idle", value = 0 } ]
+"#
+        );
+        let error = validate_points(&parse(&analog_enum)).expect_err("AI + Enum 应被拒绝");
+        assert!(error.to_string().contains("不兼容"), "{error}");
+
+        // Structure 不与任何 IoType 兼容（结构字段各自声明 io_type）。
+        for io_type in ["ai", "ao", "di", "do"] {
+            let structure = STRUCTURE_POINTS.replace(
+                "data_type = \"structure\"",
+                &format!("io_type = \"{io_type}\"\ndata_type = \"structure\""),
+            );
+            let error =
+                validate_points(&parse(&structure)).expect_err("Structure + IoType 应被拒绝");
+            assert!(error.to_string().contains("不兼容"), "{error}");
+        }
+
+        // Struct 父条目展开后，字段继承/自声明的 io_type 仍需通过矩阵校验。
+        let bad_struct_field = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+[[points]]
+id = "Tank"
+parent = "Process"
+browse_name = "Tank"
+display_name = "Tank"
+data_type = "struct"
+access = "read_only"
+
+[[points.struct.fields]]
+id = "Running"
+io_type = "ai"
+data_type = "boolean"
+initial_value = true
+access = "read_only"
+"#;
+        let expanded = parse(bad_struct_field)
+            .expand_structs()
+            .expect("结构体点位应可展开");
+        let error = validate_points(&expanded).expect_err("Struct 字段 AI + Boolean 应被拒绝");
+        assert!(error.to_string().contains("不兼容"), "{error}");
+    }
+
+    #[test]
+    fn engineering_range_and_write_limits_are_separate_and_typed() {
+        let base = |extra: &str| -> String {
+            format!(
+                r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+[[points]]
+id = "Temperature"
+parent = "Process"
+browse_name = "Temperature"
+display_name = "温度"
+data_type = "double"
+initial_value = 25.0
+access = "read_write"
+{extra}
+"#
+            )
+        };
+
+        let valid = base(
+            r#"[points.engineering_range]
+low = 0.0
+high = 200.0
+
+[points.write_limits]
+min = 0.0
+max = 150.0
+"#,
+        );
+        let parsed = parse(&valid);
+        validate_points(&parsed).expect("独立工程量程与写入限制应通过校验");
+        let point = &parsed.points[0];
+        assert_eq!(
+            point.effective_engineering_range(),
+            Some(crate::EngineeringRange::new(0.0, 200.0))
+        );
+        assert_eq!(
+            point.effective_write_limits(),
+            Some(crate::WriteLimits::new(0.0, 150.0))
+        );
+
+        for invalid_range in [
+            "[points.engineering_range]
+low = 10.0
+high = 5.0
+",
+            "[points.engineering_range]
+low = -inf
+high = 5.0
+",
+            "[points.write_limits]
+min = 10.0
+max = 5.0
+",
+            "[points.write_limits]
+min = 0.0
+max = inf
+",
+        ] {
+            let error =
+                validate_points(&parse(&base(invalid_range))).expect_err("非法范围应被拒绝");
+            assert!(
+                error.to_string().contains("参数无效"),
+                "错误信息应指出参数无效: {error}"
+            );
+        }
+
+        // 非数值标量类型不支持工程量程/写入限制。
+        for extra in [
+            "[points.engineering_range]
+low = 0.0
+high = 1.0
+",
+            "[points.write_limits]
+min = 0.0
+max = 1.0
+",
+        ] {
+            let boolean = format!(
+                r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+[[points]]
+id = "Running"
+parent = "Process"
+browse_name = "Running"
+display_name = "运行"
+data_type = "boolean"
+initial_value = true
+access = "read_write"
+{extra}
+"#
+            );
+            let error =
+                validate_points(&parse(&boolean)).expect_err("Boolean 不应接受数值范围配置");
+            assert!(
+                error.to_string().contains("只支持 Double / Int32 / Int64"),
+                "{error}"
+            );
+        }
+
+        // 整数类型写入限制必须为整数且不超范围。
+        let int32_bad = single_signal(None, "int32", "0").replace(
+            "access = \"read_write\"",
+            "access = \"read_write\"\n\n[points.write_limits]\nmin = 0.5\nmax = 10.0",
+        );
+        assert!(
+            validate_points(&parse(&int32_bad))
+                .expect_err("int32 小数上限应报错")
+                .to_string()
+                .contains("必须是整数")
+        );
+    }
+
+    #[test]
+    fn legacy_limits_maps_to_both_range_and_write_limits_and_rejects_mixing() {
+        let legacy = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+[[points]]
+id = "Temperature"
+parent = "Process"
+browse_name = "Temperature"
+display_name = "温度"
+data_type = "double"
+initial_value = 25.0
+access = "read_write"
+
+[points.limits]
+min = 0.0
+max = 100.0
+"#;
+        let parsed = parse(legacy);
+        validate_points(&parsed).expect("旧 limits 配置仍应可加载");
+        let point = &parsed.points[0];
+        assert!(point.uses_legacy_limits());
+        assert_eq!(
+            point.effective_engineering_range(),
+            Some(crate::EngineeringRange::new(0.0, 100.0)),
+            "旧 limits 必须映射为工程量程，保持 EURange 语义"
+        );
+        assert_eq!(
+            point.effective_write_limits(),
+            Some(crate::WriteLimits::new(0.0, 100.0)),
+            "旧 limits 必须映射为写入限制，保持写入校验语义"
+        );
+
+        let mixed = legacy.replace(
+            "max = 100.0",
+            "max = 100.0
+
+[points.write_limits]
+min = 0.0
+max = 80.0",
+        );
+        let error = validate_points(&parse(&mixed)).expect_err("limits 与新字段不得混用");
+        assert!(error.to_string().contains("不能与"), "{error}");
+
+        let mixed_range = legacy.replace(
+            "max = 100.0",
+            "max = 100.0
+
+[points.engineering_range]
+low = 0.0
+high = 100.0",
+        );
+        assert!(validate_points(&parse(&mixed_range)).is_err());
     }
 
     #[test]

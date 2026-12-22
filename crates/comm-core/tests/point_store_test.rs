@@ -84,9 +84,9 @@ fn write_external_distinguishes_missing_metadata_from_missing_point() {
         .register_metadata(
             "T".into(),
             comm_core::PointMetadata {
-                writable: true,
-                min: None,
-                max: None,
+                access: comm_core::AccessLevel::READ_WRITE,
+                write_limits: None,
+                ..comm_core::PointMetadata::default()
             },
         )
         .unwrap();
@@ -103,9 +103,9 @@ fn unregister_removes_value_and_metadata_idempotently() {
         .register_metadata(
             "T".into(),
             comm_core::PointMetadata {
-                writable: true,
-                min: None,
-                max: None,
+                access: comm_core::AccessLevel::READ_WRITE,
+                write_limits: None,
+                ..comm_core::PointMetadata::default()
             },
         )
         .unwrap();
@@ -130,9 +130,9 @@ fn write_external_enforces_limits_for_integer_scalars() {
         .register_metadata(
             "Level".into(),
             comm_core::PointMetadata {
-                writable: true,
-                min: Some(0.0),
-                max: Some(100.0),
+                access: comm_core::AccessLevel::READ_WRITE,
+                write_limits: Some(comm_core::WriteLimits::new(0.0, 100.0)),
+                ..comm_core::PointMetadata::default()
             },
         )
         .unwrap();
@@ -157,9 +157,9 @@ fn write_external_enforces_limits_for_integer_scalars() {
         .register_metadata(
             "Big".into(),
             comm_core::PointMetadata {
-                writable: true,
-                min: Some(-1000.0),
-                max: Some(1000.0),
+                access: comm_core::AccessLevel::READ_WRITE,
+                write_limits: Some(comm_core::WriteLimits::new(-1000.0, 1000.0)),
+                ..comm_core::PointMetadata::default()
             },
         )
         .unwrap();
@@ -204,9 +204,9 @@ fn structure_value_round_trips_and_skips_numeric_limits() {
         .register_metadata(
             "Pid".into(),
             comm_core::PointMetadata {
-                writable: true,
-                min: Some(0.0),
-                max: Some(1.0),
+                access: comm_core::AccessLevel::READ_WRITE,
+                write_limits: Some(comm_core::WriteLimits::new(0.0, 1.0)),
+                ..comm_core::PointMetadata::default()
             },
         )
         .unwrap();
@@ -251,9 +251,9 @@ fn reject_embedded_nul_strings() {
         .register_metadata(
             "Label".into(),
             comm_core::PointMetadata {
-                writable: true,
-                min: None,
-                max: None,
+                access: comm_core::AccessLevel::READ_WRITE,
+                write_limits: None,
+                ..comm_core::PointMetadata::default()
             },
         )
         .unwrap();
@@ -288,4 +288,108 @@ fn reject_embedded_nul_strings() {
             Err(PointError::InvalidValue(_))
         ));
     }
+}
+
+#[test]
+fn write_limits_are_independent_of_engineering_range_and_skip_non_numeric_types() {
+    let store = PointStore::new(128);
+    store
+        .register("Temperature", PointValue::Double(25.0))
+        .unwrap();
+    store
+        .register_metadata(
+            "Temperature".into(),
+            comm_core::PointMetadata {
+                access: comm_core::AccessLevel::READ_WRITE,
+                engineering_unit: Some(comm_core::EngineeringUnit::new("°C", 4408652)),
+                engineering_range: Some(comm_core::EngineeringRange::new(0.0, 200.0)),
+                write_limits: Some(comm_core::WriteLimits::new(0.0, 150.0)),
+            },
+        )
+        .unwrap();
+
+    // 写入限制含边界；超过写入限制被拒，即使仍处于工程量程 0..200 内。
+    store
+        .write_external("Temperature", PointValue::Double(150.0))
+        .expect("边界值允许写入");
+    assert!(matches!(
+        store.write_external("Temperature", PointValue::Double(150.1)),
+        Err(PointError::OutOfRange { .. })
+    ));
+    assert!(matches!(
+        store.write_external("Temperature", PointValue::Double(180.0)),
+        Err(PointError::OutOfRange { .. })
+    ));
+    assert!(matches!(
+        store.write_external("Temperature", PointValue::Double(-0.1)),
+        Err(PointError::OutOfRange { .. })
+    ));
+
+    // 只有工程量程、没有写入限制时不做写入校验。
+    store.register("Pressure", PointValue::Double(1.0)).unwrap();
+    store
+        .register_metadata(
+            "Pressure".into(),
+            comm_core::PointMetadata {
+                access: comm_core::AccessLevel::READ_WRITE,
+                engineering_range: Some(comm_core::EngineeringRange::new(0.0, 10.0)),
+                ..comm_core::PointMetadata::default()
+            },
+        )
+        .unwrap();
+    store
+        .write_external("Pressure", PointValue::Double(500.0))
+        .expect("工程量程不参与写入校验");
+
+    // 非数值类型不做数值范围校验（即使元数据里带 write_limits）。
+    store
+        .register("Label", PointValue::String("old".into()))
+        .unwrap();
+    store
+        .register_metadata(
+            "Label".into(),
+            comm_core::PointMetadata {
+                access: comm_core::AccessLevel::READ_WRITE,
+                write_limits: Some(comm_core::WriteLimits::new(0.0, 1.0)),
+                ..comm_core::PointMetadata::default()
+            },
+        )
+        .unwrap();
+    store
+        .write_external("Label", PointValue::String("new".into()))
+        .expect("String 不受数值写入限制约束");
+
+    store
+        .register("Running", PointValue::Boolean(false))
+        .unwrap();
+    store
+        .register_metadata(
+            "Running".into(),
+            comm_core::PointMetadata {
+                access: comm_core::AccessLevel::READ_WRITE,
+                write_limits: Some(comm_core::WriteLimits::new(0.0, 1.0)),
+                ..comm_core::PointMetadata::default()
+            },
+        )
+        .unwrap();
+    store
+        .write_external("Running", PointValue::Boolean(true))
+        .expect("Boolean 不受数值写入限制约束");
+
+    // 只读点位即使带 write_limits 也不能写。
+    store.register("Locked", PointValue::Double(0.0)).unwrap();
+    store
+        .register_metadata(
+            "Locked".into(),
+            comm_core::PointMetadata {
+                access: comm_core::AccessLevel::READ_ONLY,
+                write_limits: Some(comm_core::WriteLimits::new(0.0, 10.0)),
+                ..comm_core::PointMetadata::default()
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        store.write_external("Locked", PointValue::Double(1.0)),
+        Err(PointError::NotWritable(_))
+    ));
 }

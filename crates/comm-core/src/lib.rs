@@ -21,8 +21,9 @@ pub use error::PointError;
 pub use event::{PointEvent, RuntimeEvent};
 pub use identity::{ExternalIdentity, PointRegistry, RemotePointMapping};
 pub use point::{
-    DataFreshness, FreshnessPolicy, PointMetadata, PointQuality, PointState, PointValue,
-    StructureField, StructureFieldValue, StructureValue,
+    AccessLevel, DataFreshness, ENGINEERING_UNIT_NAMESPACE_URI, EngineeringRange, EngineeringUnit,
+    FreshnessPolicy, PointMetadata, PointQuality, PointState, PointValue, StructureField,
+    StructureFieldValue, StructureValue, UserAccessLevel, WriteLimits,
 };
 pub mod source;
 pub mod write_back;

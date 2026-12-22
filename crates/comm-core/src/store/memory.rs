@@ -129,27 +129,30 @@ impl PointStore {
             }
         };
 
-        if !metadata.writable {
+        if !metadata.access.can_write() {
             return Err(PointError::NotWritable(id.to_string()));
         }
 
-        // 数值标量（Double / Int32 / Int64）都受 limits 约束；整数比较时按 f64 提升，
-        // 配置层已限制 Int32 全范围与 Int64 ±2^53 的精确整数范围。
+        // 写入限制仅约束数值标量（Double / Int32 / Int64）；String、Boolean、数组、
+        // 结构与枚举等类型不做不合理的数值范围校验。整数按 f64 提升比较，配置层已限制
+        // Int32 全范围与 Int64 ±2^53 的精确整数范围。
         let numeric = match &value {
             PointValue::Double(v) => Some(*v),
             PointValue::Int32(v) => Some(f64::from(*v)),
             PointValue::Int64(v) => Some(*v as f64),
             _ => None,
         };
-        if let Some(number) = numeric
-            && (!number.is_finite()
-                || metadata.min.is_some_and(|min| number < min)
-                || metadata.max.is_some_and(|max| number > max))
-        {
-            return Err(PointError::OutOfRange {
-                id: id.to_string(),
-                value: number,
-            });
+        if let Some(number) = numeric {
+            let out_of_range = !number.is_finite()
+                || metadata
+                    .write_limits
+                    .is_some_and(|limits| !limits.allows(number));
+            if out_of_range {
+                return Err(PointError::OutOfRange {
+                    id: id.to_string(),
+                    value: number,
+                });
+            }
         }
 
         self.update(id, value)

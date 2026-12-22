@@ -2,6 +2,7 @@
 //!
 //! 与协议无关——`comm-core` 不感知 open62541 或任何通信协议的存在。
 
+use comm_points::{AccessLevel, EngineeringRange, EngineeringUnit, WriteLimits};
 use serde::{Deserialize, Serialize};
 use std::time::{Instant, SystemTime};
 
@@ -77,9 +78,26 @@ pub struct PointState {
     pub revision: u64,
 }
 
-#[derive(Debug, Clone)]
+/// 点位运行时元数据（协议无关）。
+///
+/// - `access`：点位允许具备的访问能力（由配置 `access` 决定，对应 UA `AccessLevel`）；
+///   当前用户的有效访问能力由授权层按角色裁剪（`UserAccessLevel`），不存放在这里。
+/// - `engineering_unit` / `engineering_range`：工程元数据，仅用于展示与协议映射，
+///   不参与写入校验；`engineering_range` 对应 UA `EURange`。
+/// - `write_limits`：外部允许写入的数值范围，仅约束数值标量（Double/Int32/Int64），
+///   与工程量程分离。
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct PointMetadata {
-    pub writable: bool,
-    pub min: Option<f64>,
-    pub max: Option<f64>,
+    pub access: AccessLevel,
+    pub engineering_unit: Option<EngineeringUnit>,
+    pub engineering_range: Option<EngineeringRange>,
+    pub write_limits: Option<WriteLimits>,
+}
+
+impl PointMetadata {
+    /// 点位是否允许外部写入（访问能力包含写位）。
+    #[must_use]
+    pub const fn is_writable(&self) -> bool {
+        self.access.can_write()
+    }
 }
