@@ -12,7 +12,7 @@ name = "DTSP Communication Server (no security)"
 config_version = 1
 
 [[connections]]
-id = "opcua-main"
+id = "opcua-simple"
 protocol = "opcua"
 role = "server"
 enabled = true
