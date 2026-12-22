@@ -5,11 +5,14 @@
 //! 或“随 Server 存活的对象”形式创建，不能借用外部的临时值。
 
 use crate::authorization::Authorization;
-use crate::data_source::{PointDataSource, WriteStats};
+use crate::data_source::{
+    FreshnessTableSlot, PointDataSource, WriteStats, build_freshness_table, policy_for_point,
+    refresh_freshness_table,
+};
 use crate::security::SecuritySettings;
 use anyhow::{Context, Result};
 use comm_config::OpcuaConfig;
-use comm_core::{PointStore, PointValue};
+use comm_core::{FreshnessPolicy, PointStore, PointValue};
 use comm_points::{
     EnumConfig, EventFieldType, EventTypeConfig, ObjectConfig, ObjectTypeConfig, PointAccess,
     PointConfig, PointDataType, PointsConfig, StructTypeConfig, VariableTypeConfig, ViewConfig,
@@ -307,6 +310,17 @@ pub(crate) struct NodeLayout {
     pub(crate) variable_types: HashMap<String, (u16, ua::NodeId)>,
     pub(crate) object_types: HashMap<String, (u16, ua::NodeId)>,
     pub(crate) event_types: HashMap<String, (u16, ua::NodeId)>,
+    /// 本连接全局 `reliability.stale_after_ms` 解析出的策略，热更新重算逐点策略时复用。
+    pub(crate) global_freshness: FreshnessPolicy,
+    /// 与所有点位数据源共享的逐点陈旧策略槽。
+    pub(crate) freshness: FreshnessTableSlot,
+}
+
+impl NodeLayout {
+    /// 用新的点位配置刷新共享策略槽；不重建节点、不重置已有点位的接收时间。
+    pub(crate) fn refresh_freshness(&self, points: &PointsConfig) {
+        refresh_freshness_table(&self.freshness, points, self.global_freshness);
+    }
 }
 /// 给业务节点挂一个只读字符串 Property 子节点（`HasProperty`）。
 ///
@@ -1197,6 +1211,11 @@ pub(crate) fn configure_server(
     }
 
     let security = SecuritySettings::from_config(opcua)?;
+    let reliability =
+        crate::reliability::ReliabilitySettings::from_config(opcua.reliability.as_ref())
+            .context("解析 Server reliability 配置失败")?;
+    let global_freshness = reliability.stale_after;
+    let freshness = build_freshness_table(points, global_freshness);
     let authorization = Authorization::from_config(&security, points)?.map(Arc::new);
     let (server, runner) = build_server(endpoint, &security, authorization.as_deref())?;
     // 始终安装历史回调：关闭时回调返回不支持，开启/关闭可在热重载中在线切换。
@@ -1825,6 +1844,8 @@ pub(crate) fn configure_server(
         variable_types: variable_types.clone(),
         object_types: object_types.clone(),
         event_types: event_type_nodes,
+        global_freshness,
+        freshness,
     };
 
     // 创建 OPC UA Variable 节点（读写都由 PointDataSource 回调处理）
@@ -2583,6 +2604,8 @@ pub(crate) fn register_point_node(
                 history: Arc::clone(history),
                 enum_type,
                 structure,
+                freshness: Arc::clone(&layout.freshness),
+                default_freshness: policy_for_point(point, layout.global_freshness),
             },
         )
         .with_context(|| format!("注册点位 {} 的变量节点失败", point.id))?;
@@ -2902,6 +2925,8 @@ fn update_point_data_type_reference(
                 history: Arc::clone(history),
                 enum_type,
                 structure,
+                freshness: Arc::clone(&layout.freshness),
+                default_freshness: policy_for_point(point, layout.global_freshness),
             },
         )
         .with_context(|| format!("替换点位 {} 的数据源失败", point.id))?;

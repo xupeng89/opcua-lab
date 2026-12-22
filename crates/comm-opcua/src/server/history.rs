@@ -4535,6 +4535,8 @@ mod tests {
             value: PointValue::Double(value),
             quality,
             timestamp,
+            received_at_mono: std::time::Instant::now(),
+            received_at_wall: timestamp,
             revision: 0,
         }
     }
@@ -5070,6 +5072,8 @@ mod tests {
                 value: PointValue::Double(2.0),
                 quality: PointQuality::Good,
                 timestamp: now,
+                received_at_mono: std::time::Instant::now(),
+                received_at_wall: now,
                 revision: 0,
             },
         );
@@ -6126,6 +6130,8 @@ mod tests {
                     value: PointValue::Int64(value),
                     quality: PointQuality::Good,
                     timestamp: start + Duration::from_secs(offset),
+                    received_at_mono: std::time::Instant::now(),
+                    received_at_wall: start + Duration::from_secs(offset),
                     revision: offset,
                 },
             );

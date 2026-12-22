@@ -11,7 +11,7 @@ use crate::{
 use std::{
     collections::HashMap,
     sync::{Arc, RwLock},
-    time::SystemTime,
+    time::{Instant, SystemTime},
 };
 use tokio::sync::broadcast;
 
@@ -58,13 +58,17 @@ impl PointStore {
             return Err(PointError::AlreadyExists(id));
         }
 
+        let received_at_wall = SystemTime::now();
+        let received_at_mono = Instant::now();
         points.insert(
             id.clone(),
             PointState {
                 id,
                 value,
                 quality: PointQuality::Good,
-                timestamp: SystemTime::now(),
+                timestamp: received_at_wall,
+                received_at_mono,
+                received_at_wall,
                 revision: 0,
             },
         );
@@ -220,9 +224,13 @@ impl PointStore {
             return Err(PointError::TypeMismatch(id.into()));
         }
 
+        let received_at_mono = Instant::now();
+        let received_at_wall = SystemTime::now();
         point.value = value;
         point.quality = quality;
-        point.timestamp = source_time.unwrap_or_else(SystemTime::now);
+        point.timestamp = source_time.unwrap_or(received_at_wall);
+        point.received_at_mono = received_at_mono;
+        point.received_at_wall = received_at_wall;
         point.revision += 1;
 
         let state = point.clone();
@@ -330,7 +338,8 @@ mod tests {
             .register("Temperature", PointValue::Double(0.0))
             .unwrap();
         // 一小时前采集的陈旧样本：应携带采集时间，而不是被盖上接收时间。
-        let acquired = SystemTime::now() - Duration::from_secs(3600);
+        let before = SystemTime::now();
+        let acquired = before - Duration::from_secs(3600);
         let state = store
             .update_with_quality_at(
                 "Temperature",
@@ -340,6 +349,14 @@ mod tests {
             )
             .unwrap();
         assert_eq!(state.timestamp, acquired);
+        assert!(
+            state.received_at_wall >= before,
+            "received_at_wall 应记录本进程实际接收墙钟，而不是设备采集时间"
+        );
+        assert!(
+            state.received_at_mono.elapsed() < Duration::from_secs(5),
+            "received_at_mono 应记录本地单调接收时刻"
+        );
     }
 
     #[test]
@@ -353,5 +370,7 @@ mod tests {
             .update_with_quality("Temperature", PointValue::Double(25.0), PointQuality::Good)
             .unwrap();
         assert!(state.timestamp >= before);
+        assert_eq!(state.timestamp, state.received_at_wall);
+        assert!(state.received_at_mono.elapsed() < Duration::from_secs(5));
     }
 }

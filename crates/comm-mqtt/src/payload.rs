@@ -262,6 +262,8 @@ mod tests {
             value,
             quality: PointQuality::Good,
             timestamp: UNIX_EPOCH + Duration::from_millis(1_763_500_000_000),
+            received_at_mono: std::time::Instant::now(),
+            received_at_wall: UNIX_EPOCH + Duration::from_millis(1_763_500_000_000),
             revision: 7,
         }
     }

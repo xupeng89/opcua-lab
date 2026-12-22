@@ -899,6 +899,7 @@ mod tests {
             history: true,
             sample_interval_ms: None,
             deadband: None,
+            stale_after_ms: None,
             simulation: None,
             limits: None,
             struct_fields: None,

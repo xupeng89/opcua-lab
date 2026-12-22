@@ -3,7 +3,7 @@
 //! 与协议无关——`comm-core` 不感知 open62541 或任何通信协议的存在。
 
 use serde::{Deserialize, Serialize};
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
@@ -68,7 +68,12 @@ pub struct PointState {
     pub id: String,
     pub value: PointValue,
     pub quality: PointQuality,
+    /// 有效源时间：优先设备采样时间，缺失时为本地接收墙钟；对外映射为 OPC UA SourceTimestamp。
     pub timestamp: SystemTime,
+    /// 本进程收到该样本的单调时钟时刻；陈旧判定只用它，不受设备时钟漂移/回拨影响。
+    pub received_at_mono: Instant,
+    /// 本进程收到该样本的墙钟时刻；用于展示/审计及源时间缺失时的回退。
+    pub received_at_wall: SystemTime,
     pub revision: u64,
 }
 

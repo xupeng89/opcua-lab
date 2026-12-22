@@ -321,13 +321,24 @@
 
 ### T4.2 增加按点位/数据源配置的陈旧阈值
 
-- [ ] 在 `comm-points` 配置模型中设计可选 `stale_after_ms`，优先级建议：点位配置 > 数据源配置 > 全局 `reliability.stale_after_ms` > 默认值。
-- [ ] 校验 0 值、过大值与配置热更新行为。
-- [ ] 保持现有默认值与旧配置兼容。
+- [x] 在 `comm-points` 配置模型中设计可选 `stale_after_ms`，优先级建议：点位配置 > 数据源配置 > 全局 `reliability.stale_after_ms` > 默认值。
+- [x] 校验 0 值、过大值与配置热更新行为。
+- [x] 保持现有默认值与旧配置兼容。
 - 验收：
     - 不配置时行为与当前版本一致。
     - 不同点位可以使用不同阈值。
     - 修改阈值热更新后无需重启 Server。
+- 实施记录（2026-12-22，已审核通过）：
+    - 配置模型：`comm-points` 的 `PointConfig.stale_after_ms`（点位级）与既有内嵌数据源块 `SimulationConfig` / `ModbusAddressConfig` / `DtspPointConfig` 的 `stale_after_ms`（数据源级）；`StructFieldConfig.stale_after_ms` 随结构展开复制到子点位。未新增顶层数据源配置段；`DEFAULT_STALE_AFTER_MS = 10_000`，`MAX_STALE_AFTER_MS = 7 * 24 * 60 * 60 * 1000`（7 天）。
+    - 优先级：`PointConfig::resolve_stale_after_ms(global)` 按“点位配置 > 数据源块 > 全局 `reliability.stale_after_ms` > 默认 10s”解析；多个数据源块同时存在时 `PointConfig::source_stale_after_ms()` 按 `dtsp > modbus > simulation` 取第一个。
+    - 校验：`comm-points::validator::validate_stale_after_ms` 对点位、结构展开点与三个数据源块统一校验 `1..=604800000` ms，0 值与超大值在启动校验及热重载时拒绝并带字段名上下文；旧配置不写该字段可直接解析。
+    - 接收时间：`PointState` 新增 `received_at_mono: Instant` 与 `received_at_wall: SystemTime`；`PointStore::register` / `update_with_quality_at` 每次收到样本刷新本地计时，`PointState.timestamp` 继续保留有效源时间语义，`replace_value` 不刷新接收时间。
+    - 服务端接入：`comm-opcua::data_source` 新增共享 `FreshnessTableSlot`、`policy_for_point`、`build_freshness_table`、`refresh_freshness_table` 与 `reported_quality`；`PointDataSource::read` 以 `now_mono - received_at_mono` 按逐点策略判定并通过 `DataFreshness::degrade` 只把 `Good → Uncertain`（`Bad` 不变），保留值且不改写 SourceTimestamp。Server 在 `configure_server` 通过 `ReliabilitySettings::from_config` 取得本连接全局 `reliability.stale_after_ms`（缺省 10s）。
+    - 热更新：`NodeLayout` 持有 `global_freshness` 与共享 `freshness` 槽；`hot_update::try_apply_points_reload` 在增量 delta 应用成功后刷新所有在线 `LiveServer` 的策略表，不重建节点、不重置已有点位 `received_at_*`，会话与订阅保持；非法阈值使整次配置变更被拒绝并保留旧阈值；新增点位在增量窗口内按 `policy_for_point` 回退策略判定。
+    - 测试：`comm-points::validator` 新增 3 个单测（优先级、0/超大校验、结构字段展开）；`comm-opcua::data_source` 新增 1 个单测（单调接收时间与仅降级 Good）；`comm-core::store::memory` 既有测试增加 `received_at_*` 断言；新增 `apps/opcua-server/tests/stale_threshold.rs` 2 个进程级端到端测试，覆盖不同点位/数据源/全局阈值、值保留、SourceTimestamp 不变、外部写入恢复 Good、阈值热更新（含订阅 Uncertain 事件）不停机、非法 0 值被拒且旧阈值生效、放宽阈值恢复 Good。
+    - 文档：同步 `docs/时间语义与陈旧判定.md`、`docs/点位配置说明.md`（新增 3.4 节）、`docs/成熟度与演进路线.md`、`docs/OPC-UA-工程架构与通信流程设计.md`、`docs/README.md`。
+    - 验证：`cargo fmt --all --check` 通过；`cargo check --workspace` 通过；`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace` EXIT 0（809 passed / 0 failed / 8 ignored，日志 `/tmp/opcua_t42_workspace.log`）；定向复跑 `cargo test -p comm-core`（lib 25 passed、integration 10 passed、doc 1 ignored）、`cargo test -p opcua-server --test stale_threshold`（2 passed）、`cargo test -p opcua-server --test source`（5 passed / 1 ignored）。未执行真实 DTSP 环境手工联调。
+    - 说明：未配置点位/数据源阈值时，旧配置无需新增字段即可运行，默认值仍为 10s；服务端 Read/Subscription 按 T4.1 文档接入陈旧降级（将原先直接透传 `PointState.quality` 的行为替换为按全局/逐点阈值的质量视图）。Client TUI 仍以客户端自身全局 `reliability.stale_after_ms` 展示陈旧状态，不读取服务端逐点阈值；T4.3 时间边界测试尚未开始。
 
 ### T4.3 增加时间边界测试
 

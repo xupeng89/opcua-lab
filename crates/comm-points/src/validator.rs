@@ -680,6 +680,27 @@ fn validate_structure_table(
     Ok(())
 }
 
+/// 校验点位/数据源级陈旧阈值：缺省允许，显式配置时必须是 1ms～7 天。
+pub(crate) fn validate_stale_after_ms(
+    point_id: &str,
+    field: &str,
+    value: Option<u64>,
+) -> Result<()> {
+    let Some(ms) = value else {
+        return Ok(());
+    };
+    if ms == 0 {
+        bail!("{point_id}: {field} 必须大于 0");
+    }
+    if ms > crate::MAX_STALE_AFTER_MS {
+        bail!(
+            "{point_id}: {field} 不能超过 {}ms（7 天，现为 {ms}）",
+            crate::MAX_STALE_AFTER_MS
+        );
+    }
+    Ok(())
+}
+
 pub fn validate_points(config: &PointsConfig) -> Result<()> {
     if config.history.capacity == 0 {
         bail!("history.capacity 必须大于 0");
@@ -1059,6 +1080,28 @@ pub fn validate_points(config: &PointsConfig) -> Result<()> {
             }
             reject_nul_text(&point.id, "Point description", description)?;
         }
+        validate_stale_after_ms(&point.id, "stale_after_ms", point.stale_after_ms)?;
+        validate_stale_after_ms(
+            &point.id,
+            "simulation.stale_after_ms",
+            point
+                .simulation
+                .as_ref()
+                .and_then(|source| source.stale_after_ms),
+        )?;
+        validate_stale_after_ms(
+            &point.id,
+            "modbus.stale_after_ms",
+            point
+                .modbus
+                .as_ref()
+                .and_then(|source| source.stale_after_ms),
+        )?;
+        validate_stale_after_ms(
+            &point.id,
+            "dtsp.stale_after_ms",
+            point.dtsp.as_ref().and_then(|source| source.stale_after_ms),
+        )?;
         if point.sample_interval_ms == Some(0) {
             bail!(
                 "{}: sample_interval_ms 必须大于 0，或省略继承 [history].sample_interval_ms",
@@ -2388,6 +2431,151 @@ initial_value = 25.0
 access = "read_only"
 "#
         )
+    }
+
+    #[test]
+    fn stale_after_resolution_prefers_point_then_source_then_global() {
+        let base = nested_points("Plant");
+        let plain = parse(&base);
+        let point = &plain.points[0];
+        assert_eq!(point.stale_after_ms, None);
+        assert_eq!(
+            point.resolve_stale_after_ms(None),
+            crate::DEFAULT_STALE_AFTER_MS,
+            "全部缺省时应回退默认 10 秒"
+        );
+        assert_eq!(
+            point.resolve_stale_after_ms(Some(7_000)),
+            7_000,
+            "未配置点位/数据源阈值时应使用全局 reliability 阈值"
+        );
+
+        let source_only = parse(&format!(
+            "{base}\n[points.modbus]\naddress = 0\nstale_after_ms = 2500\n"
+        ));
+        let point = &source_only.points[0];
+        assert_eq!(
+            point.resolve_stale_after_ms(Some(7_000)),
+            2_500,
+            "数据源配置应覆盖全局阈值"
+        );
+
+        let point_override = parse(&format!(
+            "{base}stale_after_ms = 1500\n[points.modbus]\naddress = 0\nstale_after_ms = 2500\n"
+        ));
+        let point = &point_override.points[0];
+        assert_eq!(
+            point.resolve_stale_after_ms(Some(7_000)),
+            1_500,
+            "点位配置应覆盖数据源配置"
+        );
+        validate_points(&point_override).expect("合法阈值配置应通过校验");
+
+        let dtsp_only = parse(&format!(
+            "{base}\n[points.dtsp]\nid = \"line.temperature\"\nstale_after_ms = 3200\n"
+        ));
+        assert_eq!(
+            dtsp_only.points[0].resolve_stale_after_ms(Some(7_000)),
+            3_200,
+            "DTSP 数据源块也应提供阈值"
+        );
+        validate_points(&dtsp_only).expect("合法 DTSP 阈值配置应通过校验");
+    }
+
+    #[test]
+    fn stale_after_validates_zero_and_oversized_values() {
+        let base = nested_points("Plant");
+        let zero = parse(&format!("{base}stale_after_ms = 0\n"));
+        let error = validate_points(&zero).expect_err("0 阈值为非法配置");
+        assert!(
+            error.to_string().contains("stale_after_ms 必须大于 0"),
+            "{error}"
+        );
+
+        let max = crate::MAX_STALE_AFTER_MS;
+        let oversized = parse(&format!("{base}stale_after_ms = {}\n", max + 1));
+        let error = validate_points(&oversized).expect_err("超过上限的阈值应报错");
+        assert!(
+            error.to_string().contains("不能超过") && error.to_string().contains("7 天"),
+            "{error}"
+        );
+
+        let boundary = parse(&format!("{base}stale_after_ms = {max}\n"));
+        validate_points(&boundary).expect("上限值本身应允许");
+
+        let source_zero = parse(&format!(
+            "{base}\n[points.modbus]\naddress = 0\nstale_after_ms = 0\n"
+        ));
+        let error = validate_points(&source_zero).expect_err("数据源块 0 阈值应报错");
+        assert!(
+            error
+                .to_string()
+                .contains("modbus.stale_after_ms 必须大于 0"),
+            "{error}"
+        );
+
+        let dtsp_oversized = parse(&format!(
+            "{base}\n[points.dtsp]\nid = \"line.temperature\"\nstale_after_ms = {}\n",
+            max + 1
+        ));
+        let error = validate_points(&dtsp_oversized).expect_err("DTSP 阈值过大应报错");
+        assert!(error.to_string().contains("dtsp.stale_after_ms"), "{error}");
+
+        let simulation_zero = parse(&format!(
+            r#"{base}
+[points.simulation]
+enabled = false
+interval_ms = 1000
+mode = "increment"
+step = 0.5
+min = 0.0
+max = 100.0
+stale_after_ms = 0
+"#
+        ));
+        let error = validate_points(&simulation_zero).expect_err("模拟源块 0 阈值应报错");
+        assert!(
+            error
+                .to_string()
+                .contains("simulation.stale_after_ms 必须大于 0"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn struct_field_stale_after_ms_expands_to_child_point() {
+        let config = parse(
+            r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+[[points]]
+id = "Motor"
+parent = "Process"
+browse_name = "Motor"
+display_name = "Motor"
+data_type = "struct"
+access = "read_only"
+
+[[points.struct.fields]]
+id = "Speed"
+display_name = "Speed"
+data_type = "double"
+initial_value = 1.0
+access = "read_only"
+stale_after_ms = 1234
+"#,
+        );
+        let expanded = config.expand_structs().expect("结构体应能展开");
+        validate_points(&expanded).expect("展开后的字段阈值应合法");
+        let speed = expanded
+            .points
+            .iter()
+            .find(|point| point.id == "Motor.Speed")
+            .expect("应展开出 Motor.Speed");
+        assert_eq!(speed.stale_after_ms, Some(1234));
+        assert_eq!(speed.resolve_stale_after_ms(Some(9_000)), 1234);
     }
 
     #[test]

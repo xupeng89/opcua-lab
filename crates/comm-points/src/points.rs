@@ -437,6 +437,7 @@ impl PointsConfig {
                         .unwrap_or_else(|| format!("{} {}", point.display_name, field.id)),
                     description: field.description.clone(),
                     modbus: None,
+                    stale_after_ms: field.stale_after_ms,
                     point_kind: field.point_kind,
                     engineering_unit: field.engineering_unit.clone(),
                     engineering_unit_id: field.engineering_unit_id,
@@ -640,6 +641,12 @@ pub struct ObjectConfig {
     pub description: Option<String>,
 }
 
+/// 未在点位、数据源或全局配置中指定时的默认陈旧阈值（毫秒），与 `FreshnessPolicy::DEFAULT` 一致。
+pub const DEFAULT_STALE_AFTER_MS: u64 = 10_000;
+
+/// 点位/数据源级 `stale_after_ms` 允许的最大值（7 天），用于拦住明显错误的超大配置。
+pub const MAX_STALE_AFTER_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PointConfig {
@@ -694,6 +701,9 @@ pub struct PointConfig {
     /// 该点位的历史绝对死区；仅数值型标量生效，缺省不启用。
     #[serde(default)]
     pub deadband: Option<f64>,
+    /// 陈旧阈值（毫秒）；优先级：点位配置 > 数据源块 > 全局 `reliability.stale_after_ms` > 默认值。
+    #[serde(default)]
+    pub stale_after_ms: Option<u64>,
     pub simulation: Option<SimulationConfig>,
     /// 外部写入范围；缺省时回退到 simulation 的 min/max（兼容旧配置）。
     pub limits: Option<LimitsConfig>,
@@ -708,6 +718,33 @@ pub struct PointConfig {
     pub dtsp: Option<DtspPointConfig>,
 }
 
+impl PointConfig {
+    /// 点位内嵌数据源块的陈旧阈值；多个数据源块同时配置时按 `dtsp > modbus > simulation` 取值。
+    pub fn source_stale_after_ms(&self) -> Option<u64> {
+        self.dtsp
+            .as_ref()
+            .and_then(|source| source.stale_after_ms)
+            .or_else(|| {
+                self.modbus
+                    .as_ref()
+                    .and_then(|source| source.stale_after_ms)
+            })
+            .or_else(|| {
+                self.simulation
+                    .as_ref()
+                    .and_then(|source| source.stale_after_ms)
+            })
+    }
+
+    /// 解析最终陈旧阈值（毫秒）：点位配置 > 数据源配置 > 全局配置 > 默认 10 秒。
+    pub fn resolve_stale_after_ms(&self, global_stale_after_ms: Option<u64>) -> u64 {
+        self.stale_after_ms
+            .or_else(|| self.source_stale_after_ms())
+            .or(global_stale_after_ms)
+            .unwrap_or(DEFAULT_STALE_AFTER_MS)
+    }
+}
+
 /// DTSP 数据源侧点位映射。
 ///
 /// `id` 是 DTSP 数据模型里的稳定唯一标识，适配器只把它当作不透明字符串精确匹配，
@@ -716,6 +753,9 @@ pub struct PointConfig {
 #[serde(deny_unknown_fields)]
 pub struct DtspPointConfig {
     pub id: String,
+    /// 数据源级陈旧阈值（毫秒）；点位顶层 `stale_after_ms` 优先。
+    #[serde(default)]
+    pub stale_after_ms: Option<u64>,
 }
 
 /// 点位在 Modbus 侧的地址映射。
@@ -744,6 +784,9 @@ pub struct ModbusAddressConfig {
     /// 32 位跨两个寄存器时的高低位顺序；缺省 `big`。
     #[serde(default)]
     pub word_order: WordOrder,
+    /// 数据源级陈旧阈值（毫秒）；点位顶层 `stale_after_ms` 优先。
+    #[serde(default)]
+    pub stale_after_ms: Option<u64>,
 }
 
 /// Modbus 寄存器区。
@@ -845,6 +888,9 @@ pub struct StructFieldConfig {
     pub access: PointAccess,
     #[serde(default)]
     pub limits: Option<LimitsConfig>,
+    /// 该字段展开点位的陈旧阈值（毫秒）；优先级与顶层点位配置一致。
+    #[serde(default)]
+    pub stale_after_ms: Option<u64>,
     /// DTSP 数据源映射；`data_type = "struct"` 的字段展开后成为独立子点位映射。
     #[serde(default)]
     pub dtsp: Option<DtspPointConfig>,
@@ -897,6 +943,9 @@ pub struct SimulationConfig {
     pub step: f64,
     pub min: f64,
     pub max: f64,
+    /// 数据源级陈旧阈值（毫秒）；点位顶层 `stale_after_ms` 优先。
+    #[serde(default)]
+    pub stale_after_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]

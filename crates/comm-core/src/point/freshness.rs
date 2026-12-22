@@ -105,6 +105,8 @@ mod tests {
             value: super::super::model::PointValue::Double(25.0),
             quality,
             timestamp: updated_at,
+            received_at_mono: std::time::Instant::now(),
+            received_at_wall: updated_at,
             revision: 0,
         }
     }

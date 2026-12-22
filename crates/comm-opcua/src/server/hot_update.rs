@@ -833,7 +833,7 @@ pub(crate) fn try_apply_points_reload(
         return IncrementalOutcome::Failed(error);
     }
 
-    for live in live_servers {
+    for live in live_servers.iter_mut() {
         if let Err(error) = apply_points_delta(
             &live.server,
             &mut live.layout,
@@ -859,6 +859,11 @@ pub(crate) fn try_apply_points_reload(
         ) {
             comm_core::log_err!("[ConfigReload] 更新诊断点位数失败: {error:#}");
         }
+    }
+
+    // 所有实例应用成功后再换逐点陈旧策略；已有接收时间不重置，新阈值立即生效。
+    for live in live_servers {
+        live.layout.refresh_freshness(&next);
     }
 
     if let Err(error) = unregister_removed_points_store(point_store, current_points, &next) {

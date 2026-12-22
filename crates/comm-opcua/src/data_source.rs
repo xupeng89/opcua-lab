@@ -1,17 +1,21 @@
 use crate::authorization::{take_access_context, unix_millis};
 use crate::common::conversion::systemtime_to_ua_datetime;
 use comm_core::{
-    PointError, PointQuality, PointState, PointStore, PointValue, PointWriteRequest,
-    StructureField, StructureFieldValue, StructureValue, WriteBackQueue,
+    FreshnessPolicy, PointError, PointQuality, PointState, PointStore, PointValue,
+    PointWriteRequest, StructureField, StructureFieldValue, StructureValue, WriteBackQueue,
 };
-use comm_points::PointDataType;
+use comm_points::{PointConfig, PointDataType, PointsConfig};
 use open62541::{
     CustomDataType, DataSource, DataSourceError, DataSourceReadContext, DataSourceResult,
     DataSourceWriteContext, StructureScalar, StructureScalarKind, ua,
 };
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Instant,
 };
 
 /// 运行计数（外部写入、方法执行与事件触发），由同一进程内所有 Server 实例共享
@@ -164,6 +168,50 @@ fn structure_scalars_have_non_finite(scalars: &[StructureScalar]) -> bool {
         .any(|scalar| matches!(scalar, StructureScalar::Double(number) if !number.is_finite()))
 }
 
+/// 所有点位 ID → 解析后的陈旧策略；热重载换内容而不重建节点/会话。
+pub(crate) type FreshnessTableSlot = Arc<RwLock<HashMap<String, FreshnessPolicy>>>;
+
+/// 解析单个点位的陈旧策略：点位 > 数据源块 > 全局 > 默认。
+pub(crate) fn policy_for_point(point: &PointConfig, global: FreshnessPolicy) -> FreshnessPolicy {
+    let global_ms = u64::try_from(global.stale_after().as_millis()).unwrap_or(u64::MAX);
+    let stale_after_ms = point.resolve_stale_after_ms(Some(global_ms));
+    FreshnessPolicy::from_millis(stale_after_ms).unwrap_or(global)
+}
+
+fn freshness_map(
+    points: &PointsConfig,
+    global: FreshnessPolicy,
+) -> HashMap<String, FreshnessPolicy> {
+    points
+        .points
+        .iter()
+        .map(|point| (point.id.clone(), policy_for_point(point, global)))
+        .collect()
+}
+
+pub(crate) fn build_freshness_table(
+    points: &PointsConfig,
+    global: FreshnessPolicy,
+) -> FreshnessTableSlot {
+    Arc::new(RwLock::new(freshness_map(points, global)))
+}
+
+/// 热重载后替换所有点位策略；不改 `PointState.received_at_*`，已有样本按本地接收时间继续计时。
+pub(crate) fn refresh_freshness_table(
+    slot: &FreshnessTableSlot,
+    points: &PointsConfig,
+    global: FreshnessPolicy,
+) {
+    let next = freshness_map(points, global);
+    *slot.write().unwrap_or_else(|err| err.into_inner()) = next;
+}
+
+/// 按本地单调接收时间判定对外上报质量；陈旧只将 Good 降为 Uncertain，Bad 保持不变。
+fn reported_quality(state: &PointState, policy: FreshnessPolicy, now: Instant) -> PointQuality {
+    let elapsed = now.saturating_duration_since(state.received_at_mono);
+    policy.classify_elapsed(elapsed).degrade(state.quality)
+}
+
 pub struct PointDataSource {
     pub point_id: String,
     pub node_id: ua::NodeId,
@@ -176,6 +224,10 @@ pub struct PointDataSource {
     pub enum_type: Option<CustomDataType>,
     /// 结构点位的编码规格：读值/写入按已注册 Structure DataType 布局编解码。
     pub(crate) structure: Option<StructureSpec>,
+    /// 跨代共享的逐点陈旧策略槽，由热更新整体刷新。
+    pub(crate) freshness: FreshnessTableSlot,
+    /// 槽内暂未包含该点位时（例如增量更新窗口内新建节点）的回退策略。
+    pub(crate) default_freshness: FreshnessPolicy,
 }
 
 /// 把内部点位值转成 UA Variant；字符串含 NUL 等非法内容时返回 `None`。
@@ -286,11 +338,12 @@ impl PointDataSource {
     /// 客户端据此判断数据在链路上停留了多久。
     fn data_value(
         state: &PointState,
+        quality: PointQuality,
         enum_type: Option<CustomDataType>,
         structure: Option<&StructureSpec>,
     ) -> Result<ua::DataValue, DataSourceError> {
         let variant = Self::to_variant(state.value.clone(), enum_type, structure)?;
-        let status = Self::quality_status(state.quality);
+        let status = Self::quality_status(quality);
         let mut data_value = ua::DataValue::new(variant).with_status(&status);
 
         if let Some(source_timestamp) = systemtime_to_ua_datetime(state.timestamp) {
@@ -394,9 +447,18 @@ impl DataSource for PointDataSource {
             .store
             .get(&self.point_id)
             .map_err(Self::map_point_error)?;
+        let policy = self
+            .freshness
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(&self.point_id)
+            .copied()
+            .unwrap_or(self.default_freshness);
+        let quality = reported_quality(&state, policy, Instant::now());
 
         ctx.set_value(Self::data_value(
             &state,
+            quality,
             self.enum_type,
             self.structure.as_ref(),
         )?);
@@ -483,6 +545,52 @@ mod tests {
     use open62541::ua;
 
     #[test]
+    fn reported_quality_uses_monotonic_receive_time_and_degrades_only_good() {
+        use super::reported_quality;
+        use comm_core::FreshnessPolicy;
+        use std::time::{Duration, Instant};
+
+        let policy = FreshnessPolicy::from_millis(1_000).expect("策略有效");
+        let now = Instant::now();
+        let mut state = PointState {
+            id: "Temperature".into(),
+            value: PointValue::Double(25.0),
+            quality: PointQuality::Good,
+            // 设备源时间很旧也不应单独触发陈旧：判据只用本地单调接收时间。
+            timestamp: std::time::UNIX_EPOCH,
+            received_at_mono: now - Duration::from_millis(1_500),
+            received_at_wall: std::time::UNIX_EPOCH,
+            revision: 1,
+        };
+        assert_eq!(
+            reported_quality(&state, policy, now),
+            PointQuality::Uncertain,
+            "超过阈值且原质量 Good 应降为 Uncertain，值本身不改"
+        );
+        state.quality = PointQuality::Bad;
+        assert_eq!(
+            reported_quality(&state, policy, now),
+            PointQuality::Bad,
+            "陈旧不能把 Bad 恢复为 Uncertain"
+        );
+
+        state.quality = PointQuality::Good;
+        state.received_at_mono = now - Duration::from_millis(1_000);
+        assert_eq!(
+            reported_quality(&state, policy, now),
+            PointQuality::Good,
+            "elapsed 等于阈值仍是 Fresh"
+        );
+        state.received_at_mono = now;
+        state.timestamp = std::time::UNIX_EPOCH;
+        assert_eq!(
+            reported_quality(&state, policy, now),
+            PointQuality::Good,
+            "新到达样本即使源时间很旧也按本地接收时间重新计时"
+        );
+    }
+
+    #[test]
     fn data_value_carries_source_timestamp_and_status() {
         let timestamp = std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_700_000_000_123);
         let state = PointState {
@@ -490,11 +598,13 @@ mod tests {
             value: PointValue::Double(25.0),
             quality: PointQuality::Uncertain,
             timestamp,
+            received_at_mono: std::time::Instant::now(),
+            received_at_wall: timestamp,
             revision: 7,
         };
 
-        let data_value =
-            PointDataSource::data_value(&state, None, None).expect("构造 DataValue 失败");
+        let data_value = PointDataSource::data_value(&state, state.quality, None, None)
+            .expect("构造 DataValue 失败");
         let source_timestamp = data_value.source_timestamp().expect("缺少 SourceTimestamp");
         let expected = i128::try_from(
             timestamp

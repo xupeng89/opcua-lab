@@ -535,7 +535,7 @@ flowchart TB
 | comm-simulation | 模拟与静态数据源实现（SimulationSource / StaticSource） | 更多数据源按需新增独立 crate |
 | comm-core | PointStore、Point Metadata、`ExternalIdentity` / `RemotePointMapping` | 远程点位身份的持久化；跨协议注册表 |
 | comm-opcua / server | 地址空间、权限、安全、诊断、热重载、推送式数据源（`server/` 9 个模块文件 + 集成测试） | 更细粒度的热更新（不重建 UA_Server）；多数据源并行注入 |
-| comm-opcua / data_source | 读写桥接、质量与时间戳映射；`PointValueSource` 推送入口 | 陈旧值判定、断线期间 Bad/Stale 语义；高频源批量合并 |
+| comm-opcua / data_source | 读写桥接、质量与时间戳映射；`PointValueSource` 推送入口；服务端按点位/数据源/全局阈值以本地单调接收时间判定陈旧（`FreshnessPolicy` + 共享策略表，Read/Subscription 生效） | 断线期间 Bad/Stale 语义细化；高频源批量合并 |
 | comm-opcua / client | 连接、浏览、批量读写、映射订阅、`GetEndpoints`、局域网扫描、mDNS 浏览（`client/` 7 个文件）、LDS 查询与注册（`lds.rs`） | — |
 | Subscription | `SubscriptionOptions` 全参数暴露、`start_mapped` | `TransferSubscriptions` 续传、运行中订阅统计 |
 | reliability | 状态机、心跳、退避重连（`managed.rs` + `client/run.rs`） | 重连期间的写入队列策略 |
