@@ -13,7 +13,7 @@ use comm_opcua::{
     },
     security::SecuritySettings,
 };
-use common::{TestServer, disconnect, free_port, wait_connectable};
+use common::{NOTIFICATION_TIMEOUT, TestServer, disconnect, free_port, wait_connectable};
 use open62541::ua;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::{sync::mpsc, time::timeout};
@@ -93,7 +93,7 @@ fn source_name_filter(source_name: &str) -> ua::EventFilter {
 async fn wait_event(
     rx: &mut mpsc::UnboundedReceiver<comm_opcua::client::EventNotification>,
 ) -> Result<comm_opcua::client::EventNotification> {
-    timeout(Duration::from_secs(5), rx.recv())
+    timeout(NOTIFICATION_TIMEOUT, rx.recv())
         .await
         .context("等待事件超时")?
         .context("事件通道关闭")
@@ -1513,7 +1513,7 @@ async fn where_clause_filters_low_severity_on_server_side() -> Result<()> {
     write_typed_value(&client, &temperature, "25").await?;
     tokio::time::sleep(Duration::from_millis(500)).await;
     write_typed_value(&client, &temperature, "60").await?;
-    let severity = timeout(Duration::from_secs(5), rx.recv())
+    let severity = timeout(NOTIFICATION_TIMEOUT, rx.recv())
         .await
         .context("等待 severity 900 事件超时")?
         .context("事件通道关闭")?;

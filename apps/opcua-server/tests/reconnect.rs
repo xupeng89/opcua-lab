@@ -3,6 +3,8 @@
 //! 放在本包的 tests 下，才能通过 `CARGO_BIN_EXE_opcua-server` 拿到被测二进制。
 //! 测试使用临时端口与临时配置目录，不占用默认的 8840，也不影响本地正在运行的 server。
 
+mod common;
+
 use anyhow::{Context, Result, bail};
 use comm_opcua::{
     client::{
@@ -21,13 +23,9 @@ use open62541::{AsyncClient, ua};
 use std::{
     collections::HashSet,
     io::{BufRead, BufReader},
-    net::TcpListener,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{
-        Mutex, OnceLock,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{sync::mpsc, task::LocalSet, time::timeout};
@@ -300,22 +298,7 @@ read_roles = ["operator"]
 "#;
 
 fn free_port() -> Result<u16> {
-    // 本进程内不复用端口：open62541 带 SO_REUSEPORT，同端口两个 Server 会同时
-    // 监听并把客户端随机分流，造成并行测试的间歇性失败。
-    static ALLOCATED: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
-    let mut allocated = ALLOCATED
-        .get_or_init(|| Mutex::new(HashSet::new()))
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    for _ in 0..128 {
-        let listener = TcpListener::bind("127.0.0.1:0").context("分配临时端口失败")?;
-        let port = listener.local_addr()?.port();
-        drop(listener);
-        if allocated.insert(port) {
-            return Ok(port);
-        }
-    }
-    anyhow::bail!("无法分配进程内唯一的临时端口")
+    common::free_port()
 }
 
 /// 临时目录，drop 时清理。

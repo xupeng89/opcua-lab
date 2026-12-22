@@ -7,7 +7,7 @@ use comm_core::PointQuality;
 use comm_opcua::client::{
     SubscriptionOptions, SubscriptionSession, read_values, resolve_namespace, write_typed_value,
 };
-use common::{TempConfig, free_port, wait_connectable};
+use common::{NOTIFICATION_TIMEOUT, TempConfig, free_port, wait_connectable};
 use open62541::ua;
 use std::{
     io::{BufRead, BufReader},
@@ -71,7 +71,7 @@ async fn wait_for_line(
     expected: &str,
 ) -> Result<String> {
     let mut seen = Vec::new();
-    let result = timeout(Duration::from_secs(10), async {
+    let result = timeout(NOTIFICATION_TIMEOUT, async {
         while let Some(line) = logs.recv().await {
             seen.push(line.clone());
             if line.contains(tag) && line.contains(expected) {
@@ -307,7 +307,7 @@ async fn stale_threshold_hot_reload_inner() -> Result<()> {
         },
     )
     .await?;
-    let first = timeout(Duration::from_secs(5), sub_rx.recv())
+    let first = timeout(NOTIFICATION_TIMEOUT, sub_rx.recv())
         .await
         .context("等待初始订阅通知超时")?
         .context("初始订阅通道关闭")?;

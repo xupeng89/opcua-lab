@@ -11,7 +11,10 @@ use comm_opcua::{
     reliability::ReliabilitySettings,
     security::SecuritySettings,
 };
-use common::{TempConfig, WAIT_TIMEOUT, free_port, server_toml, spawn_server, wait_connectable};
+use common::{
+    TempConfig, WAIT_TIMEOUT, bind_ephemeral, free_port, server_toml, spawn_server,
+    wait_connectable,
+};
 use open62541::ua;
 use std::{
     sync::{
@@ -104,16 +107,13 @@ const FAST_RELIABILITY: ReliabilitySettings = ReliabilitySettings {
 
 /// 只监听不回应：TCP 能连上，但 OPC UA 请求永远等不到响应。
 fn blackhole_listener() -> Result<(u16, std::net::TcpListener)> {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").context("绑定黑洞端口失败")?;
-    let port = listener.local_addr()?.port();
-    Ok((port, listener))
+    bind_ephemeral().context("绑定黑洞端口失败")
 }
 
 /// 可冻结的 TCP 转发代理：冻结时 socket 保持打开但停止转发，用于模拟半开连接。
 fn bind_freeze_proxy() -> Result<(u16, std::net::TcpListener, Arc<AtomicBool>)> {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").context("绑定代理端口失败")?;
+    let (port, listener) = bind_ephemeral().context("绑定代理端口失败")?;
     listener.set_nonblocking(true)?;
-    let port = listener.local_addr()?.port();
     Ok((port, listener, Arc::new(AtomicBool::new(false))))
 }
 

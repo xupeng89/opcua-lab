@@ -13,7 +13,7 @@ use comm_opcua::client::{
     PointUpdate, SubscriptionOptions, SubscriptionSession, browse_objects, resolve_namespace,
 };
 use comm_tui::{runtime::points_for_subscription, state::App};
-use common::{TestServer, disconnect, free_port, wait_connectable};
+use common::{NOTIFICATION_TIMEOUT, TestServer, disconnect, free_port, wait_connectable};
 use open62541::ua;
 use std::{collections::HashSet, time::Duration};
 use tokio::{sync::mpsc, task::LocalSet, time::timeout};
@@ -186,7 +186,7 @@ async fn missing_group_points_are_reported_and_rest_subscribes() -> Result<()> {
             let (tx, mut rx) = mpsc::unbounded_channel();
             let subscription =
                 SubscriptionSession::start(&client, &target, tx, fast_options()).await?;
-            let update = timeout(Duration::from_secs(5), rx.recv())
+            let update = timeout(NOTIFICATION_TIMEOUT, rx.recv())
                 .await
                 .context("等待组内点位通知超时")?
                 .context("订阅通道已关闭")?;
@@ -248,7 +248,7 @@ async fn failed_rebuild_keeps_old_subscription_and_rolls_back_scope() -> Result<
             );
 
             // 旧订阅未被破坏：A 的模拟更新继续到达。
-            let update = timeout(Duration::from_secs(5), rx.recv())
+            let update = timeout(NOTIFICATION_TIMEOUT, rx.recv())
                 .await
                 .context("失败重建后旧订阅应继续交付")?
                 .context("旧订阅通道已关闭")?;

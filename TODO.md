@@ -9,11 +9,12 @@
 
 ## 当前基线
 
-- 当前主分支：`main`；任务分支：`feat/reliability-hardening`（两者当前均指向 `094c200`）
+- 当前分支：`feat/reliability-hardening`（T6.0 提交基于 `ce21a4c`；`main` 仍为 `d4aa2dc`，本地均未 push）
 - 工作区模块：`comm-core`、`comm-config`、`comm-points`、`comm-dtsp-source`、`comm-opcua`、`comm-mqtt`、`comm-modbus`、`comm-simulation`、`comm-tui`。
 - 已落地能力：OPC UA Server/Client、Browse/Read/Write、Subscription、重连与写入队列、认证与 ACL（含服务端 Browse/BrowseNext 裁剪）、Methods、Events、History、LDS/mDNS、运行时 NodeManagement 增量热更新、DTSP 适配器、按点位/数据源 FreshnessPolicy 陈旧判定、MQTT/Modbus 适配、Server/Client TUI。
-- 最近全量验证（2026-12-22，分支 `main`，HEAD `094c200`，工作区干净）：`cargo fmt --all -- --check`、`cargo check --workspace --all-targets` 通过；`cargo test --workspace` 为 **832 passed / 0 failed / 8 ignored**（日志 `/tmp/opcua_t53_workspace.log`）。
-- 前次基线（2026-12-22，`c17894b` + 工作区 T7 收尾/T1 身份严格匹配修订）：`cargo fmt --all --check`、`cargo check --workspace`、`cargo clippy --workspace --all-targets -- -D warnings` 全部通过；`cargo test --workspace` 为 **832 passed / 0 failed / 8 ignored**（日志 `/tmp/opcua_t1_identity_workspace.log`）。
+- 最近全量验证（2026-12-22，分支 `feat/reliability-hardening`，T6.0 提交）：`cargo fmt --all -- --check`、`cargo check --workspace --all-targets` 通过；父提交 `f31fc80` + T6.0 测试夹具改动时 `cargo test --workspace` 连续两轮 **834 passed / 0 failed / 8 ignored**（日志 `/tmp/opcua_t60_round1.log`、`/tmp/opcua_t60_round2.log`），`events` 单独连续 10 轮每轮 14 passed；并行会话提交 `ce21a4c` 收敛后 `cargo test -p opcua-server` 为 **184 passed / 0 failed / 5 ignored**（日志 `/tmp/opcua_t60_server_clean.log`）。注：收敛后尝试全量 `cargo test --workspace`（`/tmp/opcua_t60_round4_clean.log`）时，`comm-opcua --lib` 既有压测 `event_burst_thousand_per_second_keeps_delivery_and_server_responsive` 偶发失败（received=1767/2000 < 90%），单跑复测 1816/2000 通过；该失败在本次未改动的 `comm-opcua` 集成测试中，非 T6.0 测试夹具引入，需后续单独治理后再补干净全量轮。
+- 前次基线（T5.3，2026-12-22，`main`，HEAD `094c200`，工作区干净）：`cargo test --workspace` 为 **832 passed / 0 failed / 8 ignored**（日志 `/tmp/opcua_t53_workspace.log`）。
+- 更早基线（2026-12-22，`c17894b` + 工作区 T7 收尾/T1 身份严格匹配修订）：`cargo fmt --all --check`、`cargo check --workspace`、`cargo clippy --workspace --all-targets -- -D warnings` 全部通过；`cargo test --workspace` 为 **832 passed / 0 failed / 8 ignored**（日志 `/tmp/opcua_t1_identity_workspace.log`）。
 - 历史基线（2026-12-21）：commit `8e95508` + 工作区未提交的 T0.1 格式/Clippy 修复为 **766 passed / 0 failed / 7 ignored**；该修复已提交为 `b2321ce`。后续 T1–T7 任务均在 `feat/reliability-hardening` 独立提交，不能把 766 当作最新 HEAD 的结果。
 
 ## 外部依赖与待确认项（`[?]`）
@@ -129,10 +130,14 @@
 
 > 现状：已有 `apps/opcua-server/tests/stress.rs`（1k/10k 与 ignored soak）与 `scripts/monitor-process.sh`。
 
-- [ ] **T6.0 收口集成测试并发偶发超时**
+- [x] **T6.0 收口集成测试并发偶发超时**
     - 背景：T0.1 与 T2.3 中 `hot_reload`（5s 事件等待）和 `history`（30s 连接等待）在全量并发跑测时曾偶发超时，单跑均通过。
     - 动作：排查测试端口争用、进程启动竞态或共享资源瓶颈；必要时增加受控重试/显式端口同步或隔离配置，避免后续 soak 与 CI 噪音。
     - 验收：连续多轮 `cargo test --workspace` 零偶发超时。
+    - 结论（2026-12-22，T6.0 提交基于 `ce21a4c`）：确认根因在测试夹具而非生产代码。① `free_port` 旧实现用 `TcpListener::bind(":0")` 探测空闲端口后再释放，多线程测试并发 `Command::spawn` 时，macOS 上 socket 创建到 `FD_CLOEXEC` 的窗口会让临时监听 socket 被兄弟 `opcua-server` 子进程继承；现场 `lsof` 捕获两个 `opcua-server` 进程同时持有同一 `127.0.0.1:28802` 监听 inode，被分配该端口的 Server 预检报 `Address already in use (os error 48)` 退出，测试端只能空等 30s/60s，表现为 `hot_reload` 5s 事件等待超时、`history` 连接超时/`BadConnectionRejected`。② 端口仅做进程内去重且取自 OS 临时端口段，并发 `cargo test` 进程与系统出站连接会争用。③ `hot_reload` 29 处事件/订阅等待仅 5s、`history` 连接等待 30s，并行跑测调度抖动下失败判定余量不足。
+    - 修复（仅 `apps/opcua-server/tests/` 10 个文件，不改生产代码、依赖或公共 API；其中 `auth.rs` 超时常量适配已随并行提交 `ce21a4c` 一并入库，本提交补齐其余 9 个测试文件与 TODO）：`common::free_port` 改为 20000–29999 固定候选段 + 进程内 HashSet + 临时目录跨进程 PID claim（`$TMPDIR/opcua-lab-test-ports/<port>.claim`，Unix 用 `kill(pid,0)` 判活并清理陈旧声明，空内容 60s 宽限）+ 回环 `TcpStream::connect_timeout` 探测，不再在测试进程创建临时监听 socket；新增 `bind_ephemeral` 与 `spawn_lock`，让 `fault.rs`/`write_queue.rs` 的辅助监听与 `spawn_server_with_args` 的 `Command::spawn` 互斥；`reconnect.rs` 删除重复端口分配器并复用 `common::free_port`；`wait_connectable_with` 预算改为 `CONNECT_TIMEOUT=60s` 并记录探测次数；新增 `NOTIFICATION_TIMEOUT=15s`，替换 `hot_reload` 29 处 5s 等待与 10s 日志等待，以及 `events`/`auth`/`grouping`/`stale_threshold`/`subscription` 的通知等待；`spawn_server_with_args` 将服务端 stdout/stderr 落盘至临时目录 `server.log`（原为 `Stdio::null`），`TempConfig::drop` 支持 `OPCUA_TEST_KEEP_CONFIG=1` 保留排障。
+    - 验证：`cargo fmt --all -- --check` exit 0；`cargo check --workspace --all-targets` 通过；父提交 `f31fc80` + 测试夹具改动时 `cargo test --workspace` 连续两轮 **834 passed / 0 failed / 8 ignored**（`/tmp/opcua_t60_round1.log`：`history` 19 passed/~14s、`hot_reload` 40 passed/11.77s；`/tmp/opcua_t60_round2.log`：`history` 19 passed/14.79s、`hot_reload` 40 passed/11.75s）；`events` 连续 10 轮每轮 14 passed；并行会话提交 `ce21a4c` 收敛后 `cargo test -p opcua-server` **184 passed / 0 failed / 5 ignored**（`/tmp/opcua_t60_server_clean.log`，`hot_reload` 40 passed/11.75s、`history` 19 passed/21.80s、`events` 14 passed/7.58s）；同期全量 `cargo test --workspace` 在未改动的 `comm-opcua --lib` 既有压测 `event_burst_thousand_per_second_keeps_delivery_and_server_responsive` 上偶发失败（1767/2000 < 90%，单跑复测 1816/2000 通过，`/tmp/opcua_t60_round4_clean.log`），非 T6.0 夹具回归，后续单独治理。
+    - 备注：未修改生产 Server 逻辑、未删/忽略任何测试、未改变业务断言；仅调整测试端口同步、启动互斥、观测日志与失败判定预算。
 - [ ] **T6.1 建立可重复的 1 小时 Soak 基线**
     - 执行：
         ```bash

@@ -10,11 +10,12 @@ use comm_opcua::client::{
     write_prepared,
 };
 use common::{
-    TempConfig, free_port, server_toml, server_toml_with_namespaces, spawn_server, wait_connectable,
+    TempConfig, bind_ephemeral, free_port, server_toml, server_toml_with_namespaces, spawn_server,
+    wait_connectable,
 };
 use open62541::{AsyncClient, ua};
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -163,8 +164,7 @@ struct WriteStallProxy {
 
 impl WriteStallProxy {
     fn start(target_port: u16) -> Result<Self> {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).context("绑定写停顿代理失败")?;
-        let port = listener.local_addr()?.port();
+        let (port, listener) = bind_ephemeral().context("绑定写停顿代理失败")?;
         let observed_writes = Arc::new(AtomicUsize::new(0));
         let stall = Arc::new(AtomicBool::new(true));
         let proxy_writes = Arc::clone(&observed_writes);

@@ -10,7 +10,7 @@ use comm_opcua::client::{
     read_point_metadata, read_raw_history, read_typed_value, read_typed_value_with_schema,
     read_value_rank, resolve_namespace, write_typed_value,
 };
-use common::{TempConfig, free_port, wait_connectable};
+use common::{NOTIFICATION_TIMEOUT, TempConfig, free_port, wait_connectable};
 use open62541::ua;
 use open62541_sys::{
     UA_NS0ID_AGGREGATES, UA_NS0ID_ANALOGITEMTYPE, UA_NS0ID_AUDITEVENTTYPE, UA_NS0ID_BOOLEAN,
@@ -124,7 +124,7 @@ async fn wait_for_line(
     expected: &str,
 ) -> Result<String> {
     let mut seen = Vec::new();
-    let result = timeout(Duration::from_secs(10), async {
+    let result = timeout(NOTIFICATION_TIMEOUT, async {
         while let Some(line) = logs.recv().await {
             seen.push(line.clone());
             if line.contains(tag) && line.contains(expected) {
@@ -839,7 +839,7 @@ access = "read_write"
     // 原数据订阅保持，新变体可按标签写入；引用同一枚举的结构点位仍可读写。
     write_typed_value(&client, &mode_point, "Fault").await?;
     assert_eq!(read_typed_value(&client, &mode_point).await?, "2");
-    let notified = timeout(Duration::from_secs(5), async {
+    let notified = timeout(NOTIFICATION_TIMEOUT, async {
         while let Some(update) = sub_rx.recv().await {
             if update.point_id == "ModePoint"
                 && update
@@ -897,7 +897,7 @@ access = "read_write"
     );
     write_typed_value(&client, &mode_point, "Paused").await?;
     assert_eq!(read_typed_value(&client, &mode_point).await?, "5");
-    let notified = timeout(Duration::from_secs(5), async {
+    let notified = timeout(NOTIFICATION_TIMEOUT, async {
         while let Some(update) = sub_rx.recv().await {
             if update.point_id == "ModePoint"
                 && update
@@ -1493,7 +1493,7 @@ type_definition = "ChildTempType"
     assert_eq!(read_typed_value(&client, &typed_temp).await?, "1.500");
 
     write_typed_value(&client, &typed_temp, "2.5").await?;
-    let notified = timeout(Duration::from_secs(5), async {
+    let notified = timeout(NOTIFICATION_TIMEOUT, async {
         while let Some(update) = sub_rx.recv().await {
             if update.point_id == "TypedTemp"
                 && update
@@ -1531,7 +1531,7 @@ type_definition = "ChildTempType"
         "父类型放宽后子类型父引用应保持"
     );
     write_typed_value(&client, &typed_temp, "3.5").await?;
-    let notified = timeout(Duration::from_secs(5), async {
+    let notified = timeout(NOTIFICATION_TIMEOUT, async {
         while let Some(update) = sub_rx.recv().await {
             if update.point_id == "TypedTemp"
                 && update
@@ -1565,7 +1565,7 @@ type_definition = "ChildTempType"
     assert_eq!(read_typed_value(&client, &typed_temp).await?, "3.500");
 
     write_typed_value(&client, &typed_temp, "4.5").await?;
-    let notified = timeout(Duration::from_secs(5), async {
+    let notified = timeout(NOTIFICATION_TIMEOUT, async {
         while let Some(update) = sub_rx.recv().await {
             if update.point_id == "TypedTemp"
                 && update
@@ -1909,7 +1909,7 @@ type_definition = "TemperatureType"
     assert!(text.contains("\"Mode\":1"), "{text}");
 
     write_typed_value(&client, &temperature, "45").await?;
-    let notified = timeout(Duration::from_secs(5), async {
+    let notified = timeout(NOTIFICATION_TIMEOUT, async {
         while let Some(update) = sub_rx.recv().await {
             if update.point_id == "Temperature"
                 && update
@@ -1927,7 +1927,7 @@ type_definition = "TemperatureType"
     assert!(notified, "类型节点重建后原订阅应继续收到 Temperature 更新");
 
     // 事件类型重建后原事件监控项仍可产生自定义事件。
-    let event = timeout(Duration::from_secs(5), event_rx.recv())
+    let event = timeout(NOTIFICATION_TIMEOUT, event_rx.recv())
         .await
         .context("等待类型重建后的事件超时")?
         .context("事件通道关闭")?;
@@ -2095,7 +2095,7 @@ access = "read_only"
 
     // 新枚举类型定义生效（ModeB 独有 Hold），原订阅继续收到更新。
     write_typed_value(&client, &mode, "Hold").await?;
-    let notified = timeout(Duration::from_secs(5), async {
+    let notified = timeout(NOTIFICATION_TIMEOUT, async {
         while let Some(update) = sub_rx.recv().await {
             if update.point_id == "Mode" && update.value.as_deref() == Some("2") {
                 return true;
@@ -2181,7 +2181,7 @@ fields = {{ CurrentValue = "{{value}}"{rule_extra} }}
     };
     let events = EventSession::start(&client, &process, tx, options).await?;
     write_typed_value(&client, &temperature, "42").await?;
-    let event = timeout(Duration::from_secs(5), rx.recv())
+    let event = timeout(NOTIFICATION_TIMEOUT, rx.recv())
         .await
         .context("等待自定义事件超时")?
         .context("事件通道关闭")?;
@@ -2238,7 +2238,7 @@ fields = {{ CurrentValue = "{{value}}"{rule_extra} }}
     };
     let _events = EventSession::start(&client, &process, tx, options).await?;
     write_typed_value(&client, &temperature, "45").await?;
-    let event = timeout(Duration::from_secs(5), rx.recv())
+    let event = timeout(NOTIFICATION_TIMEOUT, rx.recv())
         .await
         .context("等待更新后自定义事件超时")?
         .context("事件通道关闭")?;
@@ -2367,7 +2367,7 @@ fields = {{ CurrentValue = "{{value}}", {tag_field} = "{tag_value}" }}
     };
     let events = EventSession::start(&client, &process, tx, options).await?;
     write_typed_value(&client, &temperature, "42").await?;
-    let event = timeout(Duration::from_secs(5), rx.recv())
+    let event = timeout(NOTIFICATION_TIMEOUT, rx.recv())
         .await
         .context("等待继承事件超时")?
         .context("事件通道关闭")?;
@@ -2411,7 +2411,7 @@ fields = {{ CurrentValue = "{{value}}", {tag_field} = "{tag_value}" }}
     write_typed_value(&client, &temperature, "25").await?;
     tokio::time::sleep(Duration::from_millis(200)).await;
     write_typed_value(&client, &temperature, "45").await?;
-    let event = timeout(Duration::from_secs(5), rx.recv())
+    let event = timeout(NOTIFICATION_TIMEOUT, rx.recv())
         .await
         .context("等待切换父类型后事件超时")?
         .context("事件通道关闭")?;
@@ -3147,7 +3147,7 @@ nodes = ["Process"]
     );
 
     write_typed_value(&client, &temperature, "33.0").await?;
-    let received = timeout(Duration::from_secs(5), async {
+    let received = timeout(NOTIFICATION_TIMEOUT, async {
         while let Some(update) = rx.recv().await {
             if let Some(value) = update.value
                 && value.starts_with("33")
@@ -3246,7 +3246,7 @@ message = "High temperature"
 
     // 初始事件监控项正常产生事件，作为重命名后的对照。
     write_typed_value(&client, &temperature, "42").await?;
-    let event = timeout(Duration::from_secs(5), event_rx.recv())
+    let event = timeout(NOTIFICATION_TIMEOUT, event_rx.recv())
         .await
         .context("等待重命名前的事件超时")?
         .context("事件通道关闭")?;
@@ -3310,7 +3310,7 @@ message = "High temperature"
     write_typed_value(&client, &temperature, "20").await?;
     tokio::time::sleep(Duration::from_millis(400)).await;
     write_typed_value(&client, &temperature, "45").await?;
-    let notified = timeout(Duration::from_secs(5), async {
+    let notified = timeout(NOTIFICATION_TIMEOUT, async {
         while let Some(update) = sub_rx.recv().await {
             if update.point_id == "Temperature"
                 && update
@@ -3327,7 +3327,7 @@ message = "High temperature"
     .unwrap_or(false);
     assert!(notified, "点原位改名后原数据订阅应继续收到更新");
 
-    let event = timeout(Duration::from_secs(5), event_rx.recv())
+    let event = timeout(NOTIFICATION_TIMEOUT, event_rx.recv())
         .await
         .context("等待重命名后的事件超时")?
         .context("事件通道关闭")?;
@@ -3360,7 +3360,7 @@ message = "High temperature"
     assert_eq!(read_typed_value(&client, &temperature).await?, "45.000");
 
     write_typed_value(&client, &temperature, "48").await?;
-    let notified = timeout(Duration::from_secs(5), async {
+    let notified = timeout(NOTIFICATION_TIMEOUT, async {
         while let Some(update) = sub_rx.recv().await {
             if update.point_id == "Temperature"
                 && update
@@ -3580,7 +3580,7 @@ async fn incremental_reload_keeps_subscription_and_applies_add_remove_metadata_i
 
     // 原会话与订阅保持：写一次 Temperature，订阅应继续收到更新（没有断线重连）。
     write_typed_value(&client, &temperature, "42.0").await?;
-    let received = timeout(Duration::from_secs(5), async {
+    let received = timeout(NOTIFICATION_TIMEOUT, async {
         while let Some(update) = rx.recv().await {
             if let Some(value) = update.value
                 && value.starts_with("42")
@@ -3629,7 +3629,7 @@ async fn incremental_reload_keeps_subscription_and_applies_add_remove_metadata_i
         "去掉 limits 后默认类型应回到 BaseDataVariableType"
     );
     write_typed_value(&client, &temperature, "43.0").await?;
-    let received = timeout(Duration::from_secs(5), async {
+    let received = timeout(NOTIFICATION_TIMEOUT, async {
         while let Some(update) = rx.recv().await {
             if let Some(value) = update.value
                 && value.starts_with("43")
@@ -3990,7 +3990,7 @@ access = "read_write"
 
     // 原订阅保持；写入新类型值后仍收到通知。
     write_typed_value(&client, &temperature, "30").await?;
-    let notified = timeout(Duration::from_secs(5), async {
+    let notified = timeout(NOTIFICATION_TIMEOUT, async {
         while let Some(update) = sub_rx.recv().await {
             if update.point_id == "Temperature"
                 && update
@@ -5116,7 +5116,7 @@ access = "read_write"
     assert!(text.contains("\"Kp\":9.0"), "{text}");
     assert!(text.contains("\"Mode\":0"), "{text}");
     assert!(text.contains("\"Count\":7"), "{text}");
-    let notified = timeout(Duration::from_secs(5), async {
+    let notified = timeout(NOTIFICATION_TIMEOUT, async {
         while let Some(update) = sub_rx.recv().await {
             if update.point_id == "RunInfoPoint" && update.value.is_some() {
                 return true;
@@ -5167,7 +5167,7 @@ access = "read_write"
     assert!(text.contains(r#""Kp":1.5"#), "{text}");
     assert!(text.contains(r#""Mode":1"#), "{text}");
     assert!(text.contains(r#""Count":11"#), "{text}");
-    let notified = timeout(Duration::from_secs(5), async {
+    let notified = timeout(NOTIFICATION_TIMEOUT, async {
         while let Some(update) = sub_rx.recv().await {
             if update.point_id == "RunInfoPoint" && update.value.is_some() {
                 return true;
@@ -5499,7 +5499,7 @@ access = "read_write"
     while sub_rx.try_recv().is_ok() {}
     write_typed_value(&client, &stable_point, "2.0").await?;
     assert_eq!(read_typed_value(&client, &stable_point).await?, "2.000");
-    let notified = timeout(Duration::from_secs(5), async {
+    let notified = timeout(NOTIFICATION_TIMEOUT, async {
         while let Some(update) = sub_rx.recv().await {
             if update.point_id == "StablePoint"
                 && update
@@ -5746,7 +5746,7 @@ nodes = ["Process"]
     assert_eq!(read_typed_value(&client, &stable_point).await?, "1.000");
     while sub_rx.try_recv().is_ok() {}
     write_typed_value(&client, &stable_point, "2.0").await?;
-    let notified = timeout(Duration::from_secs(5), async {
+    let notified = timeout(NOTIFICATION_TIMEOUT, async {
         while let Some(update) = sub_rx.recv().await {
             if update.point_id == "StablePoint"
                 && update
@@ -5779,7 +5779,7 @@ nodes = ["Process"]
     assert_eq!(read_typed_value(&client, &stable_point).await?, "2.000");
     while sub_rx.try_recv().is_ok() {}
     write_typed_value(&client, &stable_point, "2.5").await?;
-    let notified = timeout(Duration::from_secs(5), async {
+    let notified = timeout(NOTIFICATION_TIMEOUT, async {
         while let Some(update) = sub_rx.recv().await {
             if update.point_id == "StablePoint"
                 && update
@@ -5853,7 +5853,7 @@ nodes = ["Process"]
 
     while sub_rx.try_recv().is_ok() {}
     write_typed_value(&client, &stable_point, "3.0").await?;
-    let notified = timeout(Duration::from_secs(5), async {
+    let notified = timeout(NOTIFICATION_TIMEOUT, async {
         while let Some(update) = sub_rx.recv().await {
             if update.point_id == "StablePoint"
                 && update
@@ -7690,7 +7690,7 @@ fields = { CurrentValue = "{value}", BaseTag = "base", ChildTag = "child" }
     };
     let events = EventSession::start(&client, &process, tx, options).await?;
     write_typed_value(&client, &trigger, "42").await?;
-    let event = timeout(Duration::from_secs(5), rx.recv())
+    let event = timeout(NOTIFICATION_TIMEOUT, rx.recv())
         .await
         .context("等待字符串 NodeId 事件类型继承事件超时")?
         .context("事件通道关闭")?;
@@ -7723,7 +7723,7 @@ fields = { CurrentValue = "{value}", BaseTag = "base", ChildTag = "child" }
     write_typed_value(&client, &trigger, "25").await?;
     tokio::time::sleep(Duration::from_millis(200)).await;
     write_typed_value(&client, &trigger, "45").await?;
-    let event = timeout(Duration::from_secs(5), rx.recv())
+    let event = timeout(NOTIFICATION_TIMEOUT, rx.recv())
         .await
         .context("等待切换父类型后事件超时")?
         .context("事件通道关闭")?;
@@ -7766,7 +7766,7 @@ fields = { CurrentValue = "{value}", BaseTag = "base", ChildTag = "child" }
     write_typed_value(&client, &trigger, "25").await?;
     tokio::time::sleep(Duration::from_millis(200)).await;
     write_typed_value(&client, &trigger, "46").await?;
-    let event = timeout(Duration::from_secs(5), rx.recv())
+    let event = timeout(NOTIFICATION_TIMEOUT, rx.recv())
         .await
         .context("等待重新暴露后事件超时")?
         .context("事件通道关闭")?;

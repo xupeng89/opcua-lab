@@ -24,8 +24,8 @@ use comm_opcua::{
     security::SecuritySettings,
 };
 use common::{
-    BASIC_POINTS, TestServer, disconnect, free_port, prepare_secure_config, wait_connectable,
-    wait_connectable_with,
+    BASIC_POINTS, NOTIFICATION_TIMEOUT, TestServer, disconnect, free_port, prepare_secure_config,
+    wait_connectable, wait_connectable_with,
 };
 use open62541::SubscriptionBuilder;
 use std::time::Duration;
@@ -169,7 +169,7 @@ async fn subscription_deadband_suppresses_small_changes() -> Result<()> {
 
             // 变化 1.5，超过死区：应上报新值。
             write_typed_value(&client, &node, "27.0").await?;
-            let update = timeout(Duration::from_secs(5), rx.recv())
+            let update = timeout(NOTIFICATION_TIMEOUT, rx.recv())
                 .await
                 .context("等待超过死区的更新超时")?
                 .context("订阅通道已关闭")?;
