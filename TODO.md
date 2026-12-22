@@ -342,7 +342,7 @@
 
 ### T4.3 增加时间边界测试
 
-- [ ] 覆盖：采样周期接近阈值、发布间隔大于采样周期、设备时间落后/超前、时钟回拨、断线后旧缓存样本到达、Bad 恢复 Good。
+- [x] 覆盖：采样周期接近阈值、发布间隔大于采样周期、设备时间落后/超前、时钟回拨、断线后旧缓存样本到达、Bad 恢复 Good。
 - 执行：
     ```bash
     cargo test -p comm-core
@@ -350,6 +350,17 @@
     cargo test --workspace
     ```
 - 完成标准：质量转换与时间戳行为有自动化测试，不依赖人工观察 TUI。
+- 实施记录（2026-12-22，已审核通过）：
+    - 新增/扩展测试（未修改生产代码）：
+        - `comm-core::point::freshness` 新增 `sampling_period_near_threshold_and_device_clock_skew_preserve_quality_boundary`：elapsed 等于阈值仍 Fresh、超过 1ms 才盘 Uncertain；源时间超前 1h 不判陈旧，旧 Bad 不因时间流逝恢复。
+        - `comm-core::source` 新增 `forward_interval_longer_than_sampling_period_keeps_latest_complete_sample`：采样周期 5ms、转发/发布间隔 30ms 时只转发最后一份完整样本，保留最后源时间并在落库时记录本地单调接收时间，覆盖“发布间隔大于采样周期”。
+        - `comm-opcua::data_source` 新增 `source_clock_skew_and_near_threshold_use_local_monotonic_receive_time`：源时间落后/超前 1h 不影响本地单调陈旧判定；elapsed=999/1000ms 为 Fresh、1001ms+ 为 Uncertain；Bad 经过长时间仍为 Bad；回拨/缓存 Good 样本到达即按本地接收重新计时。
+        - `apps/opcua-server/tests/source.rs` 新增 3 个进程级用例：
+            - `simulation_sampling_interval_near_threshold_stays_good`：模拟源 200ms 更新、点位阈值 450ms，持续读取保持 Good 且值实际递增。
+            - `dtsp_source_clock_skew_rollback_bad_and_cached_sample_boundaries`：真实 DTSP 适配器进程，依次覆盖设备源时间落后/超前本机 1h、未来源时间在本地超时后变 Uncertain、时钟回拨按新到达接受、断线 Bad 超过阈值仍为 Bad、断线后旧缓存 Good 样本立即恢复并保留旧 SourceTimestamp、超时再变 Uncertain、新 Good 样本恢复 Good；每个阶段都断言 SourceTimestamp 与质量。
+            - `dtsp_subscription_publish_interval_larger_than_sampling_keeps_good_then_reports_stale`：真实订阅发布间隔 600ms > 采样间隔 50ms、点位阈值 800ms，450ms 周期样本保持 Good 并保留 SourceTimestamp；停止更新后同一订阅收到 Uncertain，值/源时间保留。
+    - 文档：同步 `docs/时间语义与陈旧判定.md`（新增第 7 节自动化测试映射）、`docs/成熟度与演进路线.md`、`docs/README.md`；`TODO.md` 增加本记录（复选框待审核通过后再勾选）。
+    - 验证：`cargo fmt --all --check` 通过；`cargo check --workspace` 通过；`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test -p comm-core`（lib 27 passed、integration 10 passed、doc 0 passed / 1 ignored）；`cargo test -p opcua-server --test source -- --nocapture`（8 passed / 1 ignored，约 3.88s）；`cargo test --workspace` EXIT 0（48 个结果行：815 passed / 0 failed / 8 ignored，日志 `/tmp/opcua_t43_workspace.log`）。未执行真实 DTSP 环境手工联调。
 
 ---
 

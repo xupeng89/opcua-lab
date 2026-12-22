@@ -591,6 +591,67 @@ mod tests {
     }
 
     #[test]
+    fn source_clock_skew_and_near_threshold_use_local_monotonic_receive_time() {
+        use super::reported_quality;
+        use comm_core::FreshnessPolicy;
+        use std::time::{Duration, Instant, SystemTime};
+
+        let policy = FreshnessPolicy::from_millis(1_000).expect("策略有效");
+        let now = Instant::now();
+        let future_wall = SystemTime::now() + Duration::from_secs(3_600);
+        let old_wall = SystemTime::now() - Duration::from_secs(3_600);
+        let state = |timestamp, received_at_mono, quality| PointState {
+            id: "Temperature".into(),
+            value: PointValue::Double(25.0),
+            quality,
+            timestamp,
+            received_at_mono,
+            received_at_wall: timestamp,
+            revision: 1,
+        };
+
+        // 设备源时间在 1h 后，但本地接收已超过阈值：仍按本地单调时间判陈旧。
+        let ahead_old = state(
+            future_wall,
+            now - Duration::from_millis(1_001),
+            PointQuality::Good,
+        );
+        assert_eq!(
+            reported_quality(&ahead_old, policy, now),
+            PointQuality::Uncertain
+        );
+
+        // 采样周期贴近阈值：elapsed 为 999ms / 1000ms 都 Fresh，即使源时间是 1h 前。
+        for elapsed_ms in [999, 1_000] {
+            let near = state(
+                old_wall,
+                now - Duration::from_millis(elapsed_ms),
+                PointQuality::Good,
+            );
+            assert_eq!(
+                reported_quality(&near, policy, now),
+                PointQuality::Good,
+                "elapsed={elapsed_ms}ms 不应误判为陈旧"
+            );
+        }
+
+        // 断线 Bad 在本地计时超过阈值后仍是 Bad，不会被陈旧规则改成 Uncertain。
+        let bad_stale = state(
+            old_wall,
+            now - Duration::from_millis(5_000),
+            PointQuality::Bad,
+        );
+        assert_eq!(reported_quality(&bad_stale, policy, now), PointQuality::Bad);
+
+        // 新 Good 样本即使携带旧源时间（回拨/断线缓存），到达即按本地接收重新计时。
+        let cached_good = state(old_wall, now, PointQuality::Good);
+        assert_eq!(
+            reported_quality(&cached_good, policy, now),
+            PointQuality::Good
+        );
+    }
+
+    #[test]
     fn data_value_carries_source_timestamp_and_status() {
         let timestamp = std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_700_000_000_123);
         let state = PointState {

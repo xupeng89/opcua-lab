@@ -24,7 +24,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread,
-    time::{Duration, Instant, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{sync::mpsc, task::LocalSet, time::timeout};
 
@@ -50,6 +50,31 @@ mode = "increment"
 step = 0.1
 min = 1.2
 max = 2.0
+"#;
+
+/// 模拟采样周期 200ms 接近陈旧阈值 450ms：用于验证周期更新不会被误判为陈旧。
+const SIM_NEAR_THRESHOLD_POINTS: &str = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Source Process"
+
+[[points]]
+id = "Pressure"
+parent = "Process"
+browse_name = "Pressure"
+display_name = "Pressure"
+data_type = "double"
+initial_value = 1.2
+access = "read_only"
+stale_after_ms = 450
+
+[points.simulation]
+enabled = true
+interval_ms = 200
+mode = "increment"
+step = 0.1
+min = 1.2
+max = 5.0
 "#;
 
 #[tokio::test]
@@ -113,6 +138,31 @@ async fn default_source_still_simulates() -> Result<()> {
 }
 
 const NAMESPACE_URI: &str = "urn:dtsp:opcua:lab";
+
+/// T4.3 时间边界测试点位：单点可配陈旧阈值，用于覆盖源时间偏差/回拨/断线缓存/Bad 恢复与订阅发布周期。
+fn dtsp_time_boundary_points(stale_after_ms: u64) -> String {
+    format!(
+        r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Time Boundary Process"
+
+[[points]]
+id = "Temperature"
+parent = "Process"
+browse_name = "Temperature"
+display_name = "Temperature"
+point_kind = "telemetry"
+data_type = "double"
+initial_value = 20.0
+access = "read_only"
+stale_after_ms = {stale_after_ms}
+
+[points.dtsp]
+id = "line1.temperature"
+"#
+    )
+}
 
 /// T3.3 fake DTSP producer 集成测试点位：一个只读遥测点 + 一个可写设定值点。
 const DTSP_POINTS: &str = r#"[[objects]]
@@ -548,6 +598,10 @@ fn is_bad(data_value: &DataValue<ua::Variant>) -> bool {
     data_value.status().is_some_and(|status| status.is_bad())
 }
 
+fn is_uncertain(data_value: &DataValue<ua::Variant>) -> bool {
+    data_value.status() == Some(ua::StatusCode::UNCERTAIN)
+}
+
 async fn wait_read_data_value(
     client: &AsyncClient,
     node: &ua::NodeId,
@@ -813,6 +867,262 @@ async fn dtsp_hot_reload_drops_stale_writeback_and_stops_old_mapping() -> Result
         !final_log.contains("Double(77.0)"),
         "旧代次写回 77 在后续流程中也不应出现: {final_log:?}"
     );
+
+    disconnect(client).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn simulation_sampling_interval_near_threshold_stays_good() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let config = TempConfig::write(port, &server_toml(port), SIM_NEAR_THRESHOLD_POINTS)?;
+    let mut server = spawn_server_with_args(config.dir(), &[])?;
+    let client = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&client, NAMESPACE_URI).await?;
+    let pressure = browse_objects(&client, ns)
+        .await?
+        .remove("Process.Pressure")
+        .context("未发现 Process.Pressure")?;
+
+    // 模拟源每 200ms 更新一次，陈旧阈值 450ms：观察窗口内每次读取都应保持 Good，
+    // 且能读到实际变化，排除“只因没有更新而保持初始值”的假通过。
+    let mut observed_change = false;
+    for _ in 0..12 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let data_value = client.read_value(&pressure).await?;
+        assert!(
+            is_good(&data_value),
+            "采样周期接近阈值时不应误判陈旧: status={:?}",
+            data_value.status()
+        );
+        if double_of(&data_value).is_some_and(|value| (value - 1.2).abs() > f64::EPSILON) {
+            observed_change = true;
+        }
+    }
+    assert!(observed_change, "模拟源应在观察窗口内产生更新");
+
+    let _ = server.kill();
+    let _ = server.wait();
+    Ok(())
+}
+
+#[tokio::test]
+async fn dtsp_source_clock_skew_rollback_bad_and_cached_sample_boundaries() -> Result<()> {
+    let server = FakeDtspServer::start(&dtsp_time_boundary_points(500), false)?;
+    let client = wait_connectable(&server.endpoint).await?;
+    server
+        .wait_stats("时间边界测试点位映射生效", |stats| {
+            stats.generation == 0 && stats.mapped == 1
+        })
+        .await?;
+
+    let ns = resolve_namespace(&client, NAMESPACE_URI).await?;
+    let temperature = browse_objects(&client, ns)
+        .await?
+        .remove("Process.Temperature")
+        .context("未发现 Process.Temperature")?;
+    let now_ms = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
+
+    // 1. 设备时间落后本机 1h：立即 Good，源时间原样透传。
+    let behind_ms = now_ms.saturating_sub(3_600_000);
+    server.send_command(&format!("update|line1.temperature|41.0|{behind_ms}"))?;
+    let behind = wait_read_data_value(
+        &client,
+        &temperature,
+        "设备时间落后样本",
+        |data_value| is_good(data_value) && double_of(data_value) == Some(41.0),
+    )
+    .await?;
+    assert_eq!(source_nanos(&behind), Some(ms_nanos(behind_ms)));
+
+    // 2. 设备时间超前本机 1h：仍按本地接收计时；到期变 Uncertain，源时间不变。
+    let ahead_ms = now_ms + 3_600_000;
+    server.send_command(&format!("update|line1.temperature|42.0|{ahead_ms}"))?;
+    let ahead = wait_read_data_value(
+        &client,
+        &temperature,
+        "设备时间超前样本",
+        |data_value| is_good(data_value) && double_of(data_value) == Some(42.0),
+    )
+    .await?;
+    assert_eq!(source_nanos(&ahead), Some(ms_nanos(ahead_ms)));
+    let ahead_stale = wait_read_data_value(
+        &client,
+        &temperature,
+        "超前源时间到期陈旧",
+        |data_value| is_uncertain(data_value) && double_of(data_value) == Some(42.0),
+    )
+    .await?;
+    assert_eq!(
+        source_nanos(&ahead_stale),
+        Some(ms_nanos(ahead_ms)),
+        "陈旧降级不应改写未来设备源时间"
+    );
+
+    // 3. 时钟回拨：新样本源时间早于上一样本，仍作为新到达样本接受并按本地接收重新计时。
+    let rollback_ms = now_ms.saturating_sub(7_200_000);
+    server.send_command(&format!("update|line1.temperature|43.0|{rollback_ms}"))?;
+    let rolled = wait_read_data_value(&client, &temperature, "回拨时间样本", |data_value| {
+        is_good(data_value) && double_of(data_value) == Some(43.0)
+    })
+    .await?;
+    assert_eq!(source_nanos(&rolled), Some(ms_nanos(rollback_ms)));
+    let rolled_stale = wait_read_data_value(
+        &client,
+        &temperature,
+        "回拨时间样本到期陈旧",
+        |data_value| is_uncertain(data_value) && double_of(data_value) == Some(43.0),
+    )
+    .await?;
+    assert_eq!(source_nanos(&rolled_stale), Some(ms_nanos(rollback_ms)));
+
+    // 4. 断线置 Bad；超过陈旧阈值后仍是 Bad，不能被陈旧规则改成 Uncertain。
+    server.send_command("disconnect|line1.temperature")?;
+    let bad = wait_read_data_value(&client, &temperature, "断线 Bad", |data_value| {
+        is_bad(data_value) && double_of(data_value) == Some(43.0)
+    })
+    .await?;
+    assert_eq!(source_nanos(&bad), Some(ms_nanos(rollback_ms)));
+    tokio::time::sleep(Duration::from_millis(650)).await;
+    let still_bad = client.read_value(&temperature).await?;
+    assert!(
+        is_bad(&still_bad),
+        "Bad 经过陈旧时长后仍必须保持 Bad: status={:?}",
+        still_bad.status()
+    );
+    assert_eq!(source_nanos(&still_bad), Some(ms_nanos(rollback_ms)));
+
+    // 5. 断线后旧缓存样本到达：按本地到达恢复 Good 并重新计时，源时间保留旧采样时刻。
+    let cached_ms = behind_ms;
+    server.send_command(&format!("update|line1.temperature|44.0|{cached_ms}"))?;
+    let cached = wait_read_data_value(
+        &client,
+        &temperature,
+        "断线后旧缓存样本",
+        |data_value| is_good(data_value) && double_of(data_value) == Some(44.0),
+    )
+    .await?;
+    assert_eq!(
+        source_nanos(&cached),
+        Some(ms_nanos(cached_ms)),
+        "旧缓存样本应保留旧 SourceTimestamp，不因陈旧被改写"
+    );
+    let cached_stale = wait_read_data_value(
+        &client,
+        &temperature,
+        "旧缓存样本到期陈旧",
+        |data_value| is_uncertain(data_value) && double_of(data_value) == Some(44.0),
+    )
+    .await?;
+    assert_eq!(source_nanos(&cached_stale), Some(ms_nanos(cached_ms)));
+
+    // 6. Bad / 陈旧后只有新的 Good 样本能恢复 Good + Fresh。
+    let recovered_ms = now_ms + 1_000;
+    server.send_command(&format!("update|line1.temperature|45.0|{recovered_ms}"))?;
+    let recovered = wait_read_data_value(
+        &client,
+        &temperature,
+        "新 Good 样本恢复",
+        |data_value| is_good(data_value) && double_of(data_value) == Some(45.0),
+    )
+    .await?;
+    assert_eq!(source_nanos(&recovered), Some(ms_nanos(recovered_ms)));
+
+    disconnect(client).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn dtsp_subscription_publish_interval_larger_than_sampling_keeps_good_then_reports_stale()
+-> Result<()> {
+    let server = FakeDtspServer::start(&dtsp_time_boundary_points(800), false)?;
+    let client = wait_connectable(&server.endpoint).await?;
+    server
+        .wait_stats("订阅时间边界测试映射生效", |stats| {
+            stats.generation == 0 && stats.mapped == 1
+        })
+        .await?;
+
+    let ns = resolve_namespace(&client, NAMESPACE_URI).await?;
+    let temperature = browse_objects(&client, ns)
+        .await?
+        .remove("Process.Temperature")
+        .context("未发现 Process.Temperature")?;
+    let base_ms = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
+
+    let local = LocalSet::new();
+    local
+        .run_until(async {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            // 发布间隔 600ms 大于采样间隔 50ms，小于点位陈旧阈值 800ms。
+            let options = SubscriptionOptions {
+                publishing_interval: Duration::from_millis(600),
+                sampling_interval: Some(Duration::from_millis(50)),
+                ..SubscriptionOptions::default()
+            };
+            let subscription = SubscriptionSession::start(
+                &client,
+                &[("Process.Temperature".into(), temperature.clone())],
+                tx,
+                options,
+            )
+            .await?;
+
+            // 每 450ms 发布一次（小于 800ms 陈旧阈值），覆盖“发布间隔大于采样周期”的订阅路径。
+            let first_ts = base_ms + 1_000;
+            server.send_command(&format!("update|line1.temperature|21.0|{first_ts}"))?;
+            let mut last_ts = first_ts;
+            for (value, offset_ms) in [(22.0, 2_000u64), (23.0, 3_000), (24.0, 4_000)] {
+                tokio::time::sleep(Duration::from_millis(450)).await;
+                last_ts = base_ms + offset_ms;
+                server.send_command(&format!("update|line1.temperature|{value:.1}|{last_ts}"))?;
+            }
+
+            let last_update = timeout(Duration::from_secs(10), async {
+                loop {
+                    let update = rx.recv().await.context("订阅通道已关闭")?;
+                    // 服务端启动时注册的初始值可能在订阅建立时已自然陈旧，忽略该初始通知。
+                    if update.value.as_deref() == Some("20.000") {
+                        continue;
+                    }
+                    assert_eq!(
+                        update.quality,
+                        PointQuality::Good,
+                        "周期样本间隔小于陈旧阈值时订阅不应误报陈旧: {update:?}"
+                    );
+                    if update.value.as_deref() == Some("24.000") {
+                        break Ok::<_, anyhow::Error>(update);
+                    }
+                }
+            })
+            .await
+            .context("等待最后一个周期样本订阅通知超时")??;
+            assert_eq!(
+                last_update.source_time,
+                Some(UNIX_EPOCH + Duration::from_millis(last_ts))
+            );
+
+            // 停止更新后，服务端在陈旧阈值之后通过同一订阅发送 Uncertain，并保留最后源时间。
+            let stale = wait_subscription_update(
+                &mut rx,
+                "停止更新后的陈旧订阅通知",
+                |update| {
+                    update.value.as_deref() == Some("24.000")
+                        && update.quality == PointQuality::Uncertain
+                },
+            )
+            .await?;
+            assert_eq!(
+                stale.source_time,
+                Some(UNIX_EPOCH + Duration::from_millis(last_ts)),
+                "陈旧通知应保留最后有效样本的 SourceTimestamp"
+            );
+
+            drop(subscription);
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?;
 
     disconnect(client).await;
     Ok(())

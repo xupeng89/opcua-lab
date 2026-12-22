@@ -165,6 +165,30 @@ mod tests {
     }
 
     #[test]
+    fn sampling_period_near_threshold_and_device_clock_skew_preserve_quality_boundary() {
+        let policy = FreshnessPolicy::from_millis(1_000).unwrap();
+        let now = SystemTime::now();
+
+        // 采样周期接近阈值：恰等于阈值仍 Fresh，超过 1ms 才 Stale。
+        let at_boundary = state(PointQuality::Good, now - Duration::from_millis(1_000));
+        assert_eq!(
+            at_boundary.reported_quality(now, policy),
+            PointQuality::Good
+        );
+        let past_boundary = state(PointQuality::Good, now - Duration::from_millis(1_001));
+        assert_eq!(
+            past_boundary.reported_quality(now, policy),
+            PointQuality::Uncertain
+        );
+
+        // 设备时间超前/落后不单独改变质量视图：未来时间不判陈旧，旧 Bad 不会因时间流逝恢复。
+        let future = state(PointQuality::Good, now + Duration::from_secs(3_600));
+        assert_eq!(future.reported_quality(now, policy), PointQuality::Good);
+        let old_bad = state(PointQuality::Bad, now - Duration::from_secs(3_600));
+        assert_eq!(old_bad.reported_quality(now, policy), PointQuality::Bad);
+    }
+
+    #[test]
     fn reported_quality_turns_old_good_value_into_uncertain() {
         let policy = FreshnessPolicy::DEFAULT;
         let now = SystemTime::now();

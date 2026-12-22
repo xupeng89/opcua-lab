@@ -459,6 +459,78 @@ mod tests {
     }
 
     #[test]
+    fn forward_interval_longer_than_sampling_period_keeps_latest_complete_sample() {
+        let (mut source, handle) = CollectorSource::new("Plc");
+        source = source.with_forward_interval(Duration::from_millis(30));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let store = PointStore::new(16);
+        store
+            .register("Temperature", PointValue::Double(0.0))
+            .unwrap();
+        let points: PointsConfig = toml::from_str("").expect("空点位配置解析失败");
+        let ctx = SourceRuntimeContext::new(
+            Arc::new(RwLock::new(points)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::clone(&shutdown),
+            store.clone(),
+        );
+        let sink_store = store.clone();
+        let mut sink = PointUpdateSink::new(move |update| {
+            sink_store
+                .update_with_quality_at(
+                    &update.point_id,
+                    update.value,
+                    update.quality,
+                    update.source_time,
+                )
+                .expect("写入测试 PointStore 失败");
+            true
+        });
+
+        let stats_handle = handle.clone();
+        let base = SystemTime::now() - Duration::from_secs(30);
+        // 采样周期 5ms 小于转发/发布间隔 30ms：多份样本会在缓存合并后只转发最后一份。
+        let producer = thread::spawn(move || {
+            for i in 0..8u64 {
+                let sampled_at = base + Duration::from_millis(i * 5);
+                handle.publish_sample(
+                    "Temperature",
+                    PointValue::Double(i as f64),
+                    PointQuality::Good,
+                    Some(sampled_at),
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let worker = thread::spawn(move || source.run(&ctx, &mut sink));
+        producer.join().expect("采样线程异常");
+        thread::sleep(Duration::from_millis(80));
+        shutdown.store(true, Ordering::Relaxed);
+        worker.join().expect("采集数据源线程异常");
+
+        assert_eq!(stats_handle.stats().published(), 8);
+        assert!(
+            stats_handle.stats().coalesced() > 0,
+            "发布间隔大于采样周期时应发生合并"
+        );
+        let state = store.get("Temperature").expect("Temperature 应已落库");
+        assert!(
+            matches!(state.value, PointValue::Double(value) if value == 7.0),
+            "应转发最后一次采样值，实际 {:?}",
+            state.value
+        );
+        assert_eq!(
+            state.timestamp,
+            base + Duration::from_millis(35),
+            "应保留最后一次样本的源时间"
+        );
+        assert!(
+            state.received_at_mono.elapsed() < Duration::from_secs(5),
+            "落库时按本地接收记录单调时间"
+        );
+    }
+
+    #[test]
     fn exits_when_sink_rejects() {
         let (source, handle) = CollectorSource::new("Plc");
         let mut source = source.with_forward_interval(Duration::from_millis(5));

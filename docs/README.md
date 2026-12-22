@@ -20,7 +20,7 @@
 | [OPC-UA-工程架构与通信流程设计.md](./OPC-UA-工程架构与通信流程设计.md) | 六层目标架构及与当前 workspace 的落点、两条数据通路、Server 七步与 Client 九步流程及时序图、生命周期、远程点位映射、协议表述校正清单 |
 | [DTSP-点位映射契约.md](./DTSP-点位映射契约.md) | T3.1 DTSP 数据模型到 `PointValue` / `PointConfig` 的映射契约：映射表字段、15 个代表性点位、单位/枚举/数组/结构体规则、质量与源时间戳、写回入口；样例 `docs/dtsp_points_sample.toml` |
 | [DTSP数据源适配器.md](./DTSP数据源适配器.md) | T3.2/T3.3 适配器实现与集成测试说明：`comm-dtsp-source` 边界、`DtspHandle`/`DtspWriteHandler` API、`points.dtsp` 映射校验、上行合并与质量降级、独立写回线程、generation 热重载行为、单测与 fake producer 端到端用例及真实 DTSP 手工验收清单 |
-| [时间语义与陈旧判定.md](./时间语义与陈旧判定.md) | T4.1/T4.2 时间语义与陈旧判定：`source_time` / `received_at` / OPC UA SourceTimestamp / ServerTimestamp 的职责边界，异常时间策略，质量与新鲜度状态转换表，点位/数据源/全局阈值优先级与服务端接入落点，以及 T4.3 边界 |
+| [时间语义与陈旧判定.md](./时间语义与陈旧判定.md) | T4.1/T4.2/T4.3 时间语义与陈旧判定：`source_time` / `received_at` / OPC UA SourceTimestamp / ServerTimestamp 的职责边界，异常时间策略，质量与新鲜度状态转换表，点位/数据源/全局阈值优先级与服务端接入落点，以及时间边界自动化测试映射 |
 | [OPC-UA-客户端连接路线-工程使用说明.md](./OPC-UA-客户端连接路线-工程使用说明.md) | 七步连接路线（发现 → 端点 → 证书 → 会话 → 定位 → 通讯 → 重连），每步给出协议动作、本工程对应代码、失败态与配置项 |
 
 这两份同时是幻灯片《OPC UA 通信协议与 opcua-lab 实现》第二部分「工程使用」的文案底稿。前者讲**目标架构**，不等同于当前实现；后者讲**本工程的落地路线**，可直接对照代码。
