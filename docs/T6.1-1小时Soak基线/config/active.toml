@@ -1,0 +1,5 @@
+profile = "default"
+
+[profiles.default]
+server = "server.toml"
+points = "points.toml"

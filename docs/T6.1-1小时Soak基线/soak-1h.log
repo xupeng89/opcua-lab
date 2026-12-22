@@ -1,0 +1,10 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.48s
+     Running tests/stress.rs (target/debug/build/opcua-server/062d60ca0e47661c/out/stress-062d60ca0e47661c)
+
+running 1 test
+test soak_read_write has been running for over 60 seconds
+[1000 点 / 3600s] 完成 3555 轮读写，服务端仍可响应
+test soak_read_write ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 3602.28s
+

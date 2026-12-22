@@ -1,0 +1,19 @@
+[application]
+name = "OPC UA test server"
+config_version = 1
+
+[[connections]]
+id = "opcua-main"
+protocol = "opcua"
+role = "server"
+enabled = true
+
+[connections.opcua]
+endpoint = "opc.tcp://127.0.0.1:20469"
+application_uri = "urn:dtsp:opcua:server"
+namespace_uri = "urn:dtsp:opcua:lab"
+security_policy = "None"
+security_mode = "None"
+
+[connections.opcua.reliability]
+stale_after_ms = 604800000

@@ -1,0 +1,16 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.36s
+     Running tests/stress.rs (target/debug/build/opcua-server/062d60ca0e47661c/out/stress-062d60ca0e47661c)
+
+running 1 test
+test soak_read_write has been running for over 60 seconds
+Error: BadServerNotConnected
+test soak_read_write ... FAILED
+
+failures:
+
+failures:
+    soak_read_write
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 2 filtered out; finished in 1467.02s
+
+error: test failed, to rerun pass `-p opcua-server --test stress`

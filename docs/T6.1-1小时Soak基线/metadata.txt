@@ -1,0 +1,26 @@
+commit=7f97a7a06f1a137fc9f0399254cc099709ad4a93
+worktree_change=apps/opcua-server/tests/stress.rs (T6.1 soak stale threshold config)
+branch=feat/reliability-hardening
+start_local=2026-12-22T20:49:38+0800
+recorded_local=2026-12-22T20:49:57+0800
+server_pid=29430
+test_pid=29429
+caffeinate_pid=29427
+os=Darwin 27.3.0 arm64
+cpu=Apple M3
+cores=8
+memory_total=17179869184
+rustc=rustc 1.100.1 (20ddd0171 2026-11-25)
+soak_seconds=3600
+stress_points=1000
+stale_after_ms=604800000
+command=/usr/bin/caffeinate -dimsu -t 3720 bash -c '... OPCUA_TEST_KEEP_CONFIG=1 STRESS_SOAK_SECS=3600 cargo test -p opcua-server --test stress soak -- --ignored --nocapture'
+end_local=2026-12-22T21:49:41+0800
+result=passed: 3555 iterations, 3602.28s, soak_exit=0
+test_log=soak-1h.log
+monitor_csv=soak-1h.csv
+monitor_schema=timestamp,cpu_percent,rss_kb (1 Hz, sampled via libproc proc_pid_rusage)
+monitor_script=monitor-process-libproc.py
+server_log=server.log
+config_dir=config/
+patch=stress.rs.patch

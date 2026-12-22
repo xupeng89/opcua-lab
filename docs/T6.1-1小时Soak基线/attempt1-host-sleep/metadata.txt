@@ -1,0 +1,16 @@
+commit=7f97a7a06f1a137fc9f0399254cc099709ad4a93
+worktree_change=apps/opcua-server/tests/stress.rs (T6.1 soak stale threshold config)
+branch=feat/reliability-hardening
+start_local=2026-12-22T17:26:30+0800
+start_utc=2026-12-22T09:26:30Z
+server_pid=26792
+test_pid=26791
+os=Darwin 27.3.0 arm64
+cpu=Apple M3
+cores=8
+memory_total=17179869184
+rustc=rustc 1.100.1 (20ddd0171 2026-11-25)
+soak_seconds=3600
+stress_points=1000
+stale_after_ms=604800000
+command=OPCUA_TEST_KEEP_CONFIG=1 STRESS_SOAK_SECS=3600 cargo test -p opcua-server --test stress soak -- --ignored --nocapture

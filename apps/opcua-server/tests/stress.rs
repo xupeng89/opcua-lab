@@ -28,6 +28,10 @@ use tokio::{sync::mpsc, task::LocalSet, time::timeout};
 
 const READ_CHUNK: usize = 500;
 
+/// Soak 验证的是长时间读写稳定性而非陈旧判定，静态点位在默认 10s 阈值后会按
+/// 设计降为 Uncertain；显式放宽到配置上限 7 天，避免把正常陈旧语义当成读失败。
+const SOAK_STALE_AFTER_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+
 /// 生成 `count` 个扁平点位，挂在同一个 Process 对象下。
 fn points_toml(count: usize) -> String {
     let mut toml = String::from(
@@ -246,7 +250,11 @@ async fn soak_read_write() -> Result<()> {
 
     let port = free_port()?;
     let endpoint = format!("opc.tcp://127.0.0.1:{port}");
-    let config = TempConfig::write(port, &server_toml(port), &points_toml(count))?;
+    let mut server_config = server_toml(port);
+    server_config.push_str(&format!(
+        "\n[connections.opcua.reliability]\nstale_after_ms = {SOAK_STALE_AFTER_MS}\n"
+    ));
+    let config = TempConfig::write(port, &server_config, &points_toml(count))?;
 
     let mut server = spawn_server(config.dir())?;
     let client = wait_connectable(&endpoint).await?;
