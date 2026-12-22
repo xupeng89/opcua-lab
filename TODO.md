@@ -372,10 +372,17 @@
 
 ### T5.1 先确定 DTSP 必须支持的类型集合
 
-- [ ] 从 DTSP 实际模型收集类型样本，按“必须支持/暂不支持”分类。
-- [ ] 至少确认：嵌套结构、结构数组、可选字段、联合类型、结构体历史、类型成员嵌套对象/方法是否真实需要。
-- [ ] 输出类型兼容矩阵：配置解析、UA DataType、读、写、订阅、History、MQTT/Modbus 映射、TUI 展示。
+- [x] 从 DTSP 实际模型收集类型样本，按“必须支持/暂不支持”分类。
+- [x] 至少确认：嵌套结构、结构数组、可选字段、联合类型、结构体历史、类型成员嵌套对象/方法是否真实需要。
+- [x] 输出类型兼容矩阵：配置解析、UA DataType、读、写、订阅、History、MQTT/Modbus 映射、TUI 展示。
 - 验收：没有真实业务样本支撑的类型能力先标记为延期，不进入开发。
+- 实施记录（2026-12-22，已审核通过）：
+    - 前置确认：仓库内无真实 DTSP 数据模型，项目云资源/交付物列表为空；经用户确认按选项 2，以现有 15 个映射契约样例（`docs/dtsp_points_sample.toml` + `docs/DTSP-点位映射契约.md`）作为唯一可核实基线。
+    - 输出文档：新增 `docs/类型兼容矩阵.md`，逐项列出 15 个 DTSP 映射/展开字段、10 类点值类型在配置解析、UA DataType/ValueRank、读写/订阅、History、MQTT、Modbus、客户端/TUI 的真实能力，并记录类型成员与结构点的附加边界。
+    - 分类结论：按样例基线“必须支持”集合为标量 boolean/int32/int64/double/string、enum、一维 double_array/int32_array、`struct` 展开语法糖、标量+枚举字段的 `structure`；现有实现已覆盖，不新增生产代码。
+    - 无真实样本支撑的六类能力（嵌套结构、结构数组、可选字段、联合类型、结构体历史、类型成员嵌套对象/方法）统一标记“暂不支持 / 延期（待真实样本确认）”，不进入 T5.2；另记录多维数组、StringArray/BooleanArray/Int64Array、ByteString/DateTime/UUID/XmlElement、通用 ExtensionObject 等不在本轮范围。
+    - 文档：`docs/README.md` 增加矩阵入口；本记录保持复选框 `[ ]`，待审核通过后再勾选。
+    - 验证：仅文档变更，无生产代码改动；`git diff --check` 通过；未重复运行 cargo 测试（T4.3 全量结果仍为 815 passed / 0 failed / 8 ignored）。
 
 ### T5.2 优先补齐被确认的类型切片
 
