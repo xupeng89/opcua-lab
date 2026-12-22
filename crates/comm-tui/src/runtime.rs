@@ -10,14 +10,16 @@ use comm_core::PointQuality;
 use comm_opcua::{
     DiscoveryConfig, DiscoveryScanConfig, SERVER_STATUS_STATE_NODE_ID,
     client::{
-        DEFAULT_CALL_TIMEOUT, EventOptions, EventSession, MAX_BROWSE_DEPTH, MethodCallError,
-        NamespaceScope, PointUpdate, PreparedWrite, QueuedWrite, ReplayPolicy, ScanReport,
-        ServerIdentity, StructSchema, SubscriptionOptions, SubscriptionSession, WriteFailureKind,
+        DEFAULT_CALL_TIMEOUT, DiagnosticError, EventOptions, EventSession, MAX_BROWSE_DEPTH,
+        MethodCallError, NamespaceScope, PointUpdate, PreparedWrite, QueuedWrite, ReplayPolicy,
+        ScanReport, ServerIdentity, StructSchema, SubscriptionCapabilities,
+        SubscriptionCleanupReport, SubscriptionCommand, SubscriptionDiagnosticsSnapshot,
+        SubscriptionOptions, SubscriptionSession, SubscriptionTotals, WriteFailureKind,
         WriteQueueOutcome, WriteTarget, browse_objects_scoped, browse_tree_scoped, call_method,
         classify_write_error, connect_with_discovery, data_type_name, discover_event_sources,
         flush_one, prepare_struct_field_write, prepare_typed_write, read_method_arguments,
         read_server_metrics, read_typed_value, read_typed_value_with_schema,
-        read_values_with_schemas, resolve_namespaces, scan_lan, scan_target_cidr,
+        read_values_with_schemas, resolve_namespaces, scan_lan, scan_target_cidr, snapshot_clock,
         unavailable_updates, write_prepared,
     },
     common::conversion::variant_to_string,
@@ -116,6 +118,156 @@ fn drain_point_updates(
 /// 链路中断时的统一降级：已订阅点位全部置 Bad，并清空订阅统计。
 ///
 /// 断线后服务端不再推送，不主动降级就会把断线前的 Good 值当实时值继续展示。
+/// 把当前订阅诊断快照灌入 App，并同步订阅管理视图（含世代检测与选中行重定位）。
+fn refresh_subscription_diagnostics(
+    app: &mut App,
+    subscription: &SubscriptionSession,
+    session_generation: u64,
+    server: &ServerIdentity,
+) {
+    let snapshot = subscription.diagnostics(
+        session_generation,
+        &server.endpoint,
+        server.application_uri.clone(),
+    );
+    app.subscription = Some(subscription.snapshot());
+    app.subscription_diagnostics = Some(snapshot);
+    app.subscription_panel
+        .sync_snapshot(app.subscription_diagnostics.as_ref());
+}
+
+/// 订阅创建失败时的诊断快照：保留 session_errors 供 TUI 订阅管理视图展示原因。
+fn failed_subscription_snapshot(
+    session_generation: u64,
+    server: &ServerIdentity,
+    message: String,
+) -> SubscriptionDiagnosticsSnapshot {
+    let (captured_at_mono_ms, captured_at_wall_rfc3339) = snapshot_clock();
+    SubscriptionDiagnosticsSnapshot {
+        session_generation,
+        server_endpoint: server.endpoint.clone(),
+        server_application_uri: server.application_uri.clone(),
+        captured_at_mono_ms,
+        captured_at_wall_rfc3339,
+        capabilities: SubscriptionCapabilities::FULL,
+        totals: SubscriptionTotals::default(),
+        session_errors: vec![DiagnosticError::new(None, message)],
+        subscriptions: Vec::new(),
+    }
+}
+
+/// 记录一次订阅关闭的本地清理结果（满足 T7 清理不变量验收）。
+fn log_subscription_cleanup(app: &mut App, report: SubscriptionCleanupReport) {
+    if report.is_clean() {
+        app.log(format!(
+            "Subscription {} closed cleanly (0 monitored items, 0 active handles)",
+            report.subscription_id
+        ));
+    } else {
+        let message = format!(
+            "Subscription {} cleanup incomplete: {} monitored item(s), {} active handle(s) remain",
+            report.subscription_id,
+            report.remaining_monitored_items,
+            report.remaining_active_handles
+        );
+        app.log(message);
+    }
+}
+
+/// 校验订阅命令的会话世代号；不匹配返回错误文本（调用方丢弃并记诊断日志）。
+fn validate_subscription_command_generation(
+    command: SubscriptionCommand,
+    current_generation: u64,
+) -> std::result::Result<SubscriptionCommand, String> {
+    let requested = command.session_generation();
+    if requested != current_generation {
+        Err(format!(
+            "Subscription command dropped: stale session generation {requested} (current {current_generation})"
+        ))
+    } else {
+        Ok(command)
+    }
+}
+
+/// 执行来自订阅管理面板的命令：先做世代/订阅 id 校验，再下发到当前会话。
+async fn apply_subscription_command(
+    app: &mut App,
+    subscription: &mut SubscriptionSession,
+    session_generation: u64,
+    server: &ServerIdentity,
+    command: SubscriptionCommand,
+) {
+    let command = match validate_subscription_command_generation(command, session_generation) {
+        Ok(command) => command,
+        Err(message) => {
+            app.log(message.clone());
+            app.subscription_panel.set_notice(message, true);
+            return;
+        }
+    };
+    let snapshot_generation = app
+        .subscription_diagnostics
+        .as_ref()
+        .map(|snapshot| snapshot.session_generation);
+    if snapshot_generation.is_some_and(|generation| generation != session_generation) {
+        let message = format!(
+            "Subscription command dropped: snapshot generation {snapshot_generation:?} != current {session_generation}"
+        );
+        app.log(message.clone());
+        app.subscription_panel.set_notice(message, true);
+        return;
+    }
+    let current_subscription_id = app
+        .subscription_diagnostics
+        .as_ref()
+        .and_then(|snapshot| snapshot.subscriptions.first())
+        .map(|subscription| subscription.subscription_id);
+    if current_subscription_id != Some(command.subscription_id()) {
+        let message = format!(
+            "Subscription command dropped: stale subscription id {} (current {:?})",
+            command.subscription_id(),
+            current_subscription_id
+        );
+        app.log(message.clone());
+        app.subscription_panel.set_notice(message, true);
+        return;
+    }
+
+    let monitored_item_id = command.monitored_item_id();
+    let outcome = match command {
+        SubscriptionCommand::PauseItem { .. } => {
+            subscription.set_item_paused(monitored_item_id, true).await
+        }
+        SubscriptionCommand::ResumeItem { .. } => {
+            subscription.set_item_paused(monitored_item_id, false).await
+        }
+        SubscriptionCommand::RemoveItem { .. } => subscription.remove_item(monitored_item_id).await,
+    };
+    match outcome {
+        Ok(()) => {
+            let text = match command {
+                SubscriptionCommand::PauseItem { .. } => {
+                    format!("Monitored item {monitored_item_id} paused")
+                }
+                SubscriptionCommand::ResumeItem { .. } => {
+                    format!("Monitored item {monitored_item_id} resumed")
+                }
+                SubscriptionCommand::RemoveItem { .. } => {
+                    format!("Monitored item {monitored_item_id} removed")
+                }
+            };
+            app.log(text.clone());
+            app.subscription_panel.set_notice(text, false);
+        }
+        Err(error) => {
+            let text = format!("Subscription command failed: {error:#}");
+            app.log(text.clone());
+            app.subscription_panel.set_notice(text, true);
+        }
+    }
+    refresh_subscription_diagnostics(app, subscription, session_generation, server);
+}
+
 fn handle_disconnect(app: &mut App, points: &[(String, ua::NodeId)], reason: impl Into<String>) {
     let reason = reason.into();
     for update in unavailable_updates(points) {
@@ -125,6 +277,8 @@ fn handle_disconnect(app: &mut App, points: &[(String, ua::NodeId)], reason: imp
         );
     }
     app.subscription = None;
+    app.subscription_diagnostics = None;
+    app.subscription_panel.sync_snapshot(None);
     app.log(format!("{reason}; subscribed points set to Bad"));
 }
 
@@ -367,6 +521,7 @@ async fn commit_prepared_write(
 async fn session<U: SessionUi>(
     endpoint: &str,
     server: &ServerIdentity,
+    session_generation: u64,
     namespace_uris: &[String],
     namespace_aliases: &HashMap<String, String>,
     role: &str,
@@ -418,15 +573,30 @@ async fn session<U: SessionUi>(
     // 分组选择在会话内保留：重连后仍按当前范围重建订阅。
     let (subscribed_points, missing) = points_for_subscription(app, &points);
     log_missing_points(app, &missing);
-    let mut subscription = SubscriptionSession::start_with_schemas(
+    let mut subscription = match SubscriptionSession::start_with_schemas(
         client,
         &subscribed_points,
         tx,
         *subscription_options,
         struct_schemas(app, &subscribed_points),
     )
-    .await?;
-    app.subscription = Some(subscription.snapshot());
+    .await
+    {
+        Ok(subscription) => subscription,
+        Err(error) => {
+            let message = format!("Subscription creation failed: {error:#}");
+            app.subscription_diagnostics = Some(failed_subscription_snapshot(
+                session_generation,
+                server,
+                message.clone(),
+            ));
+            app.subscription_panel
+                .sync_snapshot(app.subscription_diagnostics.as_ref());
+            app.log(message);
+            return Err(error);
+        }
+    };
+    refresh_subscription_diagnostics(app, &subscription, session_generation, server);
     app.scope_actual = (!app.subscribe_all).then_some(subscribed_points.len());
     app.capture_scope();
 
@@ -487,7 +657,7 @@ async fn session<U: SessionUi>(
     }
     let mut failures = 0u32;
 
-    loop {
+    let outcome: Result<()> = 'session: loop {
         app.refresh_points_config_if_changed();
         ui.draw(app, endpoint, role)?;
         tokio::select! {
@@ -495,12 +665,12 @@ async fn session<U: SessionUi>(
             _ = quit.recv() => {
                 // 窗口关闭/进程被终止：先返回，外层会执行 CloseSession。
                 app.quit = true;
-                return Ok(());
+                break 'session Ok(());
             }
             key = keys.recv() => {
                 let Some(key) = key else {
                     app.quit = true;
-                    return Ok(());
+                    break 'session Ok(());
                 };
 
                 if let Some(command) = handle_key(app, key) {
@@ -587,9 +757,16 @@ async fn session<U: SessionUi>(
                                 .await
                                 {
                                     Ok(new_subscription) => {
-                                        subscription = new_subscription;
+                                        let old = std::mem::replace(&mut subscription, new_subscription);
+                                        let cleanup = old.shutdown().await;
+                                        log_subscription_cleanup(app, cleanup);
                                         updates = new_rx;
-                                        app.subscription = Some(subscription.snapshot());
+                                        refresh_subscription_diagnostics(
+                                            app,
+                                            &subscription,
+                                            session_generation,
+                                            server,
+                                        );
                                         app.log(format!(
                                             "Publishing interval: {}ms (subscription rebuilt)",
                                             next.as_millis()
@@ -646,10 +823,17 @@ async fn session<U: SessionUi>(
                             .await
                             {
                                 Ok(new_subscription) => {
-                                    // 旧订阅 Drop 即删除监控项；随后替换事件通道。
-                                    subscription = new_subscription;
+                                    // 旧订阅显式标记 Closing/Closed 并删除监控项；随后替换事件通道。
+                                    let old = std::mem::replace(&mut subscription, new_subscription);
+                                    let cleanup = old.shutdown().await;
+                                    log_subscription_cleanup(app, cleanup);
                                     updates = new_rx;
-                                    app.subscription = Some(subscription.snapshot());
+                                    refresh_subscription_diagnostics(
+                                        app,
+                                        &subscription,
+                                        session_generation,
+                                        server,
+                                    );
                                     let subscribed: std::collections::HashSet<&str> =
                                         target.iter().map(|(name, _)| name.as_str()).collect();
                                     app.values.retain(|name, _| subscribed.contains(name.as_str()));
@@ -673,6 +857,16 @@ async fn session<U: SessionUi>(
                                 }
                             }
                         }
+                        Command::Subscription(command) => {
+                            apply_subscription_command(
+                                app,
+                                &mut subscription,
+                                session_generation,
+                                server,
+                                command,
+                            )
+                            .await;
+                        }
                         Command::Switch(endpoint) => {
                             app.log(format!("Switch to discovered server: {endpoint}"));
                             // 再次收起面板（设备列表保留），避免非按键路径留下残影。
@@ -682,7 +876,7 @@ async fn session<U: SessionUi>(
                             app.discovery_focus = false;
                             app.switch_endpoint = Some(endpoint);
                             // 返回外层：断开当前会话，下一轮按新端点重连。
-                            return Ok(());
+                            break 'session Ok(());
                         }
                         Command::PrepareCall { name, object_id, method_id } => {
                             match read_method_arguments(client, &method_id).await {
@@ -884,7 +1078,7 @@ async fn session<U: SessionUi>(
                     }
                 }
                 if app.quit {
-                    return Ok(());
+                    break 'session Ok(());
                 }
             }
             line = next_server_log(&mut *server_logs) => {
@@ -902,14 +1096,14 @@ async fn session<U: SessionUi>(
                 subscription.join_next().await
             } => {
                 handle_disconnect(app, &points, format!("monitor task ended: {ended:?}"));
-                return Err(anyhow::anyhow!("monitor task ended: {ended:?}"));
+                break 'session Err(anyhow::anyhow!("monitor task ended: {ended:?}"));
             }
             update = updates.recv() => {
                 match update {
                     Some(update) => drain_point_updates(&mut updates, app, update),
                     None => {
                         handle_disconnect(app, &points, "subscription event channel closed");
-                        return Err(anyhow::anyhow!("Subscription event channel closed"));
+                        break 'session Err(anyhow::anyhow!("Subscription event channel closed"));
                     }
                 }
             }
@@ -957,7 +1151,9 @@ async fn session<U: SessionUi>(
                         &points,
                         format!("heartbeat failed {failures} times in a row"),
                     );
-                    return Err(anyhow::anyhow!("Heartbeat lost after {failures} consecutive failures"));
+                    break 'session Err(anyhow::anyhow!(
+                        "Heartbeat lost after {failures} consecutive failures"
+                    ));
                 }
 
                 if let Some(count) =
@@ -981,12 +1177,14 @@ async fn session<U: SessionUi>(
                     app.server_metrics = Some(metrics);
                 }
                 // 订阅统计随心跳刷新即可；再高的刷新率对排障没有增益。
-                app.subscription = Some(subscription.snapshot());
+                refresh_subscription_diagnostics(app, &subscription, session_generation, server);
             }
             _ = tokio::time::sleep(Duration::from_millis(500)) => {
                 if security_watcher.changed(security) {
                     app.log("Security files changed; reconnecting");
-                    anyhow::bail!("客户端安全文件已变更，重连以重新加载证书与信任目录");
+                    break 'session Err(anyhow::anyhow!(
+                        "客户端安全文件已变更，重连以重新加载证书与信任目录"
+                    ));
                 }
             }
             _ = write_flush.tick() => {
@@ -996,7 +1194,15 @@ async fn session<U: SessionUi>(
                 app.sample_process();
             }
         }
-    }
+    };
+
+    // 先标记 Closing/Closed 并触发服务端/本地清理，再校验监控项与活跃句柄归零。
+    let cleanup = subscription.shutdown().await;
+    log_subscription_cleanup(app, cleanup);
+    app.subscription = None;
+    app.subscription_diagnostics = None;
+    app.subscription_panel.sync_snapshot(None);
+    outcome
 }
 
 // 与 session 相同：参数由调用方直接提供，无中间结构体收益。
@@ -1342,6 +1548,9 @@ pub async fn run<U: SessionUi>(
     let (discovery_tx, mut discovery_rx) = mpsc::unbounded_channel::<DiscoveryOutcome>();
     // 端点可变：发现列表里按 Enter 会切换目标，改动只影响后续重连。
     let mut active_endpoint = endpoint.to_owned();
+    // 会话/连接世代号：每次连接尝试（含切换 Endpoint、断线重连）递增，
+    // 用于丢弃旧会话残留的 UI 状态与订阅命令。
+    let mut session_generation: u64 = 0;
     let policy = RetryPolicy::default();
     let mut connection = ConnectionStateMachine::new();
     // 陈旧阈值来自配置的 reliability.stale_after_ms，展示与降级用同一份策略。
@@ -1385,12 +1594,15 @@ pub async fn run<U: SessionUi>(
             active_endpoint = target;
         }
         connection.begin_connect();
+        session_generation = session_generation.saturating_add(1);
         let attempt = connection.snapshot().attempt;
         app.attempt = attempt;
         app.connected = false;
         app.client_sessions = None;
         app.server_metrics = None;
         app.subscription = None;
+        app.subscription_diagnostics = None;
+        app.subscription_panel.sync_snapshot(None);
         app.status = format!("Connecting (attempt {attempt})");
         ui.draw(app, &active_endpoint, role)?;
         app.log(format!("Connection attempt {attempt}: {active_endpoint}"));
@@ -1433,6 +1645,7 @@ pub async fn run<U: SessionUi>(
                 let result = session(
                     &active_endpoint,
                     &server_identity,
+                    session_generation,
                     namespace_uris,
                     namespace_aliases,
                     role,
@@ -1458,6 +1671,8 @@ pub async fn run<U: SessionUi>(
                 app.connected = false;
                 app.client_sessions = None;
                 app.server_metrics = None;
+                app.subscription_diagnostics = None;
+                app.subscription_panel.sync_snapshot(None);
 
                 if app.quit {
                     connection.stop();
@@ -1542,10 +1757,13 @@ mod tests {
     use super::{
         DiscoveryOutcome, apply_discovery, devices_from_report, drain_point_updates,
         is_noisy_server_log, next_publish_interval, points_for_subscription,
+        validate_subscription_command_generation,
     };
     use crate::state::{App, Device, DeviceSource};
     use comm_core::PointQuality;
-    use comm_opcua::client::{DiscoveredServer, EndpointInfo, PointUpdate, ScanReport};
+    use comm_opcua::client::{
+        DiscoveredServer, EndpointInfo, PointUpdate, ScanReport, SubscriptionCommand,
+    };
     use std::net::SocketAddr;
     use std::time::Duration;
 
@@ -1857,5 +2075,19 @@ mod tests {
         let (target, missing) = points_for_subscription(&app, &points);
         assert_eq!(target.len(), 1);
         assert!(missing.is_empty());
+    }
+
+    #[test]
+    fn stale_generation_subscription_command_is_dropped() {
+        let command = SubscriptionCommand::PauseItem {
+            session_generation: 3,
+            subscription_id: 7,
+            monitored_item_id: 9,
+        };
+        assert!(validate_subscription_command_generation(command, 4).is_err());
+        assert_eq!(
+            validate_subscription_command_generation(command, 3).unwrap(),
+            command
+        );
     }
 }

@@ -73,6 +73,8 @@ mod request_header;
 mod response_header;
 mod server_state;
 mod server_status_data_type;
+mod set_monitoring_mode_request;
+mod set_monitoring_mode_response;
 mod simple_attribute_operand;
 mod status_code;
 mod string;
@@ -169,6 +171,8 @@ pub use self::{
     response_header::ResponseHeader,
     server_state::ServerState,
     server_status_data_type::ServerStatusDataType,
+    set_monitoring_mode_request::SetMonitoringModeRequest,
+    set_monitoring_mode_response::SetMonitoringModeResponse,
     simple_attribute_operand::SimpleAttributeOperand,
     status_code::StatusCode,
     string::String,

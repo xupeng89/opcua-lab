@@ -19,6 +19,16 @@ impl MonitoredItemCreateResult {
         }
     }
 
+    /// Gets the raw server-assigned monitored item ID (`0` when unavailable).
+    #[must_use]
+    pub const fn monitored_item_id_u32(&self) -> Option<u32> {
+        if self.0.monitoredItemId == 0 {
+            None
+        } else {
+            Some(self.0.monitoredItemId)
+        }
+    }
+
     /// Gets revised sampling interval.
     ///
     /// # Errors

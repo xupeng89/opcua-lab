@@ -8,18 +8,24 @@ use open62541::{
     MonitoredItemCreateRequestBuilder, SubscriptionBuilder, ua,
 };
 use open62541_sys::{UA_DataChangeTrigger, UA_DeadbandType};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::sync::{
-    Arc,
+    Arc, Mutex, MutexGuard,
     atomic::{AtomicU64, Ordering},
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 
 use crate::client::attributes::StructSchema;
 use crate::client::attributes::{read_data_type, read_value_rank};
+use crate::client::diagnostics::{
+    ActionAvailability, DiagnosticError, MonitoredItemActionAvailability, MonitoredItemSnapshot,
+    MonitoringModeState, SubscriptionCapabilities, SubscriptionDiagnosticsSnapshot,
+    SubscriptionLifecycleState, SubscriptionSnapshot, SubscriptionTotals, monotonic_now_ms,
+    wall_clock_rfc3339,
+};
 use crate::common::conversion::{status_to_quality, ua_datetime_to_systemtime, variant_to_string};
 use crate::node_mapping::NodeMapper;
 use comm_core::PointRegistry;
@@ -153,7 +159,7 @@ impl SubscriptionCounters {
 /// 说明：`discard_oldest`、队列深度由服务端队列实现决定，客户端协议层看不到；
 /// 这里只统计本端真正收到的通知，避免把"以为丢了"当成"确实丢了"。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SubscriptionSnapshot {
+pub struct SubscriptionStatsSnapshot {
     pub monitored_items: usize,
     pub publishing_interval: Duration,
     pub sampling_interval: Option<Duration>,
@@ -161,6 +167,122 @@ pub struct SubscriptionSnapshot {
     pub notifications: u64,
     pub bad_notifications: u64,
     pub last_notification: Option<SystemTime>,
+}
+
+/// 单个监控项的诊断运行态；由监控项任务更新，后端在生成快照时读取。
+#[derive(Debug, Clone)]
+struct MonitoredItemRuntime {
+    monitored_item_id: u32,
+    node_id_text: String,
+    namespace_uri: Option<String>,
+    point_path: Option<String>,
+    sampling_interval_ms: u64,
+    queue_size: u32,
+    monitoring_mode: MonitoringModeState,
+    last_status_code: u32,
+    last_status_name: String,
+    notification_count: u64,
+    last_error: Option<DiagnosticError>,
+}
+
+/// 单个订阅的诊断运行态（后端共享，渲染线程只拿克隆后的纯数据快照）。
+#[derive(Debug)]
+struct SubscriptionRuntime {
+    subscription_id: u32,
+    publishing_interval_ms: u64,
+    lifetime_count: Option<u32>,
+    max_keep_alive_count: Option<u32>,
+    publishing_enabled: bool,
+    lifecycle_state: SubscriptionLifecycleState,
+    notification_count: u64,
+    dropped_notifications: u64,
+    last_notification_mono_ms: Option<u64>,
+    last_notification_wall_rfc3339: Option<String>,
+    last_error: Option<DiagnosticError>,
+    items: BTreeMap<u32, MonitoredItemRuntime>,
+    /// 活跃的监控项句柄数（句柄 guard 持有期间计数，用于清理不变量校验）。
+    active_handles: usize,
+    session_errors: Vec<DiagnosticError>,
+}
+
+enum ItemCommand {
+    Remove { reply: oneshot::Sender<Result<()>> },
+}
+
+/// 监控项任务存活期间持有一个活跃句柄计数；任务退出/被取消时自动归零并移除条目。
+struct ItemHandleGuard {
+    runtime: Arc<Mutex<SubscriptionRuntime>>,
+    monitored_item_id: u32,
+}
+
+impl Drop for ItemHandleGuard {
+    fn drop(&mut self) {
+        let mut runtime = lock_runtime(&self.runtime);
+        runtime.items.remove(&self.monitored_item_id);
+        runtime.active_handles = runtime.active_handles.saturating_sub(1);
+    }
+}
+
+/// 会话关闭后的本地清理校验结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubscriptionCleanupReport {
+    pub subscription_id: u32,
+    pub remaining_monitored_items: usize,
+    pub remaining_active_handles: usize,
+}
+
+impl SubscriptionCleanupReport {
+    /// 本地监控项条目与活跃句柄都已归零。
+    #[must_use]
+    pub const fn is_clean(&self) -> bool {
+        self.remaining_monitored_items == 0 && self.remaining_active_handles == 0
+    }
+}
+
+fn lock_runtime(runtime: &Mutex<SubscriptionRuntime>) -> MutexGuard<'_, SubscriptionRuntime> {
+    runtime
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn lifecycle_allows_item_controls(state: SubscriptionLifecycleState) -> bool {
+    matches!(
+        state,
+        SubscriptionLifecycleState::Active
+            | SubscriptionLifecycleState::Suspended
+            | SubscriptionLifecycleState::Reattaching
+    )
+}
+
+fn item_action_availability(
+    lifecycle: SubscriptionLifecycleState,
+    mode: MonitoringModeState,
+) -> MonitoredItemActionAvailability {
+    let lifecycle_reason = match lifecycle {
+        SubscriptionLifecycleState::Active
+        | SubscriptionLifecycleState::Suspended
+        | SubscriptionLifecycleState::Reattaching => None,
+        SubscriptionLifecycleState::Creating => Some("subscription is not ready"),
+        SubscriptionLifecycleState::Closing | SubscriptionLifecycleState::Closed => {
+            Some("subscription is closed")
+        }
+        SubscriptionLifecycleState::Failed => Some("subscription has failed"),
+    };
+    let toggle_pause = match (lifecycle_reason, mode) {
+        (Some(reason), _) => ActionAvailability::disabled(reason),
+        (None, MonitoringModeState::Unknown) => {
+            ActionAvailability::disabled("monitoring mode unknown")
+        }
+        (None, _) => ActionAvailability::available(),
+    };
+    let remove = match lifecycle_reason {
+        Some(reason) => ActionAvailability::disabled(reason),
+        None => ActionAvailability::available(),
+    };
+    MonitoredItemActionAvailability {
+        toggle_pause,
+        remove,
+    }
 }
 
 /// 链路中断时的补齐批次：为每个已订阅点位产出一条 Bad（值置空）。
@@ -181,37 +303,43 @@ pub fn unavailable_updates(points: &[(String, open62541::ua::NodeId)]) -> Vec<Po
 /// 一次连接会话内的 Subscription 及其全部监控项后台任务。
 /// 在 LocalSet 中创建使用：
 /// - 创建订阅或任一监控项失败时返回 `Err`，已建订阅随 drop 自动删除，调用方应重连；
-/// - 根 `tx` 不被长期持有：监控项全部结束后通道自动关闭，接收端 `recv() == None` 可信；
-/// - Drop 时 [`JoinSet`] 取消全部监控项任务，[`AsyncSubscription`] 的 Drop 会
-///   best-effort 向服务端发送 DeleteSubscriptions。会话结束（含重连）前 drop 即可。
+/// - 根 `tx` 不被长期持有：监控项全部移除/结束后通道自动关闭，接收端 `recv() == None` 可信；
+/// - 单个监控项支持暂停/恢复（SetMonitoringMode）与移除（DeleteMonitoredItems）；
+/// - 会话结束前应调用 [`Self::shutdown()`] 标记 Closing/Closed 并校验本地计数归零；
+///   直接 Drop 时 [`JoinSet`] 取消全部监控项任务，[`AsyncSubscription`] 的 Drop 会
+///   best-effort 向服务端发送 DeleteSubscriptions。
 ///
 /// 注意：open62541 0.12 在断线时监控项数据流通常静默挂起、既不结束也不报错，
 /// 因此上层仍必须靠心跳主动判定断线，不能只等 [`Self::join_next()`]。
 pub struct SubscriptionSession {
-    // 仅为 Drop 时自动发送 DeleteSubscriptions 而持有，不直接读取。
-    #[allow(dead_code)]
-    subscription: AsyncSubscription,
-    tasks: JoinSet<()>,
+    /// 持有以在关闭/Drop 时发送 DeleteSubscriptions；shutdown() 会显式取出并释放。
+    subscription: Option<AsyncSubscription>,
+    /// `true` 表示监控项任务因显式移除而正常退出，不算断线。
+    tasks: JoinSet<bool>,
     /// 保持事件通道存活：空订阅（0 个监控项）时任务侧没有 sender，
     /// 否则接收端会立刻收到 None 被误判成断线。仅靠 Drop 释放，不读取。
     #[allow(dead_code)]
     keepalive_tx: mpsc::UnboundedSender<PointUpdate>,
     counters: Arc<SubscriptionCounters>,
     options: SubscriptionOptions,
-    /// 实际建成监控项的数量（配置点位数；任一失败整个会话即报错）。
-    monitored_items: usize,
+    runtime: Arc<Mutex<SubscriptionRuntime>>,
+    item_controls: HashMap<u32, mpsc::UnboundedSender<ItemCommand>>,
 }
 
 impl SubscriptionSession {
     /// 运行期统计快照；可在会话存活期间随时读取。
-    pub fn snapshot(&self) -> SubscriptionSnapshot {
+    pub fn snapshot(&self) -> SubscriptionStatsSnapshot {
         let last_notification_unix_millis = self
             .counters
             .last_notification_unix_millis
             .load(Ordering::Relaxed);
+        let monitored_items = {
+            let runtime = lock_runtime(&self.runtime);
+            runtime.items.len()
+        };
 
-        SubscriptionSnapshot {
-            monitored_items: self.monitored_items,
+        SubscriptionStatsSnapshot {
+            monitored_items,
             publishing_interval: self.options.publishing_interval,
             sampling_interval: self.options.sampling_interval,
             queue_size: self.options.queue_size,
@@ -219,6 +347,203 @@ impl SubscriptionSession {
             bad_notifications: self.counters.bad_notifications.load(Ordering::Relaxed),
             last_notification: (last_notification_unix_millis > 0)
                 .then(|| UNIX_EPOCH + Duration::from_millis(last_notification_unix_millis)),
+        }
+    }
+
+    /// 当前会话的订阅管理诊断快照（T7.1）。
+    ///
+    /// 返回值是纯数据拷贝，调用方可在任意线程/渲染帧中持有，不接触内部锁或句柄。
+    pub fn diagnostics(
+        &self,
+        session_generation: u64,
+        server_endpoint: &str,
+        server_application_uri: Option<String>,
+    ) -> SubscriptionDiagnosticsSnapshot {
+        let now_mono_ms = monotonic_now_ms();
+        let runtime = lock_runtime(&self.runtime);
+        let items: Vec<MonitoredItemSnapshot> = runtime
+            .items
+            .values()
+            .map(|item| MonitoredItemSnapshot {
+                monitored_item_id: item.monitored_item_id,
+                node_id_text: item.node_id_text.clone(),
+                namespace_uri: item.namespace_uri.clone(),
+                point_path: item.point_path.clone(),
+                sampling_interval_ms: item.sampling_interval_ms,
+                queue_size: item.queue_size,
+                monitoring_mode: item.monitoring_mode,
+                last_status_code: item.last_status_code,
+                last_status_name: item.last_status_name.clone(),
+                notification_count: item.notification_count,
+                last_error: item.last_error.clone(),
+                actions: item_action_availability(runtime.lifecycle_state, item.monitoring_mode),
+            })
+            .collect();
+        let paused_item_count = items
+            .iter()
+            .filter(|item| item.monitoring_mode == MonitoringModeState::Disabled)
+            .count();
+        let active_item_count = items
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item.monitoring_mode,
+                    MonitoringModeState::Sampling | MonitoringModeState::Reporting
+                )
+            })
+            .count();
+        let faulted_item_count = items.iter().filter(|item| item.is_faulted()).count();
+        let monitored_item_count = items.len();
+
+        let subscription = SubscriptionSnapshot {
+            subscription_id: runtime.subscription_id,
+            publishing_interval_ms: runtime.publishing_interval_ms,
+            lifetime_count: runtime.lifetime_count,
+            max_keep_alive_count: runtime.max_keep_alive_count,
+            publishing_enabled: runtime.publishing_enabled,
+            lifecycle_state: runtime.lifecycle_state,
+            notification_count: runtime.notification_count,
+            dropped_notifications: runtime.dropped_notifications,
+            last_notification_elapsed_ms: runtime
+                .last_notification_mono_ms
+                .map(|last| now_mono_ms.saturating_sub(last)),
+            last_notification_wall_rfc3339: runtime.last_notification_wall_rfc3339.clone(),
+            last_error: runtime.last_error.clone(),
+            items,
+        };
+
+        SubscriptionDiagnosticsSnapshot {
+            session_generation,
+            server_endpoint: server_endpoint.to_owned(),
+            server_application_uri,
+            captured_at_mono_ms: now_mono_ms,
+            captured_at_wall_rfc3339: wall_clock_rfc3339(),
+            capabilities: SubscriptionCapabilities::FULL,
+            totals: SubscriptionTotals {
+                subscription_count: 1,
+                monitored_item_count,
+                active_item_count,
+                paused_item_count,
+                faulted_item_count,
+                total_notifications: runtime.notification_count,
+            },
+            session_errors: runtime.session_errors.clone(),
+            subscriptions: vec![subscription],
+        }
+    }
+
+    /// 暂停/恢复单个监控项（`SetMonitoringMode`：Disabled / Reporting）。
+    pub async fn set_item_paused(&mut self, monitored_item_id: u32, paused: bool) -> Result<()> {
+        {
+            let runtime = lock_runtime(&self.runtime);
+            anyhow::ensure!(
+                lifecycle_allows_item_controls(runtime.lifecycle_state),
+                "订阅当前状态不允许暂停/恢复监控项"
+            );
+            anyhow::ensure!(
+                runtime.items.contains_key(&monitored_item_id),
+                "监控项 {monitored_item_id} 不存在或已移除"
+            );
+        }
+        let mode = if paused {
+            ua::MonitoringMode::DISABLED
+        } else {
+            ua::MonitoringMode::REPORTING
+        };
+        let response = match self.subscription.as_ref() {
+            Some(subscription) => {
+                subscription
+                    .set_monitoring_mode(&[monitored_item_id], mode)
+                    .await
+            }
+            None => anyhow::bail!("订阅已关闭"),
+        };
+        let results = match response {
+            Ok(results) => results,
+            Err(error) => {
+                let message = format!("SetMonitoringMode failed: {error}");
+                self.record_item_error(monitored_item_id, None, message.clone());
+                anyhow::bail!(message);
+            }
+        };
+        let Some(status) = results.first().cloned() else {
+            let message = "SetMonitoringMode returned no result".to_owned();
+            self.record_item_error(monitored_item_id, None, message.clone());
+            anyhow::bail!(message);
+        };
+        if !status.is_good() {
+            let message = format!(
+                "SetMonitoringMode rejected: {} (0x{:08X})",
+                status.name(),
+                status.raw_code()
+            );
+            self.record_item_error(monitored_item_id, Some(status.raw_code()), message.clone());
+            anyhow::bail!(message);
+        }
+        let mut runtime = lock_runtime(&self.runtime);
+        if let Some(item) = runtime.items.get_mut(&monitored_item_id) {
+            item.monitoring_mode = if paused {
+                MonitoringModeState::Disabled
+            } else {
+                MonitoringModeState::Reporting
+            };
+            item.last_error = None;
+        }
+        Ok(())
+    }
+
+    /// 移除单个监控项（`DeleteMonitoredItems`），并结束对应后台任务。
+    pub async fn remove_item(&mut self, monitored_item_id: u32) -> Result<()> {
+        let Some(sender) = self.item_controls.get(&monitored_item_id).cloned() else {
+            anyhow::bail!("监控项 {monitored_item_id} 不存在或已移除");
+        };
+        {
+            let runtime = lock_runtime(&self.runtime);
+            anyhow::ensure!(
+                lifecycle_allows_item_controls(runtime.lifecycle_state),
+                "订阅当前状态不允许移除监控项"
+            );
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if sender
+            .send(ItemCommand::Remove { reply: reply_tx })
+            .is_err()
+        {
+            self.item_controls.remove(&monitored_item_id);
+            anyhow::bail!("监控项 {monitored_item_id} 任务已退出");
+        }
+        let result = reply_rx.await.context("监控项任务未回复删除结果")?;
+        if result.is_ok() {
+            self.item_controls.remove(&monitored_item_id);
+        }
+        result
+    }
+
+    /// 关闭订阅：标记 Closing/Closed、取消全部监控项任务、释放订阅并校验计数归零。
+    pub async fn shutdown(mut self) -> SubscriptionCleanupReport {
+        let subscription_id = {
+            let mut runtime = lock_runtime(&self.runtime);
+            runtime.lifecycle_state = SubscriptionLifecycleState::Closing;
+            runtime.subscription_id
+        };
+        self.item_controls.clear();
+        self.tasks.abort_all();
+        while self.tasks.join_next().await.is_some() {}
+        // 释放 AsyncSubscription：其 Drop 会 best-effort 发送 DeleteSubscriptions。
+        drop(self.subscription.take());
+        let mut runtime = lock_runtime(&self.runtime);
+        runtime.lifecycle_state = SubscriptionLifecycleState::Closed;
+        SubscriptionCleanupReport {
+            subscription_id,
+            remaining_monitored_items: runtime.items.len(),
+            remaining_active_handles: runtime.active_handles,
+        }
+    }
+
+    fn record_item_error(&mut self, monitored_item_id: u32, code: Option<u32>, message: String) {
+        let mut runtime = lock_runtime(&self.runtime);
+        if let Some(item) = runtime.items.get_mut(&monitored_item_id) {
+            item.last_error = Some(DiagnosticError::new(code, message));
         }
     }
 }
@@ -285,14 +610,41 @@ impl SubscriptionSession {
         options: SubscriptionOptions,
         schemas: Arc<HashMap<String, StructSchema>>,
     ) -> Result<Self> {
-        let (_, subscription) = SubscriptionBuilder::default()
+        let (response, subscription) = SubscriptionBuilder::default()
             .requested_publishing_interval(Some(options.publishing_interval))
             .requested_lifetime_count(options.lifetime_count)
             .requested_max_keep_alive_count(Some(options.max_keep_alive_count))
             .create(client)
             .await?;
+        let subscription_id = subscription.subscription_id().as_u32();
+        let publishing_interval_ms = response
+            .revised_publishing_interval()
+            .map(|interval| u64::try_from(interval.as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or_else(|_| {
+                u64::try_from(options.publishing_interval.as_millis()).unwrap_or(u64::MAX)
+            });
+        let lifetime_count = Some(response.revised_lifetime_count());
+        let max_keep_alive_count = Some(response.revised_max_keep_alive_count());
+
         let mut tasks = JoinSet::new();
         let counters = Arc::new(SubscriptionCounters::default());
+        let runtime = Arc::new(Mutex::new(SubscriptionRuntime {
+            subscription_id,
+            publishing_interval_ms,
+            lifetime_count,
+            max_keep_alive_count,
+            publishing_enabled: true,
+            lifecycle_state: SubscriptionLifecycleState::Creating,
+            notification_count: 0,
+            dropped_notifications: 0,
+            last_notification_mono_ms: None,
+            last_notification_wall_rfc3339: None,
+            last_error: None,
+            items: BTreeMap::new(),
+            active_handles: 0,
+            session_errors: Vec::new(),
+        }));
+        let mut item_controls = HashMap::with_capacity(points.len());
 
         for (name, node_id) in points {
             let mut request = MonitoredItemCreateRequestBuilder::new([node_id.clone()])
@@ -308,55 +660,168 @@ impl SubscriptionSession {
             let Ok::<[_; 1], _>([result]) = results.try_into() else {
                 anyhow::bail!("创建监控项返回了意外数量的结果");
             };
-            let (_, mut monitored_item) = result?;
+            let (create_result, mut monitored_item) = result?;
+            let monitored_item_id = create_result
+                .monitored_item_id_u32()
+                .context("创建监控项未返回有效 id")?;
+            let sampling_interval_ms = create_result
+                .revised_sampling_interval()
+                .map(|interval| u64::try_from(interval.as_millis()).unwrap_or(u64::MAX))
+                .unwrap_or_else(|_| {
+                    u64::try_from(
+                        options
+                            .sampling_interval
+                            .unwrap_or(options.publishing_interval)
+                            .as_millis(),
+                    )
+                    .unwrap_or(u64::MAX)
+                });
+            let revised_queue_size = create_result.revised_queue_size();
+            let queue_size = if revised_queue_size == 0 {
+                options.queue_size
+            } else {
+                revised_queue_size
+            };
+            let (command_tx, mut command_rx) = mpsc::unbounded_channel::<ItemCommand>();
+            {
+                let mut state = lock_runtime(&runtime);
+                state.items.insert(
+                    monitored_item_id,
+                    MonitoredItemRuntime {
+                        monitored_item_id,
+                        node_id_text: node_id.to_string(),
+                        namespace_uri: None,
+                        point_path: Some(name.clone()),
+                        sampling_interval_ms,
+                        queue_size,
+                        monitoring_mode: MonitoringModeState::Reporting,
+                        last_status_code: 0,
+                        last_status_name: "Good".to_owned(),
+                        notification_count: 0,
+                        last_error: None,
+                    },
+                );
+                state.active_handles += 1;
+            }
+            item_controls.insert(monitored_item_id, command_tx);
+
+            let guard = ItemHandleGuard {
+                runtime: Arc::clone(&runtime),
+                monitored_item_id,
+            };
+            let task_runtime = Arc::clone(&runtime);
             let name = name.clone();
             let tx = tx.clone();
-            let counters = counters.clone();
+            let counters = Arc::clone(&counters);
             let schema = schemas.get(name.as_str()).cloned();
             tasks.spawn_local(async move {
-                while let Some(data_value) = monitored_item.next().await {
-                    let quality = status_to_quality(data_value.status());
-                    counters.record(quality);
-                    let value = data_value.value().map(|variant| {
-                        schema
-                            .as_ref()
-                            .and_then(|schema| {
-                                crate::client::structure::decode_structure_variant(variant, schema)
-                            })
-                            .unwrap_or_else(|| variant_to_string(variant))
-                    });
-                    let update = PointUpdate {
-                        point_id: name.clone(),
-                        value,
-                        quality,
-                        source_time: data_value
-                            .source_timestamp()
-                            .and_then(ua_datetime_to_systemtime),
-                    };
-                    if tx.send(update).is_err() {
-                        break;
+                let _guard = guard;
+                loop {
+                    tokio::select! {
+                        maybe_value = monitored_item.next() => {
+                            let Some(data_value) = maybe_value else {
+                                break;
+                            };
+                            let status = data_value.status();
+                            let (status_code, status_name) = match status.as_ref() {
+                                Some(code) => (code.raw_code(), code.name().to_owned()),
+                                None => (0, "Good".to_owned()),
+                            };
+                            let quality = status_to_quality(status);
+                            counters.record(quality);
+                            {
+                                let mut state = lock_runtime(&task_runtime);
+                                state.notification_count = state.notification_count.saturating_add(1);
+                                state.last_notification_mono_ms = Some(monotonic_now_ms());
+                                state.last_notification_wall_rfc3339 = wall_clock_rfc3339();
+                                if let Some(item) = state.items.get_mut(&monitored_item_id) {
+                                    item.notification_count = item.notification_count.saturating_add(1);
+                                    item.last_status_code = status_code;
+                                    item.last_status_name = status_name;
+                                }
+                            }
+                            let value = data_value.value().map(|variant| {
+                                schema
+                                    .as_ref()
+                                    .and_then(|schema| {
+                                        crate::client::structure::decode_structure_variant(variant, schema)
+                                    })
+                                    .unwrap_or_else(|| variant_to_string(variant))
+                            });
+                            let update = PointUpdate {
+                                point_id: name.clone(),
+                                value,
+                                quality,
+                                source_time: data_value
+                                    .source_timestamp()
+                                    .and_then(ua_datetime_to_systemtime),
+                            };
+                            if tx.send(update).is_err() {
+                                break;
+                            }
+                        }
+                        command = command_rx.recv() => {
+                            match command {
+                                Some(ItemCommand::Remove { reply }) => {
+                                    match monitored_item.delete().await {
+                                        Ok(_) => {
+                                            let _ = reply.send(Ok(()));
+                                            return true;
+                                        }
+                                        Err(error) => {
+                                            let message = format!("DeleteMonitoredItems failed: {error}");
+                                            {
+                                                let mut state = lock_runtime(&task_runtime);
+                                                if let Some(item) = state.items.get_mut(&monitored_item_id) {
+                                                    item.last_error = Some(DiagnosticError::new(None, message.clone()));
+                                                }
+                                            }
+                                            let _ = reply.send(Err(anyhow::anyhow!(message)));
+                                        }
+                                    }
+                                }
+                                None => break,
+                            }
+                        }
                     }
                 }
+                false
             });
         }
+
+        lock_runtime(&runtime).lifecycle_state = SubscriptionLifecycleState::Active;
 
         // 会话自身保留一个 clone，空订阅也不会关闭通道；Drop 时随会话一起释放。
         let keepalive_tx = tx.clone();
         drop(tx);
 
         Ok(Self {
-            subscription,
+            subscription: Some(subscription),
             tasks,
             keepalive_tx,
             counters,
             options,
-            monitored_items: points.len(),
+            runtime,
+            item_controls,
         })
     }
 
-    /// 任一监控项任务结束即返回结果；任务集合为空或已全部结束时返回 `None`。
+    /// 任一监控项任务**意外**结束即返回结果；显式移除监控项导致的正常退出会被跳过。
+    ///
+    /// 没有存活任务时挂起等待，避免把空任务集合误报为断线。
     pub async fn join_next(&mut self) -> Option<std::result::Result<(), tokio::task::JoinError>> {
-        self.tasks.join_next().await
+        loop {
+            let Some(result) = self.tasks.join_next().await else {
+                std::future::pending::<()>().await;
+                unreachable!()
+            };
+            match result {
+                // 显式移除监控项属于预期退出，继续等待其它任务。
+                Ok(true) => continue,
+                Ok(false) => return Some(Ok(())),
+                Err(error) => return Some(Err(error)),
+            }
+        }
     }
 }
 
@@ -427,6 +892,38 @@ mod tests {
             UA_DeadbandType::UA_DEADBANDTYPE_ABSOLUTE.0
         );
         assert_eq!(raw.deadbandValue, 0.75);
+    }
+
+    #[test]
+    fn item_action_availability_follows_lifecycle_and_mode() {
+        let active = item_action_availability(
+            SubscriptionLifecycleState::Active,
+            MonitoringModeState::Reporting,
+        );
+        assert!(active.toggle_pause.enabled);
+        assert!(active.remove.enabled);
+
+        let closing = item_action_availability(
+            SubscriptionLifecycleState::Closing,
+            MonitoringModeState::Reporting,
+        );
+        assert!(!closing.toggle_pause.enabled);
+        assert_eq!(
+            closing.toggle_pause.disabled_reason,
+            Some("subscription is closed")
+        );
+        assert!(!closing.remove.enabled);
+
+        let unknown = item_action_availability(
+            SubscriptionLifecycleState::Active,
+            MonitoringModeState::Unknown,
+        );
+        assert!(!unknown.toggle_pause.enabled);
+        assert_eq!(
+            unknown.toggle_pause.disabled_reason,
+            Some("monitoring mode unknown")
+        );
+        assert!(unknown.remove.enabled);
     }
 }
 

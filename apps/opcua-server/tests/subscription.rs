@@ -16,8 +16,8 @@ use anyhow::{Context, Result};
 use comm_core::PointQuality;
 use comm_opcua::{
     client::{
-        SubscriptionOptions, SubscriptionSession, browse_objects, connect_sync, resolve_namespace,
-        transfer_subscriptions, write_typed_value,
+        MonitoringModeState, SubscriptionLifecycleState, SubscriptionOptions, SubscriptionSession,
+        browse_objects, connect_sync, resolve_namespace, transfer_subscriptions, write_typed_value,
     },
     managed::{ConnectionEvent, ManagedConnection, run_managed_connection},
     reliability::ReliabilitySettings,
@@ -598,5 +598,245 @@ async fn transfer_subscriptions_requires_same_user() -> Result<()> {
 
     drop(subscription);
     disconnect(old_client).await;
+    Ok(())
+}
+
+/// T7.1/T7.2：订阅诊断快照、暂停/恢复（SetMonitoringMode）、移除（DeleteMonitoredItems）
+/// 与关闭清理不变量的真实 Server 端到端测试。
+#[tokio::test]
+async fn subscription_management_pause_resume_remove_diagnostics_and_cleanup() -> Result<()> {
+    let port = free_port()?;
+    let (endpoint, _server) = TestServer::start(port, BASIC_POINTS)?;
+    let subscriber = wait_connectable(&endpoint).await?;
+    let writer = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&subscriber, NAMESPACE_URI).await?;
+    let discovered = browse_objects(&subscriber, ns).await?;
+    let points = [
+        (
+            "Process.Temperature".to_owned(),
+            discovered
+                .get("Process.Temperature")
+                .context("缺少 Temperature")?
+                .clone(),
+        ),
+        (
+            "Process.Pressure".to_owned(),
+            discovered
+                .get("Process.Pressure")
+                .context("缺少 Pressure")?
+                .clone(),
+        ),
+    ];
+
+    let local = LocalSet::new();
+    local
+        .run_until(async {
+            let writer_ns = resolve_namespace(&writer, NAMESPACE_URI).await?;
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let mut subscription = SubscriptionSession::start(
+                &subscriber,
+                &points,
+                tx,
+                SubscriptionOptions {
+                    publishing_interval: Duration::from_millis(100),
+                    ..SubscriptionOptions::default()
+                },
+            )
+            .await?;
+
+            // 收齐两个点位的初始值。
+            let mut initial = std::collections::HashMap::new();
+            while initial.len() < 2 {
+                let update = timeout(Duration::from_secs(10), rx.recv())
+                    .await?
+                    .context("订阅通道已关闭")?;
+                if let Some(value) = update.value {
+                    initial.insert(update.point_id, value);
+                }
+            }
+            assert_eq!(initial["Process.Temperature"], "25.000");
+            assert_eq!(initial["Process.Pressure"], "1.200");
+
+            let generation = 11u64;
+            let diagnostics =
+                subscription.diagnostics(generation, &endpoint, Some("urn:test".into()));
+            assert_eq!(diagnostics.session_generation, generation);
+            assert_eq!(diagnostics.server_endpoint, endpoint);
+            assert_eq!(
+                diagnostics.server_application_uri.as_deref(),
+                Some("urn:test")
+            );
+            assert_eq!(diagnostics.totals.subscription_count, 1);
+            assert_eq!(diagnostics.totals.monitored_item_count, 2);
+            assert_eq!(diagnostics.totals.active_item_count, 2);
+            assert_eq!(diagnostics.totals.paused_item_count, 0);
+            assert_eq!(diagnostics.totals.faulted_item_count, 0);
+            assert!(diagnostics.totals.total_notifications >= 2);
+            assert!(diagnostics.capabilities.exposes_timing_params);
+            assert!(diagnostics.capabilities.supports_set_monitoring_mode);
+            assert!(diagnostics.capabilities.supports_delete_monitored_items);
+            assert!(diagnostics.session_errors.is_empty());
+            let sub = &diagnostics.subscriptions[0];
+            assert_ne!(sub.subscription_id, 0);
+            assert_eq!(sub.lifecycle_state, SubscriptionLifecycleState::Active);
+            assert_eq!(sub.publishing_interval_ms, 100);
+            assert!(sub.lifetime_count.is_some());
+            assert!(sub.max_keep_alive_count.is_some());
+            assert!(sub.publishing_enabled);
+            assert!(sub.last_notification_elapsed_ms.is_some());
+
+            let temp = sub
+                .items
+                .iter()
+                .find(|item| item.point_path.as_deref() == Some("Process.Temperature"))
+                .context("缺少 Temperature 监控项")?;
+            let pressure = sub
+                .items
+                .iter()
+                .find(|item| item.point_path.as_deref() == Some("Process.Pressure"))
+                .context("缺少 Pressure 监控项")?;
+            let temp_id = temp.monitored_item_id;
+            let pressure_id = pressure.monitored_item_id;
+            assert_eq!(temp.monitoring_mode, MonitoringModeState::Reporting);
+            assert_eq!(temp.last_status_name, "Good");
+            assert_eq!(temp.last_status_code, 0);
+            assert!(temp.actions.toggle_pause.enabled);
+            assert!(temp.actions.remove.enabled);
+            assert!(temp.node_id_text.contains("Temperature"));
+            assert!(temp.notification_count >= 1);
+
+            // 暂停 Temperature：写入新值后不再推送；Pressure 仍正常推送。
+            subscription.set_item_paused(temp_id, true).await?;
+            let diagnostics = subscription.diagnostics(generation, &endpoint, None);
+            assert_eq!(diagnostics.totals.paused_item_count, 1);
+            assert_eq!(diagnostics.totals.active_item_count, 1);
+            let paused_temp = diagnostics.subscriptions[0]
+                .items
+                .iter()
+                .find(|item| item.monitored_item_id == temp_id)
+                .context("缺少暂停后的 Temperature")?;
+            assert_eq!(paused_temp.monitoring_mode, MonitoringModeState::Disabled);
+            assert!(paused_temp.actions.toggle_pause.enabled);
+
+            write_typed_value(
+                &writer,
+                &open62541::ua::NodeId::string(writer_ns, "Temperature"),
+                "35",
+            )
+            .await?;
+            write_typed_value(
+                &writer,
+                &open62541::ua::NodeId::string(writer_ns, "Pressure"),
+                "2.4",
+            )
+            .await?;
+            loop {
+                let update = timeout(Duration::from_secs(10), rx.recv())
+                    .await?
+                    .context("订阅通道已关闭")?;
+                assert_ne!(
+                    update.point_id, "Process.Temperature",
+                    "暂停期间不应收到 Temperature 更新"
+                );
+                if update.point_id == "Process.Pressure" && update.value.as_deref() == Some("2.400")
+                {
+                    break;
+                }
+            }
+
+            // 恢复 Temperature 并写入新值，应重新收到通知。
+            subscription.set_item_paused(temp_id, false).await?;
+            let diagnostics = subscription.diagnostics(generation, &endpoint, None);
+            assert_eq!(diagnostics.totals.paused_item_count, 0);
+            assert_eq!(diagnostics.totals.active_item_count, 2);
+            write_typed_value(
+                &writer,
+                &open62541::ua::NodeId::string(writer_ns, "Temperature"),
+                "36",
+            )
+            .await?;
+            loop {
+                let update = timeout(Duration::from_secs(10), rx.recv())
+                    .await?
+                    .context("订阅通道已关闭")?;
+                if update.point_id == "Process.Temperature"
+                    && update.value.as_deref() == Some("36.000")
+                {
+                    break;
+                }
+            }
+
+            // 移除 Pressure：计数下降，写入不再产生 Pressure 通知，join_next 不误报任务退出。
+            subscription.remove_item(pressure_id).await?;
+            let diagnostics = subscription.diagnostics(generation, &endpoint, None);
+            assert_eq!(diagnostics.totals.monitored_item_count, 1);
+            assert_eq!(diagnostics.totals.active_item_count, 1);
+            assert_eq!(diagnostics.subscriptions[0].items.len(), 1);
+            assert_eq!(
+                diagnostics.subscriptions[0].items[0].monitored_item_id,
+                temp_id
+            );
+            assert!(
+                timeout(Duration::from_millis(200), subscription.join_next())
+                    .await
+                    .is_err(),
+                "显式移除不应触发 join_next 断线"
+            );
+
+            write_typed_value(
+                &writer,
+                &open62541::ua::NodeId::string(writer_ns, "Pressure"),
+                "9.9",
+            )
+            .await?;
+            write_typed_value(
+                &writer,
+                &open62541::ua::NodeId::string(writer_ns, "Temperature"),
+                "37",
+            )
+            .await?;
+            loop {
+                let update = timeout(Duration::from_secs(10), rx.recv())
+                    .await?
+                    .context("订阅通道已关闭")?;
+                assert_ne!(
+                    update.point_id, "Process.Pressure",
+                    "移除后不应再收到 Pressure 更新"
+                );
+                if update.point_id == "Process.Temperature"
+                    && update.value.as_deref() == Some("37.000")
+                {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            while let Ok(update) = rx.try_recv() {
+                assert_ne!(update.point_id, "Process.Pressure");
+            }
+
+            // 已移除的监控项再操作应报错而不是静默成功。
+            assert!(subscription.remove_item(pressure_id).await.is_err());
+            assert!(
+                subscription
+                    .set_item_paused(pressure_id, true)
+                    .await
+                    .is_err()
+            );
+
+            // 关闭：本地计数归零、通道关闭，不残留任务/句柄。
+            let report = subscription.shutdown().await;
+            assert!(report.is_clean(), "清理后应无残留: {report:?}");
+            assert_eq!(report.remaining_monitored_items, 0);
+            assert_eq!(report.remaining_active_handles, 0);
+            assert!(
+                timeout(Duration::from_secs(2), rx.recv()).await?.is_none(),
+                "关闭后订阅通道应关闭"
+            );
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?;
+
+    disconnect(writer).await;
+    disconnect(subscriber).await;
     Ok(())
 }

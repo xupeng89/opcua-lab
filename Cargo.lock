@@ -351,6 +351,7 @@ dependencies = [
  "open62541",
  "open62541-sys",
  "rusqlite",
+ "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",

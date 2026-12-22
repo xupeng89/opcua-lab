@@ -19,6 +19,12 @@ impl SubscriptionId {
     pub(crate) const fn as_id(self) -> ua::IntegerId {
         self.0
     }
+
+    /// Gets the raw numeric subscription ID.
+    #[must_use]
+    pub const fn as_u32(self) -> u32 {
+        self.0.as_u32()
+    }
 }
 
 impl fmt::Display for SubscriptionId {

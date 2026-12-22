@@ -1,8 +1,10 @@
 use crate::point_page::{PointPageState, PointsConfigSnapshot};
 use crate::process::ProcessSampler;
+use crate::subscription_view::SubscriptionPanelState;
 use comm_core::{DataFreshness, FreshnessPolicy, PointQuality};
 use comm_opcua::client::{
-    EventNotification, MethodArgument, ServerMetrics, SubscriptionSnapshot, WriteQueue,
+    EventNotification, MethodArgument, ServerMetrics, SubscriptionDiagnosticsSnapshot,
+    SubscriptionStatsSnapshot, WriteQueue,
 };
 use open62541::ua;
 use std::{
@@ -363,7 +365,11 @@ pub struct App {
     /// Server TUI：服务端内部指标，外部 Server 或未暴露诊断节点时为 None。
     pub server_metrics: Option<ServerMetrics>,
     /// 订阅运行期统计；未建立订阅时为 None。
-    pub subscription: Option<SubscriptionSnapshot>,
+    pub subscription: Option<SubscriptionStatsSnapshot>,
+    /// 订阅管理诊断快照（T7.1）：纯数据，渲染线程不接触句柄或锁。
+    pub subscription_diagnostics: Option<SubscriptionDiagnosticsSnapshot>,
+    /// 订阅管理视图状态（T7.2）：过滤、选中键与临时提示。
+    pub subscription_panel: SubscriptionPanelState,
     /// 陈旧判定策略；由调用方按配置注入，默认 10s。
     pub freshness: FreshnessPolicy,
     pub entries: Vec<Entry>,
@@ -489,6 +495,8 @@ impl App {
             lds_services: Arc::new(Mutex::new(LdsServicesSnapshot::default())),
             server_metrics: None,
             subscription: None,
+            subscription_diagnostics: None,
+            subscription_panel: SubscriptionPanelState::default(),
             freshness: FreshnessPolicy::DEFAULT,
             entries: vec![],
             browse_entries: vec![],

@@ -52,7 +52,12 @@ pub use call::{
 pub use connection::{
     connect_checked, connect_sync, connect_with_discovery, resolve_namespace, resolve_namespaces,
 };
-pub use diagnostics::{ServerMetrics, read_server_metrics};
+pub use diagnostics::{
+    ActionAvailability, DiagnosticError, MonitoredItemActionAvailability, MonitoredItemSnapshot,
+    MonitoringModeState, ServerMetrics, SubscriptionCapabilities, SubscriptionCommand,
+    SubscriptionDiagnosticsSnapshot, SubscriptionLifecycleState, SubscriptionSnapshot,
+    SubscriptionTotals, read_server_metrics, snapshot_clock, status_code_is_bad,
+};
 pub use discovery::{
     EndpointInfo, EndpointPreference, ResolvedEndpoint, discover_endpoints,
     fetch_server_certificate, resolve_endpoint, select_endpoint,
@@ -78,8 +83,8 @@ pub use read::{
 pub use run::run_client;
 pub use scan::{DiscoveredServer, ScanReport, scan_lan, scan_target_cidr};
 pub use subscription::{
-    PointUpdate, SubscriptionOptions, SubscriptionSession, SubscriptionSnapshot, TransferResult,
-    transfer_subscriptions, unavailable_updates,
+    PointUpdate, SubscriptionCleanupReport, SubscriptionOptions, SubscriptionSession,
+    SubscriptionStatsSnapshot, TransferResult, transfer_subscriptions, unavailable_updates,
 };
 pub use write::{
     BatchWriteItem, PreparedWrite, WriteFailureKind, classify_write_error, prepare_typed_write,

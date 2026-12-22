@@ -214,6 +214,33 @@ impl AsyncSubscription {
         self.subscription_id
     }
 
+    /// Updates the monitoring mode of one or more monitored items in this subscription.
+    ///
+    /// Returns one per-item status code in the same order as `monitored_item_ids`.
+    ///
+    /// # Errors
+    ///
+    /// This fails when the whole request fails or the response shape is unexpected.
+    pub async fn set_monitoring_mode(
+        &self,
+        monitored_item_ids: &[u32],
+        monitoring_mode: ua::MonitoringMode,
+    ) -> Result<Vec<ua::StatusCode>> {
+        let client = AsyncClient::upgrade_weak(self.client())?;
+        let request = ua::SetMonitoringModeRequest::init()
+            .with_subscription_id(self.subscription_id)
+            .with_monitoring_mode(monitoring_mode)
+            .with_monitored_item_ids(monitored_item_ids);
+        let response = crate::async_client::service_request_raw(&client, request).await?;
+        let results = response.results();
+        if results.len() != monitored_item_ids.len() {
+            return Err(Error::internal(
+                "unexpected number of set monitoring mode results",
+            ));
+        }
+        Ok(results)
+    }
+
     /// Creates one or more monitored items.
     ///
     /// Monitored item values are forwarded to the callback closures that

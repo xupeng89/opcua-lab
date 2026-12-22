@@ -1325,13 +1325,13 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
                 "Watch view | v browse tree | g watch views | ↑↓/jk select | Enter fold | i point | Tab discovery | q quit"
                     .into()
             } else if app.tabs_line.is_some() {
-                "↑↓/jk select | Enter fold | i point | c call | o root | Bksp back | 1/2/3 browse | g views | v view | S save | X clear | A all | e events | Tab discovery | d scan | m mDNS | l LDS | a add | / filter | q quit"
+                "↑↓/jk select | Enter fold | i point | c call | o root | Bksp back | 1/2/3 browse | g views | v view | S save | s subs | X clear | A all | e events | Tab discovery | d scan | m mDNS | l LDS | a add | / filter | q quit"
                     .into()
             } else if app.server_monitor {
                 "Nav ↑↓/jk · Enter fold · / filter · 1/2/3 browse · Tab disc · F1 log/home\nAct r read · w write · i point · c call · X clear · A all · q quit"
                     .into()
             } else {
-                "↑↓/jk select | Enter fold | i point | c call | o root | Bksp back | 1/2/3 browse | g views | v view | X clear | A all | e events | Tab discovery | d scan | m mDNS | l LDS | a add | / filter | q quit"
+                "↑↓/jk select | Enter fold | i point | c call | o root | Bksp back | 1/2/3 browse | g views | v view | s subs | X clear | A all | e events | Tab discovery | d scan | m mDNS | l LDS | a add | / filter | q quit"
                     .into()
             }
         }
@@ -1353,6 +1353,9 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
     }
     if app.point_page.open {
         crate::point_page::draw(frame, app);
+    }
+    if app.subscription_panel.open {
+        crate::subscription_view::draw_panel(frame, app);
     }
 }
 

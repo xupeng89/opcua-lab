@@ -439,9 +439,9 @@ pub async fn run_workspace(
                     continue;
                 }
                 if key.code == KeyCode::Char('K')
-                    && tabs
-                        .get(active)
-                        .is_some_and(|tab| tab.app.input.is_none())
+                    && tabs.get(active).is_some_and(|tab| {
+                        tab.app.input.is_none() && !tab.app.subscription_panel.open
+                    })
                     && let Some(tab) = tabs.get(active)
                 {
                     panel = Some(ClientSecurityPanel::new(
@@ -454,7 +454,9 @@ pub async fn run_workspace(
                     dirty = true;
                     continue;
                 }
-                let global = tabs.get(active).is_none_or(|tab| tab.app.input.is_none());
+                let global = tabs
+                    .get(active)
+                    .is_none_or(|tab| tab.app.input.is_none() && !tab.app.subscription_panel.open);
                 if global {
                     match key.code {
                         KeyCode::Char('[') => {

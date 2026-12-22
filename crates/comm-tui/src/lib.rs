@@ -3,6 +3,7 @@ pub mod point_page;
 pub mod process;
 pub mod runtime;
 pub mod state;
+pub mod subscription_view;
 pub mod terminal;
 pub mod tree;
 pub mod view;

@@ -3,7 +3,8 @@ use crate::state::{
     App, BrowseMode, BrowseRoot, Device, DeviceSource, EventPaneTab, InputMode, PendingWrite,
     ServerPage,
 };
-use comm_opcua::client::parse_method_arguments;
+use crate::subscription_view::{self, PanelKeyOutcome};
+use comm_opcua::client::{SubscriptionCommand, parse_method_arguments};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use open62541::ua;
 use std::time::Duration;
@@ -103,6 +104,8 @@ pub enum Command {
         object_id: ua::NodeId,
         method_id: ua::NodeId,
     },
+    /// 订阅管理命令（T7.2）：运行时按会话世代校验后执行。
+    Subscription(SubscriptionCommand),
     /// 参数已确认，执行 Call 服务。
     Call {
         name: String,
@@ -145,6 +148,14 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
             }
             _ => {}
         }
+    }
+
+    // 订阅管理面板：模态覆盖层，按键全部归面板（Ctrl-C 已在最前面统一处理退出）。
+    if app.subscription_panel.open {
+        return match subscription_view::handle_panel_key(app, key) {
+            PanelKeyOutcome::Consumed => None,
+            PanelKeyOutcome::Command(command) => Some(Command::Subscription(command)),
+        };
     }
 
     // 写入确认：只有 y 提交，其他任意键取消。
@@ -880,6 +891,10 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
             });
         }
         KeyCode::Char('i') => point_page::open_for_selected(app),
+        KeyCode::Char('s') if !app.server_monitor => {
+            let snapshot = app.subscription_diagnostics.clone();
+            app.subscription_panel.open_panel(snapshot.as_ref());
+        }
         KeyCode::Char('w') => {
             if let Some(e) = app.selected_entry() {
                 if e.writable && app.connected {
