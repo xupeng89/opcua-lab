@@ -40,9 +40,14 @@ step = 0.5
 min = 25.0
 max = 40.0
 
-# 工艺写入限值，与仿真区间独立。
-# 配了 limits 的 Double 点位按 AnalogItemType 建模，limits 同时作为标准 EURange 暴露。
-[points.limits]
+# 工程量程（映射为 OPC UA EURange）与外部写入限制分离配置。
+# 配了 engineering_range 的数值标量点位按 AnalogItemType 建模；
+# write_limits 只约束外部写入范围（仅对 Double / Int32 / Int64 生效）。
+[points.engineering_range]
+low = 25.0
+high = 100.0
+
+[points.write_limits]
 min = 25.0
 max = 100.0
 
@@ -107,7 +112,11 @@ step = 1.0
 min = 0.0
 max = 100.0
 
-[points.limits]
+[points.engineering_range]
+low = 0.0
+high = 100.0
+
+[points.write_limits]
 min = 0.0
 max = 100.0
 
@@ -191,7 +200,11 @@ data_type = "double"
 initial_value = 1500.0
 access = "read_write"
 
-[points.struct.fields.limits]
+[points.struct.fields.engineering_range]
+low = 0.0
+high = 3000.0
+
+[points.struct.fields.write_limits]
 min = 0.0
 max = 3000.0
 

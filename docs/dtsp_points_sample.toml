@@ -104,7 +104,11 @@ initial_value = 50.0
 access = "read_write"
 write_roles = ["operator"]
 
-[points.limits]
+[points.engineering_range]
+low = 0.0
+high = 100.0
+
+[points.write_limits]
 min = 0.0
 max = 100.0
 
@@ -238,7 +242,11 @@ data_type = "double"
 initial_value = 1500.0
 access = "read_write"
 
-[points.struct.fields.limits]
+[points.struct.fields.engineering_range]
+low = 0.0
+high = 3000.0
+
+[points.struct.fields.write_limits]
 min = 0.0
 max = 3000.0
 

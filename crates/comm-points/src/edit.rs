@@ -5,6 +5,7 @@
 //! 服务端监听 `points.toml` 约 1 秒后热重载这些字段。
 
 use crate::{
+    domain::{EngineeringRange, WriteLimits},
     loader::load_points_raw,
     points::{LimitsConfig, PointAccess, PointIoType, PointKind, PointsConfig},
     validator::validate_points,
@@ -32,6 +33,11 @@ pub enum PointField {
     History(bool),
     SampleIntervalMs(Option<u64>),
     Deadband(Option<f64>),
+    /// 工程量程（映射为 OPC UA EURange）；`None` 表示删除该字段。
+    EngineeringRange(Option<EngineeringRange>),
+    /// 外部写入限制；`None` 表示删除该字段。
+    WriteLimits(Option<WriteLimits>),
+    /// 旧版 limits（已弃用）；保留编辑能力以兼容旧配置文件。
     Limits(Option<LimitsConfig>),
     /// 以下字段要求点位已配置 `[points.simulation]`。
     SimulationEnabled(bool),
@@ -57,6 +63,8 @@ impl PointField {
             Self::History(_) => "history",
             Self::SampleIntervalMs(_) => "sample_interval_ms",
             Self::Deadband(_) => "deadband",
+            Self::EngineeringRange(_) => "engineering_range",
+            Self::WriteLimits(_) => "write_limits",
             Self::Limits(_) => "limits",
             Self::SimulationEnabled(_) => "simulation.enabled",
             Self::SimulationIntervalMs(_) => "simulation.interval_ms",
@@ -284,6 +292,35 @@ fn apply_field(table: &mut toml_edit::Table, point_id: &str, field: &PointField)
                 table.remove("deadband");
             }
         },
+        PointField::EngineeringRange(range) => {
+            migrate_legacy_limits(table);
+            match range {
+                Some(range) => {
+                    set_inline_numbers(
+                        table,
+                        "engineering_range",
+                        "low",
+                        range.low,
+                        "high",
+                        range.high,
+                    );
+                }
+                None => {
+                    table.remove("engineering_range");
+                }
+            }
+        }
+        PointField::WriteLimits(limits) => {
+            migrate_legacy_limits(table);
+            match limits {
+                Some(limits) => {
+                    set_inline_numbers(table, "write_limits", "min", limits.min, "max", limits.max);
+                }
+                None => {
+                    table.remove("write_limits");
+                }
+            }
+        }
         PointField::Limits(limits) => match limits {
             Some(limits) => {
                 let mut inline = toml_edit::InlineTable::new();
@@ -362,6 +399,68 @@ fn simulation_table<'a>(
         .get_mut("simulation")
         .and_then(toml_edit::Item::as_table_mut)
         .with_context(|| format!("点位 {point_id} 的 simulation 不是 TOML 表"))
+}
+
+/// 写入 `{ key = { k1 = v1, k2 = v2 } }` 形式的数值范围表。
+fn set_inline_numbers(
+    table: &mut toml_edit::Table,
+    key: &str,
+    k1: &str,
+    v1: f64,
+    k2: &str,
+    v2: f64,
+) {
+    let mut inline = toml_edit::InlineTable::new();
+    inline.insert(k1, v1.into());
+    inline.insert(k2, v2.into());
+    table.insert(
+        key,
+        toml_edit::Item::Value(toml_edit::Value::InlineTable(inline)),
+    );
+}
+
+/// 编辑新范围字段前把旧 `limits` 就地迁移为 `engineering_range` + `write_limits`。
+///
+/// 旧 `limits` 同时具备量程与写入限制语义；直接删除会静默改变行为，因此先按等值迁移
+/// 两个新字段，再移除旧键，保证编辑后的配置通过“不得混用”校验且语义不变。
+fn migrate_legacy_limits(table: &mut toml_edit::Table) {
+    let numbers = table.get("limits").and_then(|item| {
+        if let Some(limits) = item.as_table() {
+            limits
+                .get("min")
+                .and_then(toml_edit::Item::as_value)
+                .and_then(toml_number)
+                .zip(
+                    limits
+                        .get("max")
+                        .and_then(toml_edit::Item::as_value)
+                        .and_then(toml_number),
+                )
+        } else if let Some(toml_edit::Value::InlineTable(inline)) = item.as_value() {
+            inline
+                .get("min")
+                .and_then(toml_number)
+                .zip(inline.get("max").and_then(toml_number))
+        } else {
+            None
+        }
+    });
+    let Some((min, max)) = numbers else {
+        return;
+    };
+    table.remove("limits");
+    if table.get("engineering_range").is_none() {
+        set_inline_numbers(table, "engineering_range", "low", min, "high", max);
+    }
+    if table.get("write_limits").is_none() {
+        set_inline_numbers(table, "write_limits", "min", min, "max", max);
+    }
+}
+
+fn toml_number(value: &toml_edit::Value) -> Option<f64> {
+    value
+        .as_float()
+        .or_else(|| value.as_integer().map(|number| number as f64))
 }
 
 fn set_optional_string(table: &mut toml_edit::Table, key: &str, value: Option<&str>) {
@@ -836,6 +935,73 @@ access = "read_only"
             update_point_field(&path, "Missing", &PointField::DisplayName("x".into())).unwrap_err();
         assert!(error.to_string().contains("找不到点位"), "{error}");
         assert_eq!(fs::read_to_string(&path).unwrap(), BASE);
+
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn updates_engineering_range_and_write_limits_and_migrates_legacy_limits() {
+        let (directory, path) = write_base("ranges");
+
+        // Temperature 使用旧 limits = {0, 100}：编辑新字段时先等值迁移为两个新字段，
+        // 保留未编辑字段的旧语义，再应用本次修改。
+        let result = update_point_field(
+            &path,
+            "Temperature",
+            &PointField::EngineeringRange(Some(EngineeringRange::new(0.0, 200.0))),
+        )
+        .unwrap();
+        let point = &result.config.points[0];
+        assert!(!point.uses_legacy_limits(), "编辑新字段后应移除旧 limits");
+        assert_eq!(
+            point.effective_engineering_range(),
+            Some(EngineeringRange::new(0.0, 200.0))
+        );
+        assert_eq!(
+            point.effective_write_limits(),
+            Some(WriteLimits::new(0.0, 100.0)),
+            "未编辑的写入限制必须保留旧 limits 的值"
+        );
+        let edited = fs::read_to_string(&path).unwrap();
+        assert!(edited.contains("engineering_range"));
+        assert!(edited.contains("write_limits"));
+        assert!(!edited.contains("\nlimits = {"));
+
+        let result = update_point_field(
+            &path,
+            "Temperature",
+            &PointField::WriteLimits(Some(WriteLimits::new(0.0, 150.0))),
+        )
+        .unwrap();
+        let point = &result.config.points[0];
+        assert_eq!(
+            point.effective_engineering_range(),
+            Some(EngineeringRange::new(0.0, 200.0))
+        );
+        assert_eq!(
+            point.effective_write_limits(),
+            Some(WriteLimits::new(0.0, 150.0))
+        );
+
+        // 清除工程量程不影响写入限制。
+        let result =
+            update_point_field(&path, "Temperature", &PointField::EngineeringRange(None)).unwrap();
+        let point = &result.config.points[0];
+        assert_eq!(point.effective_engineering_range(), None);
+        assert_eq!(
+            point.effective_write_limits(),
+            Some(WriteLimits::new(0.0, 150.0))
+        );
+
+        // 普通点位直接写入新字段并支持清空。
+        update_point_field(
+            &path,
+            "Pressure",
+            &PointField::WriteLimits(Some(WriteLimits::new(0.0, 10.0))),
+        )
+        .unwrap();
+        let result = update_point_field(&path, "Pressure", &PointField::WriteLimits(None)).unwrap();
+        assert_eq!(result.config.points[1].effective_write_limits(), None);
 
         let _ = fs::remove_dir_all(directory);
     }

@@ -15,8 +15,8 @@ use crate::view::visible_window;
 use comm_opcua::client::{PointMetadata, StructFieldKind, StructFieldMeta};
 use comm_points::{
     DEFAULT_SIMULATION_INTERVAL_MS, DEFAULT_SIMULATION_MAX, DEFAULT_SIMULATION_MIN,
-    DEFAULT_SIMULATION_STEP, LimitsConfig, PointAccess, PointConfig, PointDataType, PointField,
-    PointIoType, PointKind, PointsConfig,
+    DEFAULT_SIMULATION_STEP, EngineeringRange, LimitsConfig, PointAccess, PointConfig,
+    PointDataType, PointField, PointIoType, PointKind, PointsConfig, WriteLimits,
 };
 use ratatui::{
     prelude::*,
@@ -81,6 +81,11 @@ pub enum PointFieldKey {
     History,
     SampleIntervalMs,
     Deadband,
+    /// 工程量程（`[points.engineering_range]`）。
+    EngineeringRange,
+    /// 外部写入限制（`[points.write_limits]`）。
+    WriteLimits,
+    /// 旧版 `[points.limits]`（已弃用，保留编辑能力）。
     Limits,
     SimulationEnabled,
     SimulationIntervalMs,
@@ -485,22 +490,47 @@ pub fn build_rows(app: &App, entry: &Entry, value_key: &str, now: Instant) -> Ve
                 }
             }
 
-            let limits_value = point.limits.map_or_else(
-                || "(none)".into(),
-                |limits| format!("{} .. {}", limits.min, limits.max),
-            );
-            if matches!(
-                point.data_type,
-                PointDataType::Double | PointDataType::Int32 | PointDataType::Int64
-            ) {
+            // 工程量程（EU Range）与写入限制分离展示；仅数值标量（Double/Int32/Int64）适用。
+            if point.data_type.is_numeric_scalar() {
+                let range_value = point.effective_engineering_range().map_or_else(
+                    || "(none)".into(),
+                    |range| format!("{} .. {}", range.low, range.high),
+                );
                 rows.push(editable(
-                    "Limits",
-                    "Limits",
-                    limits_value,
-                    PointFieldKey::Limits,
+                    "Ranges",
+                    "Engineering range",
+                    range_value,
+                    PointFieldKey::EngineeringRange,
                 ));
+                let write_limits_value = point
+                    .write_limits
+                    .map(|limits| (limits.min, limits.max))
+                    .or_else(|| point.limits.map(|limits| (limits.min, limits.max)))
+                    .map_or_else(|| "(none)".into(), |(min, max)| format!("{min} .. {max}"));
+                rows.push(editable(
+                    "Ranges",
+                    "Write limits",
+                    write_limits_value,
+                    PointFieldKey::WriteLimits,
+                ));
+                if let Some(limits) = point.limits {
+                    rows.push(editable(
+                        "Limits",
+                        "Limits",
+                        format!("{} .. {}", limits.min, limits.max),
+                        PointFieldKey::Limits,
+                    ));
+                }
             } else {
-                rows.push(read_only("Limits", "Limits", limits_value));
+                rows.push(read_only("Ranges", "Engineering range", "(not applicable)"));
+                rows.push(read_only("Ranges", "Write limits", "(not applicable)"));
+                if let Some(limits) = point.limits {
+                    rows.push(read_only(
+                        "Limits",
+                        "Limits",
+                        format!("{} .. {}", limits.min, limits.max),
+                    ));
+                }
             }
 
             rows.push(editable(
@@ -637,6 +667,22 @@ pub fn field_prefill(point: &PointConfig, field: PointFieldKey) -> String {
         PointFieldKey::Deadband => point
             .deadband
             .map_or_else(String::new, |value| value.to_string()),
+        PointFieldKey::EngineeringRange => point.engineering_range.map_or_else(
+            || {
+                point.limits.map_or_else(String::new, |limits| {
+                    format!("{}, {}", limits.min, limits.max)
+                })
+            },
+            |range| format!("{}, {}", range.low, range.high),
+        ),
+        PointFieldKey::WriteLimits => point.write_limits.map_or_else(
+            || {
+                point.limits.map_or_else(String::new, |limits| {
+                    format!("{}, {}", limits.min, limits.max)
+                })
+            },
+            |limits| format!("{}, {}", limits.min, limits.max),
+        ),
         PointFieldKey::Limits => point.limits.map_or_else(String::new, |limits| {
             format!("{}, {}", limits.min, limits.max)
         }),
@@ -682,7 +728,9 @@ pub const fn field_hint(field: PointFieldKey) -> &'static str {
         PointFieldKey::History => "true / false",
         PointFieldKey::SampleIntervalMs => "毫秒整数，> 0；留空继承全局 [history]",
         PointFieldKey::Deadband => "非负数值；留空不启用",
-        PointFieldKey::Limits => "min, max；留空删除 limits",
+        PointFieldKey::EngineeringRange => "low, high（如 0, 200）；留空删除工程量程",
+        PointFieldKey::WriteLimits => "min, max（如 0, 150）；留空删除写入限制",
+        PointFieldKey::Limits => "min, max；留空删除 limits（已弃用，编辑新字段会自动迁移）",
         PointFieldKey::SimulationEnabled => "true / false",
         PointFieldKey::SimulationIntervalMs => "毫秒整数，> 0",
         PointFieldKey::SimulationStep => "浮点数，> 0",
@@ -730,6 +778,40 @@ fn parse_roles(text: &str, label: &str) -> Result<Option<Vec<String>>, String> {
         roles.push(role.to_owned());
     }
     Ok((!roles.is_empty()).then_some(roles))
+}
+
+/// 解析 "a, b" / "a..b" / "a ~ b" 形式的数值上下限；空值或 `-`/`none` 返回 `Ok(None)`。
+fn parse_pair(
+    text: &str,
+    field: &str,
+    low_label: &str,
+    high_label: &str,
+) -> Result<Option<(f64, f64)>, String> {
+    if text.is_empty() || matches!(text.to_ascii_lowercase().as_str(), "-" | "none" | "null") {
+        return Ok(None);
+    }
+    let normalized = text.replace("..", ",").replace('~', ",");
+    let parts: Vec<&str> = normalized
+        .split([',', '，', ' ', '\t'])
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.len() != 2 {
+        return Err(format!("{field} 需要两个数值：{low_label}, {high_label}"));
+    }
+    let low = parts[0]
+        .parse::<f64>()
+        .map_err(|_| format!("{field}.{low_label} 不是合法数值: {}", parts[0]))?;
+    let high = parts[1]
+        .parse::<f64>()
+        .map_err(|_| format!("{field}.{high_label} 不是合法数值: {}", parts[1]))?;
+    if !low.is_finite() || !high.is_finite() {
+        return Err(format!("{field} 必须是有限数值"));
+    }
+    if low > high {
+        return Err(format!("{field}.{low_label} 不能大于 {field}.{high_label}"));
+    }
+    Ok(Some((low, high)))
 }
 
 /// 把编辑框文本解析成写回字段；失败时返回给用户看的校验消息。
@@ -826,33 +908,24 @@ pub fn parse_field_input(
             }
             Ok(PointField::Deadband(value))
         }
+        PointFieldKey::EngineeringRange => {
+            let Some((low, high)) = parse_pair(trimmed, "engineering_range", "low", "high")? else {
+                return Ok(PointField::EngineeringRange(None));
+            };
+            Ok(PointField::EngineeringRange(Some(EngineeringRange::new(
+                low, high,
+            ))))
+        }
+        PointFieldKey::WriteLimits => {
+            let Some((min, max)) = parse_pair(trimmed, "write_limits", "min", "max")? else {
+                return Ok(PointField::WriteLimits(None));
+            };
+            Ok(PointField::WriteLimits(Some(WriteLimits::new(min, max))))
+        }
         PointFieldKey::Limits => {
-            if trimmed.is_empty()
-                || matches!(trimmed.to_ascii_lowercase().as_str(), "-" | "none" | "null")
-            {
+            let Some((min, max)) = parse_pair(trimmed, "limits", "min", "max")? else {
                 return Ok(PointField::Limits(None));
-            }
-            let normalized = trimmed.replace("..", ",").replace('~', ",");
-            let parts: Vec<&str> = normalized
-                .split([',', '，', ' ', '\t'])
-                .map(str::trim)
-                .filter(|part| !part.is_empty())
-                .collect();
-            if parts.len() != 2 {
-                return Err("limits 需要两个数值：min, max".into());
-            }
-            let min = parts[0]
-                .parse::<f64>()
-                .map_err(|_| format!("limits.min 不是合法数值: {}", parts[0]))?;
-            let max = parts[1]
-                .parse::<f64>()
-                .map_err(|_| format!("limits.max 不是合法数值: {}", parts[1]))?;
-            if !min.is_finite() || !max.is_finite() {
-                return Err("limits 必须是有限数值".into());
-            }
-            if min > max {
-                return Err("limits.min 不能大于 limits.max".into());
-            }
+            };
             Ok(PointField::Limits(Some(LimitsConfig { min, max })))
         }
         PointFieldKey::SimulationEnabled => Ok(PointField::SimulationEnabled(parse_bool(trimmed)?)),
@@ -1382,6 +1455,19 @@ access = "read_write"
         assert_eq!(limits.field, Some(PointFieldKey::Limits));
         assert_eq!(limits.value, "0 .. 100");
 
+        // 旧 limits 兼容映射：同时展示为工程范围与写入限制。
+        let range = rows
+            .iter()
+            .find(|row| row.label == "Engineering range")
+            .unwrap();
+        assert_eq!(range.section, "Ranges");
+        assert_eq!(range.field, Some(PointFieldKey::EngineeringRange));
+        assert_eq!(range.value, "0 .. 100");
+        let write_limits = rows.iter().find(|row| row.label == "Write limits").unwrap();
+        assert_eq!(write_limits.section, "Ranges");
+        assert_eq!(write_limits.field, Some(PointFieldKey::WriteLimits));
+        assert_eq!(write_limits.value, "0 .. 100");
+
         let _ = fs::remove_dir_all(directory);
     }
 
@@ -1403,8 +1489,14 @@ access = "read_write"
         assert_eq!(id_row.value, "Tank");
         let display = rows.iter().find(|row| row.label == "Display name").unwrap();
         assert_eq!(display.field, Some(PointFieldKey::DisplayName));
-        let limits = rows.iter().find(|row| row.label == "Limits").unwrap();
-        assert_eq!(limits.field, None);
+        let range = rows
+            .iter()
+            .find(|row| row.label == "Engineering range")
+            .unwrap();
+        assert_eq!(range.field, None);
+        assert_eq!(range.value, "(not applicable)");
+        let write_limits = rows.iter().find(|row| row.label == "Write limits").unwrap();
+        assert_eq!(write_limits.field, None);
         // 结构体点位没有 simulation，Modbus 明确显示未配置。
         let simulation = rows.iter().find(|row| row.label == "Simulation").unwrap();
         assert_eq!(simulation.value, "(not configured)");
@@ -1524,6 +1616,24 @@ access = "read_write"
             PointField::Limits(None)
         );
         assert!(parse_field_input(point, PointFieldKey::Limits, "5, 1").is_err());
+        assert_eq!(
+            parse_field_input(point, PointFieldKey::EngineeringRange, "0, 200").unwrap(),
+            PointField::EngineeringRange(Some(EngineeringRange::new(0.0, 200.0)))
+        );
+        assert_eq!(
+            parse_field_input(point, PointFieldKey::EngineeringRange, "-").unwrap(),
+            PointField::EngineeringRange(None)
+        );
+        assert!(parse_field_input(point, PointFieldKey::EngineeringRange, "200, 0").is_err());
+        assert_eq!(
+            parse_field_input(point, PointFieldKey::WriteLimits, "0, 150").unwrap(),
+            PointField::WriteLimits(Some(WriteLimits::new(0.0, 150.0)))
+        );
+        assert_eq!(
+            parse_field_input(point, PointFieldKey::WriteLimits, "-").unwrap(),
+            PointField::WriteLimits(None)
+        );
+        assert!(parse_field_input(point, PointFieldKey::WriteLimits, "150, 0").is_err());
         assert_eq!(
             parse_field_input(point, PointFieldKey::SimulationStep, "2.5").unwrap(),
             PointField::SimulationStep(2.5)

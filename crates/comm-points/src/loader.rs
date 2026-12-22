@@ -16,10 +16,39 @@ pub fn load_points(path: impl AsRef<Path>) -> Result<PointsConfig> {
     let points: PointsConfig = toml::from_str(&content)
         .with_context(|| format!("点位配置解析失败: {}", path.display()))?;
 
+    warn_legacy_limits(&points);
+
     // 结构体点位在这里展开成对象 + 子点位；下游各层只处理普通点位。
     points
         .expand_structs()
         .map_err(|message| anyhow::anyhow!("{}: {message}", path.display()))
+}
+
+/// 旧 `[points.limits]` 兼容警告：不改变语义（同时映射为量程与写入限制），只提示迁移。
+fn warn_legacy_limits(points: &PointsConfig) {
+    use std::io::Write as _;
+    let mut warnings = Vec::new();
+    for point in &points.points {
+        if point.uses_legacy_limits() {
+            warnings.push(format!(
+                "点位 {} 使用已弃用的 [points.limits]，已同时映射为 engineering_range 与 write_limits；建议迁移为新字段",
+                point.id
+            ));
+        }
+        if let Some(fields) = &point.struct_fields {
+            for field in &fields.fields {
+                if field.limits.is_some() {
+                    warnings.push(format!(
+                        "点位 {}.{} 使用已弃用的 limits，已同时映射为 engineering_range 与 write_limits；建议迁移为新字段",
+                        point.id, field.id
+                    ));
+                }
+            }
+        }
+    }
+    for warning in warnings {
+        let _ = writeln!(std::io::stderr(), "[Config] 警告: {warning}");
+    }
 }
 
 /// 读取并解析点位配置，但**不展开**结构体点位。
