@@ -9,7 +9,7 @@
 | 文档 | 内容 |
 | --- | --- |
 | [服务端操作说明.md](./服务端操作说明.md) | `opcua-server` / `opcua-server-tui` 的构建、配置档选择、启动与停止、UaExpert 连接、LDS/mDNS 发现、日志观察、热重载与故障排查 |
-| [点位配置说明.md](./点位配置说明.md) | `points.toml` 的对象层级与字段、必填项、类型与限值、角色授权、7 个现有点位、命名空间解析与节点映射、数据流规则、写入验证用例 |
+| [点位配置说明.md](./点位配置说明.md) | `points.toml` 的对象层级与字段、必填项、类型与限值、`AccessLevel`/`UserAccessLevel` 角色授权、`engineering_range` 工程量程与 `write_limits` 写入限制（旧 `limits` 兼容迁移）、7 个现有点位、命名空间解析与节点映射、数据流规则、写入验证用例 |
 | [TUI-使用与测试.md](./TUI-使用与测试.md) | `opcua-client-tui` / `opcua-server-tui` 的构建运行、`--connection` / `--server` 参数、快捷键、压测与故障注入、互操作测试的跑法 |
 | [安全配置与多实例.md](./安全配置与多实例.md) | 证书与信任目录、CRL、证书轮换、废弃安全策略、用户与角色、节点级授权、写入/会话审计、多实例与配置热重载的实际行为 |
 
@@ -17,6 +17,7 @@
 
 | 文档 | 内容 |
 | --- | --- |
+| [Point-领域模型设计.md](./Point-领域模型设计.md) | T9 点位领域模型：`PointIoType`/`PointDataType` 兼容矩阵、`AccessLevel`/`UserAccessLevel` 权限分层、`EngineeringUnit`/`EngineeringRange`/`WriteLimits` 领域类型、OPC UA `EUInformation`/`EURange` 映射、旧 `limits` 兼容规则与各模块职责 |
 | [OPC-UA-工程架构与通信流程设计.md](./OPC-UA-工程架构与通信流程设计.md) | 六层目标架构及与当前 workspace 的落点、两条数据通路、Server 七步与 Client 九步流程及时序图、生命周期、远程点位映射、协议表述校正清单 |
 | [DTSP-点位映射契约.md](./DTSP-点位映射契约.md) | T3.1 DTSP 数据模型到 `PointValue` / `PointConfig` 的映射契约：映射表字段、15 个代表性点位、单位/枚举/数组/结构体规则、质量与源时间戳、写回入口；样例 `docs/dtsp_points_sample.toml` |
 | [DTSP数据源适配器.md](./DTSP数据源适配器.md) | T3.2/T3.3 适配器实现与集成测试说明：`comm-dtsp-source` 边界、`DtspHandle`/`DtspWriteHandler` API、`points.dtsp` 映射校验、上行合并与质量降级、独立写回线程、generation 热重载行为、单测与 fake producer 端到端用例及真实 DTSP 手工验收清单 |
@@ -29,7 +30,7 @@
 
 | 文档 | 内容 |
 | --- | --- |
-| [类型兼容矩阵.md](./类型兼容矩阵.md) | T5.1 类型兼容矩阵：以 15 个 DTSP 契约样例为基线，列出配置解析、UA DataType、读写/订阅、History、MQTT/Modbus、客户端/TUI 的逐类型支持情况，并登记嵌套结构、结构数组、Optional/Union、结构历史、类型成员嵌套对象/方法为延期项 |
+| [类型兼容矩阵.md](./类型兼容矩阵.md) | T5.1 类型兼容矩阵（T9 补充 IoType × DataType 兼容矩阵）：以 15 个 DTSP 契约样例为基线，列出配置解析、UA DataType、读写/订阅、History、MQTT/Modbus、客户端/TUI 的逐类型支持情况，并登记嵌套结构、结构数组、Optional/Union、结构历史、类型成员嵌套对象/方法为延期项 |
 | [open62541-type-api-boundary-audit.md](./open62541-type-api-boundary-audit.md) | T5.3 open62541 类型与 API 边界审计：crate 依赖关系、关键类型传播路径、对外 API 泄漏与真实问题清单、无需处理的合理设计、最小化改造方案（A 可见性收紧 / B 客户端封装）及 async-opcua 替换影响分析 |
 | [成熟度与演进路线.md](./成熟度与演进路线.md) | 已实现 / 部分实现 / 未实现的能力表（每条标注实现位置）、仍缺的 P0 与 P1 工作、建议顺序、分层架构建议 |
 | [Rust-Workspace-迁移对照表.md](./Rust-Workspace-迁移对照表.md) | workspace 内部重构的迁移记录：已完成事项（含改动要点与验证方式）、剩余缺口、保留的设计决策、明确不做的事 |

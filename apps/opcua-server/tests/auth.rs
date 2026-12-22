@@ -10,7 +10,10 @@ use anyhow::{Context, Result, ensure};
 use comm_opcua::client::{
     MAX_BROWSE_DEPTH, NamespaceScope, browse_tree_scoped, resolve_namespaces,
 };
-use common::{disconnect, free_port, prepare_secure_config, spawn_server, wait_connectable_with};
+use common::{
+    NOTIFICATION_TIMEOUT, disconnect, free_port, prepare_secure_config, spawn_server,
+    wait_connectable_with,
+};
 use open62541::{
     AsyncClient, AsyncMonitoredItem, DataType as _, MonitoredItemCreateRequestBuilder,
     SubscriptionBuilder, ua,
@@ -112,7 +115,7 @@ async fn subscribe_initial_value(client: &AsyncClient, node_id: &ua::NodeId) -> 
     let mut results = AsyncMonitoredItem::create(&subscription, request).await?;
     let first = results.pop().context("创建监控项没有返回结果")??;
     let (_, mut item) = first;
-    let change = timeout(Duration::from_secs(5), item.next())
+    let change = timeout(NOTIFICATION_TIMEOUT, item.next())
         .await
         .context("等待订阅初始值超时")?
         .context("监控项通道已关闭")?;
@@ -137,7 +140,7 @@ async fn subscribe_probe(
     match first {
         Err(error) => Ok((Some(error.status_code()), None)),
         Ok((_, mut item)) => {
-            let change = timeout(Duration::from_secs(5), item.next())
+            let change = timeout(NOTIFICATION_TIMEOUT, item.next())
                 .await
                 .context("等待受限监控项通知超时")?
                 .context("受限监控项通道已关闭")?;
@@ -525,6 +528,202 @@ async fn tui_tree_browse_hides_restricted_child() -> Result<()> {
             .iter()
             .any(|name| name.ends_with("Process.Pressure")),
         "viewer 树不得出现受限点位 Pressure: {viewer_names:?}"
+    );
+
+    disconnect(viewer_client).await;
+    disconnect(operator_client).await;
+    let _ = server.kill();
+    let _ = server.wait();
+    Ok(())
+}
+
+/// 权限领域模型集成验证：AccessLevel（点位能力）∩ 角色规则 → UserAccessLevel，
+/// 并覆盖只读点位拒绝写入、授权用户写入、未授权用户拒绝、写入限制与角色无关等场景。
+const DOMAIN_ACL_POINTS: &str = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Domain Process"
+
+[[points]]
+id = "Temperature"
+parent = "Process"
+browse_name = "Temperature"
+display_name = "Temperature"
+data_type = "double"
+initial_value = 25.0
+access = "read_write"
+read_roles = ["operator", "viewer"]
+write_roles = ["operator"]
+
+[points.engineering_range]
+low = 0.0
+high = 200.0
+
+[points.write_limits]
+min = 0.0
+max = 150.0
+
+[[points]]
+id = "Locked"
+parent = "Process"
+browse_name = "Locked"
+display_name = "Locked"
+data_type = "double"
+initial_value = 10.0
+access = "read_only"
+read_roles = ["operator", "viewer"]
+write_roles = ["operator"]
+"#;
+
+async fn read_access_level(
+    client: &AsyncClient,
+    node_id: &ua::NodeId,
+    attribute: &ua::AttributeId,
+) -> Result<Option<u8>> {
+    let value = client.read_attribute(node_id, attribute).await?;
+    Ok(value
+        .value()
+        .and_then(|variant| variant.to_scalar::<ua::Byte>())
+        .map(|byte| byte.value()))
+}
+
+async fn read_double_value(client: &AsyncClient, node_id: &ua::NodeId) -> Result<Option<f64>> {
+    let value = client.read_value(node_id).await?;
+    Ok(value
+        .value()
+        .and_then(|variant| variant.to_scalar::<ua::Double>())
+        .map(|value| value.value()))
+}
+
+#[tokio::test]
+async fn point_access_level_and_user_access_level_enforced_across_roles() -> Result<()> {
+    let port = free_port()?;
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}");
+    let (config, settings) = prepare_secure_config(
+        port,
+        &[
+            ("operator", "secret", "operator"),
+            ("viewer", "viewer", "viewer"),
+        ],
+        DOMAIN_ACL_POINTS,
+    )?;
+    let operator = &settings[0];
+    let viewer = &settings[1];
+
+    let mut server = spawn_server(config.dir())?;
+    let operator_client = wait_connectable_with(&endpoint, operator).await?;
+    let viewer_client = wait_connectable_with(&endpoint, viewer).await?;
+
+    let ns = namespace_scope(&operator_client).await?.primary_index();
+    let process = ua::NodeId::string(ns, "Process");
+    let temperature = ua::NodeId::string(ns, "Temperature");
+    let locked = ua::NodeId::string(ns, "Locked");
+    let _ = process;
+
+    // 点位能力（AccessLevel）只由配置 access 决定。
+    assert_eq!(
+        read_access_level(
+            &operator_client,
+            &temperature,
+            &ua::AttributeId::ACCESSLEVEL
+        )
+        .await?,
+        Some(3),
+        "Temperature（read_write）的 AccessLevel 应为读+写"
+    );
+    assert_eq!(
+        read_access_level(&operator_client, &locked, &ua::AttributeId::ACCESSLEVEL).await?,
+        Some(1),
+        "Locked（read_only）的 AccessLevel 应只有读位"
+    );
+
+    // 当前用户有效能力（UserAccessLevel）= 点位能力 ∩ 角色规则。
+    assert_eq!(
+        read_access_level(
+            &operator_client,
+            &temperature,
+            &ua::AttributeId::USERACCESSLEVEL
+        )
+        .await?,
+        Some(3),
+        "operator 对 Temperature 应具备读+写"
+    );
+    assert_eq!(
+        read_access_level(
+            &viewer_client,
+            &temperature,
+            &ua::AttributeId::USERACCESSLEVEL
+        )
+        .await?,
+        Some(1),
+        "viewer 对 Temperature 只有读权限，UserAccessLevel 不得含写位"
+    );
+    assert_eq!(
+        read_access_level(&operator_client, &locked, &ua::AttributeId::USERACCESSLEVEL).await?,
+        Some(1),
+        "只读点位即使 write_roles 允许 operator 写，UserAccessLevel 也不含写位"
+    );
+    assert_eq!(
+        read_access_level(&viewer_client, &locked, &ua::AttributeId::USERACCESSLEVEL).await?,
+        Some(1),
+        "viewer 对只读点位具备读权限"
+    );
+
+    // 授权用户写入：包括写入限制边界值。
+    comm_opcua::client::write_typed_value(&operator_client, &temperature, "100.0").await?;
+    comm_opcua::client::write_typed_value(&operator_client, &temperature, "150.0").await?;
+    assert_eq!(
+        read_double_value(&operator_client, &temperature).await?,
+        Some(150.0)
+    );
+
+    // 写入限制越界：operator 虽有写角色，仍被 PointStore 拒绝。
+    assert!(
+        comm_opcua::client::write_typed_value(&operator_client, &temperature, "150.1")
+            .await
+            .is_err(),
+        "超过 write_limits 的写入应被拒绝"
+    );
+    assert_eq!(
+        read_double_value(&operator_client, &temperature).await?,
+        Some(150.0),
+        "越界写入不得改变点位值"
+    );
+
+    // 未授权用户（viewer 无 write_roles）写入被拒。
+    assert!(
+        comm_opcua::client::write_typed_value(&viewer_client, &temperature, "10.0")
+            .await
+            .is_err(),
+        "viewer 无 write_roles，不应允许写入"
+    );
+    assert_eq!(
+        read_double_value(&operator_client, &temperature).await?,
+        Some(150.0),
+        "未授权写入不得改变点位值"
+    );
+
+    // 只读点位：即使 write_roles 包含 operator 也不能写入。
+    let locked_error =
+        comm_opcua::client::write_typed_value(&operator_client, &locked, "5.0").await;
+    assert!(locked_error.is_err(), "只读点位必须禁止写入");
+    assert_eq!(
+        read_double_value(&operator_client, &locked).await?,
+        Some(10.0),
+        "只读点位写入失败后值保持不变"
+    );
+    assert!(
+        comm_opcua::client::write_typed_value(&viewer_client, &locked, "5.0")
+            .await
+            .is_err(),
+        "只读点位对未授权用户同样禁止写入"
+    );
+
+    // AccessLevel 属性不被权限回调绕过：只读点位读到的 AccessLevel 恒为 1。
+    assert_eq!(
+        read_access_level(&viewer_client, &locked, &ua::AttributeId::ACCESSLEVEL).await?,
+        Some(1),
+        "UserAccessLevel 不得突破点位 AccessLevel 上限"
     );
 
     disconnect(viewer_client).await;

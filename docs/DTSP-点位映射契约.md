@@ -40,10 +40,10 @@ DTSP 样本 (dtsp_id, value, quality, source_time)
 
 下行（OPC UA Client → DTSP 仿真核心）：
 OPC UA Client Write 或 Method Call
-  → authorization.rs：角色授权（read_roles / write_roles）
-  → PointDataSource::write / methods：PointStore::write_external（access=read_write、类型、数值 limits）
+  → authorization.rs：AccessLevel ∩ 角色规则（read_roles / write_roles）→ UserAccessLevel
+  → PointDataSource::write / methods：PointStore::write_external（AccessLevel.can_write、类型、数值 write_limits）
   → 成功落库后 Push 到 WriteBackQueue
-  → 适配器独立循环 drain 队列（按当前 generation 映射过滤）
+  → 适配器独立循环 drain 队列（按当前 generation 映射过滤；validate_write 复核类型与 write_limits）
   → DTSP 写回调 apply_write(dtsp_id, value)（短调用/异步受理）
   → DTSP 仿真核心应用后，通过上行通路发布权威值（或拒绝/失败时发布 Bad）
 ```
@@ -64,7 +64,7 @@ OPC UA Client Write 或 Method Call
 | DTSP 点位唯一 ID | DTSP 侧稳定标识，例如 `line1.reactor.temperature`（示例） | 不透明字符串、区分大小写、不含运行时索引；在 DTSP 侧与 OPC UA 点位集合内均唯一 |
 | OPC UA 点位 ID / 路径 | `points.toml` 中点位 `id`、父对象/层级路径、运行时 NodeId 形式 | 稳定身份是 **namespace URI + `s=<point id>`**；NodeId 中的 `ns=<运行时索引>` 不是持久 ID；层级路径只用于 Browse/诊断 |
 | 数据类型 | DTSP 逻辑类型 → `PointDataType` → `PointValue` → UA DataType / ValueRank | 按第 3 节类型表精确映射；不做隐式截断、四舍五入或字符串化兜底 |
-| 读写权限 | `point_kind`、`access`、`read_roles` / `write_roles`，以及 DTSP 是否提供写回调 | `telemetry`/`status` 默认只读；`setpoint`/`command` 仅在 `access = read_write` 且 DTSP 明确提供写入口时可写；角色由 UA 授权层检查，`limits` 由 `PointStore::write_external` 检查 |
+| 读写权限 | `point_kind`、`access`、`read_roles` / `write_roles`，以及 DTSP 是否提供写回调 | `telemetry`/`status` 默认只读；`setpoint`/`command` 仅在 `access = read_write` 且 DTSP 明确提供写入口时可写；角色由 UA 授权层按 `AccessLevel ∩ read_roles/write_roles → UserAccessLevel` 检查；外部写入范围由 `write_limits` 描述（`engineering_range` 仅作工程量程/`EURange`），`PointStore::write_external` 与适配器 `validate_write` 都执行同一数值范围判定 |
 | 采样周期 | DTSP 仿真核心产生/推送该点位样本的周期（示例：`500ms`、`1s`、事件驱动） | 属于 DTSP 侧节奏，适配器不轮询 OPC UA；`points.toml` 的 `sample_interval_ms` 是**历史采样最小间隔**，不得复用为数据源采样周期；`CollectorSource.forward_interval` 只是合并转发节拍 |
 | 质量码映射 | DTSP 样本状态/错误码 → `PointQuality` → UA StatusCode | 按第 4 节；未知质量按 `Bad`（fail-closed），不得默认成 `Good` |
 | 源时间戳来源 | 本样本在 DTSP 仿真核心被计算/采样出的时刻 | 有 DTSP 样本时间时走 `publish_with_time`，成为 `PointValueUpdate.source_time` → `PointStore.timestamp` → UA `SourceTimestamp`；无样本时间时才回退本地接收时间（见第 5 节） |
@@ -95,23 +95,23 @@ id = "line1.reactor.temperature"   # 必填；在该配置内唯一
 - 采样周期为验收用的契约示例值，实际由 DTSP 仿真核心节奏决定；未在 `points.toml` 中新增数据源采样字段。
 - 样例配置见 `docs/dtsp_points_sample.toml`，其数据点与下表 15 行一一对应（`Motor` 展开为 3 行）。
 
-| # | DTSP 唯一 ID（示例） | OPC UA 点位 ID / 路径 | 数据类型（DTSP → PointValue） | 读写权限（点位类型 / access / 角色 / limits） | 采样周期（DTSP 示例） | 质量码映射 | 源时间戳来源 | 写入回调 / 命令下发入口 |
+| # | DTSP 唯一 ID（示例） | OPC UA 点位 ID / 路径 | 数据类型（DTSP → PointValue） | 读写权限（点位类型 / access / 角色 / write_limits） | 采样周期（DTSP 示例） | 质量码映射 | 源时间戳来源 | 写入回调 / 命令下发入口 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 1 | `line1.reactor.temperature` | `ReactorTemperature` / `Process.ReactorTemperature` | Double → `PointValue::Double` | telemetry / `read_only` / 读 `operator,viewer` / 无 limits | 500ms | 第 4 节三态映射 | DTSP 样本时间 → `publish_with_time` | 无（只读，DTSP 权威） |
-| 2 | `line1.reactor.pressure` | `Pressure` / `Process.Pressure` | Double → `PointValue::Double` | telemetry / `read_only` / 读 `operator,viewer` / 无 limits | 500ms | 第 4 节三态映射 | DTSP 样本时间 → `publish_with_time` | 无（只读，DTSP 权威） |
-| 3 | `line1.reactor.flow_rate` | `FlowRate` / `Process.FlowRate` | Double → `PointValue::Double` | telemetry / `read_only` / 默认角色 / 无 limits | 500ms | 第 4 节三态映射 | DTSP 样本时间 → `publish_with_time` | 无（只读，DTSP 权威） |
-| 4 | `line1.valve.opening` | `ValveOpening` / `Process.ValveOpening` | Double → `PointValue::Double` | setpoint / `read_write` / 写 `operator` / limits 0..100 | 1s + 变更即推 | 第 4 节三态映射 | DTSP 样本时间 → `publish_with_time` | `WriteBackQueue → apply_write(setpoint, double)`；`SetValveOpening` Method 走同一入口 |
-| 5 | `line1.pump.running` | `PumpRunning` / `Process.PumpRunning` | Boolean → `PointValue::Boolean` | status / `read_only` / 默认角色 / 无 limits | 事件驱动（变更即推），最长心跳 1s | 第 4 节三态映射 | DTSP 样本时间 → `publish_with_time` | 无（只读，DTSP 权威） |
-| 6 | `line1.batch.count` | `BatchCount` / `Process.BatchCount` | Int32 → `PointValue::Int32` | telemetry / `read_only` / 默认角色 / 无 limits | 1s | 第 4 节三态映射 | DTSP 样本时间 → `publish_with_time` | 无（只读，DTSP 权威） |
-| 7 | `line1.system.runtime_seconds` | `TotalRuntime` / `Process.TotalRuntime` | Int64 → `PointValue::Int64` | telemetry / `read_only` / 默认角色 / 无 limits | 1s | 第 4 节三态映射 | DTSP 样本时间 → `publish_with_time` | 无（只读，DTSP 权威） |
-| 8 | `line1.recipe.name` | `RecipeName` / `Process.RecipeName` | String（UTF-8，无 NUL）→ `PointValue::String` | setpoint / `read_write` / 写 `operator` / 无 limits | 1s + 变更即推 | 第 4 节三态映射 | DTSP 样本时间 → `publish_with_time` | `WriteBackQueue → apply_write(setpoint, string)`；整串覆盖 |
-| 9 | `line1.mode` | `RunMode` / `Process.RunMode` | Enum `ProcessMode`（Int32 码）→ `PointValue::Int32` | setpoint / `read_write` / 写 `operator` / 无 limits | 1s + 变更即推 | 第 4 节三态映射；未知枚举码为 Bad | DTSP 样本时间 → `publish_with_time` | `WriteBackQueue → apply_write(setpoint, enum code: i32)` |
-| 10 | `line1.reactor.temperature_trend` | `TemperatureTrend` / `Process.TemperatureTrend` | Double[]（长度 4）→ `PointValue::DoubleArray` | telemetry / `read_only` / 默认角色 / 无 limits | 1s | 第 4 节三态映射 | DTSP 样本时间 → `publish_with_time` | 无（只读，DTSP 权威） |
-| 11 | `line1.batch.setpoints` | `BatchSetpoints` / `Process.BatchSetpoints` | Int32[]（长度 3）→ `PointValue::Int32Array` | setpoint / `read_write` / 写 `operator` / 无 limits | 1s + 变更即推 | 第 4 节三态映射 | DTSP 样本时间 → `publish_with_time` | `WriteBackQueue → apply_write(setpoint, int32[3])`；整组写入 |
-| 12 | `line1.motor.speed` | `Motor.Speed` / `Process.Motor.Speed` | Double → `PointValue::Double`（`struct` 字段展开） | setpoint / `read_write` / 默认角色 / limits 0..3000 | 1s + 变更即推 | 第 4 节三态映射 | DTSP 样本时间 → `publish_with_time` | `WriteBackQueue → apply_write(setpoint, double)`；字段独立映射 |
-| 13 | `line1.motor.current` | `Motor.Current` / `Process.Motor.Current` | Double → `PointValue::Double`（`struct` 字段展开） | telemetry / `read_only` / 默认角色 / 无 limits | 500ms | 第 4 节三态映射 | DTSP 样本时间 → `publish_with_time` | 无（只读，DTSP 权威） |
-| 14 | `line1.motor.running` | `Motor.Running` / `Process.Motor.Running` | Boolean → `PointValue::Boolean`（`struct` 字段展开） | status / `read_only` / 默认角色 / 无 limits | 事件驱动（变更即推），最长心跳 1s | 第 4 节三态映射 | DTSP 样本时间 → `publish_with_time` | 无（只读，DTSP 权威） |
-| 15 | `line1.valve.diagnostics` | `ValveDiagnostics` / `Process.ValveDiagnostics` | Structure `ValveDiagnosticsType`（Open:Boolean, Position:Double, FaultCode:ValveFault）→ `PointValue::Structure` | telemetry / `read_only` / 默认角色 / 无 limits | 200ms | 第 4 节三态映射；字段缺失/多字段/类型错整体 Bad | DTSP 样本时间 → `publish_with_time` | 无（只读，DTSP 权威）；若将来可写则整值走 `apply_write(structure)` |
+| 1 | `line1.reactor.temperature` | `ReactorTemperature` / `Process.ReactorTemperature` | Double → `PointValue::Double` | telemetry / `read_only` / 读 `operator,viewer` / 无写入限制 | 500ms | 第 4 节三态映射 | DTSP 样本时间 → `publish_with_time` | 无（只读，DTSP 权威） |
+| 2 | `line1.reactor.pressure` | `Pressure` / `Process.Pressure` | Double → `PointValue::Double` | telemetry / `read_only` / 读 `operator,viewer` / 无写入限制 | 500ms | 第 4 节三态映射 | DTSP 样本时间 → `publish_with_time` | 无（只读，DTSP 权威） |
+| 3 | `line1.reactor.flow_rate` | `FlowRate` / `Process.FlowRate` | Double → `PointValue::Double` | telemetry / `read_only` / 默认角色 / 无写入限制 | 500ms | 第 4 节三态映射 | DTSP 样本时间 → `publish_with_time` | 无（只读，DTSP 权威） |
+| 4 | `line1.valve.opening` | `ValveOpening` / `Process.ValveOpening` | Double → `PointValue::Double` | setpoint / `read_write` / 写 `operator` / write_limits 0..100 | 1s + 变更即推 | 第 4 节三态映射 | DTSP 样本时间 → `publish_with_time` | `WriteBackQueue → apply_write(setpoint, double)`；`SetValveOpening` Method 走同一入口 |
+| 5 | `line1.pump.running` | `PumpRunning` / `Process.PumpRunning` | Boolean → `PointValue::Boolean` | status / `read_only` / 默认角色 / 无写入限制 | 事件驱动（变更即推），最长心跳 1s | 第 4 节三态映射 | DTSP 样本时间 → `publish_with_time` | 无（只读，DTSP 权威） |
+| 6 | `line1.batch.count` | `BatchCount` / `Process.BatchCount` | Int32 → `PointValue::Int32` | telemetry / `read_only` / 默认角色 / 无写入限制 | 1s | 第 4 节三态映射 | DTSP 样本时间 → `publish_with_time` | 无（只读，DTSP 权威） |
+| 7 | `line1.system.runtime_seconds` | `TotalRuntime` / `Process.TotalRuntime` | Int64 → `PointValue::Int64` | telemetry / `read_only` / 默认角色 / 无写入限制 | 1s | 第 4 节三态映射 | DTSP 样本时间 → `publish_with_time` | 无（只读，DTSP 权威） |
+| 8 | `line1.recipe.name` | `RecipeName` / `Process.RecipeName` | String（UTF-8，无 NUL）→ `PointValue::String` | setpoint / `read_write` / 写 `operator` / 无写入限制 | 1s + 变更即推 | 第 4 节三态映射 | DTSP 样本时间 → `publish_with_time` | `WriteBackQueue → apply_write(setpoint, string)`；整串覆盖 |
+| 9 | `line1.mode` | `RunMode` / `Process.RunMode` | Enum `ProcessMode`（Int32 码）→ `PointValue::Int32` | setpoint / `read_write` / 写 `operator` / 无写入限制 | 1s + 变更即推 | 第 4 节三态映射；未知枚举码为 Bad | DTSP 样本时间 → `publish_with_time` | `WriteBackQueue → apply_write(setpoint, enum code: i32)` |
+| 10 | `line1.reactor.temperature_trend` | `TemperatureTrend` / `Process.TemperatureTrend` | Double[]（长度 4）→ `PointValue::DoubleArray` | telemetry / `read_only` / 默认角色 / 无写入限制 | 1s | 第 4 节三态映射 | DTSP 样本时间 → `publish_with_time` | 无（只读，DTSP 权威） |
+| 11 | `line1.batch.setpoints` | `BatchSetpoints` / `Process.BatchSetpoints` | Int32[]（长度 3）→ `PointValue::Int32Array` | setpoint / `read_write` / 写 `operator` / 无写入限制 | 1s + 变更即推 | 第 4 节三态映射 | DTSP 样本时间 → `publish_with_time` | `WriteBackQueue → apply_write(setpoint, int32[3])`；整组写入 |
+| 12 | `line1.motor.speed` | `Motor.Speed` / `Process.Motor.Speed` | Double → `PointValue::Double`（`struct` 字段展开） | setpoint / `read_write` / 默认角色 / write_limits 0..3000 | 1s + 变更即推 | 第 4 节三态映射 | DTSP 样本时间 → `publish_with_time` | `WriteBackQueue → apply_write(setpoint, double)`；字段独立映射 |
+| 13 | `line1.motor.current` | `Motor.Current` / `Process.Motor.Current` | Double → `PointValue::Double`（`struct` 字段展开） | telemetry / `read_only` / 默认角色 / 无写入限制 | 500ms | 第 4 节三态映射 | DTSP 样本时间 → `publish_with_time` | 无（只读，DTSP 权威） |
+| 14 | `line1.motor.running` | `Motor.Running` / `Process.Motor.Running` | Boolean → `PointValue::Boolean`（`struct` 字段展开） | status / `read_only` / 默认角色 / 无写入限制 | 事件驱动（变更即推），最长心跳 1s | 第 4 节三态映射 | DTSP 样本时间 → `publish_with_time` | 无（只读，DTSP 权威） |
+| 15 | `line1.valve.diagnostics` | `ValveDiagnostics` / `Process.ValveDiagnostics` | Structure `ValveDiagnosticsType`（Open:Boolean, Position:Double, FaultCode:ValveFault）→ `PointValue::Structure` | telemetry / `read_only` / 默认角色 / 无写入限制 | 200ms | 第 4 节三态映射；字段缺失/多字段/类型错整体 Bad | DTSP 样本时间 → `publish_with_time` | 无（只读，DTSP 权威）；若将来可写则整值走 `apply_write(structure)` |
 
 ## 4. 数据类型映射规则
 
@@ -139,8 +139,9 @@ id = "line1.reactor.temperature"   # 必填；在该配置内唯一
 
 ### 4.3 单位映射
 
-- 工程单位只作为元数据：`engineering_unit`（非空白、≤32 字符）与可选 `engineering_unit_id`（UNECE 码，必须与 `engineering_unit` 同时配置，例如 `°C = 4408652`），服务端暴露为 `EngineeringUnits` 属性（标准 `EUInformation`）。
-- **v1 不做任何隐式 scale / offset / 单位换算**：DTSP 送到适配器的值必须已经是点位配置声明的工程单位下的值；`limits` 也按同一单位解释。
+- 工程单位只作为元数据：`engineering_unit`（显示名称，非空白、≤32 字符）与可选 `engineering_unit_id`（UNECE CEFACT 码，必须与 `engineering_unit` 同时配置，例如 `°C = 4408652`），领域类型为 `EngineeringUnit { display_name, code, namespace_uri }`；服务端暴露为 `EngineeringUnits` 属性（标准 `EUInformation`，`code > 0` 时 `namespaceUri` 为 `http://www.opcfoundation.org/UA/units/un/cefact`，否则为空）。
+- **v1 不做任何隐式 scale / offset / 单位换算**：DTSP 送到适配器的值必须已经是点位配置声明的工程单位下的值；`engineering_range` 与 `write_limits` 也按同一单位解释。
+- 工程量程 `engineering_range(low/high)` 与写入限制 `write_limits(min/max)` 分离：前者只映射 `EURange` 元数据，不参与写入校验；后者仅对数值标量生效并约束写回；旧 `limits` 等值映射为两者（加载时警告）。兼容回退：未配置 `write_limits`/旧 `limits` 时 `effective_write_limits` 可回退 `simulation.min/max`，量程不回退 simulation。
 - 如果 DTSP 原始数据使用原始码/其他单位，必须在 DTSP 侧或独立明确的映射规则中先转换为工程值，并把换算公式记录到契约/专题文档；不得在适配器代码里硬编码隐藏换算。
 - 结构体字段可各自声明 `engineering_unit` / `engineering_unit_id`；`data_type = "struct"` 展开后的子点位同样保留各自单位；自定义 `[[struct_types]]` 的字段当前不支持单位元数据（沿用现有配置能力，不新增字段）。
 
@@ -150,7 +151,7 @@ id = "line1.reactor.temperature"   # 必填；在该配置内唯一
 - 线上编码、`PointStore`、历史、MQTT 及写回队列看到的都是 `PointValue::Int32` / `Int32` 枚举值；UA DataType 指向自定义 Enumeration 节点，客户端 `write_typed_value` 可用整数或变体标签解析。
 - DTSP 枚举码必须与配置的 `EnumVariantConfig.value` 一致；DTSP 侧若使用不同整数映射，必须在映射表逐项列明，不做按 `ordinal` 的默认假设。
 - DTSP 返回未在 `[[enums]]` 中定义的枚举码：**不得**当作普通整数发布为 Good；该点位发布 `Bad`（沿用最近有效值/无有效值用初始值规则），日志记录未知码。恢复后回到 `Good`。
-- 枚举点位不支持 `simulation` 与 `limits`（现有校验约束）；写回队列中的枚举值以 `PointValue::Int32` 传给 `apply_write`；Structure 枚举字段同样是 `StructureFieldValue::Int32`。
+- 枚举点位不支持 `simulation`、`engineering_range`、`write_limits`（旧 `limits` 同，现有校验约束）；写回队列中的枚举值以 `PointValue::Int32` 传给 `apply_write`；Structure 枚举字段同样是 `StructureFieldValue::Int32`。
 
 ### 4.5 数组映射
 
@@ -172,7 +173,7 @@ id = "line1.reactor.temperature"   # 必填；在该配置内唯一
    - 字段顺序与 `struct_types.fields` 定义一致；适配器按**字段名精确匹配**生成 `StructureField`，不接受缺字段、多字段、重名字段或类型不符；任一字段不合法则整条样本失败，不做部分更新；
    - 字段只支持 Boolean / Int32 / Int64 / Double / String / Enum（枚举按 `StructureFieldValue::Int32` 编码）；不支持嵌套 Structure、数组、Optional/Union；
    - 现有约束：Structure 点位不记历史（`history` 行为沿用当前实现边界）；写入时 `WriteBackQueue` 传完整 `PointValue::Structure`，适配器整值调用 `apply_write(dtsp_id, structure)`；客户端字段级写入已由 OPC UA 层读-改-写合并成整值，不产生逐字段回写命令；
-   - `limits` 当前不适用于 Structure（配置校验限制）；DTSP 写回调仍须自行校验业务范围，拒绝时按第 7 节处理。
+   - `engineering_range` / `write_limits` 当前不适用于 Structure（配置校验限制）；DTSP 写回调仍须自行校验业务范围，拒绝时按第 7 节处理。
 
 ### 4.7 映射失败时的值/质量行为
 
@@ -228,7 +229,7 @@ T3.1 发现的接口差距已由 T3.2 在 `crates/comm-core/src/source.rs` 补�
 | --- | --- | --- | --- | --- |
 | `telemetry`（遥测） | 仿真核心持续计算并提供值，是唯一权威 | `read_only` | 否（`BadNotWritable`） | 无写回调；仅 DTSP 上行发布 |
 | `status`（状态/反馈） | 仿真核心维护状态并提供反馈 | `read_only` | 否 | 无写回调；命令结果用状态点位回传 |
-| `setpoint`（设定值） | 维护实际生效的设定值并发布权威当前值 | `read_write`（仅在 DTSP 提供写回调时） | 是，受角色 + limits + 类型校验 | Client Write → `PointStore::write_external` → `WriteBackQueue` → `apply_write` → DTSP 应用 → 下一次上行样本覆盖为权威值 |
+| `setpoint`（设定值） | 维护实际生效的设定值并发布权威当前值 | `read_write`（仅在 DTSP 提供写回调时） | 是，受角色 + AccessLevel + write_limits + 类型校验 | Client Write → `PointStore::write_external` → `WriteBackQueue` → `apply_write` → DTSP 应用 → 下一次上行样本覆盖为权威值 |
 | `command`（指令） | 执行短动作；长任务只受理并以后续状态点位反馈 | `read_write`（目标点位存在 DTSP 命令/写入口时） | 是；优先经 `[[methods]]` 短动作 | 同 setpoint 写回路径；Methods 只同步返回 `PointStore` 写入结果，不等待 DTSP 长计算；执行结果靠状态点位/质量变化回传 |
 
 边界结论：
@@ -236,7 +237,7 @@ T3.1 发现的接口差距已由 T3.2 在 `crates/comm-core/src/source.rs` 补�
 - **不写回的值**：`ReactorTemperature`、`Pressure`、`FlowRate`、`PumpRunning`、`BatchCount`、`TotalRuntime`、`TemperatureTrend`、`Motor.Current`、`Motor.Running`、`ValveDiagnostics` 等由 DTSP 仿真核心提供的遥测/状态值为只读；任何 `read_only` 点位即使被 Client 发起 Write，也在 UA/`PointStore` 层返回 `BadNotWritable`，不进入写回队列。
 - **允许写回的值**：`ValveOpening`、`RecipeName`、`RunMode`、`BatchSetpoints`、`Motor.Speed` 等明确声明 `read_write` 且 DTSP 提供写回调的设定值；UA 写入只是“请求”，DTSP 接受并应用后的值才是权威，下一轮 DTSP 样本会覆盖 `PointStore` 中的暂存请求值。
 - 如果某点位在 DTSP 侧不可写，映射必须在配置/适配器初始化时将其声明为 `read_only` 或拒绝映射；不得仅凭 `points.toml` 写了 `read_write` 就假定 DTSP 能应用写入。
-- `limits` 只对 Double / Int32 / Int64 标量生效（整数值限制见校验规则），由 `PointStore::write_external` 在入队前拒绝越界；数组/字符串/枚举/结构体由类型与枚举码校验及 DTSP 回调业务校验负责，v1 不新增范围字段。
+- `write_limits` 只对 Double / Int32 / Int64 标量生效（整数值限制见校验规则），由 `PointStore::write_external` 在入队前拒绝越界，适配器写回前再用 `MappedPoint::validate_write` 复核（越界/类型不符丢弃并计 `write_dropped`，不调用 `apply_write`）；`engineering_range` 仅作为工程量程元数据（`EURange`），不限制写入；数组/字符串/布尔/枚举/结构体不参与数值范围校验，由类型与枚举码校验及 DTSP 回调业务校验负责，v1 不新增数组/结构范围字段。
 
 ## 7. 写入回调 / 命令下发契约
 
@@ -245,7 +246,7 @@ T3.1 发现的接口差距已由 T3.2 在 `crates/comm-core/src/source.rs` 补�
 - T3.2 v1 复用 `comm_core::WriteBackQueue`：`PointWriteRequest { point_id, value }`，有界容量 256，队满丢最旧（`push` 返回丢弃数）。不自建持久化命令队列、不改变 `WriteBackQueue` 公共结构除非 T3.2 单独评审（见 7.3 generation 说明）。
 - 触发源只有两个，且汇合到同一队列：OPC UA Client Write 成功落 `PointStore` 后入队；`[[methods]]` 短动作成功写目标点位后入队（现有 `methods.rs` 已复用该路径）。不新增第二条命令协议。
 - 适配器在**自己的循环/工作线程**中 drain 队列，不在 DTSP 采集回调线程或 open62541 服务回调线程里做阻塞调用；`apply_write(dtsp_id, value)` 应是短调用或“受理后返回”，长计算由 DTSP 异步执行并通过状态点位回传。
-- 队列条目没有点位类型/DTSP ID 信息，适配器必须用**当前 generation 的映射表**校验 `point_id`：不存在映射、点位已删除、`read_only`、类型不匹配的请求丢弃并记录日志；不能把未知点位发送给 DTSP。
+- 队列条目没有点位类型/DTSP ID 信息，适配器必须用**当前 generation 的映射表**校验 `point_id`：不存在映射、点位已删除、`read_only`（`access.can_write() == false`）、类型不匹配或超出 `write_limits` 的请求丢弃并记录日志；不能把未知点位发送给 DTSP。
 - 写回是“至多一次”尽力投递：队列满丢最旧；进程退出/重启后不持久化重放；v1 不对失败写入自动无限重试（避免重复执行非幂等命令）。需要最终一致确认的上位机应读取点位当前值/状态点位，而不是把 UA Write 响应当成设备执行成功。
 
 ### 7.2 成功、拒绝与回执

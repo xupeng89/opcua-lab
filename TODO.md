@@ -181,3 +181,41 @@
 - [ ] **T8.2 完善升级与回滚指引**
     - 记录 `open62541-sys` 升级回归清单（重点回归 `auth`、`write_queue`、`reconnect` 与 `browse_acl` 内部布局依赖）。
     - 补充配置变更校验与异常回滚操作说明。
+
+---
+
+## 9. P1 — Point 点位领域模型完善与跨模块实施（T9）
+
+> 涉及：`crates/comm-points/`、`crates/comm-core/`、`crates/comm-opcua/`、`crates/comm-dtsp-source/`、`crates/comm-mqtt/`、`crates/comm-modbus/`、`crates/comm-simulation/`、`crates/comm-tui/`、`config/`、`docs/`。
+> 设计文档：`docs/Point-领域模型设计.md`；配置说明：`docs/点位配置说明.md`；类型矩阵：`docs/类型兼容矩阵.md`；DTSP 契约：`docs/DTSP-点位映射契约.md`。
+
+- [x] **T9.0 代码审计与设计确认**
+    - 审计 `comm-points` / `comm-core` / 各通信适配器 / `comm-tui` / `config` / `docs` / `TODO.md` 的现有实现；确认依赖方向为 `comm-points ← comm-core ← 适配器`，为避免循环依赖将协议无关领域原语落在 `comm-points::domain` 并由 `comm-core` 重导出（已在设计文档记录为合理调整）。
+    - 输出 `docs/Point-领域模型设计.md`，明确 IoType/DataType 职责、AccessLevel/UserAccessLevel、EngineeringUnit、EngineeringRange/WriteLimits 与旧 `limits` 迁移规则。
+- [x] **T9.1 IoType 与 DataType 完善**
+    - 保留 `PointIoType` / `PointDataType` / `PointValue`；新增 `PointIoType::accepts_data_type` 兼容矩阵（AI/AO 允许 Double/Int32/Int64/DoubleArray/Int32Array；DI/DO 允许 Boolean/Int32/Int64/Int32Array/Enum；String/Struct/Structure 与任意 IoType 不兼容），校验统一在 `comm-points/src/validator.rs` 执行并提示允许类型；扩展方式为单点维护矩阵。
+    - 验证：`comm-points` 单测 90 passed（含 AI+Double、AO+Double、DI+Boolean、DO+Boolean、AI+Int32、非法组合、数组/枚举/结构兼容性与结构字段校验）。
+- [x] **T9.2 AccessLevel 权限模型完善**
+    - 新增领域类型 `AccessLevel` / `UserAccessLevel`（`AccessLevel ∩ read_roles/write_roles`）；`PointMetadata.writable` 移除，改用 `access: AccessLevel`；OPC UA 正确映射 `AccessLevel` 与 `UserAccessLevel` 属性（`bits()` 0x01/0x02）；所有已登记点位（含无角色限制点位）统一登记 `NodePolicy`；`authorization.rs` 统一 `read_allowed` / `write_allowed` / History 权限。
+    - `PointStore::write_external` 统一执行 `AccessLevel.can_write()` + 数值标量 `WriteLimits`；MQTT 下行经同一入口；DTSP 写回 `MappedPoint::writable` 来自 `access_level()` 且 `validate_write` 复核范围；Modbus 无独立外部写入入口、Simulation 仅内部 `update()`，无需改动（已记录原因）。
+    - 验证：`apps/opcua-server/tests/auth.rs` 新增角色权限集成测试（AccessLevel/UserAccessLevel bits、已授权用户边界值写入、越界拒绝且值不变、只读点位拒绝、未授权用户拒绝）；`comm-mqtt` 新增只读点位与越界拒绝测试；`comm-dtsp-source` 新增越界写回丢弃测试。
+- [x] **T9.3 EngineeringUnit 完善**
+    - 新增 `EngineeringUnit { display_name, code, namespace_uri }` 与 `ENGINEERING_UNIT_NAMESPACE_URI`；`code > 0` 自动带 UNECE CEFACT 命名空间；保留 `engineering_unit` / `engineering_unit_id` 配置兼容；OPC UA `EUInformation` 映射（`namespaceUri` / `unitId` / `displayName` / `description`），无编码时 `namespaceUri` 为空；明确不做自动单位换算。
+    - 验证：`comm-points` 单位测试（名称/编码/命名空间、无编码空命名空间）与 `comm-opcua` `engineering_range_and_write_limits_are_mapped_separately` 中 `°C/4408652`、`m³/h/4738` EUInformation 断言通过。
+- [x] **T9.4 EngineeringRange 与 WriteLimits 分离**
+    - 新增 `EngineeringRange { low, high }`（仅映射 `AnalogItemType` 的 `EURange`，不参与写入）与 `WriteLimits { min, max }`（仅数值标量外部写入校验，含边界，越界 `OutOfRange` / UA `BadOutOfRange`）；旧 `limits` 等值映射为两者、加载时输出 stderr 弃用警告、禁止与任一字段同层混用、TUI 编辑新字段时就地迁移；`effective_write_limits` 保留 `write_limits > 旧 limits > simulation.min/max` 回退，`effective_engineering_range` 不回退 simulation。
+    - 更新 `config/points.toml`、`config/points-no-security.toml`、`docs/dtsp_points_sample.toml` 为 `[points.engineering_range]` low/high + `[points.write_limits]` min/max；热更新将工程属性/单位编码变化识别为增量元数据更新。
+    - 验证：`check_points` 三个示例配置均通过；`comm-opcua` 集成测试覆盖 EURange 仅来自工程量程、无 EURange 的仅 write_limits 点位、150 允许 / 150.1 与 200 与 -0.1 拒绝、仅量程时 999 允许、Int32 100 允许 / 101 与 -1 拒绝；`hot_update` 新增工程属性和单位编码变更分类测试。
+- [x] **T9.5 跨模块统一接入**
+    - `comm-points`：`domain.rs`、配置字段/访问方法、校验与加载警告、TUI 字段编辑与迁移。
+    - `comm-core`：`PointMetadata` 重构并重导出领域类型、`PointStore::write_external` 新语义；协议无关。
+    - `comm-opcua`：AccessLevel/UserAccessLevel、EUInformation/EURange、热更新、元数据映射与集成测试。
+    - `comm-dtsp-source`：写回 `validate_write` 复核类型与 `WriteLimits`，`writable` 来自 `AccessLevel`。
+    - `comm-mqtt`：下行写回本就走 `PointStore::write_external`，无旁路；测试夹具适配并补权限/写入限制测试。
+    - `comm-modbus`：无独立外部写入入口，仅机械适配 `tests/e2e.rs` 的 `PointMetadata` 字面量。
+    - `comm-simulation`：仅生成 Double 仿真值并经内部 `update()` 写入，非外部写入入口，无需修改。
+    - `comm-tui`：Point page 展示 IoType、DataType、单位与 `Ranges` 分区（Engineering range / Write limits），支持编辑、旧 `limits` 兼容展示与解析测试。
+- [x] **T9.6 测试和回归**
+    - 全量验证（2026-12-22，分支 `reliability-hardening`）：`cargo fmt --all -- --check` 通过；`cargo check --workspace --all-targets` 通过；`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace` **849 passed / 0 failed / 8 ignored**（48 个测试套件，日志 `/tmp/opcua_t9_workspace.log`）。
+    - 覆盖：类型合法/非法组合与数组/枚举/结构兼容；AccessLevel/UserAccessLevel 与角色权限、不同入口权限一致；单位与 EUInformation、EURange 映射；EngineeringRange/WriteLimits 上下限、边界值、越界、量程与写入限制不同；OPC UA Browse/Read/Write/Subscription、MQTT 发布/订阅、Modbus 映射、DTSP 读写、PointStore 更新、仿真更新、配置加载与热更新回归。
+    - 配置示例加载：`config/points.toml`、`config/points-no-security.toml`、`docs/dtsp_points_sample.toml` 经 `cargo run -q -p comm-points --example check_points -- <path>` 全部“点位配置检查通过”。
