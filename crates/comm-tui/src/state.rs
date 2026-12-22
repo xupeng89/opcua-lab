@@ -21,6 +21,26 @@ pub struct ServerSummary {
     pub status: String,
 }
 
+/// Server TUI：内置 LDS 通过 FindServers 返回的一条服务记录摘要。
+/// 只包含通过 RegisterServer 登记的业务 Server，`DiscoveryServer`（LDS 自身）在刷新快照时已过滤。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LdsServiceSummary {
+    pub name: String,
+    pub application_type: String,
+    pub server_uri: String,
+    pub discovery_urls: Vec<String>,
+}
+
+/// Server TUI：内置 LDS 服务列表快照，由宿主后台任务周期刷新。
+#[derive(Clone, Debug, Default)]
+pub struct LdsServicesSnapshot {
+    pub services: Vec<LdsServiceSummary>,
+    /// 最近一次查询失败原因；查询成功后清空。
+    pub error: Option<String>,
+    /// 是否至少成功查询过一次。
+    pub loaded: bool,
+}
+
 #[derive(Clone)]
 pub struct Entry {
     pub name: String,
@@ -335,6 +355,11 @@ pub struct App {
     pub server_config: Vec<(String, String)>,
     /// 同进程其他 Server 实例的状态汇总，由后台监控任务更新。
     pub peer_servers: Arc<Mutex<Vec<ServerSummary>>>,
+    /// Server TUI：配置文件启用内置 LDS 时的查询端点（`opc.tcp://127.0.0.1:<port>`）；
+    /// 未启用时为 None，F1 首页不显示 LDS 服务面板，也不启动轮询。
+    pub lds_server_endpoint: Option<String>,
+    /// Server TUI：内置 LDS 当前登记的服务快照，由宿主后台任务周期刷新。
+    pub lds_services: Arc<Mutex<LdsServicesSnapshot>>,
     /// Server TUI：服务端内部指标，外部 Server 或未暴露诊断节点时为 None。
     pub server_metrics: Option<ServerMetrics>,
     /// 订阅运行期统计；未建立订阅时为 None。
@@ -460,6 +485,8 @@ impl App {
             server_page: ServerPage::Overview,
             server_config: Vec::new(),
             peer_servers: Arc::new(Mutex::new(Vec::new())),
+            lds_server_endpoint: None,
+            lds_services: Arc::new(Mutex::new(LdsServicesSnapshot::default())),
             server_metrics: None,
             subscription: None,
             freshness: FreshnessPolicy::DEFAULT,

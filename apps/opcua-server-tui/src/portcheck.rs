@@ -60,16 +60,30 @@ fn listening_pids(port: u16) -> Vec<String> {
         .collect()
 }
 
-/// 检查所有启用的 Server 连接端口；被占用时直接返回可执行的错误说明。
+/// 检查所有启用的 Server 连接端口（含内置 LDS 端口）；被占用时直接返回可执行的错误说明。
 pub fn ensure_ports_free(config: &AppConfig) -> Result<()> {
-    let mut conflicts = Vec::new();
+    let mut conflicts: Vec<(String, u16, Vec<String>, &'static str)> = Vec::new();
 
     for (id, opcua) in config.enabled_opcua_connections(OpcuaRole::Server) {
         let Some((host, port)) = parse_endpoint_port(&opcua.endpoint) else {
             bail!("{id}: endpoint 里没有可解析的端口（{}）", opcua.endpoint);
         };
         if let Some(pids) = is_port_in_use(&host, port)? {
-            conflicts.push((id.to_owned(), port, pids));
+            conflicts.push((format!("连接 {id}"), port, pids, ""));
+        }
+        // 内置 LDS 监听所有网卡且带 SO_REUSEPORT：不提前拦，第二个实例会静默抢连接。
+        if let Some(lds) = &opcua.lds_server
+            && lds.enabled
+        {
+            let lds_port = lds.port();
+            if let Some(pids) = is_port_in_use("0.0.0.0", lds_port)? {
+                conflicts.push((
+                    format!("内置 LDS · 连接 {id}"),
+                    lds_port,
+                    pids,
+                    "\n    同一主机只允许开启一个内置 LDS，请先停掉占用该端口的进程",
+                ));
+            }
         }
     }
 
@@ -78,14 +92,14 @@ pub fn ensure_ports_free(config: &AppConfig) -> Result<()> {
     }
 
     let mut message = String::from("OPC UA Server 端口已被占用，子进程无法启动：\n");
-    for (id, port, pids) in conflicts {
+    for (label, port, pids, hint) in conflicts {
         if pids.is_empty() {
-            message.push_str(&format!("  端口 {port}（连接 {id}）被其他进程占用\n"));
+            message.push_str(&format!("  端口 {port}（{label}）被其他进程占用\n"));
             message.push_str(&format!("    查占用: lsof -nP -iTCP:{port} -sTCP:LISTEN\n"));
             message.push_str("    清旧实例: pkill -f target/debug/opcua-server\n");
         } else {
             message.push_str(&format!(
-                "  端口 {port}（连接 {id}）被 PID {} 占用\n",
+                "  端口 {port}（{label}）被 PID {} 占用\n",
                 pids.join("、")
             ));
             message.push_str(&format!(
@@ -93,6 +107,7 @@ pub fn ensure_ports_free(config: &AppConfig) -> Result<()> {
                 pids.join(" ")
             ));
         }
+        message.push_str(hint);
     }
     bail!("{message}");
 }
@@ -181,5 +196,35 @@ mod tests {
         // 连接未启用：子进程不会绑这个端口，检查应通过。
         assert!(ensure_ports_free(&config).is_ok());
         drop(listener);
+    }
+
+    #[test]
+    fn occupied_builtin_lds_port_is_reported() {
+        let endpoint_listener = TcpListener::bind("127.0.0.1:0").expect("占位 endpoint");
+        let endpoint_port = endpoint_listener.local_addr().unwrap().port();
+        drop(endpoint_listener);
+
+        let lds_listener = TcpListener::bind("0.0.0.0:0").expect("占位 LDS");
+        let lds_port = lds_listener.local_addr().unwrap().port();
+
+        let mut config = app(&format!("opc.tcp://127.0.0.1:{endpoint_port}"), true);
+        if let ConnectionConfig::Opcua { opcua, .. } = &mut config.connections[0] {
+            opcua.lds_server = Some(comm_config::LdsServerConfig {
+                enabled: true,
+                port: Some(lds_port),
+                application_uri: None,
+                cleanup_timeout_secs: None,
+            });
+        }
+
+        let error = ensure_ports_free(&config).expect_err("内置 LDS 端口被占用应报错");
+        let message = format!("{error:#}");
+        assert!(message.contains("内置 LDS"), "{message}");
+        assert!(message.contains(&lds_port.to_string()), "{message}");
+        assert!(
+            message.contains("只允许开启一个内置 LDS"),
+            "应提示 LDS 不能重复开启: {message}"
+        );
+        drop(lds_listener);
     }
 }

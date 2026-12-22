@@ -133,8 +133,9 @@ Server TUI 分两个主页面，`F1` / `F2` 切换（默认停在 F1 首页）�
 只放连接信息与日志，不放节点树：
 
 - 顶部 `Server · Overview [F1]`：实例/端点、连接状态、会话数、点位数、质量统计始终可见；Uptime/Sim updates/Writes/Rejects 与进程 CPU/RSS 仅在高度足够（≥30 行）的宽屏显示。
-- `Configuration (read-only)`：启动快照摘要——profile、监控连接 ID、server 配置文件路径、`points.toml` 路径、数据源（simulation/static）、安全策略/模式、用户认证、证书路径。运行期不可编辑，改配置走文件 + 热重载/重启；小屏（<30 行）裁剪到 4 行，完整内容仍在配置文件里。证书到期日等动态信息在 `S` 安全页查看。
-- `Server instances`：首行是 `--server` 选中的主实例，下面每行汇总本进程拉起的其他启用 Server，由独立后台监控连接更新；`Cli` 扣除了监控连接自身。
+- `Configuration (read-only)`：启动快照摘要——profile、监控连接 ID、server 配置文件路径、`points.toml` 路径、数据源（simulation/static）、安全策略/模式、用户认证、证书路径；配置文件启用内置 LDS（`lds_server.enabled = true`）时追加一行 `LDS`（built-in、查询端点与 TTL）。运行期不可编辑，改配置走文件 + 热重载/重启；小屏（<30 行）裁剪到 4 行，完整内容仍在配置文件里。证书到期日等动态信息在 `S` 安全页查看。
+- `Server instances`：仅当本进程还拉起了其他启用的 Server 时出现；首行是 `--server` 选中的主实例，下面每行汇总其他启用 Server，由独立后台监控连接更新；`Cli` 扣除了监控连接自身。单实例时顶部摘要已展示实例名、状态和 Sessions，实例面板隐藏，把高度留给日志。
+- `LDS services`（仅配置文件启用内置 LDS 时出现，即 `[connections.opcua.lds_server] enabled = true`；未启用时不占空间、不启动轮询）：与 `Configuration (read-only)` 并排放在其右侧，固定 42 列（compact 同样），标题固定为 `LDS services · opc.tcp://127.0.0.1:<port>`，正文第一行显示当前登记的服务数量（如 `2 service(s)`），下方用细灰字列出服务名（超出行数截断，数量仍为完整总数）。刷新快照时过滤 `application_type == "DiscoveryServer"` 的 LDS 自身记录，只展示登记的业务 Server。宿主只启动一个后台任务每 2 秒查询 `FindServers` 刷新，不随重连或切页重复开启；查询失败显示红色原因。
 - `Server log` 占满剩余高度（首页主体）：默认展示子进程日志与 `[server]` 前缀行，**恒聚焦**——`↑↓` / `jk` / `PgUp/PgDn` / `Home/End` 直接滚动历史，`Tab` 切到 `UA events`，`x` 清空当前页签，滚回最新后恢复自动跟随。首页 `e` / `Esc` 不退出焦点（切页用 F1/F2）。日志默认保留最近 20 条（`config/active.toml` 的 `[tui].log_lines` 可调，最小 1）。
 - Controls 单行：`F1/F2 switch · ↑↓/jk scroll · Tab log/events · x clear · S security · q quit`。
 
@@ -228,7 +229,7 @@ ASYNCUA_PYTHON=/tmp/opcua-lab-asyncua/bin/python \
 
 Server TUI 两页顶部都是连接/运行摘要（F1 标题 `Server · Overview [F1]`，F2 标题 `Server · Points [F2]`）：第一行显示实例 ID 与 endpoint，第二行是连接状态、`Sessions`、`Points` 与当前 Browse 方式，第三行是 Good/Uncertain/Bad/Stale 与最近更新时间。宽屏再追加 Uptime、Sim updates、Writes、Rejects 以及进程 CPU/RSS；终端高度不足 30 行时进入 compact，只保留前三行。`Sessions` 已扣除本 TUI 自身的监控连接，表示**其他客户端数量**；连接状态绿色表示存在外部客户端，仅有自身监控连接时为黄色。
 
-`Server instances` 在 F1 首页：第一行是 `--server` 选中的实例，下面每行汇总其他启用的 Server，由独立的后台监控连接更新状态；`Cli` 同样扣除了该监控连接自身。F2 次页右列整列是 `Point details`（实例表已移到首页），显示当前选中节点的类型、质量、时间戳和元数据；按 `i` 打开全屏 Point page，详情见后文「重要边界」与快捷键表的点位页一行。
+`Server instances` 在 F1 首页：仅多实例时出现，第一行是 `--server` 选中的实例，下面每行汇总其他启用的 Server，由独立的后台监控连接更新状态；`Cli` 同样扣除了该监控连接自身。单实例时与顶部摘要重复，不显示该面板。F2 次页右列整列是 `Point details`（实例表已移到首页或隐藏），显示当前选中节点的类型、质量、时间戳和元数据；按 `i` 打开全屏 Point page，详情见后文「重要边界」与快捷键表的点位页一行。
 
 `Server log` 接入子进程 stdout/stderr（前缀 `[server]`）并过滤周期性的 `[Source:*] ... revision=` 数据源更新行（频率由点位 `interval_ms` 决定），写入、错误和安全相关日志保留。日志缓冲默认保留最近 20 条（`config/active.toml` 的 `[tui].log_lines`，默认 20；超出丢弃最旧一条，0 按 1 处理）。F1 首页日志占满主体、恒聚焦：长日志按面板显示宽度预折行（中文按 2 列宽），从最新一条向上填满面板，最新日志不会被挤出可视区，`↑↓`/`PgUp/PgDn`/`Home/End` 按日志条目滚动历史，滚到最新后恢复自动跟随，`x` 清空当前页签，`Tab` 在 `Server log` 与 `UA events` 之间切换，`e`/`Esc` 不退出焦点。F2 次页不画日志面板，只在 Controls 上方显示一行 `Last: <最近一条日志>`；有未读/丢弃 UA 事件时该行变黄并尾注 `Events: N unread · M dropped (F1)`，完整日志按 `F1` 回首页看。会话列表尚未接入事件区。
 

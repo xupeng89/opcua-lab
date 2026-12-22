@@ -16,7 +16,10 @@ use comm_opcua::{
 use comm_tui::{
     input::spawn_keyboard,
     runtime::{SessionUi, is_noisy_server_log, run},
-    state::{App, BrowseMode, BrowseRoot, ServerPage, ServerSummary, parse_browse_root},
+    state::{
+        App, BrowseMode, BrowseRoot, LdsServiceSummary, ServerPage, ServerSummary,
+        parse_browse_root,
+    },
     terminal::TerminalGuard,
     view,
 };
@@ -466,7 +469,18 @@ fn main() -> Result<()> {
         .as_ref()
         .and_then(|sec| sec.certificate.clone())
         .unwrap_or_else(|| "(auto-created)".to_owned());
-    app.server_config = vec![
+    // 内置 LDS 与 opcua-server 启动逻辑同源：任一启用的 Server 连接打开 lds_server 即展示。
+    let builtin_lds = config
+        .enabled_opcua_connections(OpcuaRole::Server)
+        .filter_map(|(_, opcua)| opcua.lds_server.as_ref())
+        .find(|lds| lds.enabled)
+        .map(|lds| {
+            (
+                format!("opc.tcp://127.0.0.1:{}", lds.port()),
+                lds.cleanup_timeout_secs(),
+            )
+        });
+    let mut server_config = vec![
         (
             "Profile".into(),
             profile.clone().unwrap_or_else(|| "default".into()),
@@ -479,6 +493,16 @@ fn main() -> Result<()> {
         ("User auth".into(), user_label),
         ("Certificate".into(), cert_label),
     ];
+    if let Some((lds_endpoint, ttl)) = &builtin_lds {
+        server_config.push((
+            "LDS".into(),
+            format!("built-in · {lds_endpoint} · TTL {ttl}s"),
+        ));
+    }
+    app.server_config = server_config;
+    if let Some((lds_endpoint, _)) = &builtin_lds {
+        app.lds_server_endpoint = Some(lds_endpoint.clone());
+    }
     // 默认停在 F1 Overview 首页：连接摘要 + 只读配置 + 实例 + 大幅日志；F2 进入点位浏览。
     app.set_server_page(ServerPage::Overview);
     if let Some(root) = browse_root {
@@ -512,6 +536,11 @@ fn main() -> Result<()> {
         app.log(format!(
             "Also monitoring {} peer Server connection(s)",
             peer_connections.len()
+        ));
+    }
+    if let Some((lds_endpoint, ttl)) = &builtin_lds {
+        app.log(format!(
+            "Built-in LDS enabled: {lds_endpoint} (TTL {ttl}s); services shown on F1"
         ));
     }
 
@@ -571,6 +600,46 @@ fn main() -> Result<()> {
                 apply_peer_event(&peer_servers, event);
             }
         });
+
+        // 内置 LDS 服务列表：单一后台任务周期查询，不随重连/切页重复开启。
+        if let Some(lds_endpoint) = app.lds_server_endpoint.clone() {
+            let services = app.lds_services.clone();
+            tokio::task::spawn_local(async move {
+                // 给子进程一点启动时间，避免首帧就报一次连接失败。
+                tokio::time::sleep(Duration::from_millis(800)).await;
+                loop {
+                    let url = lds_endpoint.clone();
+                    let result = tokio::task::spawn_blocking(move || {
+                        comm_opcua::lds::find_servers(&url, Duration::from_millis(1500))
+                    })
+                    .await;
+                    if let Ok(mut snapshot) = services.lock() {
+                        match result {
+                            Ok(Ok(servers)) => {
+                                snapshot.services = servers
+                                    .into_iter()
+                                    // FindServers 会带上 LDS 自身（DiscoveryServer），F1 只展示登记的业务服务。
+                                    .filter(|server| server.application_type != "DiscoveryServer")
+                                    .map(|server| LdsServiceSummary {
+                                        name: server.display_name().to_owned(),
+                                        application_type: server.application_type,
+                                        server_uri: server.server_uri,
+                                        discovery_urls: server.discovery_urls,
+                                    })
+                                    .collect();
+                                snapshot.error = None;
+                                snapshot.loaded = true;
+                            }
+                            Ok(Err(error)) => snapshot.error = Some(format!("{error:#}")),
+                            Err(error) => {
+                                snapshot.error = Some(format!("LDS query task failed: {error}"));
+                            }
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+            });
+        }
 
         let mut ui = SecurityUi {
             terminal: &mut terminal,

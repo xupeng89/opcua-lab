@@ -121,6 +121,8 @@ pub fn validate_config(config: &AppConfig) -> Result<()> {
 
     let mut ids = HashSet::new();
     let mut server_endpoints = HashSet::new();
+    // 一个进程只允许一个内置 LDS；记录已启用的连接 ID，便于在第二个连接处明确报错。
+    let mut lds_owner: Option<&str> = None;
 
     for connection in &config.connections {
         let id = connection.id();
@@ -228,6 +230,12 @@ pub fn validate_config(config: &AppConfig) -> Result<()> {
                     if *role != OpcuaRole::Server {
                         bail!("{id}: lds_server 只用于 Server 角色");
                     }
+                    if let Some(first) = lds_owner {
+                        bail!(
+                            "{id}: 只支持一个内置 LDS（连接 {first} 已启用 lds_server，不能重复开启）"
+                        );
+                    }
+                    lds_owner = Some(id);
                     if lds.port == Some(0) {
                         bail!("{id}: lds_server.port 不能为 0");
                     }
@@ -721,6 +729,56 @@ security_mode = "None"
         ))
         .expect_err("LDS 端口不能与 endpoint 相同");
         assert!(error.to_string().contains("不能与 endpoint 端口相同"));
+    }
+
+    #[test]
+    fn only_one_enabled_builtin_lds_is_allowed() {
+        let config: AppConfig = toml::from_str(
+            r#"[application]
+name = "test"
+config_version = 1
+
+[[connections]]
+id = "srv-a"
+protocol = "opcua"
+role = "server"
+enabled = true
+
+[connections.opcua]
+endpoint = "opc.tcp://127.0.0.1:4842"
+application_uri = "urn:test:a"
+namespace_uri = "urn:test:ns"
+security_policy = "None"
+security_mode = "None"
+
+[connections.opcua.lds_server]
+enabled = true
+port = 4841
+
+[[connections]]
+id = "srv-b"
+protocol = "opcua"
+role = "server"
+enabled = true
+
+[connections.opcua]
+endpoint = "opc.tcp://127.0.0.1:4843"
+application_uri = "urn:test:b"
+namespace_uri = "urn:test:ns"
+security_policy = "None"
+security_mode = "None"
+
+[connections.opcua.lds_server]
+enabled = true
+port = 4844
+"#,
+        )
+        .expect("测试 TOML 解析失败");
+        let error = validate_config(&config).expect_err("多个连接开启内置 LDS 应报错");
+        let message = error.to_string();
+        assert!(message.contains("只支持一个内置 LDS"), "{message}");
+        assert!(message.contains("srv-a"), "{message}");
+        assert!(message.contains("不能重复开启"), "{message}");
     }
 
     #[test]

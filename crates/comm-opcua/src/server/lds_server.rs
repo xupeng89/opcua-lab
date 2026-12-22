@@ -20,7 +20,8 @@ use comm_config::LdsServerConfig;
 use open62541_sys::{self as sys, UA_NS0ID_FINDSERVERSREQUEST_ENCODING_DEFAULTBINARY};
 use std::{
     ffi::{CString, c_void},
-    net::SocketAddr,
+    io::ErrorKind,
+    net::{SocketAddr, TcpListener},
     ptr,
     sync::{
         Arc, Once,
@@ -35,6 +36,41 @@ use super::service_hook::{ServiceCallback, replace_service_callback};
 static PATCH_FIND_SERVERS: Once = Once::new();
 static ORIGINAL_FIND_SERVERS: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 static LDS_SERVER: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+/// 进程内单例标记：同一进程里同时只允许一个运行中的内置 LDS。
+static LDS_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// 进程内单例占用；Drop 时释放，允许停止后再次启动。
+struct LdsActiveGuard;
+
+impl LdsActiveGuard {
+    fn acquire() -> Result<Self> {
+        LDS_ACTIVE
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| Self)
+            .map_err(|_| anyhow::anyhow!("内置 LDS 已在运行，不能重复开启"))
+    }
+}
+
+impl Drop for LdsActiveGuard {
+    fn drop(&mut self) {
+        LDS_ACTIVE.store(false, Ordering::Release);
+    }
+}
+
+/// open62541 的监听 socket 带 `SO_REUSEPORT`：同一端口再起一台 UA_Server 不会报错，
+/// 而是两台实例抢连接。启动前用普通 bind 探一次端口，确保同一主机只有一个内置 LDS。
+fn ensure_port_free(port: u16) -> Result<()> {
+    match TcpListener::bind(("0.0.0.0", port)) {
+        Ok(listener) => {
+            drop(listener);
+            Ok(())
+        }
+        Err(error) if error.kind() == ErrorKind::AddrInUse => {
+            bail!("内置 LDS 端口 {port} 已被占用，同一主机不能重复开启 LDS")
+        }
+        Err(error) => Err(error).with_context(|| format!("检查内置 LDS 端口 {port} 失败")),
+    }
+}
 
 /// 替换全局 FindServers 回调；只有内置 LDS 请求会去掉 `endpointUrl`。
 fn patch_find_servers() {
@@ -132,13 +168,20 @@ pub struct LdsServer {
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
     endpoint: String,
+    /// 进程内单例占用；必须放在最后，等 worker join 完、端口释放后才释放标记。
+    _active: LdsActiveGuard,
 }
 
 impl LdsServer {
     /// 按配置启动 LDS；端口被占用/启动失败会直接返回错误。
+    ///
+    /// 同一进程只允许一个运行中的内置 LDS（重复调用返回错误）；
+    /// 启动前还会探测端口，避免跨进程用 `SO_REUSEPORT` 静默叠起第二台 LDS。
     pub fn start(config: &LdsServerConfig) -> Result<Self> {
         anyhow::ensure!(config.enabled, "LDS 未启用（lds_server.enabled = false）");
+        let active = LdsActiveGuard::acquire()?;
         let port = config.port();
+        ensure_port_free(port)?;
         let application_uri =
             CString::new(config.application_uri()).context("LDS application_uri 不能包含 NUL")?;
         let stop = Arc::new(AtomicBool::new(false));
@@ -146,25 +189,32 @@ impl LdsServer {
 
         // 创建与 startup 在调用线程完成，确保端口就绪后才返回。
         let server = unsafe {
-            let server = sys::UA_Server_new();
-            anyhow::ensure!(!server.is_null(), "UA_Server_new 返回空指针");
-
-            let config_ptr = sys::UA_Server_getConfig(server);
-            anyhow::ensure!(!config_ptr.is_null(), "UA_Server_getConfig 返回空指针");
-            let status = sys::UA_ServerConfig_setMinimal(config_ptr, port, ptr::null());
+            // 先自行建 config 并写入静默 logger：UA_Server_new() 会内置 C stdout 日志器，
+            // TUI 每 2 秒轮询一次 FindServers 会把这部分日志刷进 Server log 面板。
+            // `UA_Server_newWithConfig` 会浅拷贝并接管 config 的全部堆资源。
+            let mut server_config = sys::UA_ServerConfig {
+                logging: crate::lds::noop_logger(),
+                ..Default::default()
+            };
+            let status = sys::UA_ServerConfig_setMinimal(&mut server_config, port, ptr::null());
             if status != sys::UA_STATUSCODE_GOOD {
-                sys::UA_Server_delete(server);
+                sys::UA_ServerConfig_clear(&mut server_config);
                 bail!("初始化 LDS 配置失败（端口 {port}）: {status:#x}");
             }
 
-            let description = &mut (*config_ptr).applicationDescription;
+            let description = &mut server_config.applicationDescription;
             description.applicationType =
                 sys::UA_ApplicationType::UA_APPLICATIONTYPE_DISCOVERYSERVER;
             sys::UA_String_clear(&mut description.applicationUri);
             description.applicationUri = sys::UA_String_fromChars(application_uri.as_ptr());
 
             // 过期清理交给 open62541 的 DiscoveryManager：注册记录超过 TTL 未刷新就删除。
-            (*config_ptr).discoveryCleanupTimeout = config.cleanup_timeout_secs();
+            server_config.discoveryCleanupTimeout = config.cleanup_timeout_secs();
+
+            let server = sys::UA_Server_newWithConfig(&mut server_config);
+            if server.is_null() {
+                bail!("UA_Server_newWithConfig 返回空指针");
+            }
 
             patch_find_servers();
             LDS_SERVER.store(server.cast(), Ordering::Release);
@@ -203,6 +253,7 @@ impl LdsServer {
             stop,
             worker: Some(worker),
             endpoint: format!("opc.tcp://127.0.0.1:{port}"),
+            _active: active,
         })
     }
 
@@ -226,7 +277,17 @@ impl Drop for LdsServer {
 mod tests {
     use super::LdsServer;
     use comm_config::LdsServerConfig;
-    use std::{net::TcpListener, time::Duration};
+    use std::{
+        net::TcpListener,
+        sync::{Mutex, MutexGuard},
+        time::Duration,
+    };
+
+    /// 内置 LDS 有进程级单例标记，模块内用例必须串行，避免并发互相占用。
+    fn test_lock() -> MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 
     fn free_port() -> u16 {
         TcpListener::bind("127.0.0.1:0")
@@ -238,6 +299,7 @@ mod tests {
 
     #[test]
     fn starts_and_stops_on_a_free_port() {
+        let _guard = test_lock();
         let port = free_port();
         let config = LdsServerConfig {
             enabled: true,
@@ -251,5 +313,53 @@ mod tests {
         // 端口应释放，可以再次绑定。
         std::thread::sleep(Duration::from_millis(100));
         TcpListener::bind(("127.0.0.1", port)).expect("LDS 停止后端口未释放");
+    }
+
+    #[test]
+    fn second_start_is_rejected_until_first_is_dropped() {
+        let _guard = test_lock();
+        let first_port = free_port();
+        let second_port = free_port();
+        let config = |port| LdsServerConfig {
+            enabled: true,
+            port: Some(port),
+            application_uri: Some("urn:test:lds".into()),
+            cleanup_timeout_secs: Some(60),
+        };
+        let first = LdsServer::start(&config(first_port)).expect("首次启动 LDS 失败");
+        let error = match LdsServer::start(&config(second_port)) {
+            Ok(_) => panic!("重复启动应被拒绝"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("不能重复开启"),
+            "错误信息应明确提示重复开启: {error:#}"
+        );
+        drop(first);
+        // 停止后允许重新开启（同一端口）。
+        LdsServer::start(&config(first_port)).expect("停止后应允许重新启动 LDS");
+    }
+
+    #[test]
+    fn occupied_port_is_rejected_before_binding() {
+        let _guard = test_lock();
+        let listener = TcpListener::bind(("0.0.0.0", 0)).expect("占位监听失败");
+        let port = listener.local_addr().expect("读取端口失败").port();
+        let config = LdsServerConfig {
+            enabled: true,
+            port: Some(port),
+            application_uri: Some("urn:test:lds".into()),
+            cleanup_timeout_secs: Some(60),
+        };
+        let error = match LdsServer::start(&config) {
+            Ok(_) => panic!("端口被占用时应拒绝启动"),
+            Err(error) => error,
+        };
+        let message = format!("{error:#}");
+        assert!(message.contains("已被占用"), "{message}");
+        assert!(message.contains("不能重复开启"), "{message}");
+        drop(listener);
+        // 失败启动不能遗留单例标记：端口释放后仍可正常开启。
+        LdsServer::start(&config).expect("端口释放后应能启动");
     }
 }

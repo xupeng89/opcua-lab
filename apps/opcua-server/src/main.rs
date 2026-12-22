@@ -1112,7 +1112,7 @@ fn main() -> Result<()> {
             .filter(|lds| lds.enabled);
         let first = configs.next();
         if configs.next().is_some() {
-            bail!("只支持一个内置 LDS：多个连接都配了 lds_server，请只保留一个");
+            bail!("只支持一个内置 LDS（不能重复开启）：多个连接都配了 lds_server，请只保留一个");
         }
         first
     };

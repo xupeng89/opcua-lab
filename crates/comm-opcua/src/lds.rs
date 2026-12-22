@@ -117,20 +117,45 @@ impl LdsReport {
 // ---------------------------------------------------------------------------
 
 /// 独立阻塞客户端：RAII 管理 `UA_Client`，默认 None/None 匿名配置。
+/// 静默 logger：open62541 的 `UA_ClientConfig_setDefault` 在 logging 为空时会装一个
+/// 直接向 stdout 打印的 C 日志器；TUI 后台轮询 LDS 时这些日志会打到终端破坏界面。
+/// 预先塞入 `log = None` 的静态 logger，让 open62541 跳过所有日志（无堆分配、无泄漏）。
+pub(crate) struct NoopLogger(sys::UA_Logger);
+
+// SAFETY: 结构只含空函数指针与空上下文；open62541 在 `log` 为空时直接跳过，不会写入。
+unsafe impl Sync for NoopLogger {}
+
+static NOOP_LOGGER: NoopLogger = NoopLogger(sys::UA_Logger {
+    log: None,
+    context: ptr::null_mut(),
+    clear: None,
+});
+
+/// 返回静默 logger 指针，供原生 `UA_ServerConfig` / `UA_ClientConfig` 在
+/// `setMinimal` / `setDefault` 之前写入 `logging`，避免 C 默认日志器向 stdout 刷屏。
+pub(crate) fn noop_logger() -> *mut sys::UA_Logger {
+    &NOOP_LOGGER.0 as *const sys::UA_Logger as *mut sys::UA_Logger
+}
+
 struct RawClient(*mut sys::UA_Client);
 
 impl RawClient {
     fn new(timeout: Duration) -> Result<Self> {
         unsafe {
-            let client = sys::UA_Client_new();
-            ensure!(!client.is_null(), "UA_Client_new 返回空指针");
-            let config = sys::UA_Client_getConfig(client);
-            let status = sys::UA_ClientConfig_setDefault(config);
+            // 注意：`UA_Client_newWithConfig` 浅拷贝配置并把指针所有权交给 client，
+            // 成功创建后不能对栈上的 config 调 `UA_ClientConfig_clear`。
+            let mut config = sys::UA_ClientConfig {
+                logging: noop_logger(),
+                ..Default::default()
+            };
+            let status = sys::UA_ClientConfig_setDefault(&mut config);
             if status != sys::UA_STATUSCODE_GOOD {
-                sys::UA_Client_delete(client);
+                sys::UA_ClientConfig_clear(&mut config);
                 bail!("初始化客户端配置失败: {}", status_name(status));
             }
-            (*config).timeout = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
+            config.timeout = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
+            let client = sys::UA_Client_newWithConfig(&config);
+            ensure!(!client.is_null(), "UA_Client_newWithConfig 返回空指针");
             Ok(Self(client))
         }
     }

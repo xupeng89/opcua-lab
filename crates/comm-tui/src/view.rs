@@ -1,4 +1,6 @@
-use crate::state::{App, BrowseMode, Entry, EventPaneTab, InputMode, ServerPage, ServerSummary};
+use crate::state::{
+    App, BrowseMode, Entry, EventPaneTab, InputMode, LdsServicesSnapshot, ServerPage, ServerSummary,
+};
 use comm_core::PointQuality;
 use comm_opcua::client::ServerMetrics;
 use ratatui::{
@@ -689,41 +691,52 @@ fn draw_event_panel(frame: &mut Frame, app: &App, area: Rect) {
     );
 }
 
-/// Server TUI 首页（F1 Overview）：连接/运行摘要 + 只读配置摘要 + 实例列表，
-/// 日志/事件占满剩余高度。点位浏览移到 F2 Points 页，首页不放节点树。
-fn draw_server_overview(
+/// 内置 LDS 状态块：和 Configuration 并排放在右侧，显示当前登记的服务数量与名称。
+/// 标题保留 `LDS services · opc.tcp://127.0.0.1:<port>`；只在配置文件启用
+/// `lds_server.enabled = true` 时由 draw_server_overview 调用。
+fn draw_lds_services_panel(
     frame: &mut Frame,
     app: &App,
-    endpoint: &str,
-    now: Instant,
-    peers: &[ServerSummary],
-    compact: bool,
+    area: Rect,
+    snapshot: &LdsServicesSnapshot,
 ) {
-    let area = frame.area();
-    let header_height = server_header_height(app, compact);
-    // 配置摘要行数有限；小屏裁剪到 4 行，把高度让给日志（完整配置仍在配置文件里）。
-    let config_lines = app.server_config.len().max(1);
-    let config_cap = if compact { 4 } else { 8 };
-    let config_height = 2 + (config_lines as u16).min(config_cap);
-    // 实例表：选中行 + peers + 表头 + 边框；小屏上限收紧。
-    let instances_height = ((peers.len() + 4) as u16).clamp(5, if compact { 6 } else { 10 });
-    let vertical = Layout::vertical([
-        Constraint::Length(header_height),
-        Constraint::Length(config_height),
-        Constraint::Length(instances_height),
-        Constraint::Min(4),
-        Constraint::Length(3),
-    ])
-    .split(area);
-
-    let header = Paragraph::new(server_header_lines(app, endpoint, now, compact)).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title(" Server · Overview [F1] "),
+    let endpoint = app.lds_server_endpoint.as_deref().unwrap_or("-");
+    let title = format!(" LDS services · {endpoint} ");
+    let body: Vec<Line> = if let Some(error) = &snapshot.error {
+        vec![Line::styled(
+            format!("query failed: {error}"),
+            Style::default().fg(Color::Red),
+        )]
+    } else if snapshot.services.is_empty() && !snapshot.loaded {
+        vec![Line::styled(
+            "querying ...",
+            Style::default().fg(Color::Yellow),
+        )]
+    } else {
+        let mut lines = vec![Line::styled(
+            format!("{} service(s)", snapshot.services.len()),
+            Style::default().fg(Color::White),
+        )];
+        // 边框占 2 行，首行是数量，剩余高度放服务名（细灰字，不额外占布局高度）。
+        let name_cap = area.height.saturating_sub(3) as usize;
+        lines.extend(snapshot.services.iter().take(name_cap).map(|service| {
+            Line::styled(
+                format!("· {}", service.name),
+                Style::default().fg(Color::DarkGray),
+            )
+        }));
+        lines
+    };
+    frame.render_widget(
+        Paragraph::new(body)
+            .wrap(Wrap { trim: true })
+            .block(Block::default().borders(Borders::ALL).title(title)),
+        area,
     );
-    frame.render_widget(header, vertical[0]);
+}
 
-    // 只读配置摘要：启动快照（profile/路径/数据源/安全策略），运行期不可编辑。
+/// 只读配置摘要：启动快照（profile/路径/数据源/安全策略），运行期不可编辑。
+fn draw_readonly_config(frame: &mut Frame, app: &App, area: Rect, rows: u16) {
     let mut config_body: Vec<Line> = if app.server_config.is_empty() {
         vec![Line::styled(
             "no config summary (host did not inject one)",
@@ -740,17 +753,86 @@ fn draw_server_overview(
             })
             .collect()
     };
-    config_body.truncate(config_cap as usize);
+    config_body.truncate(rows as usize);
     frame.render_widget(
         Paragraph::new(config_body).block(
             Block::default()
                 .borders(Borders::ALL)
                 .title(" Configuration (read-only) "),
         ),
-        vertical[1],
+        area,
     );
+}
 
-    frame.render_widget(server_instances_table(app, peers), vertical[2]);
+/// Server TUI 首页（F1 Overview）：连接/运行摘要 + 只读配置摘要（启用内置 LDS 时
+/// 右侧并排显示 LDS services 数量块）+ 实例列表，日志/事件占满剩余高度。
+/// 点位浏览移到 F2 Points 页，首页不放节点树。
+fn draw_server_overview(
+    frame: &mut Frame,
+    app: &App,
+    endpoint: &str,
+    now: Instant,
+    peers: &[ServerSummary],
+    compact: bool,
+) {
+    let area = frame.area();
+    let header_height = server_header_height(app, compact);
+    // LDS 块只在配置文件启用内置 LDS 时出现；未启用时配置摘要独占整行。
+    let lds_snapshot = app.lds_server_endpoint.as_ref().map(|_| {
+        app.lds_services
+            .lock()
+            .map(|snapshot| snapshot.clone())
+            .unwrap_or_default()
+    });
+    // 配置摘要行数有限；小屏裁剪到 4 行，宽屏最多 10 行；空间不够时优先保住日志面板。
+    let config_lines = app.server_config.len().max(1);
+    let config_cap = if compact { 4 } else { 10 };
+    // 实例表：仅有多实例（peer）时显示。单实例时顶部摘要已展示当前实例的
+    // 连接状态、Sessions 与端点，首行完全重复，隐藏面板把高度留给日志。
+    let show_instances = !peers.is_empty();
+    let instances_height = if show_instances {
+        ((peers.len() + 4) as u16).clamp(5, if compact { 6 } else { 10 })
+    } else {
+        0
+    };
+    // 固定区域（头、配置/实例、Controls）+ 日志 4 行之外的剩余高度给配置摘要。
+    let fixed_height = header_height + instances_height + 3;
+    let config_rows = (config_lines as u16).min(config_cap).min(
+        area.height
+            .saturating_sub(fixed_height + 4)
+            .saturating_sub(2)
+            .max(2),
+    );
+    let config_height = 2 + config_rows;
+    let vertical = Layout::vertical([
+        Constraint::Length(header_height),
+        Constraint::Length(config_height),
+        Constraint::Length(instances_height),
+        Constraint::Min(4),
+        Constraint::Length(3),
+    ])
+    .split(area);
+
+    let header = Paragraph::new(server_header_lines(app, endpoint, now, compact)).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title(" Server · Overview [F1] "),
+    );
+    frame.render_widget(header, vertical[0]);
+
+    if let Some(snapshot) = &lds_snapshot {
+        // 右侧固定一小块（够放下标题），其余宽度留给 Configuration。
+        let columns =
+            Layout::horizontal([Constraint::Min(24), Constraint::Length(42)]).split(vertical[1]);
+        draw_readonly_config(frame, app, columns[0], config_rows);
+        draw_lds_services_panel(frame, app, columns[1], snapshot);
+    } else {
+        draw_readonly_config(frame, app, vertical[1], config_rows);
+    }
+
+    if show_instances {
+        frame.render_widget(server_instances_table(app, peers), vertical[2]);
+    }
     draw_event_panel(frame, app, vertical[3]);
 
     let help = "F1/F2 switch · ↑↓/jk scroll · Tab log/events · x clear · S security · q quit";
@@ -1518,7 +1600,10 @@ mod tests {
         metrics, point_detail, preview_line, process_line, server_header_height,
         server_header_lines, server_metrics_line, summary_style, visible_window, wrap_log_line,
     };
-    use crate::state::{App, Entry, InputMode, LiveValue, STALE_AFTER, ServerPage, ServerSummary};
+    use crate::state::{
+        App, Entry, InputMode, LdsServiceSummary, LdsServicesSnapshot, LiveValue, STALE_AFTER,
+        ServerPage, ServerSummary,
+    };
     use comm_core::PointQuality;
     use comm_opcua::client::ServerMetrics;
     use open62541::ua;
@@ -2230,6 +2315,180 @@ mod tests {
             !compact.contains("Pointdetails"),
             "首页不应有点位详情: {compact}"
         );
+        assert!(
+            !compact.contains("LDSservices"),
+            "未启用内置 LDS 时首页不应出现 LDS 面板: {compact}"
+        );
+    }
+
+    #[test]
+    fn server_overview_single_instance_hides_redundant_instances_panel() {
+        let mut app = App::new();
+        app.server_monitor = true;
+        app.server_id = Some("opcua-main".into());
+        app.connected = true;
+        app.client_sessions = Some(1);
+        app.server_metrics = Some(ServerMetrics {
+            uptime_seconds: 42,
+            points: 12,
+            simulation_updates: 0,
+            external_writes: 0,
+            write_rejects: 0,
+            method_calls: 0,
+            method_rejects: 0,
+            event_triggers: 0,
+        });
+        app.server_config = vec![("Source".into(), "simulation".into())];
+        app.set_server_page(ServerPage::Overview);
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &app, "opc.tcp://127.0.0.1:8850", "SERVER"))
+            .unwrap();
+        let compact: String = buffer_text(&terminal).split_whitespace().collect();
+
+        assert!(
+            compact.contains("opcua-main"),
+            "顶部摘要应有实例名: {compact}"
+        );
+        assert!(
+            !compact.contains("Serverinstances"),
+            "单实例时不应显示与顶部摘要重复的实例面板: {compact}"
+        );
+        assert!(compact.contains("Serverlog[focus]"), "{compact}");
+    }
+
+    #[test]
+    fn server_overview_shows_lds_services_when_builtin_lds_enabled() {
+        let mut app = App::new();
+        app.server_monitor = true;
+        app.server_id = Some("opcua-main".into());
+        app.connected = true;
+        app.set_server_page(ServerPage::Overview);
+        app.server_config = vec![
+            ("Profile".into(), "no_security".into()),
+            ("Connection".into(), "opcua-main".into()),
+            ("Config".into(), "config/server-no-security.toml".into()),
+            ("Points".into(), "config/points.toml".into()),
+            ("Source".into(), "simulation".into()),
+            (
+                "LDS".into(),
+                "built-in · opc.tcp://127.0.0.1:4840 · TTL 3600s".into(),
+            ),
+        ];
+        app.lds_server_endpoint = Some("opc.tcp://127.0.0.1:4840".into());
+        *app.lds_services.lock().unwrap() = LdsServicesSnapshot {
+            services: vec![
+                LdsServiceSummary {
+                    name: "urn:dtsp:opcua:lds".into(),
+                    application_type: "DiscoveryServer".into(),
+                    server_uri: "urn:dtsp:opcua:lds".into(),
+                    discovery_urls: vec!["opc.tcp://192.168.1.10:4840".into()],
+                },
+                LdsServiceSummary {
+                    name: "opcua-main".into(),
+                    application_type: "Server".into(),
+                    server_uri: "urn:dtsp:opcua:server".into(),
+                    discovery_urls: vec!["opc.tcp://192.168.1.10:8850".into()],
+                },
+            ],
+            error: None,
+            loaded: true,
+        };
+        app.log("Built-in LDS enabled");
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal
+            .draw(|frame| {
+                draw(
+                    frame,
+                    &app,
+                    "opc.tcp://127.0.0.1:8850",
+                    "OPC UA SERVER MONITOR [opcua-main]",
+                )
+            })
+            .unwrap();
+        let raw = buffer_text(&terminal);
+        let compact: String = raw.split_whitespace().collect();
+
+        assert!(
+            compact.contains("LDSservices"),
+            "应显示 LDS 服务面板: {compact}"
+        );
+        assert!(compact.contains("opc.tcp://127.0.0.1:4840"), "{compact}");
+        assert!(compact.contains("2service(s)"), "{compact}");
+        assert!(compact.contains("·opcua-main"), "{compact}");
+        assert!(compact.contains("·urn:dtsp:opcua:lds"), "{compact}");
+        // 只显示数量和名称，不再展开 Type/Endpoint 明细。
+        assert!(!compact.contains("DiscoveryServer"), "{compact}");
+        assert!(
+            !compact.contains("opc.tcp://192.168.1.10:8850"),
+            "{compact}"
+        );
+        // LDS 块与 Configuration (read-only) 并排在同一行，右侧一小块。
+        let title_row = raw
+            .lines()
+            .find(|line| line.contains("LDS services"))
+            .expect("应渲染 LDS services 标题");
+        assert!(
+            title_row.contains("Configuration (read-only)"),
+            "LDS services 应与 Configuration 并排: {title_row}"
+        );
+        assert!(title_row.find("Configuration").unwrap() < title_row.find("LDS services").unwrap());
+        // LDS 面板不能挤掉首页的日志和控制条。
+        assert!(compact.contains("Serverlog[focus]"), "{compact}");
+        assert!(compact.contains("F1/F2switch"), "{compact}");
+
+        // 小屏 compact 仍保留右侧 LDS 数量块。
+        let mut small = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        small
+            .draw(|frame| draw(frame, &app, "opc.tcp://127.0.0.1:8850", "SERVER"))
+            .unwrap();
+        let compact_small: String = buffer_text(&small).split_whitespace().collect();
+        assert!(compact_small.contains("LDSservices"), "{compact_small}");
+        assert!(compact_small.contains("2service(s)"), "{compact_small}");
+
+        // 30 行临界高度 + 完整配置摘要：配置区自动收缩，LDS 面板和日志面板都要保留。
+        app.server_config = (0..9)
+            .map(|index| (format!("Key{index}"), format!("value{index}")))
+            .collect();
+        let mut mid = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        mid.draw(|frame| draw(frame, &app, "opc.tcp://127.0.0.1:8850", "SERVER"))
+            .unwrap();
+        let mid_text: String = buffer_text(&mid).split_whitespace().collect();
+        assert!(mid_text.contains("LDSservices"), "{mid_text}");
+        assert!(mid_text.contains("Serverlog[focus]"), "{mid_text}");
+        assert!(mid_text.contains("F1/F2switch"), "{mid_text}");
+    }
+
+    #[test]
+    fn server_overview_lds_panel_reports_query_state() {
+        let mut app = App::new();
+        app.server_monitor = true;
+        app.set_server_page(ServerPage::Overview);
+        app.lds_server_endpoint = Some("opc.tcp://127.0.0.1:4840".into());
+        // 模拟真实配置摘要高度，保证右侧状态块有足够行展示错误文本。
+        app.server_config = (0..4)
+            .map(|index| (format!("Key{index}"), format!("value{index}")))
+            .collect();
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &app, "opc.tcp://127.0.0.1:8850", "SERVER"))
+            .unwrap();
+        let pending: String = buffer_text(&terminal).split_whitespace().collect();
+        assert!(pending.contains("querying..."), "{pending}");
+
+        *app.lds_services.lock().unwrap() = LdsServicesSnapshot {
+            error: Some("连接 LDS SecureChannel 失败: BadConnectionRefused".into()),
+            ..Default::default()
+        };
+        terminal
+            .draw(|frame| draw(frame, &app, "opc.tcp://127.0.0.1:8850", "SERVER"))
+            .unwrap();
+        let failed: String = buffer_text(&terminal).split_whitespace().collect();
+        assert!(failed.contains("queryfailed:"), "{failed}");
+        assert!(failed.contains("BadConnectionRefused"), "{failed}");
     }
 
     #[test]
