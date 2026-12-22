@@ -30,6 +30,7 @@
 | 文档 | 内容 |
 | --- | --- |
 | [类型兼容矩阵.md](./类型兼容矩阵.md) | T5.1 类型兼容矩阵：以 15 个 DTSP 契约样例为基线，列出配置解析、UA DataType、读写/订阅、History、MQTT/Modbus、客户端/TUI 的逐类型支持情况，并登记嵌套结构、结构数组、Optional/Union、结构历史、类型成员嵌套对象/方法为延期项 |
+| [open62541-type-api-boundary-audit.md](./open62541-type-api-boundary-audit.md) | T5.3 open62541 类型与 API 边界审计：crate 依赖关系、关键类型传播路径、对外 API 泄漏与真实问题清单、无需处理的合理设计、最小化改造方案（A 可见性收紧 / B 客户端封装）及 async-opcua 替换影响分析 |
 | [成熟度与演进路线.md](./成熟度与演进路线.md) | 已实现 / 部分实现 / 未实现的能力表（每条标注实现位置）、仍缺的 P0 与 P1 工作、建议顺序、分层架构建议 |
 | [Rust-Workspace-迁移对照表.md](./Rust-Workspace-迁移对照表.md) | workspace 内部重构的迁移记录：已完成事项（含改动要点与验证方式）、剩余缺口、保留的设计决策、明确不做的事 |
 

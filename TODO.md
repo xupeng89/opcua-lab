@@ -9,10 +9,11 @@
 
 ## 当前基线
 
-- 当前主分支：`main`；任务分支：`feat/reliability-hardening`（基于 `b2321ce`）
+- 当前主分支：`main`；任务分支：`feat/reliability-hardening`（两者当前均指向 `094c200`）
 - 工作区模块：`comm-core`、`comm-config`、`comm-points`、`comm-dtsp-source`、`comm-opcua`、`comm-mqtt`、`comm-modbus`、`comm-simulation`、`comm-tui`。
 - 已落地能力：OPC UA Server/Client、Browse/Read/Write、Subscription、重连与写入队列、认证与 ACL（含服务端 Browse/BrowseNext 裁剪）、Methods、Events、History、LDS/mDNS、运行时 NodeManagement 增量热更新、DTSP 适配器、按点位/数据源 FreshnessPolicy 陈旧判定、MQTT/Modbus 适配、Server/Client TUI。
-- 最近全量验证（2026-12-22，当前分支 `feat/reliability-hardening`，HEAD `c17894b` + 工作区 T7 收尾/T1 身份严格匹配修订）：`cargo fmt --all --check`、`cargo check --workspace`、`cargo clippy --workspace --all-targets -- -D warnings` 全部通过；`cargo test --workspace` 为 **832 passed / 0 failed / 8 ignored**（日志 `/tmp/opcua_t1_identity_workspace.log`）。
+- 最近全量验证（2026-12-22，分支 `main`，HEAD `094c200`，工作区干净）：`cargo fmt --all -- --check`、`cargo check --workspace --all-targets` 通过；`cargo test --workspace` 为 **832 passed / 0 failed / 8 ignored**（日志 `/tmp/opcua_t53_workspace.log`）。
+- 前次基线（2026-12-22，`c17894b` + 工作区 T7 收尾/T1 身份严格匹配修订）：`cargo fmt --all --check`、`cargo check --workspace`、`cargo clippy --workspace --all-targets -- -D warnings` 全部通过；`cargo test --workspace` 为 **832 passed / 0 failed / 8 ignored**（日志 `/tmp/opcua_t1_identity_workspace.log`）。
 - 历史基线（2026-12-21）：commit `8e95508` + 工作区未提交的 T0.1 格式/Clippy 修复为 **766 passed / 0 failed / 7 ignored**；该修复已提交为 `b2321ce`。后续 T1–T7 任务均在 `feat/reliability-hardening` 独立提交，不能把 766 当作最新 HEAD 的结果。
 
 ## 外部依赖与待确认项（`[?]`）
@@ -108,9 +109,19 @@
     - 若实现结构体数组/嵌套结构，先完成 `comm-points` 类型模型与验证，再接入 `comm-opcua` DataType 编码。
     - 结构点历史若进入范围，明确存储格式、Schema 版本、查询/更新语义与旧数据兼容策略。
     - 验收：新增类型具备配置解析、非法配置、UA 编解码、读写、订阅、热更新测试，并同步更新独立能力文档。
-- [ ] **T5.3 审计 open62541 类型与公开 API 边界（轻量，P1）**
+- [x] **T5.3 审计 open62541 类型与公开 API 边界（轻量，P1）**
     - 检查 `comm-opcua` 公开 API 是否向上层暴露 `NodeId`、`Variant`、`DataValue`、`StatusCode` 等协议栈类型，以及 Server/Client/Subscription 内部对象或句柄是否泄漏。
     - 区分内部实现依赖与业务接口依赖，输出审计报告；只有发现实际类型泄漏或耦合问题才建立后续 Adapter 改造任务，本任务不修改代码。
+    - 结论（2026-12-22，HEAD `094c200`，工作区干净）：输出 `docs/open62541-type-api-boundary-audit.md`。
+    - 协议核心（`comm-core` / `comm-config` / `comm-points` / 数据源 / MQTT / Modbus）、Server 公共入口与 Session 对象（`SubscriptionSession` / `EventSession` / `LdsServer`）边界干净；无句柄泄漏与异常生命周期约束。
+    - 真实问题：`comm-tui` 直接依赖 `open62541` 并在公开状态/命令/函数中暴露 `ua::NodeId`、`ua::Variant`、`ua::NodeClass`、`AsyncClient`；`comm-opcua::client` 以裸 `AsyncClient`/`Client`、`NodeId`/`Variant`/`DataValue`/`StatusCode` 为公共接口；`MethodCallError::{Rejected, Protocol}` 将 `ua::StatusCode`/`open62541::Error` 泄漏到 TUI；`authorization`、`data_source`、`security` 4 个 helper、`reliability::wait_for_reconnection` 等仅内部使用的接口被标为 `pub`。全部问题已记录，本次未修改 Rust/Cargo 代码。
+    - 验证：`cargo fmt --all -- --check` 通过，`cargo check --workspace --all-targets` 通过，`cargo test --workspace` **832 passed / 0 failed / 8 ignored**（日志 `/tmp/opcua_t53_workspace.log`）。
+    - 后续：改造 A（收窄内部可见性，低风险）与改造 B（最小客户端封装并移除 `comm-tui` 直接依赖，涉及公共 API）见报告第 8 节；已登记 T5.4，范围待确认后再实施，不引入通用 trait Adapter 或双协议栈。
+- [ ] **T5.4 收敛 open62541 类型边界（待确认后实施，P1）**
+    - 前置：用户确认 `docs/open62541-type-api-boundary-audit.md` 第 8 节的最小化方案与范围。
+    - 改造 A（可独立执行）：`authorization` / `data_source` 降为 `pub(crate)`；`security` 的 `to_ua` / `load_certificate` / `server_trust_list` / `certificate_verification`、`reliability::wait_for_reconnection`、`PointMetadata::format_variant` 降为 `pub(crate)`；无行为变化。
+    - 改造 B（涉及公共 API，需单独确认）：在 `comm-opcua` 增加最小 `ClientHandle` 与自有 `NodeRef`、协议无关 `NodeClass` 与归一化 `MethodCallError`，收敛 `QueuedWrite` 会话缓存字段后，移除 `comm-tui` 的 `open62541` 直接依赖；不改 `client/history.rs` 与 server 内部。
+    - 不在本项内：通用 Adapter trait、双协议栈、async-opcua 实际切换、`client/history.rs` 重写。
 
 ---
 
