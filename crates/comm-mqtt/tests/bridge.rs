@@ -59,9 +59,8 @@ async fn publishes_point_updates_to_points_topic() {
         .register_metadata(
             POINT.into(),
             PointMetadata {
-                writable: true,
-                min: None,
-                max: None,
+                access: comm_core::AccessLevel::READ_WRITE,
+                ..PointMetadata::default()
             },
         )
         .unwrap();
@@ -110,9 +109,8 @@ async fn point_ids_from_multiple_namespaces_keep_their_own_topics() {
             .register_metadata(
                 (*point).into(),
                 PointMetadata {
-                    writable: true,
-                    min: None,
-                    max: None,
+                    access: comm_core::AccessLevel::READ_WRITE,
+                    ..PointMetadata::default()
                 },
             )
             .unwrap();
@@ -176,9 +174,8 @@ async fn writes_store_from_set_topic_and_echoes_back() {
         .register_metadata(
             POINT.into(),
             PointMetadata {
-                writable: true,
-                min: None,
-                max: None,
+                access: comm_core::AccessLevel::READ_WRITE,
+                ..PointMetadata::default()
             },
         )
         .unwrap();
@@ -268,9 +265,8 @@ async fn structure_downlink_accepts_whole_object_and_rejects_partial() {
         .register_metadata(
             POINT.into(),
             PointMetadata {
-                writable: true,
-                min: None,
-                max: None,
+                access: comm_core::AccessLevel::READ_WRITE,
+                ..PointMetadata::default()
             },
         )
         .unwrap();
@@ -355,9 +351,8 @@ async fn rejects_type_mismatch_and_unknown_points() {
         .register_metadata(
             POINT.into(),
             PointMetadata {
-                writable: true,
-                min: None,
-                max: None,
+                access: comm_core::AccessLevel::READ_WRITE,
+                ..PointMetadata::default()
             },
         )
         .unwrap();
@@ -408,9 +403,8 @@ async fn shutdown_stops_publishing() {
         .register_metadata(
             POINT.into(),
             PointMetadata {
-                writable: true,
-                min: None,
-                max: None,
+                access: comm_core::AccessLevel::READ_WRITE,
+                ..PointMetadata::default()
             },
         )
         .unwrap();
@@ -455,6 +449,112 @@ async fn connect_carries_username_and_password() {
         "CONNECT 未带出用户名/密码：{:?}",
         broker.credentials.lock().unwrap()
     );
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn downlink_respects_access_level_and_write_limits() {
+    let broker = spawn_broker().await;
+    let store = Arc::new(PointStore::new(64));
+    let writable = "Process.Temperature";
+    let read_only = "Process.Locked";
+    store.register(writable, PointValue::Double(25.0)).unwrap();
+    store
+        .register_metadata(
+            writable.into(),
+            PointMetadata {
+                access: comm_core::AccessLevel::READ_WRITE,
+                write_limits: Some(comm_core::WriteLimits::new(0.0, 150.0)),
+                ..PointMetadata::default()
+            },
+        )
+        .unwrap();
+    store.register(read_only, PointValue::Double(10.0)).unwrap();
+    store
+        .register_metadata(
+            read_only.into(),
+            PointMetadata {
+                access: comm_core::AccessLevel::READ_ONLY,
+                write_limits: Some(comm_core::WriteLimits::new(0.0, 150.0)),
+                ..PointMetadata::default()
+            },
+        )
+        .unwrap();
+
+    let handle = spawn(
+        Arc::clone(&store),
+        connection(broker.addr.port(), MqttRole::Both),
+    )
+    .expect("启动桥接");
+
+    let connected = wait_until(
+        || {
+            broker
+                .connections
+                .load(std::sync::atomic::Ordering::Relaxed)
+                >= 1
+        },
+        Duration::from_secs(5),
+    )
+    .await;
+    assert!(connected, "客户端未连上 broker");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // 只读点位：MQTT 下行写入必须被 PointStore 拒绝。
+    broker
+        .inject
+        .send((
+            format!("{PREFIX}/set/{read_only}"),
+            br#"{"value":5.0}"#.to_vec(),
+        ))
+        .expect("注入只读点位下行指令");
+    let rejected = wait_until(|| handle.stats().rejected >= 1, Duration::from_secs(3)).await;
+    assert!(rejected, "只读点位的 MQTT 写入应被拒绝并计数");
+    assert_eq!(
+        store.get(read_only).unwrap().value,
+        PointValue::Double(10.0),
+        "只读点位写入失败后值不得变化"
+    );
+    assert_eq!(handle.stats().written, 0);
+
+    // 写入限制越界：即使点位可读写也必须被拒绝。
+    broker
+        .inject
+        .send((
+            format!("{PREFIX}/set/{writable}"),
+            br#"{"value":150.5}"#.to_vec(),
+        ))
+        .expect("注入越界下行指令");
+    let rejected = wait_until(|| handle.stats().rejected >= 2, Duration::from_secs(3)).await;
+    assert!(rejected, "超过 write_limits 的 MQTT 写入应被拒绝并计数");
+    assert_eq!(
+        store.get(writable).unwrap().value,
+        PointValue::Double(25.0),
+        "越界写入不得改变点位值"
+    );
+    assert_eq!(handle.stats().written, 0);
+
+    // 合法范围内写入应成功。
+    broker
+        .inject
+        .send((
+            format!("{PREFIX}/set/{writable}"),
+            br#"{"value":150.0}"#.to_vec(),
+        ))
+        .expect("注入合法下行指令");
+    let written = wait_until(
+        || {
+            store
+                .get(writable)
+                .map(|state| state.value == PointValue::Double(150.0))
+                .unwrap_or(false)
+        },
+        Duration::from_secs(3),
+    )
+    .await;
+    assert!(written, "写入限制内的合法值应写入成功");
+    assert_eq!(handle.stats().written, 1);
 
     handle.shutdown().await;
 }

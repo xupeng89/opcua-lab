@@ -16,7 +16,7 @@ use std::{
 };
 
 use anyhow::{Result, ensure};
-use comm_points::{MethodConfig, PointConfig, PointsConfig};
+use comm_points::{AccessLevel, MethodConfig, PointConfig, PointsConfig, UserAccessLevel};
 use open62541::{AccessControl, DataType as _, Error, ua};
 use open62541_sys::{
     UA_AccessControl, UA_AccessControl_defaultWithLoginCallback, UA_Boolean, UA_Byte,
@@ -30,14 +30,14 @@ use open62541_sys::{
 use crate::rejected::{RejectedStore, wrap_certificate_group};
 use crate::security::{ADMIN_ROLE, SecuritySettings, UserAccount};
 
-const READ_BIT: u8 = 0x01;
-const WRITE_BIT: u8 = 0x02;
 const FULL_ACCESS: u8 = 0xFF;
 
 type Policies = Arc<RwLock<HashMap<ua::NodeId, NodePolicy>>>;
 type MethodPolicies = Arc<RwLock<HashMap<ua::NodeId, MethodPolicy>>>;
 
 struct NodePolicy {
+    /// 点位允许具备的访问能力（配置 `access`），是角色权限的上限。
+    access: AccessLevel,
     /// `None` 表示所有已登录用户可读。
     read_roles: Option<HashSet<String>>,
     /// `None` 表示所有已登录用户可写。
@@ -45,16 +45,37 @@ struct NodePolicy {
 }
 
 impl NodePolicy {
-    fn read_allowed(&self, role: &str) -> bool {
+    /// 角色规则是否允许读（不含点位访问能力）。
+    fn role_allows_read(&self, role: &str) -> bool {
         self.read_roles
             .as_ref()
             .is_none_or(|roles| roles.contains(role))
     }
 
-    fn write_allowed(&self, role: &str) -> bool {
+    /// 角色规则是否允许写（不含点位访问能力）。
+    fn role_allows_write(&self, role: &str) -> bool {
         self.write_roles
             .as_ref()
             .is_none_or(|roles| roles.contains(role))
+    }
+
+    /// 当前用户的实际读权限 = 点位访问能力 ∩ 角色规则。
+    fn read_allowed(&self, role: &str) -> bool {
+        self.user_access(role).can_read()
+    }
+
+    /// 当前用户的实际写权限 = 点位访问能力 ∩ 角色规则。
+    fn write_allowed(&self, role: &str) -> bool {
+        self.user_access(role).can_write()
+    }
+
+    /// 当前用户的有效访问能力（对应 OPC UA `UserAccessLevel`）。
+    fn user_access(&self, role: &str) -> UserAccessLevel {
+        UserAccessLevel::from_access_and_roles(
+            self.access,
+            self.role_allows_read(role),
+            self.role_allows_write(role),
+        )
     }
 }
 
@@ -123,13 +144,13 @@ impl Authorization {
         }))
     }
 
-    /// 节点创建后登记点位角色规则；未配置角色的点位不登记，保持默认权限。
+    /// 节点创建后登记点位访问能力与角色规则。
+    ///
+    /// 所有点位节点都登记：即使未配置角色规则，也要把点位自身的 `access`（只读/读写）
+    /// 反映到 `UserAccessLevel`，避免“角色允许写但点位只读”时回调错误返回写位。
     pub fn register_point(&self, node_id: ua::NodeId, point: &PointConfig) {
-        if point.read_roles.is_none() && point.write_roles.is_none() {
-            return;
-        }
-
         let policy = NodePolicy {
+            access: point.access_level(),
             read_roles: point
                 .read_roles
                 .as_ref()
@@ -145,7 +166,7 @@ impl Authorization {
         }
     }
 
-    /// 运行时删除点位：注销该节点的角色规则（无角色配置的点位本就没有条目）。
+    /// 运行时删除点位：注销该节点的访问能力与角色规则。
     pub fn unregister_point(&self, node_id: &ua::NodeId) {
         if let Ok(mut policies) = self.policies.write() {
             policies.remove(node_id);
@@ -705,11 +726,6 @@ unsafe extern "C" fn get_user_access_level(
         node_id: node_id.clone(),
     });
 
-    // admin 不受点位角色规则限制。
-    if identity.role == ADMIN_ROLE {
-        return FULL_ACCESS;
-    }
-
     let Ok(policies) = identity.policies.read() else {
         return 0;
     };
@@ -718,14 +734,13 @@ unsafe extern "C" fn get_user_access_level(
         return FULL_ACCESS;
     };
 
-    let mut level = 0;
-    if policy.read_allowed(&identity.role) {
-        level |= READ_BIT;
-    }
-    if policy.write_allowed(&identity.role) {
-        level |= WRITE_BIT;
-    }
-    level
+    // admin 不受点位角色规则限制，但仍受点位访问能力约束（只读点位不可写）。
+    let user_access = if identity.role == ADMIN_ROLE {
+        UserAccessLevel::from_access_and_roles(policy.access, true, true)
+    } else {
+        policy.user_access(&identity.role)
+    };
+    user_access.bits()
 }
 
 /// 是否允许把订阅从旧会话转移到新会话（`TransferSubscriptions`）。
@@ -902,6 +917,8 @@ mod tests {
             deadband: None,
             stale_after_ms: None,
             simulation: None,
+            engineering_range: None,
+            write_limits: None,
             limits: None,
             struct_fields: None,
             modbus: None,
@@ -1025,6 +1042,7 @@ mod tests {
     #[test]
     fn policy_allows_roles_and_admin() {
         let policy = NodePolicy {
+            access: AccessLevel::READ_WRITE,
             read_roles: Some(["operator".to_string()].into_iter().collect()),
             write_roles: Some(["writer".to_string()].into_iter().collect()),
         };
@@ -1033,6 +1051,16 @@ mod tests {
         assert!(!policy.read_allowed("viewer"));
         assert!(policy.write_allowed("writer"));
         assert!(!policy.write_allowed("operator"));
+
+        // 只读点位即使角色允许写也不具备写能力，UserAccessLevel 不含写位。
+        let read_only = NodePolicy {
+            access: AccessLevel::READ_ONLY,
+            read_roles: None,
+            write_roles: None,
+        };
+        assert!(read_only.read_allowed("operator"));
+        assert!(!read_only.write_allowed("operator"));
+        assert_eq!(read_only.user_access("operator").bits(), 1);
     }
 
     #[test]

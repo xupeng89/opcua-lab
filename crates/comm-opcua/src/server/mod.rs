@@ -37,7 +37,7 @@ pub use lifecycle::run_server_with_source;
 #[cfg(test)]
 mod tests {
     use super::values::write_limits;
-    use comm_points::PointsConfig;
+    use comm_points::{PointsConfig, WriteLimits};
 
     fn point_with(extra: &str) -> comm_points::PointConfig {
         let config: PointsConfig = toml::from_str(&format!(
@@ -78,7 +78,7 @@ min = 0.0
 max = 100.0"#,
         );
 
-        assert_eq!(write_limits(&point), (Some(0.0), Some(100.0)));
+        assert_eq!(write_limits(&point), Some(WriteLimits::new(0.0, 100.0)));
     }
 
     #[test]
@@ -93,11 +93,11 @@ min = 25.0
 max = 40.0"#,
         );
 
-        assert_eq!(write_limits(&point), (Some(25.0), Some(40.0)));
+        assert_eq!(write_limits(&point), Some(WriteLimits::new(25.0, 40.0)));
     }
 
     #[test]
     fn point_without_limits_has_no_write_range() {
-        assert_eq!(write_limits(&point_with("")), (None, None));
+        assert_eq!(write_limits(&point_with("")), None);
     }
 }

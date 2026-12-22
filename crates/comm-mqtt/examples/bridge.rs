@@ -58,9 +58,8 @@ async fn main() -> anyhow::Result<()> {
         store.register_metadata(
             id.to_string(),
             PointMetadata {
-                writable: true,
-                min: None,
-                max: None,
+                access: comm_core::AccessLevel::READ_WRITE,
+                ..PointMetadata::default()
             },
         )?;
     }

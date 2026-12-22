@@ -10,7 +10,7 @@
 
 use anyhow::{Context, Result};
 use comm_core::{PointError, PointMetadata, PointStore, PointValue};
-use comm_points::{PointAccess, PointConfig, PointDataType, PointsConfig};
+use comm_points::{PointConfig, PointDataType, PointsConfig};
 
 use super::values::{migrate_structure_value, point_initial_value, write_limits};
 
@@ -536,13 +536,13 @@ pub(crate) fn apply_points_store(store: &PointStore, points: &PointsConfig) -> R
             store.register(point.id.clone(), initial_value)?;
         }
 
-        let (min, max) = write_limits(point);
         store.register_metadata(
             point.id.clone(),
             PointMetadata {
-                writable: matches!(point.access, PointAccess::ReadWrite),
-                min,
-                max,
+                access: point.access_level(),
+                engineering_unit: point.engineering_unit_domain(),
+                engineering_range: point.effective_engineering_range(),
+                write_limits: write_limits(point),
             },
         )?;
     }

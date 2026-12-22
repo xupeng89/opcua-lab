@@ -14,8 +14,9 @@ use anyhow::{Context, Result};
 use comm_config::OpcuaConfig;
 use comm_core::{FreshnessPolicy, PointStore, PointValue};
 use comm_points::{
-    EnumConfig, EventFieldType, EventTypeConfig, ObjectConfig, ObjectTypeConfig, PointAccess,
-    PointConfig, PointDataType, PointsConfig, StructTypeConfig, VariableTypeConfig, ViewConfig,
+    AccessLevel, EngineeringRange, EngineeringUnit, EnumConfig, EventFieldType, EventTypeConfig,
+    ObjectConfig, ObjectTypeConfig, PointAccess, PointConfig, PointDataType, PointsConfig,
+    StructTypeConfig, VariableTypeConfig, ViewConfig,
 };
 use open62541::{
     Attributes, CustomDataType, DataTypeNode, Node, ObjectNode, Server, ServerRunner, VariableNode,
@@ -361,20 +362,33 @@ fn add_text_property(
     Ok(())
 }
 
+/// 领域访问能力 → OPC UA `AccessLevel` 属性位（CurrentRead / CurrentWrite）。
+fn ua_access_level(access: AccessLevel) -> ua::AccessLevelType {
+    let mut level = ua::AccessLevelType::NONE;
+    if access.can_read() {
+        level = level.with_current_read(true);
+    }
+    if access.can_write() {
+        level = level.with_current_write(true);
+    }
+    level
+}
+
 /// 给点位挂标准 `EngineeringUnits` Property（值为 EUInformation 结构）。
 ///
 /// 旧实现把单位写成纯字符串；改成 EUInformation 后 UaExpert / 第三方客户端
 /// 能读到单位码（UNECE）、单位名称与描述。NodeId 仍为
 /// `<owner-id>.__meta.EngineeringUnits`，BrowseName 与引用关系不变。
+/// 领域类型 [`EngineeringUnit`] 映射：`display_name` → DisplayName/Description，
+/// `code` → UnitId，`namespace_uri` → NamespaceUri（未指定时为空字符串）。
 fn add_eu_information_property(
     server: &Server,
     ns: u16,
     parent_node_id: &ua::NodeId,
     owner_id: &str,
-    unit: &str,
-    unit_id: i32,
+    unit: &EngineeringUnit,
 ) -> Result<()> {
-    add_eu_property_node(server, ns, parent_node_id, owner_id, unit, unit_id).map(|_| ())
+    add_eu_property_node(server, ns, parent_node_id, owner_id, unit).map(|_| ())
 }
 
 /// 同 [`add_eu_information_property`]，返回属性节点 NodeId（供类型成员添加建模规则）。
@@ -383,8 +397,7 @@ fn add_eu_property_node(
     ns: u16,
     parent_node_id: &ua::NodeId,
     owner_id: &str,
-    unit: &str,
-    unit_id: i32,
+    unit: &EngineeringUnit,
 ) -> Result<ua::NodeId> {
     let meta_id = format!("{owner_id}.__meta.{}", crate::PROPERTY_ENGINEERING_UNITS);
     let node_id = ua::NodeId::string(ns, &meta_id);
@@ -406,14 +419,13 @@ fn add_eu_property_node(
         })
         .with_context(|| format!("注册 EngineeringUnits 失败: {owner_id}"))?;
 
-    // unitId = 0 表示未指定单位码，此时 namespaceUri 留空（按规范约定）。
-    let namespace_uri = if unit_id > 0 {
-        crate::ENGINEERING_UNIT_NAMESPACE_URI
-    } else {
-        ""
-    };
-    let value = ua::EUInformation::new(namespace_uri, unit_id, unit, unit)
-        .with_context(|| format!("构造 EngineeringUnits 失败: {owner_id}"))?;
+    let value = ua::EUInformation::new(
+        unit.namespace_uri_or_empty(),
+        unit.code,
+        unit.display_name.as_str(),
+        unit.display_name.as_str(),
+    )
+    .with_context(|| format!("构造 EngineeringUnits 失败: {owner_id}"))?;
     server
         .write_value(&node_id, &ua::Variant::scalar(value))
         .with_context(|| format!("写入 EngineeringUnits 失败: {owner_id}"))?;
@@ -430,7 +442,7 @@ fn add_range_property(
     ns: u16,
     parent_node_id: &ua::NodeId,
     owner_id: &str,
-    limits: &comm_points::LimitsConfig,
+    range: &EngineeringRange,
 ) -> Result<()> {
     let meta_id = format!("{owner_id}.__meta.{}", crate::PROPERTY_EURANGE);
     let node_id = ua::NodeId::string(ns, &meta_id);
@@ -455,7 +467,7 @@ fn add_range_property(
     server
         .write_value(
             &node_id,
-            &ua::Variant::scalar(ua::Range::new(limits.min, limits.max)),
+            &ua::Variant::scalar(ua::Range::new(range.low, range.high)),
         )
         .with_context(|| format!("写入 EURange 失败: {owner_id}"))?;
 
@@ -583,12 +595,9 @@ fn add_type_member(
 ) -> Result<()> {
     let data_type = resolver.data_type(ns, member)?;
     let value_rank = member.data_type.value_rank().unwrap_or(-1);
-    let access = match member.access.as_ref().unwrap_or(&PointAccess::ReadOnly) {
-        PointAccess::ReadOnly => ua::AccessLevelType::NONE.with_current_read(true),
-        PointAccess::ReadWrite => ua::AccessLevelType::NONE
-            .with_current_read(true)
-            .with_current_write(true),
-    };
+    let access = ua_access_level(AccessLevel::from_point_access(
+        *member.access.as_ref().unwrap_or(&PointAccess::ReadOnly),
+    ));
     let display_name = ua::LocalizedText::new("zh-CN", member.display_name())?;
     let mut attributes = ua::VariableAttributes::default()
         .with_data_type(&data_type)
@@ -645,20 +654,14 @@ fn add_type_member(
 
     if let Some(unit) = member.engineering_unit.as_deref() {
         let member_owner = format!("{owner_id}.{}", member.browse_name);
-        let units_node = add_eu_property_node(
-            server,
-            ns,
-            &member_node_id,
-            &member_owner,
-            unit,
-            member.engineering_unit_id.unwrap_or(0),
-        )
-        .with_context(|| {
-            format!(
-                "为类型 {owner_id} 成员 {} 注册 EngineeringUnits 失败",
-                member.browse_name
-            )
-        })?;
+        let unit = EngineeringUnit::new(unit, member.engineering_unit_id.unwrap_or(0));
+        let units_node = add_eu_property_node(server, ns, &member_node_id, &member_owner, &unit)
+            .with_context(|| {
+                format!(
+                    "为类型 {owner_id} 成员 {} 注册 EngineeringUnits 失败",
+                    member.browse_name
+                )
+            })?;
         // 嵌套属性同样需要 Mandatory 规则，否则递归复制成员时会被跳过。
         server
             .add_reference(
@@ -2548,12 +2551,7 @@ pub(crate) fn register_point_node(
         return Ok(None);
     };
 
-    let access = match point.access {
-        PointAccess::ReadOnly => ua::AccessLevelType::NONE.with_current_read(true),
-        PointAccess::ReadWrite => ua::AccessLevelType::NONE
-            .with_current_read(true)
-            .with_current_write(true),
-    };
+    let access = ua_access_level(point.access_level());
 
     let display_name = ua::LocalizedText::new("zh-CN", &point.display_name)?;
     let point_node_id = ua::NodeId::string(ns, &point.id);
@@ -2562,12 +2560,11 @@ pub(crate) fn register_point_node(
         .value_rank()
         .expect("结构体已在配置层展开，不会注册为变量节点");
 
-    // 模拟量：数值标量（Double / Int32 / Int64）且配置了 limits 时按 AnalogItemType 建模，
-    // limits 同时作为标准 EURange 暴露，客户端据此知道量程而不是只做写入校验。
-    let analog = matches!(
-        point.data_type,
-        PointDataType::Double | PointDataType::Int32 | PointDataType::Int64
-    ) && point.limits.is_some();
+    // 模拟量：数值标量（Double / Int32 / Int64）且配置了工程量程（新 engineering_range
+    // 或旧 limits 映射）时按 AnalogItemType 建模，工程量程作为标准 EURange 暴露。
+    // 写入限制（write_limits）不参与类型选择，也不改变 EURange。
+    let analog =
+        point.data_type.is_numeric_scalar() && point.effective_engineering_range().is_some();
     let Some(type_definition) = resolve_point_type_node(layout, points, point, ns)? else {
         // 变量类型所在 ns 未暴露（validator 已告警）：点位跳过。
         return Ok(None);
@@ -2648,20 +2645,13 @@ pub(crate) fn register_point_node(
             io_type.label(),
         )?;
     }
-    if let Some(unit) = point.engineering_unit.as_deref() {
-        add_eu_information_property(
-            server,
-            ns,
-            &point_node_id,
-            &point.id,
-            unit,
-            point.engineering_unit_id.unwrap_or(0),
-        )?;
+    if let Some(unit) = point.engineering_unit_domain() {
+        add_eu_information_property(server, ns, &point_node_id, &point.id, &unit)?;
     }
 
-    // AnalogItemType 的必选组件：范围以 Range 结构暴露，客户端可读下限/上限。
-    if analog && let Some(limits) = &point.limits {
-        add_range_property(server, ns, &point_node_id, &point.id, limits)?;
+    // AnalogItemType 的必选组件：工程量程以 Range 结构暴露，客户端可读下限/上限。
+    if analog && let Some(range) = point.effective_engineering_range() {
+        add_range_property(server, ns, &point_node_id, &point.id, &range)?;
     }
 
     if let Some(authorization) = authorization {
@@ -2825,10 +2815,8 @@ fn resolve_point_type_node(
 }
 
 fn default_point_type_node(point: &PointConfig) -> ua::NodeId {
-    let analog = matches!(
-        point.data_type,
-        PointDataType::Double | PointDataType::Int32 | PointDataType::Int64
-    ) && point.limits.is_some();
+    let analog =
+        point.data_type.is_numeric_scalar() && point.effective_engineering_range().is_some();
     ua::NodeId::ns0(if analog {
         UA_NS0ID_ANALOGITEMTYPE
     } else {
@@ -2957,7 +2945,8 @@ fn update_point_data_type_reference(
 /// 在线更新点位元数据：`DisplayName` 属性、元数据属性子节点、`Historizing`、父引用、类型引用与角色授权。
 ///
 /// 只用于增量热更新允许的字段（`display_name`/`description`/`point_kind`/`io_type`/
-/// `engineering_unit`/`limits` 数值变化、数据类型标量切换与历史开关变化）；点位节点本身与订阅保留。
+/// `engineering_unit`/`engineering_range`/`write_limits`（含旧 `limits`）数值变化、
+/// 数据类型标量切换与历史开关变化）；点位节点本身与订阅保留。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn update_point_metadata(
     server: &Server,
@@ -3051,36 +3040,22 @@ pub(crate) fn update_point_metadata(
         }
     }
 
-    if before.engineering_unit != after.engineering_unit
-        || before.engineering_unit_id != after.engineering_unit_id
-    {
+    if before.engineering_unit_domain() != after.engineering_unit_domain() {
         delete_meta_property(server, ns, &after.id, crate::PROPERTY_ENGINEERING_UNITS);
-        if let Some(unit) = after.engineering_unit.as_deref() {
-            add_eu_information_property(
-                server,
-                ns,
-                &node_id,
-                &after.id,
-                unit,
-                after.engineering_unit_id.unwrap_or(0),
-            )?;
+        if let Some(unit) = after.engineering_unit_domain() {
+            add_eu_information_property(server, ns, &node_id, &after.id, &unit)?;
         }
     }
 
-    if before.limits != after.limits {
+    if before.effective_engineering_range() != after.effective_engineering_range() {
         delete_meta_property(server, ns, &after.id, crate::PROPERTY_EURANGE);
-        if let Some(limits) = &after.limits {
-            add_range_property(server, ns, &node_id, &after.id, limits)?;
+        if let Some(range) = after.effective_engineering_range() {
+            add_range_property(server, ns, &node_id, &after.id, &range)?;
         }
     }
 
-    if before.access != after.access {
-        let access = match after.access {
-            PointAccess::ReadOnly => ua::AccessLevelType::NONE.with_current_read(true),
-            PointAccess::ReadWrite => ua::AccessLevelType::NONE
-                .with_current_read(true)
-                .with_current_write(true),
-        };
+    if before.access_level() != after.access_level() {
+        let access = ua_access_level(after.access_level());
         server
             .write_access_level(&node_id, &access)
             .with_context(|| format!("更新点位 {} 的 AccessLevel 失败", after.id))?;
@@ -3121,7 +3096,7 @@ pub(crate) fn update_point_metadata(
             .with_context(|| format!("添加点位 {} 的新父引用失败", after.id))?;
     }
 
-    // 实际类型定义可能随显式 type_definition 或 limits 有无（默认 AnalogItemType/BaseDataVariableType）变化。
+    // 实际类型定义可能随显式 type_definition 或工程量程有无（默认 AnalogItemType/BaseDataVariableType）变化。
     let old_type = resolve_old_point_type_node(layout, points_before, before, ns)
         .with_context(|| format!("点位 {} 的旧类型定义未注册", after.id))?;
     let new_type = resolve_point_type_node(layout, points_after, after, ns)?
@@ -3186,7 +3161,9 @@ pub(crate) fn update_point_metadata(
         )?;
     }
 
-    if (before.read_roles != after.read_roles || before.write_roles != after.write_roles)
+    if (before.read_roles != after.read_roles
+        || before.write_roles != after.write_roles
+        || before.access != after.access)
         && let Some(authorization) = authorization
     {
         authorization.unregister_point(&node_id);
@@ -4977,12 +4954,9 @@ fn add_instance_member(
 ) -> Result<()> {
     let data_type = resolver.data_type(ns, member)?;
     let value_rank = member.data_type.value_rank().unwrap_or(-1);
-    let access = match member.access.as_ref().unwrap_or(&PointAccess::ReadOnly) {
-        PointAccess::ReadOnly => ua::AccessLevelType::NONE.with_current_read(true),
-        PointAccess::ReadWrite => ua::AccessLevelType::NONE
-            .with_current_read(true)
-            .with_current_write(true),
-    };
+    let access = ua_access_level(AccessLevel::from_point_access(
+        *member.access.as_ref().unwrap_or(&PointAccess::ReadOnly),
+    ));
     let display_name = ua::LocalizedText::new("zh-CN", member.display_name())?;
     let mut attributes = ua::VariableAttributes::default()
         .with_data_type(&data_type)
@@ -5022,14 +4996,8 @@ fn add_instance_member(
     }
     if let Some(unit) = member.engineering_unit.as_deref() {
         let member_owner = format!("{owner_id}.{}", member.browse_name);
-        add_eu_property_node(
-            server,
-            ns,
-            &member_node_id,
-            &member_owner,
-            unit,
-            member.engineering_unit_id.unwrap_or(0),
-        )?;
+        let unit = EngineeringUnit::new(unit, member.engineering_unit_id.unwrap_or(0));
+        add_eu_property_node(server, ns, &member_node_id, &member_owner, &unit)?;
     }
     Ok(())
 }

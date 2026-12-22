@@ -319,9 +319,8 @@ raw = "bool"
         .register_metadata(
             "Running".into(),
             PointMetadata {
-                writable: true,
-                min: None,
-                max: None,
+                access: comm_core::AccessLevel::READ_WRITE,
+                ..PointMetadata::default()
             },
         )
         .expect("注册元信息失败");
@@ -509,9 +508,8 @@ raw = "f32"
         .register_metadata(
             "Temperature".into(),
             PointMetadata {
-                writable: true,
-                min: None,
-                max: None,
+                access: comm_core::AccessLevel::READ_WRITE,
+                ..PointMetadata::default()
             },
         )
         .expect("注册元信息失败");
@@ -609,9 +607,8 @@ address = 300
         .register_metadata(
             "Mode".into(),
             PointMetadata {
-                writable: true,
-                min: None,
-                max: None,
+                access: comm_core::AccessLevel::READ_WRITE,
+                ..PointMetadata::default()
             },
         )
         .expect("注册元信息失败");

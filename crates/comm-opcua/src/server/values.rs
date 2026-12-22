@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use comm_core::{PointValue, StructureField, StructureFieldValue, StructureValue};
 use comm_points::{
     EnumConfig, PointConfig, PointDataType, StructTypeConfig, StructTypeFieldConfig,
-    TypeMemberConfig,
+    TypeMemberConfig, WriteLimits,
 };
 use open62541::ua;
 use open62541_sys::{
@@ -14,19 +14,9 @@ use open62541_sys::{
 };
 use std::collections::HashMap;
 
-/// 外部写入范围优先取 limits；未配置时回退到 simulation 的 min/max（兼容旧配置）。
-pub(crate) fn write_limits(point: &PointConfig) -> (Option<f64>, Option<f64>) {
-    point
-        .limits
-        .as_ref()
-        .map(|limits| (Some(limits.min), Some(limits.max)))
-        .or_else(|| {
-            point
-                .simulation
-                .as_ref()
-                .map(|simulation| (Some(simulation.min), Some(simulation.max)))
-        })
-        .unwrap_or((None, None))
+/// 外部写入限制：显式 `write_limits` > 旧 `limits` > simulation 的 min/max（兼容旧配置）。
+pub(crate) fn write_limits(point: &PointConfig) -> Option<WriteLimits> {
+    point.effective_write_limits()
 }
 
 pub(crate) fn point_initial_value(
@@ -595,6 +585,6 @@ display_name = "P"
         let point = single_point(
             "id = \"T\"\ndata_type = \"double\"\ninitial_value = 1.0\naccess = \"read_write\"\n\n[points.simulation]\nenabled = true\ninterval_ms = 1000\nmode = \"increment\"\nstep = 0.1\nmin = 0.0\nmax = 10.0\n",
         );
-        assert_eq!(write_limits(&point), (Some(0.0), Some(10.0)));
+        assert_eq!(write_limits(&point), Some(WriteLimits::new(0.0, 10.0)));
     }
 }

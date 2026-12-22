@@ -559,13 +559,13 @@ impl DtspSource {
                     );
                     continue;
                 }
-                if let Err(reason) = mapped.validate(&request.value) {
+                if let Err(reason) = mapped.validate_write(&request.value) {
                     shared
                         .counters
                         .write_dropped
                         .fetch_add(1, Ordering::Relaxed);
                     comm_core::log_err!(
-                        "[Source:{}] 丢弃类型不匹配的写回 {}: {reason}",
+                        "[Source:{}] 丢弃类型不匹配或越界的写回 {}: {reason}",
                         shared.name,
                         request.point_id
                     );
@@ -1355,6 +1355,65 @@ id = "line.temp"
         let update = harness.recv_for("ValveOpening", Duration::from_secs(1));
         assert_eq!(update.value, PointValue::Double(80.0));
         assert_eq!(update.quality, PointQuality::Good);
+    }
+
+    #[test]
+    fn write_back_enforces_write_limits_from_config() {
+        let config = validated_points(&format!(
+            r#"{base}
+[points.engineering_range]
+low = 0.0
+high = 200.0
+
+[points.write_limits]
+min = 0.0
+max = 150.0
+"#,
+            base = single_point_config(
+                "ValveOpening",
+                "double",
+                "50.0",
+                "read_write",
+                "line.valve.opening"
+            )
+        ));
+        let store = store_with(&[("ValveOpening", PointValue::Double(50.0))]);
+        let calls = Arc::new(Mutex::new(Vec::<(String, PointValue)>::new()));
+        let handler_calls = Arc::clone(&calls);
+        let harness = Harness::start(config, store, move |dtsp_id: &str, value: &PointValue| {
+            handler_calls
+                .lock()
+                .unwrap()
+                .push((dtsp_id.to_owned(), value.clone()));
+            Ok(())
+        });
+
+        // 超过写入限制：即使类型正确也必须丢弃，且不得调用 DTSP 回调。
+        harness.queue.push(PointWriteRequest {
+            point_id: "ValveOpening".into(),
+            value: PointValue::Double(150.5),
+        });
+        wait_until("越界写回被丢弃", || {
+            harness.handle.stats().write_dropped == 1
+        });
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "越界写回不应调用 DTSP 回调"
+        );
+
+        // 边界值允许：write_limits.max 本身可写入。
+        harness.queue.push(PointWriteRequest {
+            point_id: "ValveOpening".into(),
+            value: PointValue::Double(150.0),
+        });
+        wait_until("边界写回成功", || {
+            harness.handle.stats().write_applied == 1
+        });
+        assert_eq!(
+            calls.lock().unwrap().as_slice(),
+            &[("line.valve.opening".to_owned(), PointValue::Double(150.0))]
+        );
+        assert_eq!(harness.handle.stats().write_dropped, 1);
     }
 
     #[test]

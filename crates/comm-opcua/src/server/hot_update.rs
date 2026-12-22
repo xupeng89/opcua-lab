@@ -1829,6 +1829,67 @@ access = "read_only""#,
     }
 
     #[test]
+    fn classifies_engineering_range_write_limits_and_unit_changes() {
+        const ENGINEERING_BASE: &str = r#"
+[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+[[points]]
+id = "Temperature"
+parent = "Process"
+browse_name = "Temperature"
+display_name = "Temperature"
+engineering_unit = "°C"
+data_type = "double"
+initial_value = 25.0
+access = "read_write"
+
+[points.engineering_range]
+low = 0.0
+high = 200.0
+
+[points.write_limits]
+min = 0.0
+max = 150.0
+"#;
+        let current = parse(ENGINEERING_BASE);
+        let unchanged =
+            classify_points_delta(&current, &parse(ENGINEERING_BASE)).expect("相同配置应为空增量");
+        assert!(unchanged.updated.is_empty());
+
+        let high_changed = ENGINEERING_BASE.replace("high = 200.0", "high = 250.0");
+        let delta = classify_points_delta(&current, &parse(&high_changed))
+            .expect("engineering_range 变化应可增量");
+        assert_eq!(delta.updated.len(), 1);
+        assert_eq!(delta.updated[0].id, "Temperature");
+
+        let max_changed = ENGINEERING_BASE.replace("max = 150.0", "max = 140.0");
+        let delta = classify_points_delta(&current, &parse(&max_changed))
+            .expect("write_limits 变化应可增量");
+        assert_eq!(delta.updated.len(), 1);
+        assert_eq!(delta.updated[0].id, "Temperature");
+
+        let unit_changed = ENGINEERING_BASE.replace(
+            r#"engineering_unit = "°C""#,
+            "engineering_unit = \"°C\"\nengineering_unit_id = 4408652",
+        );
+        let delta = classify_points_delta(&current, &parse(&unit_changed))
+            .expect("engineering_unit_id 变化应可增量");
+        assert_eq!(delta.updated.len(), 1);
+        assert_eq!(delta.updated[0].id, "Temperature");
+
+        // 移除 write_limits 与写入限制只影响写入校验，不应强制整代重建。
+        let no_limits =
+            ENGINEERING_BASE.replace("\n[points.write_limits]\nmin = 0.0\nmax = 150.0\n", "\n");
+        let delta =
+            classify_points_delta(&current, &parse(&no_limits)).expect("write_limits 移除应可增量");
+        assert_eq!(delta.updated.len(), 1);
+        assert_eq!(delta.updated[0].id, "Temperature");
+    }
+
+    #[test]
     fn identical_config_is_empty_delta() {
         let current = parse(BASE);
         let delta = classify_points_delta(&current, &parse(BASE)).expect("相同配置应为空增量");

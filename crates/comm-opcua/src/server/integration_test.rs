@@ -3145,3 +3145,223 @@ async fn translate_and_browse_path_resolve_same_target() {
     client.disconnect().await;
     server.shutdown();
 }
+
+/// 工程量程（engineering_range → EURange）与写入限制（write_limits）分离映射：
+/// - 只有 engineering_range 时按 AnalogItemType 建模并暴露 EURange，但不限制写入；
+/// - 只有 write_limits 时不产生 EURange，保持 BaseDataVariableType，写入受该范围约束；
+/// - 两者都存在时 EURange 只反映工程量程，写入只受 write_limits 约束；
+/// - EUInformation 正确映射单位名、UNECE 编码与命名空间（无编码时命名空间为空）。
+#[tokio::test]
+async fn engineering_range_and_write_limits_are_mapped_separately() {
+    const TOML: &str = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+[[points]]
+id = "Temperature"
+parent = "Process"
+browse_name = "Temperature"
+display_name = "Temperature"
+io_type = "ai"
+engineering_unit = "°C"
+engineering_unit_id = 4408652
+data_type = "double"
+initial_value = 25.0
+access = "read_write"
+
+[points.engineering_range]
+low = 0.0
+high = 200.0
+
+[points.write_limits]
+min = 0.0
+max = 150.0
+
+[[points]]
+id = "Flow"
+parent = "Process"
+browse_name = "Flow"
+display_name = "Flow"
+engineering_unit = "m³/h"
+engineering_unit_id = 4738
+data_type = "double"
+initial_value = 50.0
+access = "read_write"
+
+[points.engineering_range]
+low = 0.0
+high = 500.0
+
+[[points]]
+id = "Count"
+parent = "Process"
+browse_name = "Count"
+display_name = "Count"
+data_type = "int32"
+initial_value = 5
+access = "read_write"
+
+[points.write_limits]
+min = 0.0
+max = 100.0
+"#;
+    let store = PointStore::new(64);
+    let points: PointsConfig = toml::from_str(TOML).expect("解析配置失败");
+    comm_points::validate_points(&points).expect("配置校验失败");
+    apply_points_store(&store, &points).expect("初始化 PointStore 失败");
+
+    let server = start_server_with(&store, TOML);
+    let client = wait_connectable(&server.endpoint()).await;
+    let ns = resolve_namespace(&client, NAMESPACE_URI)
+        .await
+        .expect("解析命名空间失败");
+
+    let type_definition = async |node_id: &ua::NodeId| {
+        let browse = ua::BrowseDescription::default()
+            .with_node_id(node_id)
+            .with_reference_type_id(&ua::NodeId::ns0(UA_NS0ID_HASTYPEDEFINITION));
+        let (references, _) = client.browse(&browse).await.expect("浏览类型定义失败");
+        references
+            .first()
+            .expect("节点必须有类型定义")
+            .node_id()
+            .node_id()
+            .clone()
+    };
+    let read_range = async |name: &str| {
+        let eurange = ua::NodeId::string(ns, &format!("{name}.__meta.EURange"));
+        let value = client
+            .read_value(&eurange)
+            .await
+            .expect("读取 EURange 失败");
+        let variant = value.value().expect("EURange 没有值");
+        if let Some(range) = variant.to_scalar::<ua::Range>() {
+            (range.low(), range.high())
+        } else {
+            let extension = variant
+                .to_scalar::<ua::ExtensionObject>()
+                .expect("EURange 应为 Range 或 ExtensionObject");
+            let range = extension
+                .decoded_content::<ua::Range>()
+                .expect("EURange 应解码为 Range 结构");
+            (range.low(), range.high())
+        }
+    };
+
+    // Temperature：EURange 来自 engineering_range（0..200），不是 write_limits（0..150）。
+    let temperature = ua::NodeId::string(ns, "Temperature");
+    assert_eq!(
+        type_definition(&temperature).await,
+        ua::NodeId::ns0(UA_NS0ID_ANALOGITEMTYPE)
+    );
+    assert_eq!(read_range("Temperature").await, (0.0, 200.0));
+
+    let units_node = ua::NodeId::string(ns, "Temperature.__meta.EngineeringUnits");
+    let units_value = client
+        .read_value(&units_node)
+        .await
+        .expect("读取 EngineeringUnits 失败");
+    let info = units_value
+        .value()
+        .expect("EngineeringUnits 应有值")
+        .to_scalar::<ua::EUInformation>()
+        .expect("EngineeringUnits 应为 EUInformation 标量");
+    assert_eq!(info.display_name().text().as_str(), Some("°C"));
+    assert_eq!(info.unit_id().value(), 4408652);
+    assert_eq!(
+        info.namespace_uri().as_str(),
+        Some("http://www.opcfoundation.org/UA/units/un/cefact")
+    );
+
+    // 写入限制：边界值 150 接受，150.1 越界，200（工程量程内、写入限制外）拒绝。
+    write_typed_value(&client, &temperature, "150.0")
+        .await
+        .expect("150 为写入限制边界应允许");
+    assert_eq!(
+        store.get("Temperature").expect("点位存在").value,
+        PointValue::Double(150.0)
+    );
+    assert!(
+        write_typed_value(&client, &temperature, "150.1")
+            .await
+            .is_err(),
+        "超过 write_limits 上限应拒绝"
+    );
+    assert!(
+        write_typed_value(&client, &temperature, "200.0")
+            .await
+            .is_err(),
+        "处于工程量程内但超过写入限制仍应拒绝"
+    );
+    assert!(
+        write_typed_value(&client, &temperature, "-0.1")
+            .await
+            .is_err(),
+        "低于 write_limits 下限应拒绝"
+    );
+    assert_eq!(
+        store.get("Temperature").expect("点位存在").value,
+        PointValue::Double(150.0),
+        "被拒绝的写入不得改变 PointStore 中的值"
+    );
+
+    // Flow：只有工程量程，没有写入限制 → 写入 999 仍允许；单位映射正常。
+    let flow = ua::NodeId::string(ns, "Flow");
+    assert_eq!(
+        type_definition(&flow).await,
+        ua::NodeId::ns0(UA_NS0ID_ANALOGITEMTYPE)
+    );
+    assert_eq!(read_range("Flow").await, (0.0, 500.0));
+    let flow_units = ua::NodeId::string(ns, "Flow.__meta.EngineeringUnits");
+    let flow_info = client
+        .read_value(&flow_units)
+        .await
+        .expect("读取 Flow 单位失败")
+        .value()
+        .expect("Flow 单位应有值")
+        .to_scalar::<ua::EUInformation>()
+        .expect("Flow 单位应为 EUInformation");
+    assert_eq!(flow_info.unit_id().value(), 4738);
+    write_typed_value(&client, &flow, "999.0")
+        .await
+        .expect("只有工程量程时不应限制写入");
+    assert_eq!(
+        store.get("Flow").expect("点位存在").value,
+        PointValue::Double(999.0)
+    );
+
+    // Count：只有写入限制 → 无 EURange，保持 BaseDataVariableType；整数边界校验。
+    let count = ua::NodeId::string(ns, "Count");
+    assert_eq!(
+        type_definition(&count).await,
+        ua::NodeId::ns0(UA_NS0ID_BASEDATAVARIABLETYPE)
+    );
+    let count_range = ua::NodeId::string(ns, "Count.__meta.EURange");
+    let count_range_value = client
+        .read_value(&count_range)
+        .await
+        .expect("读取不存在节点的请求应返回 DataValue");
+    assert!(
+        count_range_value.value().is_none(),
+        "只有 write_limits 的点位不应产生 EURange"
+    );
+    write_typed_value(&client, &count, "100")
+        .await
+        .expect("整数上限边界应允许");
+    assert!(
+        write_typed_value(&client, &count, "101").await.is_err(),
+        "整数越界写入应拒绝"
+    );
+    assert!(
+        write_typed_value(&client, &count, "-1").await.is_err(),
+        "整数下界越界写入应拒绝"
+    );
+    assert_eq!(
+        store.get("Count").expect("点位存在").value,
+        PointValue::Int32(100)
+    );
+
+    let _ = tokio::time::timeout(Duration::from_secs(5), client.disconnect()).await;
+    server.shutdown();
+}

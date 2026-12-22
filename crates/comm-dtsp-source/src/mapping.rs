@@ -3,7 +3,7 @@
 //! 适配器只依赖 `comm-points` 的配置模型与 `comm-core` 的领域值类型，不感知
 //! open62541 或 DTSP 业务模块；映射规则见 `docs/DTSP-点位映射契约.md`。
 
-use comm_core::{PointValue, StructureFieldValue};
+use comm_core::{PointValue, StructureFieldValue, WriteLimits};
 use comm_points::{PointAccess, PointConfig, PointDataType, PointKind, PointsConfig};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -255,12 +255,40 @@ pub(crate) struct MappedPoint {
     pub(crate) point_id: String,
     pub(crate) dtsp_id: String,
     pub(crate) writable: bool,
+    /// 生效的外部写入限制（与 PointStore 共用同一领域规则）。
+    pub(crate) write_limits: Option<WriteLimits>,
     pub(crate) spec: ValueSpec,
 }
 
 impl MappedPoint {
     pub(crate) fn validate(&self, value: &PointValue) -> Result<(), String> {
         self.spec.validate(value)
+    }
+
+    /// 写回校验：类型规格 + 写入限制（仅对数值标量生效）。
+    ///
+    /// 与 `PointStore::write_external` 使用同一个 [`WriteLimits`] 领域类型与判定规则，
+    /// 防止 DTSP 回写路径绕过范围约束。
+    pub(crate) fn validate_write(&self, value: &PointValue) -> Result<(), String> {
+        self.validate(value)?;
+        let Some(limits) = self.write_limits else {
+            return Ok(());
+        };
+        let numeric = match value {
+            PointValue::Double(number) => Some(*number),
+            PointValue::Int32(number) => Some(f64::from(*number)),
+            PointValue::Int64(number) => Some(*number as f64),
+            _ => None,
+        };
+        if let Some(number) = numeric
+            && !limits.allows(number)
+        {
+            return Err(format!(
+                "写入值 {number} 超出写入限制 [{}, {}]",
+                limits.min, limits.max
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -316,7 +344,8 @@ pub(crate) fn build_mapping(generation: u64, config: &PointsConfig) -> Result<Ma
         let mapped = Arc::new(MappedPoint {
             point_id: point.id.clone(),
             dtsp_id: dtsp.id.clone(),
-            writable: point.access == PointAccess::ReadWrite,
+            writable: point.access_level().can_write(),
+            write_limits: point.effective_write_limits(),
             spec,
         });
         if by_dtsp
