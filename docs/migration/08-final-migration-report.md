@@ -14,9 +14,9 @@
 2. **协议适配层**：`comm-opcua` 重新实现为 `client/`（ClientHandle、NodeRef、NamespaceScope、discovery、browse、read、write、attributes、subscription、diagnostics、call、events/structure/scan/write_queue 兼容 facade）、`server/`（lifecycle、基于 `InMemoryNodeManagerImplBuilder` 的 `LabNodeManagerImpl`、LabAuthManager、values、lds stub）、`runtime/`（TaskManager、ConnectionManager、SubscriptionManager）、`security/`（证书/CA/信任/审批/轮换/预检）、`mapping`/`node_mapping`/`error`/`reliability`、`managed`/`lds`/`mdns`。
 3. **Client**：端点发现与选择、连接/会话、Namespace 动态解析、Browse、单/批量 Read/Write、方法调用（客户端）、订阅/监控项（有界通道）、心跳探测、重连/会话恢复路径、优雅关闭；`managed.rs` 全量改为 Tokio 任务，不再使用 `LocalSet`/`spawn_local`。
 4. **Server**：`ServerBuilder`→`Server::run_with(TcpListener)`；基于自定义 NodeManager 将 `PointStore` 绑定到 AddressSpace（对象层级、Variable、元数据属性节点、诊断节点）；读写校验与只读拒绝；外部 PointStore 变化经 watcher 推送订阅；多实例共享 PointStore；优雅关闭与任务回收。
-5. **安全**：None / Basic256Sha256 等策略映射、PKI 临时目录、双向 trust_list、用户名密码 + 多用户角色 AuthManager、证书生成/CA/CSR/审批/轮换/预检工具保留并修复了 async-opcua RSA 签名缓冲区问题；安全端点端到端测试通过。
+5. **安全**：None / Basic256Sha256 等策略映射、PKI 临时目录、双向 trust_list、用户名密码 + 多用户角色 AuthManager、证书生成/CA/CSR/审批/轮换/预检工具保留并修复了 async-opcua RSA 签名缓冲区问题；安全端点与 viewer/writer 多角色节点级写权限端到端测试通过。
 6. **TUI/Apps**：`comm-tui`、`opcua-client`、`opcua-server`、`opcua-client-tui`、`opcua-server-tui` 全部编译通过；`comm-tui` 109 项单测、`opcua-client-tui` 21 项、`opcua-server-tui` 11 项通过；TUI 通过兼容 facade 使用业务 API，不直接持有 async-opcua Session。
-7. **验证**：`cargo check --workspace --offline`、`cargo test --workspace --offline`（495 passed / 0 failed / 2 ignored）、`cargo clippy --workspace --offline --all-targets`、`cargo fmt --all -- --check` 通过；原型 23/23 + Python asyncua 3.0.1 双向互操作通过（迁移后 `comm-opcua` 未重跑 Python 互操作）。
+7. **验证**：`cargo check --workspace --offline`、`cargo test --workspace --offline`（**496 passed / 0 failed / 2 ignored**）、`cargo clippy --workspace --offline --all-targets -- -D warnings`（0 warning）、`cargo fmt --all -- --check` 通过；`x86_64-pc-windows-gnu` 全目标交叉检查通过；原型 23/23，且迁移后的 `comm-opcua` 通过 `examples/interop_{server,client}.rs` 与 Python asyncua 3.0.1 双向互操作（读/写/只读拒绝/订阅）。
 
 ## 2. 交付文档索引
 
@@ -60,13 +60,14 @@
 | TransferSubscriptions | 未接入（重连通过重建订阅覆盖） |
 | 写入队列持久化 | 简化实现无 JSON 持久化，重启不恢复队列 |
 | 旧 26 个集成测试 | 因直接依赖 open62541 FFI/内部布局已移除（基线 Git 历史保留）；新 e2e 覆盖读写/订阅/元数据/诊断/多实例/安全，但重连故障、多角色、压力/性能/soak/CTT 未覆盖 |
-| 跨平台 | 仅 macOS 实测；Windows/Linux/CI/Docker 未执行 |
-| 性能/长时间稳定性/CTT/Python 互操作（迁移后） | 未执行 |
-| `server/values.rs` 等未使用辅助函数 | 编译 warning 14 项，未清理 |
+| 跨平台 | macOS 实测；`x86_64-pc-windows-gnu` 交叉 `cargo check --all-targets` 通过（未在 Windows 真机/MSVC 运行测试）；Linux 目标/CI/Docker 未执行 |
+| 性能/长时间稳定性/CTT | 未执行 |
+| 第三方互操作 | 已通过双向验证：`examples/interop_server.rs`（Python asyncua 客户端读写/只读拒绝/订阅）与 `examples/interop_client.rs`（连接 Python asyncua 服务端读写/订阅） |
+| 匿名安全端点端到端 | 未单独覆盖（多角色 viewer/writer 已覆盖） |
 
 ## 5. 构建/运行注意
 
 - 纯 Rust 依赖，不再需要 CMake/mbedTLS/open62541 原生构建。
-- 若 CI 要求 `clippy -D warnings`，需先处理 07 报告列出的 14 个 dead_code warning；当前 clippy 无 error。
+- `cargo clippy --workspace --offline --all-targets -- -D warnings` 已通过（0 warning）；CI workflow 注释已更新，仍保留原系统工具步骤，未在 GitHub Actions 实跑。
 - 配置文件与 CLI 入口保持兼容；未改动 `config/`。
 - 所有改动未提交，用户可按需审阅 `git diff` 后自行 commit/push。

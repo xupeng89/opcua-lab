@@ -8,7 +8,7 @@
 
 - 安全策略、模式、证书解析、密钥匹配、X.509 摘要/SAN/有效期检查均改为 **async-opcua 0.20.1 纯 Rust 加密栈 + x509-parser**，不再调用 open62541 C API，也不需要 mbedTLS/CMake。
 - 保留原有配置字段和运维工具（证书生成、CA 签发、CSR、导入、审批、轮换、预检、信任/拒绝目录）。
-- 端到端已验证：`Basic256Sha256` + `SignAndEncrypt` 双端证书、双向信任目录、用户名密码登录成功、错误密码被拒。
+- 端到端已验证：`Basic256Sha256` + `SignAndEncrypt` 双端证书、双向信任目录、用户名密码登录成功、错误密码被拒；多角色 `viewer`/`writer` 节点级写权限限制已验证（viewer 可读不可写、store 不变；writer 可读写）。
 
 ## 2. 支持矩阵
 
@@ -57,7 +57,7 @@
 | 命令 | 结果 |
 | --- | --- |
 | `cargo test -p comm-opcua --offline --lib` | 87 passed / 0 failed（包含 safety/certificate/ca/trust/approval/rotate/precheck/initialize/import/rejected 等测试） |
-| `cargo test -p comm-opcua --offline --test security_username -- --nocapture` | 1 passed：自签名双端证书 + 双向 trust_list + Basic256Sha256/SignAndEncrypt 连接、读 20.5、写 63.5、共享 PointStore 更新；错误密码连接返回 Err |
+| `cargo test -p comm-opcua --offline --test security_username -- --nocapture` | 2 passed：① 自签名双端证书 + 双向 trust_list + Basic256Sha256/SignAndEncrypt 连接、读 20.5、写 63.5、共享 PointStore 更新、错误密码连接返回 Err；② 多用户 `viewer`/`writer` 角色 + 点位 `read_roles`/`write_roles`，viewer 写被拒（Bad 或 Err）且 store 不变，writer 写入 33.5 成功 |
 | `cargo test -p comm-opcua --offline --test async_server_client` | 1 passed：None 端点读写、只读拒绝、元数据属性、订阅推送、诊断计数、关闭 |
 | `cargo test --workspace --offline` | 全部通过（详见 07-test-report.md） |
 
@@ -66,4 +66,4 @@
 - CRL/OCSP 未生效：`crl_list` 目前仅为兼容读取路径，生产若需要吊销必须由外部网关/代理或未来上游能力补齐。
 - 服务端 CA 链校验限制如上；客户端侧 `FileTrustValidator` 已覆盖证书链、有效期、hostname、Application URI。
 - 服务端证书热加载/热轮换未实现，需要重启 Server 实例；轮换工具与审批工作流继续保留。
-- 安全测试当前覆盖自签名证书 + 双向 trust_list；CA 签发叶子仅 CLI/单元级工具测试覆盖，未加端到端安全会话用例。
+- 安全测试覆盖自签名证书 + 双向 trust_list、单管理员用户、多角色节点级写权限与错误密码；CA 签发叶子仅 CLI/单元级工具测试覆盖，未加端到端安全会话用例；匿名安全端点未单独做端到端用例。

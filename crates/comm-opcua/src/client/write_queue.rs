@@ -147,7 +147,7 @@ impl WriteTarget {
 
 fn decode_hex(text: &str) -> Result<Vec<u8>> {
     let text = text.trim_start_matches("0x");
-    anyhow::ensure!(text.len() % 2 == 0, "十六进制长度必须为偶数");
+    anyhow::ensure!(text.len().is_multiple_of(2), "十六进制长度必须为偶数");
     let mut bytes = Vec::with_capacity(text.len() / 2);
     for chunk in text.as_bytes().chunks(2) {
         let pair = std::str::from_utf8(chunk)?;
@@ -394,9 +394,7 @@ pub async fn flush_one(
     scope: &NamespaceScope,
     timeout: Duration,
 ) -> Option<WriteQueueOutcome> {
-    let Some(front) = queue.items.front() else {
-        return None;
-    };
+    let front = queue.items.front()?;
     let now = SystemTime::now();
     if front.is_expired(now, queue.max_age) {
         return drop_front(queue, WriteQueueState::Expired, "写入条目已过期");
@@ -440,11 +438,8 @@ pub async fn flush_one(
         Ok(Ok(())) => Some(WriteQueueOutcome::Wrote { label: item.label }),
         Ok(Err(error)) => match classify_write_error(&error) {
             WriteFailureKind::Retryable => {
-                let state = if item.mark_retryable() {
-                    item.state
-                } else {
-                    item.state
-                };
+                let _ = item.mark_retryable();
+                let state = item.state;
                 let label = item.label.clone();
                 let reason = format!("{error:#}");
                 queue.items.push_front(item);

@@ -2,8 +2,8 @@
 
 use anyhow::{Context, Result};
 use opcua::types::{
-    BrowseDescription, BrowseDirection, ExpandedNodeId, NodeClass as UaNodeClass, NodeId,
-    QualifiedName, ReferenceDescription, ReferenceTypeId, TimestampsToReturn,
+    BrowseDescription, BrowseDirection, ExpandedNodeId, Identifier, NodeClass as UaNodeClass,
+    NodeId, ReferenceDescription, ReferenceTypeId,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -193,7 +193,10 @@ pub async fn browse_tree_scoped(
         let mut pending = Vec::new();
         for reference in references {
             let reference_type = &reference.reference_type_id;
-            if *reference_type == NodeId::from(ReferenceTypeId::HasProperty) {
+            if reference_type.namespace == 0
+                && reference_type.identifier
+                    == Identifier::Numeric(ReferenceTypeId::HasProperty as u32)
+            {
                 continue;
             }
             if !reference.is_forward {
@@ -241,15 +244,10 @@ pub async fn browse_tree_scoped(
             } else {
                 None
             };
+            let raw_name: &str = reference.browse_name.name.as_ref();
             let browse_name = scope
-                .display_name(
-                    child_id.namespace,
-                    &reference.browse_name.name.to_string(),
-                    root_level,
-                )
-                .unwrap_or_else(|| {
-                    strip_namespace_prefix(&reference.browse_name.name.to_string()).to_owned()
-                });
+                .display_name(child_id.namespace, raw_name, root_level)
+                .unwrap_or_else(|| strip_namespace_prefix(raw_name).to_owned());
 
             children.push(BrowseNode {
                 node_id: NodeRef::from(child_id.clone()),
@@ -272,82 +270,3 @@ pub async fn browse_tree_scoped(
     }
     Ok(roots)
 }
-
-/// 层级路径解析结果。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum PathResolution {
-    Found(NodeRef),
-    NotFound(String),
-}
-
-/// 简化实现：从 Objects(85) 按 browse name 逐层匹配；暂不使用 TranslateBrowsePaths。
-pub(crate) async fn translate_path(
-    client: &ClientHandle,
-    namespace_index: u16,
-    segments: &[&str],
-) -> Result<PathResolution> {
-    browse_path(client, namespace_index, segments).await
-}
-
-pub(crate) async fn browse_path(
-    client: &ClientHandle,
-    namespace_index: u16,
-    segments: &[&str],
-) -> Result<PathResolution> {
-    if segments.is_empty() || segments.iter().any(|segment| segment.is_empty()) {
-        return Ok(PathResolution::NotFound("路径为空或包含空段".into()));
-    }
-    if segments.len() > MAX_BROWSE_DEPTH {
-        return Ok(PathResolution::NotFound(format!(
-            "路径深度 {} 超过浏览上限 {MAX_BROWSE_DEPTH}",
-            segments.len()
-        )));
-    }
-    let mut current = vec![NodeId::new(0, 85u32)];
-    for (depth, segment) in segments.iter().enumerate() {
-        let mut next = HashSet::new();
-        for parent in &current {
-            for reference in browse_all(client, parent).await? {
-                if !reference.is_forward {
-                    continue;
-                }
-                if reference.reference_type_id == NodeId::from(ReferenceTypeId::HasProperty) {
-                    continue;
-                }
-                let expanded = &reference.node_id;
-                if expanded.server_index != 0 || !expanded.namespace_uri.is_null() {
-                    continue;
-                }
-                let child_id = expanded.node_id.clone();
-                if child_id.namespace != namespace_index {
-                    continue;
-                }
-                if strip_namespace_prefix(&reference.browse_name.name.to_string()) != *segment {
-                    continue;
-                }
-                next.insert(child_id);
-            }
-        }
-        if next.is_empty() {
-            return Ok(PathResolution::NotFound(format!(
-                "Browse 在第 {} 段未找到 {segment}",
-                depth + 1
-            )));
-        }
-        current = next.into_iter().collect();
-    }
-    if current.len() != 1 {
-        return Ok(PathResolution::NotFound(format!(
-            "Browse 返回 {} 个匹配节点，无法唯一解析",
-            current.len()
-        )));
-    }
-    match current.pop() {
-        Some(node_id) => Ok(PathResolution::Found(NodeRef::from(node_id))),
-        None => Ok(PathResolution::NotFound("Browse 未找到匹配节点".into())),
-    }
-}
-
-/// 兼容旧信号：去掉未使用导入警告。
-#[allow(dead_code)]
-fn _unused(_: QualifiedName, _: TimestampsToReturn) {}

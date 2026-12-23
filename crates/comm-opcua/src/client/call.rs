@@ -182,7 +182,7 @@ pub async fn read_method_arguments(
         .references
         .unwrap_or_default()
         .into_iter()
-        .find(|reference| reference.browse_name.name.to_string() == "InputArguments")
+        .find(|reference| reference.browse_name.name.as_ref() == "InputArguments")
     else {
         return Ok(Vec::new());
     };
@@ -241,7 +241,7 @@ fn parse_argument_value(argument: &MethodArgument, raw: &str) -> Result<Variant>
             .map(str::trim)
             .filter(|item| !item.is_empty())
             .map(|item| {
-                parse_text_for_data_type(item, element.clone())
+                parse_text_for_data_type(item, element)
                     .map_err(|reason| anyhow::anyhow!("{reason}"))
             })
             .collect::<Result<Vec<_>>>()

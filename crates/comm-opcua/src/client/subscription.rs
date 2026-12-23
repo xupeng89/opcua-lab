@@ -434,10 +434,10 @@ impl SubscriptionSession {
             anyhow::bail!("DeleteMonitoredItems 被拒绝: {status}");
         }
         let mut runtime = lock_runtime(&self.runtime);
-        if let Some(item) = runtime.items.remove(&monitored_item_id) {
-            if let Ok(mut handles) = self.handles.write() {
-                handles.remove(&item.client_handle);
-            }
+        if let Some(item) = runtime.items.remove(&monitored_item_id)
+            && let Ok(mut handles) = self.handles.write()
+        {
+            handles.remove(&item.client_handle);
         }
         Ok(())
     }
@@ -607,8 +607,7 @@ impl SubscriptionSession {
                 "CreateMonitoredItems 返回结果数量不匹配"
             );
             let mut first_error = None;
-            for ((client_handle, point_id, node_id), item) in
-                local_entries.into_iter().zip(created.into_iter())
+            for ((client_handle, point_id, node_id), item) in local_entries.into_iter().zip(created)
             {
                 let status = item.result.status_code;
                 if status.is_bad() {

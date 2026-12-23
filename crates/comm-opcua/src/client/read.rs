@@ -61,14 +61,9 @@ where
         .enumerate()
         .map(|(index, (node_id, data_value))| {
             let value = data_value.value.as_ref().map(|variant| {
-                schemas
-                    .get(index)
-                    .and_then(Option::as_ref)
-                    .and_then(|_schema| {
-                        // 结构 schema 解码将在结构注册表迁移完成后启用。
-                        None::<String>
-                    })
-                    .unwrap_or_else(|| variant_to_string(variant))
+                // 结构 schema 解码将在结构注册表迁移完成后启用。
+                let _ = schemas.get(index).and_then(Option::as_ref);
+                variant_to_string(variant)
             });
             let status = data_value.status.unwrap_or(opcua::types::StatusCode::Good);
             BatchReadItem {

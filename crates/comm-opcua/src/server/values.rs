@@ -4,14 +4,12 @@
 
 use anyhow::{Context, Result};
 use comm_core::{PointValue, StructureField, StructureFieldValue, StructureValue};
-use comm_points::{
-    EnumConfig, PointConfig, PointDataType, StructTypeConfig, StructTypeFieldConfig,
-    TypeMemberConfig, WriteLimits,
-};
-use opcua::types::{DataTypeId, NodeId as UaNodeId};
-use std::collections::HashMap;
+use comm_points::{EnumConfig, PointConfig, PointDataType, StructTypeConfig};
+#[cfg(test)]
+use comm_points::{StructTypeFieldConfig, WriteLimits};
 
 /// 外部写入限制：显式 `write_limits` > 旧 `limits` > simulation 的 min/max（兼容旧配置）。
+#[cfg(test)]
 pub(crate) fn write_limits(point: &PointConfig) -> Option<WriteLimits> {
     point.effective_write_limits()
 }
@@ -191,99 +189,8 @@ pub(crate) fn structure_value_from_toml<'a>(
     Ok(StructureValue { fields })
 }
 
-/// 解析类型成员的可选初始值；无 initial_value 返回 `Ok(None)`。
-pub(crate) fn member_initial_value(
-    member: &TypeMemberConfig,
-    enums: &HashMap<String, EnumConfig>,
-    struct_types: &HashMap<String, StructTypeConfig>,
-) -> Result<Option<PointValue>> {
-    let Some(value) = member.initial_value.as_ref() else {
-        return Ok(None);
-    };
-    let result = match member.data_type {
-        PointDataType::Boolean => {
-            PointValue::Boolean(value.as_bool().context("Boolean 初始值必须为 true/false")?)
-        }
-        PointDataType::Int32 => {
-            let n = value.as_integer().context("Int32 初始值必须为整数")?;
-            PointValue::Int32(i32::try_from(n)?)
-        }
-        PointDataType::Int64 => {
-            let n = value.as_integer().context("Int64 初始值必须为整数")?;
-            PointValue::Int64(n)
-        }
-        PointDataType::Double => {
-            let n = value
-                .as_float()
-                .or_else(|| value.as_integer().map(|n| n as f64))
-                .context("Double 初始值必须为数字")?;
-            anyhow::ensure!(n.is_finite(), "Double 初始值不能是 NaN/Infinity");
-            PointValue::Double(n)
-        }
-        PointDataType::String => PointValue::String(
-            value
-                .as_str()
-                .context("String 初始值必须为字符串")?
-                .to_owned(),
-        ),
-        PointDataType::DoubleArray => {
-            let items = value.as_array().context("DoubleArray 初始值必须为数组")?;
-            let numbers = items
-                .iter()
-                .map(|item| {
-                    item.as_float()
-                        .or_else(|| item.as_integer().map(|n| n as f64))
-                        .context("DoubleArray 元素必须是数字")
-                })
-                .collect::<Result<Vec<f64>>>()?;
-            anyhow::ensure!(
-                numbers.iter().all(|number| number.is_finite()),
-                "DoubleArray 元素不能是 NaN/Infinity"
-            );
-            PointValue::DoubleArray(numbers)
-        }
-        PointDataType::Int32Array => {
-            let items = value.as_array().context("Int32Array 初始值必须为数组")?;
-            let numbers = items
-                .iter()
-                .map(|item| {
-                    let n = item.as_integer().context("Int32Array 元素必须是整数")?;
-                    Ok(i32::try_from(n)?)
-                })
-                .collect::<Result<Vec<i32>>>()?;
-            PointValue::Int32Array(numbers)
-        }
-        PointDataType::Enum => {
-            let enum_type = member
-                .enum_type
-                .as_deref()
-                .with_context(|| format!("枚举成员 {} 缺少 enum_type", member.browse_name))?;
-            let enum_config = enums
-                .get(enum_type)
-                .with_context(|| format!("找不到枚举类型 {enum_type}"))?;
-            let resolved = enum_config
-                .resolve_value(value)
-                .map_err(anyhow::Error::msg)?;
-            PointValue::Int32(resolved)
-        }
-        PointDataType::Structure => {
-            let struct_name = member
-                .struct_type
-                .as_deref()
-                .with_context(|| format!("结构成员 {} 缺少 struct_type", member.browse_name))?;
-            let struct_type = struct_types
-                .get(struct_name)
-                .with_context(|| format!("找不到结构类型 {struct_name}"))?;
-            let structure =
-                structure_value_from_toml(value, struct_type, |enum_name| enums.get(enum_name))?;
-            PointValue::Structure(structure)
-        }
-        PointDataType::Struct => anyhow::bail!("struct 成员不支持 initial_value"),
-    };
-    Ok(Some(result))
-}
-
 /// 单个结构字段的零值（未配置初始值且无法从旧值保留时使用）。
+#[cfg(test)]
 fn zero_structure_field_value(field: &StructTypeFieldConfig) -> StructureFieldValue {
     match field.data_type {
         PointDataType::Boolean => StructureFieldValue::Boolean(false),
@@ -295,6 +202,7 @@ fn zero_structure_field_value(field: &StructTypeFieldConfig) -> StructureFieldVa
     }
 }
 
+#[cfg(test)]
 fn field_value_matches(field: &StructTypeFieldConfig, value: &StructureFieldValue) -> bool {
     matches!(
         (field.data_type, value),
@@ -309,6 +217,7 @@ fn field_value_matches(field: &StructTypeFieldConfig, value: &StructureFieldValu
     )
 }
 
+#[cfg(test)]
 fn fields_are_compatible(old: &StructTypeFieldConfig, next: &StructTypeFieldConfig) -> bool {
     old.data_type == next.data_type
         && (old.data_type != PointDataType::Enum || old.enum_type == next.enum_type)
@@ -316,6 +225,7 @@ fn fields_are_compatible(old: &StructTypeFieldConfig, next: &StructTypeFieldConf
 
 /// 把旧结构布局下的结构值迁移到新布局：同名字段类型一致时保留当前值，新增或类型变化的
 /// 字段优先采用新初始值中同名字段，缺省回退字段零值；已删除字段丢弃，顺序按新定义。
+#[cfg(test)]
 pub(crate) fn migrate_structure_value(
     old_fields: &[StructTypeFieldConfig],
     new_fields: &[StructTypeFieldConfig],
@@ -346,55 +256,6 @@ pub(crate) fn migrate_structure_value(
         })
         .collect();
     StructureValue { fields }
-}
-
-/// 结构成员在当前配置下的默认结构值：有 initial_value 按新定义解析，否则各字段取零值。
-pub(crate) fn member_structure_default(
-    member: &TypeMemberConfig,
-    enums: &[EnumConfig],
-    struct_types: &[StructTypeConfig],
-) -> Result<Option<StructureValue>> {
-    if member.data_type != PointDataType::Structure {
-        return Ok(None);
-    }
-    let struct_name = member
-        .struct_type
-        .as_deref()
-        .with_context(|| format!("结构成员 {} 缺少 struct_type", member.browse_name))?;
-    let struct_type = struct_types
-        .iter()
-        .find(|item| item.id == struct_name)
-        .with_context(|| format!("找不到结构类型 {struct_name}"))?;
-    let value = match member.initial_value.as_ref() {
-        Some(raw) => structure_value_from_toml(raw, struct_type, |enum_name| {
-            enums.iter().find(|item| item.id == enum_name)
-        })?,
-        None => StructureValue {
-            fields: struct_type
-                .fields
-                .iter()
-                .map(|field| StructureField {
-                    name: field.name.clone(),
-                    value: zero_structure_field_value(field),
-                })
-                .collect(),
-        },
-    };
-    Ok(Some(value))
-}
-
-pub(crate) fn point_ua_data_type(data_type: PointDataType) -> UaNodeId {
-    let id = match data_type {
-        PointDataType::Boolean => DataTypeId::Boolean,
-        PointDataType::Int32 | PointDataType::Int32Array => DataTypeId::Int32,
-        PointDataType::Int64 => DataTypeId::Int64,
-        PointDataType::Double | PointDataType::DoubleArray => DataTypeId::Double,
-        PointDataType::String => DataTypeId::String,
-        PointDataType::Struct => DataTypeId::String,
-        PointDataType::Enum => DataTypeId::Int32,
-        PointDataType::Structure => DataTypeId::Structure,
-    };
-    UaNodeId::from(id)
 }
 
 #[cfg(test)]

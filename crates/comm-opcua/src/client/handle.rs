@@ -13,11 +13,7 @@ use comm_config::OpcuaConfig;
 use comm_core::{CommunicationEvent, ConnectionState};
 use opcua::{
     client::{ClientBuilder, IdentityToken, Session, SessionPollResult},
-    crypto::SecurityPolicy as UaSecurityPolicy,
-    types::{
-        EndpointDescription, MessageSecurityMode as UaMessageSecurityMode, NodeId, StatusCode,
-        UserTokenPolicy, UserTokenType, Variant,
-    },
+    types::{EndpointDescription, NodeId, StatusCode, UserTokenPolicy, UserTokenType, Variant},
 };
 use std::{
     sync::{
@@ -437,12 +433,4 @@ pub fn classify_status(code: StatusCode, context: impl Into<String>) -> OpcuaErr
     } else {
         OpcuaError::status(code, context)
     }
-}
-
-/// 供其它模块复用：把 `SecurityPolicy` / `SecurityMode` 转成 async-opcua 类型。
-pub(crate) fn ua_security_parts(
-    policy: crate::security::SecurityPolicy,
-    mode: crate::security::SecurityMode,
-) -> (UaSecurityPolicy, UaMessageSecurityMode) {
-    (policy.to_ua(), mode.to_ua())
 }

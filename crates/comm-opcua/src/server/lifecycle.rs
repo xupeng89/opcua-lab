@@ -443,8 +443,6 @@ pub async fn start_server_instance(
     }
     let ua_policy = security.policy.to_ua();
     let ua_mode = security.mode.to_ua();
-    let is_secure = security.is_secure();
-
     let mut builder = ServerBuilder::new()
         .application_name(opcua.application_uri.as_str())
         .application_uri(opcua.application_uri.as_str())
@@ -555,11 +553,7 @@ pub async fn start_server_instance(
         .map_err(OpcuaError::Internal)?;
 
     let endpoint = format!("opc.tcp://{host}:{port}{path}");
-    let secure_endpoint = if is_secure {
-        endpoint.clone()
-    } else {
-        endpoint.clone()
-    };
+    let secure_endpoint = endpoint.clone();
     Ok(RunningServer {
         endpoint,
         secure_endpoint,
@@ -609,7 +603,7 @@ pub fn run_server_with_source(
         .context("创建 Server 主运行时失败")?;
     let _ = signal_thread;
 
-    let result = thread::scope(|scope| -> Result<()> {
+    thread::scope(|scope| -> Result<()> {
         let source_name = source.name().to_owned();
         let sink_store = point_store.clone();
         let sink_shutdown = Arc::clone(&shutdown);
@@ -673,8 +667,7 @@ pub fn run_server_with_source(
         point_store.shutdown();
         let _ = source_thread.join();
         server_result
-    });
-    result
+    })
 }
 
 async fn wait_for_shutdown_signal() {

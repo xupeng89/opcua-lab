@@ -38,10 +38,6 @@ impl PreparedWrite {
         &self.node_id
     }
 
-    pub(crate) fn value(&self) -> &DataValue {
-        &self.value
-    }
-
     pub(crate) fn set_node_id(&mut self, node_id: NodeRef) {
         self.node_id = node_id;
     }
@@ -83,11 +79,11 @@ pub fn write_failure_kind(status: &StatusCode) -> WriteFailureKind {
 pub fn classify_write_error(error: &anyhow::Error) -> WriteFailureKind {
     error
         .downcast_ref::<crate::error::OpcuaError>()
-        .and_then(|error| match error {
-            crate::error::OpcuaError::Status { code, .. } => Some(write_failure_kind(code)),
-            crate::error::OpcuaError::Timeout(_) => Some(WriteFailureKind::Unknown),
-            crate::error::OpcuaError::NotConnected(_) => Some(WriteFailureKind::Retryable),
-            _ => Some(WriteFailureKind::Rejected),
+        .map(|error| match error {
+            crate::error::OpcuaError::Status { code, .. } => write_failure_kind(code),
+            crate::error::OpcuaError::Timeout(_) => WriteFailureKind::Unknown,
+            crate::error::OpcuaError::NotConnected(_) => WriteFailureKind::Retryable,
+            _ => WriteFailureKind::Rejected,
         })
         .unwrap_or(WriteFailureKind::Rejected)
 }
@@ -101,14 +97,7 @@ fn data_type_from_node_id(node_id: &NodeRef) -> PointDataType {
         "Int32" | "UInt32" | "Int16" | "UInt16" | "Byte" | "SByte" | "Enumeration" => {
             PointDataType::Int32
         }
-        other => {
-            let lower = node_id.to_string().to_ascii_lowercase();
-            if lower.is_empty() || other == "Unknown" {
-                PointDataType::Int32
-            } else {
-                PointDataType::Int32
-            }
-        }
+        _ => PointDataType::Int32,
     }
 }
 

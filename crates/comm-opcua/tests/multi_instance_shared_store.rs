@@ -139,7 +139,7 @@ async fn two_servers_share_point_store_and_notify_cross_instance() {
     assert_eq!(update.quality, PointQuality::Good);
 
     // 外部写入直写共享 store 后，A/B 都能读到新值。
-    store.update_with_quality_at(
+    let _ = store.update_with_quality_at(
         "temp",
         PointValue::Double(91.25),
         PointQuality::Good,

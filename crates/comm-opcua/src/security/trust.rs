@@ -369,6 +369,23 @@ fn der_bytes(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// 文件名安全化：保留 ASCII 字母数字、`_`、`-`，其余替换为 `_`，最长 48 字符。
+fn sanitize_file_stem(name: &str) -> String {
+    let mut out = String::new();
+    for ch in name.chars().take(48) {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        "certificate".to_owned()
+    } else {
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -559,22 +576,5 @@ mod tests {
         );
         assert_eq!(count_certificate_files(&directory.join("none")), 0);
         let _ = fs::remove_dir_all(directory);
-    }
-}
-
-/// 文件名安全化：保留 ASCII 字母数字、`_`、`-`，其余替换为 `_`，最长 48 字符。
-fn sanitize_file_stem(name: &str) -> String {
-    let mut out = String::new();
-    for ch in name.chars().take(48) {
-        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
-            out.push(ch);
-        } else {
-            out.push('_');
-        }
-    }
-    if out.is_empty() {
-        "certificate".to_owned()
-    } else {
-        out
     }
 }

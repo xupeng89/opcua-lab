@@ -210,14 +210,16 @@ pub fn register_server(
             .context("GetEndpoints 超时")?
             .unwrap_or_default();
         let _ = endpoints;
-        let mut registered = opcua::types::RegisteredServer::default();
-        registered.server_uri = server.server_uri.as_str().into();
-        registered.product_uri = server.product_uri.as_str().into();
-        registered.server_names = Some(vec![opcua::types::LocalizedText::new(
-            "",
-            &server.server_name,
-        )]);
-        registered.is_online = server.is_online;
+        let registered = opcua::types::RegisteredServer {
+            server_uri: server.server_uri.as_str().into(),
+            product_uri: server.product_uri.as_str().into(),
+            server_names: Some(vec![opcua::types::LocalizedText::new(
+                "",
+                &server.server_name,
+            )]),
+            is_online: server.is_online,
+            ..Default::default()
+        };
         let endpoint = opcua::types::EndpointDescription::from((
             lds_url.as_str(),
             "http://opcfoundation.org/UA/SecurityPolicy#None",

@@ -123,7 +123,6 @@ impl ServerShared {
 }
 
 pub struct LabNodeManagerImpl {
-    namespace_index: u16,
     name: String,
     shared: ServerShared,
     #[allow(dead_code)]
@@ -156,7 +155,6 @@ impl InMemoryNodeManagerImplBuilder for LabNodeManagerBuilder {
                 ordered.push(uri.clone());
             }
         }
-        let mut primary_index = 0;
         let mut namespace_map = HashMap::new();
         {
             let mut type_tree = context.type_tree.write();
@@ -164,9 +162,6 @@ impl InMemoryNodeManagerImplBuilder for LabNodeManagerBuilder {
                 let idx = type_tree.namespaces_mut().add_namespace(uri.as_str());
                 address_space.add_namespace(uri.as_str(), idx);
                 namespace_map.insert(uri.clone(), idx);
-                if *uri == self.primary_namespace {
-                    primary_index = idx;
-                }
             }
         }
         *self
@@ -175,7 +170,6 @@ impl InMemoryNodeManagerImplBuilder for LabNodeManagerBuilder {
             .write()
             .unwrap_or_else(|e| e.into_inner()) = namespace_map;
         LabNodeManagerImpl {
-            namespace_index: primary_index,
             name: "opcua-lab".to_owned(),
             shared: self.shared,
             node_managers: context.node_managers.clone(),

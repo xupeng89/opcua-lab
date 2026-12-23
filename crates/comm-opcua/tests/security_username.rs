@@ -2,7 +2,7 @@
 
 use std::{collections::HashMap, fs, path::Path, time::Duration};
 
-use comm_config::{OpcuaConfig, SecurityConfig};
+use comm_config::{OpcuaConfig, SecurityConfig, UserConfig};
 use comm_core::PointStore;
 use comm_opcua::{
     client::{ClientHandle, NodeRef},
@@ -184,5 +184,154 @@ async fn secure_signed_encrypted_session_with_username_auth() {
     let bad_security = SecuritySettings::from_config(&bad).unwrap();
     let result = ClientHandle::connect(&bad, &bad_security).await;
     assert!(result.is_err(), "错误密码不应建立会话");
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn role_points() -> PointsConfig {
+    toml::from_str(
+        r#"
+[[objects]]
+id = "plant"
+browse_name = "Plant"
+display_name = "Plant"
+
+[[points]]
+id = "temp"
+parent = "plant"
+browse_name = "Temperature"
+display_name = "Temperature"
+data_type = "double"
+initial_value = 20.5
+access = "read_write"
+read_roles = ["viewer", "writer"]
+write_roles = ["writer"]
+"#,
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn role_based_write_permission_is_enforced_over_secure_session() {
+    let root = temp_root("roles");
+    let server_uri = "urn:opcua-lab:role-server";
+    let client_uri = "urn:opcua-lab:role-client";
+    let port = free_port();
+    let endpoint = format!("opc.tcp://127.0.0.1:{port}/opcua-lab");
+
+    let server_dir = root.join("server");
+    let client_dir = root.join("client");
+    let server_trust = root.join("server-trust");
+    let client_trust = root.join("client-trust");
+    for dir in [&server_dir, &client_dir, &server_trust, &client_trust] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let server_cert = server_dir.join("server.der");
+    let server_key = server_dir.join("server.key");
+    let server_generated =
+        generate_self_signed(&CertificateSpec::for_server(&endpoint, server_uri).unwrap()).unwrap();
+    write_generated(&server_cert, &server_key, &server_generated, false).unwrap();
+    let client_cert = client_dir.join("client.der");
+    let client_key = client_dir.join("client.key");
+    let client_generated = generate_self_signed(&CertificateSpec::for_client(client_uri)).unwrap();
+    write_generated(&client_cert, &client_key, &client_generated, false).unwrap();
+    fs::write(
+        server_trust.join("client.der"),
+        &client_generated.certificate_der,
+    )
+    .unwrap();
+    fs::write(
+        client_trust.join("server.der"),
+        &server_generated.certificate_der,
+    )
+    .unwrap();
+
+    let mut server_security = base_security(&server_cert, &server_key, &server_trust);
+    server_security.username = None;
+    server_security.password = None;
+    server_security.users = vec![
+        UserConfig {
+            username: "viewer".to_owned(),
+            password: "view-password".to_owned(),
+            role: "viewer".to_owned(),
+        },
+        UserConfig {
+            username: "writer".to_owned(),
+            password: "write-password".to_owned(),
+            role: "writer".to_owned(),
+        },
+    ];
+    let client_security = base_security(&client_cert, &client_key, &client_trust);
+
+    let server_config = config(port, server_uri, server_security);
+    let points = role_points();
+    let store = PointStore::new(64);
+    sync_points_to_store(&store, &points).unwrap();
+    let cancel = CancellationToken::new();
+    let server =
+        start_server_instance(&server_config, &points, store.clone(), cancel.child_token())
+            .await
+            .expect("start role server");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let ns = *server
+        .shared()
+        .namespaces
+        .read()
+        .unwrap()
+        .get("urn:opcua-lab:test")
+        .unwrap();
+    let node = NodeRef::string(ns, "temp");
+
+    // viewer：可读、不可写。
+    let mut viewer_config = config(port, client_uri, client_security.clone());
+    let security = viewer_config.security.as_mut().unwrap();
+    security.username = Some("viewer".to_owned());
+    security.password = Some("view-password".to_owned());
+    let viewer = ClientHandle::connect(
+        &viewer_config,
+        &SecuritySettings::from_config(&viewer_config).unwrap(),
+    )
+    .await
+    .expect("connect viewer");
+    assert_eq!(
+        viewer.read_value(&node).await.expect("viewer read").value,
+        Some(Variant::Double(20.5))
+    );
+    if let Ok(status) = viewer.write_value(&node, Variant::Double(99.0)).await {
+        assert!(status.is_bad(), "viewer 写入应返回 Bad，实际 {status}");
+    }
+    assert_eq!(
+        store.get("temp").unwrap().value,
+        comm_core::PointValue::Double(20.5),
+        "viewer 被拒写入后 store 不应改变"
+    );
+    viewer.disconnect().await.expect("disconnect viewer");
+
+    // writer：可读可写。
+    let mut writer_config = config(port, client_uri, client_security);
+    let security = writer_config.security.as_mut().unwrap();
+    security.username = Some("writer".to_owned());
+    security.password = Some("write-password".to_owned());
+    let writer = ClientHandle::connect(
+        &writer_config,
+        &SecuritySettings::from_config(&writer_config).unwrap(),
+    )
+    .await
+    .expect("connect writer");
+    assert_eq!(
+        writer.read_value(&node).await.expect("writer read").value,
+        Some(Variant::Double(20.5))
+    );
+    let status = writer
+        .write_value(&node, Variant::Double(33.5))
+        .await
+        .expect("writer write");
+    assert_eq!(status, StatusCode::Good);
+    assert_eq!(
+        store.get("temp").unwrap().value,
+        comm_core::PointValue::Double(33.5)
+    );
+    writer.disconnect().await.expect("disconnect writer");
+    server.shutdown().await.expect("shutdown role server");
     let _ = fs::remove_dir_all(&root);
 }

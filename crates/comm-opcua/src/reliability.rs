@@ -277,13 +277,13 @@ pub(crate) async fn wait_for_reconnection(
             )),
         )
         .await;
-        if let Ok(Ok(data_value)) = probe {
-            if data_value.status.is_none_or(|status| status.is_good()) {
-                return match expected_token {
-                    Some(expected) => client.session_token_fingerprint() == expected,
-                    None => true,
-                };
-            }
+        if let Ok(Ok(data_value)) = probe
+            && data_value.status.is_none_or(|status| status.is_good())
+        {
+            return match expected_token {
+                Some(expected) => client.session_token_fingerprint() == expected,
+                None => true,
+            };
         }
     }
 }
