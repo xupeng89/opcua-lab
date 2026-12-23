@@ -84,8 +84,9 @@ impl PointMetadata {
     }
 
     /// 格式化一个读到的 Variant：结构点解码为 JSON，其余走通用文本格式。
+    #[cfg(test)]
     #[must_use]
-    pub fn format_variant(&self, variant: &ua::Variant) -> String {
+    pub(crate) fn format_variant(&self, variant: &ua::Variant) -> String {
         if let Some(schema) = &self.struct_schema
             && let Some(json) = super::structure::decode_structure_variant(variant, schema)
         {

@@ -111,7 +111,7 @@ impl SecurityMode {
         }
     }
 
-    pub const fn to_ua(self) -> ua::MessageSecurityMode {
+    pub(crate) const fn to_ua(self) -> ua::MessageSecurityMode {
         match self {
             Self::None => ua::MessageSecurityMode::NONE,
             Self::Sign => ua::MessageSecurityMode::SIGN,
@@ -386,7 +386,7 @@ impl SecuritySettings {
     }
 
     /// 载入本端证书与私钥（DER/PEM 均可）。
-    pub fn load_certificate(&self) -> Result<(Certificate, PrivateKey)> {
+    pub(crate) fn load_certificate(&self) -> Result<(Certificate, PrivateKey)> {
         let (certificate, private_key) = self.load_certificate_bytes()?;
 
         Ok((
@@ -416,7 +416,7 @@ impl SecuritySettings {
     ///
     /// open62541 在加载 CRL 后，若证书签发者不被任何 CRL 覆盖会按吊销状态未知拒绝，
     /// 因此 `crl_list` 必须覆盖信任列表中的所有签发者。
-    pub fn server_trust_list(&self) -> Result<ua::TrustListDataType> {
+    pub(crate) fn server_trust_list(&self) -> Result<ua::TrustListDataType> {
         let certificates = self.trust_certificates()?;
         let trusted: Vec<ua::String> = certificates.iter().map(|der| der_string(der)).collect();
         let mut trust_list = ua::TrustListDataType::init().with_trusted_certificates(&trusted);
@@ -546,7 +546,7 @@ impl SecuritySettings {
     ///
     /// 底层是 mbedtls memory store：校验签名链与有效期；CRL 仍未启用。
     /// 信任目录应放根 CA（或直接信任的叶子）证书，不再要求与被校验证书逐字节相同。
-    pub fn certificate_verification(&self) -> Result<ua::CertificateVerification> {
+    pub(crate) fn certificate_verification(&self) -> Result<ua::CertificateVerification> {
         let certificates = self.trust_certificates()?;
         let trusted: Vec<ua::String> = certificates.iter().map(|der| der_string(der)).collect();
         let trust_list = ua::TrustListDataType::init().with_trusted_certificates(&trusted);

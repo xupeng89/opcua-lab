@@ -1,7 +1,7 @@
-pub mod authorization;
+pub(crate) mod authorization;
 pub mod client;
 pub mod common;
-pub mod data_source;
+pub(crate) mod data_source;
 pub mod lds;
 pub mod managed;
 pub mod mdns;

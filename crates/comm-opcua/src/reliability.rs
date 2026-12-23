@@ -256,7 +256,7 @@ impl ConnectionStateMachine {
 /// 此时立即返回 `false` 让调用方重建订阅，而不是把旧订阅挂在死会话上等超时。
 ///
 /// 返回 `true` 表示原会话已 `ACTIVATED`、一次探测读成功，且 token 未变。
-pub async fn wait_for_reconnection(
+pub(crate) async fn wait_for_reconnection(
     client: &open62541::AsyncClient,
     settings: ReliabilitySettings,
     expected_token: Option<&str>,

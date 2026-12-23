@@ -259,6 +259,7 @@ apps/* ──> comm-opcua / comm-config / comm-points（opcua-server 测试另�
 - 暂不纳入 A（有外部测试引用）：`StructSchema.encoding_id`（`comm-tui/src/input.rs:1291` 测试字面量）、`event_filter_with_min_severity`（`apps/opcua-server/tests/events.rs:1476`）。
 - 风险：仅减少公开项，属于 public API 表面收缩；不改变运行时行为、不调整依赖。仍需单独确认后执行。
 - 验收：`cargo fmt --all -- --check`、`cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（预期 832 passed / 0 failed / 8 ignored）。
+- 实施记录（2026-12-23，T5.4-A，基于 `8a756bb`）：已完成上述 8 处收窄；`format_variant` 仅被 `#[cfg(test)]` 的内部集成测试使用，额外加 `#[cfg(test)]` 以消除非测试构建的 `dead_code` 警告（满足 `clippy -D warnings`）。验证：`cargo fmt --all -- --check`、`cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace` **852 passed / 0 failed / 11 ignored**（`/tmp/opcua_t54a_workspace_test.log`）。改造 B 尚未开始，仍待单独确认。
 
 ### 改造 B：最小客户端封装 + 移除 `comm-tui` 对 open62541 的直接依赖（中等、公共 API 变更、需确认）
 
