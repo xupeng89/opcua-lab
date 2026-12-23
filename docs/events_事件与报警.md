@@ -1,8 +1,10 @@
 # Events 事件与报警
 
+本文件描述 async-opcua 迁移后的服务端阈值事件与客户端事件订阅实现。事件不是点位变量：规则引用已有对象和数值点位，越限上升沿经 async-opcua `SubscriptionCache::notify_events` 下发给事件监控项客户端。
+
 ## 1. 配置
 
-`config/points.toml` 增加可选的 `[[events]]` 段。事件由点位数值和阈值规则触发，不额外建变量节点：
+`config/points.toml` 可选 `[[events]]` 段：
 
 ```toml
 [[objects]]
@@ -32,19 +34,16 @@ message = "Temperature above 38 °C"
 
 字段：
 
-- `id`：事件规则唯一标识，重复会被配置校验拒绝。
-- `display_name`：显示名，必填。
-- `source`：事件源对象 ID，必须存在于 `objects`；服务端只对该对象打开 `EventNotifier=SubscribeToEvents`。
-- `point`：触发点位，必须是 `Int32` / `Int64` / `Double` 标量，且已存在。
-- `condition`：`above` 或 `below`。
-- `threshold`：有限数。
-- `severity`：1..=1000，默认 500。
-- `message`：可选，最大 200 字符。
-- `enabled`：默认 `true`。
+- `id`：事件规则唯一标识；`display_name`：显示名。
+- `source`：事件源对象 ID，必须存在于 `objects`；服务端只给被规则引用的对象设置 `EventNotifier = SubscribeToEvents`。
+- `point`：触发点位，要求 `Int32` / `Int64` / `Double` 且质量 Good。
+- `condition`：`above` 或 `below`；`threshold`：有限数；`severity`：1..=1000（默认 500）。
+- `message`：可选字符串，原样发送；默认消息包含规则显示名、点位 ID、当前值、条件与阈值（数值三位小数）。
+- `enabled`：默认 `true`；停用规则不计边沿、不触发事件。
 
-### 自定义事件类型（`[[event_types]]`）
+### 自定义事件类型
 
-默认事件类型是 `BaseEventType`；如需下发设备专有字段，可在 `points.toml` 声明 `[[event_types]]`，并在规则上用 `event_type` 引用：
+默认事件类型为 `BaseEventType`。声明 `[[event_types]]` 后，规则通过 `event_type` 引用（可写配置 EventType ID，也可写 NodeId 文本）：
 
 ```toml
 [[event_types]]
@@ -67,34 +66,31 @@ point = "Temperature"
 condition = "above"
 threshold = 30.0
 severity = 700
-message = "Custom temperature alarm"
 event_type = "Process.HighTemperature"
 fields = { CurrentValue = "{value}", Threshold = 30.0, Point = "{point}", Active = true }
 ```
 
-- 字段类型白名单：`boolean` / `int32` / `int64` / `double` / `string` / `double_array` / `int32_array`；字段名不可重复，最多 32 个。数组字段在一维 `Double[]` / `Int32[]` 中声明（`valueRank = 1`），取值支持 TOML 数组（元素可为字面量或模板字符串）或整段数组模板字符串（如 `"[{value}, 2.5]"`）。
-- `super_type` 可以是 NodeId 文本，也可以指向配置内另一个 `[[event_types]]` 的 `id`（支持多级继承，禁止自引用与循环依赖）。规则引用子类型时，字段查找沿继承链合并（父类型字段在前，子类型自身字段在后）：子类型 `fields` 可为空，但继承后的有效字段不能为空；继承链上字段名不可重复，字段总数不超过 32 个。
-- 服务端把 EventType 建成 `super_type` 的 `HasSubtype` 对象类型，每个字段是 ns0 BrowseName 的 `HasProperty` 属性节点（`PropertyType` + `Mandatory`）；初始注册与增量热更新都按父子依赖拓扑排序，子类型配置排在父类型之前也能正确注册。
-- `fields` 的键必须已在 `event_type` 的继承链上声明；取值可以是字面量，或含占位符的模板：`{value}`（当前值，三位小数）、`{threshold}`（阈值，三位小数）、`{point}`（点位 ID）、`{source}`（事件源对象 ID）。模板展开后按声明类型解析，配置校验期就会拒绝非法值；数组字段的字符串元素同样支持模板，元素需满足 Double 有限性与 Int32 范围校验。
-- 触发时通过 `UA_Server_createEvent` 的 `eventFields` 传入 `QualifiedName(0, "/<字段名>")`，未配置 `event_type` 的规则仍走 `BaseEventType`。
-- 事件触发成功时，规则字段的类型化值随事件一起写入历史（内存 + 可选 SQLite `history_events.extra_fields_json`，旧库启动自动补列）；`read_event_history_with_fields()` 在标准七字段外按 `extra_fields` 选择并解析自定义字段，缺失字段返回空串。`read_event_history_with_filter_and_fields()` 可同时使用自定义 `EventFilter`；历史 `whereClause` 支持 Severity 数值比较、SourceName/Message 与自定义字符串字段的等值与 Like（`%` / `_` / `\` 转义 / `[...]` 字符列表，大小写敏感）、自定义 Int32/Int64/Double 数值比较、数值字段闭区间 Between（3 个操作数）、数值/字符串/布尔/数组多值 InList、布尔字段等值、Int32/Double 数组字段精确等值，以及基于 ElementOperand 前向引用的 AND / OR / NOT 逻辑组合（布尔/数组非等值可用 `NOT(Equals(...))` 表达）。
-- 自定义类型（或其配置内父类型）所在 namespace 未在当前端点暴露时，跳过该类型及引用它的规则并记录 warning/错误日志；同端点暴露但父子 namespace 不一致会校验报错。
+- 字段类型：`boolean` / `int32` / `int64` / `double` / `string` / `double_array` / `int32_array`；字段名不可重复，最多 32 个。数组字段对应一维 `Double[]` / `Int32[]`（`valueRank = 1`）。
+- 规则 `fields` 的键必须已在 `event_type` 的继承链上声明。取值可以是字面量或模板：`{value}`（当前值，三位小数）、`{threshold}`（阈值，三位小数）、`{point}`（点位 ID）、`{source}`（事件源对象 ID）；数组字段也支持模板字符串（如 `"[{value}, 2.5]"`）。
+- 服务端启动时把每个 EventType 建为 `super_type` 的 `HasSubtype` ObjectType 节点，并把字段建为其 `PropertyType` 属性节点（ns0 BrowseName，`HasProperty` 引用）；配置 ID → NodeId 写入运行时映射。`super_type` 支持多级配置内继承，注册按父子依赖拓扑排序。
+- 自定义事件触发时，事件值携带配置规则生成的类型化字段；客户端以 `BaseEventType` 或该自定义 EventType NodeId 作为 `type_definition_id` 的 SimpleAttributeOperand 都能取到标准字段与自定义字段。
 
 ## 2. 服务端
 
-- 地址空间创建对象时，仅对事件规则引用的 `source` 写 `EventNotifier`；`specifiedAttributes` 必须置位，否则 open62541 不会保留该属性。增量热更新可为已有对象在线打开 `EventNotifier`，规则删除后保持为真。
-- `monitor_events` 每 250 ms 检查一次 PointStore：
-  - 条件从未满足变为满足时触发一次 `BaseEventType` 事件；
-  - 持续满足不重复触发；
-  - 值回落到阈值另一侧后复位，下一次越限可再次触发；
-  - 点位缺失或 Bad 视作条件不满足并复位。
-- 事件字段：`EventId`、`EventType`、`SourceName`、`Severity`、`Time`、`Message`。
+实现位于 `crates/comm-opcua/src/server/events.rs` 与 `server/lifecycle.rs`：
+
+- 地址空间阶段：被 `[[events]]` 引用的对象写 `EventNotifier = SubscribeToEvents`；其它对象不打开该属性。事件源映射在 `ServerShared::event_sources`，自定义类型映射在 `ServerShared::event_types`。
+- `start_server_instance` 在存在 `[[events]]` 时启动 `event_monitor` 任务（受 `TaskManager` 与 `CancellationToken` 管理，停服一起退出）。
+- 监控任务每 250 ms 扫描一次共享 `PointStore`：
+  - 条件从 false 变 true 且点位质量 Good 时触发一次事件；
+  - 持续越限不重复；回落后复位，再次越限重新触发；
+  - 点位缺失、质量非 Good 或值非数值时复位为未触发；
+  - 每条事件生成 16 字节 EventId（纳秒时间 + 进程内序号），`Time` 取点位状态时间戳，`ReceiveTime` 取服务端当前时间，`SourceNode` 为事件源对象 NodeId，`SourceName` 为事件源显示名；
+  - 事件通过 `SubscriptionCache::notify_events` 推送给当前所有事件监控项，`EventTriggers` 计数增加并输出 `[Event:<id>] ...` 日志。
 
 ## 3. 客户端
 
-`comm-opcua/src/client/events.rs`：
-
-客户端 `config/client.toml` 可选配置 severity 下限与额外选择的自定义字段：
+实现位于 `crates/comm-opcua/src/client/events.rs`：
 
 ```toml
 [connections.opcua.events]
@@ -102,64 +98,46 @@ min_severity = 500
 extra_fields = ["CurrentValue", "Threshold", "Point", "Active"]
 ```
 
-缺省 `0`，表示接收全部 severity。`min_severity > 0` 时把 `Severity >= min_severity` 放进监控项的
-**服务端 WhereClause**（`comm_opcua::client::event_filter_with_min_severity`），由服务端过滤，低 severity
-事件不再占用网络与服务端队列；客户端回调里仍保留 `allows()` 后置检查作为第三方服务端兜底。若服务端拒绝
-带 WhereClause 的事件监控项（不支持事件滤镜的第三方服务端），`EventSession::start` 会自动退回不带滤镜的
-订阅、改由客户端后置过滤。
-
-- `EventOptions`：发布周期、队列长度、生命周期、keepalive、`min_severity`、`extra_fields`。
-- `EventSession::start`：在事件源上创建 EventNotifier 监控项，SelectClauses 为标准 BaseEventType 七字段（含 EventId 等）+ `extra_fields` 声明的自定义字段（按 ns0 BrowseName 匹配）；回调转成 `EventNotification`，自定义字段按声明顺序存入 `extra_fields` 并在 `summary()` 末尾以 `| Name=Value, ...` 展示；`min_severity > 0` 时附带 `Severity >= min_severity` 的 WhereClause。
-- `discover_event_sources`：读取候选对象的 `EventNotifier` 属性，筛出可订阅源；单个节点失败不阻断整体发现。
-
-### open62541 绑定补丁
-
-`open62541 1.4` 的客户端事件回调参数是 `UA_KeyValueMap`（字段按 select-clause 顺序），而 `open62541-rs 0.12.1` 仍按旧版 `UA_Variant*` 数组解析，导致回调在 `ua::Array::from_raw_parts` 复制时崩溃。
-
-仓库在 `crates/open62541` 保留最小补丁：只改事件回调签名，并按键值对顺序取 `ua::Variant`。`Cargo.toml` 通过 `[patch.crates-io]` 指向该目录；补丁不含其他行为改动。
+- `discover_event_sources`：读取候选对象的 `EventNotifier` 属性，筛出包含 `SubscribeToEvents` 的节点；单节点读失败直接跳过，不中断整次发现。
+- `EventOptions`：发布间隔、队列长度、生命周期、keepalive、`min_severity`、`extra_fields`。
+- `EventSession::start`：
+  - 用 async-opcua `Session::create_subscription` + `EventCallback` 创建订阅；
+  - 在事件源对象上创建 `AttributeId::EventNotifier` 监控项，`filter` 为 `EventFilter`；SelectClauses 固定为标准 BaseEventType 七字段 `EventId`、`EventType`、`SourceName`、`Severity`、`Time`、`Message`、`ReceiveTime`，随后按 `extra_fields` 追加自定义字段（ns0 BrowseName）；
+  - `min_severity > 0` 时在 `where_clause` 中附带 `Severity >= min_severity`（`FilterOperator::GreaterThanOrEqual` + `LiteralOperand`），服务端可先过滤；若服务端拒绝该监控项，自动退回不带 WhereClause 的订阅，客户端回调继续按 `allows()` 后置过滤兜底；
+  - 通知转成 `EventNotification`，其中 `event_id_bytes` 保留原始 EventId 字节、`raw_fields` 保留原始字段文本、`extra_fields` 按声明顺序保存自定义字段文本；`summary()` 输出 `[HH:MM:SS] source message (severity) | Name=Value, ...`。
+- `EventSession::shutdown`：调用 `Session::delete_subscription` 删除订阅；Client TUI 退出会话时会先关闭全部事件订阅再关闭数据订阅。
+- 订阅创建失败（例如源对象未打开 EventNotifier、服务端拒绝）会返回明确错误，不静默降级为“永远收不到事件”。
 
 ## 4. TUI
 
-- `e`：打开/关闭 Events 面板；打开后清空未读。
-- `Tab` / `t`：在 Events 与 Logs 两个页签之间切换。
-- `↑↓` / `j k`：选择事件；`PgUp/PgDn`、`Home/End` 跳转。
-- `x`：清空事件队列（仅界面缓存）。
-- `Esc`：关闭面板。
-- 队列上限 1024，满时丢最旧并累计 `dropped`；未聚焦时面板上方显示未读提示条。
-- 事件严重度：>=700 红色，>=500 黄色。
+Client TUI `runtime.rs` 启动会话时对 `objects` 下的对象调用 `discover_event_sources`，为每个事件源启动 `EventSession`，把 `EventNotification::summary()` 送入 Events 面板：
+
+- `e`：打开/关闭 Events 面板；`Tab` / `t`：在 Events 与 Logs 页签间切换；
+- `↑↓` / `j k`、`PgUp/PgDn`、`Home/End`：选择事件；`x`：清空队列；`Esc`：关闭面板；
+- 队列上限 1024，满时丢弃最旧事件并累计 dropped；severity >=700 红色、>=500 黄色。
+
+TUI 当前只传递 `EventOptions`（配置文件中的 `events` 段），事件面板不展示事件历史，仅展示订阅期间实时收到的事件。
 
 ## 5. 测试
 
 ```bash
-cargo test -p comm-points --lib
-cargo test -p opcua-server --test events
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
+cargo test -p comm-opcua --lib client::events --offline
+cargo test -p comm-opcua --test events --offline
+cargo test --workspace --offline
+cargo clippy --workspace --all-targets --offline -- -D warnings
 ```
 
-`apps/opcua-server/tests/events.rs` 覆盖：
+`crates/comm-opcua/tests/events.rs` 覆盖：
 
-1. 启动临时服务端并发现事件源；
-2. 订阅 Process；
-3. 写 35 触发一次，断言 severity/message/source/EventId；
-4. 写 31 保持越限，断言不重复；
-5. 写 25 回落后再写 36，断言重新触发；
-6. severity 低于下限时不进入客户端通道，低阈值订阅仍可收到；
-7. 断开客户端后新建会话，重新发现并订阅，仍能收到新事件；
-8. `custom_event_type_is_created_and_fields_selected`：声明 `[[event_types]]` + 规则 `fields`，订阅带 `extra_fields`，断言事件类型、模板生成字段与自定义字段值；`custom_event_type_supports_array_fields` 覆盖 `double_array` / `int32_array` 字段的数组模板与客户端展示；`custom_event_type_inherits_configured_parent_fields` 覆盖子类型排在父类型之前、继承字段参与事件下发；`event_history_persists_custom_event_fields_and_filters` 覆盖自定义字段（含布尔与数组）随事件历史落盘、重启恢复，以及按自定义字段 WhereClause 的文本/数值/布尔/数组/Like、Between/InList、NOT(Equals) 非等值与 AND/OR/NOT 逻辑组合过滤；
-9. `where_clause_filters_low_severity_on_server_side`：用 open62541 原始订阅 + `event_filter_with_min_severity(700)`，
-   回调不做任何客户端过滤、只计数；触发 severity 500 不送达，触发 900 只收到 900（证明过滤在服务端）；
-10. `event_burst_thousand_per_second_keeps_delivery_and_server_responsive`（`comm-opcua` 进程内压测）：
-   直接连续调用 `create_event`，1000 条/秒节拍持续约 2 秒，`EventSession`（100ms 发布、队列 400）接收；
-   洪泛前断言服务端标准能力节点 `Server_ServerCapabilities_MaxMonitoredItemsQueueSize == 1000`；
-   断言发射速率 ≥ 800 条/秒、收到 ≥ 90%、消息/severity 解析正确、洪泛后普通读取仍正常。
-   本机实测：约 1000 条/秒 × 2000 条，收到 2000 条（100%，0 条 EventOverflow / 审计事件），2.0 秒内收完；20 进程并发复测 20/20 次均为 2000/2000。
-   服务端默认（open62541）把 monitored item 队列上限限制为 100，会把客户端申请的 400 静默压到 100；本项目在 `comm-opcua` 构建 Server 时放宽到 1000，避免 1000 条/秒下 100ms 发布周期无抖动余量。
+1. `server_threshold_event_reaches_client_subscription`：真实 Server 启动 → 客户端发现事件源 → 启动 `EventSession` → 越限上升沿收到事件（severity/source/message/EventId/时间字段）→ 持续越限不重复 → 回落再越限重新触发 → `min_severity > 0` 时低 severity 事件不下发（服务端 WhereClause 生效）→ 诊断 `EventTriggers` 计数增加；
+2. `custom_event_type_fields_are_delivered`：配置 `[[event_types]]` 与规则 `fields`，订阅携带 `extra_fields`，断言事件类型为自定义类型且 `CurrentValue` / `Threshold` 字段按模板解析送达。
+
+单元测试覆盖 severity 过滤边界、WhereClause 构造、SelectClauses 顺序与数量、标准字段及自定义字段解析、缺字段容错和 `summary()` 格式化。
 
 ## 6. 已知限制
 
-- severity 下限过滤已下推到服务端 WhereClause（客户端保留兜底；不支持事件滤镜的服务端自动回退为客户端过滤）。
-- TUI 事件面板已验证真实回调、入队与渲染；队列在 10000 条注入下保持 1024 上限并正确累计 dropped；真实网络压测见 §5 第 10 条（约 1000 条/秒，收到 100%）。
-- 自定义 EventType 支持沿配置内 `super_type` 链继承字段，也支持 NodeId 文本父类型；字段支持标量与一维 `Double[]` / `Int32[]`，不支持结构体字段；事件历史支持标准七字段 + 自定义字段（需调用 `read_event_history_with_fields` / `read_event_history_with_filter_and_fields` 显式声明字段名），历史 WhereClause 支持自定义数值/字符串/布尔字段比较、字符串 Like（`%`/`_`/`\` 转义/`[...]` 字符列表）、数值 Between、多值 InList、基于 ElementOperand 的 AND/OR/NOT，以及用 `NOT(Equals(...))` 表达布尔/数组非等值；仍未覆盖 Bitwise/Cast/IsNull 等其余操作符与文本字段 Between。
-- 启动与新建对象时 `EventNotifier` 只对配置中显式引用的事件源对象打开；增量热更新新增事件源时会在线打开，移除规则后属性保持为真（不产生事件，避免在已有事件订阅时修改该属性触发 open62541 断言）。
-- 自定义 EventType 自身支持增量热更新：DisplayName/Description、字段集合随配置在线增删，`super_type` 在 NodeId 与配置内父类型之间切换时更新 HasSubtype 父类型引用，`browse_name` 变化时按同 NodeId 重建类型节点并恢复子类型引用；同一批新增的父子类型自动拓扑注册；`namespace` 在已暴露命名空间之间变化时原位迁移类型节点与字段属性节点，切换到未暴露命名空间时增量删除、重新暴露时重新注册，均无需回退整代重建。
+- 服务端事件规则只在启动时加载；当前迁移版本没有事件热更新、事件历史设施（内存/SQLite/历史事件查询与 WhereClause 事件历史过滤）。`config/points.toml` 中 `[[events]]` 的配置变更需要重启服务端生效。
+- 只支持阈值上升沿触发（`above` / `below`），不支持死区、延时、结构体字段比较或事件级联。
+- 自定义 EventType 当前仅建模 ObjectType 与字段 Property 节点，不提供自定义事件类型的热更新、命名空间迁移或字段集合修改。
+- 事件源对象的 `EventNotifier` 只在启动建模时按配置写入；运行期动态新增事件源需要重启。
+- 事件队列容量与发布周期由客户端订阅参数控制；当前未接入事件洪泛压测与 `TransferSubscriptions` 跨会话转移测试。

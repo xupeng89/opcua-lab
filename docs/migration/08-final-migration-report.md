@@ -54,10 +54,10 @@
 | 服务端独立 LDS | **已实现**：独立进程 `opcua-lds`（`config/lds.toml`，标准 DiscoveryServer，None/匿名）；内嵌 `LdsServer::start` 仍返回 Unsupported |
 | LDS 查询与注册 | **已实现**：Client 侧 `find_servers_async` / `find_servers_on_network` / `query_lds`；Server 侧 `LdsRegistration` 接入 `start_server_instance` 立即注册 + 周期刷新 + 停服注销 |
 | mDNS 浏览/广告 | **已实现（应用层 `mdns-sd`）**：Server 启动注册 `_opcua-tcp._tcp.local.`、`RunningServer` 停服/Drop 注销；Client `browse_mdns` 浏览并逐台 `GetEndpoints`；多播受限时失败只打日志 |
-| 事件订阅/事件源发现 | `EventSession::start` 返回 Unsupported；`discover_event_sources` 返回空 |
+| 事件订阅/事件源发现 | **已实现**：`client/events.rs` 基于 `EventFilter` + `EventCallback`，支持 `discover_event_sources`、`EventSession::start/shutdown`、自定义字段与 `min_severity` 服务端 WhereClause（拒绝时回退客户端过滤）；`server/events.rs` 恢复 `[[events]]` 阈值上升沿触发、`EventNotifier` 与自定义 EventType 节点/字段通知；测试 `crates/comm-opcua/tests/events.rs` 2 用例通过 |
 | 结构体字段写入 | `prepare_struct_field_write` 返回 Unsupported；结构体值迁移辅助仍存在但未接入完整编解码 |
 | 服务端 Method 节点 / 方法调用服务端 | 未实现；客户端 `call_method` 已迁移 |
-| 历史访问 / 事件触发 / 热更新 / 热重载 NodeManager / 服务端证书热轮换 | 未实现（旧模块已删除） |
+| 历史访问 / 事件历史 / 热更新 / 热重载 NodeManager / 服务端证书热轮换 | 未实现（旧模块已删除）；服务端实时阈值事件已在 `server/events.rs` 恢复，但事件历史与热更新未迁移 |
 | CRL / OCSP | 不生效（无上游校验注入点） |
 | 服务端 CA 链完整校验 | 受限：async-opcua 0.20.1 服务端仅按 PKI 目录规范文件名匹配信任叶子，未注入 ICertificateValidator；客户端 `FileTrustValidator` 有链校验 |
 | TransferSubscriptions | 未提供项目级显式 API；`recreate_subscriptions=true` 下由 async-opcua 会话重激活自动调用 `TransferSubscriptions`（同会话重激活在 `network_recovery.rs` 中实测返回 Good）；跨会话转移/失败后重建订阅场景未单独覆盖 |

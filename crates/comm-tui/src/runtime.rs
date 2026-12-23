@@ -1238,7 +1238,12 @@ async fn session<U: SessionUi>(
         }
     };
 
-    // 先标记 Closing/Closed 并触发服务端/本地清理，再校验监控项与活跃句柄归零。
+    // 先删除事件订阅与数据订阅，再标记 Closing/Closed 并校验监控项与活跃句柄归零。
+    for event_session in event_sessions {
+        if let Err(error) = event_session.shutdown().await {
+            app.log(format!("Event subscription cleanup failed: {error:#}"));
+        }
+    }
     let cleanup = subscription.shutdown().await;
     log_subscription_cleanup(app, cleanup);
     app.subscription = None;

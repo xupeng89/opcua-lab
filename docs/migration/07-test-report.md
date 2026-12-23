@@ -98,7 +98,7 @@
   - `auth` 分页/角色矩阵（仅管理员单用户安全测试已覆盖；多角色节点级读写未做端到端）
   - `write_queue` 持久化/重启重放（新实现简化且不持久化）
   - `channel_renewal`、高丢包/长时网络分区等更复杂故障注入（基础同端口重启重连已由 `reconnect_recovery.rs` 覆盖，短时网络中断/拒连已由 `network_recovery.rs` 覆盖）
-  - `events` / `history` / `methods` / `hot_reload` / `views` / `grouping`（事件/历史/方法服务端在当前版本明确未实现或仅占位；原 `lds` 用例已由 `crates/comm-opcua/tests/lds_discovery.rs` 以独立标准 LDS 重新覆盖，见 §2.8；原 `mdns` 能力已基于 `mdns-sd` 恢复，单测与 `mdns_check` 实机浏览见 §6）
+  - `history` / `methods` / `hot_reload` / `views` / `grouping`（历史/方法服务端/热更新在当前版本明确未实现或仅占位）；`events` 已由 `crates/comm-opcua/tests/events.rs` 重新覆盖（阈值上升沿、事件源发现、客户端 `EventSession`、自定义 EventType 字段、`min_severity` WhereClause）、原 `lds` 用例已由 `crates/comm-opcua/tests/lds_discovery.rs` 以独立标准 LDS 重新覆盖，原 `mdns` 能力已基于 `mdns-sd` 恢复（单测与 `mdns_check` 实机浏览见 §6）
   - `performance` / `stress` / `soak_24h` / `multi_client` / `metrics` / `stale_threshold` / `fault` / `source` / `mapping` / `communication` / `csr_approval` 等（部分客户端映射/证书单元测试保留，但端到端压力/长时间稳定性/性能未重跑）
 
 ## 4. 警告与代码质量

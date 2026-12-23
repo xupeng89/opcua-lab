@@ -47,7 +47,10 @@ pub use discovery::{
     EndpointInfo, EndpointPreference, ResolvedEndpoint, discover_endpoints,
     fetch_server_certificate, resolve_endpoint, select_endpoint,
 };
-pub use events::{EventNotification, EventOptions, EventSession, discover_event_sources};
+pub use events::{
+    EventNotification, EventOptions, EventSession, discover_event_sources,
+    event_filter_with_min_severity,
+};
 pub use handle::{AsyncClient, ClientHandle};
 pub use namespace::{NamespaceBinding, NamespaceScope, strip_namespace_prefix};
 pub use node_ref::NodeRef;

@@ -1,7 +1,7 @@
 //! Server 生命周期：单实例构建、地址空间装配、PointStore 通知桥接与多实例同步入口。
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::Path,
     sync::{
         Arc, RwLock,
@@ -15,16 +15,18 @@ use anyhow::{Context, Result, bail};
 use comm_config::{OpcuaConfig, OpcuaConnections};
 use comm_core::source::{PointValueSource, SourceRuntimeContext};
 use comm_core::{PointStore, PointValueUpdate, WriteBackQueue};
-use comm_points::{PointDataType, PointsConfig};
+use comm_points::{EventFieldType, EventTypeConfig, PointDataType, PointsConfig};
 use opcua::{
     crypto::SecurityPolicy as UaSecurityPolicy,
     server::{
         ServerBuilder, ServerHandle, ServerUserToken,
-        address_space::{AccessLevel, ObjectBuilder, VariableBuilder},
+        address_space::{
+            AccessLevel, EventNotifier, ObjectBuilder, ObjectTypeBuilder, VariableBuilder,
+        },
     },
     types::{
-        AttributeId, DataTypeId, MessageSecurityMode, NodeId, ObjectId, ReferenceTypeId,
-        VariableTypeId, Variant,
+        AttributeId, DataTypeId, MessageSecurityMode, NodeId, ObjectId, ObjectTypeId,
+        QualifiedName, ReferenceTypeId, VariableTypeId, Variant,
     },
 };
 use tokio::net::TcpListener;
@@ -226,6 +228,108 @@ fn add_string_property(
         .insert(&mut *space);
 }
 
+/// 注册配置级自定义 EventType 节点（ObjectType + HasSubtype + 字段 Property），
+/// 并把配置 ID → NodeId 写入共享映射供事件监控任务引用。
+fn populate_event_types(
+    space: &mut opcua::server::address_space::AddressSpace,
+    shared: &ServerShared,
+    opcua: &OpcuaConfig,
+    points: &PointsConfig,
+) -> Result<()> {
+    let primary_uri = opcua.primary_namespace().to_owned();
+    let mut pending: Vec<&EventTypeConfig> = points.event_types.iter().collect();
+    let mut resolved: HashMap<String, NodeId> = HashMap::new();
+
+    while !pending.is_empty() {
+        let mut next_pending = Vec::new();
+        let mut progress = false;
+        for event_type in pending {
+            let ns = ns_for(shared, event_type.namespace.as_deref(), &primary_uri)?;
+            let super_type = match event_type.super_type.as_deref() {
+                None => NodeId::from(ObjectTypeId::BaseEventType),
+                Some(text) => {
+                    if let Some(parent) = points.event_type_by_reference(text) {
+                        let Some(node_id) = resolved.get(&parent.id).cloned() else {
+                            next_pending.push(event_type);
+                            continue;
+                        };
+                        node_id
+                    } else {
+                        text.parse::<NodeId>().with_context(|| {
+                            format!("EventType {} 的 super_type 无法解析: {text}", event_type.id)
+                        })?
+                    }
+                }
+            };
+            let node_id = NodeId::new(ns, event_type.id.as_str());
+            let mut builder = ObjectTypeBuilder::new(
+                &node_id,
+                event_type.browse_name(),
+                event_type.display_name.as_str(),
+            )
+            .subtype_of(super_type)
+            .is_abstract(false);
+            if let Some(description) = event_type.description.as_deref() {
+                builder = builder.description(description);
+            }
+            if !builder.insert(&mut *space) {
+                bail!("创建 EventType {}（{}）失败", event_type.id, node_id);
+            }
+            for field in &event_type.fields {
+                let field_node_id =
+                    NodeId::new(ns, format!("{}.{}", event_type.id, field.name).as_str());
+                let data_type = match field.data_type {
+                    EventFieldType::Boolean => DataTypeId::Boolean,
+                    EventFieldType::Int32 | EventFieldType::Int32Array => DataTypeId::Int32,
+                    EventFieldType::Int64 => DataTypeId::Int64,
+                    EventFieldType::Double | EventFieldType::DoubleArray => DataTypeId::Double,
+                    EventFieldType::String => DataTypeId::String,
+                };
+                let value_rank = if field.data_type.is_array() { 1 } else { -1 };
+                let mut field_builder = VariableBuilder::new(
+                    &field_node_id,
+                    QualifiedName::new(0, field.name.as_str()),
+                    field.name.as_str(),
+                )
+                .data_type(data_type)
+                .value_rank(value_rank)
+                .access_level(AccessLevel::CURRENT_READ)
+                .user_access_level(AccessLevel::CURRENT_READ)
+                .has_type_definition(VariableTypeId::PropertyType)
+                .property_of(node_id.clone());
+                if let Some(description) = field.description.as_deref() {
+                    field_builder = field_builder.description(description);
+                }
+                if !field_builder.insert(&mut *space) {
+                    bail!(
+                        "创建 EventType {} 字段 {}（{}）失败",
+                        event_type.id,
+                        field.name,
+                        field_node_id
+                    );
+                }
+            }
+            resolved.insert(event_type.id.clone(), node_id);
+            progress = true;
+        }
+        if !progress {
+            let unresolved = next_pending
+                .iter()
+                .map(|event_type| event_type.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            bail!("EventType super_type 无法解析（父类型不存在或存在循环依赖）: {unresolved}");
+        }
+        pending = next_pending;
+    }
+
+    *shared
+        .event_types
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = resolved;
+    Ok(())
+}
+
 fn populate_address_space(
     node_manager: &LabNodeManager,
     shared: &ServerShared,
@@ -236,20 +340,35 @@ fn populate_address_space(
     let primary_uri = opcua.primary_namespace().to_owned();
     let mut space = node_manager.address_space().write();
     let mut object_nodes: HashMap<String, NodeId> = HashMap::new();
+    let event_source_ids: HashSet<&str> = points
+        .events
+        .iter()
+        .map(|rule| rule.source.as_str())
+        .collect();
+
+    // 0. 自定义 EventType（先于事件源对象，便于客户端按类型定义选择字段）。
+    populate_event_types(&mut space, shared, opcua, points)?;
 
     // 1. Objects（先全部挂在 ObjectsFolder，再补父子 Organizes 引用）。
     for object in &points.objects {
         let ns = ns_for(shared, object.namespace.as_deref(), &primary_uri)?;
         let node_id = NodeId::new(ns, object.id.as_str());
-        ObjectBuilder::new(
+        let mut builder = ObjectBuilder::new(
             &node_id,
             object.browse_name.as_str(),
             object.display_name.as_str(),
         )
-        .organized_by(ObjectId::ObjectsFolder)
-        .insert(&mut *space);
+        .organized_by(ObjectId::ObjectsFolder);
+        if event_source_ids.contains(object.id.as_str()) {
+            builder = builder.event_notifier(EventNotifier::SUBSCRIBE_TO_EVENTS);
+        }
+        builder.insert(&mut *space);
         object_nodes.insert(object.id.clone(), node_id);
     }
+    *shared
+        .event_sources
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = object_nodes.clone();
     for object in &points.objects {
         let Some(parent_id) = object.parent.as_deref() else {
             continue;
@@ -571,6 +690,31 @@ pub async fn start_server_instance(
         .await
         .with_context(|| format!("绑定 OPC UA 端口 {host}:{port} 失败"))?;
     let tasks = TaskManager::new();
+    if !points.events.is_empty() {
+        let rules = points.events.clone();
+        let event_type_defs = points.event_types.clone();
+        let source_names: HashMap<String, String> = points
+            .objects
+            .iter()
+            .map(|object| (object.id.clone(), object.display_name.clone()))
+            .collect();
+        let monitor_shared = shared.clone();
+        let monitor_subscriptions = handle.subscriptions().clone();
+        let monitor_cancel = cancel.clone();
+        tasks
+            .spawn("event_monitor", async move {
+                crate::server::events::run_event_monitor(
+                    rules,
+                    event_type_defs,
+                    source_names,
+                    monitor_shared,
+                    monitor_subscriptions,
+                    monitor_cancel,
+                )
+                .await
+            })
+            .map_err(OpcuaError::Internal)?;
+    }
     let lds_registration = build_lds_registration(opcua);
     // mDNS 注册句柄活到 RunningServer 销毁；Drop 时注销并关闭 daemon。
     let mdns_registrations = build_mdns_registrations(opcua);

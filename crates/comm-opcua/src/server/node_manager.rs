@@ -74,6 +74,10 @@ pub struct ServerShared {
     pub node_by_point: Arc<RwLock<HashMap<String, NodeId>>>,
     pub namespaces: Arc<RwLock<HashMap<String, u16>>>,
     pub diagnostics: Arc<RwLock<HashMap<NodeId, DiagnosticKind>>>,
+    /// 事件源对象：配置对象 ID → 地址空间 NodeId。
+    pub event_sources: Arc<RwLock<HashMap<String, NodeId>>>,
+    /// 自定义事件类型：配置 EventType ID → 地址空间 NodeId。
+    pub event_types: Arc<RwLock<HashMap<String, NodeId>>>,
     pub counters: Arc<ServerCounters>,
     pub started_at: Instant,
 }
@@ -86,6 +90,8 @@ impl ServerShared {
             node_by_point: Arc::new(RwLock::new(HashMap::new())),
             namespaces: Arc::new(RwLock::new(HashMap::new())),
             diagnostics: Arc::new(RwLock::new(HashMap::new())),
+            event_sources: Arc::new(RwLock::new(HashMap::new())),
+            event_types: Arc::new(RwLock::new(HashMap::new())),
             counters: Arc::new(ServerCounters::default()),
             started_at: Instant::now(),
         }

@@ -117,4 +117,5 @@ graph TD
 4. 证书生成/轮换/审批/预检工具（保留原有运维工具链，改用 `opcua::crypto` 做密钥匹配/签名验证；服务端 CA 链校验限制见 04）。
 5. 业务发现：`lds.rs` 基于 async-opcua Client 实现 `FindServers` / `FindServersOnNetwork` 查询、`query_lds` 与 `register_server`（`LdsRegistration` 周期注册/停服注销）；标准 LDS 服务端由独立 crate `apps/opcua-lds`（`comm-opcua::discovery_server`，复用 `opcua::core`/`opcua::types` 公开类型手工封装 OPC UA TCP）提供；mDNS 广告/浏览基于 `mdns-sd` 恢复（Server 由 `start_server_instance` 注册并持句柄到 `RunningServer` 销毁，Client 用 `browse_mdns` 浏览 + 逐台 `GetEndpoints`）；内嵌 `LdsServer::start` 仍返回 Unsupported，`scan.rs` 保留局域网 TCP+GetEndpoints 探测。
 6. 类型/值映射：`comm-opcua::mapping` 与 `node_mapping`（Variant ↔ `PointValue`、DataType/NodeId `Identifier::{Numeric,String,Guid,ByteString}`、StatusCode/时间戳保真）。
-7. 未迁移/明确未实现的上游缺失能力：事件订阅、结构体字段写入、方法服务端、历史、热更新等，见 08 最终报告“未实现清单”。
+7. 事件链路：服务端 `server/events.rs` 用 `SubscriptionCache::notify_events` + `BaseEventType`/自定义 `EventField` 恢复阈值上升沿事件与 `EventNotifier`/自定义 EventType 节点；客户端 `client/events.rs` 用 `EventFilter` + `EventCallback` 实现事件源发现、订阅、自定义字段与 `min_severity` 服务端 WhereClause。事件历史、热更新仍未迁移。
+8. 未迁移/明确未实现的上游缺失能力：结构体字段写入、方法服务端、历史/事件历史、热更新等，见 08 最终报告“未实现清单”。

@@ -1,6 +1,7 @@
 //! OPC UA Server 适配层（async-opcua）。
 
 pub mod auth;
+pub(crate) mod events;
 pub mod lds_server;
 pub mod lifecycle;
 pub mod node_manager;
