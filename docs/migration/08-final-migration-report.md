@@ -4,7 +4,7 @@
 - 仓库：`/Users/xupeng/Documents/rustWorkspace/opcua-lab`
 - 分支/基线：`feat/reliability-hardening` / `bed907728a6e5f00aa6248cb6e1916572805229e`
 - 版本策略：`async-opcua = { version = "=0.20.1", features = ["all"] }`，lib 名 `opcua`，Tokio 运行时
-- 提交状态：迁移改动已按用户要求分批提交至 `feat/reliability-hardening`（`8272246`、`f6f41dd`、`63708f5` 及本轮安全/并发测试提交），未 push；基线中 26 个旧测试与旧实现可在 Git 历史中查看
+- 提交状态：迁移改动已按用户要求分批提交至 `feat/reliability-hardening`（`8272246`、`f6f41dd`、`63708f5`、`d9f522e`、`7fa1357` 以及本轮网络中断故障注入测试提交），未 push；基线中 26 个旧测试与旧实现可在 Git 历史中查看
 
 ## 1. 交付结论
 
@@ -16,7 +16,7 @@
 4. **Server**：`ServerBuilder`→`Server::run_with(TcpListener)`；基于自定义 NodeManager 将 `PointStore` 绑定到 AddressSpace（对象层级、Variable、元数据属性节点、诊断节点）；读写校验与只读拒绝；外部 PointStore 变化经 watcher 推送订阅；多实例共享 PointStore；优雅关闭与任务回收。
 5. **安全**：None / Basic256Sha256 等策略映射、PKI 临时目录、双向 trust_list、用户名密码 + 多用户角色 AuthManager、证书生成/CA/CSR/审批/轮换/预检工具保留并修复了 async-opcua RSA 签名缓冲区问题；安全端点与 viewer/writer 多角色节点级写权限端到端测试通过。
 6. **TUI/Apps**：`comm-tui`、`opcua-client`、`opcua-server`、`opcua-client-tui`、`opcua-server-tui` 全部编译通过；`comm-tui` 109 项单测、`opcua-client-tui` 21 项、`opcua-server-tui` 12 项通过；TUI 通过兼容 facade 使用业务 API，不直接持有 async-opcua Session。
-7. **验证**：`cargo check --workspace --offline`、`cargo test --workspace --offline`（**500 passed / 0 failed / 2 ignored**）、`cargo clippy --workspace --offline --all-targets -- -D warnings`（0 warning）、`cargo fmt --all -- --check` 通过；`x86_64-pc-windows-gnu` 全目标交叉检查通过；原型 23/23，且迁移后的 `comm-opcua` 通过 `examples/interop_{server,client}.rs` 与 Python asyncua 3.0.1 双向互操作（读/写/只读拒绝/订阅）；`reconnect_recovery.rs` 验证同端口重启后 ManagedConnection 断线检测、重连与订阅恢复；`multi_client_concurrent.rs` 验证 4 客户端并发会话/读写/共享订阅推送；`security_username.rs` 覆盖多角色读/写/监控项权限与安全端点匿名会话开关。
+7. **验证**：`cargo check --workspace --offline`、`cargo test --workspace --offline`（**501 passed / 0 failed / 2 ignored**）、`cargo clippy --workspace --offline --all-targets -- -D warnings`（0 warning）、`cargo fmt --all -- --check` 通过；`x86_64-pc-windows-gnu` 全目标交叉检查通过；原型 23/23，且迁移后的 `comm-opcua` 通过 `examples/interop_{server,client}.rs` 与 Python asyncua 3.0.1 双向互操作（读/写/只读拒绝/订阅）；`reconnect_recovery.rs` 验证同端口重启后 ManagedConnection 断线检测、重连与订阅恢复；`network_recovery.rs` 通过可控 TCP 代理切断连接并短时拒连，验证网络中断检测、重连、会话重激活与订阅推送恢复；`multi_client_concurrent.rs` 验证 4 客户端并发会话/读写/共享订阅推送；`security_username.rs` 覆盖多角色读/写/监控项权限与安全端点匿名会话开关。
 8. **性能冒烟**：`examples/perf_smoke.rs`（1000 点位、本机两次采样）：debug 构建 Server 启动 195–522ms，顺序写 3.6k–4.3k ops/s，顺序读 4.9k–5.2k ops/s，批量写 140k–153k points/s，批量读 187k–192k points/s；release 构建 Server 启动 43–75ms，顺序写 4.95k–5.20k ops/s，顺序读 11.4k–11.6k ops/s，批量写 882k–898k points/s，批量读 1.18M–1.19M points/s。仅作迁移回归观察，不是完整基准（无多配置、长稳或与 open62541 对比）。
 
 ## 2. 交付文档索引
@@ -59,9 +59,9 @@
 | 历史访问 / 事件触发 / 热更新 / 热重载 NodeManager / 服务端证书热轮换 | 未实现（旧模块已删除） |
 | CRL / OCSP | 不生效（无上游校验注入点） |
 | 服务端 CA 链完整校验 | 受限：async-opcua 0.20.1 服务端仅按 PKI 目录规范文件名匹配信任叶子，未注入 ICertificateValidator；客户端 `FileTrustValidator` 有链校验 |
-| TransferSubscriptions | 未接入（重连通过重建订阅覆盖；基础重连/订阅恢复测试通过） |
+| TransferSubscriptions | 未提供项目级显式 API；`recreate_subscriptions=true` 下由 async-opcua 会话重激活自动调用 `TransferSubscriptions`（同会话重激活在 `network_recovery.rs` 中实测返回 Good）；跨会话转移/失败后重建订阅场景未单独覆盖 |
 | 写入队列持久化 | 简化实现无 JSON 持久化，重启不恢复队列 |
-| 旧 26 个集成测试 | 因直接依赖 open62541 FFI/内部布局已移除（基线 Git 历史保留）；新 e2e 覆盖读写/订阅/元数据/诊断/多实例/安全/多角色读写订阅授权/匿名安全端点/多客户端并发/基础重连恢复与 debug+release 轻量性能冒烟，但复杂故障注入/压力/soak/正式基准/CTT 未覆盖 |
+| 旧 26 个集成测试 | 因直接依赖 open62541 FFI/内部布局已移除（基线 Git 历史保留）；新 e2e 覆盖读写/订阅/元数据/诊断/多实例/安全/多角色读写订阅授权/匿名安全端点/多客户端并发/基础重连恢复/短时网络中断拒连故障注入与 debug+release 轻量性能冒烟，但 channel renewal/高丢包/长时网络分区等复杂故障注入与压力/soak/正式基准/CTT 未覆盖 |
 | 跨平台 | macOS 实测；`x86_64-pc-windows-gnu` 交叉 `cargo check --all-targets` 通过（未在 Windows 真机/MSVC 运行测试）；Linux 目标/CI/Docker 未执行 |
 | 正式性能基准/长时间稳定性/CTT | 未执行（仅 `perf_smoke` debug + release 单机短时冒烟，无多配置/与 open62541 对比基准、无 soak/CTT） |
 | 第三方互操作 | 已通过双向验证：`examples/interop_server.rs`（Python asyncua 客户端读写/只读拒绝/订阅）与 `examples/interop_client.rs`（连接 Python asyncua 服务端读写/订阅） |
@@ -72,4 +72,4 @@
 - 纯 Rust 依赖，不再需要 CMake/mbedTLS/open62541 原生构建。
 - `cargo clippy --workspace --offline --all-targets -- -D warnings` 已通过（0 warning）；CI workflow 注释已更新，仍保留原系统工具步骤，未在 GitHub Actions 实跑。
 - 配置文件与 CLI 入口保持兼容；未改动 `config/`。
-- 所有改动未提交，用户可按需审阅 `git diff` 后自行 commit/push。
+- 改动已按用户要求按轮次提交到 `feat/reliability-hardening`（未 push）；提交前已通过上述验证。

@@ -9,7 +9,7 @@
 | 命令 | 结果 |
 | --- | --- |
 | `cargo check --workspace --offline` | **通过**（0 error / 0 warning） |
-| `cargo test --workspace --offline` | **通过**：`passed=499 failed=0 ignored=2`（30 个 test result 段：含各 crate 单测、集成测试、二进制单测、doc-tests） |
+| `cargo test --workspace --offline` | **通过**：`passed=501 failed=0 ignored=2`（31 个 test result 段：含各 crate 单测、集成测试、二进制单测、doc-tests） |
 | `cargo clippy --workspace --offline --all-targets -- -D warnings` | **通过**（0 warning / 0 error，严格门禁通过） |
 | `cargo fmt --all -- --check` | **通过**（已执行 `cargo fmt --all`） |
 | `cargo test -p comm-opcua --offline --lib` | 87 passed / 0 failed |
@@ -17,13 +17,14 @@
 | `cargo test -p comm-opcua --offline --test multi_instance_shared_store -- --nocapture` | 1 passed（约 1.8–2.1s） |
 | `cargo test -p comm-opcua --offline --test security_username -- --nocapture` | 3 passed（约 7s：用户名认证/错误密码 + viewer/writer 角色读写与订阅权限 + 安全端点匿名会话显式开关） |
 | `cargo test -p comm-opcua --offline --test multi_client_concurrent -- --nocapture` | 1 passed（约 1.2s：4 个客户端并发连接/读写/共享订阅推送） |
+| `cargo test -p comm-opcua --offline --test network_recovery -- --nocapture` | 1 passed（约 4.3–4.7s：可控 TCP 代理切断连接并短时拒连，验证断线检测、重连与订阅恢复） |
 | `cargo check --workspace --all-targets --target x86_64-pc-windows-gnu --offline` | **通过**（Windows GNU 目标交叉编译检查；未在 Windows 运行） |
 | Python asyncua 双向互操作（迁移后 `comm-opcua`） | **通过**：① Python asyncua 3.0.1 客户端连接 `examples/interop_server`（读 25.0、写 77.7、只读节点拒绝 `BadNotWritable`、订阅收到 Counter 连续变化）；② `examples/interop_client` 连接 Python asyncua 服务端（读 12.5、写 34.5 并读回、订阅收到 Counter 更新） |
 | `grep -rn "open62541" crates apps --exclude-dir=target` | **无输出** |
 | `grep -n "open62541" Cargo.lock` | **无输出** |
 | 原型 `prototypes/async_opcua_probe` | 既有结果（见 03）：23/23 自测 PASS，Python asyncua 3.0.1 双向互操作通过 |
 
-### 1.1 各包测试明细（来自 `/tmp/opcua_migration_test4.log`）
+### 1.1 各包测试明细（来自 `/tmp/opcua_migration_test7.log`）
 
 | 包 | 测试段结果 |
 | --- | --- |
@@ -32,7 +33,7 @@
 | comm-dtsp-source | 9 passed |
 | comm-modbus | 21 + 9（e2e）= 30 passed |
 | comm-mqtt | 15 + 8（bridge）= 23 passed |
-| comm-opcua | 87（lib）+ 1（async_server_client）+ 1（multi_client_concurrent）+ 1（multi_instance_shared_store）+ 3（security_username）+ 1（reconnect_recovery）= 94 passed |
+| comm-opcua | 87（lib）+ 1（async_server_client）+ 1（multi_client_concurrent）+ 1（multi_instance_shared_store）+ 3（security_username）+ 1（reconnect_recovery）+ 1（network_recovery）= 95 passed |
 | comm-points | 91 passed |
 | comm-simulation | 4 passed |
 | comm-tui | 109 passed |
@@ -41,7 +42,7 @@
 | opcua-server（bin） | 13 passed |
 | opcua-server-tui（bin） | 12 passed（新增内置 LDS 配置启动前拒绝测试） |
 | doc-tests | 2 passed（comm-modbus 1、comm-mqtt 1），1 ignored（comm-core） |
-| **合计** | **500 passed / 0 failed / 2 ignored** |
+| **合计** | **501 passed / 0 failed / 2 ignored** |
 
 ## 2. 新增端到端集成测试
 
@@ -67,11 +68,15 @@
 
 场景：启动 Server 与 `ManagedConnection`（短心跳周期：200ms 间隔 / 300ms 超时 / 2 次失败判定），首次 `Connected` 后更新 PointStore 确认订阅收到 22.5；关闭 Server，等待 1.2s（触发断线检测），在同一端口重启 Server（共享 PointStore）；观察 `Disconnected`/`Recovering` 与第二次 `Connected`（约 6.7s 内完成），随后更新 temp=55.5，重连后的订阅再次收到 `PointUpdate(55.5)`。验证了断线检测、重连/会话重建与订阅恢复路径。
 
-### 2.5 `crates/comm-opcua/tests/multi_client_concurrent.rs`
+### 2.5 `crates/comm-opcua/tests/network_recovery.rs`
+
+场景：Server 启动后，`ManagedConnection` 经测试内可控 TCP 代理连接。代理按 OPC UA TCP 分块帧做等长端口改写（客户端视角为代理端口，服务端端点校验为服务端端口），使代理可插入在客户端与服务端之间；首次 `Connected` 后更新 `temp=22.5` 并确认订阅收到。随后代理主动断开现有连接并在 900ms 内拒绝新连接（模拟短时网络中断），客户端心跳检测断线并进入 `Recovering`/`Disconnected`；代理恢复后重新建立连接并重激活会话，客户端在宽限窗口内收到第二次 `Connected`。重连后连续写入多个不同数值，直到订阅再次收到任意一个重连后的推送；再写入稳定终值 `88.5`，断言精确收到 `PointUpdate(88.5)`。说明：断线瞬间少量在途通知可能丢失（订阅非持久化语义），测试断言的是重连后的订阅通道恢复与后续值可达；实测会话重激活时 async-opcua 自动调用 `TransferSubscriptions`（同会话返回 Good），无需手工重建订阅。
+
+### 2.6 `crates/comm-opcua/tests/multi_client_concurrent.rs`
 
 场景：None 端点 + 4 个并发客户端任务，各自连接、通过 `resolve_namespace` 解析命名空间、并发读写自己的 `c0..c3` 点位并读回验证；每个客户端同时订阅共享 `temp` 点位，全部就绪后主任务更新 PointStore 为 88.5，4 个订阅均收到 `temp=88.5` 推送，最后各自断开并优雅关闭 Server；核对 store 中 4 个点位均为各客户端写入值。
 
-### 2.6 第三方互操作示例
+### 2.7 第三方互操作示例
 
 - `crates/comm-opcua/examples/interop_server.rs`：用 `start_server_instance` 启动本地无安全 Server，提供 `Probe/{Value,Counter,ReadOnly}` 并每 100ms 更新 Counter；Python asyncua 3.0.1 客户端（`prototypes/async_opcua_probe/interop/asyncua_client.py`）连接后读写、只读拒绝、订阅均通过。
 - `crates/comm-opcua/examples/interop_client.rs`：用 `ClientHandle` + `browse_objects` + `resolve_namespace` + `SubscriptionSession` 连接 Python asyncua 服务端，读写 `Partner.Value` 并订阅 `Partner.Counter` 收到更新。
@@ -83,7 +88,7 @@
 - 下列旧测试域**尚未有等价的新集成测试**，属于迁移后待补验证项（同时其中部分能力在 async-opcua 0.20.1 下未实现或降级，见 08）：
   - `auth` 分页/角色矩阵（仅管理员单用户安全测试已覆盖；多角色节点级读写未做端到端）
   - `write_queue` 持久化/重启重放（新实现简化且不持久化）
-  - `channel_renewal` 等复杂故障注入（基础断线重连已由 `reconnect_recovery.rs` 覆盖）
+  - `channel_renewal`、高丢包/长时网络分区等更复杂故障注入（基础同端口重启重连已由 `reconnect_recovery.rs` 覆盖，短时网络中断/拒连已由 `network_recovery.rs` 覆盖）
   - `events` / `history` / `methods` / `hot_reload` / `views` / `grouping` / `lds` / `mdns`（事件/历史/方法服务端/LDS 服务端/mDNS 在当前版本明确未实现或仅客户端占位）
   - `performance` / `stress` / `soak_24h` / `multi_client` / `metrics` / `stale_threshold` / `fault` / `source` / `mapping` / `communication` / `csr_approval` 等（部分客户端映射/证书单元测试保留，但端到端压力/长时间稳定性/性能未重跑）
 
@@ -105,4 +110,4 @@
 | OPC UA CTT | 未执行 |
 | Python asyncua 与本项目新 `comm-opcua` 互操作 | **已通过双向验证**（`examples/interop_server.rs` 对 asyncua 客户端、`examples/interop_client.rs` 对 asyncua 服务端，见 §2.6） |
 | 多角色权限/匿名安全端点端到端 | 多角色 viewer/writer 节点级读/写/监控项权限已覆盖（含无权限点位读取与订阅拒绝）；安全端点匿名会话开关与匿名无节点权限已覆盖 |
-| 断线重连/会话恢复/订阅恢复 | 已覆盖基础场景（同端口重启 Server 后重连并恢复订阅推送，见 §2.4）；多客户端并发连接/读写/共享订阅推送已覆盖（§2.5）；未覆盖网络分区/半开连接等复杂故障注入与压力/长稳 |
+| 断线重连/会话恢复/订阅恢复 | 已覆盖：同端口重启 Server 后重连并恢复订阅推送（§2.4）；可控 TCP 代理切断连接并短时拒连后断线检测、重连与订阅恢复（§2.5）；多客户端并发连接/读写/共享订阅推送（§2.6）。未覆盖：channel renewal/高丢包/长时网络分区等更复杂故障注入、压力与长稳 |
