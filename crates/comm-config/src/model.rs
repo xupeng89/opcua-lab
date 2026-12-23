@@ -252,11 +252,10 @@ impl TryFrom<OpcuaConfigWire> for OpcuaConfig {
         })
     }
 }
-/// 进程内 LDS：让实验室/单机部署不需要外部 DiscoveryServer。
+/// 旧版“进程内 LDS”开关（已停用，仅为兼容旧配置保留解析）。
 ///
-/// 启用后本进程额外监听一个 OPC UA 端口，`applicationType` 设为
-/// `DiscoveryServer`，接受其它 Server 的 RegisterServer，并回答
-/// FindServers / FindServersOnNetwork。
+/// async-opcua 0.20.1 不提供内嵌 DiscoveryServer，开启后 `opcua-server` 会报错退出；
+/// 标准发现请启动独立进程 `opcua-lds`（配置见 `LdsServiceConfig` / `config/lds.toml`）。
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LdsServerConfig {
@@ -293,6 +292,143 @@ impl LdsServerConfig {
     pub fn cleanup_timeout_secs(&self) -> u32 {
         let secs = self.cleanup_timeout_secs.unwrap_or(3_600);
         u32::try_from(secs).unwrap_or(u32::MAX)
+    }
+}
+
+/// 独立 LDS 服务（`opcua-lds`）的配置。
+///
+/// 与 `[connections.opcua.lds_server]` 无关：那是旧版“随业务 Server 一起启动”的
+/// 内嵌开关，现已停用。独立 LDS 进程从 `config/lds.toml` 读取本结构，
+/// 单独监听、单独配置应用标识与注册表策略。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LdsServiceConfig {
+    pub application: LdsApplicationConfig,
+    pub server: LdsServiceServerConfig,
+    pub registry: LdsRegistryConfig,
+}
+
+impl LdsServiceConfig {
+    /// 校验独立 LDS 配置；返回可直接展示给操作者的错误。
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        if self.application.name.trim().is_empty() {
+            return Err("application.name 不能为空".to_owned());
+        }
+        if self.application.application_uri.trim().is_empty() {
+            return Err("application.application_uri 不能为空".to_owned());
+        }
+        if self.application.product_uri.trim().is_empty() {
+            return Err("application.product_uri 不能为空".to_owned());
+        }
+        if self.server.host.trim().is_empty() {
+            return Err("server.host 不能为空".to_owned());
+        }
+        if self.server.port == 0 {
+            return Err("server.port 不能为 0".to_owned());
+        }
+        let path = self.server.endpoint_path.trim();
+        if path.contains(char::is_whitespace) {
+            return Err("server.endpoint_path 不能包含空白字符".to_owned());
+        }
+        if !path.is_empty() && !path.starts_with('/') {
+            return Err("server.endpoint_path 必须以 / 开头".to_owned());
+        }
+        if self
+            .server
+            .advertised_host
+            .as_deref()
+            .is_some_and(|host| host.trim().is_empty() || host.contains(char::is_whitespace))
+        {
+            return Err("server.advertised_host 不能为空白或包含空白字符".to_owned());
+        }
+        if self.registry.max_servers == 0 {
+            return Err("registry.max_servers 必须 >= 1".to_owned());
+        }
+        if self.registry.cleanup_interval_secs == 0 {
+            return Err("registry.cleanup_interval_secs 必须 >= 1".to_owned());
+        }
+        Ok(())
+    }
+
+    /// 归一化端点路径：空路径表示根路径，其余保证以 `/` 开头。
+    pub fn endpoint_path(&self) -> String {
+        let path = self.server.endpoint_path.trim();
+        if path.is_empty() {
+            String::new()
+        } else if path.starts_with('/') {
+            path.to_owned()
+        } else {
+            format!("/{path}")
+        }
+    }
+}
+
+/// LDS 的 ApplicationDescription 标识。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LdsApplicationConfig {
+    /// 展示名，写入 ApplicationDescription.applicationName。
+    pub name: String,
+    /// ApplicationUri，写入 applicationUri 与 FindServers 过滤键。
+    pub application_uri: String,
+    /// ProductUri，写入 productUri。
+    pub product_uri: String,
+}
+
+impl Default for LdsApplicationConfig {
+    fn default() -> Self {
+        Self {
+            name: "DTSP Local Discovery Server".to_owned(),
+            application_uri: "urn:dtsp:opcua:lds".to_owned(),
+            product_uri: "urn:dtsp:opcua:lds".to_owned(),
+        }
+    }
+}
+
+/// LDS 监听与对外公布的端点参数。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LdsServiceServerConfig {
+    /// 监听地址；缺省 `0.0.0.0`。
+    pub host: String,
+    /// 监听端口；缺省 4840（OPC UA 发现服务标准端口）。
+    pub port: u16,
+    /// 端点路径；缺省 `/UADiscovery`。
+    pub endpoint_path: String,
+    /// 对外公布的主机名/IP；缺省按客户端请求地址或监听地址推断。
+    pub advertised_host: Option<String>,
+}
+
+impl Default for LdsServiceServerConfig {
+    fn default() -> Self {
+        Self {
+            host: "0.0.0.0".to_owned(),
+            port: 4840,
+            endpoint_path: "/UADiscovery".to_owned(),
+            advertised_host: None,
+        }
+    }
+}
+
+/// LDS 注册表策略。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LdsRegistryConfig {
+    /// 注册记录 TTL（秒）；缺省 3600，0 表示不自动清理。
+    pub ttl_secs: u64,
+    /// 注册表容量上限；缺省 100，超出时淘汰最早注册的记录。
+    pub max_servers: usize,
+    /// 过期清理周期（秒）；缺省 30。
+    pub cleanup_interval_secs: u64,
+}
+
+impl Default for LdsRegistryConfig {
+    fn default() -> Self {
+        Self {
+            ttl_secs: 3_600,
+            max_servers: 100,
+            cleanup_interval_secs: 30,
+        }
     }
 }
 
@@ -394,8 +530,8 @@ impl MdnsConfig {
 /// 同一段配置按角色分别生效：Server 周期性向 `url` 指向的 LDS 注册自己
 /// （RegisterServer，停机时注销），Client 向同一 LDS 查询服务器清单
 /// （FindServers，LDS-ME 时再补 FindServersOnNetwork）。
-/// LDS 本身是一台普通 OPC UA Server（默认端口 4840）；本工程 Server
-/// 编译时开了 UA_ENABLE_DISCOVERY，自己就能充当小型 LDS。
+/// LDS 本身由独立进程 `opcua-lds` 提供（默认端口 4840，配置 `config/lds.toml`）；
+/// 业务 Server 内嵌 LDS 不受支持，`lds_server.enabled` 必须保持关闭。
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LdsConfig {

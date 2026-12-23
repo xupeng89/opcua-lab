@@ -1,17 +1,18 @@
-//! LDS / 发现服务查询（基于 async-opcua 的 FindServers / FindServersOnNetwork）。
+//! LDS / 发现服务客户端：`FindServers` / `FindServersOnNetwork` 查询、
+//! `RegisterServer` 注册与周期注册任务。
 //!
-//! 说明：async-opcua 0.20.1 客户端提供发现服务；服务端不提供内嵌 LDS Server
-//! （RegisterServer / FindServersOnNetwork 由服务端 controller 返回 BadServiceUnsupported），
-//! 因此 `server::LdsServer` 为受限实现，见 `server/lds_server.rs`。
+//! 独立 LDS 服务端实现见 `crate::discovery_server`；本模块只负责 opcua-lab
+//! 作为客户端访问外部（或本仓库 `opcua-lds`）DiscoveryServer。
 
 use crate::client::discovery::{EndpointInfo, discover_endpoints};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 pub use comm_config::LdsConfig;
 use opcua::{
     client::{Client, ClientBuilder},
     types::{ApplicationDescription, ApplicationType},
 };
 use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
 
 /// FindServers 返回的一条服务器记录。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -204,12 +205,13 @@ pub fn register_server(
     let server = server.clone();
     runtime.block_on(async move {
         let client = discovery_client().await?;
-        // 注册需要一个 Server 端点的 EndpointDescription；无安全 None 端点即可。
-        let endpoints = tokio::time::timeout(timeout, discover_endpoints(&lds_url, timeout))
-            .await
-            .context("GetEndpoints 超时")?
-            .unwrap_or_default();
-        let _ = endpoints;
+        let discovery_urls: Vec<opcua::types::UAString> = server
+            .discovery_urls
+            .iter()
+            .map(|url| url.trim())
+            .filter(|url| !url.is_empty())
+            .map(opcua::types::UAString::from)
+            .collect();
         let registered = opcua::types::RegisteredServer {
             server_uri: server.server_uri.as_str().into(),
             product_uri: server.product_uri.as_str().into(),
@@ -217,9 +219,13 @@ pub fn register_server(
                 "",
                 &server.server_name,
             )]),
+            server_type: opcua::types::ApplicationType::Server,
+            gateway_server_uri: opcua::types::UAString::null(),
+            discovery_urls: (!discovery_urls.is_empty()).then_some(discovery_urls),
+            semaphore_file_path: opcua::types::UAString::null(),
             is_online: server.is_online,
-            ..Default::default()
         };
+        // RegisterServer 不需要会话，只需要一个能建立 None 通道的 LDS 端点。
         let endpoint = opcua::types::EndpointDescription::from((
             lds_url.as_str(),
             "http://opcfoundation.org/UA/SecurityPolicy#None",
@@ -233,10 +239,7 @@ pub fn register_server(
         .await
         .context("RegisterServer 超时")?
         .context("RegisterServer 失败")?;
-        bail!(
-            "RegisterServer 请求已发送但 async-opcua 0.20.1 服务端不实现 LDS 注册服务；\
-             请在支持 RegisterServer 的 LDS 上使用"
-        )
+        Ok(())
     })
 }
 
@@ -268,16 +271,161 @@ pub async fn query_lds(config: &LdsConfig, endpoint_timeout: Duration) -> Result
     })
 }
 
-/// 旧版 LDS 周期注册辅助（当前版本保留类型兼容，不做后台注册）。
-pub struct LdsRegistration;
+/// Server 向 LDS 的周期注册配置与身份信息。
+#[derive(Clone, Debug)]
+pub struct LdsRegistration {
+    lds_url: String,
+    timeout: Duration,
+    interval: Duration,
+    info: LdsRegistrationInfo,
+}
 
 impl LdsRegistration {
-    pub fn start(_config: &LdsConfig, _info: LdsRegistrationInfo) -> Self {
-        Self
+    pub fn start(config: &LdsConfig, info: LdsRegistrationInfo) -> Self {
+        Self {
+            lds_url: config.url(),
+            timeout: config.timeout(),
+            interval: config.register_interval(),
+            info,
+        }
+    }
+
+    pub fn lds_url(&self) -> &str {
+        &self.lds_url
+    }
+
+    pub fn info(&self) -> &LdsRegistrationInfo {
+        &self.info
+    }
+
+    /// 立即注册一次（阻塞，放到 `spawn_blocking` 调用）。
+    pub fn register_once(&self) -> Result<()> {
+        register_server(&self.lds_url, &self.info, self.timeout)
+    }
+
+    /// 立即注销一次（`is_online = false`）。
+    pub fn unregister_once(&self) -> Result<()> {
+        let offline = LdsRegistrationInfo {
+            is_online: false,
+            ..self.info.clone()
+        };
+        register_server(&self.lds_url, &offline, self.timeout)
+    }
+
+    /// 后台周期注册：启动即注册一次，随后每隔 `register_interval` 刷新；
+    /// `cancel` 取消后返回。注销由调用方在停服流程中调用 [`Self::unregister_once`]。
+    pub async fn run_until_cancelled(self, cancel: CancellationToken) -> Result<()> {
+        let mut first = true;
+        loop {
+            let registration = self.clone();
+            match tokio::task::spawn_blocking(move || registration.register_once()).await {
+                Ok(Ok(())) => {
+                    if first {
+                        first = false;
+                        comm_core::log_out!(
+                            "[LDS] 已向 {} 注册 {}（{}）",
+                            self.lds_url,
+                            self.info.server_uri,
+                            self.info.discovery_urls.join(", ")
+                        );
+                    }
+                }
+                Ok(Err(error)) => {
+                    first = false;
+                    comm_core::log_err!(
+                        "[LDS] 向 {} 注册 {} 失败（{}s 后重试）: {error:#}",
+                        self.lds_url,
+                        self.info.server_uri,
+                        self.interval.as_secs()
+                    );
+                }
+                Err(error) => {
+                    first = false;
+                    comm_core::log_err!("[LDS] 注册任务异常（{}）: {error}", self.info.server_uri);
+                }
+            }
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = tokio::time::sleep(self.interval) => {}
+            }
+        }
+        Ok(())
     }
 }
 
+/// 为启用了 `discovery.lds.enabled` 的 Server 连接构造注册任务。
 pub fn register_servers(connections: &comm_config::OpcuaConnections) -> Vec<LdsRegistration> {
-    let _ = connections;
-    Vec::new()
+    connections
+        .iter()
+        .filter_map(|connection| {
+            let lds = connection.opcua.discovery.as_ref()?.lds.as_ref()?;
+            if !lds.enabled {
+                return None;
+            }
+            Some(LdsRegistration::start(
+                lds,
+                LdsRegistrationInfo {
+                    server_uri: connection.opcua.application_uri.clone(),
+                    product_uri: "urn:opcua-lab:server".to_owned(),
+                    server_name: connection.id.clone(),
+                    discovery_urls: vec![advertised_endpoint(&connection.opcua.endpoint)],
+                    is_online: true,
+                },
+            ))
+        })
+        .collect()
+}
+
+/// 把通配监听端点（`0.0.0.0` / `::`）转换为可被其它主机访问的本机地址。
+pub(crate) fn advertised_endpoint(endpoint: &str) -> String {
+    let Some((scheme, rest)) = endpoint.split_once("://") else {
+        return endpoint.to_owned();
+    };
+    let (authority, path) = match rest.split_once('/') {
+        Some((authority, path)) => (authority, format!("/{path}")),
+        None => (rest, String::new()),
+    };
+    let (host, port_suffix) = if let Some(stripped) = authority.strip_prefix('[') {
+        match stripped.split_once(']') {
+            Some((host, suffix)) => (host.to_owned(), suffix.to_owned()),
+            None => return endpoint.to_owned(),
+        }
+    } else if let Some((host, port)) = authority.rsplit_once(':') {
+        if port.chars().all(|value| value.is_ascii_digit()) {
+            (host.to_owned(), format!(":{port}"))
+        } else {
+            (authority.to_owned(), String::new())
+        }
+    } else {
+        (authority.to_owned(), String::new())
+    };
+    if !matches!(host.as_str(), "0.0.0.0" | "::" | "*") {
+        return endpoint.to_owned();
+    }
+    let advertised = crate::client::scan::local_ipv4()
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| "127.0.0.1".to_owned());
+    let host = if advertised.contains(':') {
+        format!("[{advertised}]")
+    } else {
+        advertised
+    };
+    format!("{scheme}://{host}{port_suffix}{path}")
+}
+
+#[cfg(test)]
+mod registration_tests {
+    use super::*;
+
+    #[test]
+    fn advertised_endpoint_replaces_wildcard_host() {
+        let replaced = advertised_endpoint("opc.tcp://0.0.0.0:8840/opcua-lab");
+        assert!(!replaced.contains("0.0.0.0"), "{replaced}");
+        assert!(replaced.starts_with("opc.tcp://"), "{replaced}");
+        assert!(replaced.ends_with(":8840/opcua-lab"), "{replaced}");
+        assert_eq!(
+            advertised_endpoint("opc.tcp://192.168.1.20:8840/opcua-lab"),
+            "opc.tcp://192.168.1.20:8840/opcua-lab"
+        );
+    }
 }

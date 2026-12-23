@@ -1103,8 +1103,9 @@ fn main() -> Result<()> {
     let source = build_source(args.source, &app)?;
     comm_core::log_out!("[Source] 数据源: {}", source.name());
 
-    // 内置 LDS：进程内额外起一台 DiscoveryServer，省掉外部 LDS 依赖。
-    // 没有显式配置 discovery.lds 的 Server 连接自动注册到它。
+    // 旧版内置 LDS 入口：async-opcua 0.20.1 不支持内嵌 DiscoveryServer，开启会由
+    // LdsServer::start 明确报错；标准 LDS 请单独运行独立进程 `opcua-lds`，Server 通过
+    // discovery.lds 向其注册。
     let lds_config = {
         let mut configs = opcua
             .iter()

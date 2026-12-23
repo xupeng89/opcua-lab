@@ -31,6 +31,7 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::OpcuaError;
+use crate::lds::{LdsRegistration, LdsRegistrationInfo, advertised_endpoint};
 use crate::mapping::point_data_value;
 use crate::runtime::TaskManager;
 use crate::security::{PkiLayout, SecurityMode, SecurityPolicy, SecuritySettings};
@@ -54,6 +55,7 @@ pub struct RunningServer {
     cancel: CancellationToken,
     tasks: TaskManager,
     pub shared: ServerShared,
+    lds_registration: Option<LdsRegistration>,
     _pki: PkiLayout,
 }
 
@@ -74,10 +76,26 @@ impl RunningServer {
         &self.shared
     }
 
-    /// 取消并等待服务端主任务与 PointStore 通知任务退出。
+    /// 取消并等待服务端主任务、PointStore 通知任务与 LDS 注册任务退出，
+    /// 最后向 LDS 发送 `is_online = false` 注销（失败只告警，不影响停服）。
     pub async fn shutdown(self) -> Result<()> {
         self.cancel.cancel();
         let report = self.tasks.shutdown_all(Duration::from_secs(3)).await;
+        if let Some(registration) = self.lds_registration.clone() {
+            let target = format!(
+                "{} -> {}",
+                registration.info().server_uri,
+                registration.lds_url()
+            );
+            let outcome = tokio::task::spawn_blocking(move || registration.unregister_once()).await;
+            match outcome {
+                Ok(Ok(())) => comm_core::log_out!("[LDS] 已注销 {target}"),
+                Ok(Err(error)) => {
+                    comm_core::log_err!("[LDS] 注销 {target} 失败（LDS 可能已停止）: {error:#}")
+                }
+                Err(error) => comm_core::log_err!("[LDS] 注销任务异常（{target}）: {error}"),
+            }
+        }
         if !report.failed.is_empty() {
             bail!(
                 "Server 关闭任务异常: {}",
@@ -414,6 +432,23 @@ fn populate_address_space(
     Ok(())
 }
 
+fn build_lds_registration(opcua: &OpcuaConfig) -> Option<LdsRegistration> {
+    let lds = opcua.discovery.as_ref()?.lds.as_ref()?;
+    if !lds.enabled {
+        return None;
+    }
+    Some(LdsRegistration::start(
+        lds,
+        LdsRegistrationInfo {
+            server_uri: opcua.application_uri.clone(),
+            product_uri: "urn:opcua-lab:server".to_owned(),
+            server_name: opcua.application_uri.clone(),
+            discovery_urls: vec![advertised_endpoint(&opcua.endpoint)],
+            is_online: true,
+        },
+    ))
+}
+
 /// 启动单个 Server 实例（共享传入的 PointStore）。
 pub async fn start_server_instance(
     opcua: &OpcuaConfig,
@@ -506,6 +541,18 @@ pub async fn start_server_instance(
         .await
         .with_context(|| format!("绑定 OPC UA 端口 {host}:{port} 失败"))?;
     let tasks = TaskManager::new();
+    let lds_registration = build_lds_registration(opcua);
+    if let Some(registration) = lds_registration.clone() {
+        let lds_cancel = cancel.clone();
+        tasks
+            .spawn("lds_registration", async move {
+                registration
+                    .run_until_cancelled(lds_cancel)
+                    .await
+                    .map_err(|error| format!("{error:#}"))
+            })
+            .map_err(OpcuaError::Internal)?;
+    }
     tasks
         .spawn("server_run", async move {
             server
@@ -561,6 +608,7 @@ pub async fn start_server_instance(
         cancel,
         tasks,
         shared,
+        lds_registration,
         _pki: pki,
     })
 }

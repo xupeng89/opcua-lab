@@ -40,7 +40,8 @@
 - **动态命名空间索引**：实测主命名空间索引为 2（ns=1 被服务端内部/类型树占用），服务端实例持有 `namespaces` 映射，客户端通过 NamespaceArray/`NamespaceScope` 动态解析，测试不硬编码 ns=1。
 - **命名空间一致性**：`sync_points_to_store` 幂等注册点位与元数据；多实例共享 PointStore 时命名空间索引一致，外部写入对两个实例可见。
 - **有界高频通道**：订阅回调 → 有界 `mpsc::Sender<PointUpdate>`（4096，满时 `try_send` 失败累计 `dropped_notifications`）；`managed.rs` 连接事件通道容量 1024；消除无界高频队列。
-- **配置与启动诊断**：async-opcua 0.20.1 不支持内嵌 LDS，仓库 `server-no-security.toml` / `server_common.toml` 的 `lds_server.enabled` 与 `discovery.lds.enabled` 默认关闭；`opcua-server-tui` 启动前预检 `lds_server.enabled=true` 并给出可执行错误，子进程退出时附带最近日志，避免只显示误导性的 `Server process exited`。
+- **配置与启动诊断**：async-opcua 0.20.1 不支持内嵌 LDS，仓库 `server-no-security.toml` / `server_common.toml` 的 `lds_server.enabled` 保持关闭；`opcua-server-tui` 启动前预检 `lds_server.enabled=true` 并给出可执行错误，子进程退出时附带最近日志，避免只显示误导性的 `Server process exited`。标准发现改由独立进程 `opcua-lds` 提供（独立配置 `config/lds.toml`，监听 4840）；三套 Server/Client 配置的 `discovery.lds.enabled` 默认开启并指向 `opc.tcp://127.0.0.1:4840`，Server 周期注册、停服注销，Client TUI 按 `l` 可发现，LDS 未启动只打失败日志。
+- **独立标准 LDS**：`crates/comm-opcua/src/discovery_server/{mod,framing,registry,service}.rs` 基于 `opcua::core`/`opcua::types` 公开类型手工封装 OPC UA TCP（HEL/ACK/OPN/CLO/MSG，None/匿名），实现 `GetEndpoints` / `FindServers` / `FindServersOnNetwork` / `RegisterServer` / `RegisterServer2` / 会话与基础 `Read`；注册表带 TTL 清理与容量淘汰；`apps/opcua-lds` 提供独立二进制与 `--config/--help`，`Ctrl-C` / `SIGTERM` 优雅关闭。端到端测试 `crates/comm-opcua/tests/lds_discovery.rs` 覆盖 LDS 自身查询/注册/注销与真实 `start_server_instance` 注册到独立 LDS 的完整链路。
 - **安全修复**：`validate_key_pair` 改用 async-opcua RSA 签名/验签，签名缓冲区按证书公钥模长分配（修复 2048 位 RSA 配置 512 字节缓冲导致的 panic）；修复 `LabNodeManagerImpl::read_values` 对点位/诊断 Value 直接返回绕过读权限的问题，Value 读取与监控项初始读现经 `effective_user_access_level` 校验，非 Value 属性回落 AddressSpace 标准校验。
 - **TUI 兼容层**：补齐 `client/{call,events,structure,scan,write_queue}`、`lds`、`mdns`、`server::LdsServer`、`ClientHandle::probe_server_state` 等 facade，使 TUI/apps 编译并无缝使用新协议栈。
 
@@ -50,8 +51,8 @@
 
 | 能力 | 当前状态 |
 | --- | --- |
-| 服务端内嵌 LDS | 无（async-opcua 0.20.1 不提供）；`LdsServer::start` 返回 Unsupported；`register_server` 明确报不支持 |
-| LDS `FindServers` 查询 | 已实现（Client 侧 `find_servers_async`/`query_lds`）；`FindServersOnNetwork` 服务端不支持时降级 |
+| 服务端独立 LDS | **已实现**：独立进程 `opcua-lds`（`config/lds.toml`，标准 DiscoveryServer，None/匿名）；内嵌 `LdsServer::start` 仍返回 Unsupported |
+| LDS 查询与注册 | **已实现**：Client 侧 `find_servers_async` / `find_servers_on_network` / `query_lds`；Server 侧 `LdsRegistration` 接入 `start_server_instance` 立即注册 + 周期刷新 + 停服注销 |
 | mDNS 浏览/广告 | 无（`browse_mdns`/`register_servers` 返回 Unsupported）；配置/类型/API 形状保留 |
 | 事件订阅/事件源发现 | `EventSession::start` 返回 Unsupported；`discover_event_sources` 返回空 |
 | 结构体字段写入 | `prepare_struct_field_write` 返回 Unsupported；结构体值迁移辅助仍存在但未接入完整编解码 |

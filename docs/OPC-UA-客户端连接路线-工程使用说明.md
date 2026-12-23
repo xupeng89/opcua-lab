@@ -102,7 +102,7 @@ endpoint = "opc.tcp://127.0.0.1:8840"
 
 这是刻意的：DTSP 的拓扑是确定的（上位系统连已知的现场 Server），自动发现会引入"连到了不该连的服务器"的风险，且发现结果不可审计。
 
-服务端可选开启**内置 LDS**（`[connections.opcua.lds_server] enabled = true`）：进程内额外起一台 `DiscoveryServer`，并把未显式配置 `discovery.lds` 的 Server 连接自动注册进去，UaExpert 等客户端可以通过它发现本机 Server。本工程的 Client 仍然按配置直连，不走目录发现。
+标准 LDS 由独立进程 **`opcua-lds`** 提供（`config/lds.toml`，默认 `opc.tcp://127.0.0.1:4840`，SecurityPolicy None / 匿名）：业务 Server 在 `discovery.lds.enabled = true` 时自动周期注册、停服注销，UaExpert 等客户端可通过它发现 Server。async-opcua 0.20.1 不提供内嵌 LDS Server，`lds_server.enabled` 保持 `false`（开启会被启动预检拒绝）。本工程的 Client 默认仍按 `client.toml` 的 endpoint 直连；需要目录发现时在 Client TUI 按 `l` 查询 `discovery.lds.url`。
 
 **判据**：`opc.tcp://` 前缀必填，端口缺省 4840（本工程开发环境用 8840/8841 避开标准端口冲突）。这项校验在 `comm-config/src/validator.rs` 的 `validate_config()` 里，不合法直接 `bail`，启动阶段就会失败。
 
@@ -425,7 +425,7 @@ sequenceDiagram
 
 | 步骤 | 协议动作 | 本工程实现位置 |
 | --- | --- | --- |
-| 一 发现 | `FindServers`（`lds.rs`，直调 sys）/ `GetEndpoints` / 局域网扫描 / mDNS | `lds.rs`、`client/discovery.rs`、`client/scan.rs`、`mdns.rs`；静态地址仍可直接配置 |
+| 一 发现 | `FindServers`（`lds.rs`，async-opcua Client；独立 `opcua-lds` 提供标准 LDS）/ `GetEndpoints` / 局域网扫描 / mDNS | `lds.rs`、`client/discovery.rs`、`client/scan.rs`、`mdns.rs`、`discovery_server/`、`apps/opcua-lds`；静态地址仍可直接配置 |
 | 二 选 Endpoint | `GetEndpoints` + 安全策略/模式筛选 | `client/discovery.rs`、`SecuritySettings::from_config` |
 | 三 证书 | SecureChannel 双向信任 | `security.rs`、`scripts/gen-dev-certs.sh`、`server/reload.rs::security_stamp` |
 | 四 建连 | `CreateSession` / `ActivateSession` | `client/connection.rs::connect_checked`（建连后读 `i=2259` ServerState 探测一次）、`client/run.rs::heartbeat_loop`（持续判活） |

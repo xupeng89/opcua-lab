@@ -14,6 +14,7 @@ members = [
     "apps/opcua-client",
     "apps/opcua-client-tui",
     "apps/opcua-server-tui",
+    "apps/opcua-lds",
 ]
 
 [workspace.package]

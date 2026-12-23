@@ -48,14 +48,14 @@
 | 认证/授权 | `AccessControl` 回调 + 旧 service hook | `AuthManager`（`authenticate_anonymous_token`、`authenticate_username_identity_token`、`effective_user_access_level`、`user_token_policies`） | `server/auth.rs::LabAuthManager`；角色 + `read_roles`/`write_roles` 映射为节点有效 AccessLevel |
 | 证书/PKI | `UA_ServerConfig` 证书 + mbedTLS | `ServerBuilder` 证书/私钥路径/`pki_dir`/`trust_client_certs` + `opcua::crypto` | `security.rs::SecuritySettings::prepare_pki_dir`、`PkiLayout` |
 | 安全端点 | `UA_Server_addEndpoint` + 安全策略 | `ServerEndpoint::new(..., UaSecurityPolicy, UaMessageSecurityMode, ...)` | `lifecycle.rs::start_server_instance`；Basic256Sha256/SignAndEncrypt 端到端测试通过 |
-| LDS 注册 / 内嵌 LDS | `lds_server.rs` + FFI `UA_ENABLE_DISCOVERY` | 无内嵌 LDS；`RegisterServer`/`FindServersOnNetwork` 上游不支持 | `server/lds_server.rs::LdsServer::start` 明确返回 Unsupported；`lds.rs::register_server` 明确报不支持 |
+| LDS 注册 / 独立 LDS | 旧 `lds_server.rs` + FFI `UA_ENABLE_DISCOVERY` | 无内嵌 LDS；`RegisterServer`/`FindServersOnNetwork` 在上游业务 Server 内不支持；已实现独立标准 DiscoveryServer（`discovery_server/` + `apps/opcua-lds`，配置 `config/lds.toml`） | `lds.rs::register_server` + `LdsRegistration` 接入 `start_server_instance` 周期注册/停服注销；`server/lds_server.rs::LdsServer::start` 仍返回 Unsupported（内嵌入口保留报错） |
 
 ## 4. 发现/安全/诊断映射
 
 | 旧能力 | 新实现 |
 | --- | --- |
 | `discover_endpoints` | `ClientBuilder` 一次性 Client `GetEndpoints`；`client/discovery.rs` |
-| LDS `FindServers` / `FindServersOnNetwork` | `lds.rs::find_servers_async` / 同步 `find_servers` / `find_servers_on_network`；`query_lds` 汇总；`FindServersOnNetwork` 在 0.20.1 服务端不支持时如实降级 |
+| LDS `FindServers` / `FindServersOnNetwork` | `lds.rs::find_servers_async` / 同步 `find_servers` / `find_servers_on_network`；`query_lds` 汇总；独立 `opcua-lds`（`discovery_server`）完整支持两者，普通业务 Server 不支持时如实降级 |
 | mDNS 浏览/广告 | `mdns.rs::browse_mdns` / `register_servers` 明确返回 Unsupported（0.20.1 无 mDNS） |
 | 局域网扫描 | `client/scan.rs`（纯 Tokio TCP 探测 + `discover_endpoints`） |
 | 证书解析/校验 | `security/certificate.rs` 使用 `opcua::crypto::{X509, PrivateKey}` + `x509-parser`；`validate_key_pair` 使用 RSA 签名/验签并按证书公钥位数分配签名缓冲区 |
@@ -70,7 +70,7 @@
 | `EventSession::start` / `discover_event_sources` | 保留类型/API；`start` 返回 Unsupported，发现返回空 |
 | `prepare_struct_field_write` | 保留 API，明确返回 Unsupported（结构 schema 编解码未迁移） |
 | 服务端 Method 节点/事件触发/历史访问/热更新 | 未实现（不再提供旧 server 模块内部函数） |
-| 服务端 LDS、mDNS 注册 | 明确 Unsupported |
+| mDNS 广告/浏览、内嵌 `LdsServer::start` | 明确 Unsupported；标准 LDS 改用独立进程 `opcua-lds`（`DiscoveryServer::start`） |
 | `trust_crls` | 可读取配置目录，但 async-opcua 0.20.1 无 CRL 验证注入点，运行时不生效 |
 | 服务端证书热重载 | 需重启；`SecurityFileWatcher` 仅客户端检测 |
 | 原始 `open62541::ua::*` / `AsyncClient` / `AsyncSubscription` 公共出口 | 已从 `comm-opcua` 删除；上层只使用 `comm-opcua` 业务类型（`NodeRef`、`ClientHandle`、`SubscriptionSession`、`WriteQueue` 等） |

@@ -50,14 +50,15 @@ role = "viewer"
 enabled = true
 
 # 内置 LDS：async-opcua 0.20.1 服务端不提供内嵌 LDS Server，必须保持 enabled = false
-# （开启会让 opcua-server 启动即报错退出）；服务发现默认走 mDNS。
+# （开启会让 opcua-server 启动即报错退出）；标准发现请使用独立进程 opcua-lds。
 [defaults.opcua.lds_server]
 enabled = false
 
-# 向外部 LDS 注册：默认关闭。单独启动外部 LDS（如独立的 DiscoveryServer）后，
-# 将 enabled 改为 true 并填写 url；对端必须是 DiscoveryServer，否则只打失败日志。
+# 向独立 LDS 注册：先启动 `cargo run -p opcua-lds -- --config config/lds.toml`，
+# 本连接启动后会立即注册并按 register_interval_secs 周期刷新，正常停服时注销。
+# LDS 不可达时只打失败日志并周期重试，不影响业务 Server；若要完全停用，改 enabled = false。
 [defaults.opcua.discovery.lds]
-enabled = false
+enabled = true
 url = "opc.tcp://127.0.0.1:4840"
 timeout_ms = 3000
-register_interval_secs = 30           # 须明显小于 LDS 记录 TTL
+register_interval_secs = 30           # 须明显小于 LDS 注册表 TTL（config/lds.toml）

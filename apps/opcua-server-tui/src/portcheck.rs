@@ -82,7 +82,7 @@ pub fn ensure_supported_lds(config: &AppConfig) -> Result<()> {
         .collect::<Vec<_>>()
         .join("、");
     bail!(
-        "配置启用了内置 LDS（{list}），但 async-opcua 0.20.1 服务端不提供内嵌 LDS Server，opcua-server 会启动失败。请把 lds_server.enabled 改为 false（本机发现使用 mDNS）；如需标准 LDS，请单独启动外部 LDS，并配置 discovery.lds.url / enabled = true 向它注册。"
+        "配置启用了内置 LDS（{list}），但 async-opcua 0.20.1 服务端不提供内嵌 LDS Server，opcua-server 会启动失败。请把 lds_server.enabled 改为 false；如需标准 LDS，请另开终端启动独立进程 `cargo run -p opcua-lds -- --config config/lds.toml`，并保持 discovery.lds.enabled = true、url = \"opc.tcp://127.0.0.1:4840\" 向它注册。"
     );
 }
 

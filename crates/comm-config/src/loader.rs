@@ -1,4 +1,4 @@
-use crate::model::AppConfig;
+use crate::model::{AppConfig, LdsServiceConfig};
 use anyhow::{Context, Result, ensure};
 use std::{fs, path::Path, path::PathBuf};
 
@@ -28,6 +28,24 @@ pub fn parse_config_str(contents: &str, path: &Path) -> Result<AppConfig> {
     let config: AppConfig = table
         .try_into()
         .with_context(|| format!("配置解析失败: {}", path.display()))?;
+    Ok(config)
+}
+
+/// 加载独立 LDS 配置（`opcua-lds` 使用），解析后立即校验。
+pub fn load_lds_service_config(path: impl AsRef<Path>) -> Result<LdsServiceConfig> {
+    let path = path.as_ref();
+    let content = fs::read_to_string(path)
+        .with_context(|| format!("无法读取 LDS 配置文件: {}", path.display()))?;
+    parse_lds_service_config_str(&content, path)
+}
+
+/// 解析独立 LDS 配置文本并校验字段。
+pub fn parse_lds_service_config_str(contents: &str, path: &Path) -> Result<LdsServiceConfig> {
+    let config: LdsServiceConfig = toml::from_str(contents)
+        .with_context(|| format!("LDS 配置解析失败: {}", path.display()))?;
+    config
+        .validate()
+        .map_err(|error| anyhow::anyhow!("{}: {error}", path.display()))?;
     Ok(config)
 }
 

@@ -4,7 +4,7 @@
 # 可用配置档：
 #   secure_8840 安全档实例一：server_8840.toml，Basic256Sha256 / SignAndEncrypt，端口 8840
 #   secure_8841 安全档实例二：server_8841.toml，Basic256Sha256 / SignAndEncrypt，端口 8841
-#   no_security 无安全：server-no-security.toml，None / None + 匿名，端口 8850（内置 LDS 在 async-opcua 0.20.1 下不可用，已关闭）
+#   no_security 无安全：server-no-security.toml，None / None + 匿名，端口 8850（内置 LDS 已关闭，改向独立 opcua-lds 注册）
 #
 # 安全档拆成两个文件后，一个进程只加载一个文件 → 8840 与 8841 各自启动：
 #   cargo run -p opcua-server-tui -- --profile secure_8840
@@ -12,6 +12,8 @@
 # 两者的公共配置在 server_common.toml（由 server_884x.toml 的 extends 引用）。
 #
 # 首次运行先执行 ./scripts/gen-dev-certs.sh。
+# 需要 LDS 发现（服务端注册 / 客户端按 l 查询）时，另开终端启动独立 LDS：
+#   cargo run -p opcua-lds -- --config config/lds.toml
 # 本机无安全联调可临时切档，不必改文件：
 #   cargo run -p opcua-server-tui -- --profile no_security
 

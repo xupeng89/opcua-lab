@@ -1573,6 +1573,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "opcua-lds"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "comm-config",
+ "comm-core",
+ "comm-opcua",
+ "tokio",
+]
+
+[[package]]
 name = "opcua-server"
 version = "0.1.0"
 dependencies = [

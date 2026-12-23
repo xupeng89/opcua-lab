@@ -33,17 +33,17 @@ security_mode = "None"
 enabled = true
 
 # 内置 LDS：async-opcua 0.20.1 服务端不提供内嵌 LDS Server（RegisterServer /
-# FindServersOnNetwork 返回 BadServiceUnsupported），开启会导致 opcua-server 启动失败。
-# 本机发现使用 mDNS；如需标准 LDS，请单独启动外部 LDS，再把下面 discovery.lds 设为 true
-# 并填写其地址（本文件默认关闭，避免无可注册目标时周期报错）。
+# FindServersOnNetwork 返回 BadServiceUnsupported），开启会导致 opcua-server 启动失败；
+# 标准发现请使用独立进程 `opcua-lds`（config/lds.toml）。
 [connections.opcua.lds_server]
 enabled = false
 port = 4840
 cleanup_timeout_secs = 3600
 
-# 向外部 LDS 注册（不是内置 LDS）。默认关闭；外部 LDS 就绪后开启并确认 url。
+# 向独立 LDS 注册：先启动 `cargo run -p opcua-lds -- --config config/lds.toml`。
+# 本连接启动后立即注册并每 30s 刷新，停服时注销；LDS 未启动只打失败日志，不影响业务服务。
 [connections.opcua.discovery.lds]
-enabled = false
+enabled = true
 url = "opc.tcp://127.0.0.1:4840"
 timeout_ms = 3000
 register_interval_secs = 30

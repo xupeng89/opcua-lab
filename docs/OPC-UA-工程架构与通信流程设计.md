@@ -626,4 +626,4 @@ DTSP 本地点位
 
 1. **L3 通信管理层**：`Connection Manager` / `Communication Router` 还没有独立模块，目前由 `client/run.rs`、`managed.rs` 各自承担一部分编排；
 2. **跨协议 Point Registry**：映射表基座已在 `comm-core`，但只覆盖映射关系，元数据/当前值与持久化未做；
-3. **服务器发现**：`GetEndpoints`、局域网探测、mDNS 与 LDS（`FindServers` / `FindServersOnNetwork` 查询、`RegisterServer` 周期注册/注销，`lds.rs` 直调 open62541-sys）均已实现；LDS 路需要一台现成的 DiscoveryServer。
+3. **服务器发现**：`GetEndpoints`、局域网探测、mDNS 与 LDS（`FindServers` / `FindServersOnNetwork` 查询、`RegisterServer` 周期注册/注销）均已实现；标准 LDS 由独立进程 `apps/opcua-lds`（`config/lds.toml`，协议服务在 `crates/comm-opcua/src/discovery_server/`，基于 async-opcua 公开类型）提供，Server 通过 `LdsRegistration` 自动注册/注销，Client TUI 按 `l` 查询。mDNS 仍为 Unsupported 占位。

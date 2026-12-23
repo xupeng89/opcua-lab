@@ -16,8 +16,8 @@
 | 诊断节点模块化 | ✅ 已完成 | `server/diagnostics.rs` |
 | `common::conversion` 统一 | ✅ 已完成 | `common/conversion.rs`（112 行） |
 | `client::discovery`（GetEndpoints） | ✅ 已完成 | `crates/comm-opcua/src/client/discovery.rs` |
-| LDS 发现（`FindServers` / `FindServersOnNetwork` / `RegisterServer`） | ✅ 已完成（直调 `open62541-sys`） | `crates/comm-opcua/src/lds.rs` |
-| 内置 LDS 服务端 | ✅ 已完成（`applicationType = DiscoveryServer` 的独立实例，可自动注册） | `crates/comm-opcua/src/server/lds_server.rs` |
+| LDS 发现（`FindServers` / `FindServersOnNetwork` / `RegisterServer`） | ✅ 已完成（async-opcua Client；`LdsRegistration` 周期注册/停服注销） | `crates/comm-opcua/src/lds.rs` |
+| 独立标准 LDS 服务端 | ✅ 已完成（独立进程 `opcua-lds`，`config/lds.toml`，`DiscoveryServer`，None/匿名） | `crates/comm-opcua/src/discovery_server/`、`apps/opcua-lds/`（旧内置入口 `server/lds_server.rs` 仅返回 Unsupported） |
 | 订阅恢复 | ✅ 已完成（会话重激活） | 心跳失败先进入 `session_recovery_ms` 恢复窗口，客户端对象不销毁，open62541 重连后 `ActivateSession` 复用原会话，订阅不重建；`TransferSubscriptions` 协议层保留但不需要用于本端恢复 |
 | `comm-mqtt` 接入 workspace | ✅ 已完成 | `crates/comm-mqtt/`：topic/payload/config/bridge + 4 个端到端测试，见 `docs/MQTT-桥接.md` |
 | 诊断指标读取聚合 | ✅ 已完成 | `comm-opcua/src/client/diagnostics.rs`：`ServerMetrics` + `read_server_metrics` |

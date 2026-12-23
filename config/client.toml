@@ -80,13 +80,13 @@ timeout_ms = 3000                          # 浏览等待时长，100..=30000
 
 # 标准 LDS 查询（可选）：TUI 里按 l，向 LDS 发 FindServers 拿服务器清单，
 # 逐台走 GetEndpoints 后按安全策略并入同一份设备列表。
-# LDS 是一台 applicationType = DiscoveryServer 的 OPC UA Server（标准端口 4840）；
-# 没有现成 LDS 时此路不通（普通 Server 只返回自身），用 d 扫描或 m mDNS 兜底。
+# LDS 是独立进程 `opcua-lds`（applicationType = DiscoveryServer，标准端口 4840）；
+# 未启动 LDS 时按 l 会报连接失败，可改用 d 扫描或 m mDNS 兜底。
 [connections.opcua.discovery.lds]
-enabled = false
-url = "opc.tcp://127.0.0.1:4840"   # LDS 端点
+enabled = true
+url = "opc.tcp://127.0.0.1:4840"   # 独立 LDS 端点（config/lds.toml）
 timeout_ms = 3000                  # 查询超时，100..=30000
-# max_records = 100                # FindServersOnNetwork 记录上限（LDS-ME 才支持）
+# max_records = 100                # FindServersOnNetwork 记录上限
 
 # 安全与认证配置：首次运行前先执行 ./scripts/gen-dev-certs.sh（config/pki 不入库）。
 # 如需回到无加密模式，把上面改为 security_policy = "None" / security_mode = "None" 并删除本段。

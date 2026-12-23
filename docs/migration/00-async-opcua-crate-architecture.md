@@ -101,7 +101,7 @@ graph TD
 
 - `=0.20.1` 精确锁定，所有子 crate 由入口 crate 统一锁定为 0.20.1，避免混用版本。
 - 已知 0.20.1 能力边界（详见 `02-async-opcua-capability-audit.md` 与 `08-final-migration-report.md`）：
-  - 服务端不提供内嵌 LDS（`FindServersOnNetwork`/`RegisterServer` 相关服务返回不支持）；
+  - 服务端不提供内嵌 LDS（`FindServersOnNetwork`/`RegisterServer` 相关服务返回不支持）；标准 LDS 已由独立进程 `opcua-lds` 基于 `opcua::core`/`opcua::types` 公开类型实现（见 `crates/comm-opcua/src/discovery_server/`）；
   - 无 mDNS/DNS-SD 浏览与广告；
   - 无 CRL/OCSP 验证入口；
   - 服务端没有 `certificate_validator` 注入点，仅按 PKI 目录规范文件名匹配信任证书；
@@ -115,6 +115,6 @@ graph TD
 2. `ServerBuilder`/`Server`/`Client`/`Session` 的 Tokio 生命周期封装：`start_server_instance`、`RunningServer::shutdown`、`TaskManager`、`ClientHandle`、`ManagedConnection`。
 3. `PointStore` 变化 → `SubscriptionCache::notify_data_change` 的 watcher；Client 订阅回调 → 有界 `PointUpdate` 通道（容量 4096，满时计数丢弃）。
 4. 证书生成/轮换/审批/预检工具（保留原有运维工具链，改用 `opcua::crypto` 做密钥匹配/签名验证；服务端 CA 链校验限制见 04）。
-5. 业务发现降级：`lds.rs` 基于 async-opcua Client 实现 `FindServers` 查询与 `query_lds`；`register_server`、内嵌 LDS、mDNS 广告/浏览明确返回 Unsupported 错误，`scan.rs` 保留局域网 TCP+GetEndpoints 探测。
+5. 业务发现：`lds.rs` 基于 async-opcua Client 实现 `FindServers` / `FindServersOnNetwork` 查询、`query_lds` 与 `register_server`（`LdsRegistration` 周期注册/停服注销）；标准 LDS 服务端由独立 crate `apps/opcua-lds`（`comm-opcua::discovery_server`，复用 `opcua::core`/`opcua::types` 公开类型手工封装 OPC UA TCP）提供；内嵌 LDS 与 mDNS 广告/浏览仍返回 Unsupported，`scan.rs` 保留局域网 TCP+GetEndpoints 探测。
 6. 类型/值映射：`comm-opcua::mapping` 与 `node_mapping`（Variant ↔ `PointValue`、DataType/NodeId `Identifier::{Numeric,String,Guid,ByteString}`、StatusCode/时间戳保真）。
 7. 未迁移/明确未实现的上游缺失能力：事件订阅、结构体字段写入、方法服务端、历史、热更新等，见 08 最终报告“未实现清单”。

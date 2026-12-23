@@ -28,7 +28,8 @@ apps/
   opcua-client/       客户端入口
   opcua-client-tui/   客户端调试端
   opcua-server-tui/   服务端监控端
-config/         server / client / points 配置，证书在 config/pki（不入库）
+  opcua-lds/          独立标准 LDS（DiscoveryServer，独立配置 config/lds.toml）
+config/         server / client / lds / points 配置，证书在 config/pki（不入库）
 scripts/        开发证书、证书轮换、互操作脚本
 docs/           设计、操作与演进文档
 ppt-work/       演示说明的ppt
@@ -130,7 +131,7 @@ cargo run -p opcua-server-tui
 
 - `secure_8840` 配置档：`config/server_8840.toml` + `config/points.toml`，`opcua-main` → `8840`，`Basic256Sha256 / SignAndEncrypt`，用户名 `operator` / `operator-secret`、`viewer` / `viewer-secret`。
 - `secure_8841` 配置档：`config/server_8841.toml` + `config/points.toml`，`opcua-secondary` → `8841`，同一套安全策略与账号。两份实例配置的公共部分（命名空间、安全策略/模式、信任目录、用户、mDNS、外部 LDS 注册）来自 `config/server_common.toml`（`extends = "server_common.toml"`）。
-- `no_security` 配置档：`config/server-no-security.toml` + `config/points-no-security.toml`，`None/None` + 匿名。endpoint 默认 `opc.tcp://0.0.0.0:8850`（本机可连 `127.0.0.1:8850`，避开安全档的 8840/8841）；async-opcua 0.20.1 不提供内嵌 LDS Server，`lds_server.enabled` 已关闭，发现走 mDNS（点表去掉了 `read_roles/write_roles` 和 `[[methods]]`，因为无用户时点表不能带角色，否则启动会报“点位配置了 read_roles/write_roles，但未配置 security.users”）。
+- `no_security` 配置档：`config/server-no-security.toml` + `config/points-no-security.toml`，`None/None` + 匿名。endpoint 默认 `opc.tcp://0.0.0.0:8850`（本机可连 `127.0.0.1:8850`，避开安全档的 8840/8841）；`lds_server.enabled` 关闭，服务发现走 mDNS 或独立 `opcua-lds`（点表去掉了 `read_roles/write_roles` 和 `[[methods]]`，因为无用户时点表不能带角色，否则启动会报“点位配置了 read_roles/write_roles，但未配置 security.users”）。
 
 不改文件，临时切换配置档：
 
@@ -150,13 +151,14 @@ config/server_common.toml       安全档公共配置：[application] + [default
 config/server_8840.toml         8840 实例：extends = "server_common.toml"，只写 id / endpoint / application_uri / 证书路径
 config/server_8841.toml         8841 实例：同上，证书 server_secondary
 config/server-no-security.toml  8850 无安全档（独立完整配置，不继承公共配置）
+config/lds.toml                 独立 LDS（opcua-lds）专用配置：应用标识、监听 0.0.0.0:4840、注册表 TTL/容量
 ```
 
 继承规则：子文件同名字段覆盖公共默认值；表逐层合并，数组（`users`）整体替换；只支持一层继承，公共配置里不能写 `[[connections]]`；热重载只监听入口文件（`server_8840.toml` / `server_8841.toml`），改 `server_common.toml` 后需重启进程。
 
-`no_security` 的业务端点使用 `8850`，与安全档的 `8840/8841` 错开。async-opcua 0.20.1 服务端不提供内嵌 LDS Server：仓库三套配置的 `lds_server.enabled` 均为 `false`，`discovery.lds.enabled` 默认关闭（避免无可注册目标时周期报错）；`opcua-server` / `opcua-server-tui` 遇到 `lds_server.enabled = true` 会直接报错退出。需要标准 LDS 发现时，请单独启动外部 LDS（DiscoveryServer），在 `server_common.toml` 或 `server-no-security.toml` 中把 `discovery.lds.enabled` 改为 `true` 并填写 `url`。
+`no_security` 的业务端点使用 `8850`，与安全档的 `8840/8841` 错开。async-opcua 0.20.1 服务端不提供内嵌 LDS Server（`lds_server.enabled` 必须保持 `false`，开启会被启动预检拒绝），标准发现改为独立进程 `opcua-lds`：它按 `config/lds.toml` 监听 `0.0.0.0:4840`，提供 `RegisterServer` / `RegisterServer2` / `FindServers` / `FindServersOnNetwork` / `GetEndpoints`（SecurityPolicy None、匿名）。`server_common.toml`、`server-no-security.toml` 与 `client.toml` 的 `discovery.lds.enabled` 默认均为 `true`，指向 `opc.tcp://127.0.0.1:4840`：启动 LDS 后 Server 自动注册并按 30s 周期刷新、停服注销，Client TUI 按 `l` 可发现；LDS 未启动时只打失败日志，不影响业务服务。
 
-`--config` / `--points` 仍保留为直接指定文件的逃生口，但不要和 `--profile` 混用；两个都给出时不会读取 `active.toml`。TUI 会把解析后的实际路径同时用于自身和它拉起的 `opcua-server` 子进程。UaExpert 直连 `no_security` 端点时，Endpoint 写 `opc.tcp://127.0.0.1:8850`（跨机改成 Server 的局域网 IP），安全策略选 `None / None`、认证选 `Anonymous`；发现优先用 mDNS，或连接单独启动的外部 LDS。
+`--config` / `--points` 仍保留为直接指定文件的逃生口，但不要和 `--profile` 混用；两个都给出时不会读取 `active.toml`。TUI 会把解析后的实际路径同时用于自身和它拉起的 `opcua-server` 子进程。UaExpert 直连 `no_security` 端点时，Endpoint 写 `opc.tcp://127.0.0.1:8850`（跨机改成 Server 的局域网 IP），安全策略选 `None / None`、认证选 `Anonymous`；发现优先用 mDNS，或启动独立 `opcua-lds` 后通过 LDS 发现。
 
 安全配置跨机使用时，除改 `endpoint` 外，还必须把局域网 IP 加进 `scripts/gen-dev-certs.sh` 的 server SAN 并重新生成证书，否则 UaExpert 会报证书主机名不匹配。
 
@@ -181,6 +183,12 @@ cargo run -p opcua-server-tui -- --source static
 
 # 也可以直接跑服务端二进制
 cargo run -p opcua-server -- --source static
+```
+
+需要标准 LDS 发现（Server 注册 + 客户端 TUI 按 `l` 查询）时，另开一个终端启动独立 LDS（端口 4840，配置独立于业务 Server）：
+
+```sh
+cargo run -p opcua-lds -- --config config/lds.toml
 ```
 
 终端 B：启动客户端调试端：
@@ -268,10 +276,10 @@ cargo run -p opcua-client-tui -- --project config/lab-a.toml
 
 ### 6. 打包可执行文件（release）
 
-仓库不提交二进制，也没有安装器；发布版需要自己构建。三个程序必须放在**同一目录**，因为 Server TUI 会拉起同目录的 `opcua-server`：
+仓库不提交二进制，也没有安装器；发布版需要自己构建。`opcua-server` 与 `opcua-server-tui` 必须放在**同一目录**，因为 Server TUI 会拉起同目录的 `opcua-server`；需要标准 LDS 发现时把 `opcua-lds` 一并构建分发：
 
 ```sh
-cargo build --release -p opcua-server -p opcua-server-tui -p opcua-client-tui
+cargo build --release -p opcua-server -p opcua-server-tui -p opcua-client-tui -p opcua-lds
 ```
 
 产物在 `target/release/`：
@@ -280,6 +288,7 @@ cargo build --release -p opcua-server -p opcua-server-tui -p opcua-client-tui
 opcua-server(.exe)        服务端
 opcua-server-tui(.exe)    服务端监控端
 opcua-client-tui(.exe)    客户端调试端
+opcua-lds(.exe)           独立标准 LDS（可选，默认配置 config/lds.toml）
 ```
 
 分发目录建议：
@@ -289,6 +298,7 @@ opcua-lab-release/
   opcua-server(.exe)
   opcua-server-tui(.exe)
   opcua-client-tui(.exe)
+  opcua-lds(.exe)
   config/
     active.toml
     server_common.toml
@@ -296,6 +306,7 @@ opcua-lab-release/
     server_8841.toml
     server-no-security.toml
     client.toml
+    lds.toml
     points.toml
     points-no-security.toml
     pki/                开发证书，仅实验环境随包分发
@@ -304,6 +315,7 @@ opcua-lab-release/
 运行时必须在发布目录内（配置是相对路径）：
 
 ```sh
+./opcua-lds --config config/lds.toml   # 可选：需要 LDS 发现时先启动
 ./opcua-server-tui
 ./opcua-client-tui
 ```
@@ -374,8 +386,9 @@ cargo run -p comm-opcua --example mdns_check
 - **数据质量**：`FreshnessPolicy`（`reliability.stale_after_ms`）把陈旧值降为 `Uncertain`，断线置 `Bad` 并清空值，三条断线路径统一处理；
 - **端点发现**：`GetEndpoints` 封装 + 按安全策略/模式筛选排序，`connect_with_discovery` 发现失败即报错（不回退直连）；
 - **标准 mDNS 发现（B 路线）**：引 `mdns-sd`，Server 启动时按 `discovery.mdns.enabled` 把自身注册成 `_opcua-tcp._tcp.local.`（实例名 `<application>-<端口>@<网卡>` + `xxx.local.` + 本机地址（IPv4 优先，双栈同时宣告）+ 端口），注册不依赖 open62541 的 mDNS 开关（TXT 带 Part 12 约定的 `path=/` 与 `application`），UaExpert 等标准客户端也能看到；Client TUI 按 `m` 浏览同一服务类型 → 解析出 `host:port`（IPv6 自动补方括号）→ 逐台 `GetEndpoints`，结果并入同一份分组设备列表（`mDNS · <实例名>` 标注）。浏览结果分 `first_match`（第一条匹配耗时）与 `window`（配置窗口），摘要形如 `first 12ms / window 3.0s`；`d` 与 `m` 可并行跑，面板按实际在跑的任务显示状态行。多播在容器/防火墙里可能被拦，失败只打日志、不阻断 Server 启动；自检：`cargo run -p comm-opcua --example mdns_check`；
-- **标准 LDS 发现**：`crates/comm-opcua/src/lds.rs` 直调 `open62541-sys` 补齐安全封装未导出的发现服务。Client TUI 按 `l` 向 `discovery.lds.url`（缺省 `opc.tcp://127.0.0.1:4840`）发 `FindServers` → 逐台 `GetEndpoints` → 按安全策略并入同一份设备列表（`LDS · <名称>` 标注，与 `d`/`m` 可并行）；Server 侧 `discovery.lds.enabled = true` 时后台线程周期发 `RegisterServer`（缺省 30s，注册信息取 `application_uri` 与 endpoint，通配地址自动换本机真实地址），停机自动注销。只有 `applicationType = DiscoveryServer` 的 LDS 才接受注册（普通 Server 拒绝，只打日志）；没有现成 LDS 时用 `d` 扫描或 `m` mDNS 兜底。自检：`cargo run -p comm-opcua --example lds_check -- opc.tcp://<lds>:4840`；端到端测试 `apps/opcua-server/tests/lds.rs`（内置 MiniLds 真实 DiscoveryServer）；
-- **局域网探测发现**：`discovery.scan` 配网段后，`client/scan.rs` 并发探端口（默认 4840/4841）+ 对命中主机 `GetEndpoints`，Client TUI 按 `d` 触发并显示 `Discovery: ... → N server(s)`；不需要对方广播，因此能发现任意厂商 Server（标准 LDS 仍受 open62541 0.12 绑定限制，见 `docs/成熟度与演进路线.md`）；
+- **标准 LDS 发现**：独立进程 `apps/opcua-lds`（配置 `config/lds.toml`）实现标准 DiscoveryServer，协议服务在 `crates/comm-opcua/src/discovery_server/`（复用 `opcua::core`/`opcua::types` 公开类型手工封装 OPC UA TCP，None/匿名，支持 `RegisterServer`/`RegisterServer2`/`FindServers`/`FindServersOnNetwork`/`GetEndpoints`，注册表带 TTL 清理与容量淘汰）。Client TUI 按 `l` 向 `discovery.lds.url`（缺省 `opc.tcp://127.0.0.1:4840`）发 `FindServers` → 逐台 `GetEndpoints` → 按安全策略并入同一份设备列表（`LDS · <名称>` 标注，与 `d`/`m` 可并行）；Server 侧 `discovery.lds.enabled = true` 时 `LdsRegistration` 任务立即注册并按 `register_interval_secs`（缺省 30s）周期刷新，注册信息取 `application_uri` 与 endpoint（通配地址自动换本机真实地址），停服时取消任务并发送 `is_online=false` 注销。仅 `applicationType = DiscoveryServer` 的对端接受注册；LDS 不可达只打失败日志并重试，不影响主服务。自检：`cargo run -p comm-opcua --example lds_check -- opc.tcp://<lds>:4840`；端到端测试 `crates/comm-opcua/tests/lds_discovery.rs`（真实 Server 注册/查询/注销 + 独立 LDS 自身用例）；
+
+- **局域网探测发现**：`discovery.scan` 配网段后，`client/scan.rs` 并发探端口（默认 4840/4841）+ 对命中主机 `GetEndpoints`，Client TUI 按 `d` 触发并显示 `Discovery: ... → N server(s)`；不需要对方广播，因此能发现任意厂商 Server（没有 LDS 时的兜底发现方式）；
 - **发现结果直接切换 + 分组**：客户端 TUI 里按 `d` 才扫描（示例配置 `cidr = "127.0.0.1/32"` 本机演示、`ports = [4840, 4841, 8840, 8841]`、超时 200ms），扫描中/有设备时才出现独立 Discovery 面板；设备按**安全策略（设备类型）**分组，组标题带台数，多设备时窗口滚动且选中项居中。`↑/↓` 选、`Enter` 断开当前会话并按该端点重连（只收起面板，设备列表保留，再按 `Tab` 可重新打开）、`Esc`/`Tab` 回到节点树、`d` 重扫、`a` 手动添加 `host:port`（固定落 `Manual` 组，重扫不覆盖；发现结果与手动设备随 `client_project.toml` 保存，下次启动直接回到列表，不必重扫）。切换只改端点 URL，安全设置仍取 `security` 段——若目标服务器只公布 `None` 策略，需要先把 `security_policy/security_mode` 改成 `None`；
 - **订阅可观测性**：`SubscriptionSnapshot`（监控项数、通知数、Bad 通知数、最后通知时间），TUI 单行展示；
 - **当前项目与 Watch View**：连上后默认订阅全部点位；按 `g` 打开 Watch Views 面板（没有视图时先输入视图名，节点树 `Space` 把当前节点/整棵子树勾进视图 → 再按 `g` 回到面板 `Enter` 应用）。面板首行 `All points` 与命名视图互斥，多个启用视图取并集；应用时只重建订阅范围（不重连），节点树自动切到 Watch 视图（`[视图名]` 顶层 + 视图内点位），`v` 可在 Watch 视图/完整 Browse 树之间切换；Live values 只显示订阅范围内的点位（视图头不占行，切回完整树时未订阅点位也不出现）；应用失败自动回滚到上次成功范围，界面与订阅保持一致；切换 Server 后视图内缺失的点位会打日志（`Watch view points not on this server`），`Scope` 显示实际/配置数（如 `1/2 pts`）；取消订阅的点位值会被清掉。`S` 或退出时保存当前项目到 `config/client_project.toml`，下次启动恢复激活标签、浏览方式和各连接的 Watch View；连接凭据仍只在 `client.toml`；

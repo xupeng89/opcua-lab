@@ -14,7 +14,7 @@ pub use security_edit::{
     set_security_paths_full,
 };
 
-pub use loader::load_config;
+pub use loader::{load_config, load_lds_service_config, parse_lds_service_config_str};
 pub use startup::{
     DEFAULT_LOG_LINES, DEFAULT_STARTUP_CONFIG, ResolvedStartup, StartupConfig, StartupProfile,
     TuiConfig, load_startup_config, load_startup_profile, resolve_startup_paths,

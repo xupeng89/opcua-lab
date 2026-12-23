@@ -1,0 +1,11 @@
+[package]
+name = "opcua-lds"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+comm-config.workspace = true
+comm-core.workspace = true
+comm-opcua.workspace = true
+tokio.workspace = true

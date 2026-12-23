@@ -1,0 +1,35 @@
+# 独立 OPC UA LDS（Local Discovery Server）配置。
+#
+# 启动：cargo run -p opcua-lds -- --config config/lds.toml
+# 本服务只实现标准 OPC UA 发现服务（None 安全通道、匿名）：
+#   RegisterServer / RegisterServer2、FindServers、FindServersOnNetwork、GetEndpoints
+# 以及客户端握手所需的基础会话服务。业务 Server 自己仍监听各自端点，
+# 通过 [defaults.opcua.discovery.lds] 向这里注册（enabled = true + url）。
+
+[application]
+# 写入 ApplicationDescription.applicationName。
+name = "DTSP Local Discovery Server"
+# LDS 自身身份，同时用于 FindServers 的 serverUris 过滤。
+application_uri = "urn:dtsp:opcua:lds"
+product_uri = "urn:dtsp:opcua:lds"
+
+[server]
+# 监听地址：0.0.0.0 接受本机与局域网连接；仅本机使用可改为 127.0.0.1。
+host = "0.0.0.0"
+# OPC UA 发现服务标准端口 4840。
+port = 4840
+# 端点路径；最终地址形如 opc.tcp://<host>:<port>/UADiscovery。
+endpoint_path = "/UADiscovery"
+# 对外公布的主机名/IP；留空时按客户端请求的 endpoint host 推断，
+# 请求里没有可用主机（或为通配地址）时回落到监听地址。
+# 跨机部署且本机有多个网卡时，建议显式填写局域网 IP，例如：
+# advertised_host = "192.168.1.20"
+
+[registry]
+# 注册记录 TTL（秒）：超过该时间未再次 RegisterServer 的记录会被清理；
+# 0 表示不自动清理。Server 侧默认每 30s 重注册一次。
+ttl_secs = 3600
+# 注册表最多保留的 Server 条数；超出时淘汰最早注册的一条。
+max_servers = 100
+# 过期清理任务的执行周期（秒）。
+cleanup_interval_secs = 30

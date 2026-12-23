@@ -23,6 +23,7 @@
 | `grep -rn "open62541" crates apps --exclude-dir=target` | **无输出** |
 | `grep -n "open62541" Cargo.lock` | **无输出** |
 | 原型 `prototypes/async_opcua_probe` | 既有结果（见 03）：23/23 自测 PASS，Python asyncua 3.0.1 双向互操作通过 |
+| 独立 LDS 增量验证（2026-12-24） | `cargo test --workspace --offline` **516 passed / 0 failed / 2 ignored**；`cargo test -p comm-opcua --test lds_discovery --offline` 3 passed；`cargo test -p opcua-lds --offline` 3 passed；`opcua-lds` 实机启动 + `lds_check` 查询 + SIGTERM 优雅退出（exit 0，端口释放），见 §6 |
 
 ### 1.1 各包测试明细（来自 `/tmp/opcua_migration_test7.log`）
 
@@ -81,6 +82,14 @@
 - `crates/comm-opcua/examples/interop_server.rs`：用 `start_server_instance` 启动本地无安全 Server，提供 `Probe/{Value,Counter,ReadOnly}` 并每 100ms 更新 Counter；Python asyncua 3.0.1 客户端（`prototypes/async_opcua_probe/interop/asyncua_client.py`）连接后读写、只读拒绝、订阅均通过。
 - `crates/comm-opcua/examples/interop_client.rs`：用 `ClientHandle` + `browse_objects` + `resolve_namespace` + `SubscriptionSession` 连接 Python asyncua 服务端，读写 `Partner.Value` 并订阅 `Partner.Counter` 收到更新。
 
+### 2.8 `crates/comm-opcua/tests/lds_discovery.rs`（独立标准 LDS）
+
+场景：`comm_opcua::DiscoveryServer`（`apps/opcua-lds` 的协议实现）绑定 `127.0.0.1:0` 启动真实标准 LDS，用 async-opcua Client 与仓库 `lds.rs` 验证：
+
+- `standalone_lds_serves_find_and_register`：FindServers 返回 LDS 自身 → RegisterServer 注册 → FindServers 查到注册项 → FindServersOnNetwork 查到记录 → `query_lds` 汇总 → `is_online=false` 注销后消失。
+- `standalone_lds_rejects_empty_server_uri`：空 serverUri 的 RegisterServer 返回 `BadServerUriInvalid`。
+- `opcua_lab_server_registers_and_unregisters_with_standalone_lds`：真实 `start_server_instance` 启用 `discovery.lds` 向独立 LDS 注册；停服后 `RunningServer::shutdown` 取消注册任务并发送 `is_online=false`，LDS 目录中该 Server 消失。
+
 ## 3. 旧测试处置（诚实说明）
 
 - 基线中 `apps/opcua-server/tests/` 的 **26 个集成测试二进制（约 24k 行）** 直接引用 `open62541::ua::*`、vendored FFI 内部布局（`service_hook`、`browse_acl`、`authorization` 等）及旧同步/回调 API，与 async-opcua 架构不兼容，迁移后无法直接编译。
@@ -89,7 +98,7 @@
   - `auth` 分页/角色矩阵（仅管理员单用户安全测试已覆盖；多角色节点级读写未做端到端）
   - `write_queue` 持久化/重启重放（新实现简化且不持久化）
   - `channel_renewal`、高丢包/长时网络分区等更复杂故障注入（基础同端口重启重连已由 `reconnect_recovery.rs` 覆盖，短时网络中断/拒连已由 `network_recovery.rs` 覆盖）
-  - `events` / `history` / `methods` / `hot_reload` / `views` / `grouping` / `lds` / `mdns`（事件/历史/方法服务端/LDS 服务端/mDNS 在当前版本明确未实现或仅客户端占位）
+  - `events` / `history` / `methods` / `hot_reload` / `views` / `grouping` / `mdns`（事件/历史/方法服务端/mDNS 在当前版本明确未实现或仅占位；原 `lds` 用例已由 `crates/comm-opcua/tests/lds_discovery.rs` 以独立标准 LDS 重新覆盖，见 §2.8）
   - `performance` / `stress` / `soak_24h` / `multi_client` / `metrics` / `stale_threshold` / `fault` / `source` / `mapping` / `communication` / `csr_approval` 等（部分客户端映射/证书单元测试保留，但端到端压力/长时间稳定性/性能未重跑）
 
 ## 4. 警告与代码质量
@@ -111,3 +120,20 @@
 | Python asyncua 与本项目新 `comm-opcua` 互操作 | **已通过双向验证**（`examples/interop_server.rs` 对 asyncua 客户端、`examples/interop_client.rs` 对 asyncua 服务端，见 §2.6） |
 | 多角色权限/匿名安全端点端到端 | 多角色 viewer/writer 节点级读/写/监控项权限已覆盖（含无权限点位读取与订阅拒绝）；安全端点匿名会话开关与匿名无节点权限已覆盖 |
 | 断线重连/会话恢复/订阅恢复 | 已覆盖：同端口重启 Server 后重连并恢复订阅推送（§2.4）；可控 TCP 代理切断连接并短时拒连后断线检测、重连与订阅恢复（§2.5）；多客户端并发连接/读写/共享订阅推送（§2.6）。未覆盖：channel renewal/高丢包/长时网络分区等更复杂故障注入、压力与长稳 |
+
+
+## 6. 独立 LDS 阶段补充验证（2026-12-24）
+
+在完成独立标准 LDS（`apps/opcua-lds` + `comm-opcua::discovery_server` + `LdsRegistration`）后重新执行全量门禁：
+
+| 命令 | 结果 |
+| --- | --- |
+| `cargo fmt --all -- --check` | **通过** |
+| `cargo clippy --workspace --all-targets --offline -- -D warnings` | **通过**（0 warning / 0 error） |
+| `cargo test --workspace --offline` | **通过**：`passed=516 failed=0 ignored=2`（较迁移基线 501 增加 15 个用例：LDS 协议/注册表/服务/注册逻辑单测 + `lds_discovery` 集成测试 3 个 + `opcua-lds` CLI 单测 3 个） |
+| `cargo test -p comm-opcua --offline --test lds_discovery` | **3 passed**（约 3.0s） |
+| `cargo test -p opcua-lds --offline` | **3 passed**（参数解析/帮助） |
+| 实机冒烟：`./target/debug/opcua-lds --config config/lds.toml` + `lds_check` + `SIGTERM` | **通过**：启动日志输出端点 `opc.tcp://127.0.0.1:4840/UADiscovery` 与注册表策略；`lds_check` 列出 LDS 自身（`DTSP Local Discovery Server` / `urn:dtsp:opcua:lds` / policy=None）；`SIGTERM` 后输出“收到停止信号，正在关闭发现服务... / 已停止”，进程 exit 0，4840 端口释放 |
+| 实机冒烟：独立 LDS + `opcua-server --profile no_security --source static` | **通过**：LDS 启动后 Server 日志输出“已向 opc.tcp://127.0.0.1:4840 注册 urn:dtsp:opcua:server（opc.tcp://<本机地址>:8850）”；`lds_check` 显示 2 个 Server（LDS 自身 + 业务 Server）且 `FindServersOnNetwork` 有 1 条记录；`SIGTERM` 停业务 Server 后日志输出“已注销 urn:dtsp:opcua:server”，`lds_check` 只剩 LDS 自身且 OnNetwork 0 条；Server 与 LDS 均 exit 0，4840/8850 端口释放 |
+
+覆盖边界（如实记录）：独立 LDS 当前仅提供 SecurityPolicy None / 匿名通道；支持 `GetEndpoints`、`FindServers`、`FindServersOnNetwork`、`RegisterServer`、`RegisterServer2`、`CreateSession`/`ActivateSession`/`CloseSession` 与基础 `Read`，其余服务返回 `BadServiceUnsupported`；注册表按 TTL/容量淘汰；mDNS 仍为 Unsupported 占位，未在本次补充验证范围内。

@@ -13,6 +13,7 @@
 //! TUI 只通过本 crate 的业务 facade 使用功能，不直接接触 async-opcua 类型。
 
 pub mod client;
+pub mod discovery_server;
 pub mod error;
 pub mod lds;
 pub mod managed;
@@ -32,6 +33,7 @@ pub use comm_core::{
     CollectorHandle, CollectorSource, CollectorStats, PointUpdateSink, PointValueSource,
     PointValueUpdate, SourceRuntimeContext,
 };
+pub use discovery_server::DiscoveryServer;
 pub use server::{LdsServer, run_server_with_source, start_server_instance, sync_points_to_store};
 
 pub use comm_config::{DiscoveryConfig, DiscoveryScanConfig, MdnsConfig};
