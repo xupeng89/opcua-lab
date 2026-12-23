@@ -1,0 +1,190 @@
+{
+  "schema_version": 1,
+  "metadata": {
+    "generated_at_unix_s": 1797990766,
+    "commit": "839066b73c603503d6abe0a85a641ac68f981464",
+    "dirty": true,
+    "os": "macos",
+    "arch": "aarch64",
+    "profile": "debug",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)"
+  },
+  "config": {
+    "single_samples": 50,
+    "batch_rounds": 5,
+    "notify_rounds": 10,
+    "load_duration_ms": 3000,
+    "read_chunk_points": 500,
+    "load_read_batch_points_requested": 100,
+    "subscription_publishing_interval_ms": 100,
+    "subscription_sampling_interval_ms": null,
+    "subscription_queue_size": 1,
+    "stale_after_ms": 604800000
+  },
+  "scenarios": [
+    {
+      "points": 1000,
+      "clients": 5,
+      "startup_to_connect_ms": 1432.934,
+      "namespace_resolve_ms": 0.177,
+      "browse_only_ms": 258.373,
+      "browse_discovery_ms": 258.551,
+      "single_read": {
+        "samples": 50,
+        "avg_ms": 0.044,
+        "p50_ms": 0.034,
+        "p95_ms": 0.086,
+        "max_ms": 0.099
+      },
+      "single_write": {
+        "samples": 50,
+        "avg_ms": 0.043,
+        "p50_ms": 0.041,
+        "p95_ms": 0.049,
+        "max_ms": 0.061
+      },
+      "batch_read": {
+        "latency": {
+          "samples": 5,
+          "avg_ms": 2.448,
+          "p50_ms": 2.374,
+          "p95_ms": 2.802,
+          "max_ms": 2.802
+        },
+        "points_per_sec": 408427.23
+      },
+      "batch_write": {
+        "latency": {
+          "samples": 5,
+          "avg_ms": 6.715,
+          "p50_ms": 6.768,
+          "p95_ms": 7.025,
+          "max_ms": 7.025
+        },
+        "points_per_sec": 148910.9
+      },
+      "subscription_create_ms": 47.196,
+      "subscription_first_notify_ms": 106.92,
+      "subscription_change_notify": {
+        "samples": 10,
+        "avg_ms": 100.314,
+        "p50_ms": 100.398,
+        "p95_ms": 106.416,
+        "max_ms": 106.416
+      },
+      "multi_client_load": {
+        "clients": 5,
+        "duration_ms": 3000.358,
+        "read_batch_points": 100,
+        "read_attempts": 16214,
+        "read_errors": 0,
+        "write_attempts": 16214,
+        "write_errors": 0,
+        "points_read": 1621400,
+        "points_written": 16214,
+        "errors": 0,
+        "error_rate": 0.0,
+        "read_ops_per_sec": 5404.02,
+        "write_ops_per_sec": 5404.02,
+        "read_points_per_sec": 540402.14,
+        "write_points_per_sec": 5404.02,
+        "read_latency": {
+          "samples": 16214,
+          "avg_ms": 0.532,
+          "p50_ms": 0.523,
+          "p95_ms": 0.766,
+          "max_ms": 3.916
+        },
+        "write_latency": {
+          "samples": 16214,
+          "avg_ms": 0.393,
+          "p50_ms": 0.384,
+          "p95_ms": 0.63,
+          "max_ms": 4.214
+        }
+      }
+    },
+    {
+      "points": 10000,
+      "clients": 5,
+      "startup_to_connect_ms": 1324.155,
+      "namespace_resolve_ms": 0.3,
+      "browse_only_ms": 2452.631,
+      "browse_discovery_ms": 2452.931,
+      "single_read": {
+        "samples": 50,
+        "avg_ms": 0.063,
+        "p50_ms": 0.06,
+        "p95_ms": 0.083,
+        "max_ms": 0.09
+      },
+      "single_write": {
+        "samples": 50,
+        "avg_ms": 0.081,
+        "p50_ms": 0.068,
+        "p95_ms": 0.215,
+        "max_ms": 0.314
+      },
+      "batch_read": {
+        "latency": {
+          "samples": 5,
+          "avg_ms": 30.516,
+          "p50_ms": 30.804,
+          "p95_ms": 32.284,
+          "max_ms": 32.284
+        },
+        "points_per_sec": 327693.81
+      },
+      "batch_write": {
+        "latency": {
+          "samples": 5,
+          "avg_ms": 89.976,
+          "p50_ms": 90.508,
+          "p95_ms": 97.166,
+          "max_ms": 97.166
+        },
+        "points_per_sec": 111140.13
+      },
+      "subscription_create_ms": 538.319,
+      "subscription_first_notify_ms": 621.015,
+      "subscription_change_notify": {
+        "samples": 10,
+        "avg_ms": 99.881,
+        "p50_ms": 99.419,
+        "p95_ms": 103.063,
+        "max_ms": 103.063
+      },
+      "multi_client_load": {
+        "clients": 5,
+        "duration_ms": 3000.585,
+        "read_batch_points": 100,
+        "read_attempts": 15013,
+        "read_errors": 0,
+        "write_attempts": 15013,
+        "write_errors": 0,
+        "points_read": 1501300,
+        "points_written": 15013,
+        "errors": 0,
+        "error_rate": 0.0,
+        "read_ops_per_sec": 5003.36,
+        "write_ops_per_sec": 5003.36,
+        "read_points_per_sec": 500335.72,
+        "write_points_per_sec": 5003.36,
+        "read_latency": {
+          "samples": 15013,
+          "avg_ms": 0.576,
+          "p50_ms": 0.555,
+          "p95_ms": 0.872,
+          "max_ms": 2.801
+        },
+        "write_latency": {
+          "samples": 15013,
+          "avg_ms": 0.423,
+          "p50_ms": 0.398,
+          "p95_ms": 0.731,
+          "max_ms": 4.169
+        }
+      }
+    }
+  ]
+}

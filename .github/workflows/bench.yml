@@ -45,6 +45,14 @@ jobs:
       # 与 docs/成熟度与演进路线.md 里的参考基线口径一致。
       - name: End-to-end stress baseline
         run: cargo test -p opcua-server --test stress -- --nocapture 2>&1 | tee stress-${{ matrix.os }}.log
+      # T6.4 统一 JSON/CSV 端到端性能指标（1k/10k 点位 + 5 客户端负载），
+      # 供 scripts/compare_perf.py 做跨 commit 对比；与纯 PointStore Criterion 基准分开统计。
+      - name: End-to-end performance baseline (1k/10k, JSON/CSV)
+        env:
+          PERF_ARTIFACT_DIR: perf-${{ matrix.os }}
+        run: |
+          cargo test -p opcua-server --test performance performance_baseline \
+            -- --ignored --nocapture --test-threads=1 2>&1 | tee performance-${{ matrix.os }}.log
       - name: Upload criterion report
         uses: actions/upload-artifact@v4
         with:
@@ -57,5 +65,15 @@ jobs:
         with:
           name: stress-log-${{ matrix.os }}
           path: stress-${{ matrix.os }}.log
+          if-no-files-found: ignore
+          retention-days: 30
+      - name: Upload performance baseline
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: performance-${{ matrix.os }}
+          path: |
+            perf-${{ matrix.os }}
+            performance-${{ matrix.os }}.log
           if-no-files-found: ignore
           retention-days: 30

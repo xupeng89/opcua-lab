@@ -1160,6 +1160,8 @@ dependencies = [
  "libc",
  "open62541",
  "open62541-sys",
+ "serde",
+ "serde_json",
  "tokio",
 ]
 

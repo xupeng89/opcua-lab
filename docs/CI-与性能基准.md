@@ -18,7 +18,7 @@
 
 ## 性能基准（`.github/workflows/bench.yml`）
 
-基准不挂在 PR 上（构建 open62541 + criterion 采样成本高），改为**每周一 03:00 UTC 定时** + 手动触发；结果以 `target/criterion` 报告（HTML）和 stress 日志上传 artifact，保留 30 天。
+基准不挂在 PR 上（构建 open62541 + criterion 采样成本高），改为**每周一 03:00 UTC 定时** + 手动触发；结果以 `target/criterion` 报告（HTML）、stress 日志和 T6.4 端到端 `performance.json` / `performance.csv` 上传 artifact，保留 30 天。
 
 手动带基线对比：
 
@@ -42,7 +42,22 @@ cargo bench -p comm-points -- config_points
 cargo bench -p comm-core --bench store -- --sample-size 10 --measurement-time 2 --warm-up-time 1
 ```
 
-只跑 `-p comm-core` 时不会编译 open62541，迭代很快；`-p comm-config` 与 `-p comm-points` 同样不依赖 C 库。
+只跑 `-p comm-core` 时不会编译 open62541，迭代很快；`-p comm-config` 与 `-p comm-points` 同样不依赖 C 库。端到端指标需单独运行下方 `performance_baseline` 或 `stress`。
+
+### T6.4 端到端指标（JSON/CSV）
+
+`apps/opcua-server/tests/performance.rs` 启动真实 `opcua-server` 进程，统一输出 JSON/CSV：启动到可连接、Namespace 解析与 Browse 发现、单点/批量 Read/Write 延迟、订阅首次/变更通知延迟、多客户端吞吐与错误率。与 Criterion 的进程内纯计算基准分开统计，口径不能混用。
+
+```sh
+# 1k/10k 点位 + 5 客户端，本机约 17s；产物路径由 PERF_ARTIFACT_DIR 指定
+PERF_ARTIFACT_DIR=docs/T6.4-性能指标与基线 \
+  cargo test -p opcua-server --test performance performance_baseline -- --ignored --nocapture --test-threads=1
+
+# 跨 commit 对比（匹配 points/clients 场景，输出差值%）
+python3 scripts/compare_perf.py <baseline.json> <candidate.json>
+```
+
+可调环境变量：`PERF_POINTS`（默认 `1000,10000`）、`PERF_CLIENTS`（默认 `5`，可写 `1,5,20`）、`PERF_SINGLE_SAMPLES`、`PERF_BATCH_ROUNDS`、`PERF_NOTIFY_ROUNDS`、`PERF_LOAD_MS`、`PERF_READ_CHUNK`、`PERF_LOAD_BATCH_POINTS`、`PERF_ARTIFACT_DIR`。默认非 ignored 的 `performance_smoke_outputs_json_and_csv` 只做小规模 schema 校验；bench workflow 每周/手动运行 `performance_baseline` 并上传 `performance-<os>` artifact。基线数字、指标定义与限制见 `docs/T6.4-性能指标与基线.md`。
 
 ### 基准覆盖
 
@@ -93,4 +108,4 @@ awk -F, 'NR>1 {cpu+=$2; rss+=$3; if($2>maxcpu)maxcpu=$2; if($3>maxrss)maxrss=$3;
 - **事件广播很便宜**：有订阅者时只多约 4 ns（60 万次/秒的订阅者才会成为瓶颈）。真正的风险是订阅者**不消费**导致环形缓冲堆积，那属于消费侧限流问题，不是写入成本。
 - **快照是线性克隆**：10k 点位 1 ms、100k 14.5 ms。任何「每次刷新都 snapshot」的设计在 10k 以上就会吃掉几十 Hz 的预算——TUI 与批量读都应基于增量事件，而不是全表快照。
 - **配置解析约 700 K 点/秒**：20k 点位 28 ms、加校验 38 ms，相比 UA 节点创建（10k 点位约 1.2 s）可以忽略；点位规模继续涨时先优化节点创建，不必动解析。
-- **端到端基线**仍以 `cargo test -p opcua-server --test stress -- --nocapture` 的输出为准（1k/10k 点位的启动、发现、批量读写、订阅），它覆盖网络与 UA 栈，criterion 只测进程内纯计算。
+- **端到端性能基线**统一以 `performance_baseline` 写出的 JSON/CSV 为准（1k/10k 点位 + 多客户端负载，覆盖网络与 UA 栈，见 `docs/T6.4-性能指标与基线.md`）；`stress` 保留为快速压力检查，criterion 只测进程内纯计算。

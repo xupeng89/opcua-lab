@@ -1,0 +1,12 @@
+   Compiling opcua-server v0.1.0 (/Users/xupeng/Documents/rustWorkspace/opcua-lab/apps/opcua-server)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.30s
+     Running tests/performance.rs (target/debug/build/opcua-server/d69226818489f6a9/out/performance-d69226818489f6a9)
+
+running 1 test
+test performance_baseline ... [perf] points=1000 clients=5 startup=1432.934ms browse=258.551ms single_read_avg=0.044ms single_write_avg=0.043ms batch_read_avg=2.448ms(408427 pts/s) batch_write_avg=6.715ms(148911 pts/s) sub_first=106.920ms sub_change_avg=100.314ms load_read_ops/s=5404.0 load_write_ops/s=5404.0 load_error_rate=0.000000
+[perf] points=10000 clients=5 startup=1324.155ms browse=2452.931ms single_read_avg=0.063ms single_write_avg=0.081ms batch_read_avg=30.516ms(327694 pts/s) batch_write_avg=89.976ms(111140 pts/s) sub_first=621.015ms sub_change_avg=99.881ms load_read_ops/s=5003.4 load_write_ops/s=5003.4 load_error_rate=0.000000
+[perf] 已写出 /Users/xupeng/Documents/rustWorkspace/opcua-lab/docs/T6.4-性能指标与基线/performance.json 与 /Users/xupeng/Documents/rustWorkspace/opcua-lab/docs/T6.4-性能指标与基线/performance.csv
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 17.50s
+
