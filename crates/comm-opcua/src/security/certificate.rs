@@ -4,7 +4,7 @@
 //! 公共 API 通过 `comm_opcua::security` re-export，调用方无需引用本文件。
 
 use anyhow::{Context, Result, ensure};
-use open62541::{Certificate, DataType as _, ua};
+use opcua::crypto::{PrivateKey, X509, X509Data};
 use std::{
     fs,
     net::IpAddr,
@@ -132,86 +132,114 @@ impl CertificateSpec {
     }
 }
 
-/// 用 open62541 生成自签名 X.509 证书。
+/// 用 async-opcua 的纯 Rust 加密栈生成自签名 X.509 证书。
+///
+/// 返回 DER 证书与 PEM 私钥（PKCS#8），与原有落盘格式保持一致。
 pub fn generate_self_signed(spec: &CertificateSpec) -> Result<GeneratedCertificate> {
     spec.validate()?;
 
-    let mut subject = Vec::new();
-    for value in [
-        format!("C={}", spec.country),
-        format!("O={}", spec.organization),
-        format!("CN={}", spec.common_name),
-    ] {
-        subject
-            .push(ua::String::new(&value).with_context(|| format!("构造证书主题失败: {value}"))?);
-    }
-
-    let mut alt_names = Vec::new();
+    let mut alt_host_names =
+        opcua::crypto::X509Data::alt_host_names(&spec.application_uri, None, false, false, false);
     for dns in &spec.dns_names {
-        alt_names.push(
-            ua::String::new(&format!("DNS:{dns}"))
-                .with_context(|| format!("构造 DNS SAN 失败: {dns}"))?,
-        );
+        alt_host_names.add_dns(dns);
     }
     for ip in &spec.ip_addresses {
-        alt_names.push(
-            ua::String::new(&format!("IP:{ip}"))
-                .with_context(|| format!("构造 IP SAN 失败: {ip}"))?,
-        );
+        alt_host_names.add_address(ip.to_string());
     }
-    alt_names.push(
-        ua::String::new(&format!("URI:{}", spec.application_uri)).context("构造 URI SAN 失败")?,
-    );
-
-    let key_size = ua::QualifiedName::new(0, "key-size-bits");
-    let expires = ua::QualifiedName::new(0, "expires-in-days");
-    let params = ua::KeyValueMap::from_slice(&[
-        (
-            &key_size,
-            &ua::Variant::scalar(ua::UInt16::new(spec.key_bits)),
-        ),
-        (
-            &expires,
-            &ua::Variant::scalar(ua::UInt16::new(spec.validity_days)),
-        ),
-    ]);
-
-    let (certificate, private_key) = open62541::create_certificate(
-        &ua::Array::from_slice(&subject),
-        &ua::Array::from_slice(&alt_names),
-        &ua::CertificateFormat::DER,
-        Some(&params),
-    )
-    .context("open62541 生成自签名证书失败")?;
+    let data = X509Data {
+        key_size: u32::from(spec.key_bits),
+        common_name: spec.common_name.clone(),
+        organization: spec.organization.clone(),
+        organizational_unit: spec.organization.clone(),
+        country: spec.country.clone(),
+        state: String::new(),
+        alt_host_names,
+        certificate_duration_days: u32::from(spec.validity_days),
+    };
+    let (certificate, private_key) = X509::cert_and_pkey(&data)
+        .map_err(|error| anyhow::anyhow!("生成自签名证书失败: {error}"))?;
+    let certificate_der = certificate
+        .to_der()
+        .map_err(|_| anyhow::anyhow!("编码证书 DER 失败"))?;
+    let key_der = private_key
+        .to_der()
+        .map_err(|_| anyhow::anyhow!("编码私钥 PKCS#8 失败"))?;
+    let private_key = pem_encode("PRIVATE KEY", key_der.as_bytes());
 
     Ok(GeneratedCertificate {
-        certificate_der: certificate.as_bytes().to_vec(),
-        private_key: private_key.as_bytes().to_vec(),
+        certificate_der,
+        private_key,
     })
+}
+
+fn pem_encode(label: &str, der: &[u8]) -> Vec<u8> {
+    const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut body = String::with_capacity(der.len().div_ceil(3) * 4);
+    for chunk in der.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        body.push(BASE64[(b0 >> 2) as usize] as char);
+        body.push(BASE64[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            body.push(BASE64[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            body.push('=');
+        }
+        if chunk.len() > 2 {
+            body.push(BASE64[(b2 & 0x3f) as usize] as char);
+        } else {
+            body.push('=');
+        }
+    }
+    let mut pem = format!("-----BEGIN {label}-----\n");
+    for line in body.as_bytes().chunks(64) {
+        pem.push_str(std::str::from_utf8(line).unwrap_or_default());
+        pem.push('\n');
+    }
+    pem.push_str(&format!("-----END {label}-----\n"));
+    pem.into_bytes()
 }
 
 /// 解析证书摘要，用于启动前提示和 TUI 展示。
 pub fn inspect(certificate_der: &[u8]) -> Result<CertificateInfo> {
-    let certificate = Certificate::from_bytes(certificate_der)
-        .into_x509()
-        .context("证书解析失败（需要 DER 或 PEM）")?;
-    let fingerprint = certificate
+    let der = if certificate_der.starts_with(b"-----BEGIN") {
+        let (_, pem) = parse_x509_pem(certificate_der)
+            .map_err(|error| anyhow::anyhow!("证书 PEM 解析失败: {error:?}"))?;
+        pem.contents
+    } else {
+        certificate_der.to_vec()
+    };
+    let (_, parsed) = X509Certificate::from_der(&der)
+        .map_err(|error| anyhow::anyhow!("证书解析失败（需要 DER 或 PEM）: {error}"))?;
+    let x509 =
+        X509::from_der(&der).map_err(|_| anyhow::anyhow!("证书解析失败（需要 DER 或 PEM）"))?;
+    let fingerprint = x509
         .sha256_fingerprint()
-        .context("计算证书 SHA-256 指纹失败")?;
-    let fingerprint = fingerprint
-        .as_ref()
         .iter()
         .map(|byte| format!("{byte:02X}"))
         .collect::<String>();
-    let names = inspect_names(certificate_der)?;
+    let subject_common_name = parsed
+        .subject()
+        .iter_common_name()
+        .next()
+        .and_then(|name| name.as_str().ok())
+        .map(str::to_owned);
+    let issuer_common_name = parsed
+        .issuer()
+        .iter_common_name()
+        .next()
+        .and_then(|name| name.as_str().ok())
+        .map(str::to_owned);
+    let names = inspect_names(&der)?;
 
     Ok(CertificateInfo {
-        subject_common_name: certificate.subject_common_name(),
-        issuer_common_name: certificate.issuer_common_name(),
-        not_before_unix: certificate.validity_not_before().timestamp(),
-        not_after_unix: certificate.validity_not_after().timestamp(),
+        subject_common_name,
+        issuer_common_name,
+        not_before_unix: parsed.validity().not_before.timestamp(),
+        not_after_unix: parsed.validity().not_after.timestamp(),
         sha256_fingerprint: fingerprint,
-        self_signed: certificate.subject_is_issuer(),
+        self_signed: parsed.issuer().as_raw() == parsed.subject().as_raw(),
         application_uris: names.application_uris,
         dns_names: names.dns_names,
         ip_addresses: names.ip_addresses,
@@ -328,24 +356,49 @@ pub(crate) fn dns_name_matches(pattern: &str, host: &str) -> bool {
 
 /// 校验证书与私钥是否匹配。
 ///
-/// 直接复用 open62541 的 `UA_CertificateUtils_checkKeyPair`，DER/PEM 均可；
+/// 使用 async-opcua 的 RSA 密钥接口完成签名/验签，DER/PEM 均可；
 /// 导入已有证书或轮换后写盘前都应先过这一关，避免把不匹配的一对写进配置。
 pub fn validate_key_pair(certificate: &[u8], private_key: &[u8]) -> Result<()> {
     ensure!(!certificate.is_empty(), "证书为空，无法校验密钥匹配");
     ensure!(!private_key.is_empty(), "私钥为空，无法校验密钥匹配");
-    let mut certificate = ua::ByteString::new(certificate);
-    let mut private_key = ua::ByteString::new(private_key);
-    // SAFETY: 两个 ByteString 在调用期间保持有效；函数只读且不接管所有权。
-    let status = unsafe {
-        open62541_sys::UA_CertificateUtils_checkKeyPair(
-            certificate.as_mut_ptr(),
-            private_key.as_mut_ptr(),
-        )
+    let cert = if certificate.starts_with(b"-----BEGIN") {
+        X509::from_pem(certificate)
+    } else {
+        X509::from_der(certificate)
+    }
+    .map_err(|_| anyhow::anyhow!("证书解析失败，无法校验密钥匹配"))?;
+    let key = PrivateKey::from_pem(private_key)
+        .map_err(|_| anyhow::anyhow!("私钥解析失败（需要 PEM），无法校验密钥匹配"))?;
+    let public = cert
+        .public_key()
+        .map_err(|_| anyhow::anyhow!("读取证书公钥失败"))?;
+    let data = b"opcua-lab-keypair-check";
+    // async-opcua 的 sign_sha256 要求签名缓冲区长度恰好等于 RSA 模长。
+    let der = if certificate.starts_with(b"-----BEGIN") {
+        parse_x509_pem(certificate)
+            .map_err(|error| anyhow::anyhow!("证书 PEM 解析失败: {error:?}"))?
+            .1
+            .contents
+    } else {
+        certificate.to_vec()
     };
-    ensure!(
-        status == open62541_sys::UA_STATUSCODE_GOOD,
-        "证书与私钥不匹配（status={status}）"
-    );
+    let (_, parsed_cert) =
+        X509Certificate::from_der(&der).map_err(|_| anyhow::anyhow!("证书 DER 解析失败"))?;
+    let key_bits = parsed_cert
+        .public_key()
+        .parsed()
+        .map_err(|_| anyhow::anyhow!("证书公钥解析失败（需要 RSA 公钥）"))?
+        .key_size();
+    ensure!(key_bits >= 1024, "证书公钥长度不足 1024 位");
+    let mut signature = vec![0u8; key_bits / 8];
+    let len = key
+        .sign_sha256(data, &mut signature)
+        .map_err(|_| anyhow::anyhow!("私钥签名失败（需要 RSA 私钥）"))?;
+    signature.truncate(len);
+    let valid = public
+        .verify_sha256(data, &signature)
+        .map_err(|_| anyhow::anyhow!("公钥验签失败"))?;
+    ensure!(valid, "证书与私钥不匹配");
     Ok(())
 }
 

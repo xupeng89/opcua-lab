@@ -21,7 +21,7 @@ pki=config/pki
 # 默认证书集：<证书名>|<subjectAltName>，可被命令行参数整体替换。
 # 服务端证书不能出现 localhost / 127.0.0.1：CTT（UA .NET 校验器）会直接判为
 # "Using a localhost as Hostname in a certificate or EndpointUrl is not allowed"；
-# URI 段必须与对应连接的 application_uri 一致，否则 open62541 加载证书时会校验失败。
+# URI 段必须与对应连接的 application_uri 一致，否则协议栈加载证书时会校验失败。
 default_servers=(
   "server|IP:172.17.2.162,URI:urn:dtsp:opcua:server:main"
   "server_secondary|IP:172.17.2.162,URI:urn:dtsp:opcua:server:secondary"

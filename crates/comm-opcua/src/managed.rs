@@ -1,13 +1,13 @@
 //! 多连接核心：每个连接独立重连、独立订阅，事件统一带连接标识。
 //!
-//! 必须在 `LocalSet` 内运行：订阅与监控项依赖 `spawn_local`。
+//! 全异步实现（async-opcua + Tokio），不再依赖 `LocalSet` / `spawn_local`。
 
 use crate::{
-    DiscoveryConfig, SESSION_COUNT_NODE_ID,
+    DiscoveryConfig,
     client::{
         ClientHandle, NamespaceScope, NodeRef, PointUpdate, SubscriptionOptions,
         SubscriptionSession, browse_objects_scoped, connect_with_discovery, read_typed_value,
-        resolve_namespaces, unavailable_updates,
+        resolve_namespaces,
     },
     reliability::{ConnectionStateMachine, ReliabilitySettings, RetryPolicy},
     security::SecuritySettings,
@@ -62,8 +62,15 @@ pub enum ConnectionEvent {
     },
 }
 
-fn emit(tx: &mpsc::UnboundedSender<ConnectionEvent>, event: ConnectionEvent) -> bool {
-    tx.send(event).is_ok()
+fn emit(tx: &mpsc::Sender<ConnectionEvent>, event: ConnectionEvent) -> bool {
+    match tx.try_send(event) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            tracing::warn!("连接事件队列已满，丢弃最新事件");
+            true
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => false,
+    }
 }
 
 /// 持续运行一个连接：断线后按退避重连，直到事件接收端关闭。
@@ -71,7 +78,7 @@ fn emit(tx: &mpsc::UnboundedSender<ConnectionEvent>, event: ConnectionEvent) -> 
 /// 连接之间的状态完全独立；某个连接断线不影响其他连接的订阅。
 pub async fn run_managed_connection(
     connection: ManagedConnection,
-    tx: mpsc::UnboundedSender<ConnectionEvent>,
+    tx: mpsc::Sender<ConnectionEvent>,
 ) {
     let policy = RetryPolicy::default();
     let mut state = ConnectionStateMachine::new();
@@ -149,7 +156,7 @@ async fn retry_after(
     connection: &ManagedConnection,
     reason: String,
     policy: RetryPolicy,
-    tx: &mpsc::UnboundedSender<ConnectionEvent>,
+    tx: &mpsc::Sender<ConnectionEvent>,
 ) -> bool {
     let delay = state.connection_lost(reason.clone(), policy);
     if !emit(
@@ -171,15 +178,18 @@ async fn retry_after(
 
 /// 链路中断时把已订阅点位统一补发 Bad，避免上层继续使用断线前的 Good 值。
 fn emit_unavailable(
-    tx: &mpsc::UnboundedSender<ConnectionEvent>,
+    tx: &mpsc::Sender<ConnectionEvent>,
     connection_id: &str,
     points: &[(String, NodeRef)],
 ) {
-    for update in unavailable_updates(points) {
-        let _ = tx.send(ConnectionEvent::PointUpdate {
-            connection_id: connection_id.to_owned(),
-            update,
-        });
+    for update in crate::client::unavailable_updates(points) {
+        let _ = emit(
+            tx,
+            ConnectionEvent::PointUpdate {
+                connection_id: connection_id.to_owned(),
+                update,
+            },
+        );
     }
 }
 
@@ -188,7 +198,7 @@ async fn session(
     connection: &ManagedConnection,
     client: &ClientHandle,
     state: &mut ConnectionStateMachine,
-    tx: &mpsc::UnboundedSender<ConnectionEvent>,
+    tx: &mpsc::Sender<ConnectionEvent>,
 ) -> Result<()> {
     let settings = connection.reliability;
     // 每次会话/重连都重新解析 NamespaceArray，服务端调换 URI 顺序后映射仍正确。
@@ -204,20 +214,18 @@ async fn session(
     let mut points: Vec<(String, NodeRef)> = discovered
         .into_iter()
         .map(|(key, node_id)| {
-            // `alias#` 只是多 ns 发现键的展示前缀；下游点位 ID 必须回到原名。
-            // 只剥本 scope 已知的别名，避免把节点名里自带的 `#` 误当分隔符。
             let point_id = scope.strip_alias_prefix(&key).to_owned();
             (point_id, node_id)
         })
         .collect();
     points.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let session_node = NodeRef::string(scope.primary_index(), SESSION_COUNT_NODE_ID);
-    // 没有可读点位时不建订阅，只保留心跳，避免空订阅立即触发通道关闭。
+    let session_node = NodeRef::string(scope.primary_index(), crate::SESSION_COUNT_NODE_ID);
+    // 没有可读点位时不建订阅，只保留心跳。
     let (mut subscription, mut updates) = if points.is_empty() {
         (None, None)
     } else {
-        let (point_tx, point_rx) = mpsc::unbounded_channel::<PointUpdate>();
+        let (point_tx, point_rx) = mpsc::channel::<PointUpdate>(1024);
         (
             Some(
                 SubscriptionSession::start(client, &points, point_tx, connection.subscription)
@@ -228,7 +236,6 @@ async fn session(
     };
 
     let mut heartbeat = interval(settings.heartbeat_interval);
-    // interval 首次 tick 立即就绪，跳过这个合成 tick。
     heartbeat.tick().await;
     let mut failures = 0u32;
 
@@ -284,11 +291,7 @@ async fn session(
                 }
 
                 if failures >= settings.max_heartbeat_failures {
-                    // 通道抖动很常见：先不销毁客户端，给 open62541 重连 + 会话重激活
-                    // 留一个宽限窗口。成功的话订阅和监控项原样继续，不产生重新订阅空窗。
                     emit_unavailable(tx, &connection.id, &points);
-                    // 立即告知上层「不再可信」，但保留客户端等它自己重连；
-                    // 恢复成功会补发 Connected，失败则由外层重连再发 Disconnected。
                     if !emit(
                         tx,
                         ConnectionEvent::Recovering {
@@ -300,7 +303,7 @@ async fn session(
                     if crate::reliability::wait_for_reconnection(
                         client,
                         settings,
-                        session_token.as_deref(),
+                        Some(session_token.as_str()),
                     )
                     .await
                     {
@@ -333,13 +336,16 @@ async fn emit_session_count(
     node: &NodeRef,
     connection_id: &str,
     settings: ReliabilitySettings,
-    tx: &mpsc::UnboundedSender<ConnectionEvent>,
+    tx: &mpsc::Sender<ConnectionEvent>,
 ) {
-    let count = timeout(settings.heartbeat_timeout, read_typed_value(client, node))
-        .await
-        .ok()
-        .and_then(|result| result.ok())
-        .and_then(|value| value.parse::<usize>().ok());
+    let count = timeout(
+        settings.heartbeat_timeout,
+        read_typed_value(client, node.clone()),
+    )
+    .await
+    .ok()
+    .and_then(|result| result.ok())
+    .and_then(|value| value.parse::<usize>().ok());
 
     if let Some(count) = count {
         emit(

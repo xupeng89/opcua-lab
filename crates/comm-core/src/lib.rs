@@ -1,6 +1,6 @@
 //! `comm-core`：统一通信数据模型。
 //!
-//! 与协议无关：不依赖 open62541，也不依赖任何配置格式。
+//! 与协议无关：不依赖具体协议库，也不依赖任何配置格式。
 //!
 //! - [`point`]：点位身份、值、质量、新鲜度、元数据
 //! - [`event`]：点位变化事件
@@ -10,6 +10,7 @@
 //!
 //! 顶层 re-export 与目录拆分前完全一致，`comm_core::{PointStore, PointState, ...}` 可直接使用。
 
+pub mod comm;
 pub mod error;
 pub mod event;
 pub mod identity;
@@ -17,6 +18,10 @@ pub mod log;
 pub mod point;
 pub mod store;
 
+pub use comm::{
+    CommunicationEvent, ConnectionState, ConnectionStatus, DataSource, DataSourceError,
+    HealthStatus, PointTimestamp, unix_millis,
+};
 pub use error::PointError;
 pub use event::{PointEvent, RuntimeEvent};
 pub use identity::{ExternalIdentity, PointRegistry, RemotePointMapping};

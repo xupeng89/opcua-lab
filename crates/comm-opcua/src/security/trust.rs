@@ -6,7 +6,7 @@
 
 use crate::security::{CertificateInfo, inspect, validate_time};
 use anyhow::{Context, Result, ensure};
-use open62541::Certificate;
+use opcua::crypto::X509;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -282,7 +282,7 @@ pub fn trust_certificate(
         TrustMode::Leaf => "trusted",
     };
     let name = info.subject_common_name.as_deref().unwrap_or("certificate");
-    let name = crate::rejected::sanitize_file_stem(name);
+    let name = sanitize_file_stem(name);
     let short_fingerprint = info.sha256_fingerprint.chars().take(12).collect::<String>();
     let destination = trust_dir.join(format!("{prefix}-{name}[{short_fingerprint}].der"));
 
@@ -360,12 +360,10 @@ fn der_bytes(path: &Path) -> Result<Vec<u8>> {
     let bytes = fs::read(path).with_context(|| format!("读取证书失败: {}", path.display()))?;
     ensure!(!bytes.is_empty(), "证书文件为空: {}", path.display());
     if bytes.starts_with(b"-----BEGIN") {
-        let x509 = Certificate::from_bytes(&bytes)
-            .into_x509()
-            .map_err(|error| anyhow::anyhow!("解析 PEM 证书失败: {error}"))?;
+        let x509 = X509::from_pem(&bytes).map_err(|_| anyhow::anyhow!("解析 PEM 证书失败"))?;
         let der = x509
-            .encode_der()
-            .map_err(|error| anyhow::anyhow!("转换 PEM 证书为 DER 失败: {error}"))?;
+            .to_der()
+            .map_err(|_| anyhow::anyhow!("转换 PEM 证书为 DER 失败"))?;
         return Ok(der);
     }
     Ok(bytes)
@@ -561,5 +559,22 @@ mod tests {
         );
         assert_eq!(count_certificate_files(&directory.join("none")), 0);
         let _ = fs::remove_dir_all(directory);
+    }
+}
+
+/// 文件名安全化：保留 ASCII 字母数字、`_`、`-`，其余替换为 `_`，最长 48 字符。
+fn sanitize_file_stem(name: &str) -> String {
+    let mut out = String::new();
+    for ch in name.chars().take(48) {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        "certificate".to_owned()
+    } else {
+        out
     }
 }

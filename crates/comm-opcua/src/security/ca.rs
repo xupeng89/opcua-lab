@@ -206,9 +206,8 @@ fn ca_certificate_pem(ca: &LocalCa, workspace: &TempDir) -> Result<PathBuf> {
 
 /// 给出 `openssl x509 -CAkey` 可用的 PEM 私钥路径。
 ///
-/// open62541 的 `create_certificate` 在 DER 证书模式下会同时输出 DER 私钥，
-/// 而 macOS 自带的 LibreSSL 不会自动识别 DER 私钥（`-keyform DER` 也不生效），
-/// 所以不是 PEM 时先转成临时 PEM。
+/// 当 CA 私钥是 DER 编码时，macOS 自带的 LibreSSL 不会自动识别
+/// （`-keyform DER` 也不生效），所以不是 PEM 时先转成临时 PEM。
 fn ca_private_key_pem(ca: &LocalCa, workspace: &TempDir) -> Result<PathBuf> {
     let key_bytes = fs::read(&ca.private_key_path)
         .with_context(|| format!("读取根 CA 私钥失败: {}", ca.private_key_path.display()))?;

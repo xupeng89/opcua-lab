@@ -1,0 +1,72 @@
+# 08 · 最终迁移报告（open62541 → async-opcua 0.20.1 + Tokio）
+
+- 日期：2026-12-23
+- 仓库：`/Users/xupeng/Documents/rustWorkspace/opcua-lab`
+- 分支/基线：`feat/reliability-hardening` / `bed907728a6e5f00aa6248cb6e1916572805229e`
+- 版本策略：`async-opcua = { version = "=0.20.1", features = ["all"] }`，lib 名 `opcua`，Tokio 运行时
+- 提交状态：按用户偏好未执行任何 `git commit`/`git push`；基线中 26 个旧测试与旧实现可在 Git 历史中查看
+
+## 1. 交付结论
+
+已完成从 open62541（vendored FFI 0.12.1 + `open62541-sys`）到 **async-opcua 0.20.1 纯 Rust 协议栈 + Tokio** 的主体迁移：
+
+1. **依赖清理**：workspace 与 `comm-opcua` 移除 `open62541`/`open62541-sys`、`[patch.crates-io]`、`crates/open62541` 目录；源码/锁文件无 `open62541` 引用；只直接依赖统一入口 crate `async-opcua`。
+2. **协议适配层**：`comm-opcua` 重新实现为 `client/`（ClientHandle、NodeRef、NamespaceScope、discovery、browse、read、write、attributes、subscription、diagnostics、call、events/structure/scan/write_queue 兼容 facade）、`server/`（lifecycle、基于 `InMemoryNodeManagerImplBuilder` 的 `LabNodeManagerImpl`、LabAuthManager、values、lds stub）、`runtime/`（TaskManager、ConnectionManager、SubscriptionManager）、`security/`（证书/CA/信任/审批/轮换/预检）、`mapping`/`node_mapping`/`error`/`reliability`、`managed`/`lds`/`mdns`。
+3. **Client**：端点发现与选择、连接/会话、Namespace 动态解析、Browse、单/批量 Read/Write、方法调用（客户端）、订阅/监控项（有界通道）、心跳探测、重连/会话恢复路径、优雅关闭；`managed.rs` 全量改为 Tokio 任务，不再使用 `LocalSet`/`spawn_local`。
+4. **Server**：`ServerBuilder`→`Server::run_with(TcpListener)`；基于自定义 NodeManager 将 `PointStore` 绑定到 AddressSpace（对象层级、Variable、元数据属性节点、诊断节点）；读写校验与只读拒绝；外部 PointStore 变化经 watcher 推送订阅；多实例共享 PointStore；优雅关闭与任务回收。
+5. **安全**：None / Basic256Sha256 等策略映射、PKI 临时目录、双向 trust_list、用户名密码 + 多用户角色 AuthManager、证书生成/CA/CSR/审批/轮换/预检工具保留并修复了 async-opcua RSA 签名缓冲区问题；安全端点端到端测试通过。
+6. **TUI/Apps**：`comm-tui`、`opcua-client`、`opcua-server`、`opcua-client-tui`、`opcua-server-tui` 全部编译通过；`comm-tui` 109 项单测、`opcua-client-tui` 21 项、`opcua-server-tui` 11 项通过；TUI 通过兼容 facade 使用业务 API，不直接持有 async-opcua Session。
+7. **验证**：`cargo check --workspace --offline`、`cargo test --workspace --offline`（495 passed / 0 failed / 2 ignored）、`cargo clippy --workspace --offline --all-targets`、`cargo fmt --all -- --check` 通过；原型 23/23 + Python asyncua 3.0.1 双向互操作通过（迁移后 `comm-opcua` 未重跑 Python 互操作）。
+
+## 2. 交付文档索引
+
+| 文档 | 内容 |
+| --- | --- |
+| `00-async-opcua-crate-architecture.md` | 官方仓库、0.20.1 crate 列表/职责/依赖图、直接依赖策略、公开 API 边界、需自实现能力 |
+| `01-current-architecture-audit.md` | 基线 open62541 架构、FFI/unsafe/模块/测试盘点（迁移前） |
+| `02-async-opcua-capability-audit.md` | 0.20.1 能力逐项状态与迁移方案 |
+| `03-prototype-validation.md` | 最小原型、23 项自测、Python asyncua 双向互操作 |
+| `04-security-migration.md` | 安全支持矩阵、PKI/Auth 链路、验证记录、CRL/CA 链限制 |
+| `05-new-architecture.md` | 迁移后分层、运行时/Client/Server/发现/多实例/通道有界化 |
+| `06-api-mapping.md` | open62541 → async-opcua → 项目 facade 的 API/类型映射 |
+| `07-test-report.md` | 验证命令、测试计数、旧测试处置、警告与未执行项 |
+| `08-final-migration-report.md` | 本报告 |
+
+## 3. 关键设计变更
+
+- **统一入口依赖**：只声明 `async-opcua`，使用 `opcua::{client,server,types,crypto,nodes}` 重导出，不直接依赖子 crate。
+- **NodeManager 桥接取代 DataSource**：`ServerShared` + `LabNodeManagerImpl` 将 PointStore、绑定表、诊断节点、权限/写校验接入 async-opcua AddressSpace；外部 store 更新通过 `PointStore::subscribe` 广播 + `ServerHandle::subscriptions().notify_data_change` 推送给监控项。
+- **动态命名空间索引**：实测主命名空间索引为 2（ns=1 被服务端内部/类型树占用），服务端实例持有 `namespaces` 映射，客户端通过 NamespaceArray/`NamespaceScope` 动态解析，测试不硬编码 ns=1。
+- **命名空间一致性**：`sync_points_to_store` 幂等注册点位与元数据；多实例共享 PointStore 时命名空间索引一致，外部写入对两个实例可见。
+- **有界高频通道**：订阅回调 → 有界 `mpsc::Sender<PointUpdate>`（4096，满时 `try_send` 失败累计 `dropped_notifications`）；`managed.rs` 连接事件通道容量 1024；消除无界高频队列。
+- **安全修复**：`validate_key_pair` 改用 async-opcua RSA 签名/验签，签名缓冲区按证书公钥模长分配（修复 2048 位 RSA 配置 512 字节缓冲导致的 panic）。
+- **TUI 兼容层**：补齐 `client/{call,events,structure,scan,write_queue}`、`lds`、`mdns`、`server::LdsServer`、`ClientHandle::probe_server_state` 等 facade，使 TUI/apps 编译并无缝使用新协议栈。
+
+## 4. 明确未实现 / 降级能力（不虚报）
+
+以下能力在 async-opcua 0.20.1 上未实现、仅保留显式报错/占位，或本轮未完成端到端验证：
+
+| 能力 | 当前状态 |
+| --- | --- |
+| 服务端内嵌 LDS | 无（async-opcua 0.20.1 不提供）；`LdsServer::start` 返回 Unsupported；`register_server` 明确报不支持 |
+| LDS `FindServers` 查询 | 已实现（Client 侧 `find_servers_async`/`query_lds`）；`FindServersOnNetwork` 服务端不支持时降级 |
+| mDNS 浏览/广告 | 无（`browse_mdns`/`register_servers` 返回 Unsupported）；配置/类型/API 形状保留 |
+| 事件订阅/事件源发现 | `EventSession::start` 返回 Unsupported；`discover_event_sources` 返回空 |
+| 结构体字段写入 | `prepare_struct_field_write` 返回 Unsupported；结构体值迁移辅助仍存在但未接入完整编解码 |
+| 服务端 Method 节点 / 方法调用服务端 | 未实现；客户端 `call_method` 已迁移 |
+| 历史访问 / 事件触发 / 热更新 / 热重载 NodeManager / 服务端证书热轮换 | 未实现（旧模块已删除） |
+| CRL / OCSP | 不生效（无上游校验注入点） |
+| 服务端 CA 链完整校验 | 受限：async-opcua 0.20.1 服务端仅按 PKI 目录规范文件名匹配信任叶子，未注入 ICertificateValidator；客户端 `FileTrustValidator` 有链校验 |
+| TransferSubscriptions | 未接入（重连通过重建订阅覆盖） |
+| 写入队列持久化 | 简化实现无 JSON 持久化，重启不恢复队列 |
+| 旧 26 个集成测试 | 因直接依赖 open62541 FFI/内部布局已移除（基线 Git 历史保留）；新 e2e 覆盖读写/订阅/元数据/诊断/多实例/安全，但重连故障、多角色、压力/性能/soak/CTT 未覆盖 |
+| 跨平台 | 仅 macOS 实测；Windows/Linux/CI/Docker 未执行 |
+| 性能/长时间稳定性/CTT/Python 互操作（迁移后） | 未执行 |
+| `server/values.rs` 等未使用辅助函数 | 编译 warning 14 项，未清理 |
+
+## 5. 构建/运行注意
+
+- 纯 Rust 依赖，不再需要 CMake/mbedTLS/open62541 原生构建。
+- 若 CI 要求 `clippy -D warnings`，需先处理 07 报告列出的 14 个 dead_code warning；当前 clippy 无 error。
+- 配置文件与 CLI 入口保持兼容；未改动 `config/`。
+- 所有改动未提交，用户可按需审阅 `git diff` 后自行 commit/push。

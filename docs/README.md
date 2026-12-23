@@ -51,3 +51,16 @@
 - 远程点位与本地点位使用独立身份（`ExternalIdentity` + `PointRegistry`），不直接复用外部 NodeId。
 - NodeId 的稳定身份是 **namespace URI + 标识符**，`ns` 索引只是运行时下标，必须运行时解析。
 - 通信层（`comm-opcua`）不依赖 DTSP 仿真业务模块，只通过统一的数据源接口与 `comm-core` 的点位存储交互；`comm-simulation` 的 `SimulationSource` 仅用于本地演示，由 `apps/opcua-server` 注入，正式采集通过 `PointValueSource` 注入。协议层只接收本协议配置段，不接收应用级配置。
+
+## async-opcua 迁移文档（2026-12-23）
+
+- [00 · async-opcua Crate 体系与依赖审计](migration/00-async-opcua-crate-architecture.md)
+- [01 · 当前 Workspace 架构审计](migration/01-current-architecture-audit.md)
+- [02 · async-opcua 能力审计](migration/02-async-opcua-capability-audit.md)
+- [03 · 最小原型验证](migration/03-prototype-validation.md)
+- [04 · 安全迁移](migration/04-security-migration.md)
+- [05 · 迁移后新架构](migration/05-new-architecture.md)
+- [06 · API 映射](migration/06-api-mapping.md)
+- [07 · 测试报告](migration/07-test-report.md)
+- [08 · 最终迁移报告](migration/08-final-migration-report.md)
+

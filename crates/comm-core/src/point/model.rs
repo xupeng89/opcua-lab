@@ -1,6 +1,6 @@
 //! 点位模型：身份、值、质量、元数据。
 //!
-//! 与协议无关——`comm-core` 不感知 open62541 或任何通信协议的存在。
+//! 与协议无关——`comm-core` 不感知任何具体通信协议库的存在。
 
 use comm_points::{AccessLevel, EngineeringRange, EngineeringUnit, WriteLimits};
 use serde::{Deserialize, Serialize};

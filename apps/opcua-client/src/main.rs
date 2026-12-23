@@ -30,7 +30,7 @@ async fn main() -> Result<()> {
         .collect::<Result<Vec<_>>>()?;
     anyhow::ensure!(!connections.is_empty(), "未找到启用的 OPC UA Client 配置");
 
-    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (tx, mut rx) = mpsc::channel(1024);
     // 每个连接各跑一个独立的重连/订阅循环；CLI 静默消费事件。
     let local = LocalSet::new();
     local

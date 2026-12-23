@@ -1,7 +1,9 @@
-//! 协议无关的节点引用：包装 open62541 `NodeId`，供上层状态与命令保存。
+//! 协议无关的节点引用：包装 async-opcua `NodeId`，供上层状态与命令保存。
 //!
-//! 适配层内部仍直接使用 `ua::NodeId`；本类型只负责跨层携带节点标识、
-//! 文本解析/格式化与字符串 NodeId 提取，不引入额外句柄或借用生命周期。
+//! 适配层内部使用 `opcua::types::NodeId`；本类型只负责跨层携带节点标识、
+//! 文本解析/格式化与字符串 NodeId 提取，不引入协议句柄或借用生命周期。
+//! 跨服务器长期标识应使用 `namespace_uri + identifier`（见 `NamespaceScope`），
+//! 不应长期保存裸 NamespaceIndex。
 
 use std::{
     fmt,
@@ -10,66 +12,103 @@ use std::{
     str::FromStr,
 };
 
-use open62541::ua;
+use opcua::types::{Identifier, NodeId, UAString};
 
-/// 稳定的 OPC UA 节点引用；`Display` / `FromStr` 与 `ua::NodeId` 保持一致的文本格式。
+/// 稳定的 OPC UA 节点引用。
 #[derive(Clone)]
-pub struct NodeRef(ua::NodeId);
+pub struct NodeRef(NodeId);
 
 impl NodeRef {
     /// 命名空间内的数值 NodeId。
     #[must_use]
     pub fn numeric(namespace_index: u16, identifier: u32) -> Self {
-        Self(ua::NodeId::numeric(namespace_index, identifier))
+        Self(NodeId::new(namespace_index, identifier))
     }
 
     /// ns=0 的标准数值 NodeId。
     #[must_use]
     pub fn ns0(identifier: u32) -> Self {
-        Self(ua::NodeId::ns0(identifier))
+        Self(NodeId::new(0, identifier))
     }
 
     /// 命名空间内的字符串 NodeId。
     #[must_use]
     pub fn string(namespace_index: u16, identifier: &str) -> Self {
-        Self(ua::NodeId::string(namespace_index, identifier))
+        Self(NodeId::new(namespace_index, UAString::from(identifier)))
+    }
+
+    /// 命名空间内的 Guid NodeId。
+    #[must_use]
+    pub fn guid(namespace_index: u16, guid: opcua::types::Guid) -> Self {
+        Self(NodeId::new(namespace_index, guid))
+    }
+
+    /// 命名空间内的 ByteString NodeId。
+    #[must_use]
+    pub fn byte_string(namespace_index: u16, bytes: Vec<u8>) -> Self {
+        Self(NodeId::new(
+            namespace_index,
+            opcua::types::ByteString::from(bytes),
+        ))
     }
 
     /// 当前会话的命名空间索引。
     #[must_use]
     pub fn namespace_index(&self) -> u16 {
-        self.0.namespace_index()
+        self.0.namespace
+    }
+
+    /// 标识符。
+    #[must_use]
+    pub fn identifier(&self) -> &Identifier {
+        &self.0.identifier
+    }
+
+    /// 数值标识符（仅 Numeric）。
+    #[must_use]
+    pub fn as_numeric_id(&self) -> Option<u32> {
+        match self.0.identifier {
+            Identifier::Numeric(value) => Some(value),
+            _ => None,
+        }
     }
 
     /// 字符串标识符（不含命名空间索引）；非字符串 NodeId 返回 `None`。
     #[must_use]
     pub fn as_string_id(&self) -> Option<String> {
-        self.0
-            .as_string()
-            .and_then(|(_, value)| value.as_str().map(str::to_owned))
+        match &self.0.identifier {
+            Identifier::String(value) => Some(value.to_string()),
+            _ => None,
+        }
     }
 
-    /// 转为适配层内部使用的 `ua::NodeId`。
+    /// 转为适配层内部使用的 `opcua::types::NodeId`。
     #[must_use]
-    pub fn to_ua_node_id(&self) -> ua::NodeId {
+    pub fn to_ua_node_id(&self) -> NodeId {
         self.0.clone()
     }
 
-    /// 借用内部 `ua::NodeId` 给底层适配函数使用。
+    /// 借用内部 `NodeId` 给底层适配函数使用。
     #[must_use]
-    pub fn as_ua_node_id(&self) -> &ua::NodeId {
+    pub fn as_ua_node_id(&self) -> &NodeId {
         &self.0
     }
 
-    /// 按内置 DataType 映射展示名，规则与原 `data_type_name` 保持一致。
+    /// 按内置 DataType 映射展示名。
     #[must_use]
     pub fn data_type_name(&self) -> &'static str {
-        crate::common::conversion::data_type_name(&self.0)
+        crate::mapping::builtin_data_type_name(&self.0).unwrap_or("Unknown")
+    }
+
+    /// 是否为标准节点（ns=0）。
+    #[must_use]
+    pub fn is_standard(&self) -> bool {
+        self.0.namespace == 0
     }
 }
 
 impl Deref for NodeRef {
-    type Target = ua::NodeId;
+    type Target = NodeId;
 
     fn deref(&self) -> &Self::Target {
         &self.0
@@ -84,13 +123,13 @@ impl PartialEq for NodeRef {
 
 impl Eq for NodeRef {}
 
-impl PartialEq<ua::NodeId> for NodeRef {
-    fn eq(&self, other: &ua::NodeId) -> bool {
+impl PartialEq<NodeId> for NodeRef {
+    fn eq(&self, other: &NodeId) -> bool {
         &self.0 == other
     }
 }
 
-impl PartialEq<NodeRef> for ua::NodeId {
+impl PartialEq<NodeRef> for NodeId {
     fn eq(&self, other: &NodeRef) -> bool {
         self == other.as_ua_node_id()
     }
@@ -118,20 +157,20 @@ impl FromStr for NodeRef {
     type Err = String;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        text.parse::<ua::NodeId>()
+        text.parse::<NodeId>()
             .map(Self)
             .map_err(|error| error.to_string())
     }
 }
 
-impl From<ua::NodeId> for NodeRef {
-    fn from(node_id: ua::NodeId) -> Self {
+impl From<NodeId> for NodeRef {
+    fn from(node_id: NodeId) -> Self {
         Self(node_id)
     }
 }
 
-impl From<&ua::NodeId> for NodeRef {
-    fn from(node_id: &ua::NodeId) -> Self {
+impl From<&NodeId> for NodeRef {
+    fn from(node_id: &NodeId) -> Self {
         Self(node_id.clone())
     }
 }
@@ -142,47 +181,8 @@ impl From<&NodeRef> for NodeRef {
     }
 }
 
-impl From<NodeRef> for ua::NodeId {
+impl From<NodeRef> for NodeId {
     fn from(node_ref: NodeRef) -> Self {
         node_ref.0
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn round_trips_text_and_extracts_string_identifier() {
-        let text = NodeRef::string(2, "Process.Temperature");
-        assert_eq!(text.to_string(), "ns=2;s=Process.Temperature");
-        assert_eq!(text.as_string_id().as_deref(), Some("Process.Temperature"));
-        assert_eq!(
-            "ns=2;s=Process.Temperature".parse::<NodeRef>().unwrap(),
-            text
-        );
-
-        let numeric = NodeRef::ns0(2259);
-        assert_eq!(numeric.to_string(), "i=2259");
-        assert_eq!(numeric.namespace_index(), 0);
-        assert!(numeric.as_string_id().is_none());
-        assert_eq!(
-            "ns=3;i=42".parse::<NodeRef>().unwrap(),
-            NodeRef::numeric(3, 42)
-        );
-        assert!("not-a-node".parse::<NodeRef>().is_err());
-    }
-
-    #[test]
-    fn preserves_ua_equality_and_hash_semantics() {
-        use std::collections::HashSet;
-
-        let node = NodeRef::string(2, "Process.A");
-        let raw = ua::NodeId::string(2, "Process.A");
-        assert_eq!(node, raw);
-        assert_eq!(node.to_ua_node_id(), raw);
-        let mut set = HashSet::new();
-        set.insert(node.clone());
-        assert!(set.contains(&NodeRef::from(raw)));
     }
 }

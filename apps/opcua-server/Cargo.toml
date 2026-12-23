@@ -15,8 +15,6 @@ comm-simulation.workspace = true
 [dev-dependencies]
 comm-dtsp-source.workspace = true
 comm-tui.workspace = true
-open62541.workspace = true
-open62541-sys.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

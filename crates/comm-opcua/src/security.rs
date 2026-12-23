@@ -5,13 +5,17 @@
 
 use anyhow::{Context, Result};
 use comm_config::OpcuaConfig;
-use open62541::{Certificate, DataType as _, PrivateKey, ua};
+use opcua::{
+    crypto::{CertificateStore, CertificateValidator, SecurityPolicy as UaSecurityPolicy, X509},
+    types::{Error as UaError, MessageSecurityMode as UaMessageSecurityMode, StatusCode},
+};
 use std::{
     collections::HashSet,
     fs,
     path::{Path, PathBuf},
     time::UNIX_EPOCH,
 };
+use x509_parser::prelude::{FromDer, X509Certificate};
 
 mod certificate;
 pub use certificate::{
@@ -92,6 +96,15 @@ impl SecurityPolicy {
             }
         }
     }
+
+    pub const fn to_ua(self) -> UaSecurityPolicy {
+        match self {
+            Self::None => UaSecurityPolicy::None,
+            Self::Basic256Sha256 => UaSecurityPolicy::Basic256Sha256,
+            Self::Aes128Sha256RsaOaep => UaSecurityPolicy::Aes128Sha256RsaOaep,
+            Self::Aes256Sha256RsaPss => UaSecurityPolicy::Aes256Sha256RsaPss,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,11 +124,11 @@ impl SecurityMode {
         }
     }
 
-    pub(crate) const fn to_ua(self) -> ua::MessageSecurityMode {
+    pub const fn to_ua(self) -> UaMessageSecurityMode {
         match self {
-            Self::None => ua::MessageSecurityMode::NONE,
-            Self::Sign => ua::MessageSecurityMode::SIGN,
-            Self::SignAndEncrypt => ua::MessageSecurityMode::SIGNANDENCRYPT,
+            Self::None => UaMessageSecurityMode::None,
+            Self::Sign => UaMessageSecurityMode::Sign,
+            Self::SignAndEncrypt => UaMessageSecurityMode::SignAndEncrypt,
         }
     }
 }
@@ -173,7 +186,7 @@ impl Default for SecuritySettings {
         Self {
             policy: SecurityPolicy::None,
             mode: SecurityMode::None,
-            application_uri: "urn:open62541.unconfigured.application".into(),
+            application_uri: "urn:opcua-lab.unconfigured.application".into(),
             certificate: None,
             private_key: None,
             certificate_groups: Vec::new(),
@@ -341,7 +354,7 @@ impl SecuritySettings {
 
     /// 服务端启动前校验：启用安全策略时必须配置用户。
     ///
-    /// 否则 open62541 会使用默认访问控制，匿名客户端可获得全部点位权限；
+    /// 否则未认证客户端可能获得点位权限；
     /// 与 None 端点叠加就是“配了证书但没配认证”。
     pub fn validate_server_security(&self) -> Result<()> {
         anyhow::ensure!(
@@ -385,14 +398,17 @@ impl SecuritySettings {
         Ok((certificate, private_key))
     }
 
-    /// 载入本端证书与私钥（DER/PEM 均可）。
-    pub(crate) fn load_certificate(&self) -> Result<(Certificate, PrivateKey)> {
-        let (certificate, private_key) = self.load_certificate_bytes()?;
-
-        Ok((
-            Certificate::from_bytes(&certificate),
-            PrivateKey::from_bytes(&private_key),
-        ))
+    /// 当前启用的证书与私钥路径。
+    pub fn certificate_paths(&self) -> Result<(&Path, &Path)> {
+        let certificate_path = self
+            .certificate
+            .as_deref()
+            .context("未配置 security.certificate")?;
+        let private_key_path = self
+            .private_key
+            .as_deref()
+            .context("未配置 security.private_key")?;
+        Ok((certificate_path, private_key_path))
     }
 
     /// 读取信任目录中的证书（DER 字节，用于链校验）。
@@ -410,24 +426,6 @@ impl SecuritySettings {
             return Ok(Vec::new());
         };
         read_der_files(dir, "吊销列表")
-    }
-
-    /// 构建服务端信任列表：信任证书 + 可选 CRL，用于 secureChannelPKI / sessionPKI。
-    ///
-    /// open62541 在加载 CRL 后，若证书签发者不被任何 CRL 覆盖会按吊销状态未知拒绝，
-    /// 因此 `crl_list` 必须覆盖信任列表中的所有签发者。
-    pub(crate) fn server_trust_list(&self) -> Result<ua::TrustListDataType> {
-        let certificates = self.trust_certificates()?;
-        let trusted: Vec<ua::String> = certificates.iter().map(|der| der_string(der)).collect();
-        let mut trust_list = ua::TrustListDataType::init().with_trusted_certificates(&trusted);
-
-        let crls = self.trust_crls()?;
-        if !crls.is_empty() {
-            let revoked: Vec<ua::String> = crls.iter().map(|der| der_string(der)).collect();
-            trust_list = trust_list.with_trusted_crls(&revoked);
-        }
-
-        Ok(trust_list)
     }
 }
 
@@ -510,12 +508,6 @@ pub(crate) fn file_stamp(path: &Path) -> Option<FileStamp> {
     Some((modified, metadata.len()))
 }
 
-/// DER 可能包含 NUL 字节，不能走 ua::String::new（它按 C 字符串语义构造）。
-fn der_string(der: &[u8]) -> ua::String {
-    // SAFETY: ByteString 与 String 底层都是 UA_String，转换只改变语义。
-    unsafe { ua::String::from_raw(ua::ByteString::new(der).into_raw()) }
-}
-
 fn read_der_files(dir: &Path, kind: &str) -> Result<Vec<Vec<u8>>> {
     let entries =
         fs::read_dir(dir).with_context(|| format!("读取{kind}目录失败: {}", dir.display()))?;
@@ -542,21 +534,270 @@ fn read_der_files(dir: &Path, kind: &str) -> Result<Vec<Vec<u8>>> {
 }
 
 impl SecuritySettings {
-    /// 用信任目录里的证书构建链校验器。
+    /// 构建文件系统信任校验器（客户端与测试使用）。
     ///
-    /// 底层是 mbedtls memory store：校验签名链与有效期；CRL 仍未启用。
-    /// 信任目录应放根 CA（或直接信任的叶子）证书，不再要求与被校验证书逐字节相同。
-    pub(crate) fn certificate_verification(&self) -> Result<ua::CertificateVerification> {
-        let certificates = self.trust_certificates()?;
-        let trusted: Vec<ua::String> = certificates.iter().map(|der| der_string(der)).collect();
-        let trust_list = ua::TrustListDataType::init().with_trusted_certificates(&trusted);
-        Ok(ua::CertificateVerification::memory_store(
-            &ua::NodeId::numeric(
-                0,
-                open62541_sys::UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP,
-            ),
-            Some(&trust_list),
-        ))
+    /// 校验规则：先检查 rejected 目录（拒绝优先），再检查 trusted 目录中是否有
+    /// 指纹相同的证书，或存在能验签叶子证书的 CA；同时检查有效期、hostname 与
+    /// application URI。失败时把证书按规范文件名写入 rejected 目录。
+    pub fn file_validator(&self) -> FileTrustValidator {
+        FileTrustValidator {
+            trust_dir: self.trust_list.clone(),
+            rejected_dir: self.rejected_dir.clone(),
+            accept_all: self.accept_all,
+            check_time: true,
+        }
+    }
+
+    /// 生成服务端/客户端可用的临时 PKI 目录布局（仅本端证书/私钥 + 预先规范化的 trusted）。
+    pub(crate) fn prepare_pki_dir(&self, label: &str) -> Result<PkiLayout> {
+        PkiLayout::prepare(self, label)
+    }
+}
+
+/// 文件系统信任校验器（async-opcua `CertificateValidator`）。
+#[derive(Clone, Debug)]
+pub struct FileTrustValidator {
+    pub trust_dir: Option<PathBuf>,
+    pub rejected_dir: Option<PathBuf>,
+    pub accept_all: bool,
+    pub check_time: bool,
+}
+
+impl CertificateValidator for FileTrustValidator {
+    fn validate(
+        &self,
+        certificate: &X509,
+        context: &opcua::crypto::CertificateValidationContext<'_>,
+    ) -> Result<(), UaError> {
+        if self.accept_all {
+            return Ok(());
+        }
+        let der = certificate
+            .to_der()
+            .map_err(|_| UaError::new(StatusCode::BadCertificateInvalid, "无法编码证书 DER"))?;
+        let canonical = CertificateStore::cert_file_name(certificate);
+        if let Some(rejected) = &self.rejected_dir
+            && rejected.join(&canonical).exists()
+        {
+            return Err(UaError::new(
+                StatusCode::BadSecurityChecksFailed,
+                format!("证书 {canonical} 在 rejected 目录中，拒绝信任"),
+            ));
+        }
+        let trusted = self
+            .trust_dir
+            .as_deref()
+            .is_some_and(|dir| certificate_trusted_in_dir(&der, dir).unwrap_or(false));
+        if !trusted {
+            if let Some(rejected) = &self.rejected_dir {
+                let _ = fs::create_dir_all(rejected);
+                let _ = fs::write(rejected.join(&canonical), &der);
+            }
+            return Err(UaError::new(
+                StatusCode::BadCertificateUntrusted,
+                format!("证书 {canonical} 不在信任目录中"),
+            ));
+        }
+        if self.check_time {
+            let info = inspect(&der).map_err(|error| {
+                UaError::new(StatusCode::BadCertificateInvalid, format!("{error:#}"))
+            })?;
+            if validate_time(&info).is_err() {
+                return Err(UaError::new(
+                    StatusCode::BadCertificateTimeInvalid,
+                    "证书已过期或尚未生效",
+                ));
+            }
+        }
+        if let Some(hostname) = context.hostname
+            && certificate.is_hostname_valid(hostname).is_err()
+        {
+            return Err(UaError::new(
+                StatusCode::BadCertificateHostNameInvalid,
+                format!("证书 hostname 不匹配: {hostname}"),
+            ));
+        }
+        if let Some(uri) = context.application_uri
+            && certificate.is_application_uri_valid(uri).is_err()
+        {
+            return Err(UaError::new(
+                StatusCode::BadCertificateUriInvalid,
+                format!("证书 Application URI 不匹配: {uri}"),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn certificate_trusted_in_dir(leaf_der: &[u8], trust_dir: &Path) -> Result<bool> {
+    let info = inspect(leaf_der)?;
+    let (_, leaf) = X509Certificate::from_der(leaf_der)
+        .map_err(|error| anyhow::anyhow!("证书 DER 解析失败: {error}"))?;
+    let Ok(entries) = fs::read_dir(trust_dir) else {
+        return Ok(false);
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        if bytes.starts_with(b"-----BEGIN") {
+            let Ok((_, pem)) = x509_parser::pem::parse_x509_pem(&bytes) else {
+                continue;
+            };
+            if certificate_matches(&pem.contents, &info, &leaf, &pem.contents) {
+                return Ok(true);
+            }
+            continue;
+        }
+        if certificate_matches(&bytes, &info, &leaf, &bytes) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn certificate_matches(
+    candidate_der: &[u8],
+    leaf_info: &CertificateInfo,
+    leaf: &X509Certificate<'_>,
+    candidate_der_for_parse: &[u8],
+) -> bool {
+    let Ok(candidate_info) = inspect(candidate_der) else {
+        return false;
+    };
+    if candidate_info.sha256_fingerprint == leaf_info.sha256_fingerprint {
+        return true;
+    }
+    let Ok((_, candidate)) = X509Certificate::from_der(candidate_der_for_parse) else {
+        return false;
+    };
+    candidate.is_ca()
+        && leaf.issuer() == candidate.subject()
+        && leaf
+            .verify_signature(Some(&candidate.tbs_certificate.subject_pki))
+            .is_ok()
+}
+
+/// 临时 PKI 目录布局：own/cert.der、private/private.pem、trusted/、rejected/。
+///
+/// async-opcua 服务端只接受相对 PKI 根目录的证书路径，且 trusted 目录按规范文件名
+/// 匹配；这里把配置里的任意路径证书/私钥/信任目录规范化到独立临时目录，避免修改
+/// 用户配置布局。
+#[derive(Debug)]
+pub(crate) struct PkiLayout {
+    pub(crate) root: PathBuf,
+    pub(crate) certificate_rel: PathBuf,
+    pub(crate) private_key_rel: PathBuf,
+}
+
+impl PkiLayout {
+    pub(crate) fn prepare(security: &SecuritySettings, label: &str) -> Result<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "opcua-lab-pki-{}-{label}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("own"))?;
+        fs::create_dir_all(root.join("private"))?;
+        fs::create_dir_all(root.join("trusted"))?;
+        fs::create_dir_all(root.join("rejected"))?;
+
+        let certificate_rel = PathBuf::from("own/cert.der");
+        let private_key_rel = PathBuf::from("private/private.pem");
+        if let (Some(cert_path), Some(key_path)) = (
+            security.certificate.as_deref(),
+            security.private_key.as_deref(),
+        ) {
+            let cert_bytes = fs::read(cert_path)
+                .with_context(|| format!("读取证书失败: {}", cert_path.display()))?;
+            let cert_der = if cert_bytes.starts_with(b"-----BEGIN") {
+                X509::from_pem(&cert_bytes)
+                    .map_err(|_| anyhow::anyhow!("解析 PEM 证书失败"))?
+                    .to_der()
+                    .map_err(|_| anyhow::anyhow!("转换 PEM 证书失败"))?
+            } else {
+                cert_bytes
+            };
+            fs::write(root.join(&certificate_rel), cert_der)?;
+            let key_bytes = fs::read(key_path)
+                .with_context(|| format!("读取私钥失败: {}", key_path.display()))?;
+            fs::write(root.join(&private_key_rel), key_bytes)?;
+        }
+
+        // 将 trust_list 中每张证书按 async-opcua 规范文件名写入 trusted/。
+        if let Some(trust_list) = &security.trust_list
+            && let Ok(entries) = fs::read_dir(trust_list)
+        {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let Ok(bytes) = fs::read(&path) else {
+                    continue;
+                };
+                let x509 = if bytes.starts_with(b"-----BEGIN") {
+                    X509::from_pem(&bytes)
+                } else {
+                    X509::from_der(&bytes)
+                };
+                let Ok(x509) = x509 else {
+                    continue;
+                };
+                if let Ok(der) = x509.to_der() {
+                    let name = CertificateStore::cert_file_name(&x509);
+                    let _ = fs::write(root.join("trusted").join(name), der);
+                }
+            }
+        }
+        // 外部 rejected 目录中的证书也按规范名放入 rejected/（拒绝优先）。
+        if let Some(rejected_dir) = &security.rejected_dir
+            && let Ok(entries) = fs::read_dir(rejected_dir)
+        {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let Ok(bytes) = fs::read(&path) else {
+                    continue;
+                };
+                let x509 = if bytes.starts_with(b"-----BEGIN") {
+                    X509::from_pem(&bytes)
+                } else {
+                    X509::from_der(&bytes)
+                };
+                let Ok(x509) = x509 else {
+                    continue;
+                };
+                if let Ok(der) = x509.to_der() {
+                    let name = CertificateStore::cert_file_name(&x509);
+                    let _ = fs::write(root.join("rejected").join(name), der);
+                }
+            }
+        }
+        Ok(Self {
+            root,
+            certificate_rel,
+            private_key_rel,
+        })
+    }
+
+    pub(crate) fn pki_dir(&self) -> &Path {
+        &self.root
+    }
+}
+
+impl Drop for PkiLayout {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
     }
 }
 
@@ -587,7 +828,7 @@ mod tests {
     fn insecure_default_requires_no_certificates() {
         let settings = SecuritySettings::from_config(&opcua("None", "None", None)).unwrap();
         assert!(!settings.is_secure());
-        assert_eq!(settings.mode.to_ua(), ua::MessageSecurityMode::NONE);
+        assert_eq!(settings.mode.to_ua(), UaMessageSecurityMode::None);
     }
 
     #[test]

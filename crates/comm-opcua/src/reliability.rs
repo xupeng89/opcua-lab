@@ -246,18 +246,12 @@ impl ConnectionStateMachine {
     }
 }
 
-/// 心跳判定断线后，等 open62541 自己重连并重激活会话。
+/// 心跳判定断线后，等待 async-opcua 会话恢复（重激活/重连）并探测一次读。
 ///
-/// 成立的前提是客户端对象不销毁：通道断开时 open62541 把会话状态退回
-/// `CREATED`，重连后发 `ActivateSession` 复用原会话，服务端订阅与本地监控项
-/// 都不需要重建。服务端重启则会话无法重激活，调用方会在订阅任务结束时重建。
-///
-/// `expected_token` 是断线前的会话认证 token：服务端重启会新建会话、token 变化，
-/// 此时立即返回 `false` 让调用方重建订阅，而不是把旧订阅挂在死会话上等超时。
-///
-/// 返回 `true` 表示原会话已 `ACTIVATED`、一次探测读成功，且 token 未变。
+/// `expected_token` 是断线前的服务端会话标识：服务端重启会新建会话，
+/// 此时立即返回 `false` 让调用方重建订阅，避免把旧订阅挂在死会话上。
 pub(crate) async fn wait_for_reconnection(
-    client: &open62541::AsyncClient,
+    client: &crate::client::ClientHandle,
     settings: ReliabilitySettings,
     expected_token: Option<&str>,
 ) -> bool {
@@ -272,25 +266,24 @@ pub(crate) async fn wait_for_reconnection(
         }
         tokio::time::sleep(probe_interval).await;
 
-        if !client.state().session_state.is_activated() {
+        if !client.is_connected() {
             continue;
         }
         let probe = tokio::time::timeout(
             settings.heartbeat_timeout,
-            client.read_value(&open62541::ua::NodeId::numeric(
+            client.read_value(&opcua::types::NodeId::new(
                 0,
                 crate::SERVER_STATUS_STATE_NODE_ID,
             )),
         )
         .await;
-        if probe.is_ok_and(|result| result.is_ok()) {
-            return match (
-                client.session_token_fingerprint().as_deref(),
-                expected_token,
-            ) {
-                (Some(current), Some(expected)) => current == expected,
-                _ => false,
-            };
+        if let Ok(Ok(data_value)) = probe {
+            if data_value.status.is_none_or(|status| status.is_good()) {
+                return match expected_token {
+                    Some(expected) => client.session_token_fingerprint() == expected,
+                    None => true,
+                };
+            }
         }
     }
 }

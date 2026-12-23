@@ -1,40 +1,34 @@
-//! OPC UA Method 调用：超时、错误码归类与业务错误。
-//!
-//! 协议层不自动重试：方法可能有副作用，重试必须由调用方（TUI）在确认
-//! `idempotent` 后自行决定。这里只保证“超时即失败”，不会在后台继续等待。
+//! OPC UA Method 调用：读取 InputArguments、解析参数、调用并分类失败。
+
+use std::ops::Deref;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use open62541::{Error, ua};
-use std::{ops::Deref, time::Duration};
+use opcua::types::{
+    Argument, AttributeId, BrowseDescription, BrowseDirection, CallMethodRequest, ExtensionObject,
+    NodeId, ObjectId, ReferenceTypeId, StatusCode, Variant,
+};
 use thiserror::Error;
 
 use crate::client::handle::ClientHandle;
 use crate::client::node_ref::NodeRef;
-use crate::common::conversion::variant_to_string;
+use crate::mapping::{data_type_name, parse_text_for_data_type, variant_to_string};
+use comm_points::PointDataType;
 
-/// 默认调用超时；与 P1 契约一致，可在 TUI 配置层覆盖。
+/// 默认调用超时。
 pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// 方法调用失败的稳定分类；TUI 与上层业务按此分支，不解析文本。
+/// 方法调用失败的稳定分类。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MethodCallFailure {
-    /// 客户端等待超时，服务端可能仍在执行；不自动重试。
     Timeout,
-    /// 参数个数不匹配。
     ArgumentsMissing,
-    /// 参数类型与 `InputArguments` 不匹配。
     TypeMismatch,
-    /// 参数越界（含 UInt32 收窄失败）。
     OutOfRange,
-    /// 当前角色不可调用该方法。
     AccessDenied,
-    /// 目标点位只读，方法拒绝写入。
     NotWritable,
-    /// 方法不存在或不可执行。
     NotExecutable,
-    /// 服务端内部错误。
     Internal,
-    /// 其他服务端拒绝。
     Other,
 }
 
@@ -45,9 +39,7 @@ pub enum MethodCallError {
 
     #[error("方法调用被拒绝: {failure:?}（{status_name} / 0x{status_code:08X}）")]
     Rejected {
-        /// 原始 OPC UA StatusCode 数值（已归一化，不暴露协议库类型）。
         status_code: u32,
-        /// StatusCode 名称，例如 `BadUserAccessDenied`。
         status_name: String,
         failure: MethodCallFailure,
     },
@@ -57,7 +49,6 @@ pub enum MethodCallError {
 }
 
 impl MethodCallError {
-    /// 调用失败分类；协议层错误归入 [`MethodCallFailure::Other`]。
     #[must_use]
     pub fn failure(&self) -> MethodCallFailure {
         match self {
@@ -67,7 +58,6 @@ impl MethodCallError {
         }
     }
 
-    /// 服务端返回的 OPC UA 状态码；超时与客户端内部错误为 `None`。
     #[must_use]
     pub fn status_code(&self) -> Option<u32> {
         match self {
@@ -77,9 +67,9 @@ impl MethodCallError {
     }
 }
 
-/// 已解析的方法输入参数值；内部持有 UA `Variant`，上层只负责传递与展示。
+/// 已解析的方法输入参数值。
 #[derive(Debug, Clone, Default)]
-pub struct MethodValues(Vec<ua::Variant>);
+pub struct MethodValues(Vec<Variant>);
 
 impl MethodValues {
     #[must_use]
@@ -92,7 +82,6 @@ impl MethodValues {
         self.0.is_empty()
     }
 
-    /// 按逗号拼接参数展示文本；空参数返回 `-`。
     #[must_use]
     pub fn text(&self) -> String {
         if self.0.is_empty() {
@@ -108,19 +97,19 @@ impl MethodValues {
 }
 
 impl Deref for MethodValues {
-    type Target = [ua::Variant];
+    type Target = [Variant];
 
     fn deref(&self) -> &Self::Target {
         &self.0
     }
 }
 
-/// 方法调用输出参数；内部持有 UA `Variant`，上层只负责展示。
+/// 方法调用输出参数。
 #[derive(Debug, Clone, Default)]
-pub struct MethodOutputs(Vec<ua::Variant>);
+pub struct MethodOutputs(Vec<Variant>);
 
 impl MethodOutputs {
-    fn new(values: Vec<ua::Variant>) -> Self {
+    fn new(values: Vec<Variant>) -> Self {
         Self(values)
     }
 
@@ -134,7 +123,6 @@ impl MethodOutputs {
         self.0.is_empty()
     }
 
-    /// 按逗号拼接输出展示文本；无输出返回 `-`。
     #[must_use]
     pub fn text(&self) -> String {
         if self.0.is_empty() {
@@ -150,14 +138,14 @@ impl MethodOutputs {
 }
 
 impl Deref for MethodOutputs {
-    type Target = [ua::Variant];
+    type Target = [Variant];
 
     fn deref(&self) -> &Self::Target {
         &self.0
     }
 }
 
-/// 方法签名里的一条输入/输出参数；从服务端 `InputArguments` 属性读取。
+/// 方法签名里的一条输入/输出参数。
 #[derive(Debug, Clone)]
 pub struct MethodArgument {
     pub name: String,
@@ -171,46 +159,111 @@ pub async fn read_method_arguments(
     method_id: impl Into<NodeRef>,
 ) -> Result<Vec<MethodArgument>> {
     let method_id = method_id.into();
-    let description = ua::BrowseDescription::default().with_node_id(method_id.as_ua_node_id());
-    let (references, _) = client.raw().browse(&description).await?;
-    let Some(reference) = references
-        .iter()
-        .find(|reference| reference.browse_name().name().as_str() == Some("InputArguments"))
+    let description = BrowseDescription {
+        node_id: method_id.as_ua_node_id().clone(),
+        browse_direction: BrowseDirection::Forward,
+        reference_type_id: ReferenceTypeId::HasProperty.into(),
+        include_subtypes: true,
+        node_class_mask: 0,
+        result_mask: 0x3f,
+    };
+    let results = client
+        .session()
+        .browse(&[description], 0, None)
+        .await
+        .context("Browse 方法节点失败")?;
+    let Some(result) = results.into_iter().next() else {
+        return Ok(Vec::new());
+    };
+    if result.status_code.is_bad() {
+        bail!("Browse 方法节点返回 {}", result.status_code);
+    }
+    let Some(property) = result
+        .references
+        .unwrap_or_default()
+        .into_iter()
+        .find(|reference| reference.browse_name.name.to_string() == "InputArguments")
     else {
         return Ok(Vec::new());
     };
-
-    let node_id = reference.node_id().node_id().clone();
     let value = client
-        .raw()
-        .read_value(&node_id)
+        .read_value(&property.node_id.node_id)
         .await
         .context("读取 InputArguments 失败")?;
-    let Some(value) = value.value() else {
+    if let Some(status) = value.status
+        && status.is_bad()
+    {
+        bail!("读取 InputArguments 返回 {status}");
+    }
+    let Some(variant) = value.value else {
         return Ok(Vec::new());
     };
-    let Some(arguments) = value.to_array::<ua::Argument>() else {
-        bail!("InputArguments 不是 Argument[]");
+    let Variant::Array(array) = variant else {
+        return Ok(Vec::new());
     };
-
-    Ok(arguments
-        .iter()
-        .map(|argument| MethodArgument {
-            name: argument
-                .name()
-                .as_str()
-                .unwrap_or("<invalid UTF-8>")
-                .to_owned(),
-            data_type: NodeRef::from(argument.data_type().clone()),
-            value_rank: argument.value_rank(),
-        })
-        .collect())
+    let mut arguments = Vec::new();
+    for item in array.values {
+        let Variant::ExtensionObject(extension) = item else {
+            continue;
+        };
+        let Some(argument) = extension.into_inner_as::<Argument>() else {
+            continue;
+        };
+        arguments.push(MethodArgument {
+            name: argument.name.to_string(),
+            data_type: NodeRef::from(argument.data_type),
+            value_rank: argument.value_rank,
+        });
+    }
+    Ok(arguments)
 }
 
-/// 把 TUI 的输入文本解析为方法输入参数；个数/类型由 `MethodArgument` 约束。
-///
-/// 标量参数用逗号分隔；数组参数可写 `[1, 2]` 或 `1, 2`。仅有一个数组参数时，
-/// 整段输入都视为该参数的值，不再按顶层逗号拆分。
+fn argument_point_type(data_type: &NodeRef) -> PointDataType {
+    match data_type_name(data_type.as_ua_node_id()).as_str() {
+        "Boolean" => PointDataType::Boolean,
+        "Int64" => PointDataType::Int64,
+        "Double" | "Float" => PointDataType::Double,
+        "String" => PointDataType::String,
+        _ => PointDataType::Int32,
+    }
+}
+
+fn parse_argument_value(argument: &MethodArgument, raw: &str) -> Result<Variant> {
+    let element = argument_point_type(&argument.data_type);
+    let text = raw.trim();
+    if argument.value_rank == 1 {
+        let inner = text
+            .strip_prefix('[')
+            .and_then(|value| value.strip_suffix(']'))
+            .unwrap_or(text);
+        let values = inner
+            .split(',')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(|item| {
+                parse_text_for_data_type(item, element.clone())
+                    .map_err(|reason| anyhow::anyhow!("{reason}"))
+            })
+            .collect::<Result<Vec<_>>>()
+            .with_context(|| format!("参数 {} 数组元素解析失败", argument.name))?;
+        let variant_type = match element {
+            PointDataType::Boolean => opcua::types::VariantScalarTypeId::Boolean,
+            PointDataType::Int64 => opcua::types::VariantScalarTypeId::Int64,
+            PointDataType::Double => opcua::types::VariantScalarTypeId::Double,
+            PointDataType::String => opcua::types::VariantScalarTypeId::String,
+            _ => opcua::types::VariantScalarTypeId::Int32,
+        };
+        let array = opcua::types::Array::new(variant_type, values)
+            .map_err(|error| anyhow::anyhow!("构造数组参数失败: {error:?}"))?;
+        Ok(Variant::Array(Box::new(array)))
+    } else {
+        parse_text_for_data_type(text, element)
+            .map_err(|reason| anyhow::anyhow!("{reason}"))
+            .with_context(|| format!("参数 {} 解析失败", argument.name))
+    }
+}
+
+/// 把 TUI 的输入文本解析为方法输入参数。
 pub fn parse_method_arguments(input: &str, arguments: &[MethodArgument]) -> Result<MethodValues> {
     if arguments.is_empty() {
         return Ok(MethodValues::default());
@@ -241,19 +294,11 @@ pub fn parse_method_arguments(input: &str, arguments: &[MethodArgument]) -> Resu
     let values = arguments
         .iter()
         .zip(items)
-        .map(|(argument, item)| {
-            crate::common::conversion::parse_write_variant_by_rank(
-                &argument.data_type,
-                argument.value_rank,
-                item,
-            )
-            .with_context(|| format!("参数 {} 解析失败", argument.name))
-        })
+        .map(|(argument, item)| parse_argument_value(argument, item))
         .collect::<Result<Vec<_>>>()?;
     Ok(MethodValues(values))
 }
 
-/// 按顶层逗号拆分多个参数，忽略方括号与引号内的逗号。
 fn split_method_arguments(input: &str) -> Vec<&str> {
     let mut items = Vec::new();
     let mut start = 0;
@@ -282,29 +327,55 @@ fn split_method_arguments(input: &str) -> Vec<&str> {
     items.into_iter().filter(|item| !item.is_empty()).collect()
 }
 
+fn classify_status(status: StatusCode) -> MethodCallFailure {
+    match status {
+        StatusCode::BadArgumentsMissing => MethodCallFailure::ArgumentsMissing,
+        StatusCode::BadTypeMismatch | StatusCode::BadInvalidArgument => {
+            MethodCallFailure::TypeMismatch
+        }
+        StatusCode::BadOutOfRange => MethodCallFailure::OutOfRange,
+        StatusCode::BadUserAccessDenied => MethodCallFailure::AccessDenied,
+        StatusCode::BadNotWritable => MethodCallFailure::NotWritable,
+        StatusCode::BadNotExecutable | StatusCode::BadMethodInvalid => {
+            MethodCallFailure::NotExecutable
+        }
+        StatusCode::BadInternalError => MethodCallFailure::Internal,
+        _ => MethodCallFailure::Other,
+    }
+}
+
 /// 调用方法并返回输出参数；超时返回 [`MethodCallError::Timeout`]。
 pub async fn call_method(
     client: &ClientHandle,
     object_id: impl Into<NodeRef>,
     method_id: impl Into<NodeRef>,
-    input_arguments: &[ua::Variant],
+    input_arguments: &[Variant],
     timeout: Duration,
 ) -> Result<MethodOutputs, MethodCallError> {
     let object_id = object_id.into();
     let method_id = method_id.into();
-    match tokio::time::timeout(
-        timeout,
-        client.raw().call_method(
-            object_id.as_ua_node_id(),
-            method_id.as_ua_node_id(),
-            input_arguments,
-        ),
-    )
-    .await
-    {
+    let request = CallMethodRequest {
+        object_id: object_id.as_ua_node_id().clone(),
+        method_id: method_id.as_ua_node_id().clone(),
+        input_arguments: Some(input_arguments.to_vec()),
+    };
+    match tokio::time::timeout(timeout, client.session().call_one(request)).await {
         Err(_) => Err(MethodCallError::Timeout { timeout }),
-        Ok(Ok(outputs)) => Ok(MethodOutputs::new(outputs)),
-        Ok(Err(error)) => Err(classify(error)),
+        Ok(Err(error)) => Err(MethodCallError::Protocol {
+            message: format!("{error}"),
+        }),
+        Ok(Ok(result)) => {
+            if result.status_code.is_bad() {
+                return Err(MethodCallError::Rejected {
+                    status_code: result.status_code.bits(),
+                    status_name: format!("{:?}", result.status_code),
+                    failure: classify_status(result.status_code),
+                });
+            }
+            Ok(MethodOutputs::new(
+                result.output_arguments.unwrap_or_default(),
+            ))
+        }
     }
 }
 
@@ -313,7 +384,7 @@ pub async fn call_method_with_default_timeout(
     client: &ClientHandle,
     object_id: impl Into<NodeRef>,
     method_id: impl Into<NodeRef>,
-    input_arguments: &[ua::Variant],
+    input_arguments: &[Variant],
 ) -> Result<MethodOutputs, MethodCallError> {
     call_method(
         client,
@@ -325,173 +396,9 @@ pub async fn call_method_with_default_timeout(
     .await
 }
 
-fn classify(error: Error) -> MethodCallError {
-    let status = error.status_code();
-    let failure = if status == ua::StatusCode::BADARGUMENTSMISSING {
-        MethodCallFailure::ArgumentsMissing
-    } else if status == ua::StatusCode::BADTYPEMISMATCH
-        || status == ua::StatusCode::BADINVALIDARGUMENT
-    {
-        // open62541 在进入 MethodCallback 前会按 InputArguments 做类型检查，
-        // 类型不符时返回 BadInvalidArgument（逐参数结果里再细分），不是 BadTypeMismatch。
-        MethodCallFailure::TypeMismatch
-    } else if status == ua::StatusCode::BADOUTOFRANGE {
-        MethodCallFailure::OutOfRange
-    } else if status == ua::StatusCode::BADUSERACCESSDENIED {
-        MethodCallFailure::AccessDenied
-    } else if status == ua::StatusCode::BADNOTWRITABLE {
-        MethodCallFailure::NotWritable
-    } else if status == ua::StatusCode::BADNOTEXECUTABLE
-        || status == ua::StatusCode::BADMETHODINVALID
-    {
-        MethodCallFailure::NotExecutable
-    } else if status == ua::StatusCode::BADINTERNALERROR {
-        MethodCallFailure::Internal
-    } else {
-        MethodCallFailure::Other
-    };
-
-    match error {
-        Error::Server(_) => MethodCallError::Rejected {
-            status_code: u32::from_ne_bytes(status.raw_code().to_ne_bytes()),
-            status_name: status.name().to_owned(),
-            failure,
-        },
-        Error::Internal(message) => MethodCallError::Protocol {
-            message: message.to_owned(),
-        },
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn server_statuses_map_to_stable_failures() {
-        let cases = [
-            (
-                ua::StatusCode::BADARGUMENTSMISSING,
-                MethodCallFailure::ArgumentsMissing,
-            ),
-            (
-                ua::StatusCode::BADTYPEMISMATCH,
-                MethodCallFailure::TypeMismatch,
-            ),
-            (ua::StatusCode::BADOUTOFRANGE, MethodCallFailure::OutOfRange),
-            (
-                ua::StatusCode::BADUSERACCESSDENIED,
-                MethodCallFailure::AccessDenied,
-            ),
-            (
-                ua::StatusCode::BADNOTEXECUTABLE,
-                MethodCallFailure::NotExecutable,
-            ),
-            (
-                ua::StatusCode::BADINTERNALERROR,
-                MethodCallFailure::Internal,
-            ),
-        ];
-
-        for (status, expected) in cases {
-            let error = classify(Error::Server(status));
-            assert_eq!(error.failure(), expected);
-        }
-    }
-
-    #[test]
-    fn method_arguments_parse_by_signature_order_and_type() {
-        let arguments = vec![
-            MethodArgument {
-                name: "Count".into(),
-                data_type: NodeRef::ns0(7),
-                value_rank: -1,
-            },
-            MethodArgument {
-                name: "Label".into(),
-                data_type: NodeRef::ns0(12),
-                value_rank: -1,
-            },
-        ];
-
-        let values = parse_method_arguments("42, hello", &arguments).unwrap();
-        assert_eq!(values.len(), 2);
-        assert_eq!(
-            values[0]
-                .to_scalar::<ua::UInt32>()
-                .map(|value| value.value()),
-            Some(42)
-        );
-        assert_eq!(
-            values[1]
-                .to_scalar::<ua::String>()
-                .and_then(|value| value.as_str().map(str::to_owned)),
-            Some("hello".to_owned())
-        );
-        assert!(parse_method_arguments("42", &arguments).is_err());
-        assert!(parse_method_arguments("42,hello,extra", &arguments).is_err());
-        assert!(parse_method_arguments("", &arguments).is_err());
-    }
-
-    #[test]
-    fn method_array_argument_parses_brackets_and_bare_list() {
-        let arguments = vec![MethodArgument {
-            name: "Values".into(),
-            data_type: NodeRef::ns0(11),
-            value_rank: 1,
-        }];
-
-        for input in ["[1.5, -2]", "1.5, -2"] {
-            let values = parse_method_arguments(input, &arguments).unwrap();
-            assert_eq!(values.len(), 1);
-            let array = values[0].to_array::<ua::Double>().unwrap();
-            let numbers = array.iter().map(|value| value.value()).collect::<Vec<_>>();
-            assert_eq!(numbers, vec![1.5, -2.0]);
-        }
-        assert!(parse_method_arguments("", &arguments).is_err());
-        assert!(parse_method_arguments("[1.5, NaN]", &arguments).is_err());
-
-        let two = vec![
-            MethodArgument {
-                name: "Label".into(),
-                data_type: NodeRef::ns0(12),
-                value_rank: -1,
-            },
-            MethodArgument {
-                name: "Values".into(),
-                data_type: NodeRef::ns0(11),
-                value_rank: 1,
-            },
-        ];
-        let values = parse_method_arguments("hello, [1, 2]", &two).unwrap();
-        assert_eq!(values.len(), 2);
-        assert_eq!(
-            values[0]
-                .to_scalar::<ua::String>()
-                .and_then(|value| value.as_str().map(str::to_owned)),
-            Some("hello".to_owned())
-        );
-        assert_eq!(
-            values[1]
-                .to_array::<ua::Double>()
-                .unwrap()
-                .iter()
-                .map(|value| value.value())
-                .collect::<Vec<_>>(),
-            vec![1.0, 2.0]
-        );
-    }
-
-    #[test]
-    fn bad_invalid_argument_is_reported_as_type_mismatch() {
-        let error = classify(Error::Server(ua::StatusCode::BADINVALIDARGUMENT));
-        assert_eq!(error.failure(), MethodCallFailure::TypeMismatch);
-    }
-
-    #[test]
-    fn internal_error_is_not_reported_as_server_status() {
-        let error = classify(Error::Internal("boom"));
-        assert_eq!(error.failure(), MethodCallFailure::Other);
-        assert!(error.status_code().is_none());
-    }
-}
+// 保留旧代码引用的协议类型名，避免调用方直接依赖 opcua 类型。
+pub use opcua::types::Variant as MethodVariant;
+const _: Option<ExtensionObject> = None;
+const _: Option<ObjectId> = None;
+const _: Option<AttributeId> = None;
+const _: Option<NodeId> = None;

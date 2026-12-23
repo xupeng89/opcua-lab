@@ -10,7 +10,7 @@ use crate::{
     EVENT_TRIGGERS_NODE_ID, EXTERNAL_WRITES_NODE_ID, METHOD_CALLS_NODE_ID, METHOD_REJECTS_NODE_ID,
     POINT_COUNT_NODE_ID, SIMULATION_UPDATES_NODE_ID, UPTIME_NODE_ID, WRITE_REJECTS_NODE_ID,
 };
-use open62541::ua;
+use opcua::types::{NodeId, UAString};
 use serde::Serialize;
 use std::{
     sync::OnceLock,
@@ -46,7 +46,7 @@ pub async fn read_server_metrics(
         METHOD_REJECTS_NODE_ID,
         EVENT_TRIGGERS_NODE_ID,
     ]
-    .map(|id| ua::NodeId::string(ns, id));
+    .map(|id| NodeId::new(ns, UAString::from(id)));
     let values = tokio::time::timeout(timeout_duration, read_values(client, &nodes))
         .await
         .ok()?
@@ -80,7 +80,7 @@ pub async fn read_server_metrics(
 /// 订阅诊断快照（T7.1）。
 ///
 /// 渲染线程只消费这份纯数据：全部为拥有所有权的字段，可跨线程传递，
-/// 不包含 open62541 句柄或锁守卫。
+/// 不包含协议库内部句柄或锁守卫。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SubscriptionDiagnosticsSnapshot {
     /// 会话/连接世代号；切换 Endpoint 或重连重建后递增，用于丢弃过期快照。
@@ -113,7 +113,7 @@ pub struct SubscriptionCapabilities {
 }
 
 impl SubscriptionCapabilities {
-    /// 当前 open62541 封装实际具备的全部能力。
+    /// 当前 async-opcua 适配层实际具备的全部能力。
     pub const FULL: Self = Self {
         exposes_timing_params: true,
         supports_set_monitoring_mode: true,

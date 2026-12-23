@@ -2,3 +2,6 @@
 /config/pki
 .workbuddy/memory/
 /artifacts/
+
+# 原型验证工程构建产物
+prototypes/*/target/

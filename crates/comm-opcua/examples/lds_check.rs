@@ -39,7 +39,7 @@ async fn main() -> Result<()> {
     // FindServersOnNetwork 只有 LDS-ME（开多播）才支持；普通 LDS 按不支持降级。
     let network_url = url.clone();
     let network = tokio::task::spawn_blocking(move || {
-        find_servers_on_network(&network_url, 100, Duration::from_secs(5))
+        find_servers_on_network(&network_url, Duration::from_secs(5))
     })
     .await?;
     match network {

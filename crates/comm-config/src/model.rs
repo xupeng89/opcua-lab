@@ -336,7 +336,7 @@ impl DiscoveryConfig {
 /// mDNS 发现配置（`_opcua-tcp._tcp.local.`，OPC UA 的 LDS-ME 服务类型）。
 ///
 /// 同一段配置在 Server 上是「注册自己」，在 Client 上是「浏览别人」：
-/// 这样不依赖 open62541 0.12 未导出的 mDNS 开关，其他工具（UaExpert 等）也能看见本工程 Server。
+/// 这样不依赖库内 mDNS 开关，其他工具（UaExpert 等）也能发现本工程 Server。
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MdnsConfig {

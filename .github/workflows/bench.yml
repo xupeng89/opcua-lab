@@ -1,6 +1,6 @@
 name: Benchmarks
 
-# 基准不在每次 PR 跑（构建 open62541 + criterion 采样成本高），改按周定时 + 手动触发。
+# 基准不在每次 PR 跑（criterion 采样成本高），改按周定时 + 手动触发。
 on:
   schedule:
     # 每周一 03:00 UTC（北京时间 11:00），避开工作时段。

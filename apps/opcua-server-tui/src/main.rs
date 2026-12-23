@@ -593,7 +593,7 @@ fn main() -> Result<()> {
             }
         });
 
-        let (peer_tx, mut peer_events) = mpsc::unbounded_channel();
+        let (peer_tx, mut peer_events) = mpsc::channel(1024);
         for connection in peer_connections {
             tokio::task::spawn_local(run_managed_connection(connection, peer_tx.clone()));
         }

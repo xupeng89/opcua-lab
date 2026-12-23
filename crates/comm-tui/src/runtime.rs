@@ -103,7 +103,7 @@ fn apply_point_update(app: &mut App, update: PointUpdate) {
 /// 把本轮已到达的点位更新一次取完再回到绘制：循环每转一圈画一帧，
 /// 万级点位下一次发布就是上万帧（多 Server 时每帧还要克隆整份 App）。
 fn drain_point_updates(
-    updates: &mut mpsc::UnboundedReceiver<PointUpdate>,
+    updates: &mut mpsc::Receiver<PointUpdate>,
     app: &mut App,
     first: PointUpdate,
 ) {
@@ -591,7 +591,7 @@ async fn session<U: SessionUi>(
         app.server_metrics = read_server_metrics(client, ns, settings.heartbeat_timeout).await;
     }
 
-    let (tx, mut updates) = mpsc::unbounded_channel::<PointUpdate>();
+    let (tx, mut updates) = mpsc::channel::<PointUpdate>(comm_opcua::POINT_UPDATE_CHANNEL_CAPACITY);
     // 创建订阅/监控项失败直接返回 Err，由外层按断线处理（退避重连）。
     // Drop 时自动取消全部监控项任务并删除订阅，重连不会遗留旧任务。
     // 分组选择在会话内保留：重连后仍按当前范围重建订阅。
@@ -785,7 +785,7 @@ async fn session<U: SessionUi>(
                                 app.log("Publishing interval unchanged: no points in current scope");
                             } else {
                                 subscription_options.publishing_interval = next;
-                                let (new_tx, new_rx) = mpsc::unbounded_channel::<PointUpdate>();
+                                let (new_tx, new_rx) = mpsc::channel::<PointUpdate>(comm_opcua::POINT_UPDATE_CHANNEL_CAPACITY);
                                 match SubscriptionSession::start_with_schemas(
                                     client,
                                     &target,
@@ -851,7 +851,7 @@ async fn session<U: SessionUi>(
                         Command::ApplyGroups => {
                             let (target, missing) = points_for_subscription(app, &points);
                             log_missing_points(app, &missing);
-                            let (new_tx, new_rx) = mpsc::unbounded_channel::<PointUpdate>();
+                            let (new_tx, new_rx) = mpsc::channel::<PointUpdate>(comm_opcua::POINT_UPDATE_CHANNEL_CAPACITY);
                             match SubscriptionSession::start_with_schemas(
                                 client,
                                 &target,
@@ -1574,14 +1574,14 @@ async fn apply_server_view_scope(
     app: &mut App,
     points: &[(String, NodeRef)],
     subscription: &mut SubscriptionSession,
-    updates: &mut mpsc::UnboundedReceiver<PointUpdate>,
+    updates: &mut mpsc::Receiver<PointUpdate>,
     subscription_options: SubscriptionOptions,
     session_generation: u64,
     server: &ServerIdentity,
 ) {
     let (target, missing) = points_for_subscription(app, points);
     log_missing_points(app, &missing);
-    let (new_tx, new_rx) = mpsc::unbounded_channel::<PointUpdate>();
+    let (new_tx, new_rx) = mpsc::channel::<PointUpdate>(comm_opcua::POINT_UPDATE_CHANNEL_CAPACITY);
     match SubscriptionSession::start_with_schemas(
         client,
         &target,
@@ -1774,7 +1774,7 @@ pub async fn run<U: SessionUi>(
                     &mut discovery_rx,
                 )
                 .await;
-                client.disconnect().await;
+                let _ = client.disconnect().await;
                 app.connected = false;
                 app.client_sessions = None;
                 app.server_metrics = None;
@@ -1876,9 +1876,10 @@ mod tests {
 
     #[test]
     fn queued_updates_are_applied_in_one_round() {
-        let (tx, mut updates) = tokio::sync::mpsc::unbounded_channel::<PointUpdate>();
+        let (tx, mut updates) =
+            tokio::sync::mpsc::channel::<PointUpdate>(comm_opcua::POINT_UPDATE_CHANNEL_CAPACITY);
         for index in 0..500 {
-            tx.send(PointUpdate {
+            tx.try_send(PointUpdate {
                 point_id: format!("Point.{index}"),
                 value: Some(index.to_string()),
                 quality: PointQuality::Good,

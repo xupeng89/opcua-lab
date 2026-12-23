@@ -246,7 +246,7 @@ pub fn validate_config(config: &AppConfig) -> Result<()> {
                     {
                         bail!("{id}: lds_server.application_uri 不能为空字符串");
                     }
-                    // open62541 用 SO_REUSEPORT，同端口不报错但两个 Server 抢连接，必须提前拦。
+                    // 同端口可能被底层复用而不报错，但两个 Server 会互相抢连接，必须提前拦。
                     let endpoint_port = opcua
                         .endpoint
                         .trim()

@@ -1,0 +1,425 @@
+//! 基于 async-opcua `InMemoryNodeManager` 的点位 NodeManager。
+//!
+//! 地址空间节点在启动时按 `PointsConfig` 建立；值读写统一经过共享 `PointStore`，
+//! 订阅发布通过 `SubscriptionCache::notify_data_change` 推送。
+
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Instant,
+};
+
+use async_trait::async_trait;
+use comm_core::{PointError, PointStore};
+use comm_points::{PointAccess, PointDataType};
+use opcua::{
+    core::sync::RwLock as UaRwLock,
+    server::{
+        address_space::AddressSpace,
+        diagnostics::NamespaceMetadata,
+        node_manager::{
+            NodeManagersRef, ParsedReadValueId, RequestContext, ServerContext, WriteNode,
+            memory::{
+                InMemoryNodeManager, InMemoryNodeManagerBuilder, InMemoryNodeManagerImpl,
+                InMemoryNodeManagerImplBuilder,
+            },
+        },
+    },
+    types::{AttributeId, DataValue, DateTime, NodeId, StatusCode, TimestampsToReturn, Variant},
+};
+
+use crate::mapping::{point_data_value, validate_variant_for_data_type, variant_to_point_value};
+
+/// 诊断节点类别。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiagnosticKind {
+    SessionCount,
+    UptimeSeconds,
+    PointCount,
+    SimulationUpdates,
+    ExternalWrites,
+    WriteRejects,
+    MethodCalls,
+    MethodRejects,
+    EventTriggers,
+}
+
+/// 服务端诊断计数。
+#[derive(Debug, Default)]
+pub struct ServerCounters {
+    pub external_writes: AtomicU64,
+    pub write_rejects: AtomicU64,
+    pub method_calls: AtomicU64,
+    pub method_rejects: AtomicU64,
+    pub event_triggers: AtomicU64,
+}
+
+/// 单个点位节点绑定。
+#[derive(Debug, Clone)]
+pub struct PointBinding {
+    pub point_id: String,
+    pub data_type: PointDataType,
+    pub value_rank: i32,
+    pub access: PointAccess,
+}
+
+/// Server 实例内部共享状态（地址空间映射、计数器）。
+#[derive(Clone)]
+pub struct ServerShared {
+    pub point_store: PointStore,
+    pub bindings: Arc<RwLock<HashMap<NodeId, PointBinding>>>,
+    pub node_by_point: Arc<RwLock<HashMap<String, NodeId>>>,
+    pub namespaces: Arc<RwLock<HashMap<String, u16>>>,
+    pub diagnostics: Arc<RwLock<HashMap<NodeId, DiagnosticKind>>>,
+    pub counters: Arc<ServerCounters>,
+    pub started_at: Instant,
+}
+
+impl ServerShared {
+    pub fn new(point_store: PointStore) -> Self {
+        Self {
+            point_store,
+            bindings: Arc::new(RwLock::new(HashMap::new())),
+            node_by_point: Arc::new(RwLock::new(HashMap::new())),
+            namespaces: Arc::new(RwLock::new(HashMap::new())),
+            diagnostics: Arc::new(RwLock::new(HashMap::new())),
+            counters: Arc::new(ServerCounters::default()),
+            started_at: Instant::now(),
+        }
+    }
+
+    pub fn register_point(&self, node_id: NodeId, binding: PointBinding) {
+        self.node_by_point
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(binding.point_id.clone(), node_id.clone());
+        self.bindings
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(node_id, binding);
+    }
+
+    fn diagnostic_value(&self, kind: DiagnosticKind) -> i64 {
+        let value = match kind {
+            DiagnosticKind::SessionCount => 0,
+            DiagnosticKind::UptimeSeconds => self.started_at.elapsed().as_secs(),
+            DiagnosticKind::PointCount => self
+                .bindings
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .len() as u64,
+            DiagnosticKind::SimulationUpdates => 0,
+            DiagnosticKind::ExternalWrites => self.counters.external_writes.load(Ordering::Relaxed),
+            DiagnosticKind::WriteRejects => self.counters.write_rejects.load(Ordering::Relaxed),
+            DiagnosticKind::MethodCalls => self.counters.method_calls.load(Ordering::Relaxed),
+            DiagnosticKind::MethodRejects => self.counters.method_rejects.load(Ordering::Relaxed),
+            DiagnosticKind::EventTriggers => self.counters.event_triggers.load(Ordering::Relaxed),
+        };
+        i64::try_from(value).unwrap_or(i64::MAX)
+    }
+}
+
+pub struct LabNodeManagerImpl {
+    namespace_index: u16,
+    name: String,
+    shared: ServerShared,
+    #[allow(dead_code)]
+    node_managers: NodeManagersRef,
+}
+
+pub struct LabNodeManagerBuilder {
+    shared: ServerShared,
+    namespaces: Vec<String>,
+    primary_namespace: String,
+}
+
+impl LabNodeManagerBuilder {
+    pub fn new(shared: ServerShared, namespaces: Vec<String>, primary_namespace: String) -> Self {
+        Self {
+            shared,
+            namespaces,
+            primary_namespace,
+        }
+    }
+}
+
+impl InMemoryNodeManagerImplBuilder for LabNodeManagerBuilder {
+    type Impl = LabNodeManagerImpl;
+
+    fn build(self, context: ServerContext, address_space: &mut AddressSpace) -> Self::Impl {
+        let mut ordered = vec![self.primary_namespace.clone()];
+        for uri in &self.namespaces {
+            if !ordered.contains(uri) {
+                ordered.push(uri.clone());
+            }
+        }
+        let mut primary_index = 0;
+        let mut namespace_map = HashMap::new();
+        {
+            let mut type_tree = context.type_tree.write();
+            for uri in &ordered {
+                let idx = type_tree.namespaces_mut().add_namespace(uri.as_str());
+                address_space.add_namespace(uri.as_str(), idx);
+                namespace_map.insert(uri.clone(), idx);
+                if *uri == self.primary_namespace {
+                    primary_index = idx;
+                }
+            }
+        }
+        *self
+            .shared
+            .namespaces
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = namespace_map;
+        LabNodeManagerImpl {
+            namespace_index: primary_index,
+            name: "opcua-lab".to_owned(),
+            shared: self.shared,
+            node_managers: context.node_managers.clone(),
+        }
+    }
+}
+
+pub type LabNodeManager = InMemoryNodeManager<LabNodeManagerImpl>;
+
+fn point_error_status(error: &PointError) -> StatusCode {
+    match error {
+        PointError::NotFound(_) => StatusCode::BadNodeIdUnknown,
+        PointError::NotWritable(_) => StatusCode::BadNotWritable,
+        PointError::TypeMismatch(_) => StatusCode::BadTypeMismatch,
+        PointError::OutOfRange { .. } => StatusCode::BadOutOfRange,
+        PointError::InvalidValue(_) => StatusCode::BadTypeMismatch,
+        PointError::AlreadyExists(_)
+        | PointError::MappingConflict(_)
+        | PointError::LockPoisoned => StatusCode::BadInternalError,
+    }
+}
+
+#[async_trait]
+impl InMemoryNodeManagerImpl for LabNodeManagerImpl {
+    async fn init(&self, _address_space: &mut AddressSpace, _context: ServerContext) {}
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn namespaces(&self) -> Vec<NamespaceMetadata> {
+        let map = self
+            .shared
+            .namespaces
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut entries = map
+            .into_iter()
+            .map(|(uri, index)| NamespaceMetadata {
+                is_namespace_subset: Some(false),
+                namespace_uri: uri,
+                namespace_index: index,
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+        entries.sort_by_key(|entry| entry.namespace_index);
+        entries
+    }
+
+    async fn read_values(
+        &self,
+        context: &RequestContext,
+        address_space: &UaRwLock<AddressSpace>,
+        nodes: &[&ParsedReadValueId],
+        max_age: f64,
+        timestamps_to_return: TimestampsToReturn,
+    ) -> Vec<DataValue> {
+        let now = DateTime::now();
+        let bindings = self
+            .shared
+            .bindings
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut results = Vec::with_capacity(nodes.len());
+        for node in nodes {
+            if let Some(binding) = bindings.get(&node.node_id) {
+                match self.shared.point_store.get(&binding.point_id) {
+                    Ok(state) => results.push(point_data_value(
+                        Some(&state.value),
+                        state.quality,
+                        Some(state.timestamp),
+                    )),
+                    Err(error) => {
+                        results.push(bad_data_value(point_error_status(&error), now));
+                    }
+                }
+                continue;
+            }
+            let diagnostic_kind = self
+                .shared
+                .diagnostics
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&node.node_id)
+                .copied();
+            if let Some(kind) = diagnostic_kind {
+                let value = self.shared.diagnostic_value(kind);
+                results.push(DataValue {
+                    value: Some(Variant::Int64(value)),
+                    status: Some(StatusCode::Good),
+                    source_timestamp: Some(now),
+                    server_timestamp: Some(now),
+                    ..Default::default()
+                });
+                continue;
+            }
+            let space = address_space.read();
+            results.push(space.read(context, node, max_age, timestamps_to_return));
+        }
+        results
+    }
+
+    async fn create_value_monitored_items(
+        &self,
+        context: &RequestContext,
+        address_space: &UaRwLock<AddressSpace>,
+        items: &mut [&mut &mut opcua::server::CreateMonitoredItem],
+    ) {
+        let to_read: Vec<_> = items.iter().map(|item| item.item_to_monitor()).collect();
+        let values = self
+            .read_values(
+                context,
+                address_space,
+                &to_read,
+                0.0,
+                TimestampsToReturn::Both,
+            )
+            .await;
+        for (value, item) in values.into_iter().zip(items.iter_mut()) {
+            let status = value.status.unwrap_or(StatusCode::Good);
+            if status == StatusCode::BadNodeIdUnknown {
+                item.set_status(StatusCode::BadNodeIdUnknown);
+                continue;
+            }
+            if status.is_good() {
+                item.set_initial_value(value);
+            }
+            item.set_status(status);
+        }
+    }
+
+    async fn write(
+        &self,
+        context: &RequestContext,
+        address_space: &UaRwLock<AddressSpace>,
+        nodes_to_write: &mut [&mut WriteNode],
+    ) -> Result<(), StatusCode> {
+        let mut notifications: Vec<(DataValue, NodeId, AttributeId)> = Vec::new();
+        let mut rejected: u64 = 0;
+        {
+            let bindings = self
+                .shared
+                .bindings
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let mut space = address_space.write();
+            let type_tree = context.type_tree.read();
+
+            for write in nodes_to_write {
+                if let Err(code) = space.validate_node_write(context, write.value(), &*type_tree) {
+                    write.set_status(code);
+                    rejected += 1;
+                    continue;
+                }
+                let attribute = write.value().attribute_id;
+                let node_id = write.value().node_id.clone();
+                let Some(binding) = bindings.get(&node_id) else {
+                    let status = if space.find_node(&node_id).is_some() {
+                        StatusCode::BadNotWritable
+                    } else {
+                        StatusCode::BadNodeIdUnknown
+                    };
+                    write.set_status(status);
+                    rejected += 1;
+                    continue;
+                };
+                if attribute != AttributeId::Value {
+                    write.set_status(StatusCode::BadNotWritable);
+                    rejected += 1;
+                    continue;
+                }
+                let Some(variant) = write.value().value.value.clone() else {
+                    write.set_status(StatusCode::BadTypeMismatch);
+                    rejected += 1;
+                    continue;
+                };
+                if let Err(_reason) = validate_variant_for_data_type(&variant, binding.data_type) {
+                    write.set_status(StatusCode::BadTypeMismatch);
+                    rejected += 1;
+                    continue;
+                }
+                let Some(point_value) = variant_to_point_value(&variant) else {
+                    write.set_status(StatusCode::BadTypeMismatch);
+                    rejected += 1;
+                    continue;
+                };
+                match self
+                    .shared
+                    .point_store
+                    .write_external(&binding.point_id, point_value)
+                {
+                    Ok(state) => {
+                        write.set_status(StatusCode::Good);
+                        let data_value = point_data_value(
+                            Some(&state.value),
+                            state.quality,
+                            Some(state.timestamp),
+                        );
+                        notifications.push((data_value, node_id, AttributeId::Value));
+                    }
+                    Err(error) => {
+                        write.set_status(point_error_status(&error));
+                        rejected += 1;
+                    }
+                }
+            }
+        }
+        if rejected > 0 {
+            self.shared
+                .counters
+                .write_rejects
+                .fetch_add(rejected, Ordering::Relaxed);
+        }
+        if !notifications.is_empty() {
+            self.shared
+                .counters
+                .external_writes
+                .fetch_add(notifications.len() as u64, Ordering::Relaxed);
+            context.subscriptions.notify_data_change(
+                notifications
+                    .iter()
+                    .map(|(value, node_id, attribute)| (value.clone(), node_id, *attribute)),
+            );
+        }
+        Ok(())
+    }
+}
+
+fn bad_data_value(status: StatusCode, now: DateTime) -> DataValue {
+    DataValue {
+        value: None,
+        status: Some(status),
+        source_timestamp: Some(now),
+        server_timestamp: Some(now),
+        ..Default::default()
+    }
+}
+
+/// 给生命周期装配使用的 builder 包装（`InMemoryNodeManagerBuilder` 可泛型推断）。
+pub fn node_manager_builder(
+    builder: LabNodeManagerBuilder,
+) -> InMemoryNodeManagerBuilder<LabNodeManagerBuilder> {
+    InMemoryNodeManagerBuilder::new(builder)
+}

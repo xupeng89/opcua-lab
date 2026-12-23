@@ -5,12 +5,12 @@
 //! 难以定位的 BadSecurityPolicyRejected。
 //!
 //! 边界：这里只做**已知地址**的端点枚举（`GetEndpoints`）。LDS 目录查询
-//! （`FindServers` / `FindServersOnNetwork`）在 `crate::lds`，直调
-//! `open62541-sys` 补齐了高层封装未暴露的这三个发现服务。
+//! （`FindServers` / `FindServersOnNetwork`）在 `crate::lds`，基于 async-opcua Client 调用。
 
 use anyhow::{Context, Result};
 use comm_config::DiscoveryConfig;
-use open62541::{ClientBuilder, ua};
+use opcua::client::ClientBuilder;
+use opcua::types::EndpointDescription;
 use std::time::Duration;
 
 use crate::security::{SecurityMode, SecurityPolicy, SecuritySettings};
@@ -30,30 +30,19 @@ pub struct EndpointInfo {
 }
 
 impl EndpointInfo {
-    fn from_description(description: &ua::EndpointDescription) -> Self {
+    pub(crate) fn from_description(description: &EndpointDescription) -> Self {
+        let mode = match description.security_mode {
+            opcua::types::MessageSecurityMode::None => "None",
+            opcua::types::MessageSecurityMode::Sign => "Sign",
+            opcua::types::MessageSecurityMode::SignAndEncrypt => "SignAndEncrypt",
+            _ => "Invalid",
+        };
         Self {
-            endpoint_url: description
-                .endpoint_url()
-                .as_str()
-                .unwrap_or("<invalid>")
-                .to_owned(),
-            server_application_uri: description
-                .server()
-                .application_uri()
-                .as_str()
-                .unwrap_or("<invalid>")
-                .to_owned(),
-            security_policy_uri: description
-                .security_policy_uri()
-                .as_str()
-                .unwrap_or("<invalid>")
-                .to_owned(),
-            security_mode: description.security_mode().to_string(),
-            server_certificate: description
-                .server_certificate()
-                .as_bytes()
-                .unwrap_or_default()
-                .to_vec(),
+            endpoint_url: description.endpoint_url.to_string(),
+            server_application_uri: description.server.application_uri.to_string(),
+            security_policy_uri: description.security_policy_uri.to_string(),
+            security_mode: mode.to_owned(),
+            server_certificate: description.server_certificate.as_ref().to_vec(),
         }
     }
 
@@ -164,21 +153,33 @@ pub async fn discover_endpoints(
     endpoint_url: &str,
     timeout: Duration,
 ) -> Result<Vec<EndpointInfo>> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(1);
     let url = endpoint_url.to_owned();
-    let task = tokio::task::spawn_blocking(move || -> Result<Vec<EndpointInfo>> {
-        let descriptions = ClientBuilder::default()
-            .get_endpoints(&url)
-            .with_context(|| format!("GetEndpoints 失败: {url}"))?;
-        Ok(descriptions
-            .iter()
-            .map(EndpointInfo::from_description)
-            .collect())
-    });
-
-    let endpoints = tokio::time::timeout(timeout, task)
-        .await
+    let pki_dir = std::env::temp_dir().join(format!(
+        "opcua-lab-discovery-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::create_dir_all(pki_dir.join("trusted"));
+    let _ = std::fs::create_dir_all(pki_dir.join("rejected"));
+    let client = ClientBuilder::new()
+        .application_name("opcua-lab-discovery")
+        .application_uri("urn:opcua-lab:discovery")
+        .create_sample_keypair(false)
+        .pki_dir(&pki_dir)
+        .client()
+        .map_err(|errors| anyhow::anyhow!(errors.join("; ")))
+        .with_context(|| "构造端点发现客户端失败")?;
+    let result = tokio::time::timeout(timeout, client.get_endpoints(url.as_str(), &[], &[])).await;
+    let _ = std::fs::remove_dir_all(&pki_dir);
+    let descriptions = result
         .with_context(|| format!("端点发现超时（{}ms）", timeout.as_millis()))?
-        .context("端点发现任务失败")??;
+        .with_context(|| format!("GetEndpoints 失败: {url}"))?;
+    let endpoints: Vec<EndpointInfo> = descriptions
+        .iter()
+        .map(EndpointInfo::from_description)
+        .collect();
 
     anyhow::ensure!(
         !endpoints.is_empty(),

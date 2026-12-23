@@ -4,9 +4,8 @@
 //! 能发现任意厂商的 OPC UA Server（UaExpert、KEPServer、PLC 内置 Server 等）。
 //! 代价是会产生扫描流量，且跨网段必须显式给 `cidr`。
 //!
-//! 标准化发现（LDS `FindServers` / LDS-ME mDNS）目前不可用：
-//! `open62541` 0.12 的 Rust 封装没有 `FindServers`，`AsyncClient` 的原始
-//! `*mut UA_Client` 也是私有字段；服务端侧的 LDS 注册/mDNS 回调同样未导出。
+//! 标准化发现由 `crate::lds` 的 `FindServers` 查询实现；LDS-ME mDNS 与
+//! 服务端注册能力当前未实现，`scan` 仅覆盖按网段 TCP 探测 + GetEndpoints。
 
 use anyhow::{Context, Result};
 use comm_config::{DiscoveryScanConfig, cidr_hosts};

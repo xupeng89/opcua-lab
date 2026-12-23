@@ -1,13 +1,13 @@
 # OPC UA Lab
 
-基于 Rust + [open62541](https://github.com/open62541/open62541) 绑定的 OPC UA 实验工程：一个可多实例运行的 Server、一个 Client，以及两个 Ratatui 终端调试端。用于验证 DTSP 项目在 OPC UA 协议侧的点位模型、安全通道与连接可靠性。
+基于 Rust + [async-opcua 0.20.1](https://github.com/freeopcua/async-opcua) + Tokio 的 OPC UA 实验工程（已于 2026-12-23 从 open62541 全面迁移）：一个可多实例运行的 Server、一个 Client，以及两个 Ratatui 终端调试端。用于验证 DTSP 项目在 OPC UA 协议侧的点位模型、安全通道与连接可靠性。迁移说明见 [docs/migration/08-final-migration-report.md](docs/migration/08-final-migration-report.md)。
 
 这是一个**实验工程**，不是工业级通信组件。能力边界、已实现项与剩余差距见 [docs/成熟度与演进路线.md](docs/成熟度与演进路线.md)。
 
 ## 技术栈
 
 - Rust 2024 edition，Cargo workspace 多 crate
-- `open62541` 0.12（`mbedtls` 特性）提供协议栈
+- `async-opcua` 0.20.1（`features = ["all"]`，lib 名 `opcua`）纯 Rust 协议栈 + Tokio 异步运行时（不再需要 C/CMake/mbedTLS）
 - 配置全部走 TOML（`config/server_common.toml` + `server_8840.toml` / `server_8841.toml`、`client.toml`、`points.toml`）
 - 界面为 Ratatui 终端
 

@@ -8,10 +8,7 @@ use comm_points::{
     EnumConfig, PointConfig, PointDataType, StructTypeConfig, StructTypeFieldConfig,
     TypeMemberConfig, WriteLimits,
 };
-use open62541::ua;
-use open62541_sys::{
-    UA_NS0ID_BOOLEAN, UA_NS0ID_DOUBLE, UA_NS0ID_INT32, UA_NS0ID_INT64, UA_NS0ID_STRING,
-};
+use opcua::types::{DataTypeId, NodeId as UaNodeId};
 use std::collections::HashMap;
 
 /// 外部写入限制：显式 `write_limits` > 旧 `limits` > simulation 的 min/max（兼容旧配置）。
@@ -386,22 +383,18 @@ pub(crate) fn member_structure_default(
     Ok(Some(value))
 }
 
-pub(crate) fn point_ua_data_type(data_type: PointDataType) -> ua::NodeId {
+pub(crate) fn point_ua_data_type(data_type: PointDataType) -> UaNodeId {
     let id = match data_type {
-        PointDataType::Boolean => UA_NS0ID_BOOLEAN,
-        PointDataType::Int32 | PointDataType::Int32Array => UA_NS0ID_INT32,
-        PointDataType::Int64 => UA_NS0ID_INT64,
-        PointDataType::Double | PointDataType::DoubleArray => UA_NS0ID_DOUBLE,
-        PointDataType::String => UA_NS0ID_STRING,
-        // 仅占位；结构体不创建变量节点。
-        PointDataType::Struct => UA_NS0ID_STRING,
-        // 枚举变量在注册时会替换成自定义枚举 DataType 节点；线上编码仍为 Int32。
-        PointDataType::Enum => UA_NS0ID_INT32,
-        // 仅占位；结构变量注册时会替换成自定义 Structure DataType 节点。
-        PointDataType::Structure => open62541_sys::UA_NS0ID_STRUCTURE,
+        PointDataType::Boolean => DataTypeId::Boolean,
+        PointDataType::Int32 | PointDataType::Int32Array => DataTypeId::Int32,
+        PointDataType::Int64 => DataTypeId::Int64,
+        PointDataType::Double | PointDataType::DoubleArray => DataTypeId::Double,
+        PointDataType::String => DataTypeId::String,
+        PointDataType::Struct => DataTypeId::String,
+        PointDataType::Enum => DataTypeId::Int32,
+        PointDataType::Structure => DataTypeId::Structure,
     };
-
-    ua::NodeId::ns0(id)
+    UaNodeId::from(id)
 }
 
 #[cfg(test)]

@@ -976,7 +976,7 @@ pub enum WordOrder {
 /// 结构体点位定义：本身不承载值，展开成 OPC UA 的「Object + HasComponent 子变量」。
 ///
 /// 这是 OPC UA 里表达复合数据的常规做法之一；真正的 Structure DataType 需要自定义
-/// DataType 节点与 ExtensionObject 编码，当前 `open62541` 绑定没有暴露构造函数。
+/// DataType 节点与 ExtensionObject 编码，由 `async-opcua` 协议类型与适配层负责。
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StructConfig {

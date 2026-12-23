@@ -15,12 +15,6 @@ members = [
     "apps/opcua-client-tui",
     "apps/opcua-server-tui",
 ]
-# 仓库内 vendored 的 open62541 fork：仅通过 [patch.crates-io] 参与构建，刻意不作为
-# workspace 成员。它的 Cargo.toml 由上游发布流程生成（autotests/autoexamples=false），
-# 纳入成员会把上游代码带进 fmt/clippy -D warnings，且其测试并不属于本项目。
-# 其编译仍被任何 workspace 构建覆盖（在依赖图中）；需要单独类型检查时用
-#   cargo check --manifest-path crates/open62541/Cargo.toml
-exclude = ["crates/open62541"]
 
 [workspace.package]
 version = "0.1.0"
@@ -39,28 +33,23 @@ comm-tui = { path = "crates/comm-tui" }
 
 # 第三方
 anyhow = "1"
+async-trait = "0.1"
+async-opcua = { version = "=0.20.1", features = ["all"] }
 criterion = { version = "0.5", features = ["html_reports"] }
 crossterm = "0.28"
 futures-util = "0.3"
 if-addrs = "0.15"
 libc = "0.2"
-mdns-sd = "0.22.0"
-open62541 = { version = "=0.12.1", features = ["mbedtls"] }
-open62541-sys = "=0.6.5"
 ratatui = "0.29"
 rumqttc = "0.24"
-rusqlite = { version = "0.43", features = ["bundled"] }
 rustls-native-certs = "0.7"
 rustls-pemfile = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["rt"] }
 toml = "0.9"
 toml_edit = "0.25"
+tracing = "0.1"
 x509-parser = { version = "0.18.1", features = ["verify"] }
-
-# open62541 0.12.1 的事件回调仍按旧版 UA_Variant 数组解析；open62541 1.4 实际传入
-# UA_KeyValueMap，导致客户端事件订阅在回调中崩溃。此补丁仅修正该回调签名与取值。
-[patch.crates-io]
-open62541 = { path = "crates/open62541" }

@@ -6,7 +6,7 @@
 //! 这样配置可以独立校验，客户端也能通过 `InputArguments` 读到完整签名。
 
 use crate::points::{PointAccess, PointConfig, PointDataType, PointsConfig};
-/// OPC UA 内置 DataType 的 Numeric NodeId（ns=0，与 open62541 标准一致）。
+/// OPC UA 内置 DataType 的 Numeric NodeId（ns=0，遵循 OPC UA 标准）。
 const UA_NS0ID_BOOLEAN: u32 = 1;
 const UA_NS0ID_INT32: u32 = 6;
 const UA_NS0ID_UINT32: u32 = 7;

@@ -13,7 +13,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # open62541-sys 用 CMake 从源码构建 bundled open62541 + mbedtls，并行度交给 CMake。
+  # 迁移到 async-opcua 后已无 C/CMake 构建依赖；以下系统包步骤保留用于兼容现有 runner 环境。
   CARGO_INCREMENTAL: "0"
 
 jobs:
@@ -25,7 +25,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      # open62541-sys 的 build.rs 需要 cmake、bindgen（libclang）与 C 编译器。
+      # 历史 C 依赖已移除；保留基础构建工具链以兼容 runner。
       - name: Install build dependencies
         run: |
           sudo apt-get update
@@ -88,7 +88,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      # open62541-sys 的 bindgen 需要 libclang（Windows runner 自带 LLVM，位于该目录）。
+      # 历史 bindgen/LLVM 环境配置步骤（当前纯 Rust 构建不再需要，保留兼容）。
       - name: Configure LLVM for bindgen
         shell: pwsh
         run: |

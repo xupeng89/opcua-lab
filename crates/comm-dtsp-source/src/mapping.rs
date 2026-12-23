@@ -1,7 +1,7 @@
 //! DTSP 数据模型 → OPC UA 点位配置的映射与值校验。
 //!
 //! 适配器只依赖 `comm-points` 的配置模型与 `comm-core` 的领域值类型，不感知
-//! open62541 或 DTSP 业务模块；映射规则见 `docs/DTSP-点位映射契约.md`。
+//! 具体协议库或 DTSP 业务模块；映射规则见 `docs/DTSP-点位映射契约.md`。
 
 use comm_core::{PointValue, StructureFieldValue, WriteLimits};
 use comm_points::{PointAccess, PointConfig, PointDataType, PointKind, PointsConfig};

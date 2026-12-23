@@ -10,7 +10,7 @@
 # 生成的证书与 gen-dev-certs.sh 保持同一套约束：
 #   - Subject 带 ST/L（UA .NET 校验器要求 L 或 DC）；
 #   - 服务端 SAN 不能带 localhost / 127.0.0.1（CTT 会直接拒绝）；
-#   - URI 段必须等于连接配置里的 application_uri（open62541 加载证书时校验）。
+#   - URI 段必须等于连接配置里的 application_uri（协议栈加载证书时校验）。
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
