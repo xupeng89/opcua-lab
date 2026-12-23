@@ -288,7 +288,7 @@ fn item_action_availability(
 /// 链路中断时的补齐批次：为每个已订阅点位产出一条 Bad（值置空）。
 ///
 /// 断线后服务端不再推送，若不补发，上层会继续展示断线前的 Good 值。
-pub fn unavailable_updates(points: &[(String, open62541::ua::NodeId)]) -> Vec<PointUpdate> {
+pub fn unavailable_updates<T>(points: &[(String, T)]) -> Vec<PointUpdate> {
     points
         .iter()
         .map(|(point_id, _)| PointUpdate {

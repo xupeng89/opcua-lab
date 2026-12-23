@@ -1610,8 +1610,8 @@ mod tests {
         ServerPage, ServerSummary,
     };
     use comm_core::PointQuality;
+    use comm_opcua::client::NodeRef;
     use comm_opcua::client::ServerMetrics;
-    use open62541::ua;
     use ratatui::{Terminal, backend::TestBackend, style::Color};
     use std::time::Instant;
 
@@ -1621,7 +1621,7 @@ mod tests {
         let entry = |name: &str, data_type: &str| Entry {
             name: name.into(),
             depth: 0,
-            node_id: ua::NodeId::string(1, name),
+            node_id: NodeRef::string(1, name),
             data_type: data_type.into(),
             writable: true,
             metadata: Default::default(),
@@ -1670,7 +1670,7 @@ mod tests {
         app.entries = vec![Entry {
             name: "Mode".into(),
             depth: 0,
-            node_id: ua::NodeId::string(1, "Mode"),
+            node_id: NodeRef::string(1, "Mode"),
             data_type: "ProcessMode".into(),
             writable: true,
             metadata: comm_opcua::client::PointMetadata {
@@ -1704,7 +1704,7 @@ mod tests {
             .map(|name| Entry {
                 name: name.into(),
                 depth: 0,
-                node_id: ua::NodeId::string(1, name),
+                node_id: NodeRef::string(1, name),
                 data_type: if name == "Objects" {
                     "Object"
                 } else {
@@ -1811,7 +1811,7 @@ mod tests {
             .map(|i| Entry {
                 name: format!("Point{i}"),
                 depth: 0,
-                node_id: ua::NodeId::string(1, &format!("Point{i}")),
+                node_id: NodeRef::string(1, &format!("Point{i}")),
                 data_type: "Double".into(),
                 writable: true,
                 metadata: Default::default(),
@@ -2505,7 +2505,7 @@ mod tests {
         app.entries = vec![Entry {
             name: "Process.Temperature".into(),
             depth: 0,
-            node_id: ua::NodeId::string(1, "Temperature"),
+            node_id: NodeRef::string(1, "Temperature"),
             data_type: "Double".into(),
             writable: true,
             metadata: Default::default(),

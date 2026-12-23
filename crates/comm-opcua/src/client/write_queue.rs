@@ -266,7 +266,8 @@ pub struct QueuedWrite {
     pub state: WriteQueueState,
     /// 重放安全策略；默认非幂等，只有明确启用才允许自动补发。
     pub replay_policy: ReplayPolicy,
-    pub write: PreparedWrite,
+    /// 当前会话的发送缓存；由本模块在入队、序列化与重放时维护，不对外暴露。
+    write: PreparedWrite,
 }
 
 impl QueuedWrite {
@@ -729,7 +730,10 @@ impl PreparedValueShape {
                 .encoded_content_bytestring()
                 .context("队列中的结构写入值缺少二进制编码内容")?;
             ensure!(
-                schema.encoding_id.as_ref() == Some(type_id),
+                schema
+                    .encoding_id
+                    .as_ref()
+                    .is_some_and(|id| id.as_ua_node_id() == type_id),
                 "目标节点结构类型编码已变化（写入编码 {type_id}，当前 {:?}）",
                 schema.encoding_id
             );

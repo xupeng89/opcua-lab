@@ -323,8 +323,8 @@ mod tests {
     use super::{
         decode_structure_variant, encode_structure_variant, field_text, parse_field_input,
     };
+    use crate::client::NodeRef;
     use crate::client::attributes::{EnumValue, StructFieldKind, StructFieldMeta, StructSchema};
-    use open62541::ua;
     use serde_json::Value;
 
     fn field(name: &str, kind: StructFieldKind) -> StructFieldMeta {
@@ -362,7 +362,7 @@ mod tests {
                 field("Count", StructFieldKind::Int64),
                 enum_field(),
             ],
-            encoding_id: Some(ua::NodeId::string(1, "PidParam__Encoding_DefaultBinary")),
+            encoding_id: Some(NodeRef::string(1, "PidParam__Encoding_DefaultBinary")),
         }
     }
 

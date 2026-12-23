@@ -9,7 +9,6 @@ comm-core.workspace = true
 comm-opcua.workspace = true
 comm-points.workspace = true
 crossterm.workspace = true
-open62541.workspace = true
 ratatui.workspace = true
 tokio.workspace = true
 toml.workspace = true

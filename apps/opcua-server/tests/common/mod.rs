@@ -6,10 +6,10 @@
 
 use anyhow::{Context, Result};
 use comm_opcua::{
-    client::connect_checked,
+    client::{ClientHandle, connect_checked},
     security::{SecurityMode, SecurityPolicy, SecuritySettings},
 };
-use open62541::{AsyncClient, ua};
+use open62541::ua;
 use std::{
     collections::HashSet,
     fs::OpenOptions,
@@ -349,7 +349,7 @@ pub fn spawn_server_with_args(cwd: &Path, args: &[&str]) -> Result<Child> {
     Ok(child)
 }
 
-pub async fn wait_connectable(endpoint: &str) -> Result<AsyncClient> {
+pub async fn wait_connectable(endpoint: &str) -> Result<ClientHandle> {
     wait_connectable_with(endpoint, &SecuritySettings::default()).await
 }
 
@@ -357,7 +357,7 @@ pub async fn wait_connectable(endpoint: &str) -> Result<AsyncClient> {
 pub async fn wait_connectable_with(
     endpoint: &str,
     security: &SecuritySettings,
-) -> Result<AsyncClient> {
+) -> Result<ClientHandle> {
     let deadline = Instant::now() + CONNECT_TIMEOUT;
     let mut attempts = 0u32;
     loop {
@@ -663,7 +663,7 @@ impl Drop for TestServer {
 }
 
 /// 断开客户端连接，超时保护避免异常会话让测试挂起。
-pub async fn disconnect(client: AsyncClient) {
+pub async fn disconnect(client: ClientHandle) {
     let _ = tokio::time::timeout(Duration::from_secs(5), client.disconnect()).await;
 }
 

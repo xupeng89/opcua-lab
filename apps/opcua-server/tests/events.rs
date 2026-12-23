@@ -1583,7 +1583,9 @@ async fn severity_below_threshold_is_filtered() -> Result<()> {
 async fn event_subscription_recovers_after_client_reconnect() -> Result<()> {
     let port = free_port()?;
     let (endpoint, _server) = TestServer::start(port, POINTS)?;
-    let ns = resolve_namespace(&wait_connectable(&endpoint).await?, NAMESPACE_URI).await?;
+    let probe = wait_connectable(&endpoint).await?;
+    let ns = resolve_namespace(&probe, NAMESPACE_URI).await?;
+    disconnect(probe).await;
     let process = ua::NodeId::string(ns, "Process");
     let temperature = ua::NodeId::string(ns, "Temperature");
 

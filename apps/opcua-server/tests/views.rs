@@ -62,7 +62,7 @@ async fn custom_view_is_browsable_from_views_folder() -> Result<()> {
         .find(|node| node.browse_name.ends_with("DataAccess"))
         .context("标准 Views 文件夹下没有 DataAccess View")?;
 
-    assert_eq!(view.node_class, ua::NodeClass::VIEW);
+    assert_eq!(view.node_class, comm_opcua::client::NodeClass::View);
     let mut names: Vec<_> = view
         .children
         .iter()

@@ -1,6 +1,5 @@
 use crate::state::Entry;
-use comm_opcua::client::{BrowseNode, data_type_name};
-use open62541::ua;
+use comm_opcua::client::BrowseNode;
 /// 扁平化节点树；`name` 使用层级路径，与订阅发现标签保持一致。
 pub fn flatten(
     nodes: &[BrowseNode],
@@ -21,14 +20,14 @@ pub fn flatten(
         } else {
             format!("{prefix}.{name}")
         };
-        // Method 没有 DataType，必须按 NodeClass 单独标记，否则会被当成对象。
-        let data_type = if node.node_class == ua::NodeClass::METHOD {
+        // Method 没有 DataType，必须按节点类别单独标记，否则会被当成对象。
+        let data_type = if node.is_method() {
             "Method".into()
         } else {
             node.data_type
                 .as_ref()
                 .map(|v| {
-                    let name = data_type_name(v);
+                    let name = v.data_type_name();
                     // ValueRank = 1 的变量 DataType 仍是 Double/Int32，用后缀区分数组。
                     if node.value_rank == Some(1) {
                         format!("{name}[]")
@@ -53,14 +52,14 @@ pub fn flatten(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use open62541::ua;
+    use comm_opcua::client::{NodeClass, NodeRef};
 
     fn node(name: &str, data_type: Option<u32>, value_rank: Option<i32>) -> BrowseNode {
         BrowseNode {
-            node_id: ua::NodeId::string(2, name),
+            node_id: NodeRef::string(2, name),
             browse_name: format!("2:{name}"),
-            node_class: ua::NodeClass::VARIABLE,
-            data_type: data_type.map(ua::NodeId::ns0),
+            node_class: NodeClass::Variable,
+            data_type: data_type.map(NodeRef::ns0),
             children: Vec::new(),
             access_level: Some(0x03),
             user_access_level: Some(0x03),
@@ -75,9 +74,9 @@ mod tests {
         let mut entries = Vec::new();
         flatten(
             &[BrowseNode {
-                node_id: ua::NodeId::string(2, "ResetCounter"),
+                node_id: NodeRef::string(2, "ResetCounter"),
                 browse_name: "2:ResetCounter".into(),
-                node_class: ua::NodeClass::METHOD,
+                node_class: NodeClass::Method,
                 data_type: None,
                 children: Vec::new(),
                 access_level: None,

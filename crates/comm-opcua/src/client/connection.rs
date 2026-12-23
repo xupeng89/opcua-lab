@@ -4,23 +4,24 @@ use anyhow::{Context, Result};
 use comm_config::DiscoveryConfig;
 use open62541::{AsyncClient, Client, ClientBuilder, DataType as _, ua};
 
+use crate::NAMESPACE_ARRAY_NODE_ID;
 use crate::client::discovery::{EndpointInfo, resolve_endpoint};
+use crate::client::handle::ClientHandle;
 use crate::security::SecuritySettings;
-use crate::{NAMESPACE_ARRAY_NODE_ID, SERVER_STATUS_STATE_NODE_ID};
 
 /// 连接及可用性检查：创建 Client 后读取标准 ServerState 节点。
 pub async fn connect_checked(
     endpoint: &str,
     timeout: std::time::Duration,
     security: &SecuritySettings,
-) -> Result<AsyncClient> {
+) -> Result<ClientHandle> {
     let client = if security.is_secure() || has_credentials(security) {
         connect_sync(endpoint, security)?.into_async()
     } else {
         AsyncClient::new(endpoint)?
     };
-    let node = ua::NodeId::numeric(0, SERVER_STATUS_STATE_NODE_ID);
-    tokio::time::timeout(timeout, client.read_value(&node)).await??;
+    let client = ClientHandle::new(client);
+    tokio::time::timeout(timeout, client.probe_server_state()).await??;
     Ok(client)
 }
 
@@ -33,7 +34,7 @@ pub async fn connect_with_discovery(
     timeout: std::time::Duration,
     security: &SecuritySettings,
     discovery: Option<&DiscoveryConfig>,
-) -> Result<(AsyncClient, Option<EndpointInfo>)> {
+) -> Result<(ClientHandle, Option<EndpointInfo>)> {
     let Some(discovery) = discovery.filter(|config| config.enabled) else {
         return Ok((connect_checked(endpoint, timeout, security).await?, None));
     };

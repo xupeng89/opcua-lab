@@ -4,6 +4,7 @@ use anyhow::{Context, Result};
 use open62541::{AsyncClient, ua};
 use open62541_sys::UA_NS0ID_HASPROPERTY;
 
+use crate::client::node_ref::NodeRef;
 use crate::common::conversion::variant_to_string;
 
 /// 结构部字段的标量类型（与服务器支持范围一致；枚举字段按 Int32 存储，写入接受变体标签或整数）。
@@ -42,7 +43,7 @@ impl StructFieldMeta {
 pub struct StructSchema {
     pub fields: Vec<StructFieldMeta>,
     /// 默认二进制编码节点（`HasEncoding`）；写入时作为 ExtensionObject 的 typeId。
-    pub encoding_id: Option<ua::NodeId>,
+    pub encoding_id: Option<NodeRef>,
 }
 
 /// 一个枚举取值（数值 + 展示标签），来自自定义枚举 DataType 的 `EnumValues`/`EnumStrings`。
@@ -239,7 +240,7 @@ pub async fn read_struct_schema(
     let (references, _) = client.browse(&browse).await?;
     let encoding_id = references
         .first()
-        .map(|reference| reference.node_id().node_id().clone());
+        .map(|reference| NodeRef::from(reference.node_id().node_id().clone()));
 
     Ok(Some(StructSchema {
         fields,

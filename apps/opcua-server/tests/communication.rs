@@ -11,8 +11,8 @@ mod common;
 use anyhow::{Context, Result};
 use comm_opcua::{
     client::{
-        browse_objects, browse_tree, connect_checked, read_typed_value, read_values,
-        resolve_namespace, write_typed_value, write_values,
+        NodeClass, NodeRef, browse_objects, browse_tree, connect_checked, read_typed_value,
+        read_values, resolve_namespace, write_typed_value, write_values,
     },
     security::SecuritySettings,
 };
@@ -110,15 +110,15 @@ async fn browse_finds_process_variables_with_expected_attributes() -> Result<()>
         .iter()
         .find(|node| node.browse_name == format!("{ns}:Process"))
         .context("Objects 下未找到 Process 对象")?;
-    assert_eq!(process.node_class, ua::NodeClass::OBJECT);
+    assert_eq!(process.node_class, NodeClass::Object);
     assert_eq!(process.children.len(), 4, "Process 下应有四个变量");
 
     let mut names = HashSet::new();
     for variable in &process.children {
-        assert_eq!(variable.node_class, ua::NodeClass::VARIABLE);
+        assert_eq!(variable.node_class, NodeClass::Variable);
         assert_eq!(
             variable.data_type,
-            Some(ua::NodeId::ns0(NS0_DOUBLE)),
+            Some(NodeRef::ns0(NS0_DOUBLE)),
             "{} 应为 Double 类型",
             variable.browse_name
         );

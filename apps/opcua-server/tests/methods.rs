@@ -7,12 +7,15 @@ mod common;
 
 use anyhow::{Context, Result, bail};
 use comm_opcua::{
-    client::{MethodCallError, MethodCallFailure, browse_tree, call_method, read_method_arguments},
+    client::{
+        ClientHandle, MethodCallError, MethodCallFailure, NodeClass, browse_tree, call_method,
+        read_method_arguments,
+    },
     client::{connect_checked, resolve_namespace},
     security::SecuritySettings,
 };
 use common::{TempConfig, free_port, prepare_secure_config};
-use open62541::{AsyncClient, ua};
+use open62541::ua;
 use std::{
     io::{BufRead, BufReader},
     process::{Child, Command, Stdio},
@@ -121,7 +124,7 @@ fn spawn_capture(cwd: &std::path::Path) -> Result<(Child, mpsc::UnboundedReceive
     Ok((child, rx))
 }
 
-async fn wait_connectable(endpoint: &str, security: &SecuritySettings) -> Result<AsyncClient> {
+async fn wait_connectable(endpoint: &str, security: &SecuritySettings) -> Result<ClientHandle> {
     let deadline = Instant::now() + WAIT_TIMEOUT;
     loop {
         match connect_checked(endpoint, Duration::from_secs(2), security).await {
@@ -186,7 +189,7 @@ async fn methods_call_write_point_and_return_output() -> Result<()> {
         process
             .children
             .iter()
-            .any(|node| node.node_class == ua::NodeClass::METHOD
+            .any(|node| node.node_class == NodeClass::Method
                 && node.browse_name.ends_with("ResetCounter")),
         "Process 下应发现 ResetCounter 方法节点"
     );
@@ -688,10 +691,9 @@ async fn methods_write_enum_target_by_value_or_label() -> Result<()> {
     )
     .await
     .expect_err("未知枚举标签应被拒绝");
-    assert_eq!(
-        rejected.status_code(),
-        Some(ua::StatusCode::BADINVALIDARGUMENT)
-    );
+    let expected_status =
+        u32::from_ne_bytes(ua::StatusCode::BADINVALIDARGUMENT.raw_code().to_ne_bytes());
+    assert_eq!(rejected.status_code(), Some(expected_status));
     let value = client.read_value(&mode).await?;
     assert_eq!(
         value

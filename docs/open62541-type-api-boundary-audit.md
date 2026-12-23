@@ -4,6 +4,8 @@
 > 代码基线：分支 `main`，HEAD `094c200098d5e1398ff9e5de142f83ad87896813`，工作区干净（`feat/reliability-hardening` 指向同一提交）  
 > 审计性质：只读架构审计；本次不修改任何 Rust 源码、Cargo 依赖或测试  
 > 验证基线：`cargo fmt --all -- --check` 通过；`cargo check --workspace --all-targets` 通过；`cargo test --workspace` 为 **832 passed / 0 failed / 8 ignored**
+>
+> 后续状态（2026-12-23）：T5.4 改造 A 已提交（`1671f14`），改造 B 已提交；上述问题清单保留为 T5.3 审计快照，实际收敛结果与验证数字见第 8 节“改造 A/B 实施记录”。
 
 ## 0. 结论摘要
 
@@ -274,7 +276,16 @@ apps/* ──> comm-opcua / comm-config / comm-points（opcua-server 测试另�
 7. **不改动**：`client/history.rs`、server 内部模块、security/LDS FFI、配置模型、`comm-opcua` 内部原本使用 `ua::*` 的实现。
 
 - 验收建议：`comm-tui` 正常依赖中不再出现 `open62541`（`cargo tree -p comm-tui --depth 1 --edges normal` 不含 `open62541`）；`grep -rn "open62541\|ua::" crates/comm-tui/src` 仅出现在测试或为零；`cargo fmt/check/clippy/test --workspace` 通过且仍为 832 passed / 0 failed / 8 ignored；`opcua-client-tui` / `opcua-server-tui` 手工冒烟连接、读、写、订阅、方法调用、心跳断开行为不变。
-- 与后续任务的关系：A 可独立执行且不阻塞 T6；B 建议在任何“第二前端接入 / async-opcua 切换立项”之前安排，不必现在立刻做。
+- **实施记录（2026-12-23，T5.4-B，基于 `1671f14`，已提交）**：
+  1. `comm-opcua/src/client/handle.rs` 新增 `ClientHandle`（私有持有 `AsyncClient`，提供 `probe_server_state()` / `disconnect()`，实现 `Debug` 与过渡期 `Deref<Target = AsyncClient>`）；`connect_checked` / `connect_with_discovery` 返回 `ClientHandle`（`connect_with_discovery` 为 `(ClientHandle, Option<EndpointInfo>)`）。低层客户端函数签名**未整体改动**，仍接受 `&AsyncClient`，TUI 通过 `Deref` 调用；这样避免一次性改动 21 个集成测试与扩大公共 API 面，后续按需迁移。
+  2. `comm-opcua/src/client/node_ref.rs` 新增 `NodeRef`（包装 `ua::NodeId`，实现 `Clone`/`Eq`/`Hash`/`Display`/`Debug`/`FromStr`/`From`，提供 `numeric`/`ns0`/`string`/`namespace_index`/`as_string_id`/`to_ua_node_id`/`as_ua_node_id`/`data_type_name` 及过渡期 `Deref`）；TUI 的 `Entry.node_id`、`BrowseRoot::Node`、`PendingCall`/`PendingWrite`、`App.point_names`/`batch_points`、`Command` 全部改为 `NodeRef`，`parse_browse_root` 与 `point_id_from_node` 收口到 `NodeRef` 的 `FromStr` / `as_string_id`。
+  3. `BrowseNode` 的 `node_id` 改为 `NodeRef`、`node_class` 改为协议无关 `NodeClass` 枚举（`Object`/`Variable`/`Method`/...，并提供 `is_method()`/`is_variable()`）、`data_type` 改为 `Option<NodeRef>`；`browse_tree` / `browse_tree_scoped` 的根参数接受 `impl Into<NodeRef>`；`tree.rs` 不再引用 `ua::NodeClass`/`data_type_name`。`StructSchema.encoding_id` 同步改为 `Option<NodeRef>`，使 TUI 测试也无需构造 UA 类型。
+  4. `MethodArgument.data_type` 改为 `NodeRef`；`MethodCallError::Rejected` 改为 `status_code: u32` + `status_name: String` + `failure: MethodCallFailure`，`Protocol` 改为 `{ message: String }`，`status_code()` 返回 `Option<u32>`；新增 `MethodValues`（`parse_method_arguments` 返回、`PendingCall.values` 持有）与 `MethodOutputs`（`call_method` 返回）包装 `Vec<ua::Variant>`，提供 `len`/`is_empty`/`text` 并实现过渡期 `Deref<[ua::Variant]>`，保持既有测试索引访问兼容；TUI 日志改用 `text()` 与归一化后的 `status_name`/`status_code`。
+  5. `QueuedWrite.write` 改为私有字段，同模块内部重放/序列化逻辑不变；`WriteTarget`、JSON 字段与外部 API 保持兼容。
+  6. `comm-tui/Cargo.toml` 删除 `open62541.workspace = true`（未保留 dev-dependency），TUI 源码与测试中的 `open62541`/`ua::` 引用全部清零；`unavailable_updates` 与 `points_for_subscription` 改为泛型以兼容 `NodeRef`。
+  7. 未改动：`client/history.rs`、server 内部模块、security/LDS FFI、配置模型、`comm-opcua` 内部 `ua::*` 实现。
+- **验证结果（T5.4-B）**：`cargo fmt --all -- --check`、`cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace` **854 passed / 0 failed / 11 ignored**（`/tmp/opcua_t54b_workspace_test.log`，较 A 增加 2 个 `NodeRef` 测试）；`cargo tree -p comm-tui --depth 1 --edges normal` 不含 `open62541`；`grep -rn -E "open62541|\bua::" crates/comm-tui/src crates/comm-tui/Cargo.toml` 无输出。**未做真实终端交互式手工冒烟**（无 TTY 环境）；连接、读写、订阅、方法调用、事件、重连等由全量集成测试覆盖。剩余公共 API 泄漏（`browse_objects` 返回 `ua::NodeId`、`read_*`/`write_*`/`call_method` 等仍直接接受 UA 类型、`resolve_namespace` 等仍接受 `&AsyncClient`）保留为协议适配层过渡接口，等后续第二前端或 async-opcua 立项时再统一迁移，不在本任务内扩大改动。
+- 与后续任务的关系：A 可独立执行且不阻塞 T6；B 已完成改造并移除 TUI 直接依赖，后续可在需要“第二前端接入 / async-opcua 切换立项”时再评估低层客户端签名收敛。
 
 ## 9. 对未来 async-opcua 替换的影响分析
 
@@ -286,14 +297,14 @@ apps/* ──> comm-opcua / comm-config / comm-points（opcua-server 测试另�
 | `comm-opcua::client` 低层模块（connection、browse、attributes、read、write、call、events、subscription、diagnostics、structure、write_queue、history） | **高（重写）** | 全部围绕 `AsyncClient` / `Client` / `ua::*` 实现；`history` 还直接调用 `open62541-sys`；切换时是主要工作量 |
 | `comm-opcua::server` 内部（address_space、hot_update、node_registry、methods、events、history、values、diagnostics、builder、lifecycle、browse_acl、service_hook） | **高（重写）** | 依赖 open62541 回调/服务钩子/DataSource/AddressSpace API；`browse_acl` 依赖 `open62541-sys` 内部布局与服务表 |
 | `comm-opcua::{authorization, data_source, security, rejected, lds, mdns, node_mapping, common::conversion}` | **中～高（部分重写）** | `Authorization` 实现 AccessControl 回调、`PointDataSource` 实现 DataSource trait、`security` 映射证书/信任列表、`lds`/`rejected` 直接 FFI；`mdns`、`node_mapping` 与 `conversion` 的判定逻辑基本可保留，只替换边界类型 |
-| `comm-tui`（`runtime`、`state`、`input`、`tree`、`point_page`） | **中（若未做改造 B）** | 直接使用 `AsyncClient`/`ua::*`，协议栈切换会连带修改 UI 状态模型、命令枚举与心跳；改造 B 后可降为“无直接依赖” |
+| `comm-tui`（`runtime`、`state`、`input`、`tree`、`point_page`） | **无直接依赖（改造 B 已完成）** | 源码仅使用 `comm-opcua` 的 `ClientHandle`/`NodeRef`/`NodeClass`/`MethodValues` 等自有类型，`Cargo.toml` 已无 `open62541`；协议栈切换时 UI 状态模型与命令枚举不需同步改写。低层 `comm-opcua::client` 函数仍可能透传 UA 类型，但调用点通过 `Deref` 过渡，后续收敛低层签名不会反向影响 TUI 业务状态。 |
 | `crates/open62541`（vendored 0.12.1 补丁） | **高（丢弃/等价实现）** | `application_uri`、`SetMonitoringMode`、事件回调等本地补丁需在 async-opcua 中找等价 API 或重写；这是切换的隐性成本 |
 | 集成测试（`apps/opcua-server/tests` 21 个文件） | **中～高** | 直接使用 `open62541`/`-sys` 构造原始客户端、断言状态码/服务编码/内部布局；`hot_reload.rs`、`auth.rs`、`lds.rs`、`events.rs` 依赖最深，需要测试适配层或重写 |
 | 已有协议无关资产（`managed::run_managed_connection`、`ConnectionEvent`、`SubscriptionSession` 封装、诊断归一化、`WriteTarget` JSON 身份） | 低 | 这些设计可作为迁移时的稳定业务边界保留 |
 
-**需要隔离的关键类型**（跨 crate 边界前应收敛）：`AsyncClient`、`open62541::Client`、`ua::NodeId`、`ua::Variant`、`ua::DataValue`、`ua::StatusCode`、`ua::NodeClass`、`ua::EventFilter`、`ua::DateTime`、`open62541::Error`、`open62541::{Certificate, PrivateKey}`、`ua::TrustListDataType`、`ua::CertificateVerification`、`CustomDataType`。
+**需要隔离的关键类型**（跨 crate 边界前应收敛）：`AsyncClient`、`open62541::Client`、`ua::NodeId`、`ua::Variant`、`ua::DataValue`、`ua::StatusCode`、`ua::NodeClass`、`ua::EventFilter`、`ua::DateTime`、`open62541::Error`、`open62541::{Certificate, PrivateKey}`、`ua::TrustListDataType`、`ua::CertificateVerification`、`CustomDataType`。T5.4-B 后 `comm-tui` 已不再直接接触这些类型；其余低层客户端函数仍作为协议适配层过渡接口保留，迁移时按调用方逐步改为 `ClientHandle` / `NodeRef`。
 
-**切换主要工作量**集中在 `comm-opcua` 协议适配层本身（server 内部实现、ACL/历史/LDS 的 FFI、客户端低层接口）与测试适配；上层业务核心、配置、数据源、Server 公共入口、Client DTO/托管连接设计已具备协议无关性，不需要重写。改造 B 能把 `comm-tui` 从“会被迫同步修改”降为“无影响”，因此建议在确认要推进 async-opcua 评估前完成 B，而不是现在提前构建双协议栈。
+**切换主要工作量**集中在 `comm-opcua` 协议适配层本身（server 内部实现、ACL/历史/LDS 的 FFI、客户端低层接口）与测试适配；上层业务核心、配置、数据源、Server 公共入口、Client DTO/托管连接设计已具备协议无关性，不需要重写。T5.4-B 已把 `comm-tui` 的直接依赖移除，后续立项 async-opcua 评估时可避免 UI 层同步改写，而不是现在提前构建双协议栈。
 
 ## 10. 验证记录与未覆盖范围
 
@@ -303,6 +314,7 @@ apps/* ──> comm-opcua / comm-config / comm-points（opcua-server 测试另�
   - `cargo fmt --all -- --check` → 通过；
   - `cargo check --workspace --all-targets` → 通过；
   - `cargo test --workspace` → **832 passed / 0 failed / 8 ignored**（48 个测试二进制/文档测试汇总，日志 `/tmp/opcua_t53_workspace.log`）。
+- **T5.4 实施后验证**（2026-12-23，T5.4-B 已提交）：`cargo fmt --all -- --check`、`cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace` → **854 passed / 0 failed / 11 ignored**（日志 `/tmp/opcua_t54b_workspace_test.log`）；`cargo tree -p comm-tui --depth 1 --edges normal` 不含 `open62541`。
 - **未覆盖 / 外部待确认**（沿用 TODO 的 `[?]`，不因本次审计改变状态）：
   - UaExpert 对 Browse/BrowseNext 权限行为的手工验证；
   - 真实 DTSP 环境的数据契约、集成验收与类型样本；

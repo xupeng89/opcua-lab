@@ -21,7 +21,10 @@ use anyhow::{Context, Result, bail, ensure};
 use comm_core::PointQuality;
 use comm_opcua::{
     SESSION_COUNT_NODE_ID,
-    client::{SubscriptionOptions, browse_objects, read_values, resolve_namespace, write_values},
+    client::{
+        ClientHandle as ConnectionHandle, SubscriptionOptions, browse_objects, read_values,
+        resolve_namespace, write_values,
+    },
     managed::{ConnectionEvent, ManagedConnection, run_managed_connection},
     reliability::ReliabilitySettings,
     security::{SecurityMode, SecurityPolicy, SecuritySettings},
@@ -382,7 +385,7 @@ where
 struct Admin {
     endpoint: String,
     security: SecuritySettings,
-    client: Option<AsyncClient>,
+    client: Option<ConnectionHandle>,
     ns: u16,
     ping_node: ua::NodeId,
     ping_seq: u64,
@@ -407,7 +410,7 @@ impl Admin {
         })
     }
 
-    fn client(&self) -> &AsyncClient {
+    fn client(&self) -> &ConnectionHandle {
         self.client.as_ref().expect("管理连接已关闭")
     }
 

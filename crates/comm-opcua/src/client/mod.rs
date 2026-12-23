@@ -20,8 +20,10 @@ pub mod connection;
 pub mod diagnostics;
 pub mod discovery;
 pub mod events;
+mod handle;
 pub mod history;
 pub mod namespace;
+mod node_ref;
 pub mod read;
 pub mod run;
 pub mod scan;
@@ -42,12 +44,13 @@ pub use attributes::{
     read_struct_schema, read_user_access_level, read_value_rank,
 };
 pub use browse::{
-    BrowseNode, MAX_BROWSE_DEPTH, browse_objects, browse_objects_scoped, browse_tree,
+    BrowseNode, MAX_BROWSE_DEPTH, NodeClass, browse_objects, browse_objects_scoped, browse_tree,
     browse_tree_scoped,
 };
 pub use call::{
-    DEFAULT_CALL_TIMEOUT, MethodArgument, MethodCallError, MethodCallFailure, call_method,
-    call_method_with_default_timeout, parse_method_arguments, read_method_arguments,
+    DEFAULT_CALL_TIMEOUT, MethodArgument, MethodCallError, MethodCallFailure, MethodOutputs,
+    MethodValues, call_method, call_method_with_default_timeout, parse_method_arguments,
+    read_method_arguments,
 };
 pub use connection::{
     connect_checked, connect_sync, connect_with_discovery, resolve_namespace, resolve_namespaces,
@@ -66,6 +69,7 @@ pub use events::{
     EventNotification, EventOptions, EventSession, discover_event_sources,
     event_filter_with_min_severity,
 };
+pub use handle::ClientHandle;
 pub use history::{
     AggregateOptions, HistoryUpdateMode, ModifiedHistoryEntry, ModifiedHistoryUpdateType,
     delete_event_history, delete_raw_modified_history, event_history_filter,
@@ -76,6 +80,7 @@ pub use history::{
     read_processed_history_with_options, read_raw_history, update_history_data,
 };
 pub use namespace::{NamespaceBinding, NamespaceScope, strip_namespace_prefix};
+pub use node_ref::NodeRef;
 pub use read::{
     BatchReadItem, read_typed_value, read_typed_value_with_schema, read_values,
     read_values_with_schemas,

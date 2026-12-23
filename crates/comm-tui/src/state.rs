@@ -3,10 +3,9 @@ use crate::process::ProcessSampler;
 use crate::subscription_view::SubscriptionPanelState;
 use comm_core::{DataFreshness, FreshnessPolicy, PointQuality};
 use comm_opcua::client::{
-    EventNotification, MethodArgument, ServerMetrics, SubscriptionDiagnosticsSnapshot,
-    SubscriptionStatsSnapshot, WriteQueue,
+    EventNotification, MethodArgument, MethodValues, NodeRef, ServerMetrics,
+    SubscriptionDiagnosticsSnapshot, SubscriptionStatsSnapshot, WriteQueue,
 };
-use open62541::ua;
 use std::{
     collections::{BTreeSet, HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex},
@@ -47,7 +46,7 @@ pub struct LdsServicesSnapshot {
 pub struct Entry {
     pub name: String,
     pub depth: usize,
-    pub node_id: ua::NodeId,
+    pub node_id: NodeRef,
     pub data_type: String,
     pub writable: bool,
     /// 由 Browse 读到的点位元数据；缺省表示服务端没有暴露。
@@ -62,7 +61,7 @@ pub enum BrowseRoot {
     /// 本连接命名空间里的字符串 NodeId（如 View 节点 `ProcessView`），连接后按 ns 索引解析。
     Local(String),
     /// 已经解析好的 NodeId（选中节点设为根时使用）。
-    Node { node_id: ua::NodeId, label: String },
+    Node { node_id: NodeRef, label: String },
 }
 
 impl BrowseRoot {
@@ -98,10 +97,10 @@ impl BrowseRoot {
 
     /// 解析成当前连接可用的 NodeId；`Local` 需要连接后才知道 ns 索引。
     #[must_use]
-    pub fn node_id(&self, ns: u16) -> ua::NodeId {
+    pub fn node_id(&self, ns: u16) -> NodeRef {
         match self {
-            Self::Standard(id) => ua::NodeId::numeric(0, *id),
-            Self::Local(name) => ua::NodeId::string(ns, name),
+            Self::Standard(id) => NodeRef::numeric(0, *id),
+            Self::Local(name) => NodeRef::string(ns, name),
             Self::Node { node_id, .. } => node_id.clone(),
         }
     }
@@ -138,7 +137,7 @@ pub fn parse_browse_root(text: &str) -> Result<BrowseRoot, String> {
     }
     if let Some(raw) = text.strip_prefix("n=") {
         let node_id = raw
-            .parse::<ua::NodeId>()
+            .parse::<NodeRef>()
             .map_err(|error| format!("无法解析 NodeId: {raw} ({error})"))?;
         return Ok(BrowseRoot::Node {
             node_id,
@@ -190,11 +189,11 @@ pub enum InputMode {
 #[derive(Clone)]
 pub struct PendingCall {
     pub name: String,
-    pub object_id: ua::NodeId,
-    pub method_id: ua::NodeId,
+    pub object_id: NodeRef,
+    pub method_id: NodeRef,
     /// 服务端 `InputArguments` 签名，用于提示和参数解析。
     pub arguments: Vec<MethodArgument>,
-    pub values: Vec<ua::Variant>,
+    pub values: MethodValues,
 }
 
 /// 一次成功应用的订阅范围快照：应用失败时按它回滚，保证界面与订阅一致。
@@ -247,7 +246,7 @@ pub enum DeviceSource {
 #[derive(Clone)]
 pub struct PendingWrite {
     pub name: String,
-    pub node_id: ua::NodeId,
+    pub node_id: NodeRef,
     pub value: String,
     /// `Some(字段名)` 表示结构点位按字段写（客户端读-改-写）；`None` 表示整值写。
     pub field: Option<String>,
@@ -380,7 +379,7 @@ pub struct App {
     /// 浏览根历史，栈顶是上一个根。
     pub browse_root_history: Vec<BrowseRoot>,
     /// 点位 NodeId → 订阅路径名；换根后树内名字变短，用它把实时值对上号。
-    pub point_names: HashMap<ua::NodeId, String>,
+    pub point_names: HashMap<NodeRef, String>,
     /// 节点树是否按分组显示（应用分组后自动开启）。
     pub group_view: bool,
     /// 当前过滤条件下可见 entry 的下标；`selected` 指向这个数组。
@@ -446,7 +445,7 @@ pub struct App {
     pub struct_write_fields: Vec<String>,
     pub batch_panel: bool,
     /// 面板打开时当前视图可读点位的快照。
-    pub batch_points: Vec<(String, ua::NodeId)>,
+    pub batch_points: Vec<(String, NodeRef)>,
     /// 已勾选的点位下标（指向 `batch_points`）。
     pub batch_selected: HashSet<usize>,
     /// 面板当前行。
@@ -781,7 +780,7 @@ impl App {
                 entries.push(Entry {
                     name: format!("[{}]", group.name),
                     depth: 0,
-                    node_id: ua::NodeId::string(1, &format!("__group__{}", group.name)),
+                    node_id: NodeRef::string(1, &format!("__group__{}", group.name)),
                     data_type: "Group".into(),
                     writable: false,
                     metadata: Default::default(),
@@ -993,7 +992,7 @@ impl App {
     }
 
     /// 面板勾选结果；按候选顺序返回，避免 HashSet 顺序漂移。
-    pub fn batch_picks(&self) -> Vec<(String, ua::NodeId)> {
+    pub fn batch_picks(&self) -> Vec<(String, NodeRef)> {
         self.batch_points
             .iter()
             .enumerate()
@@ -1002,8 +1001,8 @@ impl App {
             .collect()
     }
 
-    pub fn readable_visible(&self) -> Vec<(String, ua::NodeId)> {
-        let mut points: Vec<(String, ua::NodeId)> = Vec::new();
+    pub fn readable_visible(&self) -> Vec<(String, NodeRef)> {
+        let mut points: Vec<(String, NodeRef)> = Vec::new();
         for &index in &self.visible {
             let entry = &self.entries[index];
             if matches!(entry.data_type.as_str(), "Object" | "Group" | "Method") {
@@ -1117,7 +1116,7 @@ mod tests {
             .map(|name| Entry {
                 name: (*name).into(),
                 depth: 0,
-                node_id: ua::NodeId::string(1, name),
+                node_id: NodeRef::string(1, name),
                 data_type: "Double".into(),
                 writable: true,
                 metadata: Default::default(),
@@ -1133,7 +1132,7 @@ mod tests {
         Entry {
             name: name.into(),
             depth,
-            node_id: ua::NodeId::string(1, name),
+            node_id: NodeRef::string(1, name),
             data_type: data_type.into(),
             writable: true,
             metadata: Default::default(),
@@ -1532,11 +1531,8 @@ mod tests {
     #[test]
     fn browse_root_resolves_local_ids_against_namespace() {
         let root = BrowseRoot::Local("ProcessView".into());
-        assert_eq!(root.node_id(2), ua::NodeId::string(2, "ProcessView"));
-        assert_eq!(
-            BrowseRoot::Standard(87).node_id(2),
-            ua::NodeId::numeric(0, 87)
-        );
+        assert_eq!(root.node_id(2), NodeRef::string(2, "ProcessView"));
+        assert_eq!(BrowseRoot::Standard(87).node_id(2), NodeRef::numeric(0, 87));
         assert_eq!(BrowseRoot::Standard(85).label(), "Objects");
         assert_eq!(BrowseRoot::Standard(1234).label(), "i=1234");
     }
@@ -1549,7 +1545,7 @@ mod tests {
         app.selected = 0;
 
         let root = BrowseRoot::Node {
-            node_id: ua::NodeId::string(2, "ProcessView"),
+            node_id: NodeRef::string(2, "ProcessView"),
             label: "ProcessView".into(),
         };
         app.push_browse_root(root.clone(), Vec::new());
@@ -1680,7 +1676,7 @@ mod tests {
         app.entries.push(Entry {
             name: "Motor".into(),
             depth: 0,
-            node_id: ua::NodeId::string(1, "Motor"),
+            node_id: NodeRef::string(1, "Motor"),
             data_type: "Object".into(),
             writable: false,
             metadata: Default::default(),

@@ -6,7 +6,7 @@
 //! open62541 客户端，不使用 Mock，也不新增任何对外 API。
 
 use crate::client::{
-    EnumValue, NamespaceScope, PointMetadata, browse_objects, browse_objects_scoped,
+    ClientHandle, EnumValue, NamespaceScope, PointMetadata, browse_objects, browse_objects_scoped,
     connect_checked, prepare_struct_field_write, read_data_type, read_point_metadata,
     read_struct_field, read_typed_value, resolve_namespace, resolve_namespaces, write_prepared,
     write_typed_value, write_values,
@@ -249,7 +249,7 @@ impl Drop for InProcessServer {
     }
 }
 
-async fn wait_connectable(endpoint: &str) -> AsyncClient {
+async fn wait_connectable(endpoint: &str) -> ClientHandle {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         match connect_checked(
@@ -2550,7 +2550,10 @@ async fn structure_point_round_trips_via_json_and_extension_object() {
     assert_eq!(mode_switch.enum_label(1), Some("Run"));
     assert_eq!(
         schema.encoding_id,
-        Some(ua::NodeId::string(ns, "PidParam__Encoding_DefaultBinary"))
+        Some(crate::client::NodeRef::string(
+            ns,
+            "PidParam__Encoding_DefaultBinary"
+        ))
     );
 
     // 原始 Variant 经 metadata 格式化为 JSON。

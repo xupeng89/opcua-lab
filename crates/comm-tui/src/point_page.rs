@@ -12,7 +12,7 @@
 
 use crate::state::{App, Entry};
 use crate::view::visible_window;
-use comm_opcua::client::{PointMetadata, StructFieldKind, StructFieldMeta};
+use comm_opcua::client::{NodeRef, PointMetadata, StructFieldKind, StructFieldMeta};
 use comm_points::{
     DEFAULT_SIMULATION_INTERVAL_MS, DEFAULT_SIMULATION_MAX, DEFAULT_SIMULATION_MIN,
     DEFAULT_SIMULATION_STEP, EngineeringRange, LimitsConfig, PointAccess, PointConfig,
@@ -132,9 +132,9 @@ fn editable(
 }
 
 /// 从选中节点的字符串 NodeId 取出配置 ID（与 `points.toml` 的 `id` 对齐）。
-pub fn point_id_from_node(node_id: &open62541::ua::NodeId) -> Option<String> {
-    let (_, value) = node_id.as_string()?;
-    let text = value.as_str()?.trim();
+pub fn point_id_from_node(node_id: &NodeRef) -> Option<String> {
+    let raw = node_id.as_string_id()?;
+    let text = raw.trim();
     (!text.is_empty()).then(|| text.to_owned())
 }
 
@@ -1383,7 +1383,7 @@ access = "read_write"
         Entry {
             name: name.into(),
             depth: 1,
-            node_id: open62541::ua::NodeId::string(1, name),
+            node_id: NodeRef::string(1, name),
             data_type: "Double".into(),
             writable: true,
             metadata: comm_opcua::client::PointMetadata {
@@ -1477,7 +1477,7 @@ access = "read_write"
         app.entries = vec![Entry {
             name: "Tank".into(),
             depth: 1,
-            node_id: open62541::ua::NodeId::string(1, "Tank"),
+            node_id: NodeRef::string(1, "Tank"),
             data_type: "Object".into(),
             writable: false,
             metadata: Default::default(),

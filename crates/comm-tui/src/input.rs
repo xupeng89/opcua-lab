@@ -4,9 +4,8 @@ use crate::state::{
     ServerPage,
 };
 use crate::subscription_view::{self, PanelKeyOutcome};
-use comm_opcua::client::{SubscriptionCommand, parse_method_arguments};
+use comm_opcua::client::{MethodValues, NodeRef, SubscriptionCommand, parse_method_arguments};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
-use open62541::ua;
 use std::time::Duration;
 use tokio::sync::mpsc;
 pub fn spawn_keyboard(tx: mpsc::UnboundedSender<event::KeyEvent>) {
@@ -76,14 +75,14 @@ pub fn normalize_endpoint(input: &str) -> Option<String> {
 }
 
 pub enum Command {
-    Read(String, ua::NodeId),
+    Read(String, NodeRef),
     /// 一次请求读取当前视图里的全部点位（`R`）。
-    ReadVisible(Vec<(String, ua::NodeId)>),
+    ReadVisible(Vec<(String, NodeRef)>),
     /// 循环发布间隔（`p`）：按预设档位重建订阅。
     CyclePublishInterval,
-    Write(String, ua::NodeId, String),
+    Write(String, NodeRef, String),
     /// 结构点位按字段写：点位名、NodeId、字段名、值（客户端读-改-写）。
-    WriteStructField(String, ua::NodeId, String, String),
+    WriteStructField(String, NodeRef, String, String),
     /// 局域网探测发现：把扫描放到后台执行，结果并回 `App::devices`。
     Scan,
     /// 标准 mDNS 浏览：抓 `_opcua-tcp._tcp.local.` 服务列表。
@@ -101,22 +100,22 @@ pub enum Command {
     /// 读取方法签名；运行时决定直接确认还是先输入参数。
     PrepareCall {
         name: String,
-        object_id: ua::NodeId,
-        method_id: ua::NodeId,
+        object_id: NodeRef,
+        method_id: NodeRef,
     },
     /// 订阅管理命令（T7.2）：运行时按会话世代校验后执行。
     Subscription(SubscriptionCommand),
     /// 参数已确认，执行 Call 服务。
     Call {
         name: String,
-        object_id: ua::NodeId,
-        method_id: ua::NodeId,
-        arguments: Vec<ua::Variant>,
+        object_id: NodeRef,
+        method_id: NodeRef,
+        arguments: MethodValues,
     },
 }
 
 /// 方法节点路径 `Parent.Method` 的父对象 NodeId；父对象丢了就要求重新 Browse。
-fn parent_object_id(app: &App, name: &str) -> Option<ua::NodeId> {
+fn parent_object_id(app: &App, name: &str) -> Option<NodeRef> {
     let (parent, _) = name.rsplit_once('.')?;
     app.entries
         .iter()
@@ -953,7 +952,7 @@ mod tests {
             .map(|(name, writable)| Entry {
                 name: (*name).into(),
                 depth: 0,
-                node_id: ua::NodeId::string(1, name),
+                node_id: NodeRef::string(1, name),
                 data_type: "Double".into(),
                 writable: *writable,
                 metadata: Default::default(),
@@ -1288,7 +1287,7 @@ mod tests {
                     enum_values: Vec::new(),
                 },
             ],
-            encoding_id: Some(ua::NodeId::string(1, "PidParam__Encoding_DefaultBinary")),
+            encoding_id: Some(NodeRef::string(1, "PidParam__Encoding_DefaultBinary")),
         }
     }
 
@@ -1429,7 +1428,7 @@ mod tests {
             Entry {
                 name: "Process".into(),
                 depth: 0,
-                node_id: ua::NodeId::string(1, "Process"),
+                node_id: NodeRef::string(1, "Process"),
                 data_type: "Object".into(),
                 writable: false,
                 metadata: Default::default(),
@@ -1437,7 +1436,7 @@ mod tests {
             Entry {
                 name: "Process.SetCounter".into(),
                 depth: 1,
-                node_id: ua::NodeId::string(1, "SetCounter"),
+                node_id: NodeRef::string(1, "SetCounter"),
                 data_type: "Method".into(),
                 writable: false,
                 metadata: Default::default(),
@@ -1452,21 +1451,21 @@ mod tests {
             command,
             Some(Command::PrepareCall { name, ref object_id, ref method_id })
                 if name == "Process.SetCounter"
-                    && *object_id == ua::NodeId::string(1, "Process")
-                    && *method_id == ua::NodeId::string(1, "SetCounter")
+                    && *object_id == NodeRef::string(1, "Process")
+                    && *method_id == NodeRef::string(1, "SetCounter")
         ));
 
         // 模拟 Runtime 读完 InputArguments 后进入参数输入阶段。
         app.pending_call = Some(PendingCall {
             name: "Process.SetCounter".into(),
-            object_id: ua::NodeId::string(1, "Process"),
-            method_id: ua::NodeId::string(1, "SetCounter"),
+            object_id: NodeRef::string(1, "Process"),
+            method_id: NodeRef::string(1, "SetCounter"),
             arguments: vec![MethodArgument {
                 name: "Value".into(),
-                data_type: ua::NodeId::ns0(7),
+                data_type: NodeRef::ns0(7),
                 value_rank: -1,
             }],
-            values: Vec::new(),
+            values: MethodValues::default(),
         });
         app.input = Some(InputMode::MethodArgs(String::new()));
         for c in "42".chars() {
@@ -1474,12 +1473,7 @@ mod tests {
         }
         assert!(handle_key(&mut app, key(KeyCode::Enter)).is_none());
         assert!(app.input.is_none());
-        assert_eq!(
-            app.pending_call.as_ref().unwrap().values[0]
-                .to_scalar::<ua::UInt32>()
-                .map(|value| value.value()),
-            Some(42)
-        );
+        assert_eq!(app.pending_call.as_ref().unwrap().values.text(), "42");
 
         let command = handle_key(&mut app, key(KeyCode::Char('y')));
         assert!(matches!(
@@ -1497,7 +1491,7 @@ mod tests {
             Entry {
                 name: "Process".into(),
                 depth: 0,
-                node_id: ua::NodeId::string(1, "Process"),
+                node_id: NodeRef::string(1, "Process"),
                 data_type: "Object".into(),
                 writable: false,
                 metadata: Default::default(),
@@ -1505,7 +1499,7 @@ mod tests {
             Entry {
                 name: "Temperature".into(),
                 depth: 1,
-                node_id: ua::NodeId::string(1, "Temperature"),
+                node_id: NodeRef::string(1, "Temperature"),
                 data_type: "Double".into(),
                 writable: true,
                 metadata: Default::default(),
@@ -1641,7 +1635,7 @@ mod tests {
             Entry {
                 name: "Process".into(),
                 depth: 0,
-                node_id: ua::NodeId::string(1, "Process"),
+                node_id: NodeRef::string(1, "Process"),
                 data_type: "Object".into(),
                 writable: false,
                 metadata: Default::default(),
@@ -1649,7 +1643,7 @@ mod tests {
             Entry {
                 name: "Temperature".into(),
                 depth: 1,
-                node_id: ua::NodeId::string(1, "Temperature"),
+                node_id: NodeRef::string(1, "Temperature"),
                 data_type: "Double".into(),
                 writable: true,
                 metadata: Default::default(),

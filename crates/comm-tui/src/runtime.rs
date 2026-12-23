@@ -8,26 +8,24 @@ use crate::{
 use anyhow::Result;
 use comm_core::PointQuality;
 use comm_opcua::{
-    DiscoveryConfig, DiscoveryScanConfig, SERVER_STATUS_STATE_NODE_ID,
+    DiscoveryConfig, DiscoveryScanConfig,
     client::{
-        DEFAULT_CALL_TIMEOUT, DiagnosticError, EventOptions, EventSession, MAX_BROWSE_DEPTH,
-        MethodCallError, NamespaceScope, PointUpdate, PreparedWrite, QueuedWrite, ReplayPolicy,
-        ScanReport, ServerIdentity, StructSchema, SubscriptionCapabilities,
-        SubscriptionCleanupReport, SubscriptionCommand, SubscriptionDiagnosticsSnapshot,
-        SubscriptionOptions, SubscriptionSession, SubscriptionTotals, WriteFailureKind,
-        WriteQueueOutcome, WriteTarget, browse_objects_scoped, browse_tree_scoped, call_method,
-        classify_write_error, connect_with_discovery, data_type_name, discover_event_sources,
-        flush_one, prepare_struct_field_write, prepare_typed_write, read_method_arguments,
-        read_server_metrics, read_typed_value, read_typed_value_with_schema,
-        read_values_with_schemas, resolve_namespaces, scan_lan, scan_target_cidr, snapshot_clock,
-        unavailable_updates, write_prepared,
+        ClientHandle, DEFAULT_CALL_TIMEOUT, DiagnosticError, EventOptions, EventSession,
+        MAX_BROWSE_DEPTH, MethodCallError, MethodValues, NamespaceScope, NodeRef, PointUpdate,
+        PreparedWrite, QueuedWrite, ReplayPolicy, ScanReport, ServerIdentity, StructSchema,
+        SubscriptionCapabilities, SubscriptionCleanupReport, SubscriptionCommand,
+        SubscriptionDiagnosticsSnapshot, SubscriptionOptions, SubscriptionSession,
+        SubscriptionTotals, WriteFailureKind, WriteQueueOutcome, WriteTarget,
+        browse_objects_scoped, browse_tree_scoped, call_method, classify_write_error,
+        connect_with_discovery, discover_event_sources, flush_one, prepare_struct_field_write,
+        prepare_typed_write, read_method_arguments, read_server_metrics, read_typed_value,
+        read_typed_value_with_schema, read_values_with_schemas, resolve_namespaces, scan_lan,
+        scan_target_cidr, snapshot_clock, unavailable_updates, write_prepared,
     },
-    common::conversion::variant_to_string,
     reliability::{ConnectionStateMachine, ReliabilitySettings, RetryPolicy},
     security::{SecurityFileWatcher, SecuritySettings},
 };
 use crossterm::event;
-use open62541::{AsyncClient, ua};
 use std::{
     collections::HashMap,
     time::{Duration, SystemTime},
@@ -70,7 +68,7 @@ async fn next_server_log(
 }
 
 /// 节点对应的结构 schema（来自 Browse 时读到的点位元数据）。
-fn schema_for_node(app: &App, node_id: &ua::NodeId) -> Option<StructSchema> {
+fn schema_for_node(app: &App, node_id: &NodeRef) -> Option<StructSchema> {
     app.entries
         .iter()
         .find(|entry| &entry.node_id == node_id)
@@ -78,7 +76,7 @@ fn schema_for_node(app: &App, node_id: &ua::NodeId) -> Option<StructSchema> {
 }
 
 /// 订阅目标点位对应的结构 schema 表（键为订阅点位名）。
-fn struct_schemas(app: &App, points: &[(String, ua::NodeId)]) -> HashMap<String, StructSchema> {
+fn struct_schemas(app: &App, points: &[(String, NodeRef)]) -> HashMap<String, StructSchema> {
     let mut schemas = HashMap::new();
     for (name, node_id) in points {
         if let Some(schema) = schema_for_node(app, node_id) {
@@ -268,7 +266,7 @@ async fn apply_subscription_command(
     refresh_subscription_diagnostics(app, subscription, session_generation, server);
 }
 
-fn handle_disconnect(app: &mut App, points: &[(String, ua::NodeId)], reason: impl Into<String>) {
+fn handle_disconnect(app: &mut App, points: &[(String, NodeRef)], reason: impl Into<String>) {
     let reason = reason.into();
     for update in unavailable_updates(points) {
         app.values.insert(
@@ -284,7 +282,7 @@ fn handle_disconnect(app: &mut App, points: &[(String, ua::NodeId)], reason: imp
 
 /// 按浏览根抓一棵树并扁平成展示条目；View 节点与普通对象走同一路径。
 async fn browse_entries(
-    client: &AsyncClient,
+    client: &ClientHandle,
     scope: &NamespaceScope,
     root: &BrowseRoot,
 ) -> Result<Vec<Entry>> {
@@ -302,7 +300,7 @@ async fn browse_entries(
 
 /// 按键触发的换根：超时也算失败，保持原树不动。
 async fn browse_into(
-    client: &AsyncClient,
+    client: &ClientHandle,
     scope: &NamespaceScope,
     root: &BrowseRoot,
     timeout_duration: Duration,
@@ -315,9 +313,9 @@ async fn browse_into(
 async fn connect(
     namespace_uris: &[String],
     namespace_aliases: &HashMap<String, String>,
-    client: &AsyncClient,
+    client: &ClientHandle,
     app: &mut App,
-) -> Result<(Vec<(String, ua::NodeId)>, NamespaceScope)> {
+) -> Result<(Vec<(String, NodeRef)>, NamespaceScope)> {
     // 每次建连/重连都重新解析 NamespaceArray。
     let indices = resolve_namespaces(client, namespace_uris).await?;
     let scope = NamespaceScope::new(namespace_uris, &indices, namespace_aliases)?;
@@ -352,7 +350,10 @@ async fn connect(
         discovered.len(),
         scope.primary_index()
     ));
-    let mut points: Vec<_> = discovered.into_iter().collect();
+    let mut points: Vec<(String, NodeRef)> = discovered
+        .into_iter()
+        .map(|(name, node_id)| (name, node_id.into()))
+        .collect();
     points.sort_by(|a, b| a.0.cmp(&b.0));
     // 换根后树内路径会变短，实时值要靠 NodeId 反查订阅路径。
     app.point_names = points
@@ -365,8 +366,8 @@ async fn connect(
 
 /// 读取本仓库 Server 暴露的会话数节点；外部 Server 没有该节点时返回 None。
 async fn read_session_count(
-    client: &AsyncClient,
-    node: &ua::NodeId,
+    client: &ClientHandle,
+    node: &NodeRef,
     timeout_duration: Duration,
 ) -> Option<usize> {
     let value = tokio::time::timeout(timeout_duration, read_typed_value(client, node))
@@ -378,7 +379,7 @@ async fn read_session_count(
 
 /// 尝试补发队首的待写项；每个会话周期最多补一条，避免积压时长时间占用心跳循环。
 async fn flush_queued_write(
-    client: &AsyncClient,
+    client: &ClientHandle,
     app: &mut App,
     server: &ServerIdentity,
     scope: &NamespaceScope,
@@ -435,7 +436,7 @@ struct WriteRequest<'a> {
 /// 非幂等、Unknown、Rejected 均不重放，与整值写入同一失败分类语义。
 async fn commit_prepared_write(
     app: &mut App,
-    client: &AsyncClient,
+    client: &ClientHandle,
     timeout: Duration,
     context: &WriteSessionContext<'_>,
     request: WriteRequest<'_>,
@@ -525,7 +526,7 @@ async fn session<U: SessionUi>(
     namespace_uris: &[String],
     namespace_aliases: &HashMap<String, String>,
     role: &str,
-    client: &AsyncClient,
+    client: &ClientHandle,
     app: &mut App,
     keys: &mut mpsc::UnboundedReceiver<event::KeyEvent>,
     ui: &mut U,
@@ -560,7 +561,7 @@ async fn session<U: SessionUi>(
             app.write_queue.len()
         ));
     }
-    let session_count_node = ua::NodeId::string(ns, comm_opcua::SESSION_COUNT_NODE_ID);
+    let session_count_node = NodeRef::string(ns, comm_opcua::SESSION_COUNT_NODE_ID);
     app.client_sessions =
         read_session_count(client, &session_count_node, settings.heartbeat_timeout).await;
     if app.server_monitor {
@@ -573,9 +574,16 @@ async fn session<U: SessionUi>(
     // 分组选择在会话内保留：重连后仍按当前范围重建订阅。
     let (subscribed_points, missing) = points_for_subscription(app, &points);
     log_missing_points(app, &missing);
+    let to_ua_points = |targets: &[(String, NodeRef)]| {
+        targets
+            .iter()
+            .map(|(name, id)| (name.clone(), id.to_ua_node_id()))
+            .collect::<Vec<_>>()
+    };
+    let subscription_targets = to_ua_points(&subscribed_points);
     let mut subscription = match SubscriptionSession::start_with_schemas(
         client,
-        &subscribed_points,
+        &subscription_targets,
         tx,
         *subscription_options,
         struct_schemas(app, &subscribed_points),
@@ -609,9 +617,13 @@ async fn session<U: SessionUi>(
         .map(|entry| entry.node_id.clone())
         .take(256)
         .collect();
+    let event_source_ids: Vec<_> = event_candidates
+        .iter()
+        .map(NodeRef::to_ua_node_id)
+        .collect();
     let event_sources = tokio::time::timeout(
         settings.heartbeat_timeout,
-        discover_event_sources(client, &event_candidates),
+        discover_event_sources(client, &event_source_ids),
     )
     .await
     .unwrap_or_default();
@@ -703,9 +715,10 @@ async fn session<U: SessionUi>(
                                 .iter()
                                 .map(|id| schema_for_node(app, id))
                                 .collect::<Vec<_>>();
+                            let ua_ids: Vec<_> = ids.iter().map(NodeRef::to_ua_node_id).collect();
                             match tokio::time::timeout(
                                 settings.heartbeat_timeout,
-                                read_values_with_schemas(client, &ids, &schemas),
+                                read_values_with_schemas(client, &ua_ids, &schemas),
                             )
                             .await
                             {
@@ -714,7 +727,7 @@ async fn session<U: SessionUi>(
                                     let mut bad = 0;
                                     for item in items {
                                         for (name, id) in &points {
-                                            if id != &item.node_id {
+                                            if id.as_ua_node_id() != &item.node_id {
                                                 continue;
                                             }
                                             app.values.insert(
@@ -747,9 +760,10 @@ async fn session<U: SessionUi>(
                             } else {
                                 subscription_options.publishing_interval = next;
                                 let (new_tx, new_rx) = mpsc::unbounded_channel::<PointUpdate>();
+                                let subscription_targets = to_ua_points(&target);
                                 match SubscriptionSession::start_with_schemas(
                                     client,
-                                    &target,
+                                    &subscription_targets,
                                     new_tx,
                                     *subscription_options,
                                     struct_schemas(app, &target),
@@ -813,9 +827,10 @@ async fn session<U: SessionUi>(
                             let (target, missing) = points_for_subscription(app, &points);
                             log_missing_points(app, &missing);
                             let (new_tx, new_rx) = mpsc::unbounded_channel::<PointUpdate>();
+                            let subscription_targets = to_ua_points(&target);
                             match SubscriptionSession::start_with_schemas(
                                 client,
-                                &target,
+                                &subscription_targets,
                                 new_tx,
                                 *subscription_options,
                                 struct_schemas(app, &target),
@@ -887,7 +902,7 @@ async fn session<U: SessionUi>(
                                             format!(
                                                 "{}:{}",
                                                 argument.name,
-                                                data_type_name(&argument.data_type)
+                                                argument.data_type.data_type_name()
                                             )
                                         })
                                         .collect::<Vec<_>>()
@@ -898,7 +913,7 @@ async fn session<U: SessionUi>(
                                         object_id,
                                         method_id,
                                         arguments,
-                                        values: Vec::new(),
+                                        values: MethodValues::default(),
                                     });
                                     if has_arguments {
                                         app.input = Some(InputMode::MethodArgs(String::new()));
@@ -915,15 +930,7 @@ async fn session<U: SessionUi>(
                             }
                         }
                         Command::Call { name, object_id, method_id, arguments } => {
-                            let rendered = if arguments.is_empty() {
-                                "-".to_owned()
-                            } else {
-                                arguments
-                                    .iter()
-                                    .map(variant_to_string)
-                                    .collect::<Vec<_>>()
-                                    .join(", ")
-                            };
+                            let rendered = arguments.text();
                             match call_method(
                                 client,
                                 &object_id,
@@ -937,26 +944,24 @@ async fn session<U: SessionUi>(
                                     if outputs.is_empty() {
                                         app.log(format!("Method {name}({rendered}) accepted"));
                                     } else {
-                                        let outputs = outputs
-                                            .iter()
-                                            .map(variant_to_string)
-                                            .collect::<Vec<_>>()
-                                            .join(", ");
                                         app.log(format!(
-                                            "Method {name}({rendered}) accepted -> {outputs}"
+                                            "Method {name}({rendered}) accepted -> {}",
+                                            outputs.text()
                                         ));
                                     }
                                 }
                                 Err(MethodCallError::Timeout { timeout }) => app.log(format!(
                                     "Method {name} timed out after {timeout:?}; result may be unknown (not retried)"
                                 )),
-                                Err(MethodCallError::Rejected { status, failure }) => app.log(
-                                    format!(
-                                        "Method {name} rejected: {failure:?} ({status:?})"
-                                    ),
-                                ),
-                                Err(MethodCallError::Protocol(error)) => {
-                                    app.log(format!("Method {name} protocol error: {error}"))
+                                Err(MethodCallError::Rejected {
+                                    status_code,
+                                    status_name,
+                                    failure,
+                                }) => app.log(format!(
+                                    "Method {name} rejected: {failure:?} ({status_name} / 0x{status_code:08X})"
+                                )),
+                                Err(MethodCallError::Protocol { message }) => {
+                                    app.log(format!("Method {name} protocol error: {message}"))
                                 }
                             }
                         }
@@ -1119,7 +1124,7 @@ async fn session<U: SessionUi>(
             _ = heartbeat.tick() => {
                 let probe = tokio::time::timeout(
                     settings.heartbeat_timeout,
-                    client.read_value(&ua::NodeId::numeric(0, SERVER_STATUS_STATE_NODE_ID)),
+                    client.probe_server_state(),
                 ).await;
 
                 match probe {
@@ -1466,10 +1471,10 @@ fn start_lds(
 ///
 /// 第二个返回值是分组里勾选了、但当前服务器上不存在的点位（如切换 Server 后
 /// 路径对不上）；调用方必须打日志，不允许静默丢弃。
-pub fn points_for_subscription(
+pub fn points_for_subscription<T: Clone>(
     app: &App,
-    points: &[(String, ua::NodeId)],
-) -> (Vec<(String, ua::NodeId)>, Vec<String>) {
+    points: &[(String, T)],
+) -> (Vec<(String, T)>, Vec<String>) {
     let Some(selected) = app.subscription_filter() else {
         return (points.to_vec(), Vec::new());
     };
@@ -2063,14 +2068,14 @@ mod tests {
     #[test]
     fn subscription_scope_reports_missing_points_instead_of_dropping_silently() {
         use crate::state::App;
-        use open62541::ua;
+        use comm_opcua::client::NodeRef;
         let mut app = App::new();
         let group = app.create_group("drive").unwrap();
         app.groups[group].points.insert("Process.A".into());
         app.groups[group].points.insert("Process.Gone".into());
 
         // 切换后的服务器只有 Process.A：Gone 必须出现在缺失清单里。
-        let points = vec![("Process.A".to_owned(), ua::NodeId::string(2, "Process.A"))];
+        let points = vec![("Process.A".to_owned(), NodeRef::string(2, "Process.A"))];
         let (target, missing) = points_for_subscription(&app, &points);
         assert_eq!(target.len(), 1);
         assert_eq!(missing, vec!["Process.Gone".to_owned()]);

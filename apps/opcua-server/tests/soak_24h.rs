@@ -15,7 +15,10 @@ mod common;
 use anyhow::{Context, Result, bail, ensure};
 use comm_core::PointQuality;
 use comm_opcua::{
-    client::{SubscriptionOptions, browse_objects, read_values, resolve_namespace, write_values},
+    client::{
+        ClientHandle, SubscriptionOptions, browse_objects, read_values, resolve_namespace,
+        write_values,
+    },
     managed::{ConnectionEvent, ManagedConnection, run_managed_connection},
     reliability::ReliabilitySettings,
     security::SecuritySettings,
@@ -407,7 +410,7 @@ impl Stats {
 }
 
 struct Worker {
-    client: AsyncClient,
+    client: ClientHandle,
     ns: u16,
     base_nodes: Vec<ua::NodeId>,
 }

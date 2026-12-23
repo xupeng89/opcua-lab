@@ -1,7 +1,7 @@
 //! Client TUI 订阅管理视图（T7.2）：过滤、选中、动作可用性与命令生成。
 //!
 //! 视图只消费 [`SubscriptionDiagnosticsSnapshot`] 纯数据，不直接持有任何
-//! open62541 句柄或锁。动作是否可用完全由后端快照中的 `actions` 决定，
+//! 协议库句柄或锁。动作是否可用完全由后端快照中的 `actions` 决定，
 //! 这里只做展示与把点击转换成带会话世代号的 [`SubscriptionCommand`]。
 
 use crate::state::App;

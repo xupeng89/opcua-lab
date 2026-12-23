@@ -8,9 +8,9 @@ mod common;
 use anyhow::{Context, Result, bail};
 use comm_opcua::{
     client::{
-        SubscriptionOptions, browse_objects, connect_checked, connect_sync, discover_endpoints,
-        read_raw_history, read_typed_value, read_values, resolve_namespace, write_typed_value,
-        write_values,
+        ClientHandle, SubscriptionOptions, browse_objects, connect_checked, connect_sync,
+        discover_endpoints, read_raw_history, read_typed_value, read_values, resolve_namespace,
+        write_typed_value, write_values,
     },
     managed::{ConnectionEvent, ManagedConnection, run_managed_connection},
     reliability::ReliabilitySettings,
@@ -741,7 +741,7 @@ async fn wait_for_audit_line(
     }
 }
 
-async fn wait_connectable(endpoint: &str, security: &SecuritySettings) -> Result<AsyncClient> {
+async fn wait_connectable(endpoint: &str, security: &SecuritySettings) -> Result<ClientHandle> {
     let deadline = Instant::now() + WAIT_TIMEOUT;
     loop {
         match connect_checked(endpoint, PROBE_TIMEOUT, security).await {
@@ -794,7 +794,7 @@ async fn wait_for_sessions(client: &AsyncClient, node: &ua::NodeId, expected: us
     }
 }
 
-async fn disconnect(client: AsyncClient) {
+async fn disconnect(client: ClientHandle) {
     // 断线后的会话可能无法正常关闭，超时保护避免测试挂起。
     let _ = timeout(Duration::from_secs(5), client.disconnect()).await;
 }

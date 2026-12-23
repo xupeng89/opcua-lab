@@ -10,6 +10,7 @@ use crate::client::attributes::{
     read_user_access_level, read_value_rank,
 };
 use crate::client::namespace::{NamespaceScope, strip_namespace_prefix};
+use crate::client::node_ref::NodeRef;
 
 /// 地址空间浏览的最大深度。
 ///
@@ -17,19 +18,79 @@ use crate::client::namespace::{NamespaceScope, strip_namespace_prefix};
 /// 「能订阅、但界面树里看不到」的不一致。
 pub const MAX_BROWSE_DEPTH: usize = 10;
 
+/// 协议无关的节点类别（对应 OPC UA `NodeClass`），供展示层与上层逻辑使用。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeClass {
+    Unspecified,
+    Object,
+    Variable,
+    Method,
+    ObjectType,
+    VariableType,
+    ReferenceType,
+    DataType,
+    View,
+}
+
+impl NodeClass {
+    fn from_ua(class: &ua::NodeClass) -> Self {
+        if *class == ua::NodeClass::OBJECT {
+            Self::Object
+        } else if *class == ua::NodeClass::VARIABLE {
+            Self::Variable
+        } else if *class == ua::NodeClass::METHOD {
+            Self::Method
+        } else if *class == ua::NodeClass::OBJECTTYPE {
+            Self::ObjectType
+        } else if *class == ua::NodeClass::VARIABLETYPE {
+            Self::VariableType
+        } else if *class == ua::NodeClass::REFERENCETYPE {
+            Self::ReferenceType
+        } else if *class == ua::NodeClass::DATATYPE {
+            Self::DataType
+        } else if *class == ua::NodeClass::VIEW {
+            Self::View
+        } else {
+            Self::Unspecified
+        }
+    }
+
+    #[must_use]
+    pub fn is_method(self) -> bool {
+        self == Self::Method
+    }
+
+    #[must_use]
+    pub fn is_variable(self) -> bool {
+        self == Self::Variable
+    }
+}
+
 /// 浏览树中的一个节点；与 `data_source`/TUI 共享的数据结构。
 #[derive(Debug, Clone)]
 pub struct BrowseNode {
-    pub node_id: ua::NodeId,
+    pub node_id: NodeRef,
     pub browse_name: String,
-    pub node_class: ua::NodeClass,
-    pub data_type: Option<ua::NodeId>,
+    pub node_class: NodeClass,
+    pub data_type: Option<NodeRef>,
     pub children: Vec<BrowseNode>,
     pub access_level: Option<u8>,
     pub user_access_level: Option<u8>,
     pub value_rank: Option<i32>,
     /// 点位元数据（Description / EngineeringUnits / PointKind / IoType + ns 索引）；仅变量有。
     pub metadata: Option<PointMetadata>,
+}
+
+impl BrowseNode {
+    #[must_use]
+    pub fn is_method(&self) -> bool {
+        self.node_class.is_method()
+    }
+
+    #[must_use]
+    pub fn is_variable(&self) -> bool {
+        self.node_class.is_variable()
+    }
 }
 
 /// 递归发现 ObjectsFolder 下本命名空间内所有可读变量。
@@ -47,8 +108,7 @@ pub async fn browse_objects_scoped(
     scope: &NamespaceScope,
 ) -> Result<HashMap<String, ua::NodeId>> {
     // 服务端业务对象层级上限按配置校验保证无环，这里用统一深度上限防御异常 Server。
-    let tree =
-        browse_tree_scoped(client, ua::NodeId::numeric(0, 85), scope, MAX_BROWSE_DEPTH).await?;
+    let tree = browse_tree_scoped(client, NodeRef::ns0(85), scope, MAX_BROWSE_DEPTH).await?;
     let mut discovered = HashMap::new();
     collect_variables(&tree, "", &mut discovered);
     Ok(discovered)
@@ -67,13 +127,13 @@ fn collect_variables(
             format!("{prefix}.{name}")
         };
 
-        if node.node_class == ua::NodeClass::VARIABLE {
+        if node.is_variable() {
             // 过滤当前用户不可读的节点：否则订阅会因 BadUserAccessDenied 整体失败。
             if node
                 .user_access_level
                 .is_some_and(|level| level & 0x01 != 0)
             {
-                discovered.insert(path, node.node_id.clone());
+                discovered.insert(path, node.node_id.to_ua_node_id());
             }
         } else {
             collect_variables(&node.children, &path, discovered);
@@ -105,7 +165,7 @@ async fn browse_all(
 
 pub async fn browse_tree(
     client: &AsyncClient,
-    root: ua::NodeId,
+    root: impl Into<NodeRef>,
     namespace_index: u16,
     max_depth: usize,
 ) -> Result<Vec<BrowseNode>> {
@@ -116,12 +176,13 @@ pub async fn browse_tree(
 /// 多命名空间浏览：只保留 scope 声明的命名空间；根层节点按 `alias#` 命名。
 pub async fn browse_tree_scoped(
     client: &AsyncClient,
-    root: ua::NodeId,
+    root: impl Into<NodeRef>,
     scope: &NamespaceScope,
     max_depth: usize,
 ) -> Result<Vec<BrowseNode>> {
+    let root = root.into();
     // 保存待处理节点及其在树中的路径
-    let mut stack = vec![(root, Vec::<usize>::new(), 0usize)];
+    let mut stack = vec![(root.to_ua_node_id(), Vec::<usize>::new(), 0usize)];
     let mut roots = Vec::<BrowseNode>::new();
     let mut visited = HashSet::new();
 
@@ -170,37 +231,37 @@ pub async fn browse_tree_scoped(
                 continue;
             }
 
-            let node_class = reference.node_class().clone();
+            let node_class = NodeClass::from_ua(reference.node_class());
 
             let index = children.len();
             let root_level = depth == 0 && parent_path.is_empty();
 
-            let data_type = if node_class == ua::NodeClass::VARIABLE {
-                Some(read_data_type(client, &child_id).await?)
+            let data_type = if node_class.is_variable() {
+                Some(NodeRef::from(read_data_type(client, &child_id).await?))
             } else {
                 None
             };
 
-            let access_level = if node_class == ua::NodeClass::VARIABLE {
+            let access_level = if node_class.is_variable() {
                 Some(read_access_level(client, &child_id).await?)
             } else {
                 None
             };
-            let user_access_level = if node_class == ua::NodeClass::VARIABLE {
+            let user_access_level = if node_class.is_variable() {
                 Some(read_user_access_level(client, &child_id).await?)
             } else {
                 None
             };
 
-            let value_rank = if node_class == ua::NodeClass::VARIABLE {
+            let value_rank = if node_class.is_variable() {
                 Some(read_value_rank(client, &child_id).await?)
             } else {
                 None
             };
 
             // 元数据是可选增强：读不到不影响节点发现本身。
-            let metadata = if node_class == ua::NodeClass::VARIABLE {
-                read_point_metadata_with_data_type(client, &child_id, data_type.as_ref())
+            let metadata = if node_class.is_variable() {
+                read_point_metadata_with_data_type(client, &child_id, data_type.as_deref())
                     .await
                     .ok()
             } else {
@@ -218,9 +279,9 @@ pub async fn browse_tree_scoped(
                 });
 
             children.push(BrowseNode {
-                node_id: child_id.clone(),
+                node_id: NodeRef::from(child_id.clone()),
                 browse_name,
-                node_class: node_class.clone(),
+                node_class,
                 data_type,
                 children: Vec::new(),
                 access_level,
@@ -230,7 +291,7 @@ pub async fn browse_tree_scoped(
             });
 
             // View 也是浏览根：它的子节点由 Organizes 引用给出，必须继续下钻。
-            if node_class == ua::NodeClass::OBJECT || node_class == ua::NodeClass::VIEW {
+            if matches!(node_class, NodeClass::Object | NodeClass::View) {
                 let mut path = parent_path.clone();
                 path.push(index);
 

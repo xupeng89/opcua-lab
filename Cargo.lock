@@ -389,7 +389,6 @@ dependencies = [
  "comm-points",
  "crossterm",
  "libc",
- "open62541",
  "ratatui",
  "tokio",
  "toml",

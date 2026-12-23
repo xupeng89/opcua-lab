@@ -5,8 +5,11 @@
 
 use anyhow::{Context, Result, bail};
 use open62541::{AsyncClient, Error, ua};
-use std::time::Duration;
+use std::{ops::Deref, time::Duration};
 use thiserror::Error;
+
+use crate::client::node_ref::NodeRef;
+use crate::common::conversion::variant_to_string;
 
 /// 默认调用超时；与 P1 契约一致，可在 TUI 配置层覆盖。
 pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -39,14 +42,17 @@ pub enum MethodCallError {
     #[error("方法调用超时（{timeout:?}）")]
     Timeout { timeout: Duration },
 
-    #[error("方法调用被拒绝: {failure:?}（{status:?}）")]
+    #[error("方法调用被拒绝: {failure:?}（{status_name} / 0x{status_code:08X}）")]
     Rejected {
-        status: ua::StatusCode,
+        /// 原始 OPC UA StatusCode 数值（已归一化，不暴露协议库类型）。
+        status_code: u32,
+        /// StatusCode 名称，例如 `BadUserAccessDenied`。
+        status_name: String,
         failure: MethodCallFailure,
     },
 
-    #[error(transparent)]
-    Protocol(#[from] Error),
+    #[error("方法调用协议错误: {message}")]
+    Protocol { message: String },
 }
 
 impl MethodCallError {
@@ -56,17 +62,97 @@ impl MethodCallError {
         match self {
             Self::Timeout { .. } => MethodCallFailure::Timeout,
             Self::Rejected { failure, .. } => *failure,
-            Self::Protocol(_) => MethodCallFailure::Other,
+            Self::Protocol { .. } => MethodCallFailure::Other,
         }
     }
 
     /// 服务端返回的 OPC UA 状态码；超时与客户端内部错误为 `None`。
     #[must_use]
-    pub fn status_code(&self) -> Option<ua::StatusCode> {
+    pub fn status_code(&self) -> Option<u32> {
         match self {
-            Self::Rejected { status, .. } => Some(status.clone()),
-            Self::Timeout { .. } | Self::Protocol(_) => None,
+            Self::Rejected { status_code, .. } => Some(*status_code),
+            Self::Timeout { .. } | Self::Protocol { .. } => None,
         }
+    }
+}
+
+/// 已解析的方法输入参数值；内部持有 UA `Variant`，上层只负责传递与展示。
+#[derive(Debug, Clone, Default)]
+pub struct MethodValues(Vec<ua::Variant>);
+
+impl MethodValues {
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// 按逗号拼接参数展示文本；空参数返回 `-`。
+    #[must_use]
+    pub fn text(&self) -> String {
+        if self.0.is_empty() {
+            "-".to_owned()
+        } else {
+            self.0
+                .iter()
+                .map(variant_to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    }
+}
+
+impl Deref for MethodValues {
+    type Target = [ua::Variant];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+/// 方法调用输出参数；内部持有 UA `Variant`，上层只负责展示。
+#[derive(Debug, Clone, Default)]
+pub struct MethodOutputs(Vec<ua::Variant>);
+
+impl MethodOutputs {
+    fn new(values: Vec<ua::Variant>) -> Self {
+        Self(values)
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// 按逗号拼接输出展示文本；无输出返回 `-`。
+    #[must_use]
+    pub fn text(&self) -> String {
+        if self.0.is_empty() {
+            "-".to_owned()
+        } else {
+            self.0
+                .iter()
+                .map(variant_to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    }
+}
+
+impl Deref for MethodOutputs {
+    type Target = [ua::Variant];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
     }
 }
 
@@ -74,7 +160,7 @@ impl MethodCallError {
 #[derive(Debug, Clone)]
 pub struct MethodArgument {
     pub name: String,
-    pub data_type: ua::NodeId,
+    pub data_type: NodeRef,
     pub value_rank: i32,
 }
 
@@ -112,7 +198,7 @@ pub async fn read_method_arguments(
                 .as_str()
                 .unwrap_or("<invalid UTF-8>")
                 .to_owned(),
-            data_type: argument.data_type().clone(),
+            data_type: NodeRef::from(argument.data_type().clone()),
             value_rank: argument.value_rank(),
         })
         .collect())
@@ -122,12 +208,9 @@ pub async fn read_method_arguments(
 ///
 /// 标量参数用逗号分隔；数组参数可写 `[1, 2]` 或 `1, 2`。仅有一个数组参数时，
 /// 整段输入都视为该参数的值，不再按顶层逗号拆分。
-pub fn parse_method_arguments(
-    input: &str,
-    arguments: &[MethodArgument],
-) -> Result<Vec<ua::Variant>> {
+pub fn parse_method_arguments(input: &str, arguments: &[MethodArgument]) -> Result<MethodValues> {
     if arguments.is_empty() {
-        return Ok(Vec::new());
+        return Ok(MethodValues::default());
     }
 
     let items = if arguments.len() == 1 && arguments[0].value_rank == 1 {
@@ -152,7 +235,7 @@ pub fn parse_method_arguments(
         );
     }
 
-    arguments
+    let values = arguments
         .iter()
         .zip(items)
         .map(|(argument, item)| {
@@ -163,7 +246,8 @@ pub fn parse_method_arguments(
             )
             .with_context(|| format!("参数 {} 解析失败", argument.name))
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    Ok(MethodValues(values))
 }
 
 /// 按顶层逗号拆分多个参数，忽略方括号与引号内的逗号。
@@ -202,7 +286,7 @@ pub async fn call_method(
     method_id: &ua::NodeId,
     input_arguments: &[ua::Variant],
     timeout: Duration,
-) -> Result<Vec<ua::Variant>, MethodCallError> {
+) -> Result<MethodOutputs, MethodCallError> {
     match tokio::time::timeout(
         timeout,
         client.call_method(object_id, method_id, input_arguments),
@@ -210,7 +294,7 @@ pub async fn call_method(
     .await
     {
         Err(_) => Err(MethodCallError::Timeout { timeout }),
-        Ok(Ok(outputs)) => Ok(outputs),
+        Ok(Ok(outputs)) => Ok(MethodOutputs::new(outputs)),
         Ok(Err(error)) => Err(classify(error)),
     }
 }
@@ -221,7 +305,7 @@ pub async fn call_method_with_default_timeout(
     object_id: &ua::NodeId,
     method_id: &ua::NodeId,
     input_arguments: &[ua::Variant],
-) -> Result<Vec<ua::Variant>, MethodCallError> {
+) -> Result<MethodOutputs, MethodCallError> {
     call_method(
         client,
         object_id,
@@ -259,8 +343,14 @@ fn classify(error: Error) -> MethodCallError {
     };
 
     match error {
-        Error::Server(_) => MethodCallError::Rejected { status, failure },
-        Error::Internal(message) => MethodCallError::Protocol(Error::Internal(message)),
+        Error::Server(_) => MethodCallError::Rejected {
+            status_code: u32::from_ne_bytes(status.raw_code().to_ne_bytes()),
+            status_name: status.name().to_owned(),
+            failure,
+        },
+        Error::Internal(message) => MethodCallError::Protocol {
+            message: message.to_owned(),
+        },
     }
 }
 
@@ -305,12 +395,12 @@ mod tests {
         let arguments = vec![
             MethodArgument {
                 name: "Count".into(),
-                data_type: ua::NodeId::ns0(7),
+                data_type: NodeRef::ns0(7),
                 value_rank: -1,
             },
             MethodArgument {
                 name: "Label".into(),
-                data_type: ua::NodeId::ns0(12),
+                data_type: NodeRef::ns0(12),
                 value_rank: -1,
             },
         ];
@@ -338,7 +428,7 @@ mod tests {
     fn method_array_argument_parses_brackets_and_bare_list() {
         let arguments = vec![MethodArgument {
             name: "Values".into(),
-            data_type: ua::NodeId::ns0(11),
+            data_type: NodeRef::ns0(11),
             value_rank: 1,
         }];
 
@@ -355,12 +445,12 @@ mod tests {
         let two = vec![
             MethodArgument {
                 name: "Label".into(),
-                data_type: ua::NodeId::ns0(12),
+                data_type: NodeRef::ns0(12),
                 value_rank: -1,
             },
             MethodArgument {
                 name: "Values".into(),
-                data_type: ua::NodeId::ns0(11),
+                data_type: NodeRef::ns0(11),
                 value_rank: 1,
             },
         ];
