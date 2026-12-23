@@ -12,6 +12,7 @@
 | [点位配置说明.md](./点位配置说明.md) | `points.toml` 的对象层级与字段、必填项、类型与限值、`AccessLevel`/`UserAccessLevel` 角色授权、`engineering_range` 工程量程与 `write_limits` 写入限制（旧 `limits` 兼容迁移）、7 个现有点位、命名空间解析与节点映射、数据流规则、写入验证用例 |
 | [TUI-使用与测试.md](./TUI-使用与测试.md) | `opcua-client-tui` / `opcua-server-tui` 的构建运行、`--connection` / `--server` 参数、快捷键、压测与故障注入、互操作测试的跑法 |
 | [安全配置与多实例.md](./安全配置与多实例.md) | 证书与信任目录、CRL、证书轮换、废弃安全策略、用户与角色、节点级授权、写入/会话审计、多实例与配置热重载的实际行为 |
+| [T8.2-升级与回滚指引.md](./T8.2-升级与回滚指引.md) | `open62541-sys` / vendored fork 升级回归清单（auth / write_queue / reconnect / browse_acl 布局依赖）与配置变更校验、备份、热重载失败判读及异常回滚操作 |
 
 ## 二、协议与架构（怎么设计的）
 
