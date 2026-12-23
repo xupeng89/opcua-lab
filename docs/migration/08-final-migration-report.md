@@ -53,7 +53,7 @@
 | --- | --- |
 | 服务端独立 LDS | **已实现**：独立进程 `opcua-lds`（`config/lds.toml`，标准 DiscoveryServer，None/匿名）；内嵌 `LdsServer::start` 仍返回 Unsupported |
 | LDS 查询与注册 | **已实现**：Client 侧 `find_servers_async` / `find_servers_on_network` / `query_lds`；Server 侧 `LdsRegistration` 接入 `start_server_instance` 立即注册 + 周期刷新 + 停服注销 |
-| mDNS 浏览/广告 | 无（`browse_mdns`/`register_servers` 返回 Unsupported）；配置/类型/API 形状保留 |
+| mDNS 浏览/广告 | **已实现（应用层 `mdns-sd`）**：Server 启动注册 `_opcua-tcp._tcp.local.`、`RunningServer` 停服/Drop 注销；Client `browse_mdns` 浏览并逐台 `GetEndpoints`；多播受限时失败只打日志 |
 | 事件订阅/事件源发现 | `EventSession::start` 返回 Unsupported；`discover_event_sources` 返回空 |
 | 结构体字段写入 | `prepare_struct_field_write` 返回 Unsupported；结构体值迁移辅助仍存在但未接入完整编解码 |
 | 服务端 Method 节点 / 方法调用服务端 | 未实现；客户端 `call_method` 已迁移 |

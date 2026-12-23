@@ -12,6 +12,7 @@ comm-core.workspace = true
 comm-points.workspace = true
 futures-util.workspace = true
 if-addrs.workspace = true
+mdns-sd.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

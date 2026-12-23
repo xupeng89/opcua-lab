@@ -78,7 +78,8 @@ crates/comm-points ← 统一工业点位模型（PointConfig、AccessLevel、Da
 - `client/discovery.rs`：基于 async-opcua `Client` 做 `GetEndpoints`，按策略/模式/证书选择端点。
 - `lds.rs`：`find_servers_async`/同步 `find_servers`、`find_servers_on_network`、`query_lds`（FindServers + 逐台 GetEndpoints）；`register_server` 构造完整 `RegisteredServer`（含 discoveryUrls / is_online / serverType），`LdsRegistration::start` 立即注册并按 `register_interval_secs` 周期刷新，`RunningServer::shutdown` 取消任务后发送 `is_online=false` 注销；`register_servers` 按 `discovery.lds.enabled` 生成注册任务并自动把通配 endpoint 换成本机地址。
 - `discovery_server/` + `apps/opcua-lds`：独立标准 DiscoveryServer 进程（配置 `config/lds.toml`）：手工封装 OPC UA TCP HEL/ACK/OPN/CLO/MSG，复用 `opcua::core`/`opcua::types` 公开消息类型；支持 `GetEndpoints`、`FindServers`、`FindServersOnNetwork`、`RegisterServer`、`RegisterServer2`、`CreateSession`/`ActivateSession`/`CloseSession` 与基础 `Read`；注册表带 TTL 清理与容量淘汰；仅 None/匿名通道。
-- `server/lds_server.rs` / `mdns.rs`：仍明确返回 Unsupported 错误（async-opcua 0.20.1 无内嵌 LDS 与 mDNS）；旧 `lds_server.enabled=true` 会被启动预检拒绝，标准 LDS 使用独立进程 `opcua-lds`。
+- `server/lds_server.rs`：仍明确返回 Unsupported 错误（async-opcua 0.20.1 无内嵌 LDS）；旧 `lds_server.enabled=true` 会被启动预检拒绝，标准 LDS 使用独立进程 `opcua-lds`。
+- `mdns.rs`：async-opcua 0.20.1 无 mDNS，基于 `mdns-sd` 恢复完整实现（Server `MdnsRegistration` 在 `start_server_instance` 成功后注册、句柄挂 `RunningServer` 并在停服/Drop 注销；Client `browse_mdns` 浏览并逐台 `GetEndpoints`）；注册失败只打日志不影响启动。
 - `client/scan.rs`：保留局域网 CIDR 扫描 + GetEndpoints（纯业务逻辑，不依赖协议 FFI）。
 
 ## 5. 未实现能力与边界（如实记录）
@@ -86,7 +87,7 @@ crates/comm-points ← 统一工业点位模型（PointConfig、AccessLevel、Da
 - 事件订阅/事件源发现：`client/events.rs` 保留类型与 API，`EventSession::start` 明确返回 Unsupported；`discover_event_sources` 返回空列表。
 - 结构体字段写入：`client/structure.rs::prepare_struct_field_write` 明确返回 Unsupported（结构 schema 编解码未迁移）。
 - 方法调用：客户端 `client/call.rs` 已迁移（读 InputArguments、解析文本参数、`Session::call_one` 超时/错误分类）；**服务端 Method 节点未实现**（诊断方法计数节点仅为占位）。
-- 历史访问、事件触发、热更新/热替换 NodeManager、mDNS 广告/浏览、CRL/OCSP、服务端证书热轮换：未实现，文档与代码均已明确限制。（服务端 LDS 注册已实现，标准 LDS 服务由独立 `opcua-lds` 提供。）
+- 历史访问、事件触发、热更新/热替换 NodeManager、CRL/OCSP、服务端证书热轮换：未实现，文档与代码均已明确限制。（服务端 LDS 注册已实现，标准 LDS 服务由独立 `opcua-lds` 提供；mDNS 广告/浏览已基于 `mdns-sd` 实现。）
 - `server/values.rs` 中结构体相关函数与旧测试保留部分未使用辅助函数（warnings），未暴露给上层；结构与数组基础类型映射已迁移。
 
 ## 6. 构建与依赖清理

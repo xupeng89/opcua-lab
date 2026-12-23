@@ -626,4 +626,4 @@ DTSP 本地点位
 
 1. **L3 通信管理层**：`Connection Manager` / `Communication Router` 还没有独立模块，目前由 `client/run.rs`、`managed.rs` 各自承担一部分编排；
 2. **跨协议 Point Registry**：映射表基座已在 `comm-core`，但只覆盖映射关系，元数据/当前值与持久化未做；
-3. **服务器发现**：`GetEndpoints`、局域网探测、mDNS 与 LDS（`FindServers` / `FindServersOnNetwork` 查询、`RegisterServer` 周期注册/注销）均已实现；标准 LDS 由独立进程 `apps/opcua-lds`（`config/lds.toml`，协议服务在 `crates/comm-opcua/src/discovery_server/`，基于 async-opcua 公开类型）提供，Server 通过 `LdsRegistration` 自动注册/注销，Client TUI 按 `l` 查询。mDNS 仍为 Unsupported 占位。
+3. **服务器发现**：`GetEndpoints`、局域网探测、mDNS 与 LDS（`FindServers` / `FindServersOnNetwork` 查询、`RegisterServer` 周期注册/注销）均已实现；标准 LDS 由独立进程 `apps/opcua-lds`（`config/lds.toml`，协议服务在 `crates/comm-opcua/src/discovery_server/`，基于 async-opcua 公开类型）提供，Server 通过 `LdsRegistration` 自动注册/注销，Client TUI 按 `l` 查询。mDNS 基于 `mdns-sd` 实现：Server 启动时为 `discovery.mdns.enabled` 的连接注册 `_opcua-tcp._tcp.local.`（句柄挂 `RunningServer`，Drop/停服时注销），Client TUI 按 `m` 浏览并逐台 `GetEndpoints`；多播被容器/防火墙拦截时失败只打日志，可改用独立 LDS 或局域网扫描。

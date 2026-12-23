@@ -33,6 +33,7 @@ use tokio_util::sync::CancellationToken;
 use crate::error::OpcuaError;
 use crate::lds::{LdsRegistration, LdsRegistrationInfo, advertised_endpoint};
 use crate::mapping::point_data_value;
+use crate::mdns::MdnsRegistration;
 use crate::runtime::TaskManager;
 use crate::security::{PkiLayout, SecurityMode, SecurityPolicy, SecuritySettings};
 use crate::server::auth::LabAuthManager;
@@ -56,6 +57,7 @@ pub struct RunningServer {
     tasks: TaskManager,
     pub shared: ServerShared,
     lds_registration: Option<LdsRegistration>,
+    mdns_registrations: Vec<MdnsRegistration>,
     _pki: PkiLayout,
 }
 
@@ -78,7 +80,7 @@ impl RunningServer {
 
     /// 取消并等待服务端主任务、PointStore 通知任务与 LDS 注册任务退出，
     /// 最后向 LDS 发送 `is_online = false` 注销（失败只告警，不影响停服）。
-    pub async fn shutdown(self) -> Result<()> {
+    pub async fn shutdown(mut self) -> Result<()> {
         self.cancel.cancel();
         let report = self.tasks.shutdown_all(Duration::from_secs(3)).await;
         if let Some(registration) = self.lds_registration.clone() {
@@ -96,6 +98,8 @@ impl RunningServer {
                 Err(error) => comm_core::log_err!("[LDS] 注销任务异常（{target}）: {error}"),
             }
         }
+        // 显式释放 mDNS 句柄：Drop 会注销服务并关闭 daemon（失败只忽略，不影响停服）。
+        drop(std::mem::take(&mut self.mdns_registrations));
         if !report.failed.is_empty() {
             bail!(
                 "Server 关闭任务异常: {}",
@@ -432,6 +436,32 @@ fn populate_address_space(
     Ok(())
 }
 
+/// 为单个 Server 实例注册 mDNS 服务（best-effort：多播被系统/防火墙拦住时只打日志，不阻断启动）。
+fn build_mdns_registrations(opcua: &OpcuaConfig) -> Vec<MdnsRegistration> {
+    let Some(config) = opcua
+        .discovery
+        .as_ref()
+        .and_then(|discovery| discovery.mdns.as_ref())
+        .filter(|mdns| mdns.enabled)
+    else {
+        return Vec::new();
+    };
+    match MdnsRegistration::register(config, &opcua.endpoint, &opcua.application_uri) {
+        Ok(registration) => {
+            comm_core::log_out!(
+                "[mDNS] 已注册 {} → {}",
+                registration.fullname(),
+                opcua.endpoint
+            );
+            vec![registration]
+        }
+        Err(error) => {
+            comm_core::log_err!("[mDNS] 注册失败（{}）: {error:#}", opcua.application_uri);
+            Vec::new()
+        }
+    }
+}
+
 fn build_lds_registration(opcua: &OpcuaConfig) -> Option<LdsRegistration> {
     let lds = opcua.discovery.as_ref()?.lds.as_ref()?;
     if !lds.enabled {
@@ -542,6 +572,8 @@ pub async fn start_server_instance(
         .with_context(|| format!("绑定 OPC UA 端口 {host}:{port} 失败"))?;
     let tasks = TaskManager::new();
     let lds_registration = build_lds_registration(opcua);
+    // mDNS 注册句柄活到 RunningServer 销毁；Drop 时注销并关闭 daemon。
+    let mdns_registrations = build_mdns_registrations(opcua);
     if let Some(registration) = lds_registration.clone() {
         let lds_cancel = cancel.clone();
         tasks
@@ -609,6 +641,7 @@ pub async fn start_server_instance(
         tasks,
         shared,
         lds_registration,
+        mdns_registrations,
         _pki: pki,
     })
 }
