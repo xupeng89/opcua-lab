@@ -1,0 +1,39 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.64s
+     Running tests/multi_client.rs (target/debug/build/opcua-server/aa8590b96f65ec70/out/multi_client-aa8590b96f65ec70)
+
+running 1 test
+test multi_client_fault_combo ... [mc] ts_unix_ms=1797980910102 phase=start clients=20 points=20 steady_s=5 slow_s=4 write_interval_ms=300 read_interval_ms=1000
+[mc] ts_unix_ms=1797980915668 phase=server_started pid=42154 config_dir=/var/folders/7_/02r4n8b94bz9c7d8x_dyxtyh0000gn/T/opcua-lab-test-server-42151-0
+[mc] ts_unix_ms=1797980925491 phase=clients_ready sessions=41 active=20 order_check=enabled
+[mc] ts_unix_ms=1797980925491 phase=steady_begin seconds=5.0
+[mc] ts_unix_ms=1797980931303 phase=steady_end
+[mc] ts_unix_ms=1797980931304 fault_begin kind=single_client_disconnect client=0
+[mc] ts_unix_ms=1797980932369 fault_end kind=single_client_disconnect sessions_clean=true active=19
+[mc] ts_unix_ms=1797980932369 fault_begin kind=slow_consumer client=1 freeze_s=4
+[mc] ts_unix_ms=1797980933497 fault_step kind=slow_consumer outage_observed=true elapsed_ms=1128
+[mc] ts_unix_ms=1797980936376 fault_step kind=slow_consumer unfrozen elapsed_ms=4006
+[mc] ts_unix_ms=1797980936885 fault_end kind=slow_consumer recovered=true others_unaffected=true slow_connected=2
+[mc] ts_unix_ms=1797980936885 fault_begin kind=hot_reload action=add_spare
+[mc] ts_unix_ms=1797980936988 fault_step kind=hot_reload added line=[ConfigReload] 点位配置已增量应用（+1 -0 ~0），对象 +0 -0 ~0，会话与订阅保持
+[mc] ts_unix_ms=1797980937312 fault_step kind=hot_reload action=remove_spare
+[mc] ts_unix_ms=1797980937415 fault_step kind=hot_reload removed line=[ConfigReload] 点位配置已增量应用（+0 -1 ~0），对象 +0 -0 ~0，会话与订阅保持
+[mc] ts_unix_ms=1797980938143 fault_end kind=hot_reload add_remove_checked=true reconnects=0
+[mc] ts_unix_ms=1797980938143 fault_begin kind=cert_rotation
+[mc] ts_unix_ms=1797980948905 fault_step kind=cert_rotation server_rebuilt=true line=[CertReload] Server 已重新加载安全配置并重启
+[mc] ts_unix_ms=1797980958620 fault_end kind=cert_rotation recovered=true active=19
+[mc] ts_unix_ms=1797980958620 fault_begin kind=client_abnormal_exit client=2
+[mc] ts_unix_ms=1797980959015 fault_step kind=client_abnormal_exit remaining=18 sessions_observed=Some(39)
+[mc] ts_unix_ms=1797980959015 fault_end kind=client_abnormal_exit remaining=18 others_unaffected=true
+[mc] ts_unix_ms=1797980959015 fault_begin kind=server_restart
+[mc] ts_unix_ms=1797980959020 fault_step kind=server_restart server_stopped
+[mc] ts_unix_ms=1797980960543 fault_step kind=server_restart restarted pid=42525
+[mc] ts_unix_ms=1797980971138 fault_end kind=server_restart recovered=true active=18
+[mc] ts_unix_ms=1797980971138 phase=hold_begin seconds=5.0
+[mc] ts_unix_ms=1797980976852 phase=hold_end
+[mc] ts_unix_ms=1797980976852 phase=cleanup begin
+[mc] ts_unix_ms=1797980978815 phase=cleanup sessions=1 active=0
+[mc] ts_unix_ms=1797980979023 phase=complete clients=20 points=20 writes_ok=1767 reads_ok=554 read_points=11080 sub_good=27016 sub_bad=798 managed_connected=58 managed_disconnected=37 managed_recovering=38 order_violations=0 resource_samples=40 cpu_avg=17.96 cpu_peak=99.77 rss_avg_kb=33358.8 rss_peak_kb=61920 sessions_clean=true
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 68.93s
+

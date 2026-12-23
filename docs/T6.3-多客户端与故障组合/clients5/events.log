@@ -1,0 +1,31 @@
+ts_unix_ms=1797952287907 phase=start clients=5 points=20 steady_s=5 slow_s=4 write_interval_ms=300 read_interval_ms=1000
+ts_unix_ms=1797952298816 phase=server_started pid=41750 config_dir=/var/folders/7_/02r4n8b94bz9c7d8x_dyxtyh0000gn/T/opcua-lab-test-server-41747-0
+ts_unix_ms=1797952305410 phase=clients_ready sessions=11 active=5 order_check=enabled
+ts_unix_ms=1797952305410 phase=steady_begin seconds=5.0
+ts_unix_ms=1797952311732 phase=steady_end
+ts_unix_ms=1797952311732 fault_begin kind=single_client_disconnect client=0
+ts_unix_ms=1797952312836 fault_end kind=single_client_disconnect sessions_clean=true active=4
+ts_unix_ms=1797952312837 fault_begin kind=slow_consumer client=1 freeze_s=4
+ts_unix_ms=1797952313957 fault_step kind=slow_consumer outage_observed=true elapsed_ms=1120
+ts_unix_ms=1797952316863 fault_step kind=slow_consumer unfrozen elapsed_ms=4026
+ts_unix_ms=1797952317068 fault_end kind=slow_consumer recovered=true others_unaffected=true slow_connected=2
+ts_unix_ms=1797952317068 fault_begin kind=hot_reload action=add_spare
+ts_unix_ms=1797952317173 fault_step kind=hot_reload added line=[ConfigReload] 点位配置已增量应用（+1 -0 ~0），对象 +0 -0 ~0，会话与订阅保持
+ts_unix_ms=1797952317509 fault_step kind=hot_reload action=remove_spare
+ts_unix_ms=1797952317612 fault_step kind=hot_reload removed line=[ConfigReload] 点位配置已增量应用（+0 -1 ~0），对象 +0 -0 ~0，会话与订阅保持
+ts_unix_ms=1797952318244 fault_end kind=hot_reload add_remove_checked=true reconnects=0
+ts_unix_ms=1797952318244 fault_begin kind=cert_rotation
+ts_unix_ms=1797952328457 fault_step kind=cert_rotation server_rebuilt=true line=[CertReload] Server 已重新加载安全配置并重启
+ts_unix_ms=1797952336792 fault_end kind=cert_rotation recovered=true active=4
+ts_unix_ms=1797952336793 fault_begin kind=client_abnormal_exit client=2
+ts_unix_ms=1797952337194 fault_step kind=client_abnormal_exit remaining=3 sessions_observed=Some(9)
+ts_unix_ms=1797952337194 fault_end kind=client_abnormal_exit remaining=3 others_unaffected=true
+ts_unix_ms=1797952337194 fault_begin kind=server_restart
+ts_unix_ms=1797952337198 fault_step kind=server_restart server_stopped
+ts_unix_ms=1797952338839 fault_step kind=server_restart restarted pid=41753
+ts_unix_ms=1797952345396 fault_end kind=server_restart recovered=true active=3
+ts_unix_ms=1797952345396 phase=hold_begin seconds=5.0
+ts_unix_ms=1797952350804 phase=hold_end
+ts_unix_ms=1797952350805 phase=cleanup begin
+ts_unix_ms=1797952352198 phase=cleanup sessions=1 active=0
+ts_unix_ms=1797952352411 phase=complete clients=5 points=20 writes_ok=419 reads_ok=121 read_points=2420 sub_good=1502 sub_bad=168 managed_connected=13 managed_disconnected=7 managed_recovering=8 order_violations=0 resource_samples=42 cpu_avg=7.41 cpu_peak=49.51 rss_avg_kb=50491.8 rss_peak_kb=60368 sessions_clean=true
