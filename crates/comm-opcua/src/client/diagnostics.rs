@@ -4,12 +4,13 @@
 //! 这里一次批量读取并解析成 [`ServerMetrics`]，TUI、脚本与后续诊断接口共用同一份
 //! 字段定义，避免各自解析、口径漂移。外部 Server 缺少任一节点时返回 `None`。
 
+use super::handle::ClientHandle;
 use super::read::read_values;
 use crate::{
     EVENT_TRIGGERS_NODE_ID, EXTERNAL_WRITES_NODE_ID, METHOD_CALLS_NODE_ID, METHOD_REJECTS_NODE_ID,
     POINT_COUNT_NODE_ID, SIMULATION_UPDATES_NODE_ID, UPTIME_NODE_ID, WRITE_REJECTS_NODE_ID,
 };
-use open62541::{AsyncClient, ua};
+use open62541::ua;
 use serde::Serialize;
 use std::{
     sync::OnceLock,
@@ -31,7 +32,7 @@ pub struct ServerMetrics {
 
 /// 读取本仓库 Server 暴露的诊断指标；任一节点缺失或类型不可解析返回 `None`。
 pub async fn read_server_metrics(
-    client: &AsyncClient,
+    client: &ClientHandle,
     ns: u16,
     timeout_duration: Duration,
 ) -> Option<ServerMetrics> {

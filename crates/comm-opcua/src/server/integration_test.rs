@@ -19,7 +19,7 @@ use crate::server::node_registry::apply_points_store;
 use comm_config::OpcuaConfig;
 use comm_core::{PointQuality, PointStore, PointValue, WriteBackQueue};
 use comm_points::PointsConfig;
-use open62541::{AsyncClient, ua};
+use open62541::ua;
 use open62541_sys::{
     UA_NS0ID_AGGREGATES, UA_NS0ID_ANALOGITEMTYPE, UA_NS0ID_BASEDATAVARIABLETYPE,
     UA_NS0ID_BASEEVENTTYPE, UA_NS0ID_BASEOBJECTTYPE, UA_NS0ID_DOUBLE, UA_NS0ID_EUINFORMATION,
@@ -1350,7 +1350,7 @@ async fn subscription_survives_transport_cut_without_resubscribe() {
         .await;
 }
 
-async fn namespace_array(client: &AsyncClient) -> Vec<String> {
+async fn namespace_array(client: &ClientHandle) -> Vec<String> {
     let value = client
         .read_value(&ua::NodeId::numeric(0, crate::NAMESPACE_ARRAY_NODE_ID))
         .await

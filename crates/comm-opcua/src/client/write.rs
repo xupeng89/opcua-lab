@@ -4,26 +4,51 @@
 //! （可安全重放）、结果未知（超时/通信中断，不能重放，避免重复写）。
 
 use anyhow::{Context, Result};
-use open62541::{AsyncClient, DataType as _, ua};
+use open62541::{DataType as _, ua};
 
 use crate::client::attributes::{
     EnumValue, read_data_type, read_enum_values, read_struct_schema, read_user_access_level,
     read_value_rank,
 };
+use crate::client::handle::ClientHandle;
+use crate::client::node_ref::NodeRef;
 use crate::common::conversion::parse_write_variant_by_rank;
 
 /// 批量写入的单项结果。
 #[derive(Debug, Clone)]
 pub struct BatchWriteItem {
-    pub node_id: ua::NodeId,
+    pub node_id: NodeRef,
     pub status: ua::StatusCode,
 }
 
 /// 已完成权限、ValueRank 与 DataType 解析的写入，可安全交给重连队列重放。
+///
+/// 写入值属于协议适配层内部表示，不向业务层直接暴露；业务层只通过
+/// [`PreparedWrite::node_id`] 获取目标引用，并原样交给 [`write_prepared`] 或写入队列。
 #[derive(Debug, Clone)]
 pub struct PreparedWrite {
-    pub node_id: ua::NodeId,
-    pub value: ua::DataValue,
+    node_id: NodeRef,
+    value: ua::DataValue,
+}
+
+impl PreparedWrite {
+    pub(crate) fn new(node_id: NodeRef, value: ua::DataValue) -> Self {
+        Self { node_id, value }
+    }
+
+    /// 预检阶段确定的目标节点引用。
+    #[must_use]
+    pub fn node_id(&self) -> &NodeRef {
+        &self.node_id
+    }
+
+    pub(crate) fn value(&self) -> &ua::DataValue {
+        &self.value
+    }
+
+    pub(crate) fn set_node_id(&mut self, node_id: NodeRef) {
+        self.node_id = node_id;
+    }
 }
 
 /// 写入失败的处置类别。
@@ -76,31 +101,28 @@ pub fn classify_write_error(error: &anyhow::Error) -> WriteFailureKind {
 
 /// 读取节点元数据并解析写入值，不真正提交。
 pub async fn prepare_typed_write(
-    client: &AsyncClient,
-    node_id: &ua::NodeId,
+    client: &ClientHandle,
+    node_id: impl Into<NodeRef>,
     input: &str,
 ) -> Result<PreparedWrite> {
-    let access = read_user_access_level(client, node_id).await?;
+    let node_id = node_id.into();
+    let access = read_user_access_level(client, &node_id).await?;
     anyhow::ensure!(access & 0x02 != 0, "当前用户没有写权限");
-    let rank = read_value_rank(client, node_id).await?;
+    let rank = read_value_rank(client, &node_id).await?;
     anyhow::ensure!(
         rank == -1 || rank == 1,
         "仅支持标量与一维数组写入，ValueRank={rank}"
     );
-    let data_type = read_data_type(client, node_id).await?;
+    let data_type = read_data_type(client, &node_id).await?;
     // 自定义枚举：接受枚举标签或定义的整数值，线上仍按 Int32 写入。
     let variant = match read_enum_values(client, &data_type).await? {
         Some(values) => parse_enum_variant(&values, input)?,
         None => match read_struct_schema(client, &data_type).await? {
             Some(schema) => crate::client::structure::encode_structure_variant(input, &schema)?,
-            None => parse_write_variant_by_rank(&data_type, rank, input)?,
+            None => parse_write_variant_by_rank(data_type.as_ua_node_id(), rank, input)?,
         },
     };
-    let value = ua::DataValue::new(variant);
-    Ok(PreparedWrite {
-        node_id: node_id.clone(),
-        value,
-    })
+    Ok(PreparedWrite::new(node_id, ua::DataValue::new(variant)))
 }
 
 /// 按枚举标签或数值解析写入值；返回 Int32 标量 Variant。
@@ -129,8 +151,11 @@ fn parse_enum_variant(values: &[EnumValue], input: &str) -> Result<ua::Variant> 
 }
 
 /// 提交一次已完成解析的写入。
-pub async fn write_prepared(client: &AsyncClient, write: &PreparedWrite) -> Result<()> {
-    client.write_value(&write.node_id, &write.value).await?;
+pub async fn write_prepared(client: &ClientHandle, write: &PreparedWrite) -> Result<()> {
+    client
+        .raw()
+        .write_value(write.node_id.as_ua_node_id(), write.value())
+        .await?;
     Ok(())
 }
 
@@ -139,8 +164,8 @@ pub async fn write_prepared(client: &AsyncClient, write: &PreparedWrite) -> Resu
 /// ValueRank = -1 表示标量，1 表示一维数组；UA 的 DataType 属性无法区分两者，
 /// 所以必须先读 ValueRank 属性再解析。
 pub async fn write_typed_value(
-    client: &AsyncClient,
-    node_id: &ua::NodeId,
+    client: &ClientHandle,
+    node_id: impl Into<NodeRef>,
     input: &str,
 ) -> Result<()> {
     let write = prepare_typed_write(client, node_id, input).await?;
@@ -150,22 +175,29 @@ pub async fn write_typed_value(
 /// 一次请求批量写入多个节点（Value 属性）。
 ///
 /// 只有整条请求失败才返回 Err；节点级错误（权限、范围、类型）在 [`BatchWriteItem`] 中返回。
-pub async fn write_values(
-    client: &AsyncClient,
-    writes: &[(ua::NodeId, ua::DataValue)],
-) -> Result<Vec<BatchWriteItem>> {
-    let nodes_to_write = writes
+pub async fn write_values<N>(
+    client: &ClientHandle,
+    writes: &[(N, ua::DataValue)],
+) -> Result<Vec<BatchWriteItem>>
+where
+    for<'a> &'a N: Into<NodeRef>,
+{
+    let normalized = writes
+        .iter()
+        .map(|(node_id, value)| (node_id.into(), value))
+        .collect::<Vec<(NodeRef, &ua::DataValue)>>();
+    let nodes_to_write = normalized
         .iter()
         .map(|(node_id, value)| {
             ua::WriteValue::init()
-                .with_node_id(node_id)
+                .with_node_id(node_id.as_ua_node_id())
                 .with_attribute_id(&ua::AttributeId::VALUE)
                 .with_value(value)
         })
         .collect::<Vec<_>>();
     let request = ua::WriteRequest::init().with_nodes_to_write(&nodes_to_write);
 
-    let response = client.service_request(request).await?;
+    let response = client.raw().service_request(request).await?;
     let Some(results) = response.results() else {
         anyhow::bail!("WriteResponse 缺少 results");
     };
@@ -174,12 +206,10 @@ pub async fn write_values(
         "WriteResponse 结果数量与请求不一致"
     );
 
-    Ok(writes
-        .iter()
-        .map(|(node_id, _)| node_id)
-        .cloned()
+    Ok(normalized
+        .into_iter()
         .zip(results)
-        .map(|(node_id, status)| BatchWriteItem { node_id, status })
+        .map(|((node_id, _), status)| BatchWriteItem { node_id, status })
         .collect())
 }
 

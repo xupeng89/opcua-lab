@@ -3,8 +3,8 @@
 use anyhow::{Context, Result};
 use futures_util::future::join_all;
 use open62541::{
-    AsyncClient, AsyncSubscription, DataType as _, MonitoredItemCreateRequestBuilder,
-    MonitoredItemHandle, MonitoredItemValue, SubscriptionBuilder, ua,
+    AsyncSubscription, DataType as _, MonitoredItemCreateRequestBuilder, MonitoredItemHandle,
+    MonitoredItemValue, SubscriptionBuilder, ua,
 };
 use open62541_sys::UA_NS0ID_BASEEVENTTYPE;
 use std::{
@@ -13,6 +13,8 @@ use std::{
 };
 use tokio::sync::mpsc;
 
+use crate::client::handle::ClientHandle;
+use crate::client::node_ref::NodeRef;
 use crate::common::conversion::{ua_datetime_to_systemtime, variant_to_string};
 
 /// 一条已解析的 OPC UA 事件。字段顺序与 [`event_select_clauses`] 一致。
@@ -237,10 +239,11 @@ pub(crate) fn parse_event_with_fields(
 
 /// 读取单个节点的 `EventNotifier` 属性；节点不支持该属性时返回错误。
 async fn read_event_notifier(
-    client: &AsyncClient,
+    client: &ClientHandle,
     node_id: &ua::NodeId,
 ) -> Result<ua::EventNotifierType> {
     let value = client
+        .raw()
         .read_attribute(node_id, ua::AttributeId::EVENTNOTIFIER_T)
         .await?;
     value
@@ -252,14 +255,18 @@ async fn read_event_notifier(
 ///
 /// 只读取候选节点的 `EventNotifier`，不依赖节点名或服务端私有约定；外部 Server
 /// 未暴露该属性或读取失败时跳过，不让单个坏节点中断整次发现。
-pub async fn discover_event_sources(
-    client: &AsyncClient,
-    candidates: &[ua::NodeId],
-) -> Vec<ua::NodeId> {
-    let checks = candidates.iter().map(|node_id| {
+pub async fn discover_event_sources<N>(client: &ClientHandle, candidates: &[N]) -> Vec<NodeRef>
+where
+    for<'a> &'a N: Into<NodeRef>,
+{
+    let node_refs = candidates
+        .iter()
+        .map(|node_id| node_id.into())
+        .collect::<Vec<NodeRef>>();
+    let checks = node_refs.iter().map(|node_id| {
         let node_id = node_id.clone();
         async move {
-            match read_event_notifier(client, &node_id).await {
+            match read_event_notifier(client, node_id.as_ua_node_id()).await {
                 Ok(notifier) if notifier.subscribe_to_events() => Some(node_id),
                 _ => None,
             }
@@ -290,24 +297,25 @@ impl EventSession {
     /// 由服务端过滤；服务端拒绝带 WhereClause 的监控项（第三方服务端不支持事件滤镜）时，
     /// 自动退回不带滤镜的订阅，改由客户端回调后置过滤兜底。
     pub async fn start(
-        client: &AsyncClient,
-        source_id: &ua::NodeId,
+        client: &ClientHandle,
+        source_id: impl Into<NodeRef>,
         tx: mpsc::UnboundedSender<EventNotification>,
         options: EventOptions,
     ) -> Result<Self> {
+        let source_id = source_id.into();
         anyhow::ensure!(options.queue_size > 0, "事件队列长度必须大于 0");
         let (_, subscription) = SubscriptionBuilder::default()
             .requested_publishing_interval(Some(options.publishing_interval))
             .requested_lifetime_count(options.lifetime_count)
             .requested_max_keep_alive_count(Some(options.max_keep_alive_count))
-            .create(client)
+            .create(client.raw())
             .await
             .context("创建事件订阅失败")?;
 
         let keepalive_tx = tx.clone();
         let items = match Self::create_items(
             &subscription,
-            source_id,
+            source_id.as_ua_node_id(),
             event_filter_with_fields(options.min_severity, &options.extra_fields),
             options.clone(),
             tx.clone(),
@@ -319,7 +327,7 @@ impl EventSession {
                 // 兼容回退：服务端不支持事件 WhereClause 时改用普通滤镜 + 客户端后置过滤。
                 Self::create_items(
                     &subscription,
-                    source_id,
+                    source_id.as_ua_node_id(),
                     event_filter_with_fields(0, &options.extra_fields),
                     options,
                     tx,

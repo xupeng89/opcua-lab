@@ -16,7 +16,7 @@ use anyhow::{Context, Result, bail, ensure};
 use comm_core::PointQuality;
 use comm_opcua::{
     client::{
-        ClientHandle, SubscriptionOptions, browse_objects, read_values, resolve_namespace,
+        ClientHandle, NodeRef, SubscriptionOptions, browse_objects, read_values, resolve_namespace,
         write_values,
     },
     managed::{ConnectionEvent, ManagedConnection, run_managed_connection},
@@ -24,7 +24,7 @@ use comm_opcua::{
     security::SecuritySettings,
 };
 use common::{TempConfig, bind_ephemeral, disconnect, free_port, spawn_server, wait_connectable};
-use open62541::{AsyncClient, ua};
+use open62541::ua;
 use std::{
     collections::HashSet,
     fs::{self, File, OpenOptions},
@@ -412,7 +412,7 @@ impl Stats {
 struct Worker {
     client: ClientHandle,
     ns: u16,
-    base_nodes: Vec<ua::NodeId>,
+    base_nodes: Vec<NodeRef>,
 }
 
 impl Worker {
@@ -466,7 +466,7 @@ impl Worker {
     }
 }
 
-async fn read_all(client: &AsyncClient, node_ids: &[ua::NodeId]) -> Result<usize> {
+async fn read_all(client: &ClientHandle, node_ids: &[NodeRef]) -> Result<usize> {
     let mut good = 0;
     for chunk in node_ids.chunks(READ_CHUNK) {
         let reads = read_values(client, chunk).await?;

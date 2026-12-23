@@ -13,12 +13,14 @@ use std::fmt;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
-use open62541::{AsyncClient, ua};
+use open62541::ua;
 use serde_json::{Map, Value, json};
 
 use crate::client::attributes::{read_enum_values, read_struct_schema};
 use crate::client::browse::{PathResolution, browse_path, translate_path};
+use crate::client::handle::ClientHandle;
 use crate::client::namespace::NamespaceScope;
+use crate::client::node_ref::NodeRef;
 use crate::client::write::{PreparedWrite, WriteFailureKind, classify_write_error, write_prepared};
 use crate::common::conversion::data_type_name;
 use crate::node_mapping::identifier_of;
@@ -112,18 +114,19 @@ pub struct WriteTarget {
 }
 
 impl WriteTarget {
-    /// 从当前会话的 `NodeId` 提取稳定身份（不保存命名空间索引）。
+    /// 从当前会话的节点引用提取稳定身份（不保存命名空间索引）。
     pub fn from_node_id(
-        node_id: &ua::NodeId,
+        node_id: impl Into<NodeRef>,
         namespace_uri: impl Into<String>,
         point_path: Option<String>,
     ) -> Result<Self> {
+        let node_id = node_id.into();
         let namespace_uri = namespace_uri.into();
         ensure!(
             !namespace_uri.trim().is_empty(),
             "写入目标的 namespace_uri 不能为空"
         );
-        let normalized = identifier_of(node_id)?;
+        let normalized = identifier_of(node_id.as_ua_node_id())?;
         let (kind, identifier) = normalized
             .split_once('=')
             .with_context(|| format!("NodeId 标识符格式异常: {normalized}"))?;
@@ -142,24 +145,27 @@ impl WriteTarget {
         })
     }
 
-    /// 用当前会话解析出的命名空间索引还原 `NodeId`。
-    pub fn to_node_id(&self, namespace_index: u16) -> Result<ua::NodeId> {
+    /// 用当前会话解析出的命名空间索引还原节点引用。
+    pub fn to_node_id(&self, namespace_index: u16) -> Result<NodeRef> {
         match self.identifier_type {
             NodeIdentifierType::Numeric => {
                 let value = self
                     .identifier
                     .parse::<u32>()
                     .with_context(|| format!("Numeric NodeId 解析失败: {}", self.identifier))?;
-                Ok(ua::NodeId::numeric(namespace_index, value))
+                Ok(NodeRef::numeric(namespace_index, value))
             }
-            NodeIdentifierType::String => Ok(ua::NodeId::string(namespace_index, &self.identifier)),
-            NodeIdentifierType::Guid => Ok(ua::NodeId::guid(
+            NodeIdentifierType::String => Ok(NodeRef::string(namespace_index, &self.identifier)),
+            NodeIdentifierType::Guid => Ok(NodeRef::from(ua::NodeId::guid(
                 namespace_index,
                 parse_guid(&self.identifier)?,
-            )),
+            ))),
             NodeIdentifierType::ByteString => {
                 let bytes = decode_hex(&self.identifier).context("ByteString NodeId 解析失败")?;
-                Ok(ua::NodeId::byte_string(namespace_index, &bytes))
+                Ok(NodeRef::from(ua::NodeId::byte_string(
+                    namespace_index,
+                    &bytes,
+                )))
             }
         }
     }
@@ -338,7 +344,11 @@ impl QueuedWrite {
     }
 
     fn to_json_value(&self) -> Result<Value> {
-        let value = self.write.value.value().context("写入队列条目缺少写入值")?;
+        let value = self
+            .write
+            .value()
+            .value()
+            .context("写入队列条目缺少写入值")?;
         Ok(json!({
             "label": &self.label,
             "server": {
@@ -360,7 +370,7 @@ impl QueuedWrite {
             "created_at_unix_ms": system_time_to_unix_ms(self.created_at)?,
             "state": self.state.as_str(),
             "replay_policy": self.replay_policy.as_str(),
-            "cached_node_id": self.write.node_id.to_string(),
+            "cached_node_id": self.write.node_id().to_string(),
             "value": encode_variant(value)?,
         }))
     }
@@ -422,10 +432,10 @@ impl QueuedWrite {
                 Some(text) => ReplayPolicy::parse(&text)?,
                 None => ReplayPolicy::NonIdempotent,
             },
-            write: PreparedWrite {
-                node_id: cached_node_id,
-                value: ua::DataValue::new(decode_variant(required_value(object, "value")?)?),
-            },
+            write: PreparedWrite::new(
+                NodeRef::from(cached_node_id),
+                ua::DataValue::new(decode_variant(required_value(object, "value")?)?),
+            ),
         })
     }
 }
@@ -583,11 +593,11 @@ pub enum WriteQueueOutcome {
 /// 3. 一次批量读取 `UserAccessLevel` / `DataType` / `ValueRank`，确认节点仍存在、
 ///    当前用户可写且待写入的 Variant 与当前类型兼容。
 pub async fn resolve_replay_target(
-    client: &AsyncClient,
+    client: &ClientHandle,
     scope: &NamespaceScope,
     target: &WriteTarget,
     value: &ua::DataValue,
-) -> Result<ua::NodeId> {
+) -> Result<NodeRef> {
     let namespace_index = scope
         .index_of(&target.namespace_uri)
         .with_context(|| format!("当前 NamespaceArray 中找不到 URI {}", target.namespace_uri))?;
@@ -613,10 +623,10 @@ pub async fn resolve_replay_target(
 }
 
 async fn resolve_point_path(
-    client: &AsyncClient,
+    client: &ClientHandle,
     namespace_index: u16,
     path: &str,
-) -> Result<ua::NodeId> {
+) -> Result<NodeRef> {
     let segments = path.split('.').collect::<Vec<_>>();
     ensure!(
         !segments.is_empty() && segments.iter().all(|segment| !segment.is_empty()),
@@ -713,7 +723,7 @@ impl PreparedValueShape {
 
     async fn ensure_compatible(
         self,
-        client: &AsyncClient,
+        client: &ClientHandle,
         data_type: &ua::NodeId,
         variant: &ua::Variant,
     ) -> Result<()> {
@@ -770,17 +780,18 @@ fn good_attribute<'a>(
 }
 
 async fn validate_replay_target(
-    client: &AsyncClient,
-    node_id: &ua::NodeId,
+    client: &ClientHandle,
+    node_id: &NodeRef,
     variant: &ua::Variant,
 ) -> Result<()> {
     let shape = PreparedValueShape::of(variant)?;
+    let raw_node_id = node_id.to_ua_node_id();
     let attributes = [
-        (node_id.clone(), ua::AttributeId::USERACCESSLEVEL),
-        (node_id.clone(), ua::AttributeId::DATATYPE),
-        (node_id.clone(), ua::AttributeId::VALUERANK),
+        (raw_node_id.clone(), ua::AttributeId::USERACCESSLEVEL),
+        (raw_node_id.clone(), ua::AttributeId::DATATYPE),
+        (raw_node_id.clone(), ua::AttributeId::VALUERANK),
     ];
-    let mut values = client.read_many_attributes(&attributes).await?;
+    let mut values = client.raw().read_many_attributes(&attributes).await?;
     ensure!(
         values.len() == attributes.len(),
         "读取目标属性返回数量不一致（期望 {}，实际 {}）",
@@ -842,7 +853,7 @@ fn block_retryable(
 /// - 可重放错误：保留在队首并返回 `Blocked { state: Retryable, .. }`
 /// - 拒绝/结果未知/超时/过期/目标变化：移除并返回 `Dropped`，绝不重放结果未知的写
 pub async fn flush_one(
-    client: &AsyncClient,
+    client: &ClientHandle,
     queue: &mut WriteQueue,
     server: &ServerIdentity,
     scope: &NamespaceScope,
@@ -857,7 +868,7 @@ pub async fn flush_one(
 
     let resolved = match tokio::time::timeout(
         timeout,
-        resolve_replay_target(client, scope, &item.target, &item.write.value),
+        resolve_replay_target(client, scope, &item.target, item.write.value()),
     )
     .await
     {
@@ -878,7 +889,7 @@ pub async fn flush_one(
             return Some(block_retryable(queue, item, reason));
         }
     };
-    item.write.node_id = resolved;
+    item.write.set_node_id(resolved);
 
     match tokio::time::timeout(timeout, write_prepared(client, &item.write)).await {
         Ok(Ok(())) => Some(WriteQueueOutcome::Wrote { label }),
@@ -1145,7 +1156,7 @@ mod tests {
 
     fn target() -> WriteTarget {
         WriteTarget::from_node_id(
-            &ua::NodeId::numeric(2, 1001),
+            ua::NodeId::numeric(2, 1001),
             "urn:dtsp:opcua:lab",
             Some("Process.Temperature".into()),
         )
@@ -1155,10 +1166,10 @@ mod tests {
     fn item(label: &str) -> QueuedWrite {
         QueuedWrite::new(
             label,
-            PreparedWrite {
-                node_id: ua::NodeId::numeric(2, 1001),
-                value: ua::DataValue::new(ua::Variant::scalar(ua::Double::new(1.0))),
-            },
+            PreparedWrite::new(
+                NodeRef::numeric(2, 1001),
+                ua::DataValue::new(ua::Variant::scalar(ua::Double::new(1.0))),
+            ),
             target(),
             server("opc.tcp://127.0.0.1:4840", Some("urn:server:a")),
             "连接中断",
@@ -1315,10 +1326,7 @@ mod tests {
         for variant in variants {
             let original = QueuedWrite::new(
                 "Process.Temperature = 42",
-                PreparedWrite {
-                    node_id: node_id.clone(),
-                    value: ua::DataValue::new(variant),
-                },
+                PreparedWrite::new(NodeRef::from(node_id.clone()), ua::DataValue::new(variant)),
                 target.clone(),
                 server("opc.tcp://127.0.0.1:4840", Some("urn:server:a")),
                 "BadServerNotConnected",
@@ -1335,9 +1343,9 @@ mod tests {
             assert_eq!(restored.created_at, original.created_at);
             assert_eq!(restored.state, original.state);
             assert_eq!(restored.replay_policy, original.replay_policy);
-            assert_eq!(restored.write.node_id, original.write.node_id);
-            let original_value = encode_variant(original.write.value.value().unwrap()).unwrap();
-            let restored_value = encode_variant(restored.write.value.value().unwrap()).unwrap();
+            assert_eq!(restored.write.node_id(), original.write.node_id());
+            let original_value = encode_variant(original.write.value().value().unwrap()).unwrap();
+            let restored_value = encode_variant(restored.write.value().value().unwrap()).unwrap();
             assert_eq!(restored_value, original_value);
         }
     }
@@ -1464,10 +1472,10 @@ mod tests {
         let current = server("opc.tcp://127.0.0.1:4840", Some("urn:server:a"));
         let mut entry = QueuedWrite::new(
             "struct field write",
-            PreparedWrite {
-                node_id: ua::NodeId::numeric(2, 1001),
-                value: ua::DataValue::new(ua::Variant::scalar(ua::Double::new(1.0))),
-            },
+            PreparedWrite::new(
+                NodeRef::numeric(2, 1001),
+                ua::DataValue::new(ua::Variant::scalar(ua::Double::new(1.0))),
+            ),
             target(),
             current.clone(),
             "连接中断",

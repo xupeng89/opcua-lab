@@ -3,17 +3,16 @@
 //! 必须在 `LocalSet` 内运行：订阅与监控项依赖 `spawn_local`。
 
 use crate::{
-    DiscoveryConfig, SERVER_STATUS_STATE_NODE_ID, SESSION_COUNT_NODE_ID,
+    DiscoveryConfig, SESSION_COUNT_NODE_ID,
     client::{
-        NamespaceScope, PointUpdate, SubscriptionOptions, SubscriptionSession,
-        browse_objects_scoped, connect_with_discovery, read_typed_value, resolve_namespaces,
-        unavailable_updates,
+        ClientHandle, NamespaceScope, NodeRef, PointUpdate, SubscriptionOptions,
+        SubscriptionSession, browse_objects_scoped, connect_with_discovery, read_typed_value,
+        resolve_namespaces, unavailable_updates,
     },
     reliability::{ConnectionStateMachine, ReliabilitySettings, RetryPolicy},
     security::SecuritySettings,
 };
 use anyhow::Result;
-use open62541::{AsyncClient, ua};
 use std::{collections::HashMap, time::Duration};
 use tokio::{
     sync::mpsc,
@@ -174,7 +173,7 @@ async fn retry_after(
 fn emit_unavailable(
     tx: &mpsc::UnboundedSender<ConnectionEvent>,
     connection_id: &str,
-    points: &[(String, ua::NodeId)],
+    points: &[(String, NodeRef)],
 ) {
     for update in unavailable_updates(points) {
         let _ = tx.send(ConnectionEvent::PointUpdate {
@@ -187,7 +186,7 @@ fn emit_unavailable(
 /// 一次已连接会话：发现点位、订阅、心跳，直到断线或接收端关闭。
 async fn session(
     connection: &ManagedConnection,
-    client: &AsyncClient,
+    client: &ClientHandle,
     state: &mut ConnectionStateMachine,
     tx: &mpsc::UnboundedSender<ConnectionEvent>,
 ) -> Result<()> {
@@ -202,7 +201,7 @@ async fn session(
     // 断线前记下会话 token；恢复时 token 变了就是服务端新建了会话，旧订阅作废。
     let session_token = client.session_token_fingerprint();
     let discovered = browse_objects_scoped(client, &scope).await?;
-    let mut points: Vec<(String, ua::NodeId)> = discovered
+    let mut points: Vec<(String, NodeRef)> = discovered
         .into_iter()
         .map(|(key, node_id)| {
             // `alias#` 只是多 ns 发现键的展示前缀；下游点位 ID 必须回到原名。
@@ -213,7 +212,7 @@ async fn session(
         .collect();
     points.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let session_node = ua::NodeId::string(scope.primary_index(), SESSION_COUNT_NODE_ID);
+    let session_node = NodeRef::string(scope.primary_index(), SESSION_COUNT_NODE_ID);
     // 没有可读点位时不建订阅，只保留心跳，避免空订阅立即触发通道关闭。
     let (mut subscription, mut updates) = if points.is_empty() {
         (None, None)
@@ -267,11 +266,7 @@ async fn session(
                 }
             }
             _ = heartbeat.tick() => {
-                let probe = timeout(
-                    settings.heartbeat_timeout,
-                    client.read_value(&ua::NodeId::numeric(0, SERVER_STATUS_STATE_NODE_ID)),
-                )
-                .await;
+                let probe = timeout(settings.heartbeat_timeout, client.probe_server_state()).await;
 
                 match probe {
                     Ok(Ok(_)) => {
@@ -334,8 +329,8 @@ async fn session(
 }
 
 async fn emit_session_count(
-    client: &AsyncClient,
-    node: &ua::NodeId,
+    client: &ClientHandle,
+    node: &NodeRef,
     connection_id: &str,
     settings: ReliabilitySettings,
     tx: &mpsc::UnboundedSender<ConnectionEvent>,

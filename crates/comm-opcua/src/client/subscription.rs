@@ -4,8 +4,8 @@ use anyhow::{Context, Result};
 use comm_config::SubscriptionConfig;
 use comm_core::PointQuality;
 use open62541::{
-    AsyncClient, AsyncMonitoredItem, AsyncSubscription, DataType as _,
-    MonitoredItemCreateRequestBuilder, SubscriptionBuilder, ua,
+    AsyncMonitoredItem, AsyncSubscription, DataType as _, MonitoredItemCreateRequestBuilder,
+    SubscriptionBuilder, ua,
 };
 use open62541_sys::{UA_DataChangeTrigger, UA_DeadbandType};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -26,6 +26,8 @@ use crate::client::diagnostics::{
     SubscriptionLifecycleState, SubscriptionSnapshot, SubscriptionTotals, monotonic_now_ms,
     wall_clock_rfc3339,
 };
+use crate::client::handle::ClientHandle;
+use crate::client::node_ref::NodeRef;
 use crate::common::conversion::{status_to_quality, ua_datetime_to_systemtime, variant_to_string};
 use crate::node_mapping::NodeMapper;
 use comm_core::PointRegistry;
@@ -119,7 +121,7 @@ fn absolute_deadband_filter(deadband: f64) -> ua::DataChangeFilter {
 }
 
 /// 只有数值型标量点位支持 Absolute 死区；数组与 Boolean/String 跳过过滤器。
-async fn supports_absolute_deadband(client: &AsyncClient, node_id: &ua::NodeId) -> bool {
+async fn supports_absolute_deadband(client: &ClientHandle, node_id: &NodeRef) -> bool {
     let Ok(data_type) = read_data_type(client, node_id).await else {
         return false;
     };
@@ -549,25 +551,39 @@ impl SubscriptionSession {
 }
 
 impl SubscriptionSession {
-    /// 按「本地点位 ID + NodeId」显式配对订阅。
-    pub async fn start(
-        client: &AsyncClient,
-        points: &[(String, open62541::ua::NodeId)],
+    /// 按「本地点位 ID + 节点引用」显式配对订阅。
+    pub async fn start<N>(
+        client: &ClientHandle,
+        points: &[(String, N)],
         tx: mpsc::UnboundedSender<PointUpdate>,
         options: SubscriptionOptions,
-    ) -> Result<Self> {
-        Self::create(client, points, tx, options, Arc::new(HashMap::new())).await
+    ) -> Result<Self>
+    where
+        for<'a> &'a N: Into<NodeRef>,
+    {
+        let targets = points
+            .iter()
+            .map(|(name, node_id)| (name.clone(), node_id.into()))
+            .collect::<Vec<(String, NodeRef)>>();
+        Self::create(client, &targets, tx, options, Arc::new(HashMap::new())).await
     }
 
     /// 同 [`Self::start`]，额外为结构点位提供 schema（值解码为 JSON 文本）。
-    pub async fn start_with_schemas(
-        client: &AsyncClient,
-        points: &[(String, open62541::ua::NodeId)],
+    pub async fn start_with_schemas<N>(
+        client: &ClientHandle,
+        points: &[(String, N)],
         tx: mpsc::UnboundedSender<PointUpdate>,
         options: SubscriptionOptions,
         schemas: HashMap<String, StructSchema>,
-    ) -> Result<Self> {
-        Self::create(client, points, tx, options, Arc::new(schemas)).await
+    ) -> Result<Self>
+    where
+        for<'a> &'a N: Into<NodeRef>,
+    {
+        let targets = points
+            .iter()
+            .map(|(name, node_id)| (name.clone(), node_id.into()))
+            .collect::<Vec<(String, NodeRef)>>();
+        Self::create(client, &targets, tx, options, Arc::new(schemas)).await
     }
 
     /// 按远程节点身份订阅：只给 NodeId，`point_id` 由 [`PointRegistry`] 反查。
@@ -576,19 +592,26 @@ impl SubscriptionSession {
     /// 而由 [`ExternalIdentity`](comm_core::ExternalIdentity) 作为唯一真相源：
     /// `NodeId → ExternalIdentity → local_id`。任一节点未映射或映射重复都直接报错，
     /// 不静默退回 NodeId 字符串（否则远端改号会变成"值写到了错误的点位"）。
-    pub async fn start_mapped(
-        client: &AsyncClient,
-        node_ids: &[open62541::ua::NodeId],
+    pub async fn start_mapped<N>(
+        client: &ClientHandle,
+        node_ids: &[N],
         mapper: &NodeMapper,
         mapping: &PointRegistry,
         tx: mpsc::UnboundedSender<PointUpdate>,
         options: SubscriptionOptions,
-    ) -> Result<Self> {
-        let mut targets = Vec::with_capacity(node_ids.len());
+    ) -> Result<Self>
+    where
+        for<'a> &'a N: Into<NodeRef>,
+    {
+        let node_refs = node_ids
+            .iter()
+            .map(|node_id| node_id.into())
+            .collect::<Vec<NodeRef>>();
+        let mut targets = Vec::with_capacity(node_refs.len());
         let mut seen = HashSet::new();
 
-        for node_id in node_ids {
-            let identity = mapper.identity(node_id)?;
+        for node_id in &node_refs {
+            let identity = mapper.identity(node_id.as_ua_node_id())?;
             let local_id = mapping
                 .local_for(&identity)
                 .with_context(|| format!("外部节点 {identity} 未映射到任何本地点位"))?;
@@ -604,8 +627,8 @@ impl SubscriptionSession {
     }
 
     async fn create(
-        client: &AsyncClient,
-        points: &[(String, open62541::ua::NodeId)],
+        client: &ClientHandle,
+        points: &[(String, NodeRef)],
         tx: mpsc::UnboundedSender<PointUpdate>,
         options: SubscriptionOptions,
         schemas: Arc<HashMap<String, StructSchema>>,
@@ -614,7 +637,7 @@ impl SubscriptionSession {
             .requested_publishing_interval(Some(options.publishing_interval))
             .requested_lifetime_count(options.lifetime_count)
             .requested_max_keep_alive_count(Some(options.max_keep_alive_count))
-            .create(client)
+            .create(client.raw())
             .await?;
         let subscription_id = subscription.subscription_id().as_u32();
         let publishing_interval_ms = response
@@ -647,7 +670,7 @@ impl SubscriptionSession {
         let mut item_controls = HashMap::with_capacity(points.len());
 
         for (name, node_id) in points {
-            let mut request = MonitoredItemCreateRequestBuilder::new([node_id.clone()])
+            let mut request = MonitoredItemCreateRequestBuilder::new([node_id.to_ua_node_id()])
                 .sampling_interval(options.sampling_interval)
                 .queue_size(options.queue_size)
                 .discard_oldest(options.discard_oldest);

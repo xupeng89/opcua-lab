@@ -3,13 +3,14 @@
 use anyhow::{Context, Result};
 use comm_config::{OpcuaConfig, OpcuaConnections};
 use comm_points::PointsConfig;
-use open62541::{AsyncClient, ua};
+use open62541::ua;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::task::LocalSet;
 
 use crate::SERVER_STATUS_STATE_NODE_ID;
 use crate::client::connection::connect_checked;
+use crate::client::handle::ClientHandle;
 use crate::client::subscription::{PointUpdate, SubscriptionOptions, SubscriptionSession};
 use crate::node_mapping::NodeMapper;
 use crate::reliability::{ConnectionStateMachine, ReliabilitySettings, RetryPolicy};
@@ -127,7 +128,7 @@ enum SessionOutcome {
 /// - `Ok(Fatal)`：点位配置与服务端节点不匹配，重连无意义；
 /// - `Err(_)`：初始化、订阅或心跳失败，调用方应退避重连。
 async fn run_connected_session(
-    client: &AsyncClient,
+    client: &ClientHandle,
     opcua: &OpcuaConfig,
     points: &PointsConfig,
     options: SubscriptionOptions,
@@ -294,7 +295,7 @@ fn remap_namespace(node_id: &ua::NodeId, new_index: u16) -> Option<ua::NodeId> {
 /// `UserAccessLevel` 校验节点仍存在且当前用户可读；通过的直接复用，未通过的交回主路径重解析。
 /// 相比重新 TranslateBrowsePaths（1 次请求 + 逐点读访问级别），这里只需 1 次批量读。
 async fn verify_cached_nodes(
-    client: &AsyncClient,
+    client: &ClientHandle,
     scope: &crate::client::NamespaceScope,
     opcua: &OpcuaConfig,
     points: &PointsConfig,
@@ -354,7 +355,7 @@ async fn verify_cached_nodes(
 /// 回退全量浏览。服务整体失败时返回 `Err`，调用方按空表处理即回退。`skip` 中的点位（已由缓存
 /// 快路径命中）不再重复解析。
 async fn resolve_points_via_translate(
-    client: &AsyncClient,
+    client: &ClientHandle,
     scope: &crate::client::NamespaceScope,
     opcua: &OpcuaConfig,
     points: &PointsConfig,
@@ -473,7 +474,7 @@ async fn resolve_points_via_translate(
 /// 两者经 [`NodeMapper`] 换成 [`ExternalIdentity`](comm_core::ExternalIdentity) 后入表；
 /// 订阅阶段只传 NodeId，由映射表反查回 local_id。
 async fn initialize_session(
-    client: &AsyncClient,
+    client: &ClientHandle,
     opcua: &OpcuaConfig,
     points: &PointsConfig,
     cache: &mut std::collections::HashMap<String, ua::NodeId>,
@@ -543,6 +544,7 @@ async fn initialize_session(
                     })
                 })
                 .cloned()
+                .map(|node_id| node_id.to_ua_node_id())
         });
         let Some(node_id) = node_id else {
             return Ok(InitOutcome::MissingPoint(point.id.clone()));

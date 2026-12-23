@@ -22,8 +22,8 @@ use comm_core::PointQuality;
 use comm_opcua::{
     SESSION_COUNT_NODE_ID,
     client::{
-        ClientHandle as ConnectionHandle, SubscriptionOptions, browse_objects, read_values,
-        resolve_namespace, write_values,
+        ClientHandle as ConnectionHandle, NodeRef, SubscriptionOptions, browse_objects,
+        read_values, resolve_namespace, write_values,
     },
     managed::{ConnectionEvent, ManagedConnection, run_managed_connection},
     reliability::ReliabilitySettings,
@@ -32,7 +32,7 @@ use comm_opcua::{
 use common::{
     TempConfig, bind_ephemeral, free_port, make_certificate, spawn_server, wait_connectable_with,
 };
-use open62541::{AsyncClient, ua};
+use open62541::ua;
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
@@ -387,7 +387,7 @@ struct Admin {
     security: SecuritySettings,
     client: Option<ConnectionHandle>,
     ns: u16,
-    ping_node: ua::NodeId,
+    ping_node: NodeRef,
     ping_seq: u64,
 }
 
@@ -473,7 +473,7 @@ impl Admin {
         item.value.as_deref()?.trim().parse().ok()
     }
 
-    async fn discover(&self) -> Result<HashMap<String, ua::NodeId>> {
+    async fn discover(&self) -> Result<HashMap<String, NodeRef>> {
         let mut discovered = browse_objects(self.client(), self.ns).await?;
         discovered.remove("ClientSessionCount");
         Ok(discovered)
@@ -790,7 +790,7 @@ async fn wait_stop(stop: &mut watch::Receiver<bool>) {
     }
 }
 
-async fn discover_base_nodes(client: &AsyncClient, points: usize) -> Result<Vec<ua::NodeId>> {
+async fn discover_base_nodes(client: &ConnectionHandle, points: usize) -> Result<Vec<NodeRef>> {
     let ns = resolve_namespace(client, NAMESPACE_URI).await?;
     let mut discovered = browse_objects(client, ns).await?;
     discovered.remove("ClientSessionCount");
@@ -806,7 +806,7 @@ async fn discover_base_nodes(client: &AsyncClient, points: usize) -> Result<Vec<
     Ok(nodes)
 }
 
-async fn read_all_good(client: &AsyncClient, node_ids: &[ua::NodeId]) -> Result<usize> {
+async fn read_all_good(client: &ConnectionHandle, node_ids: &[NodeRef]) -> Result<usize> {
     for chunk in node_ids.chunks(READ_CHUNK) {
         let reads = read_values(client, chunk).await?;
         ensure!(reads.len() == chunk.len(), "批量读返回数量不一致");
@@ -1909,7 +1909,7 @@ fn ensure_no_reconnect_during(
     Ok(())
 }
 
-async fn read_single_f64(client: &AsyncClient, node: &ua::NodeId) -> Result<f64> {
+async fn read_single_f64(client: &ConnectionHandle, node: &ua::NodeId) -> Result<f64> {
     let reads = timeout(OP_TIMEOUT, read_values(client, std::slice::from_ref(node)))
         .await
         .context("单点读取超时")?

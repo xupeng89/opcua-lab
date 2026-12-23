@@ -1,7 +1,7 @@
 //! 地址空间浏览与点位发现。
 
 use anyhow::{Context, Result};
-use open62541::{AsyncClient, DataType as _, ua};
+use open62541::{DataType as _, ua};
 use open62541_sys::{UA_NS0ID_HASPROPERTY, UA_NS0ID_HIERARCHICALREFERENCES};
 use std::collections::{HashMap, HashSet};
 
@@ -9,6 +9,7 @@ use crate::client::attributes::{
     PointMetadata, read_access_level, read_data_type, read_point_metadata_with_data_type,
     read_user_access_level, read_value_rank,
 };
+use crate::client::handle::ClientHandle;
 use crate::client::namespace::{NamespaceScope, strip_namespace_prefix};
 use crate::client::node_ref::NodeRef;
 
@@ -97,16 +98,16 @@ impl BrowseNode {
 ///
 /// 返回「层级路径 → NodeId」，例如 `Plant.Line1.Temperature`；
 /// 路径保证不同分支的同名点位不会互相覆盖。
-pub async fn browse_objects(client: &AsyncClient, ns: u16) -> Result<HashMap<String, ua::NodeId>> {
+pub async fn browse_objects(client: &ClientHandle, ns: u16) -> Result<HashMap<String, NodeRef>> {
     let scope = NamespaceScope::single(ns);
     browse_objects_scoped(client, &scope).await
 }
 
 /// 多命名空间发现：根层对象带 `alias#` 前缀，子层只拼普通名称。
 pub async fn browse_objects_scoped(
-    client: &AsyncClient,
+    client: &ClientHandle,
     scope: &NamespaceScope,
-) -> Result<HashMap<String, ua::NodeId>> {
+) -> Result<HashMap<String, NodeRef>> {
     // 服务端业务对象层级上限按配置校验保证无环，这里用统一深度上限防御异常 Server。
     let tree = browse_tree_scoped(client, NodeRef::ns0(85), scope, MAX_BROWSE_DEPTH).await?;
     let mut discovered = HashMap::new();
@@ -117,7 +118,7 @@ pub async fn browse_objects_scoped(
 fn collect_variables(
     nodes: &[BrowseNode],
     prefix: &str,
-    discovered: &mut HashMap<String, ua::NodeId>,
+    discovered: &mut HashMap<String, NodeRef>,
 ) {
     for node in nodes {
         let name = strip_namespace_prefix(&node.browse_name);
@@ -133,7 +134,7 @@ fn collect_variables(
                 .user_access_level
                 .is_some_and(|level| level & 0x01 != 0)
             {
-                discovered.insert(path, node.node_id.to_ua_node_id());
+                discovered.insert(path, node.node_id.clone());
             }
         } else {
             collect_variables(&node.children, &path, discovered);
@@ -142,15 +143,15 @@ fn collect_variables(
 }
 
 async fn browse_all(
-    client: &AsyncClient,
+    client: &ClientHandle,
     node_id: &ua::NodeId,
 ) -> Result<Vec<ua::ReferenceDescription>> {
     let description = ua::BrowseDescription::default().with_node_id(node_id);
 
-    let (mut references, mut continuation_point) = client.browse(&description).await?;
+    let (mut references, mut continuation_point) = client.raw().browse(&description).await?;
 
     while let Some(point) = continuation_point {
-        let mut results = client.browse_next(&[point]).await?;
+        let mut results = client.raw().browse_next(&[point]).await?;
 
         let result = results.pop().context("BrowseNext 没有返回结果")?;
 
@@ -164,7 +165,7 @@ async fn browse_all(
 }
 
 pub async fn browse_tree(
-    client: &AsyncClient,
+    client: &ClientHandle,
     root: impl Into<NodeRef>,
     namespace_index: u16,
     max_depth: usize,
@@ -175,7 +176,7 @@ pub async fn browse_tree(
 
 /// 多命名空间浏览：只保留 scope 声明的命名空间；根层节点按 `alias#` 命名。
 pub async fn browse_tree_scoped(
-    client: &AsyncClient,
+    client: &ClientHandle,
     root: impl Into<NodeRef>,
     scope: &NamespaceScope,
     max_depth: usize,
@@ -237,7 +238,7 @@ pub async fn browse_tree_scoped(
             let root_level = depth == 0 && parent_path.is_empty();
 
             let data_type = if node_class.is_variable() {
-                Some(NodeRef::from(read_data_type(client, &child_id).await?))
+                Some(read_data_type(client, &child_id).await?)
             } else {
                 None
             };
@@ -261,7 +262,7 @@ pub async fn browse_tree_scoped(
 
             // 元数据是可选增强：读不到不影响节点发现本身。
             let metadata = if node_class.is_variable() {
-                read_point_metadata_with_data_type(client, &child_id, data_type.as_deref())
+                read_point_metadata_with_data_type(client, &child_id, data_type.as_ref())
                     .await
                     .ok()
             } else {
@@ -309,7 +310,7 @@ pub async fn browse_tree_scoped(
 /// 层级路径解析结果：唯一命中，或服务可达但路径不存在/不唯一。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PathResolution {
-    Found(ua::NodeId),
+    Found(NodeRef),
     NotFound(String),
 }
 
@@ -318,7 +319,7 @@ pub(crate) enum PathResolution {
 /// 服务调用本身失败（如断线）返回 `Err`；服务返回非 Good、无目标、多目标或远端目标
 /// 归一为 [`PathResolution::NotFound`]，由调用方决定是否回退 Browse。
 pub(crate) async fn translate_path(
-    client: &AsyncClient,
+    client: &ClientHandle,
     namespace_index: u16,
     segments: &[&str],
 ) -> Result<PathResolution> {
@@ -348,6 +349,7 @@ pub(crate) async fn translate_path(
         .with_relative_path(&relative_path);
 
     let mut results = client
+        .raw()
         .translate_browse_paths_to_node_ids(&[browse_path])
         .await?;
     let Some(result) = results.pop() else {
@@ -390,14 +392,14 @@ pub(crate) async fn translate_path(
             node_id.namespace_index()
         )));
     }
-    Ok(PathResolution::Found(node_id))
+    Ok(PathResolution::Found(NodeRef::from(node_id)))
 }
 
 /// 回退 Browse：从 Objects 根逐层匹配 `A.B.C`，必须唯一命中。
 ///
 /// 服务调用失败返回 `Err`；无匹配或多于一个匹配返回 [`PathResolution::NotFound`]。
 pub(crate) async fn browse_path(
-    client: &AsyncClient,
+    client: &ClientHandle,
     namespace_index: u16,
     segments: &[&str],
 ) -> Result<PathResolution> {
@@ -449,7 +451,7 @@ pub(crate) async fn browse_path(
         )));
     }
     match current.pop() {
-        Some(node_id) => Ok(PathResolution::Found(node_id)),
+        Some(node_id) => Ok(PathResolution::Found(NodeRef::from(node_id))),
         None => Ok(PathResolution::NotFound("Browse 未找到匹配节点".into())),
     }
 }

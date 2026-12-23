@@ -15,11 +15,11 @@ mod common;
 
 use anyhow::{Context, Result, ensure};
 use comm_opcua::client::{
-    SubscriptionOptions, SubscriptionSession, browse_objects, read_values, resolve_namespace,
-    write_values,
+    ClientHandle, NodeRef, SubscriptionOptions, SubscriptionSession, browse_objects, read_values,
+    resolve_namespace, write_values,
 };
 use common::{TempConfig, free_port, server_toml, spawn_server, wait_connectable};
-use open62541::{AsyncClient, ua};
+use open62541::ua;
 use std::{
     collections::HashSet,
     time::{Duration, Instant},
@@ -62,7 +62,7 @@ access = "read_write"
 }
 
 /// 分块批量读取全部节点，返回成功读取的数量。
-async fn read_all(client: &AsyncClient, node_ids: &[ua::NodeId]) -> Result<usize> {
+async fn read_all(client: &ClientHandle, node_ids: &[NodeRef]) -> Result<usize> {
     let mut good = 0;
     for chunk in node_ids.chunks(READ_CHUNK) {
         let reads = read_values(client, chunk).await?;
@@ -82,7 +82,7 @@ async fn read_all(client: &AsyncClient, node_ids: &[ua::NodeId]) -> Result<usize
 }
 
 /// 分块批量写入固定值，所有节点都应成功。
-async fn write_all(client: &AsyncClient, node_ids: &[ua::NodeId], value: f64) -> Result<usize> {
+async fn write_all(client: &ClientHandle, node_ids: &[NodeRef], value: f64) -> Result<usize> {
     let mut good = 0;
     for chunk in node_ids.chunks(READ_CHUNK) {
         let writes: Vec<_> = chunk
@@ -165,8 +165,7 @@ async fn run_stress(
     );
 
     // 订阅依赖 spawn_local，必须在 LocalSet 内创建。
-    let points: Vec<(String, ua::NodeId)> =
-        names.into_iter().zip(node_ids.iter().cloned()).collect();
+    let points: Vec<(String, NodeRef)> = names.into_iter().zip(node_ids.iter().cloned()).collect();
     let local = LocalSet::new();
     let subscription_started = local
         .run_until(async {

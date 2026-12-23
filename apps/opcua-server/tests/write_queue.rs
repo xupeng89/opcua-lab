@@ -4,16 +4,16 @@ mod common;
 
 use anyhow::{Context, Result};
 use comm_opcua::client::{
-    NamespaceScope, QueuedWrite, ReplayPolicy, ServerIdentity, WriteFailureKind, WriteQueue,
-    WriteQueueOutcome, WriteQueueState, WriteTarget, browse_objects, browse_objects_scoped,
-    classify_write_error, flush_one, prepare_typed_write, read_typed_value, resolve_namespaces,
-    write_prepared,
+    ClientHandle, NamespaceScope, QueuedWrite, ReplayPolicy, ServerIdentity, WriteFailureKind,
+    WriteQueue, WriteQueueOutcome, WriteQueueState, WriteTarget, browse_objects,
+    browse_objects_scoped, classify_write_error, flush_one, prepare_typed_write, read_typed_value,
+    resolve_namespaces, write_prepared,
 };
 use common::{
     TempConfig, bind_ephemeral, free_port, server_toml, server_toml_with_namespaces, spawn_server,
     wait_connectable,
 };
-use open62541::{AsyncClient, ua};
+use open62541::ua;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::{
@@ -121,7 +121,7 @@ initial_value = 25.0
 access = "read_only"
 "#;
 
-async fn scope_for(client: &AsyncClient, uris: &[&str]) -> Result<NamespaceScope> {
+async fn scope_for(client: &ClientHandle, uris: &[&str]) -> Result<NamespaceScope> {
     let uris = uris.iter().map(|uri| (*uri).to_owned()).collect::<Vec<_>>();
     let indices = resolve_namespaces(client, &uris).await?;
     NamespaceScope::new(&uris, &indices, &Default::default())

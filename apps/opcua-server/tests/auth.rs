@@ -8,15 +8,14 @@ mod common;
 
 use anyhow::{Context, Result, ensure};
 use comm_opcua::client::{
-    MAX_BROWSE_DEPTH, NamespaceScope, browse_tree_scoped, resolve_namespaces,
+    ClientHandle, MAX_BROWSE_DEPTH, NamespaceScope, browse_tree_scoped, resolve_namespaces,
 };
 use common::{
     NOTIFICATION_TIMEOUT, disconnect, free_port, prepare_secure_config, spawn_server,
     wait_connectable_with,
 };
 use open62541::{
-    AsyncClient, AsyncMonitoredItem, DataType as _, MonitoredItemCreateRequestBuilder,
-    SubscriptionBuilder, ua,
+    AsyncMonitoredItem, DataType as _, MonitoredItemCreateRequestBuilder, SubscriptionBuilder, ua,
 };
 use std::time::Duration;
 use tokio::time::timeout;
@@ -57,14 +56,14 @@ fn browse_description(node_id: &ua::NodeId) -> ua::BrowseDescription {
     ua::BrowseDescription::default().with_node_id(node_id)
 }
 
-async fn namespace_scope(client: &AsyncClient) -> Result<NamespaceScope> {
+async fn namespace_scope(client: &ClientHandle) -> Result<NamespaceScope> {
     let uris = vec![NAMESPACE_URI.to_owned()];
     let indices = resolve_namespaces(client, &uris).await?;
     NamespaceScope::new(&uris, &indices, &Default::default())
 }
 
 async fn read_attribute_matrix(
-    client: &AsyncClient,
+    client: &ClientHandle,
     node_id: &ua::NodeId,
 ) -> Result<Vec<(&'static str, String, bool)>> {
     let attributes = [
@@ -106,7 +105,7 @@ fn path_result_summary(result: &ua::BrowsePathResult) -> (String, Vec<String>) {
     (status, targets)
 }
 
-async fn subscribe_initial_value(client: &AsyncClient, node_id: &ua::NodeId) -> Result<f64> {
+async fn subscribe_initial_value(client: &ClientHandle, node_id: &ua::NodeId) -> Result<f64> {
     let (_, subscription) = SubscriptionBuilder::default()
         .requested_publishing_interval(Some(Duration::from_millis(100)))
         .create(client)
@@ -127,7 +126,7 @@ async fn subscribe_initial_value(client: &AsyncClient, node_id: &ua::NodeId) -> 
 }
 
 async fn subscribe_probe(
-    client: &AsyncClient,
+    client: &ClientHandle,
     node_id: &ua::NodeId,
 ) -> Result<(Option<ua::StatusCode>, Option<f64>)> {
     let (_, subscription) = SubscriptionBuilder::default()
@@ -180,7 +179,7 @@ fn references_contain(
 
 /// 使用指定页大小显式走 Browse + BrowseNext，返回合并引用、总页数与续点页数。
 async fn browse_all_pages(
-    client: &AsyncClient,
+    client: &ClientHandle,
     node_id: &ua::NodeId,
     max_references_per_node: u32,
 ) -> Result<(Vec<ua::ReferenceDescription>, usize, usize)> {
@@ -576,7 +575,7 @@ write_roles = ["operator"]
 "#;
 
 async fn read_access_level(
-    client: &AsyncClient,
+    client: &ClientHandle,
     node_id: &ua::NodeId,
     attribute: &ua::AttributeId,
 ) -> Result<Option<u8>> {
@@ -587,7 +586,7 @@ async fn read_access_level(
         .map(|byte| byte.value()))
 }
 
-async fn read_double_value(client: &AsyncClient, node_id: &ua::NodeId) -> Result<Option<f64>> {
+async fn read_double_value(client: &ClientHandle, node_id: &ua::NodeId) -> Result<Option<f64>> {
     let value = client.read_value(node_id).await?;
     Ok(value
         .value()

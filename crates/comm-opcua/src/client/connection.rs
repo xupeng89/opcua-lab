@@ -93,17 +93,18 @@ fn has_credentials(security: &SecuritySettings) -> bool {
 /// 读 Server 的 NamespaceArray，把命名空间 URI 解析成当前会话的运行时索引。
 ///
 /// 索引只是本次会话的下标，Server 重启后可能变化；不要持久化。
-pub async fn resolve_namespace(client: &AsyncClient, uri: &str) -> Result<u16> {
+pub async fn resolve_namespace(client: &ClientHandle, uri: &str) -> Result<u16> {
     Ok(resolve_namespaces(client, std::slice::from_ref(&uri.to_owned())).await?[0])
 }
 
 /// 一次读取 NamespaceArray，把多个配置 URI 解析成当前会话索引。
 ///
 /// 任何 URI 缺失都会统一报错并列出全部缺失项，不静默降级成部分命名空间。
-pub async fn resolve_namespaces(client: &AsyncClient, uris: &[String]) -> Result<Vec<u16>> {
+pub async fn resolve_namespaces(client: &ClientHandle, uris: &[String]) -> Result<Vec<u16>> {
     anyhow::ensure!(!uris.is_empty(), "命名空间 URI 列表不能为空");
 
     let value = client
+        .raw()
         .read_value(&ua::NodeId::numeric(0, NAMESPACE_ARRAY_NODE_ID))
         .await?;
     let variant = value.value().context("NamespaceArray 没有 Value")?;

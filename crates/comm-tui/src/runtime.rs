@@ -350,10 +350,7 @@ async fn connect(
         discovered.len(),
         scope.primary_index()
     ));
-    let mut points: Vec<(String, NodeRef)> = discovered
-        .into_iter()
-        .map(|(name, node_id)| (name, node_id.into()))
-        .collect();
+    let mut points: Vec<(String, NodeRef)> = discovered.into_iter().collect();
     points.sort_by(|a, b| a.0.cmp(&b.0));
     // 换根后树内路径会变短，实时值要靠 NodeId 反查订阅路径。
     app.point_names = points
@@ -454,18 +451,19 @@ async fn commit_prepared_write(
                     ));
                     return;
                 }
-                let Some(namespace_uri) = context.scope.uri_of(prepared.node_id.namespace_index())
+                let Some(namespace_uri) =
+                    context.scope.uri_of(prepared.node_id().namespace_index())
                 else {
                     app.log(format!(
                         "Write {} cannot be queued: namespace index {} is not declared; dropped: {error:#}",
                         request.target,
-                        prepared.node_id.namespace_index()
+                        prepared.node_id().namespace_index()
                     ));
                     return;
                 };
                 let point_path = context.scope.strip_alias_prefix(request.point_path);
                 let target = match WriteTarget::from_node_id(
-                    &prepared.node_id,
+                    prepared.node_id(),
                     namespace_uri,
                     Some(point_path.to_owned()),
                 ) {
@@ -574,16 +572,9 @@ async fn session<U: SessionUi>(
     // 分组选择在会话内保留：重连后仍按当前范围重建订阅。
     let (subscribed_points, missing) = points_for_subscription(app, &points);
     log_missing_points(app, &missing);
-    let to_ua_points = |targets: &[(String, NodeRef)]| {
-        targets
-            .iter()
-            .map(|(name, id)| (name.clone(), id.to_ua_node_id()))
-            .collect::<Vec<_>>()
-    };
-    let subscription_targets = to_ua_points(&subscribed_points);
     let mut subscription = match SubscriptionSession::start_with_schemas(
         client,
-        &subscription_targets,
+        &subscribed_points,
         tx,
         *subscription_options,
         struct_schemas(app, &subscribed_points),
@@ -617,13 +608,9 @@ async fn session<U: SessionUi>(
         .map(|entry| entry.node_id.clone())
         .take(256)
         .collect();
-    let event_source_ids: Vec<_> = event_candidates
-        .iter()
-        .map(NodeRef::to_ua_node_id)
-        .collect();
     let event_sources = tokio::time::timeout(
         settings.heartbeat_timeout,
-        discover_event_sources(client, &event_source_ids),
+        discover_event_sources(client, &event_candidates),
     )
     .await
     .unwrap_or_default();
@@ -715,10 +702,9 @@ async fn session<U: SessionUi>(
                                 .iter()
                                 .map(|id| schema_for_node(app, id))
                                 .collect::<Vec<_>>();
-                            let ua_ids: Vec<_> = ids.iter().map(NodeRef::to_ua_node_id).collect();
                             match tokio::time::timeout(
                                 settings.heartbeat_timeout,
-                                read_values_with_schemas(client, &ua_ids, &schemas),
+                                read_values_with_schemas(client, &ids, &schemas),
                             )
                             .await
                             {
@@ -727,7 +713,7 @@ async fn session<U: SessionUi>(
                                     let mut bad = 0;
                                     for item in items {
                                         for (name, id) in &points {
-                                            if id.as_ua_node_id() != &item.node_id {
+                                            if id != &item.node_id {
                                                 continue;
                                             }
                                             app.values.insert(
@@ -760,10 +746,9 @@ async fn session<U: SessionUi>(
                             } else {
                                 subscription_options.publishing_interval = next;
                                 let (new_tx, new_rx) = mpsc::unbounded_channel::<PointUpdate>();
-                                let subscription_targets = to_ua_points(&target);
                                 match SubscriptionSession::start_with_schemas(
                                     client,
-                                    &subscription_targets,
+                                    &target,
                                     new_tx,
                                     *subscription_options,
                                     struct_schemas(app, &target),
@@ -827,10 +812,9 @@ async fn session<U: SessionUi>(
                             let (target, missing) = points_for_subscription(app, &points);
                             log_missing_points(app, &missing);
                             let (new_tx, new_rx) = mpsc::unbounded_channel::<PointUpdate>();
-                            let subscription_targets = to_ua_points(&target);
                             match SubscriptionSession::start_with_schemas(
                                 client,
-                                &subscription_targets,
+                                &target,
                                 new_tx,
                                 *subscription_options,
                                 struct_schemas(app, &target),

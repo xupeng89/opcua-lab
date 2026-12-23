@@ -19,7 +19,7 @@ use comm_opcua::{
         inspect_file, issue_leaf, plan_server_rotation, rotate_server_leaf, write_generated,
     },
 };
-use open62541::{AsyncClient, ua};
+use open62541::ua;
 use std::{
     collections::HashSet,
     io::{BufRead, BufReader},
@@ -759,7 +759,7 @@ async fn wait_connectable(endpoint: &str, security: &SecuritySettings) -> Result
 }
 
 /// 读取标准 NamespaceArray 节点：连接存活时成功，服务端消失后在超时内失败。
-async fn probe_read(client: &AsyncClient) -> bool {
+async fn probe_read(client: &ClientHandle) -> bool {
     let node = ua::NodeId::numeric(0, NAMESPACE_ARRAY_NODE);
     timeout(PROBE_TIMEOUT, client.read_value(&node))
         .await
@@ -767,7 +767,7 @@ async fn probe_read(client: &AsyncClient) -> bool {
 }
 
 /// 读取服务端每秒刷新的会话数节点。
-async fn session_count(client: &AsyncClient, node: &ua::NodeId) -> Option<usize> {
+async fn session_count(client: &ClientHandle, node: &ua::NodeId) -> Option<usize> {
     let value = timeout(PROBE_TIMEOUT, client.read_value(node))
         .await
         .ok()?
@@ -778,7 +778,11 @@ async fn session_count(client: &AsyncClient, node: &ua::NodeId) -> Option<usize>
         .map(|count| count.value() as usize)
 }
 
-async fn wait_for_sessions(client: &AsyncClient, node: &ua::NodeId, expected: usize) -> Result<()> {
+async fn wait_for_sessions(
+    client: &ClientHandle,
+    node: &ua::NodeId,
+    expected: usize,
+) -> Result<()> {
     let deadline = Instant::now() + WAIT_TIMEOUT;
     loop {
         if session_count(client, node)

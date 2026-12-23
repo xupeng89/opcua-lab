@@ -11,9 +11,11 @@ use super::attributes::{
     EnumValue, StructFieldKind, StructFieldMeta, StructSchema, read_data_type, read_struct_schema,
     read_user_access_level, read_value_rank,
 };
+use super::handle::ClientHandle;
+use super::node_ref::NodeRef;
 use super::write::PreparedWrite;
 use anyhow::{Context, Result, bail, ensure};
-use open62541::{AsyncClient, ua};
+use open62541::ua;
 use serde_json::{Map, Value};
 
 /// 把收到的 ExtensionObject 结构值解码成 JSON 字符串。
@@ -238,7 +240,7 @@ fn encode_scalar(raw: &Value, field: &StructFieldMeta, bytes: &mut Vec<u8>) -> R
 }
 
 /// 解析节点 DataType 对应的自定义结构 schema；非结构节点报错。
-async fn struct_schema_of(client: &AsyncClient, node_id: &ua::NodeId) -> Result<StructSchema> {
+async fn struct_schema_of(client: &ClientHandle, node_id: &NodeRef) -> Result<StructSchema> {
     let data_type = read_data_type(client, node_id).await?;
     read_struct_schema(client, &data_type)
         .await?
@@ -271,13 +273,14 @@ fn field_meta<'a>(
 /// 字符串字段返回原文（不带引号），数值/布尔返回文本；节点不是自定义结构或
 /// 字段不存在时报错。
 pub async fn read_struct_field(
-    client: &AsyncClient,
-    node_id: &ua::NodeId,
+    client: &ClientHandle,
+    node_id: impl Into<NodeRef>,
     field: &str,
 ) -> Result<String> {
-    let schema = struct_schema_of(client, node_id).await?;
+    let node_id = node_id.into();
+    let schema = struct_schema_of(client, &node_id).await?;
     let meta = field_meta(&schema, field)?;
-    let value = client.read_value(node_id).await?;
+    let value = client.raw().read_value(node_id.as_ua_node_id()).await?;
     let variant = value.value().context("节点 Value 为空")?;
     let object = decode_struct_object(variant, &schema)?;
     let raw = object
@@ -292,30 +295,28 @@ pub async fn read_struct_field(
 /// 服务端 schema 重新编码为整值 ExtensionObject。协议层没有 CAS，并发写同一结构
 /// 点时后写覆盖先写。
 pub async fn prepare_struct_field_write(
-    client: &AsyncClient,
-    node_id: &ua::NodeId,
+    client: &ClientHandle,
+    node_id: impl Into<NodeRef>,
     field: &str,
     input: &str,
 ) -> Result<PreparedWrite> {
-    let access = read_user_access_level(client, node_id).await?;
+    let node_id = node_id.into();
+    let access = read_user_access_level(client, &node_id).await?;
     ensure!(access & 0x02 != 0, "当前用户没有写权限");
-    let rank = read_value_rank(client, node_id).await?;
+    let rank = read_value_rank(client, &node_id).await?;
     ensure!(rank == -1, "结构点位只支持标量写入，ValueRank={rank}");
-    let schema = struct_schema_of(client, node_id).await?;
+    let schema = struct_schema_of(client, &node_id).await?;
     let meta = field_meta(&schema, field)?;
     let parsed =
         parse_field_input(meta, input).with_context(|| format!("结构字段 {field} 类型不匹配"))?;
 
-    let value = client.read_value(node_id).await?;
+    let value = client.raw().read_value(node_id.as_ua_node_id()).await?;
     let variant = value.value().context("节点 Value 为空")?;
     let mut object = decode_struct_object(variant, &schema)?;
     object.insert(field.to_owned(), parsed);
     let variant = encode_structure_variant(&Value::Object(object).to_string(), &schema)
         .with_context(|| format!("编码结构字段 {field} 失败"))?;
-    Ok(PreparedWrite {
-        node_id: node_id.clone(),
-        value: ua::DataValue::new(variant),
-    })
+    Ok(PreparedWrite::new(node_id, ua::DataValue::new(variant)))
 }
 
 #[cfg(test)]

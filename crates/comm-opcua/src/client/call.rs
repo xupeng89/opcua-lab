@@ -4,10 +4,11 @@
 //! `idempotent` 后自行决定。这里只保证“超时即失败”，不会在后台继续等待。
 
 use anyhow::{Context, Result, bail};
-use open62541::{AsyncClient, Error, ua};
+use open62541::{Error, ua};
 use std::{ops::Deref, time::Duration};
 use thiserror::Error;
 
+use crate::client::handle::ClientHandle;
 use crate::client::node_ref::NodeRef;
 use crate::common::conversion::variant_to_string;
 
@@ -166,11 +167,12 @@ pub struct MethodArgument {
 
 /// 读取方法节点的 `InputArguments` 列表；没有该属性时返回空列表。
 pub async fn read_method_arguments(
-    client: &AsyncClient,
-    method_id: &ua::NodeId,
+    client: &ClientHandle,
+    method_id: impl Into<NodeRef>,
 ) -> Result<Vec<MethodArgument>> {
-    let description = ua::BrowseDescription::default().with_node_id(method_id);
-    let (references, _) = client.browse(&description).await?;
+    let method_id = method_id.into();
+    let description = ua::BrowseDescription::default().with_node_id(method_id.as_ua_node_id());
+    let (references, _) = client.raw().browse(&description).await?;
     let Some(reference) = references
         .iter()
         .find(|reference| reference.browse_name().name().as_str() == Some("InputArguments"))
@@ -180,6 +182,7 @@ pub async fn read_method_arguments(
 
     let node_id = reference.node_id().node_id().clone();
     let value = client
+        .raw()
         .read_value(&node_id)
         .await
         .context("读取 InputArguments 失败")?;
@@ -281,15 +284,21 @@ fn split_method_arguments(input: &str) -> Vec<&str> {
 
 /// 调用方法并返回输出参数；超时返回 [`MethodCallError::Timeout`]。
 pub async fn call_method(
-    client: &AsyncClient,
-    object_id: &ua::NodeId,
-    method_id: &ua::NodeId,
+    client: &ClientHandle,
+    object_id: impl Into<NodeRef>,
+    method_id: impl Into<NodeRef>,
     input_arguments: &[ua::Variant],
     timeout: Duration,
 ) -> Result<MethodOutputs, MethodCallError> {
+    let object_id = object_id.into();
+    let method_id = method_id.into();
     match tokio::time::timeout(
         timeout,
-        client.call_method(object_id, method_id, input_arguments),
+        client.raw().call_method(
+            object_id.as_ua_node_id(),
+            method_id.as_ua_node_id(),
+            input_arguments,
+        ),
     )
     .await
     {
@@ -301,9 +310,9 @@ pub async fn call_method(
 
 /// 使用 [`DEFAULT_CALL_TIMEOUT`] 的便捷入口。
 pub async fn call_method_with_default_timeout(
-    client: &AsyncClient,
-    object_id: &ua::NodeId,
-    method_id: &ua::NodeId,
+    client: &ClientHandle,
+    object_id: impl Into<NodeRef>,
+    method_id: impl Into<NodeRef>,
     input_arguments: &[ua::Variant],
 ) -> Result<MethodOutputs, MethodCallError> {
     call_method(

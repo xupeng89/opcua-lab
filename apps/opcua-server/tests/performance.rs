@@ -19,11 +19,11 @@ mod common;
 use anyhow::{Context, Result, ensure};
 use comm_core::PointQuality;
 use comm_opcua::client::{
-    SubscriptionOptions, SubscriptionSession, browse_objects, read_values, resolve_namespace,
-    write_values,
+    ClientHandle, NodeRef, SubscriptionOptions, SubscriptionSession, browse_objects, read_values,
+    resolve_namespace, write_values,
 };
 use common::{TempConfig, free_port, server_toml, spawn_server, wait_connectable};
-use open62541::{AsyncClient, ua};
+use open62541::ua;
 use serde::Serialize;
 use std::{
     cell::Cell,
@@ -405,11 +405,7 @@ fn all_reads_good(items: &[comm_opcua::client::BatchReadItem], expected: usize) 
     items.len() == expected && items.iter().all(read_item_is_good)
 }
 
-async fn read_all(
-    client: &AsyncClient,
-    node_ids: &[ua::NodeId],
-    chunk_size: usize,
-) -> Result<usize> {
+async fn read_all(client: &ClientHandle, node_ids: &[NodeRef], chunk_size: usize) -> Result<usize> {
     let mut good = 0;
     for chunk in node_ids.chunks(chunk_size) {
         let reads = read_values(client, chunk).await?;
@@ -425,8 +421,8 @@ async fn read_all(
 }
 
 async fn write_all(
-    client: &AsyncClient,
-    node_ids: &[ua::NodeId],
+    client: &ClientHandle,
+    node_ids: &[NodeRef],
     value: f64,
     chunk_size: usize,
 ) -> Result<usize> {
@@ -454,7 +450,7 @@ async fn write_all(
     Ok(good)
 }
 
-async fn read_single_good(client: &AsyncClient, node_id: &ua::NodeId) -> Result<()> {
+async fn read_single_good(client: &ClientHandle, node_id: &NodeRef) -> Result<()> {
     let reads = read_values(client, std::slice::from_ref(node_id)).await?;
     ensure!(
         all_reads_good(&reads, 1),
@@ -464,7 +460,7 @@ async fn read_single_good(client: &AsyncClient, node_id: &ua::NodeId) -> Result<
     Ok(())
 }
 
-async fn write_single(client: &AsyncClient, node_id: &ua::NodeId, value: f64) -> Result<()> {
+async fn write_single(client: &ClientHandle, node_id: &NodeRef, value: f64) -> Result<()> {
     let writes = [(
         node_id.clone(),
         ua::DataValue::new(ua::Variant::scalar(ua::Double::new(value))),
@@ -526,10 +522,10 @@ fn collect_metadata() -> PerfMetadata {
 }
 
 async fn collect_subscription_metrics(
-    client: &AsyncClient,
-    points: &[(String, ua::NodeId)],
+    client: &ClientHandle,
+    points: &[(String, NodeRef)],
     first_name: &str,
-    first_node: &ua::NodeId,
+    first_node: &NodeRef,
     count: usize,
     notify_rounds: usize,
 ) -> Result<(f64, f64, LatencyStats)> {
@@ -611,7 +607,7 @@ async fn collect_subscription_metrics(
 
 async fn collect_load_metrics(
     endpoint: &str,
-    node_ids: &[ua::NodeId],
+    node_ids: &[NodeRef],
     params: PerfParams,
 ) -> Result<LoadStats> {
     let clients = {
@@ -790,7 +786,7 @@ async fn run_performance(params: PerfParams) -> Result<PerfScenario> {
         "批量写后抽样回读失败"
     );
 
-    let points: Vec<(String, ua::NodeId)> = names
+    let points: Vec<(String, NodeRef)> = names
         .iter()
         .cloned()
         .zip(node_ids.iter().cloned())

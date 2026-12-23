@@ -3,7 +3,7 @@
 mod common;
 
 use anyhow::{Context, Result};
-use comm_opcua::client::{browse_objects, read_typed_value, resolve_namespace};
+use comm_opcua::client::{ClientHandle, browse_objects, read_typed_value, resolve_namespace};
 use common::{TestServer, free_port, wait_connectable};
 use open62541::ClientBuilder;
 use std::time::Duration;
@@ -34,10 +34,12 @@ async fn short_lived_secure_channel_renews_without_losing_session() -> Result<()
     // 之前用 2s 寿命只有 0.5s 余量，CI 繁忙时会因续期延迟而“偶发”失败。
     // 等 9s 跨过完整寿命后读值仍成功，说明续期没有把会话/订阅链路弄丢。
     let lifetime = Duration::from_secs(6);
-    let client = ClientBuilder::default()
-        .secure_channel_life_time(lifetime)
-        .connect(&endpoint)?
-        .into_async();
+    let client = ClientHandle::from_async(
+        ClientBuilder::default()
+            .secure_channel_life_time(lifetime)
+            .connect(&endpoint)?
+            .into_async(),
+    );
     let ns = resolve_namespace(&client, "urn:dtsp:opcua:lab").await?;
     let points = browse_objects(&client, ns).await?;
     let temperature = points

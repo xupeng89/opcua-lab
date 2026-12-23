@@ -90,6 +90,12 @@ impl PartialEq<ua::NodeId> for NodeRef {
     }
 }
 
+impl PartialEq<NodeRef> for ua::NodeId {
+    fn eq(&self, other: &NodeRef) -> bool {
+        self == other.as_ua_node_id()
+    }
+}
+
 impl Hash for NodeRef {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.0.hash(state);
@@ -121,6 +127,18 @@ impl FromStr for NodeRef {
 impl From<ua::NodeId> for NodeRef {
     fn from(node_id: ua::NodeId) -> Self {
         Self(node_id)
+    }
+}
+
+impl From<&ua::NodeId> for NodeRef {
+    fn from(node_id: &ua::NodeId) -> Self {
+        Self(node_id.clone())
+    }
+}
+
+impl From<&NodeRef> for NodeRef {
+    fn from(node_ref: &NodeRef) -> Self {
+        node_ref.clone()
     }
 }
 

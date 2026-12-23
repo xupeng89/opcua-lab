@@ -5,7 +5,7 @@ mod common;
 
 use anyhow::{Context, Result};
 use comm_opcua::client::{
-    EventOptions, EventSession, MAX_BROWSE_DEPTH, StructFieldKind, StructSchema,
+    ClientHandle, EventOptions, EventSession, MAX_BROWSE_DEPTH, StructFieldKind, StructSchema,
     SubscriptionOptions, SubscriptionSession, browse_tree, read_data_type, read_enum_values,
     read_point_metadata, read_raw_history, read_typed_value, read_typed_value_with_schema,
     read_value_rank, resolve_namespace, write_typed_value,
@@ -107,7 +107,7 @@ fn spawn_server_capture(cwd: &Path) -> Result<(Child, mpsc::UnboundedReceiver<St
     Ok((child, rx))
 }
 
-async fn read_historizing(client: &open62541::AsyncClient, node: &ua::NodeId) -> Result<bool> {
+async fn read_historizing(client: &ClientHandle, node: &ua::NodeId) -> Result<bool> {
     let attr = client
         .read_attribute(node, ua::AttributeId::HISTORIZING_T)
         .await?;
@@ -606,7 +606,7 @@ fields = [
     Ok(())
 }
 
-async fn child_names(client: &open62541::AsyncClient, node_id: &ua::NodeId) -> Result<Vec<String>> {
+async fn child_names(client: &ClientHandle, node_id: &ua::NodeId) -> Result<Vec<String>> {
     let browse = ua::BrowseDescription::default()
         .with_node_id(node_id)
         .with_reference_type_id(&ua::NodeId::ns0(UA_NS0ID_AGGREGATES))
@@ -619,7 +619,7 @@ async fn child_names(client: &open62541::AsyncClient, node_id: &ua::NodeId) -> R
 }
 
 async fn read_browse_name_text(
-    client: &open62541::AsyncClient,
+    client: &ClientHandle,
     node_id: &ua::NodeId,
 ) -> Result<Option<String>> {
     let attr = client
@@ -632,7 +632,7 @@ async fn read_browse_name_text(
 }
 
 async fn type_definition_of(
-    client: &open62541::AsyncClient,
+    client: &ClientHandle,
     node_id: &ua::NodeId,
 ) -> Result<Option<ua::NodeId>> {
     let (references, _) = client
@@ -649,10 +649,7 @@ async fn type_definition_of(
         .map(|reference| reference.node_id().node_id().clone()))
 }
 
-async fn subtype_parents(
-    client: &open62541::AsyncClient,
-    node_id: &ua::NodeId,
-) -> Result<Vec<ua::NodeId>> {
+async fn subtype_parents(client: &ClientHandle, node_id: &ua::NodeId) -> Result<Vec<ua::NodeId>> {
     let (parents, _) = client
         .browse(
             &ua::BrowseDescription::default()
@@ -669,7 +666,7 @@ async fn subtype_parents(
 }
 
 async fn type_definition_refs(
-    client: &open62541::AsyncClient,
+    client: &ClientHandle,
     node_id: &ua::NodeId,
 ) -> Result<Vec<ua::NodeId>> {
     let (references, _) = client
@@ -1592,10 +1589,7 @@ type_definition = "ChildTempType"
     Ok(())
 }
 
-async fn read_display_text(
-    client: &open62541::AsyncClient,
-    node_id: &ua::NodeId,
-) -> Result<Option<String>> {
+async fn read_display_text(client: &ClientHandle, node_id: &ua::NodeId) -> Result<Option<String>> {
     let attr = client
         .read_attribute(node_id, ua::AttributeId::DISPLAYNAME_T)
         .await?;
@@ -4325,10 +4319,7 @@ access = "read_write"
     Ok(())
 }
 
-async fn read_array_dimensions(
-    client: &open62541::AsyncClient,
-    node_id: &ua::NodeId,
-) -> Result<Vec<u32>> {
+async fn read_array_dimensions(client: &ClientHandle, node_id: &ua::NodeId) -> Result<Vec<u32>> {
     let result = client
         .read_attribute(node_id, &ua::AttributeId::ARRAYDIMENSIONS)
         .await?;
@@ -5524,7 +5515,7 @@ access = "read_write"
 }
 
 async fn aggregate_child(
-    client: &open62541::AsyncClient,
+    client: &ClientHandle,
     parent_node_id: &ua::NodeId,
     name: &str,
 ) -> Result<ua::NodeId> {
@@ -5544,7 +5535,7 @@ async fn aggregate_child(
 }
 
 async fn read_struct_schema_value(
-    client: &open62541::AsyncClient,
+    client: &ClientHandle,
     node_id: &ua::NodeId,
 ) -> Result<(StructSchema, String)> {
     let metadata = read_point_metadata(client, node_id).await?;

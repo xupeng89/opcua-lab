@@ -1,9 +1,10 @@
 //! 节点属性读取：DataType / AccessLevel / UserAccessLevel / ValueRank，以及点位元数据。
 
 use anyhow::{Context, Result};
-use open62541::{AsyncClient, ua};
+use open62541::ua;
 use open62541_sys::UA_NS0ID_HASPROPERTY;
 
+use crate::client::handle::ClientHandle;
 use crate::client::node_ref::NodeRef;
 use crate::common::conversion::variant_to_string;
 
@@ -116,27 +117,29 @@ impl PointMetadata {
 ///
 /// 属性缺失不算错误（其他厂商 Server 可能没有），统一降级为 `None`。
 pub async fn read_point_metadata(
-    client: &AsyncClient,
-    node_id: &ua::NodeId,
+    client: &ClientHandle,
+    node_id: impl Into<NodeRef>,
 ) -> Result<PointMetadata> {
+    let node_id = node_id.into();
     // 对象节点没有 DataType 属性：读取失败按“非变量”处理，不影响对象元数据。
-    let data_type = read_data_type(client, node_id).await.ok();
-    read_point_metadata_with_data_type(client, node_id, data_type.as_ref()).await
+    let data_type = read_data_type(client, &node_id).await.ok();
+    read_point_metadata_with_data_type(client, &node_id, data_type.as_ref()).await
 }
 
 /// 同 [`read_point_metadata`]，但复用调用方已经读到的 DataType，避免重复读取。
 pub async fn read_point_metadata_with_data_type(
-    client: &AsyncClient,
-    node_id: &ua::NodeId,
-    data_type: Option<&ua::NodeId>,
+    client: &ClientHandle,
+    node_id: impl Into<NodeRef>,
+    data_type: Option<&NodeRef>,
 ) -> Result<PointMetadata> {
+    let node_id = node_id.into();
     let mut metadata = PointMetadata {
         namespace_index: node_id.namespace_index(),
         ..PointMetadata::default()
     };
 
     let browse = ua::BrowseDescription::default()
-        .with_node_id(node_id)
+        .with_node_id(node_id.as_ua_node_id())
         .with_reference_type_id(&ua::NodeId::ns0(UA_NS0ID_HASPROPERTY))
         .with_include_subtypes(true);
 
@@ -185,14 +188,19 @@ pub async fn read_point_metadata_with_data_type(
 /// 非结构类型（DataTypeDefinition 不是 StructureDefinition，或字段不在支持的标量范围）
 /// 返回 `Ok(None)`；ns0 内置类型直接跳过。
 pub async fn read_struct_schema(
-    client: &AsyncClient,
-    type_node_id: &ua::NodeId,
+    client: &ClientHandle,
+    type_node_id: impl Into<NodeRef>,
 ) -> Result<Option<StructSchema>> {
+    let type_node_id = type_node_id.into();
     if type_node_id.namespace_index() == 0 {
         return Ok(None);
     }
     let definition = client
-        .read_attribute(type_node_id, &ua::AttributeId::DATATYPEDEFINITION)
+        .raw()
+        .read_attribute(
+            type_node_id.as_ua_node_id(),
+            &ua::AttributeId::DATATYPEDEFINITION,
+        )
         .await?;
     let Some(variant) = definition.value() else {
         return Ok(None);
@@ -235,7 +243,7 @@ pub async fn read_struct_schema(
 
     // 默认二进制编码节点：DataType --HasEncoding--> Encoding。
     let browse = ua::BrowseDescription::default()
-        .with_node_id(type_node_id)
+        .with_node_id(type_node_id.as_ua_node_id())
         .with_reference_type_id(&ua::NodeId::ns0(open62541_sys::UA_NS0ID_HASENCODING));
     let (references, _) = client.browse(&browse).await?;
     let encoding_id = references
@@ -253,15 +261,16 @@ pub async fn read_struct_schema(
 /// 优先 `EnumValues`（支持任意 int32 取值）；老服务端只有 `EnumStrings` 时按
 /// 下标映射为枚举值。非枚举类型返回 `Ok(None)`；ns0 内置类型直接跳过。
 pub async fn read_enum_values(
-    client: &AsyncClient,
-    type_node_id: &ua::NodeId,
+    client: &ClientHandle,
+    type_node_id: impl Into<NodeRef>,
 ) -> Result<Option<Vec<EnumValue>>> {
+    let type_node_id = type_node_id.into();
     if type_node_id.namespace_index() == 0 {
         return Ok(None);
     }
 
     let browse = ua::BrowseDescription::default()
-        .with_node_id(type_node_id)
+        .with_node_id(type_node_id.as_ua_node_id())
         .with_reference_type_id(&ua::NodeId::ns0(UA_NS0ID_HASPROPERTY))
         .with_include_subtypes(true);
 
@@ -340,9 +349,11 @@ fn parse_engineering_units(variant: &ua::Variant) -> (Option<String>, Option<i32
     (Some(variant_to_string(variant)), None)
 }
 
-pub async fn read_data_type(client: &AsyncClient, node_id: &ua::NodeId) -> Result<ua::NodeId> {
+pub async fn read_data_type(client: &ClientHandle, node_id: impl Into<NodeRef>) -> Result<NodeRef> {
+    let node_id = node_id.into();
     let result = client
-        .read_attribute(node_id, ua::AttributeId::DATATYPE_T)
+        .raw()
+        .read_attribute(node_id.as_ua_node_id(), ua::AttributeId::DATATYPE_T)
         .await?;
 
     let variant = result.value().context("DataType 属性没有返回值")?;
@@ -351,12 +362,14 @@ pub async fn read_data_type(client: &AsyncClient, node_id: &ua::NodeId) -> Resul
         .to_scalar::<ua::NodeId>()
         .context("DataType 属性不是 NodeId 类型")?;
 
-    Ok(data_type.clone())
+    Ok(NodeRef::from(data_type.clone()))
 }
 
-pub async fn read_access_level(client: &AsyncClient, node_id: &ua::NodeId) -> Result<u8> {
+pub async fn read_access_level(client: &ClientHandle, node_id: impl Into<NodeRef>) -> Result<u8> {
+    let node_id = node_id.into();
     let result = client
-        .read_attribute(node_id, ua::AttributeId::ACCESSLEVEL_T)
+        .raw()
+        .read_attribute(node_id.as_ua_node_id(), ua::AttributeId::ACCESSLEVEL_T)
         .await?;
 
     let variant = result.value().context("AccessLevel 属性没有返回值")?;
@@ -368,9 +381,14 @@ pub async fn read_access_level(client: &AsyncClient, node_id: &ua::NodeId) -> Re
     Ok(access_level.value())
 }
 
-pub async fn read_user_access_level(client: &AsyncClient, node_id: &ua::NodeId) -> Result<u8> {
+pub async fn read_user_access_level(
+    client: &ClientHandle,
+    node_id: impl Into<NodeRef>,
+) -> Result<u8> {
+    let node_id = node_id.into();
     let result = client
-        .read_attribute(node_id, ua::AttributeId::USERACCESSLEVEL_T)
+        .raw()
+        .read_attribute(node_id.as_ua_node_id(), ua::AttributeId::USERACCESSLEVEL_T)
         .await?;
 
     let variant = result.value().context("UserAccessLevel 属性没有返回值")?;
@@ -382,9 +400,11 @@ pub async fn read_user_access_level(client: &AsyncClient, node_id: &ua::NodeId) 
     Ok(level.value())
 }
 
-pub async fn read_value_rank(client: &AsyncClient, node_id: &ua::NodeId) -> Result<i32> {
+pub async fn read_value_rank(client: &ClientHandle, node_id: impl Into<NodeRef>) -> Result<i32> {
+    let node_id = node_id.into();
     let result = client
-        .read_attribute(node_id, ua::AttributeId::VALUERANK_T)
+        .raw()
+        .read_attribute(node_id.as_ua_node_id(), ua::AttributeId::VALUERANK_T)
         .await?;
 
     let variant = result.value().context("ValueRank 属性没有返回值")?;

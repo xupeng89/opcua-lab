@@ -7,11 +7,12 @@ use comm_opcua::{
     EVENT_TRIGGERS_NODE_ID, EXTERNAL_WRITES_NODE_ID, METHOD_CALLS_NODE_ID, METHOD_REJECTS_NODE_ID,
     POINT_COUNT_NODE_ID, SIMULATION_UPDATES_NODE_ID, UPTIME_NODE_ID, WRITE_REJECTS_NODE_ID,
     client::{
-        browse_objects, read_server_metrics, read_typed_value, resolve_namespace, write_typed_value,
+        ClientHandle, browse_objects, read_server_metrics, read_typed_value, resolve_namespace,
+        write_typed_value,
     },
 };
 use common::{TempConfig, free_port, server_toml, spawn_server, wait_connectable};
-use open62541::{AsyncClient, ua};
+use open62541::ua;
 use std::time::{Duration, Instant};
 
 const SIMULATED_POINTS: &str = r#"[[objects]]
@@ -37,12 +38,12 @@ min = 0.0
 max = 100.0
 "#;
 
-async fn read_u64(client: &AsyncClient, node: &ua::NodeId) -> Result<u64> {
+async fn read_u64(client: &ClientHandle, node: &ua::NodeId) -> Result<u64> {
     Ok(read_typed_value(client, node).await?.parse()?)
 }
 
 async fn wait_until(
-    client: &AsyncClient,
+    client: &ClientHandle,
     node: &ua::NodeId,
     predicate: impl Fn(u64) -> bool,
 ) -> Result<u64> {

@@ -10,14 +10,14 @@ use comm_dtsp_source::{
 use comm_opcua::{
     SIMULATION_UPDATES_NODE_ID,
     client::{
-        PointUpdate, SubscriptionOptions, SubscriptionSession, browse_objects, read_typed_value,
-        resolve_namespace, write_typed_value,
+        ClientHandle, PointUpdate, SubscriptionOptions, SubscriptionSession, browse_objects,
+        read_typed_value, resolve_namespace, write_typed_value,
     },
 };
 use common::{
     TempConfig, disconnect, free_port, server_toml, spawn_server_with_args, wait_connectable,
 };
-use open62541::{AsyncClient, DataValue, ua};
+use open62541::{DataValue, ua};
 use std::{
     fs::{self, OpenOptions},
     io::Write as _,
@@ -603,7 +603,7 @@ fn is_uncertain(data_value: &DataValue<ua::Variant>) -> bool {
 }
 
 async fn wait_read_data_value(
-    client: &AsyncClient,
+    client: &ClientHandle,
     node: &ua::NodeId,
     label: &str,
     mut predicate: impl FnMut(&DataValue<ua::Variant>) -> bool,
