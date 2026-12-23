@@ -1,0 +1,494 @@
+//! 服务端历史数据（Raw/Modified 读取中的 Raw 子集）：内存环形缓冲 + 采样/死区/保留期。
+//!
+//! 当前里程碑只实现进程内历史（`[history]` 未配置 `sqlite_path` 时）；SQLite 持久化、
+//! HistoryUpdate、事件历史与聚合/时间点查询尚未迁移。
+
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Mutex,
+    time::{Duration, SystemTime},
+};
+
+use anyhow::{Result, bail};
+use comm_core::{PointQuality, PointState, PointValue};
+use comm_points::PointsConfig;
+
+/// 单次历史读取最多返回的样本数（与旧实现一致），也是分页上限。
+pub const MAX_VALUES_PER_READ: usize = 1000;
+
+/// OPC UA `AccessLevel` / `UserAccessLevel` 的 HistoryRead 位。
+pub const HISTORY_READ_BIT: u8 = 0x04;
+
+/// 一条历史样本。
+#[derive(Debug, Clone)]
+pub struct HistorySample {
+    /// 源时间戳（点位设备采样时间，缺失时为接收时刻）。
+    pub timestamp: SystemTime,
+    /// 服务端收到该样本的墙钟时间，用作 ServerTimestamp。
+    pub received_at: SystemTime,
+    pub value: PointValue,
+    pub quality: PointQuality,
+}
+
+/// 一页历史读取结果。
+#[derive(Debug, Clone, Default)]
+pub struct HistoryPage {
+    pub samples: Vec<HistorySample>,
+    /// 下一页的偏移量；没有更多数据时为 `None`。
+    pub next_offset: Option<usize>,
+}
+
+/// 进程内历史存储。
+pub struct HistoryStore {
+    capacity: usize,
+    retention: Option<Duration>,
+    sample_interval: Option<Duration>,
+    point_sample_intervals: HashMap<String, Duration>,
+    point_deadbands: HashMap<String, f64>,
+    enabled_points: HashSet<String>,
+    points: Mutex<HashMap<String, Vec<HistorySample>>>,
+}
+
+impl HistoryStore {
+    /// 从点位配置构建历史存储；全局 `[history].enabled = false` 时返回 `None`。
+    ///
+    /// 配置了 `sqlite_path` 时直接报错，避免静默降级为内存历史造成“已持久化”误解。
+    pub fn from_config(points: &PointsConfig) -> Result<Option<Self>> {
+        let config = &points.history;
+        if !config.enabled {
+            return Ok(None);
+        }
+        if config
+            .sqlite_path
+            .as_deref()
+            .is_some_and(|path| !path.trim().is_empty())
+        {
+            bail!(
+                "[history].sqlite_path 需要 SQLite 持久化，当前 async-opcua 迁移版本只支持进程内历史；请移除 sqlite_path 配置"
+            );
+        }
+        let capacity = config.capacity.max(1);
+        let retention = config.retention_secs.map(Duration::from_secs);
+        let sample_interval = config.sample_interval_ms.map(Duration::from_millis);
+        let mut point_sample_intervals = HashMap::new();
+        let mut point_deadbands = HashMap::new();
+        let mut enabled_points = HashSet::new();
+        for point in &points.points {
+            if !point.history {
+                continue;
+            }
+            enabled_points.insert(point.id.clone());
+            if let Some(millis) = point.sample_interval_ms {
+                point_sample_intervals.insert(point.id.clone(), Duration::from_millis(millis));
+            }
+            if let Some(deadband) = point.deadband {
+                point_deadbands.insert(point.id.clone(), deadband);
+            }
+        }
+        Ok(Some(Self {
+            capacity,
+            retention,
+            sample_interval,
+            point_sample_intervals,
+            point_deadbands,
+            enabled_points,
+            points: Mutex::new(HashMap::new()),
+        }))
+    }
+
+    /// 点位是否启用历史记录（全局开启且点位 `history = true`）。
+    #[must_use]
+    pub fn point_enabled(&self, point_id: &str) -> bool {
+        self.enabled_points.contains(point_id)
+    }
+
+    fn effective_sample_interval(&self, point_id: &str) -> Option<Duration> {
+        self.point_sample_intervals
+            .get(point_id)
+            .copied()
+            .or(self.sample_interval)
+    }
+
+    fn cutoff(&self, now: SystemTime) -> Option<SystemTime> {
+        self.retention
+            .and_then(|retention| now.checked_sub(retention))
+    }
+
+    /// 记录一条点位变化样本；按保留期、采样间隔与死区过滤。
+    pub fn record(&self, point_id: &str, state: &PointState) {
+        if !self.point_enabled(point_id) {
+            return;
+        }
+        let cutoff = self.cutoff(SystemTime::now());
+        if cutoff.is_some_and(|cutoff| state.timestamp < cutoff) {
+            return;
+        }
+
+        let mut points = self.points.lock().unwrap_or_else(|e| e.into_inner());
+        let samples = points.entry(point_id.to_owned()).or_default();
+        prune_expired(samples, cutoff);
+        // 样本按时间戳有序，允许 HistoryUpdate/乱序时间戳；用插入点前一条做采样间隔和死区判断。
+        let insert_at = samples.partition_point(|sample| sample.timestamp <= state.timestamp);
+        let previous = insert_at
+            .checked_sub(1)
+            .and_then(|index| samples.get(index));
+
+        if let Some(interval) = self.effective_sample_interval(point_id)
+            && let Some(last) = previous
+            && state.timestamp.duration_since(last.timestamp).ok() < Some(interval)
+        {
+            return;
+        }
+        if let Some(deadband) = self.point_deadbands.get(point_id).copied()
+            && let Some(last) = previous
+            && last.quality == state.quality
+            && within_deadband(&state.value, &last.value, deadband)
+        {
+            return;
+        }
+
+        while samples.len() >= self.capacity {
+            samples.remove(0);
+        }
+        // 淘汰最旧样本后索引可能前移，插入点需重新计算。
+        let insert_at = samples.partition_point(|sample| sample.timestamp <= state.timestamp);
+        samples.insert(
+            insert_at,
+            HistorySample {
+                timestamp: state.timestamp,
+                received_at: state.received_at_wall,
+                value: state.value.clone(),
+                quality: state.quality,
+            },
+        );
+    }
+
+    /// 读取一页原始历史：按源时间过滤、可选边界样本、按偏移分页。
+    ///
+    /// `max == 0` 使用 [`MAX_VALUES_PER_READ`]；任何请求都不会超过该上限。
+    #[must_use]
+    pub fn read_raw_page(
+        &self,
+        point_id: &str,
+        start: Option<SystemTime>,
+        end: Option<SystemTime>,
+        max: usize,
+        offset: usize,
+        return_bounds: bool,
+    ) -> HistoryPage {
+        let limit = if max == 0 {
+            MAX_VALUES_PER_READ
+        } else {
+            max.min(MAX_VALUES_PER_READ)
+        };
+        let cutoff = self.cutoff(SystemTime::now());
+        let mut points = self.points.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(samples) = points.get_mut(point_id) else {
+            return HistoryPage::default();
+        };
+        prune_expired(samples, cutoff);
+
+        let mut selected: Vec<HistorySample> = samples
+            .iter()
+            .filter(|sample| start.is_none_or(|start| sample.timestamp >= start))
+            .filter(|sample| end.is_none_or(|end| sample.timestamp <= end))
+            .cloned()
+            .collect();
+
+        if return_bounds {
+            if let Some(start) = start
+                && let Some(before) = samples.iter().rev().find(|sample| sample.timestamp < start)
+                && selected
+                    .first()
+                    .is_none_or(|first| first.timestamp != before.timestamp)
+            {
+                selected.insert(0, before.clone());
+            }
+            if let Some(end) = end
+                && let Some(after) = samples.iter().find(|sample| sample.timestamp > end)
+                && selected
+                    .last()
+                    .is_none_or(|last| last.timestamp != after.timestamp)
+            {
+                selected.push(after.clone());
+            }
+        }
+
+        let total = selected.len();
+        let page: Vec<HistorySample> = selected.into_iter().skip(offset).take(limit).collect();
+        let consumed = offset.saturating_add(page.len());
+        let next_offset = (consumed < total).then_some(consumed);
+        HistoryPage {
+            samples: page,
+            next_offset,
+        }
+    }
+
+    /// 当前存在于内存中的样本数（仅用于测试与诊断）。
+    #[cfg(test)]
+    pub(crate) fn sample_count(&self, point_id: &str) -> usize {
+        self.points
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(point_id)
+            .map_or(0, Vec::len)
+    }
+}
+
+fn prune_expired(samples: &mut Vec<HistorySample>, cutoff: Option<SystemTime>) {
+    if let Some(cutoff) = cutoff {
+        let expired = samples
+            .iter()
+            .take_while(|sample| sample.timestamp < cutoff)
+            .count();
+        if expired > 0 {
+            samples.drain(0..expired);
+        }
+    }
+}
+
+/// 死区判断：Int64 先做整数精确差值，其余数值类型按 f64 差值比较；非数值类型不启用死区。
+fn within_deadband(current: &PointValue, previous: &PointValue, deadband: f64) -> bool {
+    if let (PointValue::Int64(current), PointValue::Int64(previous)) = (current, previous) {
+        let diff = (i128::from(*current) - i128::from(*previous)).unsigned_abs();
+        return (diff as f64) < deadband;
+    }
+    match (numeric_value(current), numeric_value(previous)) {
+        (Some(current), Some(previous)) => (current - previous).abs() < deadband,
+        _ => false,
+    }
+}
+
+fn numeric_value(value: &PointValue) -> Option<f64> {
+    match value {
+        PointValue::Double(value) => Some(*value),
+        PointValue::Int32(value) => Some(f64::from(*value)),
+        PointValue::Int64(value) => Some(*value as f64),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use comm_core::PointQuality;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    fn points_config(history: &str, points: &str) -> PointsConfig {
+        let source = format!("{history}\n{points}");
+        toml::from_str(&source).expect("history test config")
+    }
+
+    fn sample(timestamp: SystemTime, value: f64) -> HistorySample {
+        HistorySample {
+            timestamp,
+            received_at: timestamp,
+            value: PointValue::Double(value),
+            quality: PointQuality::Good,
+        }
+    }
+
+    fn base_points(extra_history: &str) -> PointsConfig {
+        points_config(
+            &format!("[history]\nenabled = true\ncapacity = 3\n{extra_history}"),
+            r#"
+[[points]]
+id = "temp"
+parent = "Plant"
+browse_name = "Temp"
+display_name = "Temp"
+data_type = "double"
+initial_value = 0.0
+access = "read_only"
+"#,
+        )
+    }
+
+    #[test]
+    fn from_config_rejects_sqlite_and_respects_global_switch() {
+        let disabled = points_config(
+            "[history]\nenabled = false\n",
+            r#"
+[[points]]
+id = "temp"
+parent = "Plant"
+browse_name = "Temp"
+display_name = "Temp"
+data_type = "double"
+initial_value = 0.0
+access = "read_only"
+"#,
+        );
+        assert!(HistoryStore::from_config(&disabled).unwrap().is_none());
+
+        let sqlite = base_points("sqlite_path = \"data/history.sqlite3\"\n");
+        let error = HistoryStore::from_config(&sqlite)
+            .err()
+            .expect("must reject");
+        assert!(error.to_string().contains("sqlite_path"), "{error}");
+    }
+
+    #[test]
+    fn store_caps_capacity_and_orders_by_timestamp() {
+        let config = base_points("");
+        let store = HistoryStore::from_config(&config).unwrap().unwrap();
+        let start = UNIX_EPOCH + Duration::from_secs(1_000);
+        let state = |offset_ms: u64, value: f64| PointState {
+            id: "temp".to_owned(),
+            value: PointValue::Double(value),
+            quality: PointQuality::Good,
+            timestamp: start + Duration::from_millis(offset_ms),
+            received_at_mono: std::time::Instant::now(),
+            received_at_wall: start + Duration::from_millis(offset_ms),
+            revision: 1,
+        };
+        store.record("temp", &state(200, 2.0));
+        store.record("temp", &state(0, 0.0));
+        store.record("temp", &state(300, 3.0));
+        store.record("temp", &state(100, 1.0));
+        assert_eq!(store.sample_count("temp"), 3);
+        let page = store.read_raw_page("temp", None, None, 0, 0, false);
+        let values: Vec<_> = page
+            .samples
+            .iter()
+            .map(|sample| match sample.value {
+                PointValue::Double(value) => value,
+                _ => panic!("double expected"),
+            })
+            .collect();
+        assert_eq!(values, vec![1.0, 2.0, 3.0]);
+    }
+
+    #[test]
+    fn sample_interval_deadband_and_disabled_point() {
+        let config = points_config(
+            "[history]\nenabled = true\ncapacity = 10\nsample_interval_ms = 1000\n",
+            r#"
+[[points]]
+id = "temp"
+parent = "Plant"
+browse_name = "Temp"
+display_name = "Temp"
+data_type = "double"
+initial_value = 0.0
+access = "read_only"
+
+[[points]]
+id = "dead"
+parent = "Plant"
+browse_name = "Dead"
+display_name = "Dead"
+data_type = "double"
+initial_value = 0.0
+access = "read_only"
+deadband = 1.0
+
+[[points]]
+id = "off"
+parent = "Plant"
+browse_name = "Off"
+display_name = "Off"
+data_type = "double"
+initial_value = 0.0
+access = "read_only"
+history = false
+"#,
+        );
+        let store = HistoryStore::from_config(&config).unwrap().unwrap();
+        let start = UNIX_EPOCH + Duration::from_secs(2_000);
+        let make = |id: &str, offset_ms: u64, value: f64| PointState {
+            id: id.to_owned(),
+            value: PointValue::Double(value),
+            quality: PointQuality::Good,
+            timestamp: start + Duration::from_millis(offset_ms),
+            received_at_mono: std::time::Instant::now(),
+            received_at_wall: start + Duration::from_millis(offset_ms),
+            revision: 1,
+        };
+
+        store.record("temp", &make("temp", 0, 1.0));
+        store.record("temp", &make("temp", 500, 2.0));
+        store.record("temp", &make("temp", 1000, 3.0));
+        assert_eq!(store.sample_count("temp"), 2, "500ms 应被采样间隔过滤");
+
+        // dead 继承全局 1000ms 间隔：使用 2s 间隔 + 死区。
+        store.record("dead", &make("dead", 0, 100.0));
+        store.record("dead", &make("dead", 2000, 100.5));
+        store.record("dead", &make("dead", 4000, 102.0));
+        assert_eq!(store.sample_count("dead"), 2, "100.5 应被死区过滤");
+
+        store.record("off", &make("off", 0, 1.0));
+        assert!(!store.point_enabled("off"));
+        assert_eq!(store.sample_count("off"), 0);
+    }
+
+    #[test]
+    fn read_raw_page_filters_bounds_and_paginates() {
+        let config = base_points("");
+        let store = HistoryStore::from_config(&config).unwrap().unwrap();
+        let start = UNIX_EPOCH + Duration::from_secs(3_000);
+        let samples = vec![
+            sample(start, 10.0),
+            sample(start + Duration::from_secs(1), 20.0),
+            sample(start + Duration::from_secs(2), 30.0),
+            sample(start + Duration::from_secs(3), 40.0),
+        ];
+        store
+            .points
+            .lock()
+            .unwrap()
+            .insert("temp".to_owned(), samples);
+
+        // 范围过滤 + 边界样本（前后各补一条）。
+        let page = store.read_raw_page(
+            "temp",
+            Some(start + Duration::from_secs(1)),
+            Some(start + Duration::from_secs(2)),
+            0,
+            0,
+            true,
+        );
+        let values: Vec<_> = page
+            .samples
+            .iter()
+            .map(|sample| match sample.value {
+                PointValue::Double(value) => value,
+                _ => panic!("double expected"),
+            })
+            .collect();
+        assert_eq!(values, vec![10.0, 20.0, 30.0, 40.0]);
+        assert_eq!(page.next_offset, None);
+
+        // 分页：每页 2 条，偏移接续。
+        let first = store.read_raw_page("temp", None, None, 2, 0, false);
+        assert_eq!(first.samples.len(), 2);
+        assert_eq!(first.next_offset, Some(2));
+        let second = store.read_raw_page("temp", None, None, 2, 2, false);
+        assert_eq!(second.samples.len(), 2);
+        assert_eq!(second.next_offset, None);
+    }
+
+    #[test]
+    fn retention_drops_expired_samples_on_record_and_read() {
+        let config = base_points("retention_secs = 1\n");
+        let store = HistoryStore::from_config(&config).unwrap().unwrap();
+        let now = SystemTime::now();
+        let expired = now - Duration::from_secs(5);
+        let state = |timestamp: SystemTime, value: f64| PointState {
+            id: "temp".to_owned(),
+            value: PointValue::Double(value),
+            quality: PointQuality::Good,
+            timestamp,
+            received_at_mono: std::time::Instant::now(),
+            received_at_wall: timestamp,
+            revision: 1,
+        };
+        store.record("temp", &state(expired, 1.0));
+        assert_eq!(store.sample_count("temp"), 0, "过期样本不应写入");
+        store.record("temp", &state(now - Duration::from_millis(500), 2.0));
+        store.record("temp", &state(now, 3.0));
+        assert_eq!(store.sample_count("temp"), 2);
+        let page = store.read_raw_page("temp", None, None, 0, 0, false);
+        assert_eq!(page.samples.len(), 2);
+    }
+}

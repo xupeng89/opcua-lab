@@ -18,21 +18,29 @@ use comm_points::{PointAccess, PointDataType};
 use opcua::{
     core::sync::RwLock as UaRwLock,
     server::{
+        ContinuationPoint,
         address_space::{AccessLevel, AddressSpace},
         diagnostics::NamespaceMetadata,
         node_manager::{
-            MethodCall, NodeManagersRef, ParsedReadValueId, RequestContext, ServerContext,
-            WriteNode,
+            HistoryNode, MethodCall, NodeManagersRef, ParsedReadValueId, RequestContext,
+            ServerContext, WriteNode,
             memory::{
                 InMemoryNodeManager, InMemoryNodeManagerBuilder, InMemoryNodeManagerImpl,
                 InMemoryNodeManagerImplBuilder,
             },
         },
     },
-    types::{AttributeId, DataValue, DateTime, NodeId, StatusCode, TimestampsToReturn, Variant},
+    types::{
+        AttributeId, DataValue, DateTime, HistoryData, NodeId, ReadRawModifiedDetails, StatusCode,
+        TimestampsToReturn, Variant,
+    },
 };
 
-use crate::mapping::{point_data_value, validate_variant_for_data_type, variant_to_point_value};
+use crate::mapping::{
+    point_data_value, point_value_to_variant, quality_to_status, system_time_to_datetime,
+    validate_variant_for_data_type, variant_to_point_value,
+};
+use crate::server::history::{HistorySample, HistoryStore};
 
 /// 诊断节点类别。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,6 +89,8 @@ pub struct ServerShared {
     pub event_types: Arc<RwLock<HashMap<String, NodeId>>>,
     /// 方法节点：NodeId → 执行绑定。
     pub(crate) methods: Arc<RwLock<HashMap<NodeId, crate::server::methods::MethodBinding>>>,
+    /// 历史数据存储；`[history].enabled = false` 时为 `None`。
+    pub(crate) history: Option<Arc<HistoryStore>>,
     pub counters: Arc<ServerCounters>,
     pub started_at: Instant,
 }
@@ -96,6 +106,7 @@ impl ServerShared {
             event_sources: Arc::new(RwLock::new(HashMap::new())),
             event_types: Arc::new(RwLock::new(HashMap::new())),
             methods: Arc::new(RwLock::new(HashMap::new())),
+            history: None,
             counters: Arc::new(ServerCounters::default()),
             started_at: Instant::now(),
         }
@@ -438,6 +449,80 @@ impl InMemoryNodeManagerImpl for LabNodeManagerImpl {
         Ok(())
     }
 
+    async fn history_read_raw_modified(
+        &self,
+        _context: &RequestContext,
+        details: &ReadRawModifiedDetails,
+        nodes: &mut [&mut &mut HistoryNode],
+        timestamps_to_return: TimestampsToReturn,
+    ) -> Result<(), StatusCode> {
+        let Some(history) = self.shared.history.as_ref() else {
+            for node in nodes.iter_mut() {
+                node.set_status(StatusCode::BadHistoryOperationUnsupported);
+            }
+            return Ok(());
+        };
+        if details.is_read_modified {
+            for node in nodes.iter_mut() {
+                node.set_status(StatusCode::BadHistoryOperationUnsupported);
+            }
+            return Ok(());
+        }
+        let start = crate::mapping::datetime_to_system_time(&details.start_time);
+        let end = crate::mapping::datetime_to_system_time(&details.end_time);
+        if let (Some(start), Some(end)) = (start, end)
+            && start > end
+        {
+            for node in nodes.iter_mut() {
+                node.set_status(StatusCode::BadInvalidArgument);
+            }
+            return Ok(());
+        }
+        let max = usize::try_from(details.num_values_per_node).unwrap_or(0);
+        for node in nodes.iter_mut() {
+            let point_id = self
+                .shared
+                .bindings
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(node.node_id())
+                .map(|binding| binding.point_id.clone());
+            let Some(point_id) = point_id else {
+                node.set_status(StatusCode::BadNodeIdUnknown);
+                continue;
+            };
+            if !history.point_enabled(&point_id) {
+                node.set_status(StatusCode::BadHistoryOperationUnsupported);
+                continue;
+            }
+            let offset = match node.continuation_point() {
+                None => 0,
+                Some(point) => match point.get::<usize>() {
+                    Some(offset) => *offset,
+                    None => {
+                        node.set_status(StatusCode::BadContinuationPointInvalid);
+                        continue;
+                    }
+                },
+            };
+            let page =
+                history.read_raw_page(&point_id, start, end, max, offset, details.return_bounds);
+            let values = page
+                .samples
+                .iter()
+                .map(|sample| history_data_value(sample, timestamps_to_return))
+                .collect();
+            node.set_result(HistoryData {
+                data_values: Some(values),
+            });
+            node.set_status(StatusCode::Good);
+            if let Some(next) = page.next_offset {
+                node.set_next_continuation_point(Some(ContinuationPoint::new(Box::new(next))));
+            }
+        }
+        Ok(())
+    }
+
     async fn call(
         &self,
         context: &RequestContext,
@@ -556,4 +641,23 @@ pub fn node_manager_builder(
     builder: LabNodeManagerBuilder,
 ) -> InMemoryNodeManagerBuilder<LabNodeManagerBuilder> {
     InMemoryNodeManagerBuilder::new(builder)
+}
+
+fn history_data_value(sample: &HistorySample, timestamps: TimestampsToReturn) -> DataValue {
+    let source = system_time_to_datetime(sample.timestamp);
+    let server = system_time_to_datetime(sample.received_at);
+    let (source_timestamp, server_timestamp) = match timestamps {
+        TimestampsToReturn::Source => (Some(source), None),
+        TimestampsToReturn::Server => (None, Some(server)),
+        TimestampsToReturn::Both => (Some(source), Some(server)),
+        TimestampsToReturn::Neither | TimestampsToReturn::Invalid => (None, None),
+    };
+    DataValue {
+        value: Some(point_value_to_variant(&sample.value)),
+        status: Some(quality_to_status(sample.quality)),
+        source_timestamp,
+        source_picoseconds: None,
+        server_timestamp,
+        server_picoseconds: None,
+    }
 }

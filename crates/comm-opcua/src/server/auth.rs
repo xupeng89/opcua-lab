@@ -25,6 +25,7 @@ struct NodePolicy {
     access: PointAccess,
     read_roles: Option<HashSet<String>>,
     write_roles: Option<HashSet<String>>,
+    history: bool,
 }
 
 impl NodePolicy {
@@ -44,12 +45,16 @@ impl NodePolicy {
                 .is_none_or(|roles| roles.contains(role))
     }
 
-    fn user_access(&self, role: &str) -> UserAccessLevel {
-        UserAccessLevel::from_access_and_roles(
-            self.access,
-            self.allows_read(role),
-            self.allows_write(role),
-        )
+    fn user_access(&self, role: &str) -> AccessLevel {
+        let read = self.allows_read(role);
+        let base =
+            UserAccessLevel::from_access_and_roles(self.access, read, self.allows_write(role));
+        let mut bits = base.bits();
+        // 历史读取跟随读权限：点位启用历史且角色允许读时保留 HISTORY_READ 位。
+        if self.history && self.access.can_read() && read {
+            bits |= crate::server::history::HISTORY_READ_BIT;
+        }
+        AccessLevel::from_bits_truncate(bits)
     }
 }
 
@@ -88,9 +93,10 @@ impl LabAuthManager {
         !self.users.is_empty()
     }
 
-    pub fn register_point(&self, node_id: NodeId, point: &PointConfig) {
+    pub fn register_point(&self, node_id: NodeId, point: &PointConfig, history: bool) {
         let policy = NodePolicy {
             access: point.access_level(),
+            history,
             read_roles: point
                 .read_roles
                 .as_ref()
@@ -176,10 +182,7 @@ impl AuthManager for LabAuthManager {
             return AccessLevel::empty();
         };
         match policies.get(node_id) {
-            Some(policy) => {
-                let bits = policy.user_access(role).bits();
-                AccessLevel::from_bits_truncate(bits)
-            }
+            Some(policy) => policy.user_access(role),
             None => user_access_level,
         }
     }
@@ -273,6 +276,41 @@ mod tests {
         let method = NodeId::new(2, "SetValve");
         auth.register_method(method.clone(), "operator");
         assert!(auth.is_user_executable(&UserToken(ANONYMOUS_TOKEN_ID.into()), &method));
+    }
+
+    #[test]
+    fn point_history_access_follows_read_permission() {
+        let policy = NodePolicy {
+            access: PointAccess::READ_ONLY,
+            read_roles: Some(HashSet::from(["operator".to_owned()])),
+            write_roles: None,
+            history: true,
+        };
+        assert!(
+            policy
+                .user_access("operator")
+                .contains(AccessLevel::HISTORY_READ)
+        );
+        assert!(
+            policy
+                .user_access("operator")
+                .contains(AccessLevel::CURRENT_READ)
+        );
+        assert!(
+            !policy
+                .user_access("viewer")
+                .contains(AccessLevel::HISTORY_READ)
+        );
+
+        let no_history = NodePolicy {
+            history: false,
+            ..policy
+        };
+        assert!(
+            !no_history
+                .user_access("operator")
+                .contains(AccessLevel::HISTORY_READ)
+        );
     }
 
     #[test]

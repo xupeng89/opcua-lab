@@ -1,0 +1,429 @@
+//! 服务端内存历史 + 客户端 HistoryRead Raw 端到端测试。
+
+use std::{
+    collections::HashMap,
+    time::{Duration, UNIX_EPOCH},
+};
+
+use comm_config::OpcuaConfig;
+use comm_core::{PointQuality, PointStore, PointValue};
+use comm_opcua::{
+    client::{
+        ClientHandle, HistoryReadError, HistoryReadOptions, HistoryReadPage, NodeRef,
+        continue_history_raw, history_source_time, read_access_level, read_history_raw,
+        read_user_access_level,
+    },
+    security::SecuritySettings,
+    server::{start_server_instance, sync_points_to_store},
+};
+use comm_points::PointsConfig;
+use opcua::types::{ByteString, StatusCode, TimestampsToReturn, Variant};
+use tokio_util::sync::CancellationToken;
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn test_config(port: u16) -> OpcuaConfig {
+    OpcuaConfig {
+        endpoint: format!("opc.tcp://127.0.0.1:{port}/opcua-lab"),
+        application_uri: "urn:opcua-lab:history-test".to_owned(),
+        namespace_uris: vec!["urn:opcua-lab:history".to_owned()],
+        namespace_aliases: HashMap::new(),
+        security_policy: "None".to_owned(),
+        security_mode: "None".to_owned(),
+        subscription: None,
+        reliability: None,
+        security: None,
+        discovery: None,
+        events: None,
+        lds_server: None,
+        mapping_cache_path: None,
+    }
+}
+
+fn points_with_history(history_header: &str, points: &str) -> PointsConfig {
+    let source = format!("{history_header}\n{points}");
+    toml::from_str(&source).expect("history e2e config")
+}
+
+fn double_value(page: &HistoryReadPage) -> Vec<f64> {
+    page.values
+        .iter()
+        .map(|value| match value.value.as_ref() {
+            Some(Variant::Double(value)) => *value,
+            other => panic!("预期 Double 历史值，实际 {other:?}"),
+        })
+        .collect()
+}
+
+async fn wait_for_history_len(
+    client: &ClientHandle,
+    node: &NodeRef,
+    expected: usize,
+) -> HistoryReadPage {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let page = read_history_raw(client, node.clone(), &HistoryReadOptions::default())
+            .await
+            .expect("read history");
+        if page.values.len() == expected {
+            return page;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!(
+                "历史样本数量未达到预期: expected={expected} actual={}",
+                page.values.len()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+const POINTS: &str = r#"
+[[objects]]
+id = "Plant"
+browse_name = "Plant"
+display_name = "Plant"
+
+[[points]]
+id = "temp"
+parent = "Plant"
+browse_name = "Temp"
+display_name = "Temp"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "nohist"
+parent = "Plant"
+browse_name = "NoHist"
+display_name = "NoHist"
+data_type = "double"
+initial_value = 0.0
+access = "read_only"
+history = false
+"#;
+
+#[tokio::test]
+async fn server_history_raw_read_timestamps_bounds_and_pagination() {
+    let port = free_port();
+    let config = test_config(port);
+    let points = points_with_history("[history]\nenabled = true\ncapacity = 8\n", POINTS);
+    let store = PointStore::new(64);
+    sync_points_to_store(&store, &points).unwrap();
+    let cancel = CancellationToken::new();
+    let server = start_server_instance(&config, &points, store.clone(), cancel.child_token())
+        .await
+        .expect("start server");
+    let security = SecuritySettings::from_config(&config).unwrap();
+    let client = ClientHandle::connect(&config, &security)
+        .await
+        .expect("connect client");
+    let ns = *server
+        .shared()
+        .namespaces
+        .read()
+        .unwrap()
+        .get("urn:opcua-lab:history")
+        .expect("namespace registered");
+    let temp = NodeRef::string(ns, "temp");
+    let nohist = NodeRef::string(ns, "nohist");
+
+    // 节点属性：启用历史的点位带 HistoryRead 位；关闭历史的点位不带。
+    let access = read_access_level(&client, temp.clone()).await.unwrap();
+    let user_access = read_user_access_level(&client, temp.clone()).await.unwrap();
+    assert_ne!(
+        access & 0x04,
+        0,
+        "AccessLevel 应含 HistoryRead 位: {access:#x}"
+    );
+    assert_ne!(
+        user_access & 0x04,
+        0,
+        "UserAccessLevel 应含 HistoryRead 位: {user_access:#x}"
+    );
+    let nohist_access = read_access_level(&client, nohist.clone()).await.unwrap();
+    assert_eq!(nohist_access & 0x04, 0);
+
+    let base = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    for (index, value) in [10.0, 20.0, 30.0, 40.0].into_iter().enumerate() {
+        store
+            .update_with_quality_at(
+                "temp",
+                PointValue::Double(value),
+                PointQuality::Good,
+                Some(base + Duration::from_secs(index as u64)),
+            )
+            .unwrap();
+    }
+
+    let page = wait_for_history_len(&client, &temp, 4).await;
+    assert_eq!(double_value(&page), vec![10.0, 20.0, 30.0, 40.0]);
+    for (index, value) in page.values.iter().enumerate() {
+        assert_eq!(value.status, StatusCode::Good);
+        assert_eq!(
+            history_source_time(value),
+            Some(base + Duration::from_secs(index as u64)),
+            "第 {index} 条源时间戳"
+        );
+        assert!(
+            value.server_timestamp.is_some(),
+            "默认 Both 应返回服务端时间戳"
+        );
+    }
+
+    // 源时间范围过滤（闭区间）。
+    let range = HistoryReadOptions {
+        start_time: Some(base + Duration::from_secs(1)),
+        end_time: Some(base + Duration::from_secs(2)),
+        ..HistoryReadOptions::default()
+    };
+    let page = read_history_raw(&client, temp.clone(), &range)
+        .await
+        .expect("range read");
+    assert_eq!(double_value(&page), vec![20.0, 30.0]);
+    assert!(page.continuation_point.is_none());
+
+    // return_bounds：起止边界各补一条最近样本。
+    let bounds = HistoryReadOptions {
+        return_bounds: true,
+        ..range.clone()
+    };
+    let page = read_history_raw(&client, temp.clone(), &bounds)
+        .await
+        .expect("bounds read");
+    assert_eq!(double_value(&page), vec![10.0, 20.0, 30.0, 40.0]);
+
+    // TimestampsToReturn::Server：不返回源时间戳。
+    let server_ts = HistoryReadOptions {
+        timestamps_to_return: TimestampsToReturn::Server,
+        ..HistoryReadOptions::default()
+    };
+    let page = read_history_raw(&client, temp.clone(), &server_ts)
+        .await
+        .expect("server timestamps read");
+    assert_eq!(page.values.len(), 4);
+    assert!(
+        page.values
+            .iter()
+            .all(|value| value.source_timestamp.is_none())
+    );
+    assert!(
+        page.values
+            .iter()
+            .all(|value| value.server_timestamp.is_some())
+    );
+
+    // 分页：每页 2 条，使用 continuation_point 连续读取。
+    let paged = HistoryReadOptions {
+        num_values_per_node: 2,
+        ..HistoryReadOptions::default()
+    };
+    let first = read_history_raw(&client, temp.clone(), &paged)
+        .await
+        .expect("first page");
+    assert_eq!(double_value(&first), vec![10.0, 20.0]);
+    let token = first
+        .continuation_point
+        .clone()
+        .expect("first page continuation point");
+    let second = continue_history_raw(&client, temp.clone(), &paged, token)
+        .await
+        .expect("second page");
+    assert_eq!(double_value(&second), vec![30.0, 40.0]);
+    assert!(second.continuation_point.is_none());
+
+    // 非法延续点由服务端拒绝。
+    let error = read_history_raw(&client, temp.clone(), &HistoryReadOptions::default()).await;
+    assert!(error.is_ok());
+    let invalid = continue_history_raw(
+        &client,
+        temp.clone(),
+        &paged,
+        ByteString::from(vec![0xde, 0xad, 0xbe, 0xef]),
+    )
+    .await
+    .expect_err("invalid continuation point");
+    match invalid {
+        HistoryReadError::Rejected { status_name, .. } => {
+            assert!(
+                status_name.starts_with("BadContinuationPointInvalid"),
+                "{status_name}"
+            );
+        }
+        other => panic!("预期 BadContinuationPointInvalid，实际 {other}"),
+    }
+
+    client.disconnect().await.expect("disconnect");
+    server.shutdown().await.expect("server shutdown");
+}
+
+#[tokio::test]
+async fn server_history_applies_sampling_interval_deadband_and_disabled_flag() {
+    let port = free_port();
+    let config = test_config(port);
+    let points = points_with_history(
+        "[history]\nenabled = true\ncapacity = 16\nsample_interval_ms = 1000\n",
+        r#"
+[[objects]]
+id = "Plant"
+browse_name = "Plant"
+display_name = "Plant"
+
+[[points]]
+id = "sampled"
+parent = "Plant"
+browse_name = "Sampled"
+display_name = "Sampled"
+data_type = "double"
+initial_value = 0.0
+access = "read_only"
+
+[[points]]
+id = "dead"
+parent = "Plant"
+browse_name = "Dead"
+display_name = "Dead"
+data_type = "double"
+initial_value = 0.0
+access = "read_only"
+deadband = 1.0
+
+[[points]]
+id = "off"
+parent = "Plant"
+browse_name = "Off"
+display_name = "Off"
+data_type = "double"
+initial_value = 0.0
+access = "read_only"
+history = false
+"#,
+    );
+    let store = PointStore::new(64);
+    sync_points_to_store(&store, &points).unwrap();
+    let cancel = CancellationToken::new();
+    let server = start_server_instance(&config, &points, store.clone(), cancel.child_token())
+        .await
+        .expect("start server");
+    let security = SecuritySettings::from_config(&config).unwrap();
+    let client = ClientHandle::connect(&config, &security)
+        .await
+        .expect("connect client");
+    let ns = *server
+        .shared()
+        .namespaces
+        .read()
+        .unwrap()
+        .get("urn:opcua-lab:history")
+        .expect("namespace registered");
+    let sampled = NodeRef::string(ns, "sampled");
+    let dead = NodeRef::string(ns, "dead");
+    let off = NodeRef::string(ns, "off");
+
+    let base = UNIX_EPOCH + Duration::from_secs(1_700_100_000);
+    for (offset_ms, value) in [(0u64, 1.0), (500, 2.0), (1000, 3.0)] {
+        store
+            .update_with_quality_at(
+                "sampled",
+                PointValue::Double(value),
+                PointQuality::Good,
+                Some(base + Duration::from_millis(offset_ms)),
+            )
+            .unwrap();
+    }
+    for (offset_ms, value) in [(0u64, 100.0), (2000, 100.5), (4000, 102.0)] {
+        store
+            .update_with_quality_at(
+                "dead",
+                PointValue::Double(value),
+                PointQuality::Good,
+                Some(base + Duration::from_millis(offset_ms)),
+            )
+            .unwrap();
+    }
+    store
+        .update_with_quality_at(
+            "off",
+            PointValue::Double(1.0),
+            PointQuality::Good,
+            Some(base),
+        )
+        .unwrap();
+
+    let sampled_page = wait_for_history_len(&client, &sampled, 2).await;
+    let dead_page = wait_for_history_len(&client, &dead, 2).await;
+    assert_eq!(
+        double_value(&sampled_page),
+        vec![1.0, 3.0],
+        "500ms 样本应被采样间隔过滤"
+    );
+    assert_eq!(
+        double_value(&dead_page),
+        vec![100.0, 102.0],
+        "100.5 应被死区过滤"
+    );
+
+    // 关闭历史的点位即使在 store 中更新了，也不暴露历史读取。
+    assert_eq!(
+        read_access_level(&client, off.clone()).await.unwrap() & 0x04,
+        0
+    );
+    let error = read_history_raw(&client, off, &HistoryReadOptions::default())
+        .await
+        .expect_err("history disabled point");
+    match error {
+        HistoryReadError::Rejected { status_name, .. } => {
+            assert!(
+                status_name.starts_with("BadUserAccessDenied")
+                    || status_name.starts_with("BadHistoryOperationUnsupported"),
+                "{status_name}"
+            );
+        }
+        other => panic!("预期历史读取被拒绝，实际 {other}"),
+    }
+
+    client.disconnect().await.expect("disconnect");
+    server.shutdown().await.expect("server shutdown");
+}
+
+#[tokio::test]
+async fn server_history_global_disabled_does_not_mark_historizing() {
+    let port = free_port();
+    let config = test_config(port);
+    let points = points_with_history("[history]\nenabled = false\n", POINTS);
+    let store = PointStore::new(64);
+    sync_points_to_store(&store, &points).unwrap();
+    let cancel = CancellationToken::new();
+    let server = start_server_instance(&config, &points, store, cancel.child_token())
+        .await
+        .expect("start server");
+    let security = SecuritySettings::from_config(&config).unwrap();
+    let client = ClientHandle::connect(&config, &security)
+        .await
+        .expect("connect client");
+    let ns = *server
+        .shared()
+        .namespaces
+        .read()
+        .unwrap()
+        .get("urn:opcua-lab:history")
+        .expect("namespace registered");
+    let temp = NodeRef::string(ns, "temp");
+    assert_eq!(
+        read_access_level(&client, temp.clone()).await.unwrap() & 0x04,
+        0
+    );
+    let error = read_history_raw(&client, temp, &HistoryReadOptions::default())
+        .await
+        .expect_err("history globally disabled");
+    assert!(matches!(error, HistoryReadError::Rejected { .. }));
+    client.disconnect().await.expect("disconnect");
+    server.shutdown().await.expect("server shutdown");
+}

@@ -402,7 +402,14 @@ fn populate_address_space(
         let variant = crate::mapping::point_value_to_variant(&initial);
         let data_type_node = crate::mapping::data_type_node_id(point.data_type);
         let value_rank = point.data_type.value_rank().unwrap_or(-1);
-        let access_bits = point.access_level().bits();
+        let history_enabled = shared
+            .history
+            .as_ref()
+            .is_some_and(|history| history.point_enabled(&point.id));
+        let mut access_bits = point.access_level().bits();
+        if history_enabled {
+            access_bits |= crate::server::history::HISTORY_READ_BIT;
+        }
         let access = AccessLevel::from_bits_truncate(access_bits);
         let mut builder = VariableBuilder::new(
             &node_id,
@@ -414,6 +421,7 @@ fn populate_address_space(
         .value_rank(value_rank)
         .access_level(access)
         .user_access_level(access)
+        .historizing(history_enabled)
         .has_type_definition(VariableTypeId::BaseDataVariableType)
         .component_of(parent_node);
         if let Some(description) = point.description.as_deref() {
@@ -473,7 +481,7 @@ fn populate_address_space(
                 access: point.access,
             },
         );
-        auth.register_point(node_id, point);
+        auth.register_point(node_id, point, history_enabled);
     }
 
     // 2.5 Methods → Method 节点 + InputArguments/OutputArguments 属性 + 执行绑定。
@@ -616,7 +624,12 @@ pub async fn start_server_instance(
         .prepare_pki_dir("server")
         .map_err(|error| OpcuaError::Configuration(format!("{error:#}")))?;
     let auth = Arc::new(LabAuthManager::from_security(&security));
-    let shared = ServerShared::new(point_store.clone());
+    let mut shared = ServerShared::new(point_store.clone());
+    let history = crate::server::history::HistoryStore::from_config(points)
+        .map_err(|error| OpcuaError::Configuration(format!("{error:#}")))?;
+    if let Some(history) = history {
+        shared.history = Some(Arc::new(history));
+    }
     let credentials = user_credentials(&security);
     let usernames = credentials
         .iter()
@@ -745,6 +758,7 @@ pub async fn start_server_instance(
     let mut receiver = point_store.subscribe();
     let subscriptions = handle.subscriptions().clone();
     let node_by_point = shared.node_by_point.clone();
+    let history = shared.history.clone();
     let watcher_cancel = cancel.clone();
     tasks
         .spawn("point_store_watcher", async move {
@@ -753,6 +767,9 @@ pub async fn start_server_instance(
                     _ = watcher_cancel.cancelled() => break Ok::<(), String>(()),
                     event = receiver.recv() => match event {
                         Ok(comm_core::RuntimeEvent::PointChanged(change)) => {
+                            if let Some(history) = &history {
+                                history.record(&change.id, &change.state);
+                            }
                             let node_id = node_by_point
                                 .read()
                                 .unwrap_or_else(|e| e.into_inner())

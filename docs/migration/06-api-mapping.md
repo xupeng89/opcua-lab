@@ -70,7 +70,8 @@
 | `EventSession::start` / `discover_event_sources` | 已实现：`start` 在事件源创建 `EventNotifier` 事件监控项并解析 `EventFilter` 字段；`discover_event_sources` 读取 `EventNotifier` 筛选可订阅对象 |
 | `prepare_struct_field_write` | 保留 API，明确返回 Unsupported（结构 schema 编解码未迁移） |
 | 服务端 Method 节点/调用 | 已实现：`server/methods.rs` 注册 Method 与参数属性节点，`InMemoryNodeManagerImpl::call` 执行写入并返回输出，`LabAuthManager::is_user_executable` 做角色授权；客户端 `call_method`/`read_method_arguments` 已可用 |
-| 历史访问/事件历史/热更新 | 未实现（不再提供旧 server 模块内部函数）；实时阈值事件已由 `server/events.rs` 恢复 |
+| 历史访问（Raw） | **部分实现**：`HistoryStore`（内存）+ `LabNodeManagerImpl::history_read_raw_modified` + 客户端 `client/history.rs::{read_history_raw, continue_history_raw}`；`sqlite_path`/HistoryUpdate/readModified/readProcessed/readAtTime/事件历史未实现 |
+| 事件历史/热更新 | 未实现（不再提供旧 server 模块内部函数）；实时阈值事件已由 `server/events.rs` 恢复 |
 | 内嵌 `LdsServer::start` | 明确 Unsupported；标准 LDS 改用独立进程 `opcua-lds`（`DiscoveryServer::start`）；mDNS 已基于 `mdns-sd` 实现 |
 | `trust_crls` | 可读取配置目录，但 async-opcua 0.20.1 无 CRL 验证注入点，运行时不生效 |
 | 服务端证书热重载 | 需重启；`SecurityFileWatcher` 仅客户端检测 |

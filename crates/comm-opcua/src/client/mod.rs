@@ -8,6 +8,7 @@ pub mod diagnostics;
 pub mod discovery;
 pub mod events;
 mod handle;
+pub mod history;
 pub mod namespace;
 mod node_ref;
 pub mod read;
@@ -52,6 +53,10 @@ pub use events::{
     event_filter_with_min_severity,
 };
 pub use handle::{AsyncClient, ClientHandle};
+pub use history::{
+    DEFAULT_HISTORY_MAX_VALUES, HistoryReadError, HistoryReadOptions, HistoryReadPage,
+    HistoryValue, continue_history_raw, history_source_time, read_history_raw,
+};
 pub use namespace::{NamespaceBinding, NamespaceScope, strip_namespace_prefix};
 pub use node_ref::NodeRef;
 pub use read::{

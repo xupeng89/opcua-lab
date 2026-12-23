@@ -2,6 +2,7 @@
 
 pub mod auth;
 pub(crate) mod events;
+pub(crate) mod history;
 pub mod lds_server;
 pub mod lifecycle;
 pub(crate) mod methods;
