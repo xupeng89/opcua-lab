@@ -110,11 +110,10 @@ fn resident_bytes() -> Option<u64> {
     None
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     #[test]
     fn sampler_reports_memory_and_finite_cpu() {
         let mut sampler = ProcessSampler::default();

@@ -6,13 +6,17 @@
 |---|---|---|
 | `lint` | ubuntu-latest | `cargo fmt --all --check` + `cargo clippy --workspace --all-targets -- -D warnings` |
 | `test` | ubuntu-latest、macos-latest | `cargo build --workspace --all-targets` + `cargo test --workspace` |
+| `windows` | windows-latest（MSVC） | 设置 `LIBCLANG_PATH` 后 `cargo build --workspace --all-targets`；运行 `comm-config` / `comm-points` / `comm-core` / `comm-simulation` / `comm-dtsp-source` / `comm-mqtt` / `comm-modbus` 核心单测 |
+| `release` | ubuntu-22.04（glibc 2.35） | `cargo build --release -p opcua-server -p opcua-server-tui -p opcua-client-tui`，再跑 `./scripts/release_smoke.sh target/release` |
 
 要点：
 
-- **依赖**：`open62541-sys` 用 CMake 从源码构建 bundled open62541 + mbedtls，构建脚本还要跑 bindgen，所以 Linux 上必须装 `cmake`、`build-essential`、`libclang-dev`、`clang`；macOS runner 自带工具链，无需额外安装。
+- **依赖**：`open62541-sys` 用 CMake 从源码构建 bundled open62541 + mbedtls，构建脚本还要跑 bindgen，所以 Linux 上必须装 `cmake`、`build-essential`、`libclang-dev`、`clang`；macOS runner 自带工具链，无需额外安装；Windows runner 使用自带 LLVM（`C:\Program Files\LLVM\bin`）与 MSVC/CMake。
 - **缓存**：`Swatinem/rust-cache@v2` 按 job/平台分别缓存，命中后主要省的是依赖编译；C 库的 CMake 产物也在 `target` 里，一并命中。
 - **触发**：`push`（main）、`pull_request`、手动 `workflow_dispatch`；同一分支并发提交取消旧流水线。
-- **不纳入 Windows**：Windows 构建验证是独立待办（`scripts/gen-dev-certs.sh` 目前是 bash、open62541 需要 MSVC 工具链适配），先加进来只会长期红灯、掩盖真实回归，等 Windows 路走通后再扩矩阵。
+- **Windows 第一阶段范围**：`windows` job 覆盖全 workspace/all-targets 的 Windows 编译与 7 个核心 crate 单测；`opcua-server` 集成测试与 TUI 全量测试暂不纳入（证书脚本仍是 bash，部分测试依赖 Unix 进程/信号语义），待后续逐步补齐。该 job 尚未在 GitHub Actions 实跑过，首次 push 后需确认 runner 的 MSVC/LLVM 工具链配置。
+- **发布包冒烟**：`scripts/release_smoke.sh [bin_dir]` 检查三个可执行文件存在且可执行，用临时配置与 `127.0.0.1:18550..18599` 空闲端口启动 `opcua-server --source static`，探测 TCP 可连接、日志无 panic、SIGTERM 10 秒内以 exit 0 退出，并用非法参数确认两个 TUI 二进制进入参数解析入口（headless 不验证交互渲染）。脚本优先用 `python3` 清除继承的信号掩码（部分自动化 shell 会屏蔽 SIGTERM），需要 `bash` + `python3`；仅适用于 Unix。
+- **老 GLIBC 覆盖边界**：`release` job 在 ubuntu-22.04（glibc 2.35，旧于 ubuntu-latest 的 2.39）内构建并运行发布包，保证产物不依赖 2.35 之后的 GLIBC 符号；尚未验证更老的发行版（如 glibc 2.31/2.17），也未在本机实跑该 job。
 - **vendored fork 不在成员里**：`crates/open62541`（`[patch.crates-io]` 的补丁 fork）被根清单 `exclude`，因此 `fmt --all` / `clippy --workspace` / `test --workspace` 都不覆盖它；它的编译仍随依赖图被 `build --workspace` 覆盖。要单独类型检查：`cargo check --manifest-path crates/open62541/Cargo.toml`（会生成独立 `Cargo.lock`，勿提交）。
 - **ignored 用例**：`interop`（需要 Python 侧 `asyncua`）、soak（`STRESS_SOAK_SECS`）与客户端 10k 点位克隆基线（`app_clone_cost_at_ten_thousand_points`）默认 `#[ignore]`，CI 只跑常规用例；stress 的 16 个用例约 1 分钟，正常跑。
 

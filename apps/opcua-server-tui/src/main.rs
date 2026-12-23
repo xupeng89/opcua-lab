@@ -34,7 +34,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio::{sync::mpsc, task::LocalSet};
 struct ServerProcess {
@@ -57,6 +57,8 @@ impl Drop for ServerProcess {
 /// 给子进程发 SIGTERM 并最多等 2 秒；返回 true 表示已正常退出。
 #[cfg(unix)]
 fn request_graceful_shutdown(child: &mut Child) -> bool {
+    use std::time::Instant;
+
     // Safety: 只按 PID 投递信号，不触碰内存；PID 来自仍在生命周期内的 Child。
     unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
     let deadline = Instant::now() + Duration::from_secs(2);

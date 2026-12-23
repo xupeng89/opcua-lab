@@ -308,6 +308,14 @@ opcua-lab-release/
 ./opcua-client-tui
 ```
 
+发布前可在构建机上跑一次启动冒烟（Unix；需要 `bash` 与 `python3`）：
+
+```sh
+./scripts/release_smoke.sh target/release
+```
+
+脚本用临时配置和空闲端口启动 release `opcua-server`，确认 TCP 可连接、日志无 panic、SIGTERM 正常退出，并确认两个 TUI 二进制参数解析入口可运行；不依赖本机 `config/`。CI 的 `release` job 在 ubuntu-22.04（glibc 2.35）上执行同一脚本，详见 [CI 与性能基准](docs/CI-与性能基准.md)。
+
 ### 7. Windows 说明
 
 **Ratatui 不是 Unix-only**：它本身只是终端渲染库，配 `crossterm` 后端在 Windows 10/11 上可用，Server/Client TUI 都能跑。`tokio::signal` 的 HUP/TERM 处理已用 `#[cfg(unix)]` 隔离，Windows 走 `Ctrl-C` 分支。
@@ -321,6 +329,7 @@ Windows 上真正的门槛是**编译 open62541/mbedTLS**，不是 TUI：
 - 证书脚本是 bash：用 Git Bash / WSL 执行 `./scripts/gen-dev-certs.sh`，或把已生成的 `config/pki` 一起复制过去（仅实验环境）
 - mDNS 首次运行会被 Windows 防火墙询问，需允许专用网络；否则只能扫描发现或手动添加端点
 - 不能把 macOS/Linux 的二进制直接复制到 Windows；也不建议从 macOS 交叉编译（open62541 的 CMake/C 依赖很容易失败），优先在 Windows 本机或 CI 构建
+- CI 已有 `windows` job 验证 `windows-latest`（MSVC）下全 workspace/all-targets 编译与核心 crate 单测；该 job 尚未实跑，完整集成测试、证书脚本与发布包冒烟仍以 Unix 为先，详见 [CI 与性能基准](docs/CI-与性能基准.md)
 
 ### 8. 验证与测试
 
@@ -349,7 +358,7 @@ cargo run -p comm-opcua --example mdns_check
     2. Server 侧监听 `SIGINT` / `SIGTERM` / `SIGHUP`（Ctrl-C、`kill`、终端关闭都能触发），置取消标志后关监听、注销 mDNS/LDS 注册；
     3. Server 侧还有孤儿看门狗：每秒核对父进程 PID，父进程没了（`PPID` 变成 1）就自己收尾，覆盖「TUI 被 `kill -9` / 崩溃」这种 `Drop` 来不及执行的场景。
     4. 日志写入用 `comm_core::log_out!` / `log_err!` 而不是 `println!`：stdout 管道被关掉时丢弃而不是 panic（`println!` 写失败会 panic，实测会把退出拖到 8 秒以上，改掉后 0.7 秒释放端口、1.7 秒退出）。
-       仍残留旧实例时，清理命令同上一条。信号自检：`cargo run -p comm-opcua --example signal_check`，启动后 `kill -TERM <pid>`，10 秒内应打印收到的信号名（`blocked=1` 说明信号被当前 shell 屏蔽，换终端验证）。
+       仍残留旧实例时，清理命令同上一条。信号自检（仅 Unix）：`cargo run -p comm-opcua --example signal_check`，启动后 `kill -TERM <pid>`，10 秒内应打印收到的信号名（`blocked=1` 说明信号被当前 shell 屏蔽，换终端验证）；Windows 没有 SIGTERM/SIGHUP 语义，该示例仅打印提示。
 - **切换到发现服务器后连接失败**：TUI 只切换端点 URL，不切换安全配置。目标只公布 `None` 时，先把 `security_policy` / `security_mode` 改成 `None` 并删除 `[connections.opcua.security]` 段。
 - **mDNS 看不到服务**：多播常被容器/防火墙拦截，失败只记日志、不阻断 Server；跨机演示还要把 Server `endpoint` 从 `127.0.0.1` 改成 `0.0.0.0` 或具体网卡 IP。
 - **证书启动报错**：确认已跑过 `gen-dev-certs.sh`、配置路径指向 `config/pki` 下的 DER 文件；`accept_all = true` 只适合实验环境，未配 `trust_list` 又未显式 `accept_all` 时服务端会拒绝启动。

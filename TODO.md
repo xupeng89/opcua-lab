@@ -9,9 +9,10 @@
 
 ## 当前基线
 
-- 当前分支：`feat/reliability-hardening`（最近提交 HEAD `839066b test(server): add multi-client fault combo scenarios`；T6.4 的 `apps/opcua-server/tests/performance.rs`、`apps/opcua-server/Cargo.toml`、`Cargo.lock`、`scripts/compare_perf.py`、`.github/workflows/bench.yml`、`docs/T6.4-性能指标与基线.md`、`docs/T6.4-性能指标与基线/`、`docs/CI-与性能基准.md` 与 `TODO.md` 改动尚未提交；`main` 仍为 `d4aa2dc`，本地均未 push）
+- 当前分支：`feat/reliability-hardening`（最近提交 HEAD `e79035a test(server): add unified performance metrics baseline`；T8.1 的 `.github/workflows/ci.yml`、`scripts/release_smoke.sh`、`crates/comm-opcua/examples/signal_check.rs`、`crates/comm-tui/src/process.rs`、`apps/opcua-server-tui/src/main.rs`、`README.md`、`docs/CI-与性能基准.md`、`docs/T8.1-CI平台与发布包验证.md` 与 `TODO.md` 改动尚未提交；`main` 仍为 `d4aa2dc`，本地均未 push）
 - 工作区模块：`comm-core`、`comm-config`、`comm-points`、`comm-dtsp-source`、`comm-opcua`、`comm-mqtt`、`comm-modbus`、`comm-simulation`、`comm-tui`。
-- 当前工作区验证（T6.4，2026-12-23，HEAD `839066b` + 未提交 T6.4 改动）：`cargo fmt --all -- --check`、`cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace` 为 **852 passed / 0 failed / 11 ignored**（日志 `/tmp/opcua_t64_workspace_test.log`）；`performance_baseline`（1k/10k 点位、5 客户端）17.50s 通过、0 错误，JSON/CSV 证据归档 `docs/T6.4-性能指标与基线/`；`scripts/compare_perf.py` 自对比通过。
+- 当前工作区验证（T8.1，2026-12-23，HEAD `e79035a` + 未提交 T8.1 改动）：`cargo fmt --all -- --check`、`cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace` 为 **852 passed / 0 failed / 11 ignored**（日志 `/tmp/opcua_t81_workspace_test.log`）；交叉目标 `x86_64-pc-windows-gnu` 的 `cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets -- -D warnings`（均带 mingw 头文件参数）通过，7 个核心 crate 的 `cargo test --no-run` 交叉链接通过（未在 Windows 上运行，非 MSVC）；`cargo build --release -p opcua-server -p opcua-server-tui -p opcua-client-tui` 成功，`./scripts/release_smoke.sh target/release` 在 macOS arm64 release 上 PASS（TCP 可连接、日志无 panic、SIGTERM exit 0、两个 TUI 参数解析入口正常）；CI 新增 `windows`（windows-latest）与 `release`（ubuntu-22.04 / glibc 2.35）job，**尚未在 GitHub Actions 实跑**；详见 `docs/T8.1-CI平台与发布包验证.md`。
+- 前次基线（T6.4，2026-12-23，已提交为 `e79035a`；提交前工作区验证于 `839066b` + 未提交 T6.4 改动）：`cargo fmt --all -- --check`、`cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace` 为 **852 passed / 0 failed / 11 ignored**（日志 `/tmp/opcua_t64_workspace_test.log`）；`performance_baseline`（1k/10k 点位、5 客户端）17.50s 通过、0 错误，JSON/CSV 证据归档 `docs/T6.4-性能指标与基线/`；`scripts/compare_perf.py` 自对比通过。
 - 已落地能力：OPC UA Server/Client、Browse/Read/Write、Subscription、重连与写入队列、认证与 ACL（含服务端 Browse/BrowseNext 裁剪）、Methods、Events、History、LDS/mDNS、运行时 NodeManagement 增量热更新、DTSP 适配器、按点位/数据源 FreshnessPolicy 陈旧判定、MQTT/Modbus 适配、Server/Client TUI。
 - 前次基线（T6.3，2026-12-23，提交 `839066b`；提交前工作区验证于 `d1b04d2` + 未提交 T6.3 改动）：`cargo fmt --all -- --check`、`cargo check --workspace --all-targets` 通过；`cargo test --workspace` 为 **851 passed / 0 failed / 10 ignored**（日志 `/tmp/opcua_t63_workspace_test.log`）；新增 `apps/opcua-server/tests/multi_client.rs`：默认 1/5 客户端测试 **2 passed / 0 failed / 1 ignored**；ignored 完整故障组合在 macOS 本机 5 客户端（64.51s）与 20 客户端（68.93s）均通过，`order_violations=0`、清理后会话数=1、无残留进程，证据归档 `docs/T6.3-多客户端与故障组合/`；短时运行不等同于 24h 稳定性或 1k/10k 性能基线。
 - 前次基线（T6.2，2026-12-22，提交 `d1b04d2`；提交前工作区验证于 `61b5105` + 未提交 T6.2 改动）：`cargo fmt --all -- --check`、`cargo check --workspace --all-targets` 通过；`cargo test --workspace` 为 **849 passed / 0 failed / 9 ignored**（日志 `/tmp/opcua_t62_workspace_test.log`，新增 `soak_24h_mixed` 为 ignored）；macOS 30s 短时冒烟通过（三类故障各 1 次，详见 T6.2 结论与 `docs/T6.2-Windows-24小时Soak运行计划.md`）；Windows 24 小时正式运行与 PowerShell 脚本 Windows 实跑待执行。
@@ -28,6 +29,7 @@
 - [?] **DTSP 真实类型样本确认（关联 T5.1 / T5.2）**：仓库内无真实 DTSP 数据模型，当前以 15 个契约样例为基线；嵌套结构、结构数组、可选字段、联合类型、结构体历史、类型成员嵌套对象/方法均标记延期，待真实业务样本确认后再决定是否进入 T5.2。
 - [?] **Client TUI 逐点阈值同步（关联 T4.2）**：当前服务端 Read/Subscription 已启用逐点/数据源阈值，Client TUI 仍按客户端自身全局 `reliability.stale_after_ms` 展示陈旧状态；需确认是否需要让客户端感知服务端逐点阈值。
 - [?] **Windows 24 小时 Soak 实测（关联 T6.2）**：测试场景、Windows 运行脚本与运行计划已落地；正式 24 小时运行及 PowerShell 脚本冒烟按约定只在 Windows 机器执行，完成后需回填 `summary.txt`/CSV 指标、commit SHA、机器规格、配置副本与证据目录；在此之前不视为 24 小时稳定性已通过。
+- [?] **GitHub Actions Windows 与旧 GLIBC 发布包实跑（关联 T8.1）**：`windows`（windows-latest / MSVC）与 `release`（ubuntu-22.04 / glibc 2.35）job、`scripts/release_smoke.sh` 已落地，本机完成 Windows GNU 目标交叉编译检查与 macOS release 冒烟；两项 CI job 尚未在 GitHub 托管 runner 实跑，首次 push 后需确认结果；在此之前不视为 Windows MSVC CI 与 Linux 旧 GLIBC 发布包验证已通过。Windows 全量集成测试、证书 bash 脚本与 Windows 发布冒烟仍未覆盖；更老 GLIBC（< 2.35）未验证。
 
 ---
 
@@ -198,9 +200,10 @@
 
 ## 8. P3 — 交付与运维加固
 
-- [ ] **T8.1 补齐 CI 平台覆盖与构建产物校验**
+- [x] **T8.1 补齐 CI 平台覆盖与构建产物校验**
     - 评估增加 Windows CI 构建与核心单测（当前 CI 仅覆盖 Ubuntu 与 macOS）。
     - 确认交叉编译/发布包在目标环境（含老版本 GLIBC 场景）的可运行性与启动冒烟测试。
+    - 结论（2026-12-23，HEAD `e79035a` + 未提交 T8.1 改动）：代码、脚本与 CI 配置已落地，**托管 runner 实跑仍为外部待确认**（见 `[?]`）。① 修复 3 个 Windows 编译问题：`crates/comm-opcua/examples/signal_check.rs` 的 `libc` 仅 Unix 使用（非 Unix 占位 main）、`crates/comm-tui/src/process.rs` 测试模块改 `cfg(all(test, unix))`、`apps/opcua-server-tui/src/main.rs` 的 `Instant` 移入 Unix 函数。② `.github/workflows/ci.yml` 新增 `windows` job（`LIBCLANG_PATH` + `cargo build --workspace --all-targets` + 7 个核心 crate 单测）与 `release` job（ubuntu-22.04 / glibc 2.35 release 构建 + 冒烟），并修正原有 macOS 证书步骤的 YAML 块标量写法；Ruby Psych 解析 4 个 job 通过。③ 新增 `scripts/release_smoke.sh`（Unix，需 bash + python3）：临时配置 + 动态端口启动 release `opcua-server --source static`，检查 TCP 可连接、无 panic、SIGTERM 10 秒内 exit 0，并用非法参数确认两个 TUI 参数解析入口。④ 本机验证：`cargo fmt --all -- --check`、`cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace` **852 passed / 0 failed / 11 ignored**（`/tmp/opcua_t81_workspace_test.log`）；`x86_64-pc-windows-gnu` 交叉 `check` / `clippy -D warnings` / 7 个核心 crate `cargo test --no-run` 通过（GNU 目标、未运行，非 MSVC）；release 构建 4m46s 成功，macOS arm64 冒烟 PASS。⑤ 未验证：GitHub Actions `windows`/`release` 实跑、Windows MSVC 本机测试、Windows 完整集成测试与发布冒烟、glibc 2.35 之前的老发行版；报告见 `docs/T8.1-CI平台与发布包验证.md`。
 - [ ] **T8.2 完善升级与回滚指引**
     - 记录 `open62541-sys` 升级回归清单（重点回归 `auth`、`write_queue`、`reconnect` 与 `browse_acl` 内部布局依赖）。
     - 补充配置变更校验与异常回滚操作说明。
