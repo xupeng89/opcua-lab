@@ -18,7 +18,7 @@ use comm_points::{PointAccess, PointDataType};
 use opcua::{
     core::sync::RwLock as UaRwLock,
     server::{
-        address_space::AddressSpace,
+        address_space::{AccessLevel, AddressSpace},
         diagnostics::NamespaceMetadata,
         node_manager::{
             NodeManagersRef, ParsedReadValueId, RequestContext, ServerContext, WriteNode,
@@ -237,7 +237,24 @@ impl InMemoryNodeManagerImpl for LabNodeManagerImpl {
             .clone();
         let mut results = Vec::with_capacity(nodes.len());
         for node in nodes {
-            if let Some(binding) = bindings.get(&node.node_id) {
+            if node.attribute_id == AttributeId::Value
+                && let Some(binding) = bindings.get(&node.node_id)
+            {
+                let node_access = match binding.access {
+                    PointAccess::ReadOnly => AccessLevel::CURRENT_READ,
+                    PointAccess::ReadWrite => {
+                        AccessLevel::CURRENT_READ | AccessLevel::CURRENT_WRITE
+                    }
+                };
+                let effective = context.authenticator.effective_user_access_level(
+                    &context.token,
+                    node_access,
+                    &node.node_id,
+                );
+                if !effective.contains(AccessLevel::CURRENT_READ) {
+                    results.push(bad_data_value(StatusCode::BadUserAccessDenied, now));
+                    continue;
+                }
                 match self.shared.point_store.get(&binding.point_id) {
                     Ok(state) => results.push(point_data_value(
                         Some(&state.value),
@@ -250,23 +267,34 @@ impl InMemoryNodeManagerImpl for LabNodeManagerImpl {
                 }
                 continue;
             }
-            let diagnostic_kind = self
-                .shared
-                .diagnostics
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&node.node_id)
-                .copied();
-            if let Some(kind) = diagnostic_kind {
-                let value = self.shared.diagnostic_value(kind);
-                results.push(DataValue {
-                    value: Some(Variant::Int64(value)),
-                    status: Some(StatusCode::Good),
-                    source_timestamp: Some(now),
-                    server_timestamp: Some(now),
-                    ..Default::default()
-                });
-                continue;
+            if node.attribute_id == AttributeId::Value {
+                let diagnostic_kind = self
+                    .shared
+                    .diagnostics
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&node.node_id)
+                    .copied();
+                if let Some(kind) = diagnostic_kind {
+                    let effective = context.authenticator.effective_user_access_level(
+                        &context.token,
+                        AccessLevel::CURRENT_READ,
+                        &node.node_id,
+                    );
+                    if !effective.contains(AccessLevel::CURRENT_READ) {
+                        results.push(bad_data_value(StatusCode::BadUserAccessDenied, now));
+                        continue;
+                    }
+                    let value = self.shared.diagnostic_value(kind);
+                    results.push(DataValue {
+                        value: Some(Variant::Int64(value)),
+                        status: Some(StatusCode::Good),
+                        source_timestamp: Some(now),
+                        server_timestamp: Some(now),
+                        ..Default::default()
+                    });
+                    continue;
+                }
             }
             let space = address_space.read();
             results.push(space.read(context, node, max_age, timestamps_to_return));

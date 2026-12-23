@@ -7,12 +7,12 @@
 > 状态标记：`[ ]` 未开始 · `[x]` 已完成 · `[~]` 进行中 · `[?]` 需要业务/外部环境确认  
 > 优先级：`P0` 正确性/安全边界 · `P1` 业务集成 · `P2` 稳定性/性能 · `P3` 交付运维
 
-## 当前基线（async-opcua 迁移，2026-12-23，工作区未提交）
+## 当前基线（async-opcua 迁移，2026-12-23，已提交至 `feat/reliability-hardening`，未 push）
 
 - 已从 open62541（vendored FFI + open62541-sys）迁移到 `async-opcua = { version = "=0.20.1", features = ["all"] }`（lib 名 `opcua`）+ Tokio；`crates/open62541` 与旧 FFI 源码/旧 26 个集成测试已移除（基线提交 `bed9077` 可在 Git 历史查看）。
-- 验证：`cargo check --workspace --offline`、`cargo test --workspace --offline`（**497 passed / 0 failed / 2 ignored**）、`cargo clippy --workspace --offline --all-targets -- -D warnings`（0 warning）、`cargo fmt --all -- --check` 通过；`x86_64-pc-windows-gnu` 交叉 `cargo check --workspace --all-targets` 通过；迁移后 `examples/interop_server.rs` / `interop_client.rs` 与 Python asyncua 3.0.1 双向互操作通过。
-- 新增端到端测试：`crates/comm-opcua/tests/{async_server_client,multi_instance_shared_store,security_username,reconnect_recovery}.rs`，以及互操作与性能冒烟示例 `crates/comm-opcua/examples/{interop_server,interop_client,perf_smoke}.rs`；核心架构见 `docs/migration/05-new-architecture.md`，能力边界/未实现清单见 `docs/migration/08-final-migration-report.md`。
-- 尚未完成/需后续跟进：旧 26 个集成测试覆盖的复杂故障注入/压力/正式性能/24h soak/CTT 未重跑（基础重连恢复与 debug 性能冒烟已覆盖）；事件订阅、结构体字段写入、服务端 Method/历史/热更新、内嵌 LDS、mDNS、CRL/OCSP、服务端 CA 链校验与服务端证书热轮换在当前版本明确未实现或受限；Linux 目标、Windows 真机/MSVC、CI/Docker 未实测；匿名安全端点端到端未单独覆盖。
+- 验证：`cargo check --workspace --offline`、`cargo test --workspace --offline`（**499 passed / 0 failed / 2 ignored**）、`cargo clippy --workspace --offline --all-targets -- -D warnings`（0 warning）、`cargo fmt --all -- --check` 通过；`x86_64-pc-windows-gnu` 交叉 `cargo check --workspace --all-targets` 通过；迁移后 `examples/interop_server.rs` / `interop_client.rs` 与 Python asyncua 3.0.1 双向互操作通过。
+- 新增端到端测试：`crates/comm-opcua/tests/{async_server_client,multi_client_concurrent,multi_instance_shared_store,security_username,reconnect_recovery}.rs`，以及互操作与性能冒烟示例 `crates/comm-opcua/examples/{interop_server,interop_client,perf_smoke}.rs`；核心架构见 `docs/migration/05-new-architecture.md`，能力边界/未实现清单见 `docs/migration/08-final-migration-report.md`。
+- 尚未完成/需后续跟进：旧 26 个集成测试覆盖的复杂故障注入/压力/正式性能/24h soak/CTT 未重跑（基础重连恢复、多客户端并发、多角色读写订阅授权、匿名安全端点开关与 debug/release 性能冒烟已覆盖）；事件订阅、结构体字段写入、服务端 Method/历史/热更新、内嵌 LDS、mDNS、CRL/OCSP、服务端 CA 链校验与服务端证书热轮换在当前版本明确未实现或受限；Linux 目标、Windows 真机/MSVC、CI/Docker 未实测。
 - 下方历史基线记录保留用于追溯（其中测试数/open62541 引用为迁移前状态）。
 
 ## 当前基线

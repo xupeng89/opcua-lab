@@ -2,27 +2,28 @@
 
 - 日期：2026-12-23
 - 环境：macOS（Apple Silicon，用户本机），`rustc 1.100.1`，Tokio 运行时；离线依赖缓存
-- 分支：`feat/reliability-hardening`，基线 `bed907728a6e5f00aa6248cb6e1916572805229e`（未提交，工作区修改由用户自行提交）
+- 分支：`feat/reliability-hardening`，基线 `bed907728a6e5f00aa6248cb6e1916572805229e`（迁移改动已按用户要求分批提交至该分支，未 push）
 
 ## 1. 验证命令与结果
 
 | 命令 | 结果 |
 | --- | --- |
 | `cargo check --workspace --offline` | **通过**（0 error / 0 warning） |
-| `cargo test --workspace --offline` | **通过**：`passed=497 failed=0 ignored=2`（28 个 test result 段：含各 crate 单测、集成测试、二进制单测、doc-tests） |
+| `cargo test --workspace --offline` | **通过**：`passed=499 failed=0 ignored=2`（30 个 test result 段：含各 crate 单测、集成测试、二进制单测、doc-tests） |
 | `cargo clippy --workspace --offline --all-targets -- -D warnings` | **通过**（0 warning / 0 error，严格门禁通过） |
 | `cargo fmt --all -- --check` | **通过**（已执行 `cargo fmt --all`） |
 | `cargo test -p comm-opcua --offline --lib` | 87 passed / 0 failed |
 | `cargo test -p comm-opcua --offline --test async_server_client -- --nocapture` | 1 passed（约 1.3–1.5s） |
 | `cargo test -p comm-opcua --offline --test multi_instance_shared_store -- --nocapture` | 1 passed（约 1.8–2.1s） |
-| `cargo test -p comm-opcua --offline --test security_username -- --nocapture` | 2 passed（约 7s：用户名认证/错误密码 + viewer/writer 角色权限） |
+| `cargo test -p comm-opcua --offline --test security_username -- --nocapture` | 3 passed（约 7s：用户名认证/错误密码 + viewer/writer 角色读写与订阅权限 + 安全端点匿名会话显式开关） |
+| `cargo test -p comm-opcua --offline --test multi_client_concurrent -- --nocapture` | 1 passed（约 1.2s：4 个客户端并发连接/读写/共享订阅推送） |
 | `cargo check --workspace --all-targets --target x86_64-pc-windows-gnu --offline` | **通过**（Windows GNU 目标交叉编译检查；未在 Windows 运行） |
 | Python asyncua 双向互操作（迁移后 `comm-opcua`） | **通过**：① Python asyncua 3.0.1 客户端连接 `examples/interop_server`（读 25.0、写 77.7、只读节点拒绝 `BadNotWritable`、订阅收到 Counter 连续变化）；② `examples/interop_client` 连接 Python asyncua 服务端（读 12.5、写 34.5 并读回、订阅收到 Counter 更新） |
 | `grep -rn "open62541" crates apps --exclude-dir=target` | **无输出** |
 | `grep -n "open62541" Cargo.lock` | **无输出** |
 | 原型 `prototypes/async_opcua_probe` | 既有结果（见 03）：23/23 自测 PASS，Python asyncua 3.0.1 双向互操作通过 |
 
-### 1.1 各包测试明细（来自 `/tmp/opcua_migration_test.log`）
+### 1.1 各包测试明细（来自 `/tmp/opcua_migration_test4.log`）
 
 | 包 | 测试段结果 |
 | --- | --- |
@@ -31,7 +32,7 @@
 | comm-dtsp-source | 9 passed |
 | comm-modbus | 21 + 9（e2e）= 30 passed |
 | comm-mqtt | 15 + 8（bridge）= 23 passed |
-| comm-opcua | 87（lib）+ 1（async_server_client）+ 1（multi_instance_shared_store）+ 2（security_username）+ 1（reconnect_recovery）= 92 passed |
+| comm-opcua | 87（lib）+ 1（async_server_client）+ 1（multi_client_concurrent）+ 1（multi_instance_shared_store）+ 3（security_username）+ 1（reconnect_recovery）= 94 passed |
 | comm-points | 91 passed |
 | comm-simulation | 4 passed |
 | comm-tui | 109 passed |
@@ -40,7 +41,7 @@
 | opcua-server（bin） | 13 passed |
 | opcua-server-tui（bin） | 11 passed |
 | doc-tests | 2 passed（comm-modbus 1、comm-mqtt 1），1 ignored（comm-core） |
-| **合计** | **497 passed / 0 failed / 2 ignored** |
+| **合计** | **499 passed / 0 failed / 2 ignored** |
 
 ## 2. 新增端到端集成测试
 
@@ -56,13 +57,21 @@
 
 场景 1：生成服务端/客户端自签名证书（SAN 覆盖 endpoint、Application URI）并写入双向 `trust_list` → Server 配置 `Basic256Sha256` / `SignAndEncrypt` + `security.username/password` → Client 带证书/私钥/trust_list + 用户名密码连接成功 → 安全读 20.5、写 63.5 并核对共享 store → 断开并关闭 Server → 使用错误密码再次连接返回 Err。
 
-场景 2（多角色权限）：Server 配置 `users = [viewer/viewer, writer/writer]`（不再配置单 username/password），点位 `read_roles = ["viewer", "writer"]`、`write_roles = ["writer"]`；viewer 连接后可读 20.5、写 99.0 返回 Bad 或错误且 store 仍为 20.5；writer 连接后可读 20.5、写 33.5 返回 Good 且 store 更新为 33.5。
+场景 2（多角色权限）：Server 配置 `users = [viewer/viewer, writer/writer]`（不再配置单 username/password），`temp` 点位 `read_roles = ["viewer", "writer"]`、`write_roles = ["writer"]`，新增 `secret` 点位 `read_roles = ["writer"]`；viewer 连接后可读 `temp` 20.5，但读 `secret` 返回 `BadUserAccessDenied`（且无值）、为 `secret` 创建监控项返回 Err、写 `temp` 99.0 返回 Bad 或错误且 store 仍为 20.5；writer 连接后可读 `temp` 与 `secret`（99.5）、写 33.5 返回 Good 且 store 更新为 33.5。
+
+场景 3（安全端点匿名会话开关）：`Basic256Sha256` + `SignAndEncrypt`，`allow_none_sessions=false`（默认）时无凭据客户端（带受信客户端证书）连接返回 Err；改为 `allow_none_sessions=true` 后匿名会话可建立，但配置了管理员用户（单 username/password 转为 admin）时匿名令牌有效权限为空：读点位返回 `BadUserAccessDenied`、写返回 `BadUserAccessDenied` 且 store 保持 20.5。
+
+本轮同时修复了自定义 `LabNodeManagerImpl::read_values` 绕过 `effective_user_access_level` 的问题：此前点位值/诊断节点 Value 直接返回，未校验读权限；现对 Value 读取先按节点 AccessLevel + `AuthManager::effective_user_access_level` 校验（失败返回 `BadUserAccessDenied`），非 Value 属性回落到 `AddressSpace::read`，监控项初始读也复用同一校验。
 
 ### 2.4 `crates/comm-opcua/tests/reconnect_recovery.rs`
 
 场景：启动 Server 与 `ManagedConnection`（短心跳周期：200ms 间隔 / 300ms 超时 / 2 次失败判定），首次 `Connected` 后更新 PointStore 确认订阅收到 22.5；关闭 Server，等待 1.2s（触发断线检测），在同一端口重启 Server（共享 PointStore）；观察 `Disconnected`/`Recovering` 与第二次 `Connected`（约 6.7s 内完成），随后更新 temp=55.5，重连后的订阅再次收到 `PointUpdate(55.5)`。验证了断线检测、重连/会话重建与订阅恢复路径。
 
-### 2.5 第三方互操作示例
+### 2.5 `crates/comm-opcua/tests/multi_client_concurrent.rs`
+
+场景：None 端点 + 4 个并发客户端任务，各自连接、通过 `resolve_namespace` 解析命名空间、并发读写自己的 `c0..c3` 点位并读回验证；每个客户端同时订阅共享 `temp` 点位，全部就绪后主任务更新 PointStore 为 88.5，4 个订阅均收到 `temp=88.5` 推送，最后各自断开并优雅关闭 Server；核对 store 中 4 个点位均为各客户端写入值。
+
+### 2.6 第三方互操作示例
 
 - `crates/comm-opcua/examples/interop_server.rs`：用 `start_server_instance` 启动本地无安全 Server，提供 `Probe/{Value,Counter,ReadOnly}` 并每 100ms 更新 Counter；Python asyncua 3.0.1 客户端（`prototypes/async_opcua_probe/interop/asyncua_client.py`）连接后读写、只读拒绝、订阅均通过。
 - `crates/comm-opcua/examples/interop_client.rs`：用 `ClientHandle` + `browse_objects` + `resolve_namespace` + `SubscriptionSession` 连接 Python asyncua 服务端，读写 `Partner.Value` 并订阅 `Partner.Counter` 收到更新。
@@ -91,9 +100,9 @@
 | Windows 构建/测试 | `x86_64-pc-windows-gnu` 目标 `cargo check --workspace --all-targets` 通过（未在 Windows 真机/MSVC 工具链运行测试） |
 | Linux x86_64 构建/测试 | 未执行（本机 macOS，无 Linux 目标交叉检查） |
 | Docker/CI workflow 实跑 | 未执行；`.github/workflows` 未针对 async-opcua 调整 |
-| 性能基准 | 旧 bench/performance 未迁移为正式 criterion 基准；新增 `examples/perf_smoke.rs` 轻量冒烟（debug 构建，1000 点位，两次本机采样：Server 启动 195–522ms、顺序写 3.6k–4.3k ops/s、顺序读 4.9k–5.2k ops/s、批量写 140k–153k points/s、批量读 187k–192k points/s），仅用于回归观察，不等价于 release 性能基线 |
+| 性能基准 | 旧 bench/performance 未迁移为正式 criterion 基准；`examples/perf_smoke.rs` 轻量冒烟（1000 点位，本机两次采样）：debug 构建 Server 启动 195–522ms、顺序写 3.6k–4.3k ops/s、顺序读 4.9k–5.2k ops/s、批量写 140k–153k points/s、批量读 187k–192k points/s；release 构建 Server 启动 43–75ms、顺序写 4.95k–5.20k ops/s、顺序读 11.4k–11.6k ops/s、批量写 882k–898k points/s、批量读 1.18M–1.19M points/s。仅单机短时冒烟，无多配置/长稳/与 open62541 对比，不等价于正式基准 |
 | 长时间稳定性 / 24h soak | 未执行 |
 | OPC UA CTT | 未执行 |
-| Python asyncua 与本项目新 `comm-opcua` 互操作 | **已通过双向验证**（`examples/interop_server.rs` 对 asyncua 客户端、`examples/interop_client.rs` 对 asyncua 服务端，见 §2.4） |
-| 多角色权限/匿名安全端点端到端 | 多角色 viewer/writer 节点级写权限已覆盖；匿名安全端点未单独覆盖 |
-| 断线重连/会话恢复/订阅恢复 | 已覆盖基础场景（同端口重启 Server 后重连并恢复订阅推送，见 §2.4）；未覆盖网络分区/半开连接/多客户端并发故障等复杂故障注入 |
+| Python asyncua 与本项目新 `comm-opcua` 互操作 | **已通过双向验证**（`examples/interop_server.rs` 对 asyncua 客户端、`examples/interop_client.rs` 对 asyncua 服务端，见 §2.6） |
+| 多角色权限/匿名安全端点端到端 | 多角色 viewer/writer 节点级读/写/监控项权限已覆盖（含无权限点位读取与订阅拒绝）；安全端点匿名会话开关与匿名无节点权限已覆盖 |
+| 断线重连/会话恢复/订阅恢复 | 已覆盖基础场景（同端口重启 Server 后重连并恢复订阅推送，见 §2.4）；多客户端并发连接/读写/共享订阅推送已覆盖（§2.5）；未覆盖网络分区/半开连接等复杂故障注入与压力/长稳 |

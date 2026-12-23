@@ -4,7 +4,7 @@
 - 仓库：`/Users/xupeng/Documents/rustWorkspace/opcua-lab`
 - 分支/基线：`feat/reliability-hardening` / `bed907728a6e5f00aa6248cb6e1916572805229e`
 - 版本策略：`async-opcua = { version = "=0.20.1", features = ["all"] }`，lib 名 `opcua`，Tokio 运行时
-- 提交状态：按用户偏好未执行任何 `git commit`/`git push`；基线中 26 个旧测试与旧实现可在 Git 历史中查看
+- 提交状态：迁移改动已按用户要求分批提交至 `feat/reliability-hardening`（`8272246`、`f6f41dd`、`63708f5` 及本轮安全/并发测试提交），未 push；基线中 26 个旧测试与旧实现可在 Git 历史中查看
 
 ## 1. 交付结论
 
@@ -16,8 +16,8 @@
 4. **Server**：`ServerBuilder`→`Server::run_with(TcpListener)`；基于自定义 NodeManager 将 `PointStore` 绑定到 AddressSpace（对象层级、Variable、元数据属性节点、诊断节点）；读写校验与只读拒绝；外部 PointStore 变化经 watcher 推送订阅；多实例共享 PointStore；优雅关闭与任务回收。
 5. **安全**：None / Basic256Sha256 等策略映射、PKI 临时目录、双向 trust_list、用户名密码 + 多用户角色 AuthManager、证书生成/CA/CSR/审批/轮换/预检工具保留并修复了 async-opcua RSA 签名缓冲区问题；安全端点与 viewer/writer 多角色节点级写权限端到端测试通过。
 6. **TUI/Apps**：`comm-tui`、`opcua-client`、`opcua-server`、`opcua-client-tui`、`opcua-server-tui` 全部编译通过；`comm-tui` 109 项单测、`opcua-client-tui` 21 项、`opcua-server-tui` 11 项通过；TUI 通过兼容 facade 使用业务 API，不直接持有 async-opcua Session。
-7. **验证**：`cargo check --workspace --offline`、`cargo test --workspace --offline`（**497 passed / 0 failed / 2 ignored**）、`cargo clippy --workspace --offline --all-targets -- -D warnings`（0 warning）、`cargo fmt --all -- --check` 通过；`x86_64-pc-windows-gnu` 全目标交叉检查通过；原型 23/23，且迁移后的 `comm-opcua` 通过 `examples/interop_{server,client}.rs` 与 Python asyncua 3.0.1 双向互操作（读/写/只读拒绝/订阅）；`reconnect_recovery.rs` 验证同端口重启后 ManagedConnection 断线检测、重连与订阅恢复。
-8. **性能冒烟**：`examples/perf_smoke.rs`（debug 构建、1000 点位）本机两次采样：Server 启动 195–522ms，顺序写 3.6k–4.3k ops/s，顺序读 4.9k–5.2k ops/s，批量写 140k–153k points/s，批量读 187k–192k points/s；仅作回归观察，不是正式 release 基准。
+7. **验证**：`cargo check --workspace --offline`、`cargo test --workspace --offline`（**499 passed / 0 failed / 2 ignored**）、`cargo clippy --workspace --offline --all-targets -- -D warnings`（0 warning）、`cargo fmt --all -- --check` 通过；`x86_64-pc-windows-gnu` 全目标交叉检查通过；原型 23/23，且迁移后的 `comm-opcua` 通过 `examples/interop_{server,client}.rs` 与 Python asyncua 3.0.1 双向互操作（读/写/只读拒绝/订阅）；`reconnect_recovery.rs` 验证同端口重启后 ManagedConnection 断线检测、重连与订阅恢复；`multi_client_concurrent.rs` 验证 4 客户端并发会话/读写/共享订阅推送；`security_username.rs` 覆盖多角色读/写/监控项权限与安全端点匿名会话开关。
+8. **性能冒烟**：`examples/perf_smoke.rs`（1000 点位、本机两次采样）：debug 构建 Server 启动 195–522ms，顺序写 3.6k–4.3k ops/s，顺序读 4.9k–5.2k ops/s，批量写 140k–153k points/s，批量读 187k–192k points/s；release 构建 Server 启动 43–75ms，顺序写 4.95k–5.20k ops/s，顺序读 11.4k–11.6k ops/s，批量写 882k–898k points/s，批量读 1.18M–1.19M points/s。仅作迁移回归观察，不是完整基准（无多配置、长稳或与 open62541 对比）。
 
 ## 2. 交付文档索引
 
@@ -40,7 +40,7 @@
 - **动态命名空间索引**：实测主命名空间索引为 2（ns=1 被服务端内部/类型树占用），服务端实例持有 `namespaces` 映射，客户端通过 NamespaceArray/`NamespaceScope` 动态解析，测试不硬编码 ns=1。
 - **命名空间一致性**：`sync_points_to_store` 幂等注册点位与元数据；多实例共享 PointStore 时命名空间索引一致，外部写入对两个实例可见。
 - **有界高频通道**：订阅回调 → 有界 `mpsc::Sender<PointUpdate>`（4096，满时 `try_send` 失败累计 `dropped_notifications`）；`managed.rs` 连接事件通道容量 1024；消除无界高频队列。
-- **安全修复**：`validate_key_pair` 改用 async-opcua RSA 签名/验签，签名缓冲区按证书公钥模长分配（修复 2048 位 RSA 配置 512 字节缓冲导致的 panic）。
+- **安全修复**：`validate_key_pair` 改用 async-opcua RSA 签名/验签，签名缓冲区按证书公钥模长分配（修复 2048 位 RSA 配置 512 字节缓冲导致的 panic）；修复 `LabNodeManagerImpl::read_values` 对点位/诊断 Value 直接返回绕过读权限的问题，Value 读取与监控项初始读现经 `effective_user_access_level` 校验，非 Value 属性回落 AddressSpace 标准校验。
 - **TUI 兼容层**：补齐 `client/{call,events,structure,scan,write_queue}`、`lds`、`mdns`、`server::LdsServer`、`ClientHandle::probe_server_state` 等 facade，使 TUI/apps 编译并无缝使用新协议栈。
 
 ## 4. 明确未实现 / 降级能力（不虚报）
@@ -60,11 +60,11 @@
 | 服务端 CA 链完整校验 | 受限：async-opcua 0.20.1 服务端仅按 PKI 目录规范文件名匹配信任叶子，未注入 ICertificateValidator；客户端 `FileTrustValidator` 有链校验 |
 | TransferSubscriptions | 未接入（重连通过重建订阅覆盖；基础重连/订阅恢复测试通过） |
 | 写入队列持久化 | 简化实现无 JSON 持久化，重启不恢复队列 |
-| 旧 26 个集成测试 | 因直接依赖 open62541 FFI/内部布局已移除（基线 Git 历史保留）；新 e2e 覆盖读写/订阅/元数据/诊断/多实例/安全/多角色/基础重连恢复与轻量性能冒烟，但复杂故障注入/压力/soak/正式性能/CTT 未覆盖 |
+| 旧 26 个集成测试 | 因直接依赖 open62541 FFI/内部布局已移除（基线 Git 历史保留）；新 e2e 覆盖读写/订阅/元数据/诊断/多实例/安全/多角色读写订阅授权/匿名安全端点/多客户端并发/基础重连恢复与 debug+release 轻量性能冒烟，但复杂故障注入/压力/soak/正式基准/CTT 未覆盖 |
 | 跨平台 | macOS 实测；`x86_64-pc-windows-gnu` 交叉 `cargo check --all-targets` 通过（未在 Windows 真机/MSVC 运行测试）；Linux 目标/CI/Docker 未执行 |
-| 正式性能基准/长时间稳定性/CTT | 未执行（仅 `perf_smoke` debug 冒烟，无 release 对比基线与 soak/CTT） |
+| 正式性能基准/长时间稳定性/CTT | 未执行（仅 `perf_smoke` debug + release 单机短时冒烟，无多配置/与 open62541 对比基准、无 soak/CTT） |
 | 第三方互操作 | 已通过双向验证：`examples/interop_server.rs`（Python asyncua 客户端读写/只读拒绝/订阅）与 `examples/interop_client.rs`（连接 Python asyncua 服务端读写/订阅） |
-| 匿名安全端点端到端 | 未单独覆盖（多角色 viewer/writer 已覆盖） |
+| 匿名安全端点端到端 | 已覆盖：默认 `allow_none_sessions=false` 拒绝匿名；显式开启后匿名会话可建立，但匿名令牌有效权限为空，读/写/创建监控项均 `BadUserAccessDenied` |
 
 ## 5. 构建/运行注意
 

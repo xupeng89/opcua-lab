@@ -113,8 +113,13 @@ async fn main() -> anyhow::Result<()> {
     let seq_read_qps = SEQUENTIAL_OPS as f64 / sequential_read.as_secs_f64();
     let batch_write_points = (BATCH_ROUNDS * POINTS) as f64 / batch_write.as_secs_f64();
     let batch_read_points = (BATCH_ROUNDS * POINTS) as f64 / batch_read.as_secs_f64();
+    let build = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
     println!(
-        "PERF_SMOKE points={POINTS} server_setup_ms={setup_ms} seq_write_qps={seq_write_qps:.1} seq_read_qps={seq_read_qps:.1} batch_write_points_per_s={batch_write_points:.1} batch_read_points_per_s={batch_read_points:.1} build=debug"
+        "PERF_SMOKE points={POINTS} server_setup_ms={setup_ms} seq_write_qps={seq_write_qps:.1} seq_read_qps={seq_read_qps:.1} batch_write_points_per_s={batch_write_points:.1} batch_read_points_per_s={batch_read_points:.1} build={build}"
     );
 
     client.disconnect().await?;
