@@ -391,16 +391,17 @@ pub fn sign_csr(
         certificate_path.display()
     );
 
+    let workspace = TempDir::new()?;
+    let csr_pem = csr_pem_path(csr_path, &workspace)?;
     openssl::run([
         "req".into(),
         "-in".into(),
-        csr_path.as_os_str().to_owned(),
+        csr_pem.as_os_str().to_owned(),
         "-noout".into(),
         "-verify".into(),
     ])
     .context("CSR 签名校验失败")?;
 
-    let workspace = TempDir::new()?;
     let ext_path = workspace.path().join("csr.ext");
     let cert_path = workspace.path().join("signed.der");
     fs::write(&ext_path, openssl::san_extension(spec))
@@ -417,7 +418,7 @@ pub fn sign_csr(
         "x509".into(),
         "-req".into(),
         "-in".into(),
-        csr_path.as_os_str().to_owned(),
+        csr_pem.as_os_str().to_owned(),
         "-CA".into(),
         ca_certificate.into_os_string(),
         "-CAkey".into(),
@@ -497,6 +498,30 @@ pub fn sign_csr(
         certificate_path: certificate_path.to_path_buf(),
         info,
     })
+}
+
+/// 给出 `openssl req/x509` 可用的 PEM CSR 路径。
+///
+/// macOS 自带 LibreSSL 不会自动识别 DER CSR（`-inform DER` 对 `x509 -req` 也不生效），
+/// 所以不是 PEM 时先转成临时 PEM。
+fn csr_pem_path(csr_path: &Path, workspace: &TempDir) -> Result<PathBuf> {
+    let bytes =
+        fs::read(csr_path).with_context(|| format!("读取 CSR 失败: {}", csr_path.display()))?;
+    if bytes.starts_with(b"-----BEGIN") {
+        return Ok(csr_path.to_path_buf());
+    }
+    let pem_path = workspace.path().join("csr-converted.pem");
+    openssl::run([
+        "req".into(),
+        "-inform".into(),
+        "DER".into(),
+        "-in".into(),
+        csr_path.as_os_str().to_owned(),
+        "-out".into(),
+        pem_path.clone().into_os_string(),
+    ])
+    .context("CSR DER 转 PEM 失败")?;
+    Ok(pem_path)
 }
 
 /// 为同步测试生成带时间戳的临时目录。
@@ -623,6 +648,48 @@ mod tests {
         let error = sign_csr(&ca, &request.csr_path, &certificate, &spec, false).unwrap_err();
         assert!(error.to_string().contains("拒绝覆盖"), "{error}");
         assert!(sign_csr(&ca, &request.csr_path, &certificate, &spec, true).is_ok());
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn sign_csr_accepts_der_request() {
+        if !openssl_available() {
+            return;
+        }
+        let directory = temp_dir("sign-csr-der");
+        let ca = create_local_ca(&directory, "Test Root CA", "DTSP", "CN", 365).unwrap();
+        let spec =
+            CertificateSpec::for_server("opc.tcp://127.0.0.1:4840", "urn:test:server").unwrap();
+        let request = generate_csr(&spec, &directory, "server").unwrap();
+        let der_csr = directory.join("server-der.csr");
+        let status = std::process::Command::new("openssl")
+            .args([
+                "req",
+                "-in",
+                request.csr_path.to_str().unwrap(),
+                "-outform",
+                "DER",
+                "-out",
+                der_csr.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success(), "转换 DER CSR 失败");
+        assert!(!fs::read(&der_csr).unwrap().starts_with(b"-----BEGIN"));
+
+        let certificate = directory.join("server-signed.der");
+        let outcome = sign_csr(&ca, &der_csr, &certificate, &spec, false).unwrap();
+        assert!(!outcome.info.self_signed);
+        assert_eq!(
+            outcome.info.issuer_common_name.as_deref(),
+            Some("Test Root CA")
+        );
+        assert!(
+            outcome
+                .info
+                .application_uris
+                .contains(&"urn:test:server".to_owned())
+        );
         let _ = fs::remove_dir_all(directory);
     }
 
