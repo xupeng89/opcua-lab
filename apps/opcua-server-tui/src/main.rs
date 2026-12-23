@@ -505,7 +505,8 @@ fn main() -> Result<()> {
     if let Some((lds_endpoint, _)) = &builtin_lds {
         app.lds_server_endpoint = Some(lds_endpoint.clone());
     }
-    // 默认停在 F1 Overview 首页：连接摘要 + 只读配置 + 实例 + 大幅日志；F2 进入点位浏览。
+    // 默认停在 F1 Overview 首页：连接摘要 + 只读配置 + 实例 + 大幅日志；
+    // F2 组服务端 View，F3 切 View 看实时数据。
     app.set_server_page(ServerPage::Overview);
     if let Some(root) = browse_root {
         app.log(format!("Browse root: {}", root.label()));
@@ -558,8 +559,8 @@ fn main() -> Result<()> {
             let mut typing = false;
             while let Some(key) = raw_rx.recv().await {
                 let code = key.code;
-                // 切页（F1/F2）复位输入启发式，避免首页残留 typing 态挡住 S 安全页。
-                if matches!(code, KeyCode::F(1) | KeyCode::F(2)) {
+                // 切页（F1/F2/F3）复位输入启发式，避免首页残留 typing 态挡住 S 安全页。
+                if matches!(code, KeyCode::F(1) | KeyCode::F(2) | KeyCode::F(3)) {
                     typing = false;
                 }
                 let panel_open = panel_for_keys.lock().is_ok_and(|panel| panel.is_open());

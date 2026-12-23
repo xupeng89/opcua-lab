@@ -7,11 +7,12 @@
 use crate::{
     domain::{EngineeringRange, WriteLimits},
     loader::load_points_raw,
-    points::{LimitsConfig, PointAccess, PointIoType, PointKind, PointsConfig},
+    points::{LimitsConfig, PointAccess, PointIoType, PointKind, PointsConfig, ViewConfig},
     validator::validate_points,
 };
 use anyhow::{Context, Result, ensure};
 use std::{
+    collections::HashSet,
     fs,
     path::{Path, PathBuf},
     process,
@@ -167,6 +168,80 @@ pub fn add_double_point(
     points.push(table);
 
     commit_document(path, original, before, document.to_string())
+}
+
+/// 整体写回 `[[views]]`：按 View ID 原位更新已有条目、追加新条目、删除被移除的条目。
+///
+/// 与点位字段写回相同：保留其他配置与注释，写前校验、备份 `.bak`、原子替换，
+/// 写后重新加载校验，失败恢复原文件。
+pub fn replace_views(path: &Path, views: &[ViewConfig]) -> Result<PointEditResult> {
+    let original = fs::read_to_string(path)
+        .with_context(|| format!("读取点位配置失败: {}", path.display()))?;
+    let mut document: toml_edit::DocumentMut = original
+        .parse()
+        .with_context(|| format!("TOML 解析失败: {}", path.display()))?;
+    let before = document.to_string();
+
+    apply_views(&mut document, views)?;
+
+    commit_document(path, original, before, document.to_string())
+}
+
+fn apply_views(document: &mut toml_edit::DocumentMut, views: &[ViewConfig]) -> Result<()> {
+    if views.is_empty() {
+        document.remove("views");
+        return Ok(());
+    }
+    if document.get("views").is_none() {
+        document["views"] = toml_edit::Item::ArrayOfTables(toml_edit::ArrayOfTables::new());
+    }
+    let tables = document
+        .get_mut("views")
+        .and_then(toml_edit::Item::as_array_of_tables_mut)
+        .context("点位配置里的 views 不是 [[views]] 数组表")?;
+    let desired_ids: HashSet<&str> = views.iter().map(|view| view.id.as_str()).collect();
+    for index in (0..tables.len()).rev() {
+        let keep = tables
+            .get(index)
+            .and_then(|table| table.get("id"))
+            .and_then(toml_edit::Item::as_str)
+            .is_some_and(|id| desired_ids.contains(id));
+        if !keep {
+            tables.remove(index);
+        }
+    }
+    for view in views {
+        let existing = tables.iter_mut().find(|table| {
+            table.get("id").and_then(toml_edit::Item::as_str) == Some(view.id.as_str())
+        });
+        match existing {
+            Some(table) => update_view_table(table, view),
+            None => tables.push(view_table(view)),
+        }
+    }
+    Ok(())
+}
+
+fn view_table(view: &ViewConfig) -> toml_edit::Table {
+    let mut table = toml_edit::Table::new();
+    update_view_table(&mut table, view);
+    table
+}
+
+fn update_view_table(table: &mut toml_edit::Table, view: &ViewConfig) {
+    table.insert("id", toml_edit::value(view.id.as_str()));
+    set_optional_string(table, "namespace", view.namespace.as_deref());
+    set_optional_string(table, "browse_name", view.browse_name.as_deref());
+    table.insert("display_name", toml_edit::value(view.display_name.as_str()));
+    set_optional_string(table, "description", view.description.as_deref());
+    let mut nodes = toml_edit::Array::new();
+    for node in &view.nodes {
+        nodes.push(node.as_str());
+    }
+    table.insert(
+        "nodes",
+        toml_edit::Item::Value(toml_edit::Value::Array(nodes)),
+    );
 }
 
 /// 从 `points.toml` 删除 `id` 匹配的点位条目。
@@ -1002,6 +1077,74 @@ access = "read_only"
         .unwrap();
         let result = update_point_field(&path, "Pressure", &PointField::WriteLimits(None)).unwrap();
         assert_eq!(result.config.points[1].effective_write_limits(), None);
+
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn replace_views_adds_updates_deletes_and_validates() {
+        let (directory, path) = write_base("views");
+        let initial = format!(
+            "{BASE}\n# View 注释必须保留\n[[views]]\nid = \"DataAccess\"\ndisplay_name = \"Data Access\"\nnodes = [\"Temperature\"]\n"
+        );
+        fs::write(&path, &initial).unwrap();
+
+        let mut data_access = ViewConfig {
+            id: "DataAccess".into(),
+            namespace: None,
+            browse_name: Some("DataAccess".into()),
+            display_name: "Data Access".into(),
+            description: Some("常用点位".into()),
+            nodes: vec!["Temperature".into(), "Pressure".into()],
+        };
+        let alarm = ViewConfig {
+            id: "Alarm".into(),
+            namespace: Some("urn:dtsp:opcua:lab".into()),
+            browse_name: None,
+            display_name: "Alarm".into(),
+            description: None,
+            nodes: vec!["PumpRunning".into()],
+        };
+        let result = replace_views(&path, &[data_access.clone(), alarm.clone()]).unwrap();
+        assert!(result.changed);
+        assert_eq!(result.backup, Some(directory.join("points.toml.bak")));
+        assert_eq!(result.config.views.len(), 2);
+        assert_eq!(result.config.views[0], data_access);
+        assert_eq!(result.config.views[1], alarm);
+        let edited = fs::read_to_string(&path).unwrap();
+        assert!(edited.contains("# View 注释必须保留"));
+        assert!(edited.contains("description = \"常用点位\""));
+        assert!(edited.contains("id = \"Alarm\""));
+
+        fs::remove_file(directory.join("points.toml.bak")).unwrap();
+        let unchanged = replace_views(&path, &[data_access.clone(), alarm.clone()]).unwrap();
+        assert!(!unchanged.changed);
+        assert_eq!(unchanged.backup, None);
+        assert!(!directory.join("points.toml.bak").exists());
+
+        // 删除 DataAccess，仅保留 Alarm。
+        data_access.nodes = vec!["Temperature".into()];
+        let deleted = replace_views(&path, std::slice::from_ref(&alarm)).unwrap();
+        assert_eq!(deleted.config.views, vec![alarm.clone()]);
+        let edited = fs::read_to_string(&path).unwrap();
+        assert!(!edited.contains("id = \"DataAccess\""));
+        assert!(edited.contains("# 顶部注释必须保留"));
+
+        // 不存在的目标在写前校验阶段拒绝，原文件保持不变。
+        let before_invalid = fs::read_to_string(&path).unwrap();
+        let invalid = ViewConfig {
+            id: "Broken".into(),
+            namespace: None,
+            browse_name: None,
+            display_name: "Broken".into(),
+            description: None,
+            nodes: vec!["Missing".into()],
+        };
+        let error = replace_views(&path, &[alarm, invalid]).unwrap_err();
+        assert!(
+            error.to_string().contains("does not exist") || error.to_string().contains("不存在")
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), before_invalid);
 
         let _ = fs::remove_dir_all(directory);
     }

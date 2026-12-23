@@ -322,7 +322,7 @@ async fn connect(
     let discovered = browse_objects_scoped(client, &scope).await?;
     // 起始根可配（默认 Objects，可设 Views 或某个 View 节点），订阅发现仍固定走 Objects。
     // 根节点在目标 Server 上不存在时退回 Objects，避免配置笔误导致会话反复重连。
-    let entries = match browse_entries(client, &scope, &app.browse_root).await {
+    let root_entries = match browse_entries(client, &scope, &app.browse_root).await {
         Ok(entries) => entries,
         Err(error) => {
             if app.browse_root == BrowseRoot::Standard(85) {
@@ -337,19 +337,21 @@ async fn connect(
             browse_entries(client, &scope, &app.browse_root).await?
         }
     };
-    // 保留 Browse 全量树，分组视图切换/重连时从这里重建。
-    app.browse_entries = entries.clone();
-    app.entries = entries;
-    app.rebuild_view();
-    // 重连后节点下标可能整体变化，折叠状态不能跨连接保留。
-    app.collapsed.clear();
+    // Server TUI 的 F2 组 View / F3 单 View 都需要完整 Objects 树，不论起始根是什么。
+    let objects_entries = if app.server_monitor && app.browse_root != BrowseRoot::Standard(85) {
+        match browse_entries(client, &scope, &BrowseRoot::Standard(85)).await {
+            Ok(entries) => entries,
+            Err(error) => {
+                app.log(format!(
+                    "Browse Objects for server Views failed: {error:#}; view tree may be incomplete"
+                ));
+                root_entries.clone()
+            }
+        }
+    } else {
+        root_entries.clone()
+    };
     app.values.clear();
-    app.refresh_visible();
-    app.log(format!(
-        "Discovered {} points, namespace {}",
-        discovered.len(),
-        scope.primary_index()
-    ));
     let mut points: Vec<(String, NodeRef)> = discovered.into_iter().collect();
     points.sort_by(|a, b| a.0.cmp(&b.0));
     // 换根后树内路径会变短，实时值要靠 NodeId 反查订阅路径。
@@ -357,6 +359,29 @@ async fn connect(
         .iter()
         .map(|(name, node_id)| (node_id.clone(), name.clone()))
         .collect();
+    if app.server_monitor {
+        app.objects_entries = objects_entries;
+        app.browse_entries = app.objects_entries.clone();
+        app.sync_active_server_view();
+        app.rebuild_server_view_tree();
+        if app.server_page == crate::state::ServerPage::Views {
+            app.prepare_server_views_page();
+        }
+        app.view_scope_refresh_pending = false;
+    } else {
+        // 保留 Browse 全量树，分组视图切换/重连时从这里重建。
+        app.browse_entries = root_entries.clone();
+        app.entries = root_entries;
+        app.rebuild_view();
+        // 重连后节点下标可能整体变化，折叠状态不能跨连接保留。
+        app.collapsed.clear();
+        app.refresh_visible();
+    }
+    app.log(format!(
+        "Discovered {} points, namespace {}",
+        points.len(),
+        scope.primary_index()
+    ));
 
     Ok((points, scope))
 }
@@ -598,6 +623,7 @@ async fn session<U: SessionUi>(
     refresh_subscription_diagnostics(app, &subscription, session_generation, server);
     app.scope_actual = (!app.subscribe_all).then_some(subscribed_points.len());
     app.capture_scope();
+    app.applied_view = app.active_view.clone();
 
     // 事件源从当前 Browse 树的对象节点里按 EventNotifier 发现；外部 Server 不提供
     // 可订阅事件时保持空列表，事件通道继续存在，界面显示等待状态而不是反复重连。
@@ -658,6 +684,20 @@ async fn session<U: SessionUi>(
 
     let outcome: Result<()> = 'session: loop {
         app.refresh_points_config_if_changed();
+        if app.server_monitor && app.view_scope_refresh_pending {
+            app.view_scope_refresh_pending = false;
+            apply_server_view_scope(
+                client,
+                app,
+                &points,
+                &mut subscription,
+                &mut updates,
+                *subscription_options,
+                session_generation,
+                server,
+            )
+            .await;
+        }
         ui.draw(app, endpoint, role)?;
         tokio::select! {
             discovery = discovery_rx.recv() => apply_discovery(app, discovery),
@@ -855,6 +895,19 @@ async fn session<U: SessionUi>(
                                     ));
                                 }
                             }
+                        }
+                        Command::ApplyServerViewScope => {
+                            apply_server_view_scope(
+                                client,
+                                app,
+                                &points,
+                                &mut subscription,
+                                &mut updates,
+                                *subscription_options,
+                                session_generation,
+                                server,
+                            )
+                            .await;
                         }
                         Command::Subscription(command) => {
                             apply_subscription_command(
@@ -1505,13 +1558,73 @@ fn log_missing_points(app: &mut App, missing: &[String]) {
         .join(", ");
     let more = missing.len().saturating_sub(5);
     app.log(format!(
-        "Watch view points not on this server (skipped): {shown}{}",
+        "Subscription points not on this server (skipped): {shown}{}",
         if more > 0 {
             format!(" (+{more} more)")
         } else {
             String::new()
         }
     ));
+}
+
+/// 按 F3 当前服务端 View 重建订阅；成功更新 applied_view，失败回滚到上次成功范围。
+#[allow(clippy::too_many_arguments)]
+async fn apply_server_view_scope(
+    client: &ClientHandle,
+    app: &mut App,
+    points: &[(String, NodeRef)],
+    subscription: &mut SubscriptionSession,
+    updates: &mut mpsc::UnboundedReceiver<PointUpdate>,
+    subscription_options: SubscriptionOptions,
+    session_generation: u64,
+    server: &ServerIdentity,
+) {
+    let (target, missing) = points_for_subscription(app, points);
+    log_missing_points(app, &missing);
+    let (new_tx, new_rx) = mpsc::unbounded_channel::<PointUpdate>();
+    match SubscriptionSession::start_with_schemas(
+        client,
+        &target,
+        new_tx,
+        subscription_options,
+        struct_schemas(app, &target),
+    )
+    .await
+    {
+        Ok(new_subscription) => {
+            let old = std::mem::replace(subscription, new_subscription);
+            let cleanup = old.shutdown().await;
+            log_subscription_cleanup(app, cleanup);
+            *updates = new_rx;
+            refresh_subscription_diagnostics(app, subscription, session_generation, server);
+            let subscribed: std::collections::HashSet<&str> =
+                target.iter().map(|(name, _)| name.as_str()).collect();
+            app.values
+                .retain(|name, _| subscribed.contains(name.as_str()));
+            app.applied_view = app.active_view.clone();
+            app.scope_actual = app.view_scope_names.as_ref().map(|_| target.len());
+            let label = app
+                .active_server_view()
+                .map(|view| format!("View '{}'", view.id))
+                .unwrap_or_else(|| "All points (no View configured)".into());
+            app.log(format!(
+                "View subscription applied: {} point(s) [{label}]",
+                target.len()
+            ));
+        }
+        Err(error) => {
+            app.active_view = app.applied_view.clone();
+            if app.server_page == crate::state::ServerPage::ViewData {
+                app.rebuild_server_view_tree();
+            } else {
+                app.refresh_server_view_scope();
+            }
+            app.log(format!(
+                "View subscription rebuild failed: {error:#}; reverted to {}",
+                app.active_view.as_deref().unwrap_or("All points")
+            ));
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2083,5 +2196,34 @@ mod tests {
             validate_subscription_command_generation(command, 3).unwrap(),
             command
         );
+    }
+
+    #[test]
+    fn server_view_scope_narrows_subscription_and_ignores_watch_groups() {
+        use comm_opcua::client::NodeRef;
+        let mut app = App::new();
+        app.server_monitor = true;
+        app.watch_empty = true;
+        app.view_scope_names = Some(vec!["Process.Pressure".into()]);
+        let points = vec![
+            (
+                "Process.Temperature".to_owned(),
+                NodeRef::string(1, "Temperature"),
+            ),
+            (
+                "Process.Pressure".to_owned(),
+                NodeRef::string(1, "Pressure"),
+            ),
+        ];
+        let (target, missing) = points_for_subscription(&app, &points);
+        assert_eq!(target.len(), 1);
+        assert_eq!(target[0].0, "Process.Pressure");
+        assert!(missing.is_empty());
+
+        // 没有服务端 View 配置时 view_scope_names=None，回退全量订阅。
+        app.view_scope_names = None;
+        let (target, missing) = points_for_subscription(&app, &points);
+        assert_eq!(target.len(), 2);
+        assert!(missing.is_empty());
     }
 }

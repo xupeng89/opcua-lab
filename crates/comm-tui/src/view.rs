@@ -837,12 +837,277 @@ fn draw_server_overview(
     }
     draw_event_panel(frame, app, vertical[3]);
 
-    let help = "F1/F2 switch · ↑↓/jk scroll · Tab log/events · x clear · S security · q quit";
+    let help = "F1-3 switch · ↑↓/jk scroll · Tab log/events · x clear · S security · q quit";
     frame.render_widget(
         Paragraph::new(help)
             .block(Block::default().borders(Borders::ALL).title(" Controls "))
             .wrap(Wrap { trim: true }),
         vertical[4],
+    );
+}
+
+/// Server TUI F2：组服务端 View。左侧完整 Objects 节点树勾选对象/点位，中间是 View
+/// 草稿列表，右侧显示当前草稿的成员与保存状态；`s` 写回 points.toml 并热重载。
+fn draw_server_views_page(
+    frame: &mut Frame,
+    app: &App,
+    endpoint: &str,
+    now: Instant,
+    compact: bool,
+) {
+    let area = frame.area();
+    let header_height = server_header_height(app, compact);
+    let vertical = Layout::vertical([
+        Constraint::Length(header_height),
+        Constraint::Min(8),
+        Constraint::Length(1),
+        Constraint::Length(4),
+    ])
+    .split(area);
+
+    let header = Paragraph::new(server_header_lines(app, endpoint, now, compact)).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title(" Server · Views [F2] "),
+    );
+    frame.render_widget(header, vertical[0]);
+
+    let columns = Layout::horizontal([
+        Constraint::Percentage(42),
+        Constraint::Percentage(26),
+        Constraint::Percentage(32),
+    ])
+    .split(vertical[1]);
+
+    // 左列：完整 Objects 树，Space 勾选当前草稿 View 成员。
+    let draft_nodes = app
+        .draft_view()
+        .map(|view| view.nodes.as_slice())
+        .unwrap_or(&[]);
+    let list_height = usize::from(columns[0].height.saturating_sub(2));
+    let (list_start, list_end) = visible_window(app.visible.len(), app.selected, list_height);
+    let items: Vec<ListItem> = if app.entries.is_empty() {
+        vec![ListItem::new("Connect to server to load address space")]
+    } else {
+        app.visible[list_start..list_end]
+            .iter()
+            .map(|&index| {
+                let entry = &app.entries[index];
+                let marker = if app.filter_text().is_none() && entry.data_type == "Object" {
+                    if app.collapsed.contains(&index) {
+                        "▸ "
+                    } else {
+                        "▾ "
+                    }
+                } else {
+                    ""
+                };
+                let membership = match entry.node_id.as_string_id() {
+                    Some(id) if entry.data_type != "Method" => {
+                        if draft_nodes.iter().any(|node| node.as_str() == id) {
+                            "[x] "
+                        } else {
+                            "[ ] "
+                        }
+                    }
+                    _ => "    ",
+                };
+                ListItem::new(format!(
+                    "{}{}{}{}",
+                    "  ".repeat(entry.depth),
+                    marker,
+                    membership,
+                    entry.name
+                ))
+            })
+            .collect()
+    };
+    let mut nodes_state = ListState::default();
+    if !app.entries.is_empty()
+        && list_end > list_start
+        && app.selected >= list_start
+        && app.selected < list_end
+    {
+        nodes_state.select(Some(app.selected - list_start));
+    }
+    let nodes_title = match app.filter_text() {
+        Some(_) => format!(" Nodes {}/{} ", app.visible.len(), app.entries.len()),
+        None => " Nodes · Objects ".into(),
+    };
+    frame.render_stateful_widget(
+        List::new(items)
+            .block(Block::default().borders(Borders::ALL).title(nodes_title))
+            .highlight_style(Style::default().fg(Color::Black).bg(Color::Cyan)),
+        columns[0],
+        &mut nodes_state,
+    );
+
+    // 中列：View 草稿列表。
+    let views_height = usize::from(columns[1].height.saturating_sub(2));
+    let (view_start, view_end) = visible_window(
+        app.view_editor.views.len(),
+        app.view_editor.selected,
+        views_height,
+    );
+    let view_items: Vec<ListItem> = if app.view_editor.views.is_empty() {
+        vec![ListItem::new("No server View\npress n to create")]
+    } else {
+        app.view_editor.views[view_start..view_end]
+            .iter()
+            .enumerate()
+            .map(|(offset, view)| {
+                let index = view_start + offset;
+                let marker = if index == app.view_editor.selected {
+                    "▶ "
+                } else {
+                    "  "
+                };
+                ListItem::new(format!(
+                    "{marker}{}  [{} node(s)]",
+                    view.display_name,
+                    view.nodes.len()
+                ))
+            })
+            .collect()
+    };
+    let mut views_state = ListState::default();
+    if !app.view_editor.views.is_empty()
+        && view_end > view_start
+        && app.view_editor.selected >= view_start
+        && app.view_editor.selected < view_end
+    {
+        views_state.select(Some(app.view_editor.selected - view_start));
+    }
+    let dirty = app.views_dirty();
+    let views_title = if app.view_editor.views.is_empty() {
+        " Views · empty ".into()
+    } else {
+        format!(
+            " Views {}/{} · {}{} ",
+            app.view_editor.selected + 1,
+            app.view_editor.views.len(),
+            if dirty { "UNSAVED" } else { "saved" },
+            if dirty { " *" } else { "" }
+        )
+    };
+    frame.render_stateful_widget(
+        List::new(view_items)
+            .block(Block::default().borders(Borders::ALL).title(views_title))
+            .highlight_style(Style::default().fg(Color::Black).bg(Color::Cyan)),
+        columns[1],
+        &mut views_state,
+    );
+
+    // 右列：当前 View 草稿详情 / 成员列表 / 保存错误。
+    let mut details: Vec<Line> = Vec::new();
+    if let Some(view) = app.draft_view() {
+        details.push(Line::from(vec![
+            Span::styled("ID: ", Style::default().fg(Color::Cyan).bold()),
+            Span::raw(view.id.clone()),
+        ]));
+        details.push(Line::from(vec![
+            Span::styled("Display: ", Style::default().fg(Color::Cyan).bold()),
+            Span::raw(view.display_name.clone()),
+        ]));
+        details.push(Line::from(vec![
+            Span::styled("Description: ", Style::default().fg(Color::Cyan).bold()),
+            Span::raw(
+                view.description
+                    .as_deref()
+                    .filter(|text| !text.trim().is_empty())
+                    .unwrap_or("(none)")
+                    .to_owned(),
+            ),
+        ]));
+        if dirty {
+            details.push(Line::styled(
+                "Status: UNSAVED  (s save · r reload)",
+                Style::default().fg(Color::Yellow),
+            ));
+        } else {
+            details.push(Line::styled(
+                "Status: saved",
+                Style::default().fg(Color::Green),
+            ));
+        }
+        if let Some(notice) = &app.view_editor.message {
+            let style = if notice.error {
+                Style::default().fg(Color::Red)
+            } else {
+                Style::default().fg(Color::Green)
+            };
+            details.push(Line::styled(notice.text.clone(), style));
+        }
+        details.push(Line::raw(""));
+        details.push(Line::styled(
+            format!("Nodes ({})", view.nodes.len()),
+            Style::default().fg(Color::Cyan).bold(),
+        ));
+        if view.nodes.is_empty() {
+            details.push(Line::styled(
+                "  (empty; Space on Object/Point in Nodes)",
+                Style::default().fg(Color::DarkGray),
+            ));
+        } else {
+            for node in &view.nodes {
+                details.push(Line::raw(format!("  • {node}")));
+            }
+        }
+    } else {
+        details.push(Line::styled(
+            "No server View draft yet.",
+            Style::default().fg(Color::Yellow),
+        ));
+        details.push(Line::raw(""));
+        details.push(Line::raw("Press n to create a View."));
+        details.push(Line::raw(
+            "Select Object/Point in Nodes and press Space to add/remove.",
+        ));
+        details.push(Line::raw(
+            "Press s to write points.toml and hot reload the server.",
+        ));
+    }
+    frame.render_widget(
+        Paragraph::new(details)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(" View details "),
+            )
+            .wrap(Wrap { trim: false }),
+        columns[2],
+    );
+
+    // 最近一行日志，与 F3 保持一致的截断方式。
+    let last = app
+        .logs
+        .last()
+        .map(String::as_str)
+        .unwrap_or("(no log yet)");
+    let prefix = " Last: ";
+    let preview_width = usize::from(area.width).saturating_sub(prefix.len());
+    frame.render_widget(
+        Paragraph::new(format!("{prefix}{}", preview_line(last, preview_width)))
+            .style(Style::default().fg(Color::DarkGray)),
+        vertical[2],
+    );
+
+    let help = match &app.input {
+        Some(InputMode::ViewName(text)) => {
+            format!("New server View: {text}█   [Enter] create [Esc] cancel")
+        }
+        Some(InputMode::Filter(text)) => format!(
+            "Filter: {text}█   [Enter] apply [Esc] clear   ({}/{} nodes)",
+            app.visible.len(),
+            app.entries.len()
+        ),
+        _ => "Nav ↑↓/jk · Enter fold · / filter · Space add/remove node · [ ] switch View · F1 overview · F3 data\nAct n new · x delete · s save points.toml · r reload · q quit".into(),
+    };
+    frame.render_widget(
+        Paragraph::new(help)
+            .block(Block::default().borders(Borders::ALL).title(" Controls "))
+            .wrap(Wrap { trim: true }),
+        vertical[3],
     );
 }
 
@@ -856,7 +1121,8 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
     let area = frame.area();
     let compact = area.height < 30;
     // Server TUI 首页（F1 Overview）走独立布局：连接摘要 + 只读配置 + 实例 + 大幅日志；
-    // 节点树/实时值浏览在 F2 Points 页（下面的通用布局）。Client TUI 恒走通用布局。
+    // F2 Views 是组服务端 View 页面；F3 ViewData 才展示节点树/实时值/详情。
+    // Client TUI 恒走下面的通用布局。
     if app.server_monitor && app.server_page == ServerPage::Overview {
         draw_server_overview(frame, app, endpoint, now, &peers, compact);
         if app.batch_panel {
@@ -868,6 +1134,10 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
         if app.point_page.open {
             crate::point_page::draw(frame, app);
         }
+        return;
+    }
+    if app.server_monitor && app.server_page == ServerPage::Views {
+        draw_server_views_page(frame, app, endpoint, now, compact);
         return;
     }
     // 发现面板只在扫描中/有设备/有错误时出现：空闲时高度 0，不占常驻空间。
@@ -931,8 +1201,8 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
     } else {
         0
     };
-    // 走到这里时 Server TUI 必为 F2 Points 页（Overview 已在前面分流）。
-    // Points 页不再画底部日志面板：完整日志在 F1 首页查看，这里只在 Controls 上方
+    // 走到这里时 Server TUI 必为 F3 ViewData 页（Overview/F2 Views 已在前面分流）。
+    // ViewData 页不再画底部日志面板：完整日志在 F1 首页查看，这里只在 Controls 上方
     // 留一行「最近日志」显示最后一条反馈，把高度让给 Nodes / Live values / Point details。
     let server_points = app.server_monitor;
     // Client TUI 保持原有 Events 面板行为：未聚焦且有未读/丢弃时上方加一行提示。
@@ -1010,7 +1280,7 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
 
     let header = Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(
         if app.server_monitor {
-            " Server · Points [F2] "
+            " Server · View Data [F3] "
         } else if app.tabs_line.is_some() {
             " Servers "
         } else {
@@ -1130,14 +1400,29 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
     if list_end > list_start {
         state.select(Some(app.selected - list_start));
     }
-    let nodes_title = match app.filter_text() {
-        Some(_) => format!(
-            " Nodes {}/{} · {} ",
-            app.visible.len(),
-            app.entries.len(),
-            app.browse_root.label()
-        ),
-        None => format!(" Nodes · {} ", app.browse_root.label()),
+    let nodes_title = if app.server_monitor {
+        let label = app
+            .active_server_view()
+            .map(|view| format!("View '{}'", view.display_name))
+            .unwrap_or_else(|| "All points (no View)".into());
+        match app.filter_text() {
+            Some(_) => format!(
+                " Nodes {}/{} · {label} ",
+                app.visible.len(),
+                app.entries.len()
+            ),
+            None => format!(" Nodes · {label} "),
+        }
+    } else {
+        match app.filter_text() {
+            Some(_) => format!(
+                " Nodes {}/{} · {} ",
+                app.visible.len(),
+                app.entries.len(),
+                app.browse_root.label()
+            ),
+            None => format!(" Nodes · {} ", app.browse_root.label()),
+        }
     };
     frame.render_stateful_widget(
         List::new(items)
@@ -1298,6 +1583,9 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
         (_, _, Some(InputMode::GroupName(text))) => {
             format!("New watch view: {text}█   [Enter] create [Esc] cancel")
         }
+        (_, _, Some(InputMode::ViewName(text))) => {
+            format!("New server View: {text}█   [Enter] create [Esc] cancel")
+        }
         (None, None, None) if app.event_focus => {
             if app.server_monitor {
                 "↑↓/jk/PgUp/PgDn/Home/End scroll · Tab log/events · x clear · Esc close\nAct q quit".into()
@@ -1330,7 +1618,7 @@ pub fn draw(frame: &mut Frame, app: &App, endpoint: &str, role: &str) {
                 "↑↓/jk select | Enter fold | i point | c call | o root | Bksp back | 1/2/3 browse | g views | v view | S save | s subs | X clear | A all | e events | Tab discovery | d scan | m mDNS | l LDS | a add | / filter | q quit"
                     .into()
             } else if app.server_monitor {
-                "Nav ↑↓/jk · Enter fold · / filter · 1/2/3 browse · Tab disc · F1 log/home\nAct r read · w write · i point · c call · X clear · A all · q quit"
+                "Nav ↑↓/jk · Enter fold · [ ] View · / filter · F1/F2/F3 pages\nAct r read · R visible · b batch · w write · c call · i point · q quit"
                     .into()
             } else {
                 "↑↓/jk select | Enter fold | i point | c call | o root | Bksp back | 1/2/3 browse | g views | v view | s subs | X clear | A all | e events | Tab discovery | d scan | m mDNS | l LDS | a add | / filter | q quit"
@@ -1919,16 +2207,16 @@ mod tests {
 
     #[test]
     fn focus_help_fits_80_columns_without_clipping() {
-        // Server TUI Points 页：Controls 两行，首行不得折行挤掉第二行的 "Act q quit"。
+        // Server TUI ViewData 页：Controls 两行，首行不得折行挤掉第二行的 "Act q quit"。
         let mut server = App::new();
         server.server_monitor = true;
-        server.set_server_page(ServerPage::Points);
+        server.set_server_page(ServerPage::ViewData);
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         terminal
             .draw(|frame| draw(frame, &server, "opc.tcp://127.0.0.1:0", "SERVER"))
             .unwrap();
         let compact: String = buffer_text(&terminal).split_whitespace().collect();
-        assert!(compact.contains("F1log/home"), "{compact}");
+        assert!(compact.contains("F1/F2/F3pages"), "{compact}");
         assert!(compact.contains("Actrread"), "{compact}");
         assert!(compact.contains("qquit"), "{compact}");
 
@@ -1940,7 +2228,7 @@ mod tests {
             .draw(|frame| draw(frame, &overview, "opc.tcp://127.0.0.1:0", "SERVER"))
             .unwrap();
         let compact: String = buffer_text(&terminal).split_whitespace().collect();
-        assert!(compact.contains("F1/F2switch"), "{compact}");
+        assert!(compact.contains("F1-3switch"), "{compact}");
         assert!(compact.contains("Ssecurity"), "{compact}");
         assert!(compact.contains("qquit"), "{compact}");
 
@@ -2310,7 +2598,7 @@ mod tests {
             "首页日志恒聚焦: {compact}"
         );
         assert!(compact.contains("Uptime00:42"), "{compact}");
-        assert!(compact.contains("F1/F2switch"), "首页快捷键提示: {compact}");
+        assert!(compact.contains("F1-3switch"), "首页快捷键提示: {compact}");
         // 首页不放节点树/实时值表（那些在 F2 Points 页）。
         assert!(
             !compact.contains("Livevalues"),
@@ -2442,7 +2730,7 @@ mod tests {
         assert!(title_row.find("Configuration").unwrap() < title_row.find("LDS services").unwrap());
         // LDS 面板不能挤掉首页的日志和控制条。
         assert!(compact.contains("Serverlog[focus]"), "{compact}");
-        assert!(compact.contains("F1/F2switch"), "{compact}");
+        assert!(compact.contains("F1-3switch"), "{compact}");
 
         // 小屏 compact 仍保留右侧 LDS 数量块。
         let mut small = Terminal::new(TestBackend::new(100, 24)).unwrap();
@@ -2463,7 +2751,7 @@ mod tests {
         let mid_text: String = buffer_text(&mid).split_whitespace().collect();
         assert!(mid_text.contains("LDSservices"), "{mid_text}");
         assert!(mid_text.contains("Serverlog[focus]"), "{mid_text}");
-        assert!(mid_text.contains("F1/F2switch"), "{mid_text}");
+        assert!(mid_text.contains("F1-3switch"), "{mid_text}");
     }
 
     #[test]
@@ -2519,7 +2807,7 @@ mod tests {
             sessions: Some(1),
             status: "Connected".into(),
         });
-        app.set_server_page(ServerPage::Points);
+        app.set_server_page(ServerPage::ViewData);
         app.log("write ok: Process.Temperature");
         app.push_event(comm_opcua::client::EventNotification {
             event_id: "event-1".into(),
@@ -2540,19 +2828,25 @@ mod tests {
             .unwrap();
         let compact: String = buffer_text(&terminal).split_whitespace().collect();
 
-        assert!(compact.contains("Points[F2]"), "次页页指示: {compact}");
-        assert!(compact.contains("Nodes"), "次页应有节点树: {compact}");
+        assert!(
+            compact.contains("ViewData[F3]"),
+            "ViewData 页指示: {compact}"
+        );
+        assert!(
+            compact.contains("Nodes"),
+            "ViewData 页应有节点树: {compact}"
+        );
         assert!(
             compact.contains("Livevalues"),
-            "次页应有实时值表: {compact}"
+            "ViewData 页应有实时值表: {compact}"
         );
         assert!(
             compact.contains("Pointdetails"),
-            "次页应有点位详情: {compact}"
+            "ViewData 页应有点位详情: {compact}"
         );
         assert!(
-            compact.contains("F1log/home"),
-            "次页应提示完整日志在首页: {compact}"
+            compact.contains("F1/F2/F3pages"),
+            "ViewData 页应提示完整日志在首页: {compact}"
         );
         // 实例列表已移到首页，次页右列整列给详情。
         assert!(
@@ -2676,6 +2970,166 @@ mod tests {
         assert!(
             compact.contains("*fieldswriteback)"),
             "长日志折行后应保留尾部文本: {compact}"
+        );
+    }
+
+    #[test]
+    fn server_f2_views_page_renders_membership_and_save_state() {
+        let mut app = App::new();
+        app.server_monitor = true;
+        app.set_server_page(ServerPage::Views);
+        app.entries = vec![
+            Entry {
+                name: "Process".into(),
+                depth: 0,
+                node_id: NodeRef::string(1, "Process"),
+                data_type: "Object".into(),
+                writable: false,
+                metadata: Default::default(),
+            },
+            Entry {
+                name: "Process.Temperature".into(),
+                depth: 1,
+                node_id: NodeRef::string(1, "Temperature"),
+                data_type: "Double".into(),
+                writable: true,
+                metadata: Default::default(),
+            },
+            Entry {
+                name: "Process.Pressure".into(),
+                depth: 1,
+                node_id: NodeRef::string(1, "Pressure"),
+                data_type: "Double".into(),
+                writable: false,
+                metadata: Default::default(),
+            },
+        ];
+        app.objects_entries = app.entries.clone();
+        app.refresh_visible();
+        app.view_editor.views = vec![comm_points::ViewConfig {
+            id: "DataAccess".into(),
+            namespace: None,
+            browse_name: None,
+            display_name: "Data Access".into(),
+            description: Some("常用点位".into()),
+            nodes: vec!["Temperature".into()],
+        }];
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &app, "opc.tcp://127.0.0.1:8840", "SERVER"))
+            .unwrap();
+        let compact: String = buffer_text(&terminal).split_whitespace().collect();
+        assert!(compact.contains("Server·Views[F2]"), "{compact}");
+        assert!(compact.contains("Views1/1·UNSAVED*"), "{compact}");
+        assert!(compact.contains("[x]Process.Temperature"), "{compact}");
+        assert!(compact.contains("[]Process.Pressure"), "{compact}");
+        assert!(compact.contains("Viewdetails"), "{compact}");
+        assert!(compact.contains("常用点位"), "{compact}");
+        assert!(compact.contains("ssave"), "{compact}");
+    }
+
+    #[test]
+    fn server_f3_view_data_page_shows_only_active_view_tree() {
+        let config: comm_points::PointsConfig = toml::from_str(
+            r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+[[points]]
+id = "Temperature"
+parent = "Process"
+browse_name = "Temperature"
+display_name = "Temperature"
+data_type = "double"
+initial_value = 25.0
+access = "read_write"
+
+[[points]]
+id = "Pressure"
+parent = "Process"
+browse_name = "Pressure"
+display_name = "Pressure"
+data_type = "double"
+initial_value = 1.2
+access = "read_only"
+
+[[views]]
+id = "DataAccess"
+display_name = "Data Access"
+nodes = ["Temperature"]
+"#,
+        )
+        .unwrap();
+        let mut app = App::new();
+        app.server_monitor = true;
+        app.points_config = Some(crate::point_page::PointsConfigSnapshot {
+            path: std::path::PathBuf::from("points.toml"),
+            config,
+            modified: None,
+        });
+        app.objects_entries = vec![
+            Entry {
+                name: "Process".into(),
+                depth: 0,
+                node_id: NodeRef::string(1, "Process"),
+                data_type: "Object".into(),
+                writable: false,
+                metadata: Default::default(),
+            },
+            Entry {
+                name: "Process.Temperature".into(),
+                depth: 1,
+                node_id: NodeRef::string(1, "Temperature"),
+                data_type: "Double".into(),
+                writable: true,
+                metadata: Default::default(),
+            },
+            Entry {
+                name: "Process.Pressure".into(),
+                depth: 1,
+                node_id: NodeRef::string(1, "Pressure"),
+                data_type: "Double".into(),
+                writable: false,
+                metadata: Default::default(),
+            },
+        ];
+        app.point_names = [
+            (
+                NodeRef::string(1, "Temperature"),
+                "Process.Temperature".to_owned(),
+            ),
+            (
+                NodeRef::string(1, "Pressure"),
+                "Process.Pressure".to_owned(),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        app.active_view = Some("DataAccess".into());
+        app.set_server_page(ServerPage::ViewData);
+        app.prepare_server_data_page();
+        assert_eq!(
+            app.entries
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Process.Temperature"]
+        );
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &app, "opc.tcp://127.0.0.1:8840", "SERVER"))
+            .unwrap();
+        let compact: String = buffer_text(&terminal).split_whitespace().collect();
+        assert!(compact.contains("Server·ViewData[F3]"), "{compact}");
+        assert!(compact.contains("View'DataAccess'"), "{compact}");
+        assert!(compact.contains("Process.Temperature"), "{compact}");
+        assert!(!compact.contains("Process.Pressure"), "{compact}");
+        assert!(
+            compact.contains("[]View"),
+            "控件应提示 [ ] 切换 View: {compact}"
         );
     }
 }

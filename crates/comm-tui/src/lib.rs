@@ -7,3 +7,4 @@ pub mod subscription_view;
 pub mod terminal;
 pub mod tree;
 pub mod view;
+pub mod view_editor;

@@ -1,6 +1,7 @@
 use crate::point_page::{PointPageState, PointsConfigSnapshot};
 use crate::process::ProcessSampler;
 use crate::subscription_view::SubscriptionPanelState;
+use crate::view_editor::ViewEditorState;
 use comm_core::{DataFreshness, FreshnessPolicy, PointQuality};
 use comm_opcua::client::{
     EventNotification, MethodArgument, MethodValues, NodeRef, ServerMetrics,
@@ -183,6 +184,8 @@ pub enum InputMode {
     Device(String),
     /// 新建点位分组：输入分组名。
     GroupName(String),
+    /// Server TUI F2 新建服务端 View：输入 View 名称。
+    ViewName(String),
 }
 
 /// 一次等待确认的方法调用；参数已解析成 UA Variant。
@@ -266,16 +269,18 @@ pub enum EventPaneTab {
     Logs,
 }
 
-/// Server TUI 的两个主页面（`F1`/`F2` 切换）：
+/// Server TUI 的三个主页面（`F1`/`F2`/`F3` 切换）：
 /// - `Overview`：首页，连接/运行摘要 + 只读配置摘要 + 实例 + 大幅日志，默认页；
-/// - `Points`：次页，节点树 + 实时值 + 点位详情，浏览/读写键只在此页生效。
+/// - `Views`：组服务端 View 页面，节点树勾选加入/移出 `[[views]]` 并写回 `points.toml`；
+/// - `ViewData`：单个服务端 View 的数据页，节点树/实时值/详情与读写方法调用。
 ///
 /// Client TUI 不使用该字段（恒为默认 `Overview`，但 client 布局不读它）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ServerPage {
     #[default]
     Overview,
-    Points,
+    Views,
+    ViewData,
 }
 
 /// 通用 TUI（客户端调试端）日志缓冲默认容量。
@@ -349,8 +354,20 @@ pub struct App {
     pub attempt: u64,
     /// Server TUI：绿色表示存在外部客户端，而不是只有监控连接自身。
     pub server_monitor: bool,
-    /// Server TUI 当前主页面（F1 Overview / F2 Points）；Client TUI 不读取。
+    /// Server TUI 当前主页面（F1 Overview / F2 Views / F3 ViewData）；Client TUI 不读取。
     pub server_page: ServerPage,
+    /// Server TUI F2 的 View 草稿状态（Client TUI 不使用）。
+    pub view_editor: ViewEditorState,
+    /// Server TUI F3 当前查看的服务端 View ID；无 View 配置时为 None。
+    pub active_view: Option<String>,
+    /// 最近一次成功应用订阅的服务端 View ID，订阅重建失败时用于回滚。
+    pub applied_view: Option<String>,
+    /// 当前服务端 View 订阅范围内的点位路径名；None 表示全量点位。
+    pub view_scope_names: Option<Vec<String>>,
+    /// 外部改动 `points.toml` 后待重建订阅范围（runtime 消费）。
+    pub view_scope_refresh_pending: bool,
+    /// Server TUI 的完整 Objects 节点树快照（按配置 ID 取 View 子树用）。
+    pub objects_entries: Vec<Entry>,
     /// Server TUI 首页的只读配置摘要（label, value），由宿主在启动时注入；
     /// 展示 profile/配置路径/点位文件/数据源/安全策略等启动快照，运行期不可编辑。
     pub server_config: Vec<(String, String)>,
@@ -488,6 +505,12 @@ impl App {
             attempt: 0,
             server_monitor: false,
             server_page: ServerPage::Overview,
+            view_editor: ViewEditorState::default(),
+            active_view: None,
+            applied_view: None,
+            view_scope_names: None,
+            view_scope_refresh_pending: false,
+            objects_entries: Vec::new(),
             server_config: Vec::new(),
             peer_servers: Arc::new(Mutex::new(Vec::new())),
             lds_server_endpoint: None,
@@ -607,11 +630,11 @@ impl App {
         };
     }
 
-    /// 切换 Server TUI 主页面（`F1` Overview / `F2` Points）。
+    /// 切换 Server TUI 主页面（`F1` Overview / `F2` Views / `F3` ViewData）。
     ///
     /// Overview 复用事件面板的聚焦机制：日志占满主体、方向键直接滚动，因此强制
-    /// `event_focus=true` 并停在 Logs 页签；Points 恢复树导航（`event_focus=false`）。
-    /// 切页同时关闭 Point page 覆盖层，避免模态状态跨页残留。
+    /// `event_focus=true` 并停在 Logs 页签；Views/ViewData 恢复树导航（`event_focus=false`）。
+    /// 切页同时关闭 Point page 等覆盖层，避免模态状态跨页残留。
     pub fn set_server_page(&mut self, page: ServerPage) {
         self.server_page = page;
         // 切页清空模态/输入态，避免覆盖层或半截输入跨页残留。
@@ -632,9 +655,9 @@ impl App {
                 self.event_selected = 0;
                 self.log_scroll = 0;
             }
-            ServerPage::Points => {
+            ServerPage::Views | ServerPage::ViewData => {
                 self.event_focus = false;
-                // F2 没有日志面板，清掉 F1 留下的滚动偏移，切回首页时从最新开始。
+                // F2/F3 没有日志面板，清掉 F1 留下的滚动偏移，切回首页时从最新开始。
                 self.log_scroll = 0;
             }
         }
@@ -851,8 +874,12 @@ impl App {
         }
     }
 
-    /// 当前订阅范围：`None` 表示全量，`Some` 为启用分组的点位并集。
+    /// 当前订阅范围：Server TUI 按当前服务端 View 收窄；Client TUI 使用 Watch 分组。
+    /// `None` 表示全量，`Some` 为订阅点位路径名集合。
     pub fn subscription_filter(&self) -> Option<Vec<String>> {
+        if self.server_monitor {
+            return self.view_scope_names.clone();
+        }
         if self.watch_empty {
             return Some(Vec::new());
         }

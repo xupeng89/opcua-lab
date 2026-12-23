@@ -93,6 +93,8 @@ pub enum Command {
     Switch(String),
     /// 按当前分组选择重建订阅（全量或启用分组并集）。
     ApplyGroups,
+    /// 按 F3 当前服务端 View 收窄订阅范围并刷新实时值。
+    ApplyServerViewScope,
     /// 以选中节点为浏览根重新 Browse（View 节点同样走这条路径）。
     BrowseRoot(BrowseRoot),
     /// 回到上一个浏览根。
@@ -123,6 +125,99 @@ fn parent_object_id(app: &App, name: &str) -> Option<NodeRef> {
         .map(|entry| entry.node_id.clone())
 }
 
+/// Server TUI F2：节点树选择并维护 View 草稿；`s` 写回 `points.toml` 后触发热重载。
+fn handle_server_views_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
+    match key.code {
+        KeyCode::Char('q') => app.quit = true,
+        KeyCode::Up | KeyCode::Char('k') => app.selected = app.selected.saturating_sub(1),
+        KeyCode::Home => app.selected = 0,
+        KeyCode::End => app.selected = app.visible.len().saturating_sub(1),
+        KeyCode::PageUp => app.selected = app.selected.saturating_sub(10),
+        KeyCode::PageDown => {
+            app.selected = (app.selected + 10).min(app.visible.len().saturating_sub(1))
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            if !app.visible.is_empty() {
+                app.selected = (app.selected + 1).min(app.visible.len() - 1);
+            }
+        }
+        KeyCode::Enter => {
+            app.toggle_selected_collapse();
+        }
+        KeyCode::Char(' ') => match app.toggle_selected_node_in_view() {
+            Ok((added, id)) => {
+                let view = app
+                    .draft_view()
+                    .map(|view| view.id.clone())
+                    .unwrap_or_else(|| "?".into());
+                app.log(format!(
+                    "{id} {} server View '{view}' (press s to save)",
+                    if added { "added to" } else { "removed from" }
+                ));
+            }
+            Err(error) => app.log(format!("View edit: {error}")),
+        },
+        KeyCode::Char('/') => {
+            app.input = Some(InputMode::Filter(app.filter.clone().unwrap_or_default()));
+            app.refresh_visible();
+        }
+        KeyCode::Char('[') | KeyCode::Char(']') => {
+            let delta = if key.code == KeyCode::Char(']') {
+                1
+            } else {
+                -1
+            };
+            if app.cycle_view_draft(delta) {
+                let label = app
+                    .draft_view()
+                    .map(|view| {
+                        format!(
+                            "{} ({}/{})",
+                            view.id,
+                            app.view_editor.selected + 1,
+                            app.view_editor.views.len()
+                        )
+                    })
+                    .unwrap_or_default();
+                app.log(format!("Editing View: {label}"));
+            } else {
+                app.log("No server View draft; press n to create one");
+            }
+        }
+        KeyCode::Char('n') => {
+            app.input = Some(InputMode::ViewName(String::new()));
+        }
+        KeyCode::Char('x') => match app.delete_selected_view_draft() {
+            Some(id) => app.log(format!(
+                "Server View '{id}' removed from draft (press s to save)"
+            )),
+            None => app.log("No server View draft to delete"),
+        },
+        KeyCode::Char('s') => match app.save_view_draft() {
+            Ok(_) => {
+                let name = app
+                    .draft_view()
+                    .map(|view| view.id.clone())
+                    .unwrap_or_else(|| "?".into());
+                app.log(format!("Server View '{name}' saved to points.toml"));
+                return Some(Command::ApplyServerViewScope);
+            }
+            Err(error) => {
+                app.view_editor.message = Some(point_page::PageNotice {
+                    text: error,
+                    error: true,
+                });
+            }
+        },
+        KeyCode::Char('r') => {
+            app.reload_view_draft();
+            app.log("View draft reloaded from points.toml");
+        }
+        _ => {}
+    }
+    None
+}
+
 pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
     // raw mode 下 Ctrl-C 是按键事件而非信号，统一按退出处理（输入中先放弃输入）。
     if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
@@ -133,8 +228,9 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
         return None;
     }
 
-    // Server TUI 切页：F1 Overview 首页 / F2 Points 浏览。功能键不参与文本输入，
-    // 放在最前保证任何状态（含输入态/覆盖层）都能切页；set_server_page 会清空模态。
+    // Server TUI 切页：F1 Overview 首页 / F2 Views 组 View / F3 ViewData 单 View 数据。
+    // 功能键不参与文本输入，放在最前保证任何状态（含输入态/覆盖层）都能切页；
+    // set_server_page 会清空模态。
     if app.server_monitor {
         match key.code {
             KeyCode::F(1) => {
@@ -142,7 +238,15 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
                 return None;
             }
             KeyCode::F(2) => {
-                app.set_server_page(ServerPage::Points);
+                app.set_server_page(ServerPage::Views);
+                app.prepare_server_views_page();
+                return None;
+            }
+            KeyCode::F(3) => {
+                app.set_server_page(ServerPage::ViewData);
+                if app.prepare_server_data_page() {
+                    return Some(Command::ApplyServerViewScope);
+                }
                 return None;
             }
             _ => {}
@@ -296,6 +400,41 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
                     app.input = Some(InputMode::GroupName(text));
                 }
                 _ => app.input = Some(InputMode::GroupName(text)),
+            },
+            InputMode::ViewName(mut text) => match key.code {
+                KeyCode::Esc => {
+                    app.log("Server View creation cancelled");
+                    app.view_editor.message = None;
+                }
+                KeyCode::Enter => match app.create_view_draft(&text) {
+                    Ok(_) => {
+                        let name = app
+                            .draft_view()
+                            .map(|view| view.id.clone())
+                            .unwrap_or_default();
+                        app.view_editor.message = None;
+                        app.log(format!(
+                            "Server View '{name}' draft created; Space on Object/Point nodes to add/remove, s to save"
+                        ));
+                    }
+                    Err(error) => {
+                        app.log(format!("Server View creation failed: {error}"));
+                        app.view_editor.message = Some(point_page::PageNotice {
+                            text: error,
+                            error: true,
+                        });
+                        app.input = Some(InputMode::ViewName(text));
+                    }
+                },
+                KeyCode::Backspace => {
+                    text.pop();
+                    app.input = Some(InputMode::ViewName(text));
+                }
+                KeyCode::Char(c) => {
+                    text.push(c);
+                    app.input = Some(InputMode::ViewName(text));
+                }
+                _ => app.input = Some(InputMode::ViewName(text)),
             },
             InputMode::MethodArgs(mut text) => match key.code {
                 KeyCode::Esc => {
@@ -693,6 +832,11 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
         return None;
     }
 
+    // Server TUI F2：组服务端 View 页面，节点树 Space 勾选成员，s 写回 points.toml。
+    if app.server_monitor && app.server_page == ServerPage::Views {
+        return handle_server_views_key(app, key);
+    }
+
     // 发现列表获得焦点时，方向键/Enter 归它用，节点树暂不响应。
     if app.discovery_focus && !app.devices.is_empty() {
         let count = app.devices.len();
@@ -701,7 +845,7 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
             KeyCode::Char('d') => return Some(Command::Scan),
             KeyCode::Char('m') => return Some(Command::Mdns),
             KeyCode::Char('l') => return Some(Command::Lds),
-            KeyCode::Char('g') => {
+            KeyCode::Char('g') if !app.server_monitor => {
                 if app.active_group.is_some() {
                     app.active_group = None;
                     app.group_panel = true;
@@ -751,6 +895,37 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
 
     match key.code {
         KeyCode::Char('q') => app.quit = true,
+        KeyCode::Char('[') | KeyCode::Char(']')
+            if app.server_monitor && app.server_page == ServerPage::ViewData =>
+        {
+            let count = app.saved_views().len();
+            if count == 0 {
+                app.log("No server View configured; press F2 to group points into a View");
+                return None;
+            }
+            let current = app
+                .active_view
+                .as_deref()
+                .and_then(|id| app.saved_views().iter().position(|view| view.id == id))
+                .unwrap_or(0) as isize;
+            let delta = if key.code == KeyCode::Char(']') {
+                1
+            } else {
+                -1
+            };
+            let next = (current + delta).rem_euclid(count as isize) as usize;
+            let (id, label) = {
+                let view = &app.saved_views()[next];
+                (view.id.clone(), view.display_name.clone())
+            };
+            if app.active_view.as_deref() == Some(id.as_str()) {
+                return None;
+            }
+            app.active_view = Some(id);
+            app.rebuild_server_view_tree();
+            app.log(format!("View: {label} ({}/{})", next + 1, count));
+            return Some(Command::ApplyServerViewScope);
+        }
         KeyCode::Up | KeyCode::Char('k') => app.selected = app.selected.saturating_sub(1),
         KeyCode::Home => app.selected = 0,
         KeyCode::End => app.selected = app.visible.len().saturating_sub(1),
@@ -821,18 +996,18 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
         }
         KeyCode::Char('m') => return Some(Command::Mdns),
         KeyCode::Char('l') => return Some(Command::Lds),
-        KeyCode::Char('1') => {
+        KeyCode::Char('1') if !app.server_monitor => {
             app.set_browse_mode(BrowseMode::Objects);
             return Some(Command::BrowseRoot(BrowseRoot::Standard(85)));
         }
-        KeyCode::Char('2') => {
+        KeyCode::Char('2') if !app.server_monitor => {
             app.set_browse_mode(BrowseMode::Views);
             return Some(Command::BrowseRoot(BrowseRoot::Standard(87)));
         }
-        KeyCode::Char('3') => {
+        KeyCode::Char('3') if !app.server_monitor => {
             app.set_browse_mode(BrowseMode::Watch);
         }
-        KeyCode::Char('v') if !app.groups.is_empty() => {
+        KeyCode::Char('v') if !app.server_monitor && !app.groups.is_empty() => {
             if app.subscribe_all {
                 app.log("Select a group scope (g) before grouped view");
             } else {
@@ -845,16 +1020,16 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
                 });
             }
         }
-        KeyCode::Char('X') => {
+        KeyCode::Char('X') if !app.server_monitor => {
             // 清空当前监听集合，但保留连接与 Browse 树；A 恢复 All points。
             app.clear_watch();
             return Some(Command::ApplyGroups);
         }
-        KeyCode::Char('A') => {
+        KeyCode::Char('A') if !app.server_monitor => {
             app.restore_all_points();
             return Some(Command::ApplyGroups);
         }
-        KeyCode::Char('g') => {
+        KeyCode::Char('g') if !app.server_monitor => {
             app.set_browse_mode(BrowseMode::Watch);
             if app.active_group.is_some() {
                 app.active_group = None;
@@ -915,7 +1090,7 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
             }
         }
         // View 节点没有 DataType，和对象一样落在 "Object" 分支里，这里一并放行。
-        KeyCode::Char('o') => {
+        KeyCode::Char('o') if !app.server_monitor => {
             if let Some(e) = app.selected_entry() {
                 if e.data_type == "Object" {
                     return Some(Command::BrowseRoot(BrowseRoot::Node {
@@ -926,7 +1101,7 @@ pub fn handle_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
                 app.log("Only objects/views can be a browse root");
             }
         }
-        KeyCode::Backspace if !app.browse_root_history.is_empty() => {
+        KeyCode::Backspace if !app.server_monitor && !app.browse_root_history.is_empty() => {
             return Some(Command::BrowseRootBack);
         }
         _ => {}
@@ -1014,18 +1189,23 @@ mod tests {
         assert!(app.event_focus);
         handle_key(&mut app, key(KeyCode::Char('i')));
         assert!(!app.point_page.open);
-        // F2 切到 Points，恢复树导航（焦点释放）。
+        // F2 切到 Views 组 View 页，恢复树导航（焦点释放）。
         handle_key(&mut app, key(KeyCode::F(2)));
-        assert_eq!(app.server_page, ServerPage::Points);
+        assert_eq!(app.server_page, ServerPage::Views);
         assert!(!app.event_focus);
-        // F2 没有日志面板：e 不再聚焦日志，方向键用于节点树而不是滚日志，x 也不清日志。
+        // F2 没有日志面板：e 不再聚焦日志，方向键用于节点树而不是滚日志。
         let before_logs = app.logs.clone();
         handle_key(&mut app, key(KeyCode::Char('e')));
         assert!(!app.event_focus);
         handle_key(&mut app, key(KeyCode::Up));
         assert_eq!(app.log_scroll, 0);
-        handle_key(&mut app, key(KeyCode::Char('x')));
         assert_eq!(app.logs, before_logs);
+        // F3 切到单 View 数据页，仍然保持树导航且不把 e 当日志焦点。
+        handle_key(&mut app, key(KeyCode::F(3)));
+        assert_eq!(app.server_page, ServerPage::ViewData);
+        assert!(!app.event_focus);
+        handle_key(&mut app, key(KeyCode::Char('e')));
+        assert!(!app.event_focus);
         // F1 回到首页，日志重新聚焦并停在 Logs 页签。
         handle_key(&mut app, key(KeyCode::F(1)));
         assert_eq!(app.server_page, ServerPage::Overview);

@@ -195,16 +195,16 @@
 - 多 Server 绘制开销收口：一次发布内的点位更新/事件先合并再画一帧；快照按标签 250ms 节流、通道有界（8 份）、主循环每轮只取最新一份；10,000 点位克隆基线约 0.8ms/次（debug），日志 120 条与事件队列 1024 条均有上限。基线用例 `app_clone_cost_at_ten_thousand_points`（`--ignored` 手动跑）。
 - 键位收敛：大写作用于工作区/当前 Server 的监听范围，小写只作用于会话；`Ctrl-C` 一律整体退出（不再只结束当前标签），分组面板不再响应 `d` 扫描；完整分层表见 `docs/TUI-使用与测试.md` 的「快捷键」。
 
-## 6.3 服务端 TUI 监控面板（已完成，2026-12-04；2026-12-21 重构为两页）
+## 6.3 服务端 TUI 监控面板（已完成，2026-12-04；2026-12-21 重构为两页；2026-12-23 重构为三页 F1/F2/F3）
 
-服务端 TUI 以服务端身份和运行状态为主，分两个主页面（`F1`/`F2` 切换，默认 F1 首页）；Client TUI 不分页。`App.server_monitor` / `App.server_id` 作为模式开关，`App.server_page` 记录当前页：
+服务端 TUI 以服务端身份和运行状态为主，分三个主页面（`F1`/`F2`/`F3` 切换，默认 F1 首页）；Client TUI 不分页、Watch View 行为保持不变。`App.server_monitor` / `App.server_id` 作为模式开关，`App.server_page` 记录当前页（`Overview` / `Views` / `ViewData`）：
 
-- **F1 Overview（首页，默认）**：顶部连接/运行摘要（实例/端点、连接状态、Sessions、Points、Browse 方式与质量统计，宽屏追加 Uptime、Sim updates、Writes、Rejects 和进程 CPU/RSS，终端高度不足 30 行进入 compact）；`Configuration (read-only)` 只读配置摘要（profile、连接 ID、server 配置路径、points.toml 路径、数据源、安全策略/模式、用户认证、证书路径，启动快照、运行期不可编辑）；`Server instances` 显示 `--server` 主实例和其他启用实例（`St` / `Cli` 列，`Cli` 扣除监控连接自身）；`Server log` 占满剩余高度、恒聚焦，方向键直接滚动，`Tab` 切 `UA events`，`e`/`Esc` 不退出焦点。首页不放节点树。
-- **F2 Points（次页）**：三列 Nodes / Live values / `Point details`（右列整列给详情，实例表已移到首页）；节点树导航、`r/w/c` 读写、`1/2/3` 浏览方式、`g` Watch Views、`/` 过滤、`Tab` 发现列表只在本页生效；不画底部日志面板，只在 Controls 上方留一行 `Last: <最近一条日志>`（有未读/丢弃 UA 事件时变黄并尾注 `Events: N unread · M dropped (F1)`），完整日志按 `F1` 回首页看，`e`/`x` 在次页不作用于日志。
-- `S` 安全页与 `i` Point page 仍是覆盖层，在两页之上弹出；切页（`set_server_page`）会清空模态/输入态与日志滚动偏移。
-- Controls：首页单行（`F1/F2 switch · ↑↓/jk scroll · Tab log/events · x clear · S security · q quit`），次页两行（含 `F1 log/home`）；80 列下仍能显示 `opcua-secondary`。
-- 已通过 `cargo test -p comm-tui -p opcua-server-tui`（含首页/次页布局与 F1/F2 切页用例），并在 120x40 与 80x24 下验证两页均不越界。
-
+- **F1 Overview（首页，默认）**：顶部连接/运行摘要（实例/端点、连接状态、Sessions、Points、Browse 方式与质量统计，宽屏追加 Uptime、Sim updates、Writes、Rejects 和进程 CPU/RSS，终端高度不足 30 行进入 compact）；`Configuration (read-only)` 只读配置摘要；`Server instances` 主实例和其他启用实例；`Server log` 占满剩余高度、恒聚焦，方向键直接滚动，`Tab` 切 `UA events`，`e`/`Esc` 不退出焦点。首页不放节点树。
+- **F2 Views（组服务端 View）**：三列 Nodes / Views / `View details`。左侧完整 Objects 树用 `Space` 把选中对象/点位配置 ID 加入或移出当前草稿 View（对象在 F3 展开子树，Method/Group 不可加入）；中间 View 草稿列表 `n` 新建、`[`/`]` 切换、`x` 删除；右侧显示 ID/Display/Description/保存状态/错误提示和成员列表。`s` 通过 `comm_points::replace_views` 校验并增量写回 `points.toml` 的 `[[views]]`（保留注释、`.bak` 备份、原子替换、写后校验，失败不改文件），服务端约 1 秒热重载成标准 OPC UA View；`r` 从磁盘快照重新加载草稿。Server TUI 不使用 Client TUI 的 Watch View 分组。
+- **F3 View Data（单 View 数据页）**：只展示当前选中的单个服务端 View；从完整 Objects 节点树按 View 配置 ID 合成子树（对象展开后代、按 NodeId 去重、层级归一化）。`[`/`]` 在已保存 View 间切换，切换前重建订阅范围、成功后更新 applied View，失败回滚；`Live values` 只订阅当前 View 下点位，保留 `r`/`R`/`b`/`w`/`c`/`i`/`/`/`p` 操作。没有配置任何服务端 View 时回退到 `All points (no View)` 全量树与全量订阅。`1/2/3`、`g`、`v`、`X`、`A`、`o`、`Backspace` 在 Server TUI F3 不生效。
+- `S` 安全页与 `i` Point page 仍是覆盖层；切页（`set_server_page`）会清空模态/输入态与日志滚动偏移。外部改动 `points.toml` 的 `views` 会同步草稿（草稿有未保存改动时保留草稿并记日志）、重算当前 View 范围并在会话循环中重建订阅。
+- Controls：首页单行（`F1-3 switch · ↑↓/jk scroll · Tab log/events · x clear · S security · q quit`），F2/F3 各两行；80 列下仍能完整显示 `Act` 行。
+- 已通过 `cargo test -p comm-points -p comm-tui -p opcua-server-tui`（含 `replace_views` 写回、F2/F3 流程与切换、页面渲染、切页与订阅范围用例），并在 120x40 与 80x24 下验证三页均不越界。
 ## 7. P3：History 趋势（已完成）
 
 - 当前状态：已完成（raw、聚合、readAtTime、readModified、Update/Delete、事件历史与 SQLite 持久化），详见 [`history_趋势.md`](history_趋势.md)

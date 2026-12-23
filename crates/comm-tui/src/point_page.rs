@@ -1016,7 +1016,7 @@ pub fn start_edit(app: &mut App) {
 }
 
 /// 写回成功后用磁盘校验过的配置刷新内存快照。
-fn store_snapshot(app: &mut App, path: PathBuf, config: PointsConfig) {
+pub(crate) fn store_snapshot(app: &mut App, path: PathBuf, config: PointsConfig) {
     let modified = fs::metadata(&path).and_then(|meta| meta.modified()).ok();
     app.points_config = Some(PointsConfigSnapshot {
         path,
@@ -1026,7 +1026,7 @@ fn store_snapshot(app: &mut App, path: PathBuf, config: PointsConfig) {
 }
 
 /// 界面用短错误：外层上下文 + 根因，跳过中间重复路径层。
-fn concise_error(error: &anyhow::Error) -> String {
+pub(crate) fn concise_error(error: &anyhow::Error) -> String {
     let outer = error.to_string();
     let root = error.root_cause().to_string();
     if root == outer {
@@ -1127,6 +1127,11 @@ impl App {
                     config,
                     modified,
                 });
+                self.reset_view_editor_from_snapshot();
+                if self.server_monitor {
+                    self.sync_active_server_view();
+                    self.refresh_server_view_scope();
+                }
             }
             Err(error) => {
                 self.points_config = None;
@@ -1147,6 +1152,8 @@ impl App {
             return;
         }
         let path = snapshot.path.clone();
+        let old_views = snapshot.config.views.clone();
+        let draft_dirty = self.views_dirty();
         match comm_points::load_points_raw(&path) {
             Ok(config) => {
                 self.points_config = Some(PointsConfigSnapshot {
@@ -1154,6 +1161,7 @@ impl App {
                     config,
                     modified,
                 });
+                self.on_external_view_config_change(&old_views, draft_dirty);
                 self.log("[PointPage] points.toml 已从磁盘重新加载");
             }
             Err(error) => {

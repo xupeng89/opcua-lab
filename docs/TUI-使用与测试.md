@@ -111,7 +111,7 @@ cargo run -p opcua-server-tui -- --root views
 
 | 区域 | 按键与作用 |
 | --- | --- |
-| 页面切换（Server） | `F1` Overview 首页（连接摘要 + 只读配置 + 实例 + 大幅日志，默认页）；`F2` Points 次页（节点树 + 实时值 + 点位详情 + 一行最近日志）。下面「节点树 / 读写 / 监听范围 / 服务器发现」各键只在 Server TUI 的 Points 页生效；首页方向键直接滚动日志，`e`/`Esc` 不退出焦点；次页 `e` 不作用，完整日志按 `F1` 回首页看。Client TUI 不分页 |
+| 页面切换（Server） | `F1` Overview 首页（连接摘要 + 只读配置 + 实例 + 大幅日志，默认页）；`F2` Views 组服务端 View（节点树勾选 + View 草稿列表 + View details，`s` 写回 `points.toml` 并热重载）；`F3` View Data 单 View 数据页（当前 View 的节点树 / Live values / Point details，`[`/`]` 切换 View）。下面「节点树 / 读写 / 监听范围 / 服务器发现」各键只在 Server TUI 的 F3 生效（F2 另有组 View 键）；首页方向键直接滚动日志，`e`/`Esc` 不退出焦点；F2/F3 `e` 不作用，完整日志按 `F1` 回首页看。Client TUI 不分页，Watch View 行为不变 |
 | 节点树 | `↑↓` / `j k` 选中；`Home/End`、`PgUp/PgDn` 跳转；`Enter` 或空格折叠/展开对象节点（`▾` 展开、`▸` 折叠），勾选 Watch View 时空格把当前节点或整棵子树加入/移出该视图，`Esc` 结束勾选；`/` 输入过滤条件（`Enter` 应用、`Esc` 清除）；`o` 把选中的对象/View 设为浏览根，`Backspace` 回到上一个根（标题里的 `Nodes · <根名>` 显示当前根）；`1` / `2` / `3` 切换 Objects / Views / Watch；`v` 在 Watch 视图与完整 Browse 树之间切换 |
 | 点位页 | 选中任意节点按 `i` 打开全屏 Point page：按 `Runtime` / `Config` / `Labels` / `Authorization` / `Simulation` / `Limits` / `History` / `Modbus` / `Structure` 分区展示；`↑↓` / `jk` / `PgUp` / `PgDn` / `Home` / `End` 滚动，`Esc` 或 `i` 关闭，`q` 退出。Server TUI 启动时加载 `--points` 指向的原始 `points.toml`（不展开结构体），带 `*` 的字段按 `Enter` 进入编辑：`Enter` 保存、`Esc` 取消；可编辑 `display_name`、`description`、`point_kind`、`io_type`、`engineering_unit` / `engineering_unit_id`、`access`、`read_roles` / `write_roles`、`simulation.*`（double 点位未配置 `[points.simulation]` 时，编辑任一模拟字段会按默认值 `enabled=true / interval_ms=1000 / mode=increment / step=1 / min=0 / max=100` 创建该段；非 double 点位不可创建）、`limits`（仅 Double/Int32/Int64）、`history` / `sample_interval_ms` / `deadband`。写回用 `toml_edit` 就地改表（保留注释与其他点位），校验通过后备份 `points.toml.bak` 并原子替换，约 1 秒内由服务端热重载，页脚提示结果；校验失败保留输入并在页脚显示原因。点位的新增/删除不在 TUI 提供入口（工程操作，直接编辑 `points.toml` 后约 1 秒热重载生效）。Client TUI 不加载点位配置，页面只读（仅运行时与 UA 元数据）。角色名必须在服务端 `security.users` 中已配置，否则热重载会被服务端拒绝并在 Server log 报错。 |
 | 读写 | `r` 读取选中点位；`R` 一次批量读取当前视图里的全部点位（对象/方法自动跳过，日志给 good/bad 汇总）；`p` 循环发布间隔（100/250/500/1000/2000/5000ms，按当前订阅范围重建订阅后生效，顶部 `Pub` 显示新值）；`b` 打开批量读取面板（空格勾选、`a` 全选、`n` 清空、`Enter` 读取勾选点位，`b`/`Esc` 关闭）；`w` 输入写入值，`Enter` 后按 `y` 确认提交，其他键取消（结构点位先弹出字段面板：首行 `* whole value (JSON)` 整值写入，之后各字段行预填当前值，按字段写走客户端读-改-写）；`c` 调用选中的方法，输入参数后 `Enter`，再按 `y` 下发，其他键取消 |
@@ -119,15 +119,15 @@ cargo run -p opcua-server-tui -- --root views
 | 监听范围 | `g` 打开 Watch Views 面板；面板内 `↑↓` 选择、空格切换 All points 或某个视图、`Enter` 应用（只重建订阅范围，不重连）、`n` 新建视图并输入名称、`x` 删除选中的视图、`Esc` 或 `g` 关闭面板 |
 | 服务器发现 | `d` 局域网探测、`m` mDNS 浏览、`l` LDS 查询、`a` 手动添加 `host[:port]`；节点树里按 `Tab`（已有设备时）进入设备列表，`↑↓` 选择、`Enter` 连接选中的服务器（只换端点，安全配置不变）、`Esc` 或 `Tab` 回到节点树 |
 | 证书页（Client） | `K` 打开/关闭当前 Server 标签的证书页：`g` 生成客户端证书（有本地 CA 时 CA 签发）、`e` 导出 CSR、`a` 用本地 CA 代签 CSR、`i` 导入证书/私钥（校验密钥匹配、Application URI 与有效期）、`[` / `]` 切换多证书组、`s` 读取并展示服务端证书（校验 endpoint SAN，显示到期日与当前信任状态）、`u` 信任刚读取的服务端证书 / `t` 按路径信任 CA、`r` 刷新；生成/导入/信任/代签都需 `y` 二次确认，路径写入 `client.toml`，已有证书先备份 |
-| 底部面板 | `e` 聚焦/离开事件区；聚焦时 `Tab` 或 `t` 在 UA 事件与本地日志间切换；事件页签 `↑↓` 选事件；日志页签 `↑↓` / `PgUp/PgDn` / `Home/End` 滚动保留的历史日志（回到最新后恢复自动跟随），标题显示 `起-止/总数`；`x` 清空当前页签（日志或事件队列）；`Esc` 离开。Server TUI 的 F1 首页日志即主体、恒聚焦，无需 `e`，`e`/`Esc` 不退出焦点；F2 次页没有日志面板，只有 Controls 上方一行 `Last:` 最近日志，完整日志回 F1 看 |
+| 底部面板 | `e` 聚焦/离开事件区；聚焦时 `Tab` 或 `t` 在 UA 事件与本地日志间切换；事件页签 `↑↓` 选事件；日志页签 `↑↓` / `PgUp/PgDn` / `Home/End` 滚动保留的历史日志（回到最新后恢复自动跟随），标题显示 `起-止/总数`；`x` 清空当前页签（日志或事件队列）；`Esc` 离开。Server TUI 的 F1 首页日志即主体、恒聚焦，无需 `e`，`e`/`Esc` 不退出焦点；F2/F3 没有日志面板，只有 Controls 上方一行 `Last:` 最近日志，完整日志回 F1 看 |
 
 `1` / `2` / `3` 切换浏览方式：Objects、服务端 Views、客户端 Watch。`v` 是 TUI 的“Watch 视图 / 完整 Browse 树”开关，只在已经应用 Watch 范围（`g` 建视图并 `Enter` 应用）后才有意义；没有 Watch View 时按 `v` 不会产生服务端 View，也不会切换节点树。
 
-节点列表与实时值表只渲染选中项附近的一屏（右表跟随选中行滚动），10k 点位下每帧成本与屏幕高度相关，而不是与点位总数相关；过滤生效时标题显示 `匹配数/总数`，并临时忽略折叠以显示全部匹配节点。折叠状态在重连后清空，避免节点下标变化后错位。空闲重绘周期为 500ms，键盘和数据更新仍即时刷新。Client TUI 的连接区汇总监控客户端可观测指标：点位数、有值数、Good/Uncertain/Bad 分布、陈旧值、最近更新时间和重连次数。Server TUI 的同类指标在两页顶部的连接/运行摘要；服务端暴露诊断节点时，宽屏额外显示运行秒数、业务点位数、仿真更新次数、外部写入成功/拒绝次数与进程 CPU/RSS。
+节点列表与实时值表只渲染选中项附近的一屏（右表跟随选中行滚动），10k 点位下每帧成本与屏幕高度相关，而不是与点位总数相关；过滤生效时标题显示 `匹配数/总数`，并临时忽略折叠以显示全部匹配节点。折叠状态在重连后清空，避免节点下标变化后错位。空闲重绘周期为 500ms，键盘和数据更新仍即时刷新。Client TUI 的连接区汇总监控客户端可观测指标：点位数、有值数、Good/Uncertain/Bad 分布、陈旧值、最近更新时间和重连次数。Server TUI 的同类指标在三页顶部的连接/运行摘要；服务端暴露诊断节点时，宽屏额外显示运行秒数、业务点位数、仿真更新次数、外部写入成功/拒绝次数与进程 CPU/RSS。
 
 ## 服务端监控界面
 
-Server TUI 分两个主页面，`F1` / `F2` 切换（默认停在 F1 首页）；Client TUI 不分页，保持单页监控布局。安全页 `S` 与全屏 Point page `i` 仍是覆盖层，在两页之上弹出。
+Server TUI 分三个主页面，`F1` / `F2` / `F3` 切换（默认停在 F1 首页）；Client TUI 不分页，保持单页监控布局，Watch View 仍只存在于 Client TUI。安全页 `S` 与全屏 Point page `i` 仍是覆盖层（Point page 在 F3 打开），在页面上方弹出。
 
 ### F1 Overview（首页，默认）
 
@@ -137,23 +137,37 @@ Server TUI 分两个主页面，`F1` / `F2` 切换（默认停在 F1 首页）�
 - `Configuration (read-only)`：启动快照摘要——profile、监控连接 ID、server 配置文件路径、`points.toml` 路径、数据源（simulation/static）、安全策略/模式、用户认证、证书路径；配置文件启用内置 LDS（`lds_server.enabled = true`）时追加一行 `LDS`（built-in、查询端点与 TTL）。运行期不可编辑，改配置走文件 + 热重载/重启；小屏（<30 行）裁剪到 4 行，完整内容仍在配置文件里。证书到期日等动态信息在 `S` 安全页查看。
 - `Server instances`：仅当本进程还拉起了其他启用的 Server 时出现；首行是 `--server` 选中的主实例，下面每行汇总其他启用 Server，由独立后台监控连接更新；`Cli` 扣除了监控连接自身。单实例时顶部摘要已展示实例名、状态和 Sessions，实例面板隐藏，把高度留给日志。
 - `LDS services`（仅配置文件启用内置 LDS 时出现，即 `[connections.opcua.lds_server] enabled = true`；未启用时不占空间、不启动轮询）：与 `Configuration (read-only)` 并排放在其右侧，固定 42 列（compact 同样），标题固定为 `LDS services · opc.tcp://127.0.0.1:<port>`，正文第一行显示当前登记的服务数量（如 `2 service(s)`），下方用细灰字列出服务名（超出行数截断，数量仍为完整总数）。刷新快照时过滤 `application_type == "DiscoveryServer"` 的 LDS 自身记录，只展示登记的业务 Server。宿主只启动一个后台任务每 2 秒查询 `FindServers` 刷新，不随重连或切页重复开启；查询失败显示红色原因。
-- `Server log` 占满剩余高度（首页主体）：默认展示子进程日志与 `[server]` 前缀行，**恒聚焦**——`↑↓` / `jk` / `PgUp/PgDn` / `Home/End` 直接滚动历史，`Tab` 切到 `UA events`，`x` 清空当前页签，滚回最新后恢复自动跟随。首页 `e` / `Esc` 不退出焦点（切页用 F1/F2）。日志默认保留最近 20 条（`config/active.toml` 的 `[tui].log_lines` 可调，最小 1）。
-- Controls 单行：`F1/F2 switch · ↑↓/jk scroll · Tab log/events · x clear · S security · q quit`。
+- `Server log` 占满剩余高度（首页主体）：默认展示子进程日志与 `[server]` 前缀行，**恒聚焦**——`↑↓` / `jk` / `PgUp/PgDn` / `Home/End` 直接滚动历史，`Tab` 切到 `UA events`，`x` 清空当前页签，滚回最新后恢复自动跟随。首页 `e` / `Esc` 不退出焦点（切页用 F1/F2/F3）。日志默认保留最近 20 条（`config/active.toml` 的 `[tui].log_lines` 可调，最小 1）。
+- Controls 单行：`F1-3 switch · ↑↓/jk scroll · Tab log/events · x clear · S security · q quit`。
 
-### F2 Points（次页）
+### F2 Views（组服务端 View）
 
-点位浏览与读写，复用 Client TUI 的节点树、Live values、Discover、Watch View 与输入处理：
+用于把地址空间里的对象/点位配置成标准 OPC UA Server View，写回 `points.toml` 的 `[[views]]`：
 
-- 顶部 `Server · Points [F2]`：与首页同样的连接/运行摘要（compact 规则一致）。
-- 主区域三列：Nodes、Live values、`Point details`（右列整列给详情，实例表已移到首页）。`Point details` 是选中节点的紧凑摘要（末尾提示 `[i] Point page`），按 `i` 打开全屏 Point page 查看完整信息并编辑 `points.toml` 字段；Server TUI 通过 `--points` 同源路径加载配置，编辑写盘后约 1 秒热重载，外部改动的 `points.toml` 也会在 500ms 重绘周期内刷新到页面。
-- 节点树导航、`r/w/c` 读写、`1/2/3` 浏览方式、`g` Watch Views、`/` 过滤、`Tab` 发现列表等按键**只在本页生效**；首页这些键被日志滚动接管。
-- 底部不再保留日志面板：Controls 上方只有一行 `Last: <最近一条日志>` 显示最后一条反馈（如写入成功/被拒绝；超出屏幕宽度时截断并补 `…`，不悄悄丢字），有未读/丢弃 UA 事件时该行变为黄色并尾注 `Events: N unread · M dropped (F1)`；完整日志按 `F1` 回首页看。`e`、`x` 在本页不作用于日志。
-- Controls 两行（`Nav ↑↓/jk · Enter fold · / filter · 1/2/3 browse · Tab disc · F1 log/home` / `Act r read · w write · i point · c call · X clear · A all · q quit`）。
+- 顶部 `Server · Views [F2]`：与首页同样的连接/运行摘要（compact 规则一致）。
+- 主区域三列：
+  - `Nodes · Objects`：完整 Objects 节点树（不是当前 View 子树）；对象/点位前的 `[x]` / `[ ]` 表示是否已加入当前草稿 View，`Space` 加入/移出选中节点（对象按对象配置 ID 写入，F3 会展开其子树；Method/Group 不可加入）。
+  - `Views`：View 草稿列表，标题显示 `已保存/未保存 *`；`n` 新建（输入 View 名称，≤64 字符、不可与节点或已有 View 重名），`[` / `]` 切换当前草稿 View，`x` 从草稿删除当前 View。
+  - `View details`：当前草稿 View 的 ID、Display、Description、保存状态、最近错误/成功提示与成员 ID 列表。
+- `s` 校验并把整份 View 草稿写回 `--points` 对应的 `points.toml`（按 View ID 增量更新/追加/删除 `[[views]]`，保留其他配置与注释，写前校验、生成 `points.toml.bak`、原子替换、写后再次校验，失败不改文件并保留草稿）；写盘后服务端约 1 秒热重载成 `Root -> Views -> <View>`。写回成功会自动把 F3 当前 View 切到刚保存的 View。
+- `r` 从磁盘快照重新加载 View 草稿并丢弃未保存修改；`/` 过滤节点树，`Enter` 折叠对象。Server TUI 不使用 Client TUI 的 `g` Watch View / `1/2/3` 浏览方式；Watch View 仍仅在 Client TUI 保留。
+- 底部只有一行 `Last: <最近一条日志>`（超宽截断并补 `…`）；Controls 两行（`Nav ↑↓/jk · Enter fold · / filter · Space add/remove node · [ ] switch View · F1 overview · F3 data` / `Act n new · x delete · s save points.toml · r reload · q quit`）。
+
+### F3 View Data（单 View 数据页）
+
+只展示当前选中的单个服务端 View 的节点树与实时数据，并在本页切换 View：
+
+- 顶部 `Server · View Data [F3]`；左列标题显示 `Nodes · View '<display_name>'`。没有配置任何服务端 View 时退回 `Nodes · All points (no View)`（保持旧行为可用）。
+- 节点树由完整 Objects 树按当前 View 的 `nodes` 配置 ID 合成：对象目标展开为它的子树（包含子对象、点位、方法），点位目标只显示该点位；并做去重与层级归一化。
+- `Live values` 只订阅当前 View 范围内的点位（服务端 TUI 的订阅范围不再走 Watch View 分组）；切换 View 时先按新 View 重建订阅，成功后才更新 applied View，失败回滚到上次成功的 View 并记日志。
+- `[` / `]` 在已保存的服务端 View 之间循环切换（本页内即可切 View）；节点树导航、`Enter` 折叠、`/` 过滤、`r` 读、`R` 读可见、`b` 批量读、`w` 写、`c` 调方法、`i` 打开 Point page、`p` 切发布间隔均保留；`1/2/3`、`g`、`v`、`X`、`A`、`o`、`Backspace` 在 Server TUI 的 F3 不生效。
+- `Point details` 是选中节点的紧凑摘要（末尾提示 `[i] Point page`），`i` 打开全屏 Point page 编辑 `points.toml` 字段；写盘后约 1 秒热重载，外部改动的 `points.toml` 也会在 500ms 重绘周期内刷新到页面。
+- 底部只有一行 `Last: <最近一条日志>`（有未读/丢弃 UA 事件时变黄并尾注 `Events: N unread · M dropped (F1)`）；Controls 两行（`Nav ↑↓/jk · Enter fold · [ ] View · / filter · F1/F2/F3 pages` / `Act r read · R visible · b batch · w write · c call · i point · q quit`）。
 
 ### 覆盖层与预检
 
 - 启动前安全预检：证书/私钥/信任目录/用户配置有致命问题时停在预检页，`c` 可先建本地根 CA 并分发到信任目录，`i` 初始化（生成证书/用 CA 签发并写回当前 profile 的实例文件 `server_8840.toml` / `server_8841.toml`，留 `.bak`）、`Enter` 仍要继续、`q` 退出。运行中按 `S` 打开安全页：显示当前证书摘要（CN、签发者、到期日、指纹、SAN）、证书路径、信任目录（信任证书数量与最近到期日）、rejected 目录与被拒证书列表；`a` 输入待签发的 CSR 路径，按 `y` 用本地 CA 签发为 `<csr>.der`；`i` 输入外部 CA 已签发的证书/私钥路径，校验后回填并写回当前 profile 的实例文件；`↑↓` 选择、`t` 选择信任方式、`R` 轮换叶子证书、`y` 二次确认（信任/轮换/导入）、`n` 取消、`r` 刷新、`c` 写回 `rejected_dir` 默认路径、`Esc`/`S` 关闭。信任操作不会删除 rejected 原文件；轮换会先备份旧证书/私钥，有 `pki/ca` 时用现有 CA 签发，否则自签名。两者写入后约 1 秒配置热重载，轮换期间客户端会短暂断线并需重新验证信任。
-- 80x24 已验证两页均不越界；120x40 已验证首页配置摘要/实例表/大幅日志与次页 Nodes/Live values/Point details 完整显示；Point page 在 100x34 与小窗口（40x8）均不越界。
+- 80x24 已验证三页均不越界；120x40 已验证首页配置摘要/实例表/大幅日志、F2 组 View 三列与 F3 View Data 的 Nodes/Live values/Point details 完整显示；Point page 在 100x34 与小窗口（40x8）均不越界。
 
 ## 压力与长期运行测试
 
@@ -228,11 +242,11 @@ ASYNCUA_PYTHON=/tmp/opcua-lab-asyncua/bin/python \
 
 服务端在 `urn:dtsp:opcua:lab` 命名空间下创建 `ServerDiagnostics` 对象（NodeId `server_diagnostics`），其下发布诊断变量：`server_session_count`（当前会话数）、`server_uptime_seconds`、`server_point_count`（业务点位数）、`server_simulation_updates`、`server_external_writes`、`server_write_rejects`、`server_method_calls`（成功执行的方法回调数）、`server_method_rejects`（被拒绝的方法回调数）、`server_event_triggers`（成功触发的事件数），每秒刷新（点位数在增量增删点位时同步刷新）。该对象子树不参与业务点位发现和订阅，需按固定 NodeId 读取。
 
-Server TUI 两页顶部都是连接/运行摘要（F1 标题 `Server · Overview [F1]`，F2 标题 `Server · Points [F2]`）：第一行显示实例 ID 与 endpoint，第二行是连接状态、`Sessions`、`Points` 与当前 Browse 方式，第三行是 Good/Uncertain/Bad/Stale 与最近更新时间。宽屏再追加 Uptime、Sim updates、Writes、Rejects 以及进程 CPU/RSS；终端高度不足 30 行时进入 compact，只保留前三行。`Sessions` 已扣除本 TUI 自身的监控连接，表示**其他客户端数量**；连接状态绿色表示存在外部客户端，仅有自身监控连接时为黄色。
+Server TUI 三页顶部都是连接/运行摘要（F1 标题 `Server · Overview [F1]`，F2 标题 `Server · Views [F2]`，F3 标题 `Server · View Data [F3]`）：第一行显示实例 ID 与 endpoint，第二行是连接状态、`Sessions`、`Points` 与当前 Browse 方式，第三行是 Good/Uncertain/Bad/Stale 与最近更新时间。宽屏再追加 Uptime、Sim updates、Writes、Rejects 以及进程 CPU/RSS；终端高度不足 30 行时进入 compact，只保留前三行。`Sessions` 已扣除本 TUI 自身的监控连接，表示**其他客户端数量**；连接状态绿色表示存在外部客户端，仅有自身监控连接时为黄色。
 
-`Server instances` 在 F1 首页：仅多实例时出现，第一行是 `--server` 选中的实例，下面每行汇总其他启用的 Server，由独立的后台监控连接更新状态；`Cli` 同样扣除了该监控连接自身。单实例时与顶部摘要重复，不显示该面板。F2 次页右列整列是 `Point details`（实例表已移到首页或隐藏），显示当前选中节点的类型、质量、时间戳和元数据；按 `i` 打开全屏 Point page，详情见后文「重要边界」与快捷键表的点位页一行。
+`Server instances` 在 F1 首页：仅多实例时出现，第一行是 `--server` 选中的实例，下面每行汇总其他启用的 Server，由独立的后台监控连接更新状态；`Cli` 同样扣除了该监控连接自身。单实例时与顶部摘要重复，不显示该面板。F3 View Data 右列整列是 `Point details`（实例表已移到首页或隐藏），显示当前选中节点的类型、质量、时间戳和元数据；按 `i` 打开全屏 Point page，详情见后文「重要边界」与快捷键表的点位页一行。F2 右列是 `View details`（当前 View 草稿字段与成员列表）。
 
-`Server log` 接入子进程 stdout/stderr（前缀 `[server]`）并过滤周期性的 `[Source:*] ... revision=` 数据源更新行（频率由点位 `interval_ms` 决定），写入、错误和安全相关日志保留。日志缓冲默认保留最近 20 条（`config/active.toml` 的 `[tui].log_lines`，默认 20；超出丢弃最旧一条，0 按 1 处理）。F1 首页日志占满主体、恒聚焦：长日志按面板显示宽度预折行（中文按 2 列宽），从最新一条向上填满面板，最新日志不会被挤出可视区，`↑↓`/`PgUp/PgDn`/`Home/End` 按日志条目滚动历史，滚到最新后恢复自动跟随，`x` 清空当前页签，`Tab` 在 `Server log` 与 `UA events` 之间切换，`e`/`Esc` 不退出焦点。F2 次页不画日志面板，只在 Controls 上方显示一行 `Last: <最近一条日志>`；有未读/丢弃 UA 事件时该行变黄并尾注 `Events: N unread · M dropped (F1)`，完整日志按 `F1` 回首页看。会话列表尚未接入事件区。
+`Server log` 接入子进程 stdout/stderr（前缀 `[server]`）并过滤周期性的 `[Source:*] ... revision=` 数据源更新行（频率由点位 `interval_ms` 决定），写入、错误和安全相关日志保留。日志缓冲默认保留最近 20 条（`config/active.toml` 的 `[tui].log_lines`，默认 20；超出丢弃最旧一条，0 按 1 处理）。F1 首页日志占满主体、恒聚焦：长日志按面板显示宽度预折行（中文按 2 列宽），从最新一条向上填满面板，最新日志不会被挤出可视区，`↑↓`/`PgUp/PgDn`/`Home/End` 按日志条目滚动历史，滚到最新后恢复自动跟随，`x` 清空当前页签，`Tab` 在 `Server log` 与 `UA events` 之间切换，`e`/`Esc` 不退出焦点。F2/F3 不画日志面板，只在 Controls 上方显示一行 `Last: <最近一条日志>`；有未读/丢弃 UA 事件时该行变黄并尾注 `Events: N unread · M dropped (F1)`，完整日志按 `F1` 回首页看。会话列表尚未接入事件区。
 
 关闭窗口、`Ctrl-C`、`kill`（SIGTERM）都会走正常退出流程，向服务端发送 `CloseSession`；`kill -9` 无法拦截，服务端会保留该会话直到超时。
 
