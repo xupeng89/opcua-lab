@@ -39,9 +39,9 @@
 | opcua-client（bin） | 0 tests（编译通过） |
 | opcua-client-tui | 21 passed / 1 ignored |
 | opcua-server（bin） | 13 passed |
-| opcua-server-tui（bin） | 11 passed |
+| opcua-server-tui（bin） | 12 passed（新增内置 LDS 配置启动前拒绝测试） |
 | doc-tests | 2 passed（comm-modbus 1、comm-mqtt 1），1 ignored（comm-core） |
-| **合计** | **499 passed / 0 failed / 2 ignored** |
+| **合计** | **500 passed / 0 failed / 2 ignored** |
 
 ## 2. 新增端到端集成测试
 

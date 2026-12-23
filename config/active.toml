@@ -4,7 +4,7 @@
 # 可用配置档：
 #   secure_8840 安全档实例一：server_8840.toml，Basic256Sha256 / SignAndEncrypt，端口 8840
 #   secure_8841 安全档实例二：server_8841.toml，Basic256Sha256 / SignAndEncrypt，端口 8841
-#   no_security 无安全：server-no-security.toml，None / None + 匿名，端口 8850 + 内置 LDS 4840
+#   no_security 无安全：server-no-security.toml，None / None + 匿名，端口 8850（内置 LDS 在 async-opcua 0.20.1 下不可用，已关闭）
 #
 # 安全档拆成两个文件后，一个进程只加载一个文件 → 8840 与 8841 各自启动：
 #   cargo run -p opcua-server-tui -- --profile secure_8840

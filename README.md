@@ -129,8 +129,8 @@ cargo run -p opcua-server-tui
 启动入口是 `config/active.toml`：里面的 `profile` 决定用哪套 `server` + `points`，路径相对 `config/`。仓库默认是 `profile = "secure_8840"`（首次运行先执行 `./scripts/gen-dev-certs.sh`）；本机无安全联调时传 `--profile no_security`。
 
 - `secure_8840` 配置档：`config/server_8840.toml` + `config/points.toml`，`opcua-main` → `8840`，`Basic256Sha256 / SignAndEncrypt`，用户名 `operator` / `operator-secret`、`viewer` / `viewer-secret`。
-- `secure_8841` 配置档：`config/server_8841.toml` + `config/points.toml`，`opcua-secondary` → `8841`，同一套安全策略与账号。两份实例配置的公共部分（命名空间、安全策略/模式、信任目录、用户、mDNS/LDS 注册）来自 `config/server_common.toml`（`extends = "server_common.toml"`）。
-- `no_security` 配置档：`config/server-no-security.toml` + `config/points-no-security.toml`，`None/None` + 匿名。endpoint 默认 `opc.tcp://0.0.0.0:8850`（本机可连 `127.0.0.1:8850`，避开安全档的 8840/8841），内置 LDS 在 `4840`；点表去掉了 `read_roles/write_roles` 和 `[[methods]]`，因为无用户时点表不能带角色，否则启动会报“点位配置了 read_roles/write_roles，但未配置 security.users”。
+- `secure_8841` 配置档：`config/server_8841.toml` + `config/points.toml`，`opcua-secondary` → `8841`，同一套安全策略与账号。两份实例配置的公共部分（命名空间、安全策略/模式、信任目录、用户、mDNS、外部 LDS 注册）来自 `config/server_common.toml`（`extends = "server_common.toml"`）。
+- `no_security` 配置档：`config/server-no-security.toml` + `config/points-no-security.toml`，`None/None` + 匿名。endpoint 默认 `opc.tcp://0.0.0.0:8850`（本机可连 `127.0.0.1:8850`，避开安全档的 8840/8841）；async-opcua 0.20.1 不提供内嵌 LDS Server，`lds_server.enabled` 已关闭，发现走 mDNS（点表去掉了 `read_roles/write_roles` 和 `[[methods]]`，因为无用户时点表不能带角色，否则启动会报“点位配置了 read_roles/write_roles，但未配置 security.users”）。
 
 不改文件，临时切换配置档：
 
@@ -140,7 +140,7 @@ cargo run -p opcua-server-tui -- --profile secure_8841
 cargo run -p opcua-server-tui -- --profile no_security
 ```
 
-一个进程只加载一份 server 配置，8840 与 8841 要各自启动一个终端/进程（各自独立的点位存储与 LDS 注册）。
+一个进程只加载一份 server 配置，8840 与 8841 要各自启动一个终端/进程（各自独立的点位存储）。
 
 配置文件关系：
 
@@ -154,9 +154,9 @@ config/server-no-security.toml  8850 无安全档（独立完整配置，不继�
 
 继承规则：子文件同名字段覆盖公共默认值；表逐层合并，数组（`users`）整体替换；只支持一层继承，公共配置里不能写 `[[connections]]`；热重载只监听入口文件（`server_8840.toml` / `server_8841.toml`），改 `server_common.toml` 后需重启进程。
 
-`no_security` 的业务端点使用 `8850`，与安全档的 `8840/8841` 错开；若 `4840` 被其他服务占用，需停掉占用进程，或同时修改 `lds_server.port` 与 `discovery.lds.url`。
+`no_security` 的业务端点使用 `8850`，与安全档的 `8840/8841` 错开。async-opcua 0.20.1 服务端不提供内嵌 LDS Server：仓库三套配置的 `lds_server.enabled` 均为 `false`，`discovery.lds.enabled` 默认关闭（避免无可注册目标时周期报错）；`opcua-server` / `opcua-server-tui` 遇到 `lds_server.enabled = true` 会直接报错退出。需要标准 LDS 发现时，请单独启动外部 LDS（DiscoveryServer），在 `server_common.toml` 或 `server-no-security.toml` 中把 `discovery.lds.enabled` 改为 `true` 并填写 `url`。
 
-`--config` / `--points` 仍保留为直接指定文件的逃生口，但不要和 `--profile` 混用；两个都给出时不会读取 `active.toml`。TUI 会把解析后的实际路径同时用于自身和它拉起的 `opcua-server` 子进程。UaExpert 直连 `no_security` 端点时，Endpoint 写 `opc.tcp://127.0.0.1:8850`（跨机改成 Server 的局域网 IP），安全策略选 `None / None`、认证选 `Anonymous`；要让 UaExpert 通过 LDS 发现，在自定义发现地址里填 `opc.tcp://127.0.0.1:4840`（跨机填 `opc.tcp://<Server-IP>:4840`）。
+`--config` / `--points` 仍保留为直接指定文件的逃生口，但不要和 `--profile` 混用；两个都给出时不会读取 `active.toml`。TUI 会把解析后的实际路径同时用于自身和它拉起的 `opcua-server` 子进程。UaExpert 直连 `no_security` 端点时，Endpoint 写 `opc.tcp://127.0.0.1:8850`（跨机改成 Server 的局域网 IP），安全策略选 `None / None`、认证选 `Anonymous`；发现优先用 mDNS，或连接单独启动的外部 LDS。
 
 安全配置跨机使用时，除改 `endpoint` 外，还必须把局域网 IP 加进 `scripts/gen-dev-certs.sh` 的 server SAN 并重新生成证书，否则 UaExpert 会报证书主机名不匹配。
 

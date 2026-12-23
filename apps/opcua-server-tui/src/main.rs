@@ -26,6 +26,7 @@ use comm_tui::{
 use crossterm::event::KeyCode;
 use ratatui::Frame;
 use std::{
+    collections::VecDeque,
     io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -41,6 +42,12 @@ struct ServerProcess {
     child: Child,
     /// 保持日志 channel 存活：读取线程结束后 recv 会挂起而不是立即返回 None。
     _log_tx: mpsc::UnboundedSender<String>,
+}
+
+struct LaunchedServer {
+    process: ServerProcess,
+    log_rx: mpsc::UnboundedReceiver<String>,
+    recent_logs: Arc<Mutex<VecDeque<String>>>,
 }
 impl Drop for ServerProcess {
     fn drop(&mut self) {
@@ -78,11 +85,29 @@ fn request_graceful_shutdown(_child: &mut Child) -> bool {
     false
 }
 
-fn forward_server_logs<R: Read + Send + 'static>(reader: R, tx: mpsc::UnboundedSender<String>) {
+const SERVER_LOG_TAIL_LINES: usize = 8;
+
+fn record_recent_log(recent: &Arc<Mutex<VecDeque<String>>>, line: &str) {
+    let mut tail = recent.lock().unwrap_or_else(|error| error.into_inner());
+    if tail.len() == SERVER_LOG_TAIL_LINES {
+        tail.pop_front();
+    }
+    tail.push_back(line.to_owned());
+}
+
+fn forward_server_logs<R: Read + Send + 'static>(
+    reader: R,
+    tx: mpsc::UnboundedSender<String>,
+    recent: Arc<Mutex<VecDeque<String>>>,
+) {
     thread::spawn(move || {
         for line in BufReader::new(reader).lines() {
             let Ok(line) = line else { break };
-            if !is_noisy_server_log(&line) && tx.send(line).is_err() {
+            if is_noisy_server_log(&line) {
+                continue;
+            }
+            record_recent_log(&recent, &line);
+            if tx.send(line).is_err() {
                 break;
             }
         }
@@ -118,7 +143,7 @@ fn launch_server(
     source_args: &[String],
     config_path: &Path,
     points_path: &Path,
-) -> Result<(ServerProcess, mpsc::UnboundedReceiver<String>)> {
+) -> Result<LaunchedServer> {
     // Prefer the compiled binary; avoids launching Cargo from inside a Cargo-run binary.
     let exe = std::env::current_exe()?;
     // Windows 的可执行文件必须带 .exe；其他平台保持无后缀。
@@ -152,16 +177,18 @@ fn launch_server(
     let stdout = child.stdout.take().context("读取 Server stdout 失败")?;
     let stderr = child.stderr.take().context("读取 Server stderr 失败")?;
     let (log_tx, log_rx) = mpsc::unbounded_channel();
-    forward_server_logs(stdout, log_tx.clone());
-    forward_server_logs(stderr, log_tx.clone());
+    let recent = Arc::new(Mutex::new(VecDeque::with_capacity(SERVER_LOG_TAIL_LINES)));
+    forward_server_logs(stdout, log_tx.clone(), Arc::clone(&recent));
+    forward_server_logs(stderr, log_tx.clone(), Arc::clone(&recent));
 
-    Ok((
-        ServerProcess {
+    Ok(LaunchedServer {
+        process: ServerProcess {
             child,
             _log_tx: log_tx,
         },
         log_rx,
-    ))
+        recent_logs: recent,
+    })
 }
 /// Server TUI 的启动参数：监控目标、浏览根、数据源，以及可切换的配置/点表。
 struct Args {
@@ -376,6 +403,9 @@ fn main() -> Result<()> {
             .to_owned(),
     };
 
+    // async-opcua 0.20.1 没有内嵌 LDS Server，配置开启时在进入 TUI / 拉起子进程前就明确报错。
+    portcheck::ensure_supported_lds(&config)?;
+
     // 安全预检在拉起子进程之前；致命问题时停在预检页，按 i 才写盘初始化。
     let mut terminal = TerminalGuard::new()?;
     match precheck_ui::run_precheck(&mut terminal, &config_path, &connection_id, &mut config)? {
@@ -427,7 +457,11 @@ fn main() -> Result<()> {
     // 省掉「Server process exited → 自己 lsof」这一圈。
     portcheck::ensure_ports_free(&config)?;
 
-    let (mut server, mut server_logs) = launch_server(&source_args, &config_path, &points_path)?;
+    let LaunchedServer {
+        process: mut server,
+        log_rx: mut server_logs,
+        recent_logs: server_recent_logs,
+    } = launch_server(&source_args, &config_path, &points_path)?;
     // 键盘先经过安全页：面板打开时方向键/t/y 等不会误触普通 TUI 操作。
     let (raw_tx, raw_rx) = mpsc::unbounded_channel();
     spawn_keyboard(raw_tx);
@@ -651,7 +685,26 @@ fn main() -> Result<()> {
         };
         tokio::select! {
             result = run(&endpoint, &namespace_uris, &namespace_aliases, &role, &mut app, &mut keys_rx, &mut ui, SubscriptionOptions::default(), EventOptions::default(), ReliabilitySettings::default(), Some(&mut server_logs), security, discovery, None, None, None) => result,
-            _ = async { loop { tokio::time::sleep(Duration::from_secs(1)).await; if let Ok(Some(status))=server.child.try_wait() { return status; } } } => Err(anyhow::anyhow!("Server process exited; 若提示端口被占用，先用 lsof 找到旧实例并停止")),
+            status = async { loop { tokio::time::sleep(Duration::from_secs(1)).await; if let Ok(Some(status))=server.child.try_wait() { return status; } } } => {
+                // 子进程退出后给日志读取线程一点收尾时间，把最后几行带给用户，
+                // 避免只剩一句误导性的 “Server process exited”。
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                let tail = server_recent_logs
+                    .lock()
+                    .map(|lines| lines.iter().cloned().collect::<Vec<_>>())
+                    .unwrap_or_default();
+                let mut message = format!("Server process exited ({status})");
+                if tail.is_empty() {
+                    message.push_str("；未捕获到服务端日志，请直接运行 opcua-server --config <server.toml> --points <points.toml> 查看详细错误");
+                } else {
+                    message.push_str("；最近服务端日志：");
+                    for line in tail {
+                        message.push_str("\n  ");
+                        message.push_str(&line);
+                    }
+                }
+                Err(anyhow::anyhow!(message))
+            },
         }
     })
 }

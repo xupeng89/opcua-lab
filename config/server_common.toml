@@ -49,15 +49,15 @@ role = "viewer"
 [defaults.opcua.discovery.mdns]
 enabled = true
 
-# 内置 LDS：本机 4840 已由 no_security 档（server-no-security.toml，端口 8850）的进程占用，
-# 这里两个安全实例都只注册、不提供 LDS。
+# 内置 LDS：async-opcua 0.20.1 服务端不提供内嵌 LDS Server，必须保持 enabled = false
+# （开启会让 opcua-server 启动即报错退出）；服务发现默认走 mDNS。
 [defaults.opcua.lds_server]
 enabled = false
 
-# 注册到 4840 的 LDS：周期发 RegisterServer，停机自动注销。
-# 对端必须是 DiscoveryServer（普通 Server 会回 BadServiceUnsupported，只打日志）。
+# 向外部 LDS 注册：默认关闭。单独启动外部 LDS（如独立的 DiscoveryServer）后，
+# 将 enabled 改为 true 并填写 url；对端必须是 DiscoveryServer，否则只打失败日志。
 [defaults.opcua.discovery.lds]
-enabled = true
+enabled = false
 url = "opc.tcp://127.0.0.1:4840"
 timeout_ms = 3000
 register_interval_secs = 30           # 须明显小于 LDS 记录 TTL

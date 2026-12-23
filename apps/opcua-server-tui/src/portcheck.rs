@@ -60,6 +60,32 @@ fn listening_pids(port: u16) -> Vec<String> {
         .collect()
 }
 
+/// 启动前置检查：async-opcua 0.20.1 不提供内嵌 LDS Server，配置里开启会导致子进程一启动就退出。
+/// 在拉起子进程前给出明确原因，而不是让用户只看到 `Server process exited`。
+pub fn ensure_supported_lds(config: &AppConfig) -> Result<()> {
+    let enabled: Vec<(&str, u16)> = config
+        .enabled_opcua_connections(OpcuaRole::Server)
+        .filter_map(|(id, opcua)| {
+            opcua
+                .lds_server
+                .as_ref()
+                .filter(|lds| lds.enabled)
+                .map(|lds| (id, lds.port()))
+        })
+        .collect();
+    if enabled.is_empty() {
+        return Ok(());
+    }
+    let list = enabled
+        .iter()
+        .map(|(id, port)| format!("连接 {id}（端口 {port}）"))
+        .collect::<Vec<_>>()
+        .join("、");
+    bail!(
+        "配置启用了内置 LDS（{list}），但 async-opcua 0.20.1 服务端不提供内嵌 LDS Server，opcua-server 会启动失败。请把 lds_server.enabled 改为 false（本机发现使用 mDNS）；如需标准 LDS，请单独启动外部 LDS，并配置 discovery.lds.url / enabled = true 向它注册。"
+    );
+}
+
 /// 检查所有启用的 Server 连接端口（含内置 LDS 端口）；被占用时直接返回可执行的错误说明。
 pub fn ensure_ports_free(config: &AppConfig) -> Result<()> {
     let mut conflicts: Vec<(String, u16, Vec<String>, &'static str)> = Vec::new();
@@ -114,7 +140,7 @@ pub fn ensure_ports_free(config: &AppConfig) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ensure_ports_free, parse_endpoint_port};
+    use super::{ensure_ports_free, ensure_supported_lds, parse_endpoint_port};
     use comm_config::{AppConfig, ApplicationConfig, ConnectionConfig, OpcuaConfig, OpcuaRole};
     use std::net::TcpListener;
 
@@ -186,6 +212,32 @@ mod tests {
             "{message}"
         );
         drop(listener);
+    }
+
+    #[test]
+    fn enabled_builtin_lds_is_rejected_before_spawning_server() {
+        let mut config = app("opc.tcp://127.0.0.1:8850", true);
+        let Some(ConnectionConfig::Opcua { opcua, .. }) = config.connections.first_mut() else {
+            panic!("测试配置应为 OPC UA 连接");
+        };
+        opcua.lds_server = Some(comm_config::LdsServerConfig {
+            enabled: true,
+            port: Some(4840),
+            cleanup_timeout_secs: Some(60),
+            ..Default::default()
+        });
+        let error = ensure_supported_lds(&config).expect_err("启用内置 LDS 应被提前拒绝");
+        let message = format!("{error:#}");
+        assert!(message.contains("async-opcua 0.20.1"), "{message}");
+        assert!(message.contains("lds_server.enabled"), "{message}");
+        assert!(message.contains("4840"), "{message}");
+
+        if let Some(ConnectionConfig::Opcua { opcua, .. }) = config.connections.first_mut()
+            && let Some(lds) = opcua.lds_server.as_mut()
+        {
+            lds.enabled = false;
+        }
+        assert!(ensure_supported_lds(&config).is_ok());
     }
 
     #[test]

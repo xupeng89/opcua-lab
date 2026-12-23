@@ -32,17 +32,18 @@ security_mode = "None"
 [connections.opcua.discovery.mdns]
 enabled = true
 
-# 内置 LDS：监听所有网卡的 4840（OPC UA LDS 标准端口，便于 UaExpert 本机发现）；
-# 注册 URL 会按 endpoint 的局域网 IP 生成。若本机已有其他服务占用 4840，需先停掉
-# 或改用其他端口（并同步改 discovery.lds.url）。
+# 内置 LDS：async-opcua 0.20.1 服务端不提供内嵌 LDS Server（RegisterServer /
+# FindServersOnNetwork 返回 BadServiceUnsupported），开启会导致 opcua-server 启动失败。
+# 本机发现使用 mDNS；如需标准 LDS，请单独启动外部 LDS，再把下面 discovery.lds 设为 true
+# 并填写其地址（本文件默认关闭，避免无可注册目标时周期报错）。
 [connections.opcua.lds_server]
-enabled = true
+enabled = false
 port = 4840
 cleanup_timeout_secs = 3600
 
-# 主 Server 注册到内置 LDS。本机注册走回环即可，LDS 本身监听所有网卡。
+# 向外部 LDS 注册（不是内置 LDS）。默认关闭；外部 LDS 就绪后开启并确认 url。
 [connections.opcua.discovery.lds]
-enabled = true
+enabled = false
 url = "opc.tcp://127.0.0.1:4840"
 timeout_ms = 3000
 register_interval_secs = 30

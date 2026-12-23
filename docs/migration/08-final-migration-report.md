@@ -15,8 +15,8 @@
 3. **Client**：端点发现与选择、连接/会话、Namespace 动态解析、Browse、单/批量 Read/Write、方法调用（客户端）、订阅/监控项（有界通道）、心跳探测、重连/会话恢复路径、优雅关闭；`managed.rs` 全量改为 Tokio 任务，不再使用 `LocalSet`/`spawn_local`。
 4. **Server**：`ServerBuilder`→`Server::run_with(TcpListener)`；基于自定义 NodeManager 将 `PointStore` 绑定到 AddressSpace（对象层级、Variable、元数据属性节点、诊断节点）；读写校验与只读拒绝；外部 PointStore 变化经 watcher 推送订阅；多实例共享 PointStore；优雅关闭与任务回收。
 5. **安全**：None / Basic256Sha256 等策略映射、PKI 临时目录、双向 trust_list、用户名密码 + 多用户角色 AuthManager、证书生成/CA/CSR/审批/轮换/预检工具保留并修复了 async-opcua RSA 签名缓冲区问题；安全端点与 viewer/writer 多角色节点级写权限端到端测试通过。
-6. **TUI/Apps**：`comm-tui`、`opcua-client`、`opcua-server`、`opcua-client-tui`、`opcua-server-tui` 全部编译通过；`comm-tui` 109 项单测、`opcua-client-tui` 21 项、`opcua-server-tui` 11 项通过；TUI 通过兼容 facade 使用业务 API，不直接持有 async-opcua Session。
-7. **验证**：`cargo check --workspace --offline`、`cargo test --workspace --offline`（**499 passed / 0 failed / 2 ignored**）、`cargo clippy --workspace --offline --all-targets -- -D warnings`（0 warning）、`cargo fmt --all -- --check` 通过；`x86_64-pc-windows-gnu` 全目标交叉检查通过；原型 23/23，且迁移后的 `comm-opcua` 通过 `examples/interop_{server,client}.rs` 与 Python asyncua 3.0.1 双向互操作（读/写/只读拒绝/订阅）；`reconnect_recovery.rs` 验证同端口重启后 ManagedConnection 断线检测、重连与订阅恢复；`multi_client_concurrent.rs` 验证 4 客户端并发会话/读写/共享订阅推送；`security_username.rs` 覆盖多角色读/写/监控项权限与安全端点匿名会话开关。
+6. **TUI/Apps**：`comm-tui`、`opcua-client`、`opcua-server`、`opcua-client-tui`、`opcua-server-tui` 全部编译通过；`comm-tui` 109 项单测、`opcua-client-tui` 21 项、`opcua-server-tui` 12 项通过；TUI 通过兼容 facade 使用业务 API，不直接持有 async-opcua Session。
+7. **验证**：`cargo check --workspace --offline`、`cargo test --workspace --offline`（**500 passed / 0 failed / 2 ignored**）、`cargo clippy --workspace --offline --all-targets -- -D warnings`（0 warning）、`cargo fmt --all -- --check` 通过；`x86_64-pc-windows-gnu` 全目标交叉检查通过；原型 23/23，且迁移后的 `comm-opcua` 通过 `examples/interop_{server,client}.rs` 与 Python asyncua 3.0.1 双向互操作（读/写/只读拒绝/订阅）；`reconnect_recovery.rs` 验证同端口重启后 ManagedConnection 断线检测、重连与订阅恢复；`multi_client_concurrent.rs` 验证 4 客户端并发会话/读写/共享订阅推送；`security_username.rs` 覆盖多角色读/写/监控项权限与安全端点匿名会话开关。
 8. **性能冒烟**：`examples/perf_smoke.rs`（1000 点位、本机两次采样）：debug 构建 Server 启动 195–522ms，顺序写 3.6k–4.3k ops/s，顺序读 4.9k–5.2k ops/s，批量写 140k–153k points/s，批量读 187k–192k points/s；release 构建 Server 启动 43–75ms，顺序写 4.95k–5.20k ops/s，顺序读 11.4k–11.6k ops/s，批量写 882k–898k points/s，批量读 1.18M–1.19M points/s。仅作迁移回归观察，不是完整基准（无多配置、长稳或与 open62541 对比）。
 
 ## 2. 交付文档索引
@@ -40,6 +40,7 @@
 - **动态命名空间索引**：实测主命名空间索引为 2（ns=1 被服务端内部/类型树占用），服务端实例持有 `namespaces` 映射，客户端通过 NamespaceArray/`NamespaceScope` 动态解析，测试不硬编码 ns=1。
 - **命名空间一致性**：`sync_points_to_store` 幂等注册点位与元数据；多实例共享 PointStore 时命名空间索引一致，外部写入对两个实例可见。
 - **有界高频通道**：订阅回调 → 有界 `mpsc::Sender<PointUpdate>`（4096，满时 `try_send` 失败累计 `dropped_notifications`）；`managed.rs` 连接事件通道容量 1024；消除无界高频队列。
+- **配置与启动诊断**：async-opcua 0.20.1 不支持内嵌 LDS，仓库 `server-no-security.toml` / `server_common.toml` 的 `lds_server.enabled` 与 `discovery.lds.enabled` 默认关闭；`opcua-server-tui` 启动前预检 `lds_server.enabled=true` 并给出可执行错误，子进程退出时附带最近日志，避免只显示误导性的 `Server process exited`。
 - **安全修复**：`validate_key_pair` 改用 async-opcua RSA 签名/验签，签名缓冲区按证书公钥模长分配（修复 2048 位 RSA 配置 512 字节缓冲导致的 panic）；修复 `LabNodeManagerImpl::read_values` 对点位/诊断 Value 直接返回绕过读权限的问题，Value 读取与监控项初始读现经 `effective_user_access_level` 校验，非 Value 属性回落 AddressSpace 标准校验。
 - **TUI 兼容层**：补齐 `client/{call,events,structure,scan,write_queue}`、`lds`、`mdns`、`server::LdsServer`、`ClientHandle::probe_server_state` 等 facade，使 TUI/apps 编译并无缝使用新协议栈。
 
