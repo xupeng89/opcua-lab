@@ -1,6 +1,6 @@
 # Methods 命令下发（P1）
 
-> 状态：服务端 + 客户端调用 + Client TUI 调用入口均已落地。
+> 状态：服务端建模/调用、客户端调用封装与 Client TUI 调用入口均已迁移到 async-opcua 0.20.1。
 > 范围：只做“同步短动作 + 写点位”，不做长任务、异步回调与结构体参数；数组仅支持一维 `Double[]` / `Int32[]`。
 
 ## 1. 配置契约
@@ -42,43 +42,46 @@ idempotent = true
 
 `UInt32` 没有对应的 `PointValue` 变体，落库时映射到 `Int64` 目标点位，并在输出时做 `0..=u32::MAX` 收窄。其他参数类型必须与目标点位类型一致；数组参数只能写同类型的一维数组点位，`Double[]` 元素拒绝 NaN/Infinity。
 
-数组参数在 `InputArguments` 中按 `valueRank = 1` 声明；固定值同样支持 TOML 数组，例如 `value = [1, -2, 3]`。Client TUI 输入数组时可用 `[1.5, -2]` 或 `1.5, -2`（仅一个数组参数时整段输入都作为该数组）。
+数组参数在 `InputArguments` 中以 `valueRank = 1`、`arrayDimensions = [0]`（未知长度）声明；固定值同样支持 TOML 数组，例如 `value = [1, -2, 3]`。Client TUI 输入数组时可用 `[1.5, -2]` 或 `1.5, -2`（仅一个数组参数时整段输入都作为该数组）。
 
 **枚举目标点位**（`data_type = "enum"`）：枚举在 PointStore 内按 `Int32` 存储，Methods 支持三种写法——固定 `value` 写变体名或枚举值（配置期按枚举定义校验）；`Int32` 输入参数写枚举值（运行期校验必须存在于定义中，否则 `BadOutOfRange`）；`String` 输入参数写变体名或 `display_name`（大小写不敏感，未知标签返回 `BadInvalidArgument`）。输出参数只支持 `Int32`，返回写入后的枚举值。
 
 ### 动作语义
 
-1. 有固定 `value`：忽略输入参数，把固定值写入 `target`；
+1. 有固定 `value`：不接受输入参数，把固定值写入 `target`；
 2. 无固定 `value`：必须配置一个输入参数，把参数写入 `target`；
 3. 配置输出参数：先检查目标值能否用输出类型表示，再写入，最后返回写入后的值；
-4. 写入与外部 OPC UA Write 共用 `PointStore::write_external`：校验点位 `access = read_write` 与 `limits` 范围，写入成功后记录历史、入 `WriteBackQueue`（配置了下游回写时与普通 Write 一样下发到 Modbus/PLC），并累加 `WriteStats` 的 `accepted` / `rejected`；
-5. 失败状态码：目标只读 → `BadNotWritable`，目标点位不存在 → `BadNodeIdUnknown`，超出 `limits` → `BadOutOfRange`，类型不符 → `BadTypeMismatch`，非法值（如未知枚举标签）→ `BadInvalidArgument`。
+4. 写入复用 `PointStore::write_external`：校验点位 `access = read_write`、类型与 `limits` 范围，成功后更新当前值并通知订阅数据变化；当前实现不接入 `WriteBackQueue` 与历史存储；
+5. 成功计数 `MethodCalls` / `ExternalWrites`，执行器拒绝计数 `MethodRejects`（上游 `validate_method_calls` 预检拒绝，例如参数个数超过签名，不进入执行器计数）；
+6. 失败状态码：目标只读 → `BadNotWritable`，目标点位不存在 → `BadNodeIdUnknown`，超出 `limits` → `BadOutOfRange`，类型不符 → `BadTypeMismatch`，非法值（如未知枚举标签）→ `BadInvalidArgument`，缺少输入 → `BadArgumentsMissing`。
 
 固定值与输入参数不能同时存在；`target` 必须是 `access = read_write` 的标量或一维数组点位（Boolean/Int32/Int64/Double/String/Enum/Double[]/Int32[]），只读或类型不匹配会在配置校验期直接报错。
 
-## 2. 权限与安全
+## 2. 服务端建模与权限
 
-- 方法节点注册在对象下，`role` 为唯一允许调用的角色（`admin` 例外）；
-- 权限检查走 open62541 的 `getUserExecutableOnObject`，在进入业务回调前返回 `BadUserAccessDenied`；
-- **配置了 methods 必须配置 `security.users`**（公共配置 `server_common.toml` 的 `[defaults.opcua.security]` 或实例文件的 `[connections.opcua.security]`），否则启动失败；这与点位 `read_roles/write_roles` 的约束一致；
-- None 安全策略不能使用用户名密码登录，因此 methods 实际需要 Basic256Sha256 等安全端点；本地调试可显式打开 `allow_none_sessions = true`，但不建议用于交付。
+- 启动装配地址空间时为每个 `[[methods]]` 创建 `Method` 节点：挂在 `parent` 对象下（`HasComponent`），带 `Executable = true` / `UserExecutable = true`、`DisplayName`、可选 `Description`；
+- 有输入/输出参数时同时创建 `InputArguments` / `OutputArguments` 属性节点（`HasProperty`，DataType 为 `Argument`，`ValueRank = 1`），供客户端读取方法签名；
+- 调用由自定义 `InMemoryNodeManagerImpl::call` 处理：按 `method_id` 找到绑定，执行参数/枚举/limits 校验与写入；未知方法返回 `BadMethodInvalid`；
+- 角色授权由 `LabAuthManager::is_user_executable` 实现：方法节点登记了 `role`，启用用户角色认证（配置了 `security.users`）后，匿名用户不可调用，`admin` 始终可调用，其他用户必须与 `method.role` 匹配，否则返回 `BadUserAccessDenied`；
+- 未配置 `security.users` 时角色认证不启用，方法对匿名会话也可执行（与点位 `read_roles` / `write_roles` 行为一致）；这些角色约束需要配合 `security.users` 使用。
 
 ## 3. 审计与错误码
 
-每次允许执行的方法都会输出一行：
+每次进入执行器的方法调用都会输出一行：
 
 ```text
-[MethodAudit] ts=... user=operator role=operator session=... method=SetValveOpening args=75 result=accepted error=-
+[Method] method=SetValveOpening user=operator session=1 args=75 result=accepted duration_ms=0
+[Method] method=SetValveOpening user=operator session=1 args=105 result=rejected error=BadOutOfRange (2151415808) (point-write)
 ```
 
-被角色拒绝的方法在权限回调输出 `result=rejected error=BadUserAccessDenied`；参数/写入失败输出对应状态码。参数文本会去掉换行并截断到 200 字符，避免日志注入。
+参数文本会去掉换行并截断到 200 字符，避免日志注入。被 `is_user_executable` 拒绝的调用不会进入执行器。
 
 客户端错误码归类：
 
 | 服务端状态 | 客户端分类 | 典型原因 |
 | --- | --- | --- |
 | `BadArgumentsMissing` | `ArgumentsMissing` | 参数个数不足 |
-| `BadInvalidArgument` / `BadTypeMismatch` | `TypeMismatch` | 参数类型不符（open62541 在回调前预检，通常返回前者） |
+| `BadInvalidArgument` / `BadTypeMismatch` | `TypeMismatch` | 参数类型不符或未知枚举标签 |
 | `BadOutOfRange` | `OutOfRange` | 超出点位 `limits`、枚举值未定义或 UInt32 收窄失败 |
 | `BadNotWritable` | `NotWritable` | 目标点位只读（通常已被配置校验拦截） |
 | `BadUserAccessDenied` | `AccessDenied` | 角色不足 |
@@ -90,12 +93,13 @@ idempotent = true
 ## 4. 代码位置
 
 - 配置模型与校验：`crates/comm-points/src/methods.rs`
-- 服务端方法节点与回调：`crates/comm-opcua/src/server/methods.rs`
-- 地址空间装配：`crates/comm-opcua/src/server/address_space.rs`
-- 角色授权：`crates/comm-opcua/src/authorization.rs`
+- 服务端方法建模与执行：`crates/comm-opcua/src/server/methods.rs`
+- 调用分发与订阅通知：`crates/comm-opcua/src/server/node_manager.rs`
+- 方法角色注册/校验：`crates/comm-opcua/src/server/auth.rs`
+- 启动装配：`crates/comm-opcua/src/server/lifecycle.rs`
 - 客户端调用封装：`crates/comm-opcua/src/client/call.rs`
 - TUI 调用入口：`crates/comm-tui/src/input.rs`、`crates/comm-tui/src/runtime.rs`
-- 端到端测试：`apps/opcua-server/tests/methods.rs`
+- 端到端测试：`crates/comm-opcua/tests/methods.rs`
 
 ## 5. TUI 调用
 
@@ -111,20 +115,19 @@ idempotent = true
 ## 6. 验证
 
 ```bash
-cargo test -p comm-points methods --lib
-cargo test -p comm-opcua call:: --lib
-cargo test -p opcua-server --test methods
+cargo test -p comm-points --lib methods
+cargo test -p comm-opcua --lib server::methods
+cargo test -p comm-opcua --lib server::auth
+cargo test -p comm-opcua --test methods
 cargo test -p comm-tui
 ```
 
-TUI pty 冒烟：`/` 过滤 `SetValve` → `c` → 输入 `75` → `Enter` → `y`，Events 输出 `Method Process.SetValveOpening(75.000) accepted -> 75.000`。
-
-集成测试覆盖：方法节点浏览、`InputArguments` 读取、固定值调用、带参数调用、输出参数、PointStore 落库、缺参/类型错误、viewer 角色拒绝、审计行、目标 `limits` 越界拒绝且不落库（`methods_enforce_target_limits`）、一维数组点位/参数与 `valueRank = 1` 签名（`methods_support_array_points_and_arguments`），以及修改 `points.toml` 后新增、修改、删除方法的增量热重载与同一会话直接调用（`methods_change_hot_reloads_without_process_restart`）。TUI 单测覆盖方法节点标记、父对象解析、参数解析与 `y` 确认。
+`crates/comm-opcua/tests/methods.rs` 端到端覆盖：方法签名 `InputArguments` 读取与类型/维度、固定值调用、`UInt32` 输入与输出收窄、写入后 `PointStore` 与客户端读回、订阅收到方法写入通知、类型不匹配/参数过多/缺参/越界拒绝且不落库、枚举标签匹配与未知标签拒绝、`Int32[]` 输入输出、诊断计数。`server::auth` 单测覆盖方法角色策略（未启用角色认证、匿名/未知用户拒绝、operator 允许、viewer 拒绝、admin 覆盖、未登记方法默认放行）。
 
 ## 7. 已知边界
 
-- Methods 配置变更随 `points.toml` 热重载增量生效：新增方法在线注册节点；修改同名方法先删除旧节点（含 InputArguments/OutputArguments 子节点）再按新配置注册；删除方法移除节点并注销授权（方法因父对象/目标未暴露而未注册时幂等跳过节点删除，不退化为整代重建）；父对象或目标点位迁移 namespace 时按旧布局移除方法并在新 NodeId 下重新注册；对象/点位/类型/View 变更同样走增量热重载（不兼容的显式类型定义或 VariableType 数据类型约束由启动校验与热重载共同拒绝），整个过程不重建 Server，会话与订阅保持；
-- 回调运行在 open62541 服务线程，禁止 await、持有 tokio 锁或长阻塞；超过 100ms 会输出 slow 审计行；
-- open62541-rs 的 `MethodCallbackContext::input_arguments()` 在“0 个参数且底层指针不是空数组哨兵”时会触发内部断言，当前无参数方法不调用该访问器；有参数方法的类型/个数由 open62541 在回调前预检；
-- 不支持方法级自定义属性、结构体参数、嵌套/多维数组与异步任务编排；
-- 枚举点位的输出参数只支持 `Int32`（不支持返回枚举标签字符串）。
+- 当前方法节点仅在服务端启动时按配置注册，不随 `points.toml` 热更新增量增删改；修改配置后需重启服务端；
+- 方法写入与当前 OPC UA Write 路径一致，只更新 `PointStore` 并通知订阅，不接入 `WriteBackQueue`，也不写历史库；
+- 不支持方法级自定义属性、结构体参数、嵌套/多维数组、长任务与异步任务编排；
+- 枚举点位的输出参数只支持 `Int32`（不支持返回枚举标签字符串）；
+- `MethodCalls` 统计执行器接受的调用次数，`MethodRejects` 统计执行器内拒绝次数；上游预检（如参数个数超过签名）直接拒绝的调用不进入这两个执行器计数（`MethodRejects` 不包含）。

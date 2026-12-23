@@ -229,8 +229,15 @@ fn argument_point_type(data_type: &NodeRef) -> PointDataType {
 }
 
 fn parse_argument_value(argument: &MethodArgument, raw: &str) -> Result<Variant> {
-    let element = argument_point_type(&argument.data_type);
+    let type_name = data_type_name(argument.data_type.as_ua_node_id());
     let text = raw.trim();
+    if type_name == "UInt32" && argument.value_rank != 1 {
+        return text
+            .parse::<u32>()
+            .map(Variant::UInt32)
+            .with_context(|| format!("参数 {} 解析失败", argument.name));
+    }
+    let element = argument_point_type(&argument.data_type);
     if argument.value_rank == 1 {
         let inner = text
             .strip_prefix('[')

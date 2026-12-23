@@ -21,7 +21,8 @@ use opcua::{
         address_space::{AccessLevel, AddressSpace},
         diagnostics::NamespaceMetadata,
         node_manager::{
-            NodeManagersRef, ParsedReadValueId, RequestContext, ServerContext, WriteNode,
+            MethodCall, NodeManagersRef, ParsedReadValueId, RequestContext, ServerContext,
+            WriteNode,
             memory::{
                 InMemoryNodeManager, InMemoryNodeManagerBuilder, InMemoryNodeManagerImpl,
                 InMemoryNodeManagerImplBuilder,
@@ -78,6 +79,8 @@ pub struct ServerShared {
     pub event_sources: Arc<RwLock<HashMap<String, NodeId>>>,
     /// 自定义事件类型：配置 EventType ID → 地址空间 NodeId。
     pub event_types: Arc<RwLock<HashMap<String, NodeId>>>,
+    /// 方法节点：NodeId → 执行绑定。
+    pub(crate) methods: Arc<RwLock<HashMap<NodeId, crate::server::methods::MethodBinding>>>,
     pub counters: Arc<ServerCounters>,
     pub started_at: Instant,
 }
@@ -92,6 +95,7 @@ impl ServerShared {
             diagnostics: Arc::new(RwLock::new(HashMap::new())),
             event_sources: Arc::new(RwLock::new(HashMap::new())),
             event_types: Arc::new(RwLock::new(HashMap::new())),
+            methods: Arc::new(RwLock::new(HashMap::new())),
             counters: Arc::new(ServerCounters::default()),
             started_at: Instant::now(),
         }
@@ -425,6 +429,108 @@ impl InMemoryNodeManagerImpl for LabNodeManagerImpl {
                 .counters
                 .external_writes
                 .fetch_add(notifications.len() as u64, Ordering::Relaxed);
+            context.subscriptions.notify_data_change(
+                notifications
+                    .iter()
+                    .map(|(value, node_id, attribute)| (value.clone(), node_id, *attribute)),
+            );
+        }
+        Ok(())
+    }
+
+    async fn call(
+        &self,
+        context: &RequestContext,
+        _address_space: &UaRwLock<AddressSpace>,
+        methods_to_call: &mut [&mut &mut MethodCall],
+    ) -> Result<(), StatusCode> {
+        let bindings = self
+            .shared
+            .methods
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let user = if context.token.is_anonymous() {
+            "anonymous".to_owned()
+        } else {
+            context.token.0.clone()
+        };
+        let mut notifications: Vec<(DataValue, NodeId, AttributeId)> = Vec::new();
+        let mut accepted: u64 = 0;
+        let mut rejected: u64 = 0;
+
+        for method in methods_to_call {
+            let node_id = method.method_id().clone();
+            let Some(binding) = bindings.get(&node_id) else {
+                method.set_status(StatusCode::BadMethodInvalid);
+                rejected += 1;
+                comm_core::log_out!(
+                    "[Method] method={} user={} session={} args={} result=rejected error={:?} (unknown-method)",
+                    node_id,
+                    user,
+                    context.session_id,
+                    crate::server::methods::audit_args(method.arguments()),
+                    StatusCode::BadMethodInvalid
+                );
+                continue;
+            };
+            let args = crate::server::methods::audit_args(method.arguments());
+            let started = std::time::Instant::now();
+            match crate::server::methods::execute_method(&self.shared, binding, method.arguments())
+            {
+                Ok((state, outputs)) => {
+                    method.set_outputs(outputs);
+                    method.set_status(StatusCode::Good);
+                    accepted += 1;
+                    let data_value =
+                        point_data_value(Some(&state.value), state.quality, Some(state.timestamp));
+                    notifications.push((
+                        data_value,
+                        binding.target_node.clone(),
+                        AttributeId::Value,
+                    ));
+                    comm_core::log_out!(
+                        "[Method] method={} user={} session={} args={} result=accepted duration_ms={}",
+                        binding.config_id,
+                        user,
+                        context.session_id,
+                        args,
+                        started.elapsed().as_millis()
+                    );
+                }
+                Err((status, reason)) => {
+                    method.set_status(status);
+                    rejected += 1;
+                    comm_core::log_out!(
+                        "[Method] method={} user={} session={} args={} result=rejected error={:?} ({})",
+                        binding.config_id,
+                        user,
+                        context.session_id,
+                        args,
+                        status,
+                        reason
+                    );
+                }
+            }
+        }
+
+        if accepted > 0 {
+            self.shared
+                .counters
+                .method_calls
+                .fetch_add(accepted, Ordering::Relaxed);
+            self.shared
+                .counters
+                .external_writes
+                .fetch_add(accepted, Ordering::Relaxed);
+        }
+        if rejected > 0 {
+            self.shared
+                .counters
+                .method_rejects
+                .fetch_add(rejected, Ordering::Relaxed);
+        }
+        if !notifications.is_empty() {
             context.subscriptions.notify_data_change(
                 notifications
                     .iter()

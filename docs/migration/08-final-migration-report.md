@@ -56,7 +56,7 @@
 | mDNS 浏览/广告 | **已实现（应用层 `mdns-sd`）**：Server 启动注册 `_opcua-tcp._tcp.local.`、`RunningServer` 停服/Drop 注销；Client `browse_mdns` 浏览并逐台 `GetEndpoints`；多播受限时失败只打日志 |
 | 事件订阅/事件源发现 | **已实现**：`client/events.rs` 基于 `EventFilter` + `EventCallback`，支持 `discover_event_sources`、`EventSession::start/shutdown`、自定义字段与 `min_severity` 服务端 WhereClause（拒绝时回退客户端过滤）；`server/events.rs` 恢复 `[[events]]` 阈值上升沿触发、`EventNotifier` 与自定义 EventType 节点/字段通知；测试 `crates/comm-opcua/tests/events.rs` 2 用例通过 |
 | 结构体字段写入 | `prepare_struct_field_write` 返回 Unsupported；结构体值迁移辅助仍存在但未接入完整编解码 |
-| 服务端 Method 节点 / 方法调用服务端 | 未实现；客户端 `call_method` 已迁移 |
+| 服务端 Method 节点 / 方法调用服务端 | **已实现**：`server/methods.rs` 以 `MethodBuilder` 注册 Method 及 `InputArguments`/`OutputArguments` 属性节点，`InMemoryNodeManagerImpl::call` 执行固定值/输入参数写 `PointStore`（复用 `write_external` 校验与 limits）、返回输出并通知订阅，`LabAuthManager::is_user_executable` 做角色授权；`MethodCalls`/`MethodRejects`/`ExternalWrites` 计数生效；`crates/comm-opcua/tests/methods.rs` 端到端 + `server::auth` 单测通过；不支持结构体/多维数组参数、不接 `WriteBackQueue`/历史、不随配置热更新 |
 | 历史访问 / 事件历史 / 热更新 / 热重载 NodeManager / 服务端证书热轮换 | 未实现（旧模块已删除）；服务端实时阈值事件已在 `server/events.rs` 恢复，但事件历史与热更新未迁移 |
 | CRL / OCSP | 不生效（无上游校验注入点） |
 | 服务端 CA 链完整校验 | 受限：async-opcua 0.20.1 服务端仅按 PKI 目录规范文件名匹配信任叶子，未注入 ICertificateValidator；客户端 `FileTrustValidator` 有链校验 |

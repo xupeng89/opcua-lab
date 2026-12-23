@@ -86,7 +86,7 @@ crates/comm-points ← 统一工业点位模型（PointConfig、AccessLevel、Da
 
 - 事件：`client/events.rs` 已基于 async-opcua 通用订阅 API 实现 `discover_event_sources`、`EventSession::start/shutdown`（`EventFilter` + `EventCallback`、自定义字段、`min_severity` 服务端 WhereClause，拒绝时回退客户端过滤）；`server/events.rs` 用 `SubscriptionCache::notify_events` 恢复 `[[events]]` 阈值上升沿触发、事件源 `EventNotifier` 与自定义 `[[event_types]]` 节点/字段。事件历史与事件热更新尚未迁移。
 - 结构体字段写入：`client/structure.rs::prepare_struct_field_write` 明确返回 Unsupported（结构 schema 编解码未迁移）。
-- 方法调用：客户端 `client/call.rs` 已迁移（读 InputArguments、解析文本参数、`Session::call_one` 超时/错误分类）；**服务端 Method 节点未实现**（诊断方法计数节点仅为占位）。
+- 方法调用：客户端 `client/call.rs` 已迁移（读 InputArguments、解析文本参数、`Session::call_one` 超时/错误分类，补充 `UInt32` 文本参数解析）；服务端 `server/methods.rs` 已用 `MethodBuilder` 注册 Method 节点与 `InputArguments`/`OutputArguments` 属性节点，`LabNodeManagerImpl::call` 执行固定值/输入参数写 `PointStore` 并通知订阅，`LabAuthManager::is_user_executable` 做角色校验，`MethodCalls`/`MethodRejects` 诊断计数已生效；端到端测试 `crates/comm-opcua/tests/methods.rs`。
 - 历史访问/事件历史、热更新/热替换 NodeManager、CRL/OCSP、服务端证书热轮换：未实现，文档与代码均已明确限制。（服务端 LDS 注册已实现，标准 LDS 服务由独立 `opcua-lds` 提供；mDNS 广告/浏览已基于 `mdns-sd` 实现。）
 - `server/values.rs` 中结构体相关函数与旧测试保留部分未使用辅助函数（warnings），未暴露给上层；结构与数组基础类型映射已迁移。
 

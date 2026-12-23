@@ -476,6 +476,9 @@ fn populate_address_space(
         auth.register_point(node_id, point);
     }
 
+    // 2.5 Methods → Method 节点 + InputArguments/OutputArguments 属性 + 执行绑定。
+    crate::server::methods::register_methods(&mut space, shared, auth, points, &object_nodes)?;
+
     // 3. 诊断对象与计数变量。
     let primary_ns = shared
         .namespaces

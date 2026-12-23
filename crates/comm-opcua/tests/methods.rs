@@ -1,0 +1,360 @@
+//! 服务端 Method 节点与客户端调用端到端测试。
+
+use std::{collections::HashMap, time::Duration};
+
+use comm_config::OpcuaConfig;
+use comm_core::{PointStore, PointValue};
+use comm_opcua::{
+    METHOD_CALLS_NODE_ID, METHOD_REJECTS_NODE_ID,
+    client::{
+        ClientHandle, MethodCallError, MethodCallFailure, NodeRef, SubscriptionOptions,
+        SubscriptionSession, call_method_with_default_timeout, read_method_arguments,
+    },
+    security::SecuritySettings,
+    server::{start_server_instance, sync_points_to_store},
+};
+use comm_points::PointsConfig;
+use opcua::types::{DataTypeId, NodeId, StatusCode, Variant};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+const POINTS: &str = r#"
+[[objects]]
+id = "plant"
+browse_name = "Plant"
+display_name = "Plant"
+
+[[enums]]
+id = "ProcessMode"
+display_name = "过程模式"
+variants = [
+  { name = "Idle", value = 0 },
+  { name = "Running", value = 10, display_name = "运行" },
+]
+
+[[points]]
+id = "counter"
+parent = "plant"
+browse_name = "Counter"
+display_name = "Counter"
+data_type = "int64"
+initial_value = 5
+access = "read_write"
+
+[[points]]
+id = "valve"
+parent = "plant"
+browse_name = "Valve"
+display_name = "Valve"
+data_type = "double"
+initial_value = 10.0
+access = "read_write"
+
+[points.write_limits]
+min = 0.0
+max = 100.0
+
+[[points]]
+id = "mode"
+parent = "plant"
+browse_name = "Mode"
+display_name = "Mode"
+data_type = "enum"
+enum_type = "ProcessMode"
+initial_value = "Idle"
+access = "read_write"
+
+[[points]]
+id = "batch"
+parent = "plant"
+browse_name = "Batch"
+display_name = "Batch"
+data_type = "int32_array"
+initial_value = [1, 2]
+access = "read_write"
+
+[[methods]]
+id = "ResetCounter"
+display_name = "Reset Counter"
+parent = "plant"
+role = "operator"
+target = "counter"
+value = 0
+output_args = [{ name = "Current", type = "int64" }]
+idempotent = true
+
+[[methods]]
+id = "SetCounter"
+display_name = "Set Counter"
+parent = "plant"
+role = "operator"
+target = "counter"
+input_args = [{ name = "Value", type = "uint32", description = "新的计数值" }]
+output_args = [{ name = "Current", type = "uint32" }]
+idempotent = true
+
+[[methods]]
+id = "SetValve"
+display_name = "Set Valve"
+parent = "plant"
+role = "operator"
+target = "valve"
+input_args = [{ name = "Opening", type = "double" }]
+output_args = [{ name = "Current", type = "double" }]
+
+[[methods]]
+id = "SetModeByLabel"
+display_name = "Set Mode By Label"
+parent = "plant"
+role = "operator"
+target = "mode"
+input_args = [{ name = "Mode", type = "string" }]
+output_args = [{ name = "Current", type = "int32" }]
+
+[[methods]]
+id = "ClearBatch"
+display_name = "Clear Batch"
+parent = "plant"
+role = "operator"
+target = "batch"
+input_args = [{ name = "Values", type = "int32_array" }]
+output_args = [{ name = "Current", type = "int32_array" }]
+"#;
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn test_config(port: u16) -> OpcuaConfig {
+    OpcuaConfig {
+        endpoint: format!("opc.tcp://127.0.0.1:{port}/opcua-lab"),
+        application_uri: "urn:opcua-lab:methods-test".to_owned(),
+        namespace_uris: vec!["urn:opcua-lab:methods".to_owned()],
+        namespace_aliases: HashMap::new(),
+        security_policy: "None".to_owned(),
+        security_mode: "None".to_owned(),
+        subscription: None,
+        reliability: None,
+        security: None,
+        discovery: None,
+        events: None,
+        lds_server: None,
+        mapping_cache_path: None,
+    }
+}
+
+fn rejected(error: MethodCallError) -> (String, MethodCallFailure, Option<u32>) {
+    match error {
+        MethodCallError::Rejected {
+            status_code,
+            status_name,
+            failure,
+        } => (status_name, failure, Some(status_code)),
+        other => panic!("预期方法调用被拒绝，实际: {other}"),
+    }
+}
+
+#[tokio::test]
+async fn server_methods_call_write_read_and_audit() {
+    let port = free_port();
+    let config = test_config(port);
+    let points: PointsConfig = toml::from_str(POINTS).unwrap();
+    let store = PointStore::new(256);
+    sync_points_to_store(&store, &points).unwrap();
+    let cancel = CancellationToken::new();
+    let server = start_server_instance(&config, &points, store.clone(), cancel.child_token())
+        .await
+        .expect("start server");
+    let security = SecuritySettings::from_config(&config).unwrap();
+    let client = ClientHandle::connect(&config, &security)
+        .await
+        .expect("connect client");
+    let ns = *server
+        .shared()
+        .namespaces
+        .read()
+        .unwrap()
+        .get("urn:opcua-lab:methods")
+        .expect("primary namespace registered");
+    let plant = NodeRef::string(ns, "plant");
+    let counter_node = NodeRef::string(ns, "counter");
+    let reset = NodeRef::string(ns, "ResetCounter");
+    let set_counter = NodeRef::string(ns, "SetCounter");
+    let set_valve = NodeRef::string(ns, "SetValve");
+    let set_mode = NodeRef::string(ns, "SetModeByLabel");
+    let clear_batch = NodeRef::string(ns, "ClearBatch");
+
+    // 方法签名：InputArguments 属性节点存在且类型/维度正确。
+    let signature = read_method_arguments(&client, &set_counter)
+        .await
+        .expect("read InputArguments");
+    assert_eq!(signature.len(), 1);
+    assert_eq!(signature[0].name, "Value");
+    assert_eq!(signature[0].value_rank, -1);
+    assert_eq!(
+        signature[0].data_type.as_ua_node_id(),
+        &NodeId::from(DataTypeId::UInt32)
+    );
+    let outputs = read_method_arguments(&client, &reset)
+        .await
+        .expect("read ResetCounter InputArguments");
+    assert!(outputs.is_empty());
+    let array_signature = read_method_arguments(&client, &clear_batch)
+        .await
+        .expect("read array InputArguments");
+    assert_eq!(array_signature[0].value_rank, 1);
+    assert_eq!(
+        array_signature[0].data_type.as_ua_node_id(),
+        &NodeId::from(DataTypeId::Int32)
+    );
+
+    // 订阅 counter，后续验证方法写入同样会推送数据变化。
+    let (tx, mut rx) = mpsc::channel(16);
+    let subscription = SubscriptionSession::start(
+        &client,
+        &[("counter".to_owned(), counter_node.clone())],
+        tx,
+        SubscriptionOptions::default(),
+    )
+    .await
+    .expect("start subscription");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // 无输入参数 + 固定值 + 输出参数。
+    let out = call_method_with_default_timeout(&client, &plant, &reset, &[])
+        .await
+        .expect("call ResetCounter");
+    assert_eq!(out.as_ref(), &[Variant::Int64(0)]);
+    assert_eq!(store.get("counter").unwrap().value, PointValue::Int64(0));
+
+    // 带输入参数 + 输出回读，并触发订阅通知。
+    let out =
+        call_method_with_default_timeout(&client, &plant, &set_counter, &[Variant::UInt32(42)])
+            .await
+            .expect("call SetCounter");
+    assert_eq!(out.as_ref(), &[Variant::UInt32(42)]);
+    assert_eq!(store.get("counter").unwrap().value, PointValue::Int64(42));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let update = tokio::time::timeout(remaining, rx.recv())
+            .await
+            .expect("subscription timeout")
+            .expect("subscription closed");
+        if update.point_id == "counter" && update.value.as_deref() == Some("42") {
+            break;
+        }
+    }
+    let read_back = client
+        .read_value(&counter_node)
+        .await
+        .expect("read counter");
+    assert_eq!(read_back.value, Some(Variant::Int64(42)));
+
+    // 类型不匹配、参数过多、缺少参数、越界均拒绝且不落库。
+    let (status, failure, _) = rejected(
+        call_method_with_default_timeout(&client, &plant, &set_counter, &[Variant::Int32(7)])
+            .await
+            .expect_err("type mismatch"),
+    );
+    assert!(status.starts_with("BadTypeMismatch"), "{status}");
+    assert_eq!(failure, MethodCallFailure::TypeMismatch);
+    let (status, _, _) = rejected(
+        call_method_with_default_timeout(
+            &client,
+            &plant,
+            &set_counter,
+            &[Variant::UInt32(1), Variant::UInt32(2)],
+        )
+        .await
+        .expect_err("too many args"),
+    );
+    assert!(status.starts_with("BadTooManyArguments"), "{status}");
+    let (status, _, _) = rejected(
+        call_method_with_default_timeout(&client, &plant, &set_counter, &[])
+            .await
+            .expect_err("missing args"),
+    );
+    assert!(
+        status.starts_with("Bad"),
+        "缺少参数应返回 Bad 状态，实际 {status}"
+    );
+    let (status, failure, _) = rejected(
+        call_method_with_default_timeout(&client, &plant, &set_valve, &[Variant::Double(105.0)])
+            .await
+            .expect_err("out of limits"),
+    );
+    assert!(status.starts_with("BadOutOfRange"), "{status}");
+    assert_eq!(failure, MethodCallFailure::OutOfRange);
+    assert_eq!(store.get("counter").unwrap().value, PointValue::Int64(42));
+    assert_eq!(store.get("valve").unwrap().value, PointValue::Double(10.0));
+
+    // 合法 Double 写入。
+    let out =
+        call_method_with_default_timeout(&client, &plant, &set_valve, &[Variant::Double(55.5)])
+            .await
+            .expect("call SetValve");
+    assert_eq!(out.as_ref(), &[Variant::Double(55.5)]);
+    assert_eq!(store.get("valve").unwrap().value, PointValue::Double(55.5));
+
+    // 枚举：按名称匹配（大小写不敏感），未知名称拒绝。
+    let out = call_method_with_default_timeout(
+        &client,
+        &plant,
+        &set_mode,
+        &[Variant::String("running".into())],
+    )
+    .await
+    .expect("call SetModeByLabel");
+    assert_eq!(out.as_ref(), &[Variant::Int32(10)]);
+    assert_eq!(store.get("mode").unwrap().value, PointValue::Int32(10));
+    let (status, failure, _) = rejected(
+        call_method_with_default_timeout(
+            &client,
+            &plant,
+            &set_mode,
+            &[Variant::String("bogus".into())],
+        )
+        .await
+        .expect_err("unknown enum label"),
+    );
+    assert!(status.starts_with("BadInvalidArgument"), "{status}");
+    assert_eq!(failure, MethodCallFailure::TypeMismatch);
+
+    // Int32 数组输入 + 数组输出。
+    let out = call_method_with_default_timeout(
+        &client,
+        &plant,
+        &clear_batch,
+        &[Variant::from(vec![7_i32, 8, 9])],
+    )
+    .await
+    .expect("call ClearBatch");
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0], Variant::from(vec![7_i32, 8, 9]));
+    assert_eq!(
+        store.get("batch").unwrap().value,
+        PointValue::Int32Array(vec![7, 8, 9])
+    );
+
+    // 诊断计数：成功 5 次；参数过多由上游 validate_method_calls 直接拒绝，不进入执行器计数。
+    let calls = client
+        .read_value(&NodeRef::string(ns, METHOD_CALLS_NODE_ID))
+        .await
+        .expect("read MethodCalls");
+    assert_eq!(calls.status, Some(StatusCode::Good));
+    assert_eq!(calls.value, Some(Variant::Int64(5)));
+    let rejects = client
+        .read_value(&NodeRef::string(ns, METHOD_REJECTS_NODE_ID))
+        .await
+        .expect("read MethodRejects");
+    assert_eq!(rejects.value, Some(Variant::Int64(4)));
+
+    subscription.shutdown().await;
+    client.disconnect().await.expect("disconnect");
+    server.shutdown().await.expect("server shutdown");
+}

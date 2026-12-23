@@ -4,6 +4,7 @@ pub mod auth;
 pub(crate) mod events;
 pub mod lds_server;
 pub mod lifecycle;
+pub(crate) mod methods;
 pub mod node_manager;
 pub(crate) mod values;
 

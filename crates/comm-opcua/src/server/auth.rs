@@ -59,6 +59,8 @@ pub struct LabAuthManager {
     /// 是否启用基于角色的节点级授权（配置了 security.users）。
     role_auth_enabled: bool,
     policies: Arc<RwLock<HashMap<NodeId, NodePolicy>>>,
+    /// 方法节点要求调用的角色（admin 始终可执行）。
+    method_roles: Arc<RwLock<HashMap<NodeId, String>>>,
 }
 
 impl LabAuthManager {
@@ -72,6 +74,13 @@ impl LabAuthManager {
             role_auth_enabled: !users.is_empty(),
             users,
             policies: Arc::new(RwLock::new(HashMap::new())),
+            method_roles: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    pub fn register_method(&self, node_id: NodeId, role: &str) {
+        if let Ok(mut roles) = self.method_roles.write() {
+            roles.insert(node_id, role.to_owned());
         }
     }
 
@@ -175,6 +184,28 @@ impl AuthManager for LabAuthManager {
         }
     }
 
+    fn is_user_executable(&self, token: &UserToken, method_id: &NodeId) -> bool {
+        if !self.role_auth_enabled {
+            return true;
+        }
+        if token.is_anonymous() {
+            return false;
+        }
+        let Some(role) = self.role_for(token) else {
+            return false;
+        };
+        if role == ADMIN_ROLE {
+            return true;
+        }
+        let Ok(roles) = self.method_roles.read() else {
+            return false;
+        };
+        match roles.get(method_id) {
+            Some(required) => required == role,
+            None => true,
+        }
+    }
+
     fn user_token_policies(&self, endpoint: &ServerEndpoint) -> Vec<UserTokenPolicy> {
         let mut policies = Vec::new();
         if endpoint
@@ -213,5 +244,51 @@ impl std::fmt::Debug for LabAuthManager {
             .field("users", &self.users.len())
             .field("role_auth_enabled", &self.role_auth_enabled)
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn manager_with_users() -> LabAuthManager {
+        let user = |name: &str, role: &str| UserAccount {
+            username: name.to_owned(),
+            password: "secret".to_owned(),
+            role: role.to_owned(),
+        };
+        LabAuthManager::from_security(&SecuritySettings {
+            users: vec![
+                user("operator", "operator"),
+                user("viewer", "viewer"),
+                user("root", ADMIN_ROLE),
+            ],
+            ..SecuritySettings::default()
+        })
+    }
+
+    #[test]
+    fn method_role_policy_without_role_auth_allows_anonymous() {
+        let auth = LabAuthManager::from_security(&SecuritySettings::default());
+        let method = NodeId::new(2, "SetValve");
+        auth.register_method(method.clone(), "operator");
+        assert!(auth.is_user_executable(&UserToken(ANONYMOUS_TOKEN_ID.into()), &method));
+    }
+
+    #[test]
+    fn method_role_policy_enforces_configured_role_and_admin_override() {
+        let auth = manager_with_users();
+        let method = NodeId::new(2, "SetValve");
+        let unregistered = NodeId::new(2, "Unregistered");
+        auth.register_method(method.clone(), "operator");
+
+        assert!(!auth.is_user_executable(&UserToken(ANONYMOUS_TOKEN_ID.into()), &method));
+        assert!(!auth.is_user_executable(&UserToken("stranger".into()), &method));
+        assert!(auth.is_user_executable(&UserToken("operator".into()), &method));
+        assert!(!auth.is_user_executable(&UserToken("viewer".into()), &method));
+        assert!(auth.is_user_executable(&UserToken("root".into()), &method));
+        // 未登记角色约束的方法对已认证角色保持默认可执行。
+        assert!(auth.is_user_executable(&UserToken("viewer".into()), &unregistered));
+        assert!(!auth.is_user_executable(&UserToken(ANONYMOUS_TOKEN_ID.into()), &unregistered));
     }
 }
