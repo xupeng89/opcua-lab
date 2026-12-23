@@ -294,6 +294,16 @@ impl ServerBuilder {
         self
     }
 
+    /// Sets the maximum queue size accepted for monitored items.
+    ///
+    /// Client requests above this limit are revised down to it. open62541 defaults to 100.
+    #[must_use]
+    pub fn max_monitored_item_queue_size(mut self, max_queue_size: u32) -> Self {
+        let config = self.config_mut();
+        config.queueSizeLimits.max = max_queue_size.max(config.queueSizeLimits.min);
+        self
+    }
+
     /// Disables client certificate checks.
     ///
     /// Note that this disables all certificate verification of client communications. Use only when

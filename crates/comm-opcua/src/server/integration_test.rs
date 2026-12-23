@@ -24,7 +24,7 @@ use open62541_sys::{
     UA_NS0ID_AGGREGATES, UA_NS0ID_ANALOGITEMTYPE, UA_NS0ID_BASEDATAVARIABLETYPE,
     UA_NS0ID_BASEEVENTTYPE, UA_NS0ID_BASEOBJECTTYPE, UA_NS0ID_DOUBLE, UA_NS0ID_EUINFORMATION,
     UA_NS0ID_FOLDERTYPE, UA_NS0ID_HASPROPERTY, UA_NS0ID_HASSUBTYPE, UA_NS0ID_HASTYPEDEFINITION,
-    UA_NS0ID_INT32,
+    UA_NS0ID_INT32, UA_NS0ID_SERVER_SERVERCAPABILITIES_MAXMONITOREDITEMSQUEUESIZE,
 };
 use std::{
     collections::HashSet,
@@ -2924,6 +2924,16 @@ async fn event_burst_thousand_per_second_keeps_delivery_and_server_responsive() 
     let process = ua::NodeId::string(ns, "Process");
     let temperature = ua::NodeId::string(ns, "Temperature");
 
+    let max_queue_node =
+        ua::NodeId::ns0(UA_NS0ID_SERVER_SERVERCAPABILITIES_MAXMONITOREDITEMSQUEUESIZE);
+    assert_eq!(
+        read_typed_value(&client, &max_queue_node)
+            .await
+            .expect("读取服务端 monitored item 队列上限失败"),
+        "1000",
+        "服务端应放开 monitored item 队列上限，避免 400 队列被静默压到 100"
+    );
+
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
@@ -2934,6 +2944,7 @@ async fn event_burst_thousand_per_second_keeps_delivery_and_server_responsive() 
                 tx,
                 crate::client::EventOptions {
                     publishing_interval: Duration::from_millis(100),
+                    // 服务端队列上限已放宽到 1000；400 可吸收 1000 条/秒下 100ms 发布周期的抖动。
                     queue_size: 400,
                     ..Default::default()
                 },

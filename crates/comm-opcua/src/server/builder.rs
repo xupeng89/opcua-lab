@@ -19,6 +19,10 @@ use std::{net::IpAddr, sync::Arc};
 use super::address_space::{ServerRuntime, configure_server};
 use super::history::HistorySlot;
 
+/// open62541 默认把 monitored item 队列上限限制为 100，事件洪泛/高频采样请求的 400 队列会被
+/// 静默缩减到 100；放宽到 1000，让客户端申请的队列长度实际生效（单监控项内存仍按实际排队量增长）。
+const MAX_MONITORED_ITEM_QUEUE_SIZE: u32 = 1000;
+
 /// 按配置创建 Server：启用安全策略时加载本端证书；未显式 accept_all 时用信任列表
 /// （可选 CRL）校验客户端证书。配置了用户时同时启用角色授权，否则保持默认匿名访问。
 pub(crate) fn build_server(
@@ -69,7 +73,9 @@ pub(crate) fn build_server(
     };
 
     // `GetEndpoints` / `FindServers` 使用 ApplicationDescription；证书 SAN 必须包含同一 URI。
-    let builder = builder.application_uri(&security.application_uri);
+    let builder = builder
+        .application_uri(&security.application_uri)
+        .max_monitored_item_queue_size(MAX_MONITORED_ITEM_QUEUE_SIZE);
 
     // 只有真正启用证书校验时才需要 rejected 目录；accept_all 下没有“被拒”可记。
     let rejected = if security.is_secure() && !security.accept_all {

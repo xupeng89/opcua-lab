@@ -151,13 +151,15 @@ cargo clippy --workspace --all-targets -- -D warnings
    回调不做任何客户端过滤、只计数；触发 severity 500 不送达，触发 900 只收到 900（证明过滤在服务端）；
 10. `event_burst_thousand_per_second_keeps_delivery_and_server_responsive`（`comm-opcua` 进程内压测）：
    直接连续调用 `create_event`，1000 条/秒节拍持续约 2 秒，`EventSession`（100ms 发布、队列 400）接收；
+   洪泛前断言服务端标准能力节点 `Server_ServerCapabilities_MaxMonitoredItemsQueueSize == 1000`；
    断言发射速率 ≥ 800 条/秒、收到 ≥ 90%、消息/severity 解析正确、洪泛后普通读取仍正常。
-   本机实测：约 1024 条/秒 × 2000 条，收到 1950 条（97.5%，另有 1 条 open62541 自带审计事件），3.0 秒内收完。
+   本机实测：约 1000 条/秒 × 2000 条，收到 2000 条（100%，0 条 EventOverflow / 审计事件），2.0 秒内收完；20 进程并发复测 20/20 次均为 2000/2000。
+   服务端默认（open62541）把 monitored item 队列上限限制为 100，会把客户端申请的 400 静默压到 100；本项目在 `comm-opcua` 构建 Server 时放宽到 1000，避免 1000 条/秒下 100ms 发布周期无抖动余量。
 
 ## 6. 已知限制
 
 - severity 下限过滤已下推到服务端 WhereClause（客户端保留兜底；不支持事件滤镜的服务端自动回退为客户端过滤）。
-- TUI 事件面板已验证真实回调、入队与渲染；队列在 10000 条注入下保持 1024 上限并正确累计 dropped；真实网络压测见 §5 第 9 条（约 1024 条/秒，收到 97.5%）。
+- TUI 事件面板已验证真实回调、入队与渲染；队列在 10000 条注入下保持 1024 上限并正确累计 dropped；真实网络压测见 §5 第 10 条（约 1000 条/秒，收到 100%）。
 - 自定义 EventType 支持沿配置内 `super_type` 链继承字段，也支持 NodeId 文本父类型；字段支持标量与一维 `Double[]` / `Int32[]`，不支持结构体字段；事件历史支持标准七字段 + 自定义字段（需调用 `read_event_history_with_fields` / `read_event_history_with_filter_and_fields` 显式声明字段名），历史 WhereClause 支持自定义数值/字符串/布尔字段比较、字符串 Like（`%`/`_`/`\` 转义/`[...]` 字符列表）、数值 Between、多值 InList、基于 ElementOperand 的 AND/OR/NOT，以及用 `NOT(Equals(...))` 表达布尔/数组非等值；仍未覆盖 Bitwise/Cast/IsNull 等其余操作符与文本字段 Between。
 - 启动与新建对象时 `EventNotifier` 只对配置中显式引用的事件源对象打开；增量热更新新增事件源时会在线打开，移除规则后属性保持为真（不产生事件，避免在已有事件订阅时修改该属性触发 open62541 断言）。
 - 自定义 EventType 自身支持增量热更新：DisplayName/Description、字段集合随配置在线增删，`super_type` 在 NodeId 与配置内父类型之间切换时更新 HasSubtype 父类型引用，`browse_name` 变化时按同 NodeId 重建类型节点并恢复子类型引用；同一批新增的父子类型自动拓扑注册；`namespace` 在已暴露命名空间之间变化时原位迁移类型节点与字段属性节点，切换到未暴露命名空间时增量删除、重新暴露时重新注册，均无需回退整代重建。
