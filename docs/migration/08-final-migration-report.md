@@ -16,7 +16,8 @@
 4. **Server**：`ServerBuilder`→`Server::run_with(TcpListener)`；基于自定义 NodeManager 将 `PointStore` 绑定到 AddressSpace（对象层级、Variable、元数据属性节点、诊断节点）；读写校验与只读拒绝；外部 PointStore 变化经 watcher 推送订阅；多实例共享 PointStore；优雅关闭与任务回收。
 5. **安全**：None / Basic256Sha256 等策略映射、PKI 临时目录、双向 trust_list、用户名密码 + 多用户角色 AuthManager、证书生成/CA/CSR/审批/轮换/预检工具保留并修复了 async-opcua RSA 签名缓冲区问题；安全端点与 viewer/writer 多角色节点级写权限端到端测试通过。
 6. **TUI/Apps**：`comm-tui`、`opcua-client`、`opcua-server`、`opcua-client-tui`、`opcua-server-tui` 全部编译通过；`comm-tui` 109 项单测、`opcua-client-tui` 21 项、`opcua-server-tui` 11 项通过；TUI 通过兼容 facade 使用业务 API，不直接持有 async-opcua Session。
-7. **验证**：`cargo check --workspace --offline`、`cargo test --workspace --offline`（**496 passed / 0 failed / 2 ignored**）、`cargo clippy --workspace --offline --all-targets -- -D warnings`（0 warning）、`cargo fmt --all -- --check` 通过；`x86_64-pc-windows-gnu` 全目标交叉检查通过；原型 23/23，且迁移后的 `comm-opcua` 通过 `examples/interop_{server,client}.rs` 与 Python asyncua 3.0.1 双向互操作（读/写/只读拒绝/订阅）。
+7. **验证**：`cargo check --workspace --offline`、`cargo test --workspace --offline`（**497 passed / 0 failed / 2 ignored**）、`cargo clippy --workspace --offline --all-targets -- -D warnings`（0 warning）、`cargo fmt --all -- --check` 通过；`x86_64-pc-windows-gnu` 全目标交叉检查通过；原型 23/23，且迁移后的 `comm-opcua` 通过 `examples/interop_{server,client}.rs` 与 Python asyncua 3.0.1 双向互操作（读/写/只读拒绝/订阅）；`reconnect_recovery.rs` 验证同端口重启后 ManagedConnection 断线检测、重连与订阅恢复。
+8. **性能冒烟**：`examples/perf_smoke.rs`（debug 构建、1000 点位）本机两次采样：Server 启动 195–522ms，顺序写 3.6k–4.3k ops/s，顺序读 4.9k–5.2k ops/s，批量写 140k–153k points/s，批量读 187k–192k points/s；仅作回归观察，不是正式 release 基准。
 
 ## 2. 交付文档索引
 
@@ -57,11 +58,11 @@
 | 历史访问 / 事件触发 / 热更新 / 热重载 NodeManager / 服务端证书热轮换 | 未实现（旧模块已删除） |
 | CRL / OCSP | 不生效（无上游校验注入点） |
 | 服务端 CA 链完整校验 | 受限：async-opcua 0.20.1 服务端仅按 PKI 目录规范文件名匹配信任叶子，未注入 ICertificateValidator；客户端 `FileTrustValidator` 有链校验 |
-| TransferSubscriptions | 未接入（重连通过重建订阅覆盖） |
+| TransferSubscriptions | 未接入（重连通过重建订阅覆盖；基础重连/订阅恢复测试通过） |
 | 写入队列持久化 | 简化实现无 JSON 持久化，重启不恢复队列 |
-| 旧 26 个集成测试 | 因直接依赖 open62541 FFI/内部布局已移除（基线 Git 历史保留）；新 e2e 覆盖读写/订阅/元数据/诊断/多实例/安全，但重连故障、多角色、压力/性能/soak/CTT 未覆盖 |
+| 旧 26 个集成测试 | 因直接依赖 open62541 FFI/内部布局已移除（基线 Git 历史保留）；新 e2e 覆盖读写/订阅/元数据/诊断/多实例/安全/多角色/基础重连恢复与轻量性能冒烟，但复杂故障注入/压力/soak/正式性能/CTT 未覆盖 |
 | 跨平台 | macOS 实测；`x86_64-pc-windows-gnu` 交叉 `cargo check --all-targets` 通过（未在 Windows 真机/MSVC 运行测试）；Linux 目标/CI/Docker 未执行 |
-| 性能/长时间稳定性/CTT | 未执行 |
+| 正式性能基准/长时间稳定性/CTT | 未执行（仅 `perf_smoke` debug 冒烟，无 release 对比基线与 soak/CTT） |
 | 第三方互操作 | 已通过双向验证：`examples/interop_server.rs`（Python asyncua 客户端读写/只读拒绝/订阅）与 `examples/interop_client.rs`（连接 Python asyncua 服务端读写/订阅） |
 | 匿名安全端点端到端 | 未单独覆盖（多角色 viewer/writer 已覆盖） |
 
