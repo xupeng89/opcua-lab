@@ -54,11 +54,12 @@ pub use events::{
 };
 pub use handle::{AsyncClient, ClientHandle};
 pub use history::{
-    DEFAULT_HISTORY_MAX_VALUES, HistoryModificationInfo, HistoryModifiedPage, HistoryModifiedValue,
-    HistoryReadError, HistoryReadOptions, HistoryReadPage, HistoryUpdateError,
-    HistoryUpdateOutcome, HistoryValue, clear_modified_history, continue_history_modified,
-    continue_history_raw, delete_raw_modified_history, history_source_time, read_history_at_time,
-    read_history_modified, read_history_raw, update_history_data,
+    DEFAULT_HISTORY_MAX_VALUES, HistoryAggregate, HistoryModificationInfo, HistoryModifiedPage,
+    HistoryModifiedValue, HistoryProcessedOptions, HistoryReadError, HistoryReadOptions,
+    HistoryReadPage, HistoryUpdateError, HistoryUpdateOutcome, HistoryValue,
+    clear_modified_history, continue_history_modified, continue_history_raw,
+    delete_raw_modified_history, history_source_time, read_history_at_time, read_history_modified,
+    read_history_processed, read_history_raw, update_history_data,
 };
 pub use namespace::{NamespaceBinding, NamespaceScope, strip_namespace_prefix};
 pub use node_ref::NodeRef;

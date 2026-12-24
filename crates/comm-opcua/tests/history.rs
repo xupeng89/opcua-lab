@@ -9,10 +9,11 @@ use comm_config::OpcuaConfig;
 use comm_core::{PointQuality, PointStore, PointValue};
 use comm_opcua::{
     client::{
-        ClientHandle, HistoryReadError, HistoryReadOptions, HistoryReadPage, HistoryUpdateError,
-        NodeRef, clear_modified_history, continue_history_modified, continue_history_raw,
-        delete_raw_modified_history, history_source_time, read_access_level, read_history_at_time,
-        read_history_modified, read_history_raw, read_user_access_level, update_history_data,
+        ClientHandle, HistoryAggregate, HistoryProcessedOptions, HistoryReadError,
+        HistoryReadOptions, HistoryReadPage, HistoryUpdateError, NodeRef, clear_modified_history,
+        continue_history_modified, continue_history_raw, delete_raw_modified_history,
+        history_source_time, read_access_level, read_history_at_time, read_history_modified,
+        read_history_processed, read_history_raw, read_user_access_level, update_history_data,
     },
     mapping::system_time_to_datetime,
     security::SecuritySettings,
@@ -846,6 +847,157 @@ async fn server_history_read_modified_and_clear_modified() {
         Some(Variant::Double(number)) => assert_eq!(*number, 30.0),
         other => panic!("预期 Double，实际 {other:?}"),
     }
+
+    client.disconnect().await.expect("disconnect");
+    server.shutdown().await.expect("server shutdown");
+}
+
+#[tokio::test]
+async fn server_history_read_processed_aggregates_and_pagination() {
+    let port = free_port();
+    let config = test_config(port);
+    let points = points_with_history("[history]\nenabled = true\ncapacity = 16\n", POINTS);
+    let store = PointStore::new(64);
+    sync_points_to_store(&store, &points).unwrap();
+    let cancel = CancellationToken::new();
+    let server = start_server_instance(&config, &points, store, cancel.child_token())
+        .await
+        .expect("start server");
+    let security = SecuritySettings::from_config(&config).unwrap();
+    let client = ClientHandle::connect(&config, &security)
+        .await
+        .expect("connect client");
+    let ns = *server
+        .shared()
+        .namespaces
+        .read()
+        .unwrap()
+        .get("urn:opcua-lab:history")
+        .expect("namespace registered");
+    let temp = NodeRef::string(ns, "temp");
+    let base = UNIX_EPOCH + Duration::from_secs(1_700_500_000);
+    let at = |secs: u64| base + Duration::from_secs(secs);
+    update_history_data(
+        &client,
+        temp.clone(),
+        PerformUpdateType::Insert,
+        vec![
+            history_dv(at(0), Variant::Double(1.0)),
+            history_dv(at(1), Variant::Double(2.0)),
+            history_dv(at(2), Variant::Double(3.0)),
+            history_dv(at(3), Variant::Double(4.0)),
+        ],
+    )
+    .await
+    .expect("insert history");
+
+    let options = |aggregate, interval_ms| HistoryProcessedOptions {
+        start_time: at(0),
+        end_time: at(120),
+        processing_interval_ms: interval_ms,
+        aggregate,
+        timestamps_to_return: TimestampsToReturn::Both,
+    };
+    let average = read_history_processed(
+        &client,
+        temp.clone(),
+        &options(HistoryAggregate::Average, 120_000.0),
+    )
+    .await
+    .expect("average");
+    assert_eq!(average.values.len(), 1);
+    match average.values[0].value.as_ref() {
+        Some(Variant::Double(value)) => assert!((value - 2.5).abs() < 1e-9),
+        other => panic!("预期 Double，实际 {other:?}"),
+    }
+    let minimum = read_history_processed(
+        &client,
+        temp.clone(),
+        &options(HistoryAggregate::Minimum, 120_000.0),
+    )
+    .await
+    .expect("minimum");
+    match minimum.values[0].value.as_ref() {
+        Some(Variant::Double(value)) => assert_eq!(*value, 1.0),
+        other => panic!("预期 Double，实际 {other:?}"),
+    }
+    let maximum = read_history_processed(
+        &client,
+        temp.clone(),
+        &options(HistoryAggregate::Maximum, 120_000.0),
+    )
+    .await
+    .expect("maximum");
+    match maximum.values[0].value.as_ref() {
+        Some(Variant::Double(value)) => assert_eq!(*value, 4.0),
+        other => panic!("预期 Double，实际 {other:?}"),
+    }
+    let count = read_history_processed(
+        &client,
+        temp.clone(),
+        &options(HistoryAggregate::Count, 120_000.0),
+    )
+    .await
+    .expect("count");
+    match count.values[0].value.as_ref() {
+        Some(Variant::UInt32(value)) => assert_eq!(*value, 4),
+        other => panic!("预期 UInt32，实际 {other:?}"),
+    }
+
+    // 单样本 + 1ms 桶 + TimeAverage：1005 个结果，客户端自动跟随 continuation point。
+    let single_port = free_port();
+    let single_config = test_config(single_port);
+    let single_store = PointStore::new(64);
+    sync_points_to_store(&single_store, &points).unwrap();
+    let single_cancel = CancellationToken::new();
+    let single_server = start_server_instance(
+        &single_config,
+        &points,
+        single_store,
+        single_cancel.child_token(),
+    )
+    .await
+    .expect("start single server");
+    let single_security = SecuritySettings::from_config(&single_config).unwrap();
+    let single_client = ClientHandle::connect(&single_config, &single_security)
+        .await
+        .expect("connect single client");
+    let single_ns = *single_server
+        .shared()
+        .namespaces
+        .read()
+        .unwrap()
+        .get("urn:opcua-lab:history")
+        .expect("namespace registered");
+    let single_temp = NodeRef::string(single_ns, "temp");
+    update_history_data(
+        &single_client,
+        single_temp.clone(),
+        PerformUpdateType::Insert,
+        vec![history_dv(base, Variant::Double(7.0))],
+    )
+    .await
+    .expect("insert single");
+    let time_average = read_history_processed(
+        &single_client,
+        single_temp,
+        &HistoryProcessedOptions {
+            start_time: base,
+            end_time: base + Duration::from_millis(1005),
+            processing_interval_ms: 1.0,
+            aggregate: HistoryAggregate::TimeAverage,
+            timestamps_to_return: TimestampsToReturn::Both,
+        },
+    )
+    .await
+    .expect("time average");
+    assert_eq!(time_average.values.len(), 1005);
+    match time_average.values[0].value.as_ref() {
+        Some(Variant::Double(value)) => assert!((value - 7.0).abs() < 1e-9),
+        other => panic!("预期 Double，实际 {other:?}"),
+    }
+    single_client.disconnect().await.expect("disconnect");
+    single_server.shutdown().await.expect("shutdown");
 
     client.disconnect().await.expect("disconnect");
     server.shutdown().await.expect("server shutdown");

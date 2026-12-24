@@ -32,8 +32,9 @@ use opcua::{
     },
     types::{
         AttributeId, DataValue, DateTime, HistoryData, HistoryModifiedData, HistoryUpdateType,
-        ModificationInfo, NodeId, PerformUpdateType, ReadAtTimeDetails, ReadRawModifiedDetails,
-        StatusCode, TimestampsToReturn, UAString, Variant,
+        ModificationInfo, NodeId, ObjectId, PerformUpdateType, ReadAtTimeDetails,
+        ReadProcessedDetails, ReadRawModifiedDetails, StatusCode, TimestampsToReturn, UAString,
+        Variant,
     },
 };
 
@@ -42,7 +43,9 @@ use crate::mapping::{
     status_to_quality, system_time_to_datetime, validate_variant_for_data_type,
     variant_to_point_value,
 };
-use crate::server::history::{HistorySample, HistoryStore, HistoryUpdateMode};
+use crate::server::history::{
+    AggregateKind, AggregateValue, HistorySample, HistoryStore, HistoryUpdateMode, ProcessedSample,
+};
 
 /// 诊断节点类别。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -554,6 +557,108 @@ impl InMemoryNodeManagerImpl for LabNodeManagerImpl {
         Ok(())
     }
 
+    async fn history_read_processed(
+        &self,
+        _context: &RequestContext,
+        details: &ReadProcessedDetails,
+        nodes: &mut [&mut &mut HistoryNode],
+        timestamps_to_return: TimestampsToReturn,
+    ) -> Result<(), StatusCode> {
+        let Some(history) = self.shared.history.as_ref() else {
+            for node in nodes.iter_mut() {
+                node.set_status(StatusCode::BadHistoryOperationUnsupported);
+            }
+            return Ok(());
+        };
+        let (Some(start), Some(end)) = (
+            datetime_to_system_time(&details.start_time),
+            datetime_to_system_time(&details.end_time),
+        ) else {
+            for node in nodes.iter_mut() {
+                node.set_status(StatusCode::BadInvalidArgument);
+            }
+            return Ok(());
+        };
+        if start > end
+            || !details.processing_interval.is_finite()
+            || details.processing_interval <= 0.0
+        {
+            for node in nodes.iter_mut() {
+                node.set_status(StatusCode::BadInvalidArgument);
+            }
+            return Ok(());
+        }
+        let interval = std::time::Duration::from_secs_f64(details.processing_interval / 1000.0);
+        let aggregate_types = details.aggregate_type.clone().unwrap_or_default();
+        let Some(aggregate_id) = aggregate_types.first() else {
+            for node in nodes.iter_mut() {
+                node.set_status(StatusCode::BadNothingToDo);
+            }
+            return Ok(());
+        };
+        if aggregate_types.len() > 1 {
+            for node in nodes.iter_mut() {
+                node.set_status(StatusCode::BadAggregateListMismatch);
+            }
+            return Ok(());
+        }
+        let Some(kind) = aggregate_kind(aggregate_id) else {
+            for node in nodes.iter_mut() {
+                node.set_status(StatusCode::BadAggregateNotSupported);
+            }
+            return Ok(());
+        };
+
+        for node in nodes.iter_mut() {
+            let point_id = self
+                .shared
+                .bindings
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(node.node_id())
+                .map(|binding| binding.point_id.clone());
+            let Some(point_id) = point_id else {
+                node.set_status(StatusCode::BadNodeIdUnknown);
+                continue;
+            };
+            if !history.point_enabled(&point_id) {
+                node.set_status(StatusCode::BadHistoryOperationUnsupported);
+                continue;
+            }
+            let offset = match node.continuation_point() {
+                None => 0,
+                Some(point) => match point.get::<usize>() {
+                    Some(offset) => *offset,
+                    None => {
+                        node.set_status(StatusCode::BadContinuationPointInvalid);
+                        continue;
+                    }
+                },
+            };
+            let page =
+                match history.read_processed_page(&point_id, start, end, interval, kind, offset) {
+                    Ok(page) => page,
+                    Err(status) => {
+                        node.set_status(status);
+                        continue;
+                    }
+                };
+            let values = page
+                .samples
+                .iter()
+                .map(|sample| processed_data_value(sample, timestamps_to_return))
+                .collect();
+            node.set_result(HistoryData {
+                data_values: Some(values),
+            });
+            node.set_status(StatusCode::Good);
+            if let Some(next) = page.next_offset {
+                node.set_next_continuation_point(Some(ContinuationPoint::new(Box::new(next))));
+            }
+        }
+        Ok(())
+    }
+
     async fn history_read_at_time(
         &self,
         _context: &RequestContext,
@@ -884,6 +989,44 @@ fn history_sample_from_value(
         quality: status_to_quality(value.status),
         modification: None,
     })
+}
+
+fn aggregate_kind(node_id: &NodeId) -> Option<AggregateKind> {
+    if node_id == &NodeId::from(ObjectId::AggregateFunction_Average) {
+        Some(AggregateKind::Average)
+    } else if node_id == &NodeId::from(ObjectId::AggregateFunction_TimeAverage) {
+        Some(AggregateKind::TimeAverage)
+    } else if node_id == &NodeId::from(ObjectId::AggregateFunction_Minimum) {
+        Some(AggregateKind::Minimum)
+    } else if node_id == &NodeId::from(ObjectId::AggregateFunction_Maximum) {
+        Some(AggregateKind::Maximum)
+    } else if node_id == &NodeId::from(ObjectId::AggregateFunction_Count) {
+        Some(AggregateKind::Count)
+    } else {
+        None
+    }
+}
+
+fn processed_data_value(sample: &ProcessedSample, timestamps: TimestampsToReturn) -> DataValue {
+    let timestamp = system_time_to_datetime(sample.timestamp);
+    let (source_timestamp, server_timestamp) = match timestamps {
+        TimestampsToReturn::Source => (Some(timestamp), None),
+        TimestampsToReturn::Server => (None, Some(timestamp)),
+        TimestampsToReturn::Both => (Some(timestamp), Some(timestamp)),
+        TimestampsToReturn::Neither | TimestampsToReturn::Invalid => (None, None),
+    };
+    let value = match sample.value {
+        AggregateValue::Double(value) => Variant::Double(value),
+        AggregateValue::UInt32(value) => Variant::UInt32(value),
+    };
+    DataValue {
+        value: Some(value),
+        status: Some(StatusCode::Good),
+        source_timestamp,
+        source_picoseconds: None,
+        server_timestamp,
+        server_picoseconds: None,
+    }
 }
 
 fn at_time_bad_no_data(

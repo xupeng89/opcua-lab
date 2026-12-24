@@ -1,17 +1,17 @@
-//! 客户端历史数据读取与更新（HistoryRead Raw/AtTime、HistoryUpdate updateData/deleteRawModified）。
+//! 客户端历史数据读取与更新（HistoryRead Raw/Modified/AtTime/Processed、HistoryUpdate）。
 //!
 //! 返回页结构保留 `continuation_point`，调用方可用 [`continue_history_raw`] 连续拉取；
-//! 服务端本次仅实现内存原始历史，Modified/Processed 读取、事件历史与持久化未迁移。
+//! 服务端本次仅实现内存原始历史，事件历史与持久化未迁移。
 
 use std::time::SystemTime;
 
 use opcua::{
     client::{HistoryReadAction, HistoryUpdateAction},
     types::{
-        ByteString, DataValue, DateTime, DeleteRawModifiedDetails, HistoryData,
-        HistoryModifiedData, HistoryReadValueId, HistoryUpdateType, PerformUpdateType,
-        ReadAtTimeDetails, ReadRawModifiedDetails, StatusCode, TimestampsToReturn,
-        UpdateDataDetails, Variant,
+        AggregateConfiguration, ByteString, DataValue, DateTime, DeleteRawModifiedDetails,
+        HistoryData, HistoryModifiedData, HistoryReadValueId, HistoryUpdateType, NodeId, ObjectId,
+        PerformUpdateType, ReadAtTimeDetails, ReadProcessedDetails, ReadRawModifiedDetails,
+        StatusCode, TimestampsToReturn, UpdateDataDetails, Variant,
     },
 };
 use thiserror::Error;
@@ -195,6 +195,116 @@ pub fn history_source_time(value: &HistoryValue) -> Option<SystemTime> {
         .source_timestamp
         .as_ref()
         .and_then(datetime_to_system_time)
+}
+
+/// 支持的 `readProcessed` 聚合函数。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryAggregate {
+    Average,
+    TimeAverage,
+    Minimum,
+    Maximum,
+    Count,
+}
+
+impl HistoryAggregate {
+    /// 对应的 OPC UA `AggregateFunction` 节点 ID。
+    #[must_use]
+    pub fn node_id(self) -> NodeId {
+        match self {
+            Self::Average => NodeId::from(ObjectId::AggregateFunction_Average),
+            Self::TimeAverage => NodeId::from(ObjectId::AggregateFunction_TimeAverage),
+            Self::Minimum => NodeId::from(ObjectId::AggregateFunction_Minimum),
+            Self::Maximum => NodeId::from(ObjectId::AggregateFunction_Maximum),
+            Self::Count => NodeId::from(ObjectId::AggregateFunction_Count),
+        }
+    }
+}
+
+/// `readProcessed` 聚合读取参数。
+#[derive(Debug, Clone)]
+pub struct HistoryProcessedOptions {
+    pub start_time: SystemTime,
+    pub end_time: SystemTime,
+    /// 分桶间隔（毫秒），必须大于 0。
+    pub processing_interval_ms: f64,
+    pub aggregate: HistoryAggregate,
+    pub timestamps_to_return: TimestampsToReturn,
+}
+
+/// 聚合读取历史值（`HistoryRead` processed），自动跟随 continuation point 直到读完。
+pub async fn read_history_processed(
+    client: &ClientHandle,
+    node_id: impl Into<NodeRef>,
+    options: &HistoryProcessedOptions,
+) -> Result<HistoryReadPage, HistoryReadError> {
+    let node_id = node_id.into().to_ua_node_id();
+    let details = ReadProcessedDetails {
+        start_time: system_time_to_datetime(options.start_time),
+        end_time: system_time_to_datetime(options.end_time),
+        processing_interval: options.processing_interval_ms,
+        aggregate_type: Some(vec![options.aggregate.node_id()]),
+        aggregate_configuration: AggregateConfiguration {
+            use_server_capabilities_defaults: true,
+            ..AggregateConfiguration::default()
+        },
+    };
+    let mut all_values = Vec::new();
+    let mut continuation_point = ByteString::null();
+    for _ in 0..1024 {
+        let value_id = HistoryReadValueId {
+            node_id: node_id.clone(),
+            continuation_point: continuation_point.clone(),
+            ..HistoryReadValueId::default()
+        };
+        let results = client
+            .session()
+            .history_read(
+                HistoryReadAction::ReadProcessedDetails(details.clone()),
+                options.timestamps_to_return,
+                false,
+                &[value_id],
+            )
+            .await
+            .map_err(|error| HistoryReadError::Protocol {
+                message: format!("{error}"),
+            })?;
+        let Some(result) = results.into_iter().next() else {
+            return Err(HistoryReadError::Protocol {
+                message: "HistoryRead 响应中没有结果".to_owned(),
+            });
+        };
+        if result.status_code.is_bad() {
+            return Err(HistoryReadError::Rejected {
+                status_code: result.status_code.bits(),
+                status_name: format!("{:?}", result.status_code),
+            });
+        }
+        if !result.history_data.is_null() {
+            let Some(data) = result.history_data.inner_as::<HistoryData>() else {
+                return Err(HistoryReadError::Protocol {
+                    message: "HistoryRead 响应不是 HistoryData".to_owned(),
+                });
+            };
+            all_values.extend(
+                data.data_values
+                    .clone()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(history_value),
+            );
+        }
+        if result.continuation_point.is_null_or_empty() {
+            return Ok(HistoryReadPage {
+                values: all_values,
+                continuation_point: None,
+            });
+        }
+        continuation_point = result.continuation_point;
+    }
+    Err(HistoryReadError::Protocol {
+        message: "HistoryRead processed 分页次数超过上限".to_owned(),
+    })
 }
 
 /// 修改历史中的修改元信息。

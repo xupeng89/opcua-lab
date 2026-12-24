@@ -81,6 +81,37 @@ pub struct AtTimeEntry {
     pub sample: Option<HistorySample>,
 }
 
+/// `readProcessed` 支持的聚合函数。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AggregateKind {
+    Average,
+    TimeAverage,
+    Minimum,
+    Maximum,
+    Count,
+}
+
+/// 聚合结果值（Average/Minimum/Maximum/TimeAverage 为 Double，Count 为 UInt32）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AggregateValue {
+    Double(f64),
+    UInt32(u32),
+}
+
+/// 一个聚合桶的结果。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ProcessedSample {
+    pub timestamp: SystemTime,
+    pub value: AggregateValue,
+}
+
+/// 一页 `readProcessed` 结果。
+#[derive(Debug, Clone, Default)]
+pub struct ProcessedPage {
+    pub samples: Vec<ProcessedSample>,
+    pub next_offset: Option<usize>,
+}
+
 /// 一页 `readAtTime` 结果。
 #[derive(Debug, Clone, Default)]
 pub struct AtTimePage {
@@ -331,6 +362,72 @@ impl HistoryStore {
         }
     }
 
+    /// 按处理间隔 `[start, end]` 分桶聚合（`HistoryRead` processed）。
+    ///
+    /// 仅统计质量 Good 的数值样本；空桶跳过；每页最多 [`MAX_VALUES_PER_READ`] 个桶结果。
+    pub fn read_processed_page(
+        &self,
+        point_id: &str,
+        start: SystemTime,
+        end: SystemTime,
+        interval: Duration,
+        kind: AggregateKind,
+        offset: usize,
+    ) -> Result<ProcessedPage, StatusCode> {
+        if start > end || interval.is_zero() {
+            return Err(StatusCode::BadInvalidArgument);
+        }
+        let span = end
+            .duration_since(start)
+            .map_err(|_| StatusCode::BadInvalidArgument)?;
+        let interval_secs = interval.as_secs_f64();
+        if interval_secs <= 0.0 || !interval_secs.is_finite() {
+            return Err(StatusCode::BadInvalidArgument);
+        }
+        let estimated_buckets = (span.as_secs_f64() / interval_secs).ceil() as u64 + 1;
+        if estimated_buckets > 1_000_000 {
+            return Err(StatusCode::BadInvalidArgument);
+        }
+        let cutoff = self.cutoff(SystemTime::now());
+        let mut points = self.points.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(samples) = points.get_mut(point_id) else {
+            return Ok(ProcessedPage::default());
+        };
+        prune_expired(samples, cutoff);
+
+        let mut buckets: Vec<ProcessedSample> = Vec::new();
+        let mut cursor = start;
+        loop {
+            let bucket_end = if start == end {
+                end
+            } else {
+                cursor.checked_add(interval).unwrap_or(end).min(end)
+            };
+            let last = start == end || bucket_end >= end;
+            if let Some(value) = aggregate_bucket(samples, cursor, bucket_end, last, kind) {
+                buckets.push(ProcessedSample {
+                    timestamp: cursor,
+                    value,
+                });
+            }
+            if last {
+                break;
+            }
+            cursor = bucket_end;
+        }
+        let total = buckets.len();
+        let page: Vec<ProcessedSample> = buckets
+            .into_iter()
+            .skip(offset)
+            .take(MAX_VALUES_PER_READ)
+            .collect();
+        let consumed = offset.saturating_add(page.len());
+        Ok(ProcessedPage {
+            samples: page,
+            next_offset: (consumed < total).then_some(consumed),
+        })
+    }
+
     /// 读取一页修改历史：只返回仍带修改元信息的样本，按源时间过滤、可选边界与偏移分页。
     #[must_use]
     pub fn read_modified_page(
@@ -547,6 +644,114 @@ fn within_deadband(current: &PointValue, previous: &PointValue, deadband: f64) -
         (Some(current), Some(previous)) => (current - previous).abs() < deadband,
         _ => false,
     }
+}
+
+fn numeric_sample_value(sample: &HistorySample) -> Option<f64> {
+    if sample.quality != PointQuality::Good {
+        return None;
+    }
+    numeric_value(&sample.value)
+}
+
+fn aggregate_bucket(
+    samples: &[HistorySample],
+    bucket_start: SystemTime,
+    bucket_end: SystemTime,
+    inclusive_end: bool,
+    kind: AggregateKind,
+) -> Option<AggregateValue> {
+    let in_bucket = |sample: &HistorySample| {
+        sample.timestamp >= bucket_start
+            && if inclusive_end {
+                sample.timestamp <= bucket_end
+            } else {
+                sample.timestamp < bucket_end
+            }
+    };
+    match kind {
+        AggregateKind::TimeAverage => {
+            time_average_bucket(samples, bucket_start, bucket_end, inclusive_end)
+                .map(AggregateValue::Double)
+        }
+        kind => {
+            let values: Vec<f64> = samples
+                .iter()
+                .filter(|sample| in_bucket(sample))
+                .filter_map(numeric_sample_value)
+                .collect();
+            if values.is_empty() {
+                return None;
+            }
+            match kind {
+                AggregateKind::Average => Some(AggregateValue::Double(
+                    values.iter().sum::<f64>() / values.len() as f64,
+                )),
+                AggregateKind::Minimum => values
+                    .into_iter()
+                    .reduce(f64::min)
+                    .map(AggregateValue::Double),
+                AggregateKind::Maximum => values
+                    .into_iter()
+                    .reduce(f64::max)
+                    .map(AggregateValue::Double),
+                AggregateKind::Count => {
+                    let count = u32::try_from(values.len()).unwrap_or(u32::MAX);
+                    Some(AggregateValue::UInt32(count))
+                }
+                AggregateKind::TimeAverage => unreachable!(),
+            }
+        }
+    }
+}
+
+fn time_average_bucket(
+    samples: &[HistorySample],
+    bucket_start: SystemTime,
+    bucket_end: SystemTime,
+    inclusive_end: bool,
+) -> Option<f64> {
+    let end_bound = if inclusive_end {
+        bucket_end
+    } else {
+        bucket_end
+            .checked_sub(Duration::from_nanos(1))
+            .unwrap_or(bucket_end)
+    };
+    let mut points: Vec<(SystemTime, f64)> = Vec::new();
+    // 桶起点之前最近的 Good 数值样本作为保持值。
+    if let Some(previous) = samples
+        .iter()
+        .rev()
+        .find(|sample| sample.timestamp <= bucket_start)
+        .and_then(numeric_sample_value)
+    {
+        points.push((bucket_start, previous));
+    }
+    // 桶内（起点之后）的 Good 数值样本。
+    for sample in samples {
+        if sample.timestamp > bucket_start
+            && sample.timestamp <= end_bound
+            && let Some(value) = numeric_sample_value(sample)
+        {
+            points.push((sample.timestamp, value));
+        }
+    }
+    let (first_time, _) = *points.first()?;
+    let mut weighted = 0.0;
+    let mut total_seconds = 0.0;
+    for (index, (time, value)) in points.iter().enumerate() {
+        let next_time = points.get(index + 1).map_or(bucket_end, |(next, _)| *next);
+        let duration = next_time.duration_since(*time).ok()?.as_secs_f64();
+        if duration > 0.0 {
+            weighted += value * duration;
+            total_seconds += duration;
+        }
+    }
+    if total_seconds <= 0.0 {
+        return points.last().map(|(_, value)| *value);
+    }
+    let _ = first_time;
+    Some(weighted / total_seconds)
 }
 
 fn at_time_sample(
@@ -1031,6 +1236,92 @@ access = "read_only"
         );
         let raw = store.read_raw_page("temp", None, None, 0, 0, false);
         assert_eq!(raw.samples.len(), 3);
+    }
+
+    #[test]
+    fn read_processed_aggregates_and_time_average_holds_value() {
+        let config = points_config(
+            "[history]\nenabled = true\ncapacity = 16\n",
+            r#"
+[[points]]
+id = "temp"
+parent = "Plant"
+browse_name = "Temp"
+display_name = "Temp"
+data_type = "double"
+initial_value = 0.0
+access = "read_only"
+"#,
+        );
+        let store = HistoryStore::from_config(&config).unwrap().unwrap();
+        let start = UNIX_EPOCH + Duration::from_secs(7_000);
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        store.update_data(
+            "temp",
+            HistoryUpdateMode::Insert,
+            &[
+                sample(at(0), 1.0),
+                sample(at(1), 2.0),
+                sample(at(2), 3.0),
+                sample(at(3), 4.0),
+            ],
+            None,
+        );
+        let interval = Duration::from_secs(120);
+        let average = store
+            .read_processed_page("temp", at(0), at(120), interval, AggregateKind::Average, 0)
+            .unwrap();
+        assert_eq!(average.samples.len(), 1);
+        assert_eq!(average.samples[0].value, AggregateValue::Double(2.5));
+        let minimum = store
+            .read_processed_page("temp", at(0), at(120), interval, AggregateKind::Minimum, 0)
+            .unwrap();
+        assert_eq!(minimum.samples[0].value, AggregateValue::Double(1.0));
+        let maximum = store
+            .read_processed_page("temp", at(0), at(120), interval, AggregateKind::Maximum, 0)
+            .unwrap();
+        assert_eq!(maximum.samples[0].value, AggregateValue::Double(4.0));
+        let count = store
+            .read_processed_page("temp", at(0), at(120), interval, AggregateKind::Count, 0)
+            .unwrap();
+        assert_eq!(count.samples[0].value, AggregateValue::UInt32(4));
+
+        // 单样本 + 1ms 桶的 TimeAverage 保持最后值；1005 个桶触发分页。
+        let single = HistoryStore::from_config(&config).unwrap().unwrap();
+        single.update_data(
+            "temp",
+            HistoryUpdateMode::Insert,
+            &[sample(at(0), 7.0)],
+            None,
+        );
+        let page = single
+            .read_processed_page(
+                "temp",
+                at(0),
+                at(0) + Duration::from_millis(1005),
+                Duration::from_millis(1),
+                AggregateKind::TimeAverage,
+                0,
+            )
+            .unwrap();
+        assert_eq!(page.samples.len(), MAX_VALUES_PER_READ);
+        assert!(page.next_offset.is_some());
+        let second = single
+            .read_processed_page(
+                "temp",
+                at(0),
+                at(0) + Duration::from_millis(1005),
+                Duration::from_millis(1),
+                AggregateKind::TimeAverage,
+                page.next_offset.unwrap(),
+            )
+            .unwrap();
+        assert_eq!(second.samples.len(), 5);
+        assert!(second.next_offset.is_none());
+        match second.samples[0].value {
+            AggregateValue::Double(value) => assert!((value - 7.0).abs() < 1e-9),
+            other => panic!("预期 Double，实际 {other:?}"),
+        }
     }
 
     #[test]
