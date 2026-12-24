@@ -89,11 +89,14 @@ pub struct AtTimeEntry {
 /// `readProcessed` 支持的聚合函数。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AggregateKind {
+    Interpolative,
     Average,
     TimeAverage,
     Total,
     Minimum,
     Maximum,
+    MinimumActualTime,
+    MaximumActualTime,
     Range,
     Delta,
     Count,
@@ -101,13 +104,16 @@ pub enum AggregateKind {
     DurationBad,
     PercentGood,
     PercentBad,
+    WorstQuality,
 }
 
-/// 聚合结果值（Count 为 UInt32，其余聚合为 Double；Duration/Percent 按 OPC UA 约定为 Double）。
+/// 聚合结果值（`Count` 为 UInt32，`WorstQuality` 为 StatusCode，其余聚合为 Double；
+/// Duration/Percent 按 OPC UA 约定为 Double）。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum AggregateValue {
     Double(f64),
     UInt32(u32),
+    StatusCode(opcua::types::StatusCode),
 }
 
 /// `readProcessed` 的聚合配置；`use_server_capabilities_defaults = true` 时使用默认值。
@@ -551,11 +557,11 @@ impl HistoryStore {
                 cursor.checked_add(interval).unwrap_or(end).min(end)
             };
             let last = start == end || bucket_end >= end;
-            if let Some((value, quality)) =
+            if let Some((value, quality, result_time)) =
                 aggregate_bucket(samples, cursor, bucket_end, last, kind, config)
             {
                 buckets.push(ProcessedSample {
-                    timestamp: cursor,
+                    timestamp: result_time.unwrap_or(cursor),
                     value,
                     quality,
                 });
@@ -848,7 +854,16 @@ fn aggregate_bucket(
     inclusive_end: bool,
     kind: AggregateKind,
     config: AggregateConfig,
-) -> Option<(AggregateValue, PointQuality)> {
+) -> Option<(AggregateValue, PointQuality, Option<SystemTime>)> {
+    if kind == AggregateKind::Interpolative {
+        let (sample, _) = at_time_sample(samples, bucket_start, false)?;
+        let value = numeric_value(&sample.value)?;
+        return Some((
+            AggregateValue::Double(value),
+            sample.quality,
+            Some(bucket_start),
+        ));
+    }
     let bucket_samples: Vec<&HistorySample> = samples
         .iter()
         .filter(|sample| in_bucket(sample, bucket_start, bucket_end, inclusive_end))
@@ -874,7 +889,26 @@ fn aggregate_bucket(
         } else {
             average
         };
-        return Some((AggregateValue::Double(value), quality));
+        return Some((AggregateValue::Double(value), quality, None));
+    }
+    if kind == AggregateKind::WorstQuality {
+        let mut worst = PointQuality::Good;
+        for sample in &bucket_samples {
+            worst = match (worst, sample.quality) {
+                (PointQuality::Bad, _) | (_, PointQuality::Bad) => PointQuality::Bad,
+                (PointQuality::Uncertain, _) | (_, PointQuality::Uncertain) => {
+                    PointQuality::Uncertain
+                }
+                (PointQuality::Good, PointQuality::Good) => PointQuality::Good,
+            };
+        }
+        let status = match worst {
+            PointQuality::Good => StatusCode::Good,
+            PointQuality::Uncertain => StatusCode::Uncertain,
+            PointQuality::Bad => StatusCode::Bad,
+        };
+        // WorstQuality 的 DataValue 状态恒为 Good Calculated，最差质量放在值中。
+        return Some((AggregateValue::StatusCode(status), PointQuality::Good, None));
     }
     if matches!(
         kind,
@@ -893,7 +927,7 @@ fn aggregate_bucket(
             _ => unreachable!(),
         };
         // DurationGood/DurationBad/PercentGood/PercentBad 的聚合状态始终为 Good Calculated。
-        return Some((AggregateValue::Double(value), PointQuality::Good));
+        return Some((AggregateValue::Double(value), PointQuality::Good, None));
     }
     let mut total_ns = 0i128;
     let mut usable_ns = 0i128;
@@ -913,15 +947,17 @@ fn aggregate_bucket(
         }
     }
 
-    let values: Vec<f64> = bucket_samples
+    let numeric_samples: Vec<(f64, SystemTime)> = bucket_samples
         .iter()
         .filter(|sample| config.usable(sample.quality))
-        .filter_map(|sample| numeric_value(&sample.value))
+        .filter_map(|sample| numeric_value(&sample.value).map(|value| (value, sample.timestamp)))
         .collect();
+    let values: Vec<f64> = numeric_samples.iter().map(|(value, _)| *value).collect();
     if values.is_empty() {
         return None;
     }
     let quality = config.quality(usable_ns, bad_ns, total_ns);
+    let mut result_time = None;
     let value = match kind {
         AggregateKind::Average => {
             AggregateValue::Double(values.iter().sum::<f64>() / values.len() as f64)
@@ -931,6 +967,26 @@ fn aggregate_bucket(
         }
         AggregateKind::Maximum => {
             AggregateValue::Double(values.iter().copied().reduce(f64::max).unwrap_or(f64::NAN))
+        }
+        AggregateKind::MinimumActualTime => {
+            let mut best = numeric_samples[0];
+            for &candidate in &numeric_samples[1..] {
+                if candidate.0 < best.0 {
+                    best = candidate;
+                }
+            }
+            result_time = Some(best.1);
+            AggregateValue::Double(best.0)
+        }
+        AggregateKind::MaximumActualTime => {
+            let mut best = numeric_samples[0];
+            for &candidate in &numeric_samples[1..] {
+                if candidate.0 > best.0 {
+                    best = candidate;
+                }
+            }
+            result_time = Some(best.1);
+            AggregateValue::Double(best.0)
         }
         AggregateKind::Range => {
             let min = values.iter().copied().reduce(f64::min).unwrap_or(f64::NAN);
@@ -943,14 +999,16 @@ fn aggregate_bucket(
         AggregateKind::Count => {
             AggregateValue::UInt32(u32::try_from(values.len()).unwrap_or(u32::MAX))
         }
-        AggregateKind::TimeAverage
+        AggregateKind::Interpolative
+        | AggregateKind::TimeAverage
         | AggregateKind::Total
         | AggregateKind::DurationGood
         | AggregateKind::DurationBad
         | AggregateKind::PercentGood
-        | AggregateKind::PercentBad => unreachable!(),
+        | AggregateKind::PercentBad
+        | AggregateKind::WorstQuality => unreachable!(),
     };
-    Some((value, quality))
+    Some((value, quality, result_time))
 }
 
 /// 计算桶内可用（Good/按配置视为可用的 Uncertain）与不可用质量区间持续时间。
@@ -2219,5 +2277,111 @@ access = "read_only"
         assert_eq!(range.samples[0].value, AggregateValue::Double(2.0));
         let delta = read_mixed(AggregateKind::Delta);
         assert_eq!(delta.samples[0].value, AggregateValue::Double(2.0));
+    }
+    #[test]
+    fn read_processed_supports_interpolative_actual_time_and_worst_quality() {
+        let config = points_config(
+            "[history]\nenabled = true\ncapacity = 16\n",
+            r#"
+[[points]]
+id = "temp"
+parent = "Plant"
+browse_name = "Temp"
+display_name = "Temp"
+data_type = "double"
+initial_value = 0.0
+access = "read_only"
+"#,
+        );
+        let store = HistoryStore::from_config(&config).unwrap().unwrap();
+        let start = UNIX_EPOCH + Duration::from_secs(9_000);
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        store.update_data(
+            "temp",
+            HistoryUpdateMode::Insert,
+            &[
+                sample(at(0), 5.0),
+                sample(at(10), 1.0),
+                sample(at(20), 4.0),
+                sample(at(30), 7.0),
+                sample(at(40), 3.0),
+            ],
+            None,
+        );
+        let read = |begin: u64, end: u64, kind| {
+            store
+                .read_processed_page(
+                    "temp",
+                    at(begin),
+                    at(end),
+                    Duration::from_secs(end - begin),
+                    kind,
+                    AggregateConfig::default(),
+                    0,
+                )
+                .unwrap()
+        };
+        let minimum = read(0, 40, AggregateKind::MinimumActualTime);
+        assert_eq!(minimum.samples[0].value, AggregateValue::Double(1.0));
+        assert_eq!(minimum.samples[0].timestamp, at(10));
+        let maximum = read(0, 40, AggregateKind::MaximumActualTime);
+        assert_eq!(maximum.samples[0].value, AggregateValue::Double(7.0));
+        assert_eq!(maximum.samples[0].timestamp, at(30));
+        let interpolated = read(5, 35, AggregateKind::Interpolative);
+        match interpolated.samples[0].value {
+            AggregateValue::Double(value) => assert!((value - 3.0).abs() < 1e-9),
+            other => panic!("预期 Double，实际 {other:?}"),
+        }
+        assert_eq!(interpolated.samples[0].timestamp, at(5));
+
+        let mixed = HistoryStore::from_config(&config).unwrap().unwrap();
+        mixed.update_data(
+            "temp",
+            HistoryUpdateMode::Insert,
+            &[
+                sample_with_quality(at(0), 1.0, PointQuality::Good),
+                sample_with_quality(at(10), 2.0, PointQuality::Uncertain),
+                sample_with_quality(at(20), 3.0, PointQuality::Bad),
+            ],
+            None,
+        );
+        let worst = mixed
+            .read_processed_page(
+                "temp",
+                at(0),
+                at(40),
+                Duration::from_secs(40),
+                AggregateKind::WorstQuality,
+                AggregateConfig::default(),
+                0,
+            )
+            .unwrap();
+        assert_eq!(
+            worst.samples[0].value,
+            AggregateValue::StatusCode(StatusCode::Bad)
+        );
+        assert_eq!(worst.samples[0].quality, PointQuality::Good);
+        let uncertain_only = HistoryStore::from_config(&config).unwrap().unwrap();
+        uncertain_only.update_data(
+            "temp",
+            HistoryUpdateMode::Insert,
+            &[sample_with_quality(at(0), 1.0, PointQuality::Uncertain)],
+            None,
+        );
+        let worst_uncertain = uncertain_only
+            .read_processed_page(
+                "temp",
+                at(0),
+                at(40),
+                Duration::from_secs(40),
+                AggregateKind::WorstQuality,
+                AggregateConfig::default(),
+                0,
+            )
+            .unwrap();
+        assert_eq!(
+            worst_uncertain.samples[0].value,
+            AggregateValue::StatusCode(StatusCode::Uncertain)
+        );
     }
 }

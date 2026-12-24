@@ -202,11 +202,14 @@ pub fn history_source_time(value: &HistoryValue) -> Option<SystemTime> {
 /// 支持的 `readProcessed` 聚合函数。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HistoryAggregate {
+    Interpolative,
     Average,
     TimeAverage,
     Total,
     Minimum,
     Maximum,
+    MinimumActualTime,
+    MaximumActualTime,
     Range,
     Delta,
     Count,
@@ -214,6 +217,7 @@ pub enum HistoryAggregate {
     DurationBad,
     PercentGood,
     PercentBad,
+    WorstQuality,
 }
 
 impl HistoryAggregate {
@@ -221,11 +225,14 @@ impl HistoryAggregate {
     #[must_use]
     pub fn node_id(self) -> NodeId {
         match self {
+            Self::Interpolative => NodeId::from(ObjectId::AggregateFunction_Interpolative),
             Self::Average => NodeId::from(ObjectId::AggregateFunction_Average),
             Self::TimeAverage => NodeId::from(ObjectId::AggregateFunction_TimeAverage),
             Self::Total => NodeId::from(ObjectId::AggregateFunction_Total),
             Self::Minimum => NodeId::from(ObjectId::AggregateFunction_Minimum),
             Self::Maximum => NodeId::from(ObjectId::AggregateFunction_Maximum),
+            Self::MinimumActualTime => NodeId::from(ObjectId::AggregateFunction_MinimumActualTime),
+            Self::MaximumActualTime => NodeId::from(ObjectId::AggregateFunction_MaximumActualTime),
             Self::Range => NodeId::from(ObjectId::AggregateFunction_Range),
             Self::Delta => NodeId::from(ObjectId::AggregateFunction_Delta),
             Self::Count => NodeId::from(ObjectId::AggregateFunction_Count),
@@ -233,6 +240,7 @@ impl HistoryAggregate {
             Self::DurationBad => NodeId::from(ObjectId::AggregateFunction_DurationBad),
             Self::PercentGood => NodeId::from(ObjectId::AggregateFunction_PercentGood),
             Self::PercentBad => NodeId::from(ObjectId::AggregateFunction_PercentBad),
+            Self::WorstQuality => NodeId::from(ObjectId::AggregateFunction_WorstQuality),
         }
     }
 }

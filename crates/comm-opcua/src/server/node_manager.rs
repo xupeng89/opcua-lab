@@ -1156,7 +1156,9 @@ fn history_sample_from_value(
 }
 
 fn aggregate_kind(node_id: &NodeId) -> Option<AggregateKind> {
-    if node_id == &NodeId::from(ObjectId::AggregateFunction_Average) {
+    if node_id == &NodeId::from(ObjectId::AggregateFunction_Interpolative) {
+        Some(AggregateKind::Interpolative)
+    } else if node_id == &NodeId::from(ObjectId::AggregateFunction_Average) {
         Some(AggregateKind::Average)
     } else if node_id == &NodeId::from(ObjectId::AggregateFunction_TimeAverage) {
         Some(AggregateKind::TimeAverage)
@@ -1180,6 +1182,12 @@ fn aggregate_kind(node_id: &NodeId) -> Option<AggregateKind> {
         Some(AggregateKind::PercentGood)
     } else if node_id == &NodeId::from(ObjectId::AggregateFunction_PercentBad) {
         Some(AggregateKind::PercentBad)
+    } else if node_id == &NodeId::from(ObjectId::AggregateFunction_MinimumActualTime) {
+        Some(AggregateKind::MinimumActualTime)
+    } else if node_id == &NodeId::from(ObjectId::AggregateFunction_MaximumActualTime) {
+        Some(AggregateKind::MaximumActualTime)
+    } else if node_id == &NodeId::from(ObjectId::AggregateFunction_WorstQuality) {
+        Some(AggregateKind::WorstQuality)
     } else {
         None
     }
@@ -1196,6 +1204,7 @@ fn processed_data_value(sample: &ProcessedSample, timestamps: TimestampsToReturn
     let value = match sample.value {
         AggregateValue::Double(value) => Variant::Double(value),
         AggregateValue::UInt32(value) => Variant::UInt32(value),
+        AggregateValue::StatusCode(value) => Variant::StatusCode(value),
     };
     DataValue {
         value: Some(value),

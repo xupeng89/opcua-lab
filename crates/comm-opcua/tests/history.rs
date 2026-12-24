@@ -990,6 +990,7 @@ async fn server_history_read_processed_aggregates_and_pagination() {
         other => panic!("预期 UInt32，实际 {other:?}"),
     }
     for (aggregate, expected, label) in [
+        (HistoryAggregate::Interpolative, 1.0, "interpolative"),
         (HistoryAggregate::Range, 3.0, "range"),
         (HistoryAggregate::Delta, 3.0, "delta"),
         (HistoryAggregate::Total, 474.0, "total"),
@@ -1017,6 +1018,51 @@ async fn server_history_read_processed_aggregates_and_pagination() {
             other => panic!("{label} 预期 Double，实际 {other:?}"),
         }
     }
+
+    let minimum_actual = read_history_processed(
+        &client,
+        temp.clone(),
+        &options(HistoryAggregate::MinimumActualTime, 120_000.0),
+    )
+    .await
+    .expect("minimum actual time");
+    assert_eq!(minimum_actual.values.len(), 1);
+    match minimum_actual.values[0].value.as_ref() {
+        Some(Variant::Double(value)) => assert_eq!(*value, 1.0),
+        other => panic!("预期 Double，实际 {other:?}"),
+    }
+    assert_eq!(
+        minimum_actual.values[0].source_timestamp,
+        Some(system_time_to_datetime(at(0)))
+    );
+    let maximum_actual = read_history_processed(
+        &client,
+        temp.clone(),
+        &options(HistoryAggregate::MaximumActualTime, 120_000.0),
+    )
+    .await
+    .expect("maximum actual time");
+    match maximum_actual.values[0].value.as_ref() {
+        Some(Variant::Double(value)) => assert_eq!(*value, 4.0),
+        other => panic!("预期 Double，实际 {other:?}"),
+    }
+    assert_eq!(
+        maximum_actual.values[0].source_timestamp,
+        Some(system_time_to_datetime(at(3)))
+    );
+    let worst = read_history_processed(
+        &client,
+        temp.clone(),
+        &options(HistoryAggregate::WorstQuality, 120_000.0),
+    )
+    .await
+    .expect("worst quality");
+    assert_eq!(worst.values.len(), 1);
+    match worst.values[0].value.as_ref() {
+        Some(Variant::StatusCode(status)) => assert_eq!(*status, StatusCode::Good),
+        other => panic!("预期 StatusCode，实际 {other:?}"),
+    }
+    assert_eq!(worst.values[0].status.bits() & 0x0000_0403, 0x0000_0401);
 
     // 单样本 + 1ms 桶 + TimeAverage：1005 个结果，客户端自动跟随 continuation point。
     let single_port = free_port();
