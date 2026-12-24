@@ -1,11 +1,17 @@
 //! 服务端事件规则 + 客户端事件订阅端到端测试。
 
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::HashMap,
+    time::{Duration, SystemTime},
+};
 
 use comm_config::OpcuaConfig;
 use comm_core::{PointStore, PointValue};
 use comm_opcua::{
-    client::{ClientHandle, EventOptions, EventSession, NodeRef, discover_event_sources},
+    client::{
+        ClientHandle, EventOptions, EventSession, HistoryEventOptions, NodeRef,
+        delete_event_history, discover_event_sources, read_event_history,
+    },
     security::SecuritySettings,
     server::{start_server_instance, sync_points_to_store},
 };
@@ -261,6 +267,116 @@ fields = {{ CurrentValue = "{{value}}", Threshold = "{{threshold}}" }}
     );
 
     session.shutdown().await.expect("shutdown event");
+    client.disconnect().await.expect("disconnect");
+    server.shutdown().await.expect("server shutdown");
+}
+
+#[tokio::test]
+async fn event_history_read_filter_paginate_and_delete() {
+    let port = free_port();
+    let config = test_config(port);
+    let points_text = format!("{BASE_POINTS}\n[history]\nenabled = true\ncapacity = 8\n");
+    let points: PointsConfig = toml::from_str(&points_text).unwrap();
+    let store = PointStore::new(256);
+    sync_points_to_store(&store, &points).unwrap();
+    let cancel = CancellationToken::new();
+    let server = start_server_instance(&config, &points, store.clone(), cancel.child_token())
+        .await
+        .expect("start server");
+    let security = SecuritySettings::from_config(&config).unwrap();
+    let client = ClientHandle::connect(&config, &security)
+        .await
+        .expect("connect client");
+    let ns = *server
+        .shared()
+        .namespaces
+        .read()
+        .unwrap()
+        .get("urn:opcua-lab:events")
+        .expect("primary namespace registered");
+    let plant = NodeRef::string(ns, "plant");
+
+    // 触发两次上升沿事件（中间回落），等待事件监控任务记录。
+    let start = SystemTime::now() - Duration::from_secs(60);
+    set_temp(&store, 42.5).await;
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    set_temp(&store, 30.0).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    set_temp(&store, 50.0).await;
+    let end = SystemTime::now() + Duration::from_secs(60);
+    let mut all = Vec::new();
+    for _ in 0..40 {
+        let mut options = HistoryEventOptions::new(start, end);
+        // 每页 1 条，验证客户端自动跟随 continuation point。
+        options.max_values_per_node = 1;
+        all = read_event_history(&client, &plant, &options)
+            .await
+            .expect("read event history");
+        if all.len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(all.len(), 2, "应记录两次事件，实际 {all:?}");
+    assert_eq!(all[0].severity, 600);
+    assert_eq!(all[0].source_name, "Plant");
+    assert!(all[0].message.contains("42.500"), "{}", all[0].message);
+    assert!(all[1].message.contains("50.000"), "{}", all[1].message);
+    assert!(!all[0].event_id_bytes.is_empty());
+    assert_ne!(all[0].event_id_bytes, all[1].event_id_bytes);
+    assert!(all[0].time.is_some());
+    assert!(all[0].receive_time.is_some());
+
+    // WhereClause：severity 下限高于事件 severity 时读不到，等于时全部返回。
+    let mut filtered_options = HistoryEventOptions::new(start, end);
+    filtered_options.min_severity = 700;
+    let filtered = read_event_history(&client, &plant, &filtered_options)
+        .await
+        .expect("read filtered event history");
+    assert!(filtered.is_empty());
+    filtered_options.min_severity = 600;
+    let filtered = read_event_history(&client, &plant, &filtered_options)
+        .await
+        .expect("read filtered event history");
+    assert_eq!(filtered.len(), 2);
+
+    // 删除首个事件 + 一个未知 ID：逐条状态返回，只删除目标。
+    let outcome = delete_event_history(
+        &client,
+        &plant,
+        &[all[0].event_id_bytes.clone(), vec![0xDE, 0xAD]],
+    )
+    .await
+    .expect("delete event history");
+    assert!(outcome.status.is_good(), "{:?}", outcome.status);
+    assert_eq!(
+        outcome.operation_results,
+        vec![
+            opcua::types::StatusCode::Good,
+            opcua::types::StatusCode::BadEventIdUnknown
+        ]
+    );
+    let mut options = HistoryEventOptions::new(start, end);
+    options.max_values_per_node = 10;
+    let remaining = read_event_history(&client, &plant, &options)
+        .await
+        .expect("read remaining events");
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].event_id_bytes, all[1].event_id_bytes);
+    assert!(remaining[0].message.contains("50.000"));
+
+    let outcome = delete_event_history(&client, &plant, &[all[1].event_id_bytes.clone()])
+        .await
+        .expect("delete remaining event");
+    assert_eq!(
+        outcome.operation_results,
+        vec![opcua::types::StatusCode::Good]
+    );
+    let remaining = read_event_history(&client, &plant, &options)
+        .await
+        .expect("read after delete");
+    assert!(remaining.is_empty());
+
     client.disconnect().await.expect("disconnect");
     server.shutdown().await.expect("server shutdown");
 }

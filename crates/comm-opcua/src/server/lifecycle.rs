@@ -360,7 +360,11 @@ fn populate_address_space(
         )
         .organized_by(ObjectId::ObjectsFolder);
         if event_source_ids.contains(object.id.as_str()) {
-            builder = builder.event_notifier(EventNotifier::SUBSCRIBE_TO_EVENTS);
+            let mut notifier = EventNotifier::SUBSCRIBE_TO_EVENTS;
+            if shared.event_history.is_some() {
+                notifier |= EventNotifier::HISTORY_READ | EventNotifier::HISTORY_WRITE;
+            }
+            builder = builder.event_notifier(notifier);
         }
         builder.insert(&mut *space);
         object_nodes.insert(object.id.clone(), node_id);
@@ -630,6 +634,8 @@ pub async fn start_server_instance(
         .map_err(|error| OpcuaError::Configuration(format!("{error:#}")))?;
     if let Some(history) = history {
         shared.history = Some(Arc::new(history));
+        shared.event_history =
+            crate::server::event_history::EventHistoryStore::from_config(points).map(Arc::new);
     }
     let credentials = user_credentials(&security);
     let usernames = credentials

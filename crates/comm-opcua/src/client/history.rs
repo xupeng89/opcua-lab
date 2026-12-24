@@ -8,14 +8,16 @@ use std::time::SystemTime;
 use opcua::{
     client::{HistoryReadAction, HistoryUpdateAction},
     types::{
-        AggregateConfiguration, ByteString, DataValue, DateTime, DeleteRawModifiedDetails,
-        HistoryData, HistoryModifiedData, HistoryReadValueId, HistoryUpdateType, NodeId, ObjectId,
-        PerformUpdateType, ReadAtTimeDetails, ReadProcessedDetails, ReadRawModifiedDetails,
+        AggregateConfiguration, ByteString, DataValue, DateTime, DeleteEventDetails,
+        DeleteRawModifiedDetails, EventFilter, HistoryData, HistoryEvent, HistoryModifiedData,
+        HistoryReadValueId, HistoryUpdateType, NodeId, ObjectId, PerformUpdateType,
+        ReadAtTimeDetails, ReadEventDetails, ReadProcessedDetails, ReadRawModifiedDetails,
         StatusCode, TimestampsToReturn, UpdateDataDetails, Variant,
     },
 };
 use thiserror::Error;
 
+use crate::client::events::{EventNotification, event_filter_with_fields, parse_event_with_fields};
 use crate::client::handle::ClientHandle;
 use crate::client::node_ref::NodeRef;
 use crate::mapping::{datetime_to_system_time, system_time_to_datetime};
@@ -509,6 +511,139 @@ pub async fn read_history_at_time(
     Err(HistoryReadError::Protocol {
         message: "HistoryRead atTime 分页次数超过上限".to_owned(),
     })
+}
+
+/// 事件历史读取参数（`HistoryRead` events）。
+#[derive(Debug, Clone)]
+pub struct HistoryEventOptions {
+    pub start_time: SystemTime,
+    pub end_time: SystemTime,
+    /// 每页最多返回的事件数；0 表示使用服务端默认上限（1000）。
+    pub max_values_per_node: u32,
+    /// severity 下限；大于 0 时下推到 WhereClause（Severity >= min_severity）。
+    pub min_severity: u16,
+    /// 额外选择的自定义事件字段名（按 ns0 BrowseName 匹配）。
+    pub extra_fields: Vec<String>,
+}
+
+impl HistoryEventOptions {
+    #[must_use]
+    pub fn new(start_time: SystemTime, end_time: SystemTime) -> Self {
+        Self {
+            start_time,
+            end_time,
+            max_values_per_node: DEFAULT_HISTORY_MAX_VALUES,
+            min_severity: 0,
+            extra_fields: Vec::new(),
+        }
+    }
+}
+
+/// 读取事件源的历史事件，自动跟随 continuation point 直到读完。
+pub async fn read_event_history(
+    client: &ClientHandle,
+    source: impl Into<NodeRef>,
+    options: &HistoryEventOptions,
+) -> Result<Vec<EventNotification>, HistoryReadError> {
+    let filter = event_filter_with_fields(options.min_severity, &options.extra_fields);
+    read_event_history_with_filter(
+        client,
+        source,
+        options.start_time,
+        options.end_time,
+        options.max_values_per_node,
+        &filter,
+        &options.extra_fields,
+    )
+    .await
+}
+
+/// 使用调用方提供的 `EventFilter` 读取事件历史；返回事件按时间顺序展开。
+pub async fn read_event_history_with_filter(
+    client: &ClientHandle,
+    source: impl Into<NodeRef>,
+    start_time: SystemTime,
+    end_time: SystemTime,
+    max_values_per_node: u32,
+    filter: &EventFilter,
+    extra_fields: &[String],
+) -> Result<Vec<EventNotification>, HistoryReadError> {
+    let node_id = source.into().to_ua_node_id();
+    let details = ReadEventDetails {
+        num_values_per_node: max_values_per_node,
+        start_time: system_time_to_datetime(start_time),
+        end_time: system_time_to_datetime(end_time),
+        filter: filter.clone(),
+    };
+    let mut events = Vec::new();
+    let mut continuation_point = ByteString::null();
+    for _ in 0..1024 {
+        let value_id = HistoryReadValueId {
+            node_id: node_id.clone(),
+            continuation_point: continuation_point.clone(),
+            ..HistoryReadValueId::default()
+        };
+        let results = client
+            .session()
+            .history_read(
+                HistoryReadAction::ReadEventDetails(details.clone()),
+                TimestampsToReturn::Both,
+                false,
+                &[value_id],
+            )
+            .await
+            .map_err(|error| HistoryReadError::Protocol {
+                message: format!("{error}"),
+            })?;
+        let Some(result) = results.into_iter().next() else {
+            return Err(HistoryReadError::Protocol {
+                message: "HistoryRead 响应中没有结果".to_owned(),
+            });
+        };
+        if result.status_code.is_bad() {
+            return Err(HistoryReadError::Rejected {
+                status_code: result.status_code.bits(),
+                status_name: format!("{:?}", result.status_code),
+            });
+        }
+        if !result.history_data.is_null() {
+            let Some(data) = result.history_data.inner_as::<HistoryEvent>() else {
+                return Err(HistoryReadError::Protocol {
+                    message: "HistoryRead 响应不是 HistoryEvent".to_owned(),
+                });
+            };
+            for event in data.events.clone().unwrap_or_default() {
+                let fields = event.event_fields.unwrap_or_default();
+                events.push(parse_event_with_fields(&fields, extra_fields));
+            }
+        }
+        if result.continuation_point.is_null_or_empty() {
+            return Ok(events);
+        }
+        continuation_point = result.continuation_point;
+    }
+    Err(HistoryReadError::Protocol {
+        message: "HistoryRead 事件分页次数超过上限".to_owned(),
+    })
+}
+
+/// 按 EventId 删除事件历史；返回逐 ID 操作状态（未知 ID 为 `BadEventIdUnknown`）。
+pub async fn delete_event_history(
+    client: &ClientHandle,
+    source: impl Into<NodeRef>,
+    event_ids: &[Vec<u8>],
+) -> Result<HistoryUpdateOutcome, HistoryUpdateError> {
+    if event_ids.is_empty() {
+        return Err(HistoryUpdateError::Protocol {
+            message: "delete_event_history 至少需要一个 EventId".to_owned(),
+        });
+    }
+    let node_id = source.into().to_ua_node_id();
+    let details = DeleteEventDetails {
+        node_id,
+        event_ids: Some(event_ids.iter().cloned().map(ByteString::from).collect()),
+    };
+    request_history_update(client, HistoryUpdateAction::DeleteEventDetails(details)).await
 }
 
 /// 历史更新结果：`status` 为整体状态，`operation_results` 为逐条操作状态（如 updateData 的每条值）。

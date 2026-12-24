@@ -23,6 +23,7 @@ use opcua::types::{
 use tokio_util::sync::CancellationToken;
 
 use crate::mapping::system_time_to_datetime;
+use crate::server::event_history::HistoryEventRecord;
 use crate::server::node_manager::ServerShared;
 
 static EVENT_SEQUENCE: AtomicU64 = AtomicU64::new(1);
@@ -298,6 +299,23 @@ fn emit_rule_event(
         severity: rule.severity,
         ..Default::default()
     };
+    if let Some(event_history) = shared.event_history.as_ref() {
+        event_history.record(
+            &rule.source,
+            HistoryEventRecord {
+                event_id: event_id.clone(),
+                event_type: base.event_type.clone(),
+                source_node: base.source_node.clone(),
+                source_name: base.source_name.to_string(),
+                time: source_time,
+                receive_time: SystemTime::now(),
+                locale: base.message.locale.to_string(),
+                message: base.message.text.to_string(),
+                severity: rule.severity,
+                fields: custom_fields.clone(),
+            },
+        );
+    }
     let event = ConfigEvent {
         base,
         fields: custom_fields,

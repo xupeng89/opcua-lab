@@ -32,7 +32,7 @@ use opcua::{
     },
     types::{
         AttributeId, DataValue, DateTime, HistoryData, HistoryModifiedData, HistoryUpdateType,
-        ModificationInfo, NodeId, ObjectId, PerformUpdateType, ReadAtTimeDetails,
+        ModificationInfo, NodeId, ObjectId, PerformUpdateType, ReadAtTimeDetails, ReadEventDetails,
         ReadProcessedDetails, ReadRawModifiedDetails, StatusCode, TimestampsToReturn, UAString,
         Variant,
     },
@@ -43,6 +43,7 @@ use crate::mapping::{
     status_to_quality, system_time_to_datetime, validate_variant_for_data_type,
     variant_to_point_value,
 };
+use crate::server::event_history::{EventHistoryStore, compile_event_filter};
 use crate::server::history::{
     AggregateKind, AggregateValue, HistorySample, HistoryStore, HistoryUpdateMode, ProcessedSample,
 };
@@ -96,6 +97,8 @@ pub struct ServerShared {
     pub(crate) methods: Arc<RwLock<HashMap<NodeId, crate::server::methods::MethodBinding>>>,
     /// 历史数据存储；`[history].enabled = false` 时为 `None`。
     pub(crate) history: Option<Arc<HistoryStore>>,
+    /// 事件历史存储；与 `history` 同步启停，`[history].enabled = false` 时为 `None`。
+    pub(crate) event_history: Option<Arc<crate::server::event_history::EventHistoryStore>>,
     pub counters: Arc<ServerCounters>,
     pub started_at: Instant,
 }
@@ -112,6 +115,7 @@ impl ServerShared {
             event_types: Arc::new(RwLock::new(HashMap::new())),
             methods: Arc::new(RwLock::new(HashMap::new())),
             history: None,
+            event_history: None,
             counters: Arc::new(ServerCounters::default()),
             started_at: Instant::now(),
         }
@@ -216,6 +220,15 @@ fn point_error_status(error: &PointError) -> StatusCode {
         | PointError::MappingConflict(_)
         | PointError::LockPoisoned => StatusCode::BadInternalError,
     }
+}
+
+fn event_source_id(shared: &ServerShared, node_id: &NodeId) -> Option<String> {
+    shared
+        .event_sources
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find_map(|(source, id)| (id == node_id).then(|| source.clone()))
 }
 
 #[async_trait]
@@ -450,6 +463,89 @@ impl InMemoryNodeManagerImpl for LabNodeManagerImpl {
                     .iter()
                     .map(|(value, node_id, attribute)| (value.clone(), node_id, *attribute)),
             );
+        }
+        Ok(())
+    }
+
+    async fn history_read_events(
+        &self,
+        _context: &RequestContext,
+        details: &ReadEventDetails,
+        nodes: &mut [&mut &mut HistoryNode],
+        _timestamps_to_return: TimestampsToReturn,
+    ) -> Result<(), StatusCode> {
+        let Some(event_history) = self.shared.event_history.clone() else {
+            for node in nodes.iter_mut() {
+                node.set_status(StatusCode::BadHistoryOperationUnsupported);
+            }
+            return Ok(());
+        };
+        let parse_bound = |time: &DateTime| -> Result<Option<std::time::SystemTime>, StatusCode> {
+            if time.ticks() == 0 {
+                Ok(None)
+            } else {
+                datetime_to_system_time(time)
+                    .map(Some)
+                    .ok_or(StatusCode::BadInvalidArgument)
+            }
+        };
+        let start = match parse_bound(&details.start_time) {
+            Ok(value) => value,
+            Err(status) => {
+                for node in nodes.iter_mut() {
+                    node.set_status(status);
+                }
+                return Ok(());
+            }
+        };
+        let end = match parse_bound(&details.end_time) {
+            Ok(value) => value,
+            Err(status) => {
+                for node in nodes.iter_mut() {
+                    node.set_status(status);
+                }
+                return Ok(());
+            }
+        };
+        if let (Some(start), Some(end)) = (start, end)
+            && start > end
+        {
+            for node in nodes.iter_mut() {
+                node.set_status(StatusCode::BadInvalidArgument);
+            }
+            return Ok(());
+        }
+        let compiled = match compile_event_filter(&details.filter) {
+            Ok(filter) => filter,
+            Err(status) => {
+                for node in nodes.iter_mut() {
+                    node.set_status(status);
+                }
+                return Ok(());
+            }
+        };
+        let max = usize::try_from(details.num_values_per_node).unwrap_or(0);
+        for node in nodes.iter_mut() {
+            let Some(source_id) = event_source_id(&self.shared, node.node_id()) else {
+                node.set_status(StatusCode::BadNodeIdUnknown);
+                continue;
+            };
+            let offset = match node.continuation_point() {
+                None => 0,
+                Some(point) => match point.get::<usize>() {
+                    Some(offset) => *offset,
+                    None => {
+                        node.set_status(StatusCode::BadContinuationPointInvalid);
+                        continue;
+                    }
+                },
+            };
+            let page = event_history.read_page(&source_id, start, end, &compiled, max, offset);
+            node.set_result(EventHistoryStore::history_event(&page, &compiled));
+            node.set_status(StatusCode::Good);
+            if let Some(next) = page.next_offset {
+                node.set_next_continuation_point(Some(ContinuationPoint::new(Box::new(next))));
+            }
         }
         Ok(())
     }
@@ -743,6 +839,25 @@ impl InMemoryNodeManagerImpl for LabNodeManagerImpl {
         };
         for node in nodes.iter_mut() {
             let details = node.details().clone();
+            if let HistoryUpdateDetails::DeleteEvent(details) = &details {
+                let Some(event_history) = self.shared.event_history.clone() else {
+                    node.set_status(StatusCode::BadHistoryOperationUnsupported);
+                    continue;
+                };
+                let Some(source_id) = event_source_id(&self.shared, &details.node_id) else {
+                    node.set_status(StatusCode::BadNodeIdUnknown);
+                    continue;
+                };
+                let event_ids = details.event_ids.clone().unwrap_or_default();
+                if event_ids.is_empty() {
+                    node.set_status(StatusCode::BadNothingToDo);
+                    continue;
+                }
+                let results = event_history.delete_events(&source_id, &event_ids);
+                node.set_operation_results(Some(results));
+                node.set_status(StatusCode::Good);
+                continue;
+            }
             let binding = self
                 .shared
                 .bindings

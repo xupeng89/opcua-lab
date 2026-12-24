@@ -1,0 +1,723 @@
+//! 服务端事件历史：按事件源分区保存内部阈值事件，支持 `HistoryRead` 事件与
+//! `HistoryUpdate` `deleteEvent`。
+//!
+//! 当前只实现进程内存储，容量与保留期复用 `[history]` 配置；事件历史仅在
+//! `[history].enabled = true` 时启用。
+
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, HashMap, VecDeque},
+    sync::Mutex,
+    time::{Duration, SystemTime},
+};
+
+use comm_points::PointsConfig;
+use opcua::types::{
+    ByteString, ContentFilterElement, ElementOperand, EventFilter, FilterOperator, HistoryEvent,
+    HistoryEventFieldList, LiteralOperand, LocalizedText, NodeId, SimpleAttributeOperand,
+    StatusCode, UAString, Variant,
+};
+
+use crate::mapping::system_time_to_datetime;
+
+/// 单次事件历史读取最多返回的事件条数。
+pub const MAX_EVENTS_PER_READ: usize = 1000;
+
+const MAX_FILTER_ELEMENTS: usize = 64;
+const MAX_FILTER_DEPTH: usize = 32;
+
+/// 一条已记录的事件历史。
+#[derive(Debug, Clone)]
+pub struct HistoryEventRecord {
+    pub event_id: Vec<u8>,
+    pub event_type: NodeId,
+    pub source_node: NodeId,
+    pub source_name: String,
+    pub time: SystemTime,
+    pub receive_time: SystemTime,
+    pub locale: String,
+    pub message: String,
+    pub severity: u16,
+    pub fields: BTreeMap<String, Variant>,
+}
+
+impl HistoryEventRecord {
+    /// 按 `SelectClauses` 字段名生成响应字段；未知字段返回空 `Variant`。
+    #[must_use]
+    pub fn selected_fields(&self, fields: &[String]) -> Vec<Variant> {
+        fields
+            .iter()
+            .map(|field| self.field_variant(field))
+            .collect()
+    }
+
+    fn field_variant(&self, field: &str) -> Variant {
+        match field {
+            "EventId" => Variant::ByteString(ByteString::from(self.event_id.clone())),
+            "EventType" => Variant::NodeId(Box::new(self.event_type.clone())),
+            "SourceNode" => Variant::NodeId(Box::new(self.source_node.clone())),
+            "SourceName" => Variant::String(UAString::from(self.source_name.as_str())),
+            "Time" => Variant::DateTime(Box::new(system_time_to_datetime(self.time))),
+            "ReceiveTime" => {
+                Variant::DateTime(Box::new(system_time_to_datetime(self.receive_time)))
+            }
+            "LocalTime" => Variant::Empty,
+            "Severity" => Variant::UInt16(self.severity),
+            "Message" => Variant::LocalizedText(Box::new(LocalizedText {
+                locale: UAString::from(self.locale.as_str()),
+                text: UAString::from(self.message.as_str()),
+            })),
+            other => self.fields.get(other).cloned().unwrap_or(Variant::Empty),
+        }
+    }
+}
+
+/// 一页事件历史读取结果。
+#[derive(Debug, Clone, Default)]
+pub struct EventHistoryPage {
+    pub events: Vec<HistoryEventRecord>,
+    pub next_offset: Option<usize>,
+}
+
+/// 事件历史内存存储。
+pub struct EventHistoryStore {
+    capacity: usize,
+    retention: Option<Duration>,
+    events: Mutex<HashMap<String, VecDeque<HistoryEventRecord>>>,
+}
+
+impl EventHistoryStore {
+    /// 按 `[history]` 配置构造；未启用历史时返回 `None`。
+    #[must_use]
+    pub fn from_config(points: &PointsConfig) -> Option<Self> {
+        if !points.history.enabled {
+            return None;
+        }
+        Some(Self {
+            capacity: points.history.capacity.max(1),
+            retention: points.history.retention_secs.map(Duration::from_secs),
+            events: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn cutoff(&self, now: SystemTime) -> Option<SystemTime> {
+        self.retention
+            .and_then(|retention| now.checked_sub(retention))
+    }
+
+    /// 记录一条事件；单事件源超过容量时淘汰该源最旧事件。
+    pub fn record(&self, source_id: &str, record: HistoryEventRecord) {
+        let cutoff = self.cutoff(SystemTime::now());
+        let mut sources = self.events.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cutoff) = cutoff {
+            sources.retain(|_, events| {
+                events.retain(|event| event.time >= cutoff);
+                !events.is_empty()
+            });
+        }
+        let queue = sources.entry(source_id.to_owned()).or_default();
+        if let Some(cutoff) = cutoff {
+            while queue.front().is_some_and(|event| event.time < cutoff) {
+                queue.pop_front();
+            }
+        }
+        queue.push_back(record);
+        while queue.len() > self.capacity {
+            queue.pop_front();
+        }
+    }
+
+    /// 删除指定事件源上的事件，返回与 `event_ids` 一一对应的操作状态。
+    pub fn delete_events(&self, source_id: &str, event_ids: &[ByteString]) -> Vec<StatusCode> {
+        let mut sources = self.events.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(queue) = sources.get_mut(source_id) else {
+            return vec![StatusCode::BadEventIdUnknown; event_ids.len()];
+        };
+        event_ids
+            .iter()
+            .map(|event_id| {
+                let bytes = event_id.as_ref();
+                if let Some(index) = queue
+                    .iter()
+                    .position(|event| event.event_id.as_slice() == bytes)
+                {
+                    queue.remove(index);
+                    StatusCode::Good
+                } else {
+                    StatusCode::BadEventIdUnknown
+                }
+            })
+            .collect()
+    }
+
+    /// 按时间范围与已编译过滤器分页读取事件。
+    #[must_use]
+    pub fn read_page(
+        &self,
+        source_id: &str,
+        start: Option<SystemTime>,
+        end: Option<SystemTime>,
+        filter: &CompiledEventFilter,
+        max: usize,
+        offset: usize,
+    ) -> EventHistoryPage {
+        let limit = if max == 0 {
+            MAX_EVENTS_PER_READ
+        } else {
+            max.min(MAX_EVENTS_PER_READ)
+        };
+        let cutoff = self.cutoff(SystemTime::now());
+        let mut sources = self.events.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(queue) = sources.get_mut(source_id) else {
+            return EventHistoryPage::default();
+        };
+        if let Some(cutoff) = cutoff {
+            queue.retain(|event| event.time >= cutoff);
+        }
+        let events: Vec<HistoryEventRecord> = queue
+            .iter()
+            .filter(|event| start.is_none_or(|start| event.time >= start))
+            .filter(|event| end.is_none_or(|end| event.time <= end))
+            .filter(|event| filter.matches(event))
+            .skip(offset)
+            .take(limit)
+            .cloned()
+            .collect();
+        let consumed = offset.saturating_add(events.len());
+        let has_more = queue
+            .iter()
+            .filter(|event| start.is_none_or(|start| event.time >= start))
+            .filter(|event| end.is_none_or(|end| event.time <= end))
+            .filter(|event| filter.matches(event))
+            .nth(consumed)
+            .is_some();
+        EventHistoryPage {
+            events,
+            next_offset: has_more.then_some(consumed),
+        }
+    }
+
+    /// 将一页事件转为 `HistoryEvent`。
+    #[must_use]
+    pub fn history_event(page: &EventHistoryPage, filter: &CompiledEventFilter) -> HistoryEvent {
+        HistoryEvent {
+            events: Some(
+                page.events
+                    .iter()
+                    .map(|event| HistoryEventFieldList {
+                        event_fields: Some(event.selected_fields(&filter.select_fields)),
+                    })
+                    .collect(),
+            ),
+        }
+    }
+}
+
+/// 已编译的事件过滤器：字段列表与 WhereClause。
+#[derive(Debug, Clone)]
+pub struct CompiledEventFilter {
+    select_fields: Vec<String>,
+    where_clause: Option<WhereFilter>,
+}
+
+impl CompiledEventFilter {
+    fn matches(&self, record: &HistoryEventRecord) -> bool {
+        self.where_clause
+            .as_ref()
+            .is_none_or(|filter| filter.matches(record))
+    }
+}
+
+/// 编译 `EventFilter`；不支持的字段/操作符返回 `BadHistoryOperationUnsupported`，
+/// 超出元素数或深度预算返回 `BadFilterNotAllowed`。
+pub fn compile_event_filter(filter: &EventFilter) -> Result<CompiledEventFilter, StatusCode> {
+    let mut select_fields = Vec::new();
+    if let Some(clauses) = &filter.select_clauses {
+        select_fields.reserve(clauses.len());
+        for clause in clauses {
+            let name =
+                simple_attribute_name(clause).ok_or(StatusCode::BadHistoryOperationUnsupported)?;
+            select_fields.push(name.to_owned());
+        }
+    }
+    let where_clause = compile_where_clause(&filter.where_clause.elements)?;
+    Ok(CompiledEventFilter {
+        select_fields,
+        where_clause,
+    })
+}
+
+fn simple_attribute_name(clause: &SimpleAttributeOperand) -> Option<&str> {
+    let path = clause.browse_path.as_ref()?;
+    if path.len() != 1 {
+        return None;
+    }
+    let name = path[0].name.as_ref();
+    (!name.is_empty()).then_some(name)
+}
+
+#[derive(Debug, Clone)]
+enum FilterExpr {
+    Compare {
+        field: String,
+        op: FilterOperator,
+        literals: Vec<Variant>,
+    },
+    Not(usize),
+    And(usize, usize),
+    Or(usize, usize),
+}
+
+#[derive(Debug, Clone)]
+struct WhereFilter {
+    exprs: Vec<FilterExpr>,
+    legacy_and: bool,
+}
+
+fn compile_where_clause(
+    elements: &Option<Vec<ContentFilterElement>>,
+) -> Result<Option<WhereFilter>, StatusCode> {
+    let Some(elements) = elements else {
+        return Ok(None);
+    };
+    if elements.is_empty() {
+        return Ok(None);
+    }
+    if elements.len() > MAX_FILTER_ELEMENTS {
+        return Err(StatusCode::BadFilterNotAllowed);
+    }
+    let mut exprs = Vec::with_capacity(elements.len());
+    for (index, element) in elements.iter().enumerate() {
+        exprs.push(compile_filter_expr(element, index, elements.len())?);
+    }
+    let legacy_and = exprs
+        .iter()
+        .all(|expr| matches!(expr, FilterExpr::Compare { .. }));
+    if let Some(FilterExpr::Not(target) | FilterExpr::And(target, _) | FilterExpr::Or(target, _)) =
+        exprs.first()
+        && *target >= exprs.len()
+    {
+        return Err(StatusCode::BadFilterNotAllowed);
+    }
+    Ok(Some(WhereFilter { exprs, legacy_and }))
+}
+
+fn element_target(
+    operand: &opcua::types::ExtensionObject,
+    index: usize,
+    total: usize,
+) -> Result<usize, StatusCode> {
+    let Some(element) = operand.inner_as::<ElementOperand>() else {
+        return Err(StatusCode::BadHistoryOperationUnsupported);
+    };
+    let target = element.index as usize;
+    if target <= index || target >= total {
+        return Err(StatusCode::BadFilterNotAllowed);
+    }
+    Ok(target)
+}
+
+fn literal_operand(operand: &opcua::types::ExtensionObject) -> Result<Variant, StatusCode> {
+    operand
+        .inner_as::<LiteralOperand>()
+        .map(|literal| literal.value.clone())
+        .ok_or(StatusCode::BadHistoryOperationUnsupported)
+}
+
+fn compile_filter_expr(
+    element: &ContentFilterElement,
+    index: usize,
+    total: usize,
+) -> Result<FilterExpr, StatusCode> {
+    let operands = element
+        .filter_operands
+        .as_deref()
+        .ok_or(StatusCode::BadHistoryOperationUnsupported)?;
+    match element.filter_operator {
+        FilterOperator::Not => {
+            if operands.len() != 1 {
+                return Err(StatusCode::BadHistoryOperationUnsupported);
+            }
+            Ok(FilterExpr::Not(element_target(&operands[0], index, total)?))
+        }
+        FilterOperator::And | FilterOperator::Or => {
+            if operands.len() != 2 {
+                return Err(StatusCode::BadHistoryOperationUnsupported);
+            }
+            let left = element_target(&operands[0], index, total)?;
+            let right = element_target(&operands[1], index, total)?;
+            if element.filter_operator == FilterOperator::And {
+                Ok(FilterExpr::And(left, right))
+            } else {
+                Ok(FilterExpr::Or(left, right))
+            }
+        }
+        op @ (FilterOperator::Equals
+        | FilterOperator::GreaterThan
+        | FilterOperator::LessThan
+        | FilterOperator::GreaterThanOrEqual
+        | FilterOperator::LessThanOrEqual) => {
+            if operands.len() != 2 {
+                return Err(StatusCode::BadHistoryOperationUnsupported);
+            }
+            let Some(field) = operands[0]
+                .inner_as::<SimpleAttributeOperand>()
+                .and_then(simple_attribute_name)
+            else {
+                return Err(StatusCode::BadHistoryOperationUnsupported);
+            };
+            let literal = literal_operand(&operands[1])?;
+            Ok(FilterExpr::Compare {
+                field: field.to_owned(),
+                op,
+                literals: vec![literal],
+            })
+        }
+        op @ (FilterOperator::Between | FilterOperator::InList) => {
+            if operands.len() < 2 {
+                return Err(StatusCode::BadHistoryOperationUnsupported);
+            }
+            let Some(field) = operands[0]
+                .inner_as::<SimpleAttributeOperand>()
+                .and_then(simple_attribute_name)
+            else {
+                return Err(StatusCode::BadHistoryOperationUnsupported);
+            };
+            let mut literals = Vec::with_capacity(operands.len() - 1);
+            for operand in &operands[1..] {
+                literals.push(literal_operand(operand)?);
+            }
+            if op == FilterOperator::Between && literals.len() != 2 {
+                return Err(StatusCode::BadHistoryOperationUnsupported);
+            }
+            Ok(FilterExpr::Compare {
+                field: field.to_owned(),
+                op,
+                literals,
+            })
+        }
+        _ => Err(StatusCode::BadHistoryOperationUnsupported),
+    }
+}
+
+impl WhereFilter {
+    fn matches(&self, record: &HistoryEventRecord) -> bool {
+        let mut memo = vec![None; self.exprs.len()];
+        if self.legacy_and {
+            return self
+                .exprs
+                .iter()
+                .enumerate()
+                .all(|(index, _)| self.eval_index(index, record, &mut memo, 0));
+        }
+        self.eval_index(0, record, &mut memo, 0)
+    }
+
+    fn eval_index(
+        &self,
+        index: usize,
+        record: &HistoryEventRecord,
+        memo: &mut [Option<bool>],
+        depth: usize,
+    ) -> bool {
+        if depth > MAX_FILTER_DEPTH {
+            return false;
+        }
+        if let Some(value) = memo[index] {
+            return value;
+        }
+        let value = self.eval_expr(&self.exprs[index], record, memo, depth + 1);
+        memo[index] = Some(value);
+        value
+    }
+
+    fn eval_expr(
+        &self,
+        expr: &FilterExpr,
+        record: &HistoryEventRecord,
+        memo: &mut [Option<bool>],
+        depth: usize,
+    ) -> bool {
+        match expr {
+            FilterExpr::Compare {
+                field,
+                op,
+                literals,
+            } => compare_field(record, field, *op, literals),
+            FilterExpr::Not(target) => !self.eval_index(*target, record, memo, depth),
+            FilterExpr::And(left, right) => {
+                self.eval_index(*left, record, memo, depth)
+                    && self.eval_index(*right, record, memo, depth)
+            }
+            FilterExpr::Or(left, right) => {
+                self.eval_index(*left, record, memo, depth)
+                    || self.eval_index(*right, record, memo, depth)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Number {
+    Int(i128),
+    Float(f64),
+}
+
+fn variant_number(value: &Variant) -> Option<Number> {
+    match value {
+        Variant::SByte(v) => Some(Number::Int(i128::from(*v))),
+        Variant::Byte(v) => Some(Number::Int(i128::from(*v))),
+        Variant::Int16(v) => Some(Number::Int(i128::from(*v))),
+        Variant::UInt16(v) => Some(Number::Int(i128::from(*v))),
+        Variant::Int32(v) => Some(Number::Int(i128::from(*v))),
+        Variant::UInt32(v) => Some(Number::Int(i128::from(*v))),
+        Variant::Int64(v) => Some(Number::Int(i128::from(*v))),
+        Variant::UInt64(v) => Some(Number::Int(i128::from(*v))),
+        Variant::Float(v) => Some(Number::Float(f64::from(*v))),
+        Variant::Double(v) => Some(Number::Float(*v)),
+        _ => None,
+    }
+}
+
+fn compare_number(left: Number, right: Number) -> Option<Ordering> {
+    match (left, right) {
+        (Number::Int(a), Number::Int(b)) => Some(a.cmp(&b)),
+        (Number::Float(a), Number::Float(b)) => a.partial_cmp(&b),
+        (Number::Int(a), Number::Float(b)) => (a as f64).partial_cmp(&b),
+        (Number::Float(a), Number::Int(b)) => a.partial_cmp(&(b as f64)),
+    }
+}
+
+fn variant_text(value: &Variant) -> Option<String> {
+    match value {
+        Variant::String(text) => Some(text.to_string()),
+        Variant::LocalizedText(text) => Some(text.text.to_string()),
+        _ => None,
+    }
+}
+
+fn variant_equals(actual: &Variant, expected: &Variant) -> bool {
+    if let (Some(left), Some(right)) = (variant_number(actual), variant_number(expected)) {
+        return compare_number(left, right) == Some(Ordering::Equal);
+    }
+    if let (Some(left), Some(right)) = (variant_text(actual), variant_text(expected)) {
+        return left == right;
+    }
+    actual == expected
+}
+
+fn matches_ordering(ordering: Option<Ordering>, op: FilterOperator) -> bool {
+    matches!(
+        (ordering, op),
+        (Some(Ordering::Equal), FilterOperator::Equals)
+            | (Some(Ordering::Greater), FilterOperator::GreaterThan)
+            | (Some(Ordering::Less), FilterOperator::LessThan)
+            | (
+                Some(Ordering::Greater | Ordering::Equal),
+                FilterOperator::GreaterThanOrEqual
+            )
+            | (
+                Some(Ordering::Less | Ordering::Equal),
+                FilterOperator::LessThanOrEqual
+            )
+    )
+}
+
+fn compare_field(
+    record: &HistoryEventRecord,
+    field: &str,
+    op: FilterOperator,
+    literals: &[Variant],
+) -> bool {
+    let actual = record.field_variant(field);
+    match op {
+        FilterOperator::Equals => literals
+            .iter()
+            .any(|literal| variant_equals(&actual, literal)),
+        FilterOperator::GreaterThan
+        | FilterOperator::LessThan
+        | FilterOperator::GreaterThanOrEqual
+        | FilterOperator::LessThanOrEqual => {
+            let (Some(left), Some(right)) = (
+                variant_number(&actual),
+                literals.first().and_then(variant_number),
+            ) else {
+                return false;
+            };
+            matches_ordering(compare_number(left, right), op)
+        }
+        FilterOperator::Between => {
+            if literals.len() != 2 {
+                return false;
+            }
+            let (Some(actual), Some(min), Some(max)) = (
+                variant_number(&actual),
+                variant_number(&literals[0]),
+                variant_number(&literals[1]),
+            ) else {
+                return false;
+            };
+            matches_ordering(
+                compare_number(actual, min),
+                FilterOperator::GreaterThanOrEqual,
+            ) && matches_ordering(compare_number(actual, max), FilterOperator::LessThanOrEqual)
+        }
+        FilterOperator::InList => literals
+            .iter()
+            .any(|literal| variant_equals(&actual, literal)),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opcua::types::{ContentFilter, ExtensionObject, ObjectTypeId, QualifiedName, Variant};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    fn points_config(history: &str) -> PointsConfig {
+        let text = format!(
+            "{history}\n[[objects]]\nid = \"plant\"\nbrowse_name = \"Plant\"\ndisplay_name = \"Plant\"\n"
+        );
+        toml::from_str(&text).expect("points config")
+    }
+
+    fn operand(name: &str) -> ExtensionObject {
+        ExtensionObject::from_message(SimpleAttributeOperand {
+            type_definition_id: ObjectTypeId::BaseEventType.into(),
+            browse_path: Some(vec![QualifiedName::new(0, name)]),
+            attribute_id: 13,
+            index_range: Default::default(),
+        })
+    }
+
+    fn filter(field: &str, value: Variant) -> EventFilter {
+        EventFilter {
+            select_clauses: Some(vec![
+                SimpleAttributeOperand {
+                    type_definition_id: ObjectTypeId::BaseEventType.into(),
+                    browse_path: Some(vec![QualifiedName::new(0, "EventId")]),
+                    attribute_id: 13,
+                    index_range: Default::default(),
+                },
+                SimpleAttributeOperand {
+                    type_definition_id: ObjectTypeId::BaseEventType.into(),
+                    browse_path: Some(vec![QualifiedName::new(0, "Severity")]),
+                    attribute_id: 13,
+                    index_range: Default::default(),
+                },
+            ]),
+            where_clause: ContentFilter {
+                elements: Some(vec![ContentFilterElement {
+                    filter_operator: FilterOperator::GreaterThanOrEqual,
+                    filter_operands: Some(vec![
+                        operand(field),
+                        ExtensionObject::from_message(LiteralOperand { value }),
+                    ]),
+                }]),
+            },
+        }
+    }
+
+    fn record(id: u8, time: SystemTime, severity: u16, message: &str) -> HistoryEventRecord {
+        HistoryEventRecord {
+            event_id: vec![id; 16],
+            event_type: ObjectTypeId::BaseEventType.into(),
+            source_node: NodeId::new(2, "plant"),
+            source_name: "Plant".to_owned(),
+            time,
+            receive_time: time,
+            locale: "zh-CN".to_owned(),
+            message: message.to_owned(),
+            severity,
+            fields: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn capacity_is_per_source_and_retention_prunes_old_events() {
+        let points =
+            points_config("[history]\nenabled = true\ncapacity = 2\nretention_secs = 60\n");
+        let store = EventHistoryStore::from_config(&points).expect("enabled");
+        let now = SystemTime::now();
+        store.record("plant", record(1, now, 100, "a"));
+        store.record("plant", record(2, now, 100, "b"));
+        store.record("plant", record(3, now, 100, "c"));
+        store.record("line", record(4, now, 100, "d"));
+        let compiled = compile_event_filter(&EventFilter::default()).unwrap();
+        let page = store.read_page("plant", None, None, &compiled, 10, 0);
+        assert_eq!(page.events.len(), 2);
+        assert_eq!(page.events[0].event_id[0], 2);
+        assert_eq!(page.events[1].event_id[0], 3);
+        let line = store.read_page("line", None, None, &compiled, 10, 0);
+        assert_eq!(line.events.len(), 1);
+
+        let old = now - Duration::from_secs(120);
+        store.record("line", record(5, old, 100, "old"));
+        let line = store.read_page("line", None, None, &compiled, 10, 0);
+        assert_eq!(line.events.len(), 1);
+        assert_eq!(line.events[0].event_id[0], 4);
+    }
+
+    #[test]
+    fn filter_select_fields_and_pagination() {
+        let points = points_config("[history]\nenabled = true\ncapacity = 8\n");
+        let store = EventHistoryStore::from_config(&points).expect("enabled");
+        let start = UNIX_EPOCH + Duration::from_secs(1_000);
+        store.record("plant", record(1, start, 600, "low"));
+        store.record(
+            "plant",
+            record(2, start + Duration::from_secs(1), 800, "high"),
+        );
+        store.record(
+            "plant",
+            record(3, start + Duration::from_secs(2), 900, "higher"),
+        );
+        let compiled = compile_event_filter(&filter("Severity", Variant::UInt16(800))).unwrap();
+        let page = store.read_page("plant", Some(start), None, &compiled, 1, 0);
+        assert_eq!(page.events.len(), 1);
+        assert_eq!(page.events[0].message, "high");
+        assert!(page.next_offset.is_some());
+        let second = store.read_page(
+            "plant",
+            Some(start),
+            None,
+            &compiled,
+            10,
+            page.next_offset.unwrap(),
+        );
+        assert_eq!(second.events.len(), 1);
+        assert_eq!(second.events[0].message, "higher");
+        assert!(second.next_offset.is_none());
+
+        let history_event = EventHistoryStore::history_event(&page, &compiled);
+        let events = history_event.events.unwrap();
+        let fields = events[0].event_fields.as_ref().unwrap();
+        assert_eq!(fields.len(), 2);
+        assert_eq!(fields[1], Variant::UInt16(800));
+    }
+
+    #[test]
+    fn delete_events_reports_unknown_ids() {
+        let points = points_config("[history]\nenabled = true\ncapacity = 8\n");
+        let store = EventHistoryStore::from_config(&points).expect("enabled");
+        let now = SystemTime::now();
+        store.record("plant", record(1, now, 100, "a"));
+        store.record("plant", record(2, now, 100, "b"));
+        let statuses = store.delete_events(
+            "plant",
+            &[
+                ByteString::from(vec![1u8; 16]),
+                ByteString::from(vec![9u8; 16]),
+            ],
+        );
+        assert_eq!(
+            statuses,
+            vec![StatusCode::Good, StatusCode::BadEventIdUnknown]
+        );
+        let compiled = compile_event_filter(&EventFilter::default()).unwrap();
+        let page = store.read_page("plant", None, None, &compiled, 10, 0);
+        assert_eq!(page.events.len(), 1);
+        assert_eq!(page.events[0].event_id[0], 2);
+    }
+}
