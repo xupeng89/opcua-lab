@@ -160,6 +160,62 @@ async fn browse_all(client: &ClientHandle, node_id: &NodeId) -> Result<Vec<Refer
     Ok(references)
 }
 
+/// 从给定根节点按 `a.b.c` 路径逐段匹配 BrowseName，返回唯一命中的节点。
+///
+/// 用于写队列重放前核对业务点位路径与稳定 NodeId 是否仍指向同一节点；
+/// 某段未命中返回 `None`，命中多个节点返回错误。
+pub(crate) async fn resolve_path_scoped(
+    client: &ClientHandle,
+    root: impl Into<NodeRef>,
+    scope: &NamespaceScope,
+    path: &str,
+) -> Result<Option<NodeRef>> {
+    let segments = path.split('.').collect::<Vec<_>>();
+    if segments.is_empty() || segments.iter().any(|segment| segment.trim().is_empty()) {
+        return Ok(None);
+    }
+    let mut current = root.into();
+    for segment in segments {
+        let mut found = Vec::new();
+        for reference in browse_all(client, current.as_ua_node_id()).await? {
+            if !reference.is_forward {
+                continue;
+            }
+            let reference_type = &reference.reference_type_id;
+            if reference_type.namespace == 0
+                && reference_type.identifier
+                    == Identifier::Numeric(ReferenceTypeId::HasProperty as u32)
+            {
+                continue;
+            }
+            let expanded: &ExpandedNodeId = &reference.node_id;
+            if expanded.server_index != 0 || !expanded.namespace_uri.is_null() {
+                continue;
+            }
+            let child_id = expanded.node_id.clone();
+            if !scope.contains(child_id.namespace)
+                || child_id == NodeId::new(scope.primary_index(), crate::DIAGNOSTICS_OBJECT_ID)
+            {
+                continue;
+            }
+            let raw_name: &str = reference.browse_name.name.as_ref();
+            let stripped = strip_namespace_prefix(raw_name);
+            if stripped == segment || raw_name == segment {
+                let node = NodeRef::from(child_id);
+                if !found.contains(&node) {
+                    found.push(node);
+                }
+            }
+        }
+        match found.len() {
+            0 => return Ok(None),
+            1 => current = found.remove(0),
+            _ => anyhow::bail!("点位路径段 {segment} 匹配到多个节点"),
+        }
+    }
+    Ok(Some(current))
+}
+
 pub async fn browse_tree(
     client: &ClientHandle,
     root: impl Into<NodeRef>,

@@ -1,9 +1,10 @@
-//! 断线重连写入队列（迁移版简化实现）。
+//! 断线重连写入队列。
 //!
-//! 保留 TUI 依赖的稳定身份（ServerIdentity / WriteTarget）、幂等策略与单条补发语义：
-//! 连接类错误且声明为幂等的已预检写入入队，重连后按当前 NamespaceScope 重建 NodeId 补发；
-//! 非幂等、结果未知、被拒绝、过期或目标 Server 变化都会丢弃。
-//! 与旧版相比不再提供 JSON 持久化/跨进程恢复（异步迁移阶段明确收缩能力）。
+//! 保留稳定身份（ServerIdentity / WriteTarget）、幂等策略与单条补发语义：
+//! 连接类错误且声明为幂等的已预检写入入队，重连后按当前 NamespaceScope 重建 NodeId，
+//! 核对业务点位路径并重新读取 UserAccessLevel / DataType / ValueRank 后才补发；
+//! 非幂等、结果未知、被拒绝、过期或目标 Server/节点变化都会丢弃。
+//! 条目与队列快照支持 JSON 序列化与原子落盘，Client TUI 借此在进程重启后恢复队列。
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -16,6 +17,10 @@ use anyhow::{Context, Result, bail, ensure};
 use opcua::types::{Array, ByteString, Guid, Identifier, Variant, VariantScalarTypeId};
 use serde_json::{Map, Value, json};
 
+use crate::client::attributes::{
+    read_data_type, read_enum_values, read_user_access_level, read_value_rank,
+};
+use crate::client::browse::resolve_path_scoped;
 use crate::client::handle::ClientHandle;
 use crate::client::namespace::NamespaceScope;
 use crate::client::node_ref::NodeRef;
@@ -595,7 +600,167 @@ fn drop_front(
     })
 }
 
+/// 待写入 Variant 的形态（用于与当前 DataType/ValueRank 做兼容性校验）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ValueShape {
+    Boolean,
+    Int32,
+    UInt32,
+    Int64,
+    Double,
+    String,
+    BooleanArray,
+    Int32Array,
+    DoubleArray,
+    StringArray,
+}
+
+impl ValueShape {
+    fn of(variant: &Variant) -> Result<Self> {
+        match variant {
+            Variant::Boolean(_) => Ok(Self::Boolean),
+            Variant::Int32(_) => Ok(Self::Int32),
+            Variant::UInt32(_) => Ok(Self::UInt32),
+            Variant::Int64(_) => Ok(Self::Int64),
+            Variant::Double(_) => Ok(Self::Double),
+            Variant::String(_) => Ok(Self::String),
+            Variant::Array(array) if array.dimensions.is_none() => match array.value_type {
+                VariantScalarTypeId::Boolean => Ok(Self::BooleanArray),
+                VariantScalarTypeId::Int32 => Ok(Self::Int32Array),
+                VariantScalarTypeId::Double => Ok(Self::DoubleArray),
+                VariantScalarTypeId::String => Ok(Self::StringArray),
+                other => bail!("队列写入值数组类型不受支持: {other:?}"),
+            },
+            other => bail!("队列写入值类型不受支持: {other:?}"),
+        }
+    }
+
+    fn is_array(self) -> bool {
+        matches!(
+            self,
+            Self::BooleanArray | Self::Int32Array | Self::DoubleArray | Self::StringArray
+        )
+    }
+
+    fn expected_type_name(self) -> &'static str {
+        match self {
+            Self::Boolean | Self::BooleanArray => "Boolean",
+            Self::Int32 | Self::Int32Array => "Int32",
+            Self::UInt32 => "UInt32",
+            Self::Int64 => "Int64",
+            Self::Double | Self::DoubleArray => "Double",
+            Self::String | Self::StringArray => "String",
+        }
+    }
+}
+
+/// 重连后按当前会话的 [`NamespaceScope`] 重新解析并校验写入目标。
+///
+/// 1. 按 `target.namespace_uri` 取当前索引并重建稳定 NodeId；
+/// 2. 条目带业务点位路径时按路径逐段 Browse 核对，要求与稳定 NodeId 指向同一节点；
+/// 3. 读取 `UserAccessLevel` / `DataType` / `ValueRank`，确认当前用户可写、
+///    写入值形态与节点类型及维度一致。
+pub async fn resolve_replay_target(
+    client: &ClientHandle,
+    scope: &NamespaceScope,
+    target: &WriteTarget,
+    variant: &Variant,
+) -> Result<NodeRef> {
+    let namespace_index = scope
+        .index_of(&target.namespace_uri)
+        .with_context(|| format!("当前 NamespaceArray 中找不到 URI {}", target.namespace_uri))?;
+    let rebuilt = target.to_node_id(namespace_index)?;
+
+    if let Some(point_path) = target
+        .point_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+    {
+        let normalized = scope.strip_alias_prefix(point_path);
+        let resolved = resolve_path_scoped(client, NodeRef::ns0(85), scope, normalized).await?;
+        match resolved {
+            Some(node) if node == rebuilt => {}
+            Some(node) => {
+                bail!("点位路径 {normalized} 解析到 {node}，与稳定节点身份重建的 {rebuilt} 不一致")
+            }
+            None => bail!("点位路径 {normalized} 无法解析（目标可能已删除或重命名）"),
+        }
+    }
+
+    validate_replay_target(client, &rebuilt, variant).await?;
+    Ok(rebuilt)
+}
+
+async fn validate_replay_target(
+    client: &ClientHandle,
+    node_id: &NodeRef,
+    variant: &Variant,
+) -> Result<()> {
+    let shape = ValueShape::of(variant)?;
+    let access = read_user_access_level(client, node_id.clone())
+        .await
+        .context("读取目标节点 UserAccessLevel 失败")?;
+    ensure!(access & 0x02 != 0, "目标节点当前用户没有写权限");
+    let value_rank = read_value_rank(client, node_id.clone())
+        .await
+        .context("读取目标节点 ValueRank 失败")?;
+    let expected_rank = if shape.is_array() { 1 } else { -1 };
+    ensure!(
+        value_rank == expected_rank,
+        "目标节点 ValueRank 已变化（写入值要求 {expected_rank}，当前 {value_rank}）"
+    );
+    let data_type_node = read_data_type(client, node_id.clone())
+        .await
+        .context("读取目标节点 DataType 失败")?;
+    let expected_name = shape.expected_type_name();
+    if data_type_node.data_type_name() == expected_name {
+        return Ok(());
+    }
+    // 自定义枚举在线上按 Int32 标量写入。
+    if shape == ValueShape::Int32
+        && !data_type_node.is_standard()
+        && read_enum_values(client, &data_type_node)
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+    {
+        return Ok(());
+    }
+    bail!(
+        "目标节点数据类型已变化（写入值类型 {expected_name}，当前 {} / {}）",
+        data_type_node,
+        data_type_node.data_type_name()
+    )
+}
+
+fn block_retryable(
+    queue: &mut WriteQueue,
+    mut item: QueuedWrite,
+    reason: String,
+) -> WriteQueueOutcome {
+    let label = item.label.clone();
+    if !item.mark_retryable() {
+        let state = item.state;
+        return WriteQueueOutcome::Dropped {
+            label,
+            state,
+            reason: format!("条目状态为 {state}，不可重试: {reason}"),
+        };
+    }
+    queue.items.push_front(item);
+    WriteQueueOutcome::Blocked {
+        label,
+        state: WriteQueueState::Retryable,
+        reason,
+    }
+}
+
 /// 尝试补发队首待写项；最多补一条。
+///
+/// 先按本次会话的 `scope` 重新解析并校验目标；连接类错误或超时保留队首等待重试，
+/// 目标变化/权限不足/类型变化等标记 `TargetChanged` 丢弃，绝不误写其他节点。
 pub async fn flush_one(
     client: &ClientHandle,
     queue: &mut WriteQueue,
@@ -631,32 +796,59 @@ pub async fn flush_one(
             ),
         );
     };
-    let node_id = match front.target.to_node_id(namespace_index) {
-        Ok(node_id) => node_id,
-        Err(error) => {
+    if let Err(error) = front.target.to_node_id(namespace_index) {
+        return drop_front(
+            queue,
+            WriteQueueState::TargetChanged,
+            format!("重建写入目标失败: {error:#}"),
+        );
+    }
+    let Some(variant) = front.write.variant().cloned() else {
+        return drop_front(
+            queue,
+            WriteQueueState::TargetChanged,
+            "队列写入条目缺少写入值",
+        );
+    };
+    let resolved = match tokio::time::timeout(
+        timeout,
+        resolve_replay_target(client, scope, &front.target, &variant),
+    )
+    .await
+    {
+        Ok(Ok(node_id)) => node_id,
+        Ok(Err(error)) if classify_write_error(&error) == WriteFailureKind::Retryable => {
+            let item = queue.items.pop_front()?;
+            return Some(block_retryable(
+                queue,
+                item,
+                format!("重连后目标解析遇到连接错误，未发送: {error:#}"),
+            ));
+        }
+        Ok(Err(error)) => {
             return drop_front(
                 queue,
                 WriteQueueState::TargetChanged,
-                format!("重建写入目标失败: {error:#}"),
+                format!("目标不可自动补发: {error:#}"),
             );
+        }
+        Err(_) => {
+            let item = queue.items.pop_front()?;
+            return Some(block_retryable(
+                queue,
+                item,
+                format!("重连后目标解析超时（{}ms），未发送", timeout.as_millis()),
+            ));
         }
     };
     let mut item = queue.items.pop_front()?;
-    item.write.set_node_id(node_id.clone());
+    item.write.set_node_id(resolved);
     match tokio::time::timeout(timeout, write_prepared(client, &item.write)).await {
         Ok(Ok(())) => Some(WriteQueueOutcome::Wrote { label: item.label }),
         Ok(Err(error)) => match classify_write_error(&error) {
             WriteFailureKind::Retryable => {
-                let _ = item.mark_retryable();
-                let state = item.state;
-                let label = item.label.clone();
                 let reason = format!("{error:#}");
-                queue.items.push_front(item);
-                Some(WriteQueueOutcome::Blocked {
-                    label,
-                    state,
-                    reason,
-                })
+                Some(block_retryable(queue, item, reason))
             }
             WriteFailureKind::Unknown => Some(WriteQueueOutcome::Dropped {
                 label: item.label,

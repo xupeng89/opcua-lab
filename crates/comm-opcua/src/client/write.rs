@@ -83,7 +83,8 @@ pub fn write_failure_kind(status: &StatusCode) -> WriteFailureKind {
 #[must_use]
 pub fn classify_write_error(error: &anyhow::Error) -> WriteFailureKind {
     error
-        .downcast_ref::<crate::error::OpcuaError>()
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<crate::error::OpcuaError>())
         .map(|error| match error {
             crate::error::OpcuaError::Status { code, .. } => write_failure_kind(code),
             crate::error::OpcuaError::Timeout(_) => WriteFailureKind::Unknown,
