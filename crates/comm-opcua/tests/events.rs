@@ -365,6 +365,59 @@ async fn event_history_read_filter_paginate_and_delete() {
     assert_eq!(liked.len(), 1, "Like 过滤应只保留 42.500 事件: {liked:?}");
     assert!(liked[0].message.contains("42.500"));
 
+    let single_filter = |operator: opcua::types::FilterOperator,
+                         operands: Vec<opcua::types::ExtensionObject>| {
+        let mut filter = event_filter_with_min_severity(0);
+        filter.where_clause = opcua::types::ContentFilter {
+            elements: Some(vec![opcua::types::ContentFilterElement {
+                filter_operator: operator,
+                filter_operands: Some(operands),
+            }]),
+        };
+        filter
+    };
+    let field_operand = |name: &str| {
+        opcua::types::ExtensionObject::from_message(opcua::types::SimpleAttributeOperand {
+            type_definition_id: opcua::types::ObjectTypeId::BaseEventType.into(),
+            browse_path: Some(vec![opcua::types::QualifiedName::new(0, name)]),
+            attribute_id: 13,
+            index_range: Default::default(),
+        })
+    };
+    let bitwise_filter = single_filter(
+        opcua::types::FilterOperator::BitwiseAnd,
+        vec![
+            field_operand("Severity"),
+            opcua::types::ExtensionObject::from_message(opcua::types::LiteralOperand {
+                value: opcua::types::Variant::UInt16(0x200),
+            }),
+        ],
+    );
+    let bitwise =
+        read_event_history_with_filter(&client, &plant, start, end, 10, &bitwise_filter, &[])
+            .await
+            .expect("read bitwise-filtered event history");
+    assert_eq!(bitwise.len(), 2, "Severity 600 应匹配 BitwiseAnd 0x200");
+
+    let is_null_time = single_filter(
+        opcua::types::FilterOperator::IsNull,
+        vec![field_operand("LocalTime")],
+    );
+    let null_times =
+        read_event_history_with_filter(&client, &plant, start, end, 10, &is_null_time, &[])
+            .await
+            .expect("read is-null event history");
+    assert_eq!(null_times.len(), 2, "LocalTime 恒为空应匹配 IsNull");
+    let is_null_message = single_filter(
+        opcua::types::FilterOperator::IsNull,
+        vec![field_operand("Message")],
+    );
+    let non_null =
+        read_event_history_with_filter(&client, &plant, start, end, 10, &is_null_message, &[])
+            .await
+            .expect("read is-null message event history");
+    assert!(non_null.is_empty(), "Message 非空不应匹配 IsNull");
+
     // 删除首个事件 + 一个未知 ID：逐条状态返回，只删除目标。
     let outcome = delete_event_history(
         &client,

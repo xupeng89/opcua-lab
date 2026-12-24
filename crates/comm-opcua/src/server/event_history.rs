@@ -301,6 +301,9 @@ enum FilterExpr {
         field: String,
         pattern: LikePattern,
     },
+    IsNull {
+        field: String,
+    },
     Not(usize),
     And(usize, usize),
     Or(usize, usize),
@@ -328,9 +331,12 @@ fn compile_where_clause(
     for (index, element) in elements.iter().enumerate() {
         exprs.push(compile_filter_expr(element, index, elements.len())?);
     }
-    let legacy_and = exprs
-        .iter()
-        .all(|expr| matches!(expr, FilterExpr::Compare { .. }));
+    let legacy_and = exprs.iter().all(|expr| {
+        matches!(
+            expr,
+            FilterExpr::Compare { .. } | FilterExpr::Like { .. } | FilterExpr::IsNull { .. }
+        )
+    });
     if let Some(FilterExpr::Not(target) | FilterExpr::And(target, _) | FilterExpr::Or(target, _)) =
         exprs.first()
         && *target >= exprs.len()
@@ -390,11 +396,27 @@ fn compile_filter_expr(
                 Ok(FilterExpr::Or(left, right))
             }
         }
+        FilterOperator::IsNull => {
+            if operands.len() != 1 {
+                return Err(StatusCode::BadHistoryOperationUnsupported);
+            }
+            let Some(field) = operands[0]
+                .inner_as::<SimpleAttributeOperand>()
+                .and_then(simple_attribute_name)
+            else {
+                return Err(StatusCode::BadHistoryOperationUnsupported);
+            };
+            Ok(FilterExpr::IsNull {
+                field: field.to_owned(),
+            })
+        }
         op @ (FilterOperator::Equals
         | FilterOperator::GreaterThan
         | FilterOperator::LessThan
         | FilterOperator::GreaterThanOrEqual
-        | FilterOperator::LessThanOrEqual) => {
+        | FilterOperator::LessThanOrEqual
+        | FilterOperator::BitwiseAnd
+        | FilterOperator::BitwiseOr) => {
             if operands.len() != 2 {
                 return Err(StatusCode::BadHistoryOperationUnsupported);
             }
@@ -405,6 +427,11 @@ fn compile_filter_expr(
                 return Err(StatusCode::BadHistoryOperationUnsupported);
             };
             let literal = literal_operand(&operands[1])?;
+            if matches!(op, FilterOperator::BitwiseAnd | FilterOperator::BitwiseOr)
+                && variant_integer(&literal).is_none()
+            {
+                return Err(StatusCode::BadHistoryOperationUnsupported);
+            }
             Ok(FilterExpr::Compare {
                 field: field.to_owned(),
                 op,
@@ -503,6 +530,9 @@ impl WhereFilter {
             } => compare_field(record, field, *op, literals),
             FilterExpr::Like { field, pattern } => variant_text(&record.field_variant(field))
                 .is_some_and(|text| pattern.matches(&text)),
+            FilterExpr::IsNull { field } => {
+                matches!(record.field_variant(field), Variant::Empty)
+            }
             FilterExpr::Not(target) => !self.eval_index(*target, record, memo, depth),
             FilterExpr::And(left, right) => {
                 self.eval_index(*left, record, memo, depth)
@@ -660,6 +690,13 @@ enum Number {
     Float(f64),
 }
 
+fn variant_integer(value: &Variant) -> Option<i128> {
+    match variant_number(value)? {
+        Number::Int(value) => Some(value),
+        Number::Float(_) => None,
+    }
+}
+
 fn variant_number(value: &Variant) -> Option<Number> {
     match value {
         Variant::SByte(v) => Some(Number::Int(i128::from(*v))),
@@ -762,6 +799,19 @@ fn compare_field(
         FilterOperator::InList => literals
             .iter()
             .any(|literal| variant_equals(&actual, literal)),
+        FilterOperator::BitwiseAnd | FilterOperator::BitwiseOr => {
+            let (Some(left), Some(right)) = (
+                variant_integer(&actual),
+                literals.first().and_then(variant_integer),
+            ) else {
+                return false;
+            };
+            match op {
+                FilterOperator::BitwiseAnd => (left & right) != 0,
+                FilterOperator::BitwiseOr => (left | right) != 0,
+                _ => false,
+            }
+        }
         _ => false,
     }
 }
@@ -909,6 +959,67 @@ mod tests {
                 StatusCode::BadHistoryOperationUnsupported
             );
         }
+    }
+
+    #[test]
+    fn is_null_and_bitwise_filters_work_and_cast_is_unsupported() {
+        let single = |operator: FilterOperator, operands: Vec<ExtensionObject>| EventFilter {
+            select_clauses: filter("Severity", Variant::UInt16(0)).select_clauses,
+            where_clause: ContentFilter {
+                elements: Some(vec![ContentFilterElement {
+                    filter_operator: operator,
+                    filter_operands: Some(operands),
+                }]),
+            },
+        };
+        let now = SystemTime::now();
+        let mut event = record(1, now, 600, "Temperature high");
+        event
+            .fields
+            .insert("Note".to_owned(), Variant::String("present".into()));
+        event.fields.insert("Counter".to_owned(), Variant::Int32(0));
+        let literal = |value: Variant| ExtensionObject::from_message(LiteralOperand { value });
+
+        let is_null = |field: &str| {
+            compile_event_filter(&single(FilterOperator::IsNull, vec![operand(field)])).unwrap()
+        };
+        assert!(is_null("LocalTime").matches(&event));
+        assert!(is_null("MissingField").matches(&event));
+        assert!(!is_null("Message").matches(&event));
+        assert!(!is_null("Note").matches(&event));
+
+        let bitwise = |operator, field: &str, value: Variant| {
+            compile_event_filter(&single(operator, vec![operand(field), literal(value)]))
+        };
+        let bitwise_and = |field: &str, value: Variant| {
+            compile_event_filter(&single(
+                FilterOperator::BitwiseAnd,
+                vec![operand(field), literal(value)],
+            ))
+            .unwrap()
+        };
+        let bitwise_or = |field: &str, value: Variant| {
+            compile_event_filter(&single(
+                FilterOperator::BitwiseOr,
+                vec![operand(field), literal(value)],
+            ))
+            .unwrap()
+        };
+        // 600 = 0x258：与 0x200 非零，与 0x1 为零；0 | 0 为零。
+        assert!(bitwise_and("Severity", Variant::UInt16(0x200)).matches(&event));
+        assert!(!bitwise_and("Severity", Variant::UInt16(0x1)).matches(&event));
+        assert!(bitwise_or("Severity", Variant::UInt16(0x1)).matches(&event));
+        assert!(!bitwise_or("Counter", Variant::Int32(0)).matches(&event));
+
+        assert_eq!(
+            bitwise(FilterOperator::BitwiseAnd, "Severity", Variant::Double(1.0)).unwrap_err(),
+            StatusCode::BadHistoryOperationUnsupported
+        );
+        assert_eq!(
+            compile_event_filter(&single(FilterOperator::Cast, vec![operand("Severity")]))
+                .unwrap_err(),
+            StatusCode::BadHistoryOperationUnsupported
+        );
     }
 
     #[test]
