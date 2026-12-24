@@ -100,11 +100,20 @@ pub enum AggregateKind {
     Range,
     Delta,
     Count,
+    Start,
+    End,
+    StartBound,
+    EndBound,
+    DeltaBounds,
     DurationGood,
     DurationBad,
     PercentGood,
     PercentBad,
     WorstQuality,
+    StandardDeviationSample,
+    VarianceSample,
+    StandardDeviationPopulation,
+    VariancePopulation,
 }
 
 /// 聚合结果值（`Count` 为 UInt32，`WorstQuality` 为 StatusCode，其余聚合为 Double；
@@ -873,6 +882,9 @@ fn aggregate_bucket(
             kind,
             AggregateKind::TimeAverage
                 | AggregateKind::Total
+                | AggregateKind::StartBound
+                | AggregateKind::EndBound
+                | AggregateKind::DeltaBounds
                 | AggregateKind::DurationGood
                 | AggregateKind::DurationBad
                 | AggregateKind::PercentGood
@@ -890,6 +902,65 @@ fn aggregate_bucket(
             average
         };
         return Some((AggregateValue::Double(value), quality, None));
+    }
+    if matches!(kind, AggregateKind::Start | AggregateKind::End) {
+        let selected = if kind == AggregateKind::Start {
+            bucket_samples
+                .iter()
+                .find(|sample| numeric_value(&sample.value).is_some())
+        } else {
+            bucket_samples
+                .iter()
+                .rev()
+                .find(|sample| numeric_value(&sample.value).is_some())
+        }?;
+        let value = numeric_value(&selected.value)?;
+        return Some((
+            AggregateValue::Double(value),
+            selected.quality,
+            Some(selected.timestamp),
+        ));
+    }
+    if matches!(
+        kind,
+        AggregateKind::StartBound | AggregateKind::EndBound | AggregateKind::DeltaBounds
+    ) {
+        let start = at_time_sample(samples, bucket_start, true).and_then(|(sample, _)| {
+            numeric_value(&sample.value).map(|value| (value, sample.quality))
+        });
+        let end = at_time_sample(samples, bucket_end, true).and_then(|(sample, _)| {
+            numeric_value(&sample.value).map(|value| (value, sample.quality))
+        });
+        match kind {
+            AggregateKind::StartBound => {
+                let (value, quality) = start?;
+                return Some((AggregateValue::Double(value), quality, Some(bucket_start)));
+            }
+            AggregateKind::EndBound => {
+                let (value, quality) = end?;
+                return Some((AggregateValue::Double(value), quality, Some(bucket_start)));
+            }
+            AggregateKind::DeltaBounds => {
+                let (start_value, start_quality) = start?;
+                let (end_value, end_quality) = end?;
+                if start_quality == PointQuality::Bad || end_quality == PointQuality::Bad {
+                    return None;
+                }
+                let quality = if start_quality == PointQuality::Uncertain
+                    || end_quality == PointQuality::Uncertain
+                {
+                    PointQuality::Uncertain
+                } else {
+                    PointQuality::Good
+                };
+                return Some((
+                    AggregateValue::Double(end_value - start_value),
+                    quality,
+                    Some(bucket_start),
+                ));
+            }
+            _ => unreachable!(),
+        }
     }
     if kind == AggregateKind::WorstQuality {
         let mut worst = PointQuality::Good;
@@ -996,12 +1067,47 @@ fn aggregate_bucket(
         AggregateKind::Delta => {
             AggregateValue::Double(values.last().copied().unwrap_or(0.0) - values[0])
         }
+        AggregateKind::StandardDeviationSample
+        | AggregateKind::VarianceSample
+        | AggregateKind::StandardDeviationPopulation
+        | AggregateKind::VariancePopulation => {
+            let count = values.len() as f64;
+            let mean = values.iter().sum::<f64>() / count;
+            let sum_squares = values
+                .iter()
+                .map(|value| (value - mean).powi(2))
+                .sum::<f64>();
+            let variance = match kind {
+                AggregateKind::VariancePopulation | AggregateKind::StandardDeviationPopulation => {
+                    sum_squares / count
+                }
+                AggregateKind::VarianceSample | AggregateKind::StandardDeviationSample => {
+                    if values.len() <= 1 {
+                        0.0
+                    } else {
+                        sum_squares / (count - 1.0)
+                    }
+                }
+                _ => unreachable!(),
+            };
+            let result = match kind {
+                AggregateKind::StandardDeviationSample
+                | AggregateKind::StandardDeviationPopulation => variance.sqrt(),
+                _ => variance,
+            };
+            AggregateValue::Double(result)
+        }
         AggregateKind::Count => {
             AggregateValue::UInt32(u32::try_from(values.len()).unwrap_or(u32::MAX))
         }
         AggregateKind::Interpolative
         | AggregateKind::TimeAverage
         | AggregateKind::Total
+        | AggregateKind::Start
+        | AggregateKind::End
+        | AggregateKind::StartBound
+        | AggregateKind::EndBound
+        | AggregateKind::DeltaBounds
         | AggregateKind::DurationGood
         | AggregateKind::DurationBad
         | AggregateKind::PercentGood
@@ -2383,5 +2489,93 @@ access = "read_only"
             worst_uncertain.samples[0].value,
             AggregateValue::StatusCode(StatusCode::Uncertain)
         );
+    }
+    #[test]
+    fn read_processed_supports_bounds_start_end_and_statistics() {
+        let config = points_config(
+            "[history]\nenabled = true\ncapacity = 16\n",
+            r#"
+[[points]]
+id = "temp"
+parent = "Plant"
+browse_name = "Temp"
+display_name = "Temp"
+data_type = "double"
+initial_value = 0.0
+access = "read_only"
+"#,
+        );
+        let store = HistoryStore::from_config(&config).unwrap().unwrap();
+        let start = UNIX_EPOCH + Duration::from_secs(10_000);
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        store.update_data(
+            "temp",
+            HistoryUpdateMode::Insert,
+            &[
+                sample(at(0), 10.0),
+                sample(at(10), 20.0),
+                sample(at(20), 30.0),
+            ],
+            None,
+        );
+        let read = |kind| {
+            store
+                .read_processed_page(
+                    "temp",
+                    at(0),
+                    at(30),
+                    Duration::from_secs(30),
+                    kind,
+                    AggregateConfig::default(),
+                    0,
+                )
+                .unwrap()
+        };
+        let double = |kind| match read(kind).samples[0].value {
+            AggregateValue::Double(value) => value,
+            other => panic!("预期 Double，实际 {other:?}"),
+        };
+        let start_value = read(AggregateKind::Start);
+        assert_eq!(start_value.samples[0].value, AggregateValue::Double(10.0));
+        assert_eq!(start_value.samples[0].timestamp, at(0));
+        let end_value = read(AggregateKind::End);
+        assert_eq!(end_value.samples[0].value, AggregateValue::Double(30.0));
+        assert_eq!(end_value.samples[0].timestamp, at(20));
+        assert_eq!(double(AggregateKind::StartBound), 10.0);
+        assert_eq!(double(AggregateKind::EndBound), 30.0);
+        assert_eq!(double(AggregateKind::DeltaBounds), 20.0);
+        assert!((double(AggregateKind::VariancePopulation) - 200.0 / 3.0).abs() < 1e-9);
+        assert!((double(AggregateKind::VarianceSample) - 100.0).abs() < 1e-9);
+        assert!(
+            (double(AggregateKind::StandardDeviationPopulation) - (200.0_f64 / 3.0).sqrt()).abs()
+                < 1e-9
+        );
+        assert!((double(AggregateKind::StandardDeviationSample) - 10.0).abs() < 1e-9);
+        assert_eq!(read(AggregateKind::EndBound).samples[0].timestamp, at(0));
+        assert_eq!(
+            read(AggregateKind::Start).samples[0].quality,
+            PointQuality::Good
+        );
+
+        // 单样本时样本方差/标准差按规范返回 0。
+        let single = HistoryStore::from_config(&config).unwrap().unwrap();
+        single.update_data(
+            "temp",
+            HistoryUpdateMode::Insert,
+            &[sample(at(0), 42.0)],
+            None,
+        );
+        let single_read = single
+            .read_processed_page(
+                "temp",
+                at(0),
+                at(10),
+                Duration::from_secs(10),
+                AggregateKind::VarianceSample,
+                AggregateConfig::default(),
+                0,
+            )
+            .unwrap();
+        assert_eq!(single_read.samples[0].value, AggregateValue::Double(0.0));
     }
 }

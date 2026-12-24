@@ -213,11 +213,20 @@ pub enum HistoryAggregate {
     Range,
     Delta,
     Count,
+    Start,
+    End,
+    StartBound,
+    EndBound,
+    DeltaBounds,
     DurationGood,
     DurationBad,
     PercentGood,
     PercentBad,
     WorstQuality,
+    StandardDeviationSample,
+    VarianceSample,
+    StandardDeviationPopulation,
+    VariancePopulation,
 }
 
 impl HistoryAggregate {
@@ -236,11 +245,26 @@ impl HistoryAggregate {
             Self::Range => NodeId::from(ObjectId::AggregateFunction_Range),
             Self::Delta => NodeId::from(ObjectId::AggregateFunction_Delta),
             Self::Count => NodeId::from(ObjectId::AggregateFunction_Count),
+            Self::Start => NodeId::from(ObjectId::AggregateFunction_Start),
+            Self::End => NodeId::from(ObjectId::AggregateFunction_End),
+            Self::StartBound => NodeId::from(ObjectId::AggregateFunction_StartBound),
+            Self::EndBound => NodeId::from(ObjectId::AggregateFunction_EndBound),
+            Self::DeltaBounds => NodeId::from(ObjectId::AggregateFunction_DeltaBounds),
             Self::DurationGood => NodeId::from(ObjectId::AggregateFunction_DurationGood),
             Self::DurationBad => NodeId::from(ObjectId::AggregateFunction_DurationBad),
             Self::PercentGood => NodeId::from(ObjectId::AggregateFunction_PercentGood),
             Self::PercentBad => NodeId::from(ObjectId::AggregateFunction_PercentBad),
             Self::WorstQuality => NodeId::from(ObjectId::AggregateFunction_WorstQuality),
+            Self::StandardDeviationSample => {
+                NodeId::from(ObjectId::AggregateFunction_StandardDeviationSample)
+            }
+            Self::VarianceSample => NodeId::from(ObjectId::AggregateFunction_VarianceSample),
+            Self::StandardDeviationPopulation => {
+                NodeId::from(ObjectId::AggregateFunction_StandardDeviationPopulation)
+            }
+            Self::VariancePopulation => {
+                NodeId::from(ObjectId::AggregateFunction_VariancePopulation)
+            }
         }
     }
 }

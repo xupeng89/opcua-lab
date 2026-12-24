@@ -998,6 +998,31 @@ async fn server_history_read_processed_aggregates_and_pagination() {
         (HistoryAggregate::DurationBad, 0.0, "duration_bad"),
         (HistoryAggregate::PercentGood, 100.0, "percent_good"),
         (HistoryAggregate::PercentBad, 0.0, "percent_bad"),
+        (HistoryAggregate::Start, 1.0, "start"),
+        (HistoryAggregate::End, 4.0, "end"),
+        (HistoryAggregate::StartBound, 1.0, "start_bound"),
+        (HistoryAggregate::EndBound, 4.0, "end_bound"),
+        (HistoryAggregate::DeltaBounds, 3.0, "delta_bounds"),
+        (
+            HistoryAggregate::StandardDeviationSample,
+            (5.0_f64 / 3.0).sqrt(),
+            "std_sample",
+        ),
+        (
+            HistoryAggregate::VarianceSample,
+            5.0 / 3.0,
+            "variance_sample",
+        ),
+        (
+            HistoryAggregate::StandardDeviationPopulation,
+            1.25_f64.sqrt(),
+            "std_population",
+        ),
+        (
+            HistoryAggregate::VariancePopulation,
+            1.25,
+            "variance_population",
+        ),
     ] {
         let page = read_history_processed(&client, temp.clone(), &options(aggregate, 120_000.0))
             .await
@@ -1017,6 +1042,34 @@ async fn server_history_read_processed_aggregates_and_pagination() {
             }
             other => panic!("{label} 预期 Double，实际 {other:?}"),
         }
+    }
+
+    for (aggregate, expected_secs, label) in [
+        (HistoryAggregate::Start, 0, "start"),
+        (HistoryAggregate::End, 3, "end"),
+    ] {
+        let page = read_history_processed(&client, temp.clone(), &options(aggregate, 120_000.0))
+            .await
+            .unwrap_or_else(|error| panic!("{label} 失败: {error}"));
+        assert_eq!(
+            page.values[0].source_timestamp,
+            Some(system_time_to_datetime(at(expected_secs))),
+            "{label} 应使用实际样本时间戳"
+        );
+    }
+    for (aggregate, label) in [
+        (HistoryAggregate::StartBound, "start_bound"),
+        (HistoryAggregate::EndBound, "end_bound"),
+        (HistoryAggregate::DeltaBounds, "delta_bounds"),
+    ] {
+        let page = read_history_processed(&client, temp.clone(), &options(aggregate, 120_000.0))
+            .await
+            .unwrap_or_else(|error| panic!("{label} 失败: {error}"));
+        assert_eq!(
+            page.values[0].source_timestamp,
+            Some(system_time_to_datetime(at(0))),
+            "{label} 应使用区间起点时间戳"
+        );
     }
 
     let minimum_actual = read_history_processed(

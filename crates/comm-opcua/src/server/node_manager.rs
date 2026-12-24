@@ -1174,6 +1174,24 @@ fn aggregate_kind(node_id: &NodeId) -> Option<AggregateKind> {
         Some(AggregateKind::Delta)
     } else if node_id == &NodeId::from(ObjectId::AggregateFunction_Count) {
         Some(AggregateKind::Count)
+    } else if node_id == &NodeId::from(ObjectId::AggregateFunction_Start) {
+        Some(AggregateKind::Start)
+    } else if node_id == &NodeId::from(ObjectId::AggregateFunction_End) {
+        Some(AggregateKind::End)
+    } else if node_id == &NodeId::from(ObjectId::AggregateFunction_StartBound) {
+        Some(AggregateKind::StartBound)
+    } else if node_id == &NodeId::from(ObjectId::AggregateFunction_EndBound) {
+        Some(AggregateKind::EndBound)
+    } else if node_id == &NodeId::from(ObjectId::AggregateFunction_DeltaBounds) {
+        Some(AggregateKind::DeltaBounds)
+    } else if node_id == &NodeId::from(ObjectId::AggregateFunction_StandardDeviationSample) {
+        Some(AggregateKind::StandardDeviationSample)
+    } else if node_id == &NodeId::from(ObjectId::AggregateFunction_VarianceSample) {
+        Some(AggregateKind::VarianceSample)
+    } else if node_id == &NodeId::from(ObjectId::AggregateFunction_StandardDeviationPopulation) {
+        Some(AggregateKind::StandardDeviationPopulation)
+    } else if node_id == &NodeId::from(ObjectId::AggregateFunction_VariancePopulation) {
+        Some(AggregateKind::VariancePopulation)
     } else if node_id == &NodeId::from(ObjectId::AggregateFunction_DurationGood) {
         Some(AggregateKind::DurationGood)
     } else if node_id == &NodeId::from(ObjectId::AggregateFunction_DurationBad) {
