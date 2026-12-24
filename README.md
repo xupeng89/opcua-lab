@@ -8,7 +8,7 @@
 
 - Rust 2024 edition，Cargo workspace 多 crate
 - `async-opcua` 0.20.1（`features = ["all"]`，lib 名 `opcua`）纯 Rust 协议栈 + Tokio 异步运行时（不再需要 C/CMake/mbedTLS）
-- 配置全部走 TOML（`config/server_common.toml` + `server_8840.toml` / `server_8841.toml`、`client.toml`、`points.toml`）
+- 配置全部走 TOML（`config/server_common.toml` + `server_8840.toml` / `server_8841.toml`、`client.toml`、`points.toml`、独立 LDS 的 `lds.toml`）
 - 界面为 Ratatui 终端
 
 ## 仓库结构
@@ -107,19 +107,44 @@ config/pki/
 ./scripts/rotate-server-cert.sh config/pki server_secondary  # 轮换 8841 的 server_secondary.der
 ```
 
-服务端约 1 秒内自动重载新证书，客户端不用改信任目录。脚本不生成 CRL；配置了 `crl_list` 时按 [docs/安全配置与多实例.md](docs/安全配置与多实例.md) 用 `openssl ca -gencrl` 生成并转 DER。
+轮换/导入只替换证书与私钥文件；当前迁移版不支持服务端证书热轮换，需重启 Server 才会加载新证书（CA 不变时客户端不用改信任目录）。脚本不生成 CRL；配置了 `crl_list` 时按 [docs/安全配置与多实例.md](docs/安全配置与多实例.md) 用 `openssl ca -gencrl` 生成并转 DER。
 
 证书、私钥、信任目录在 `config/server_common.toml`（公共默认值）与 `config/server_8840.toml` / `server_8841.toml`（各实例证书路径）、`config/client.toml` 的 `[connections.opcua.security]` 中配置；`certificate` 支持 DER/PEM，`private_key` 支持 DER/PEM，`trust_list` 目录内的信任证书必须是 DER。
 
 ### 3. 构建
 
-服务端监控端会拉起**同目录**的 `opcua-server` 可执行文件，所以先构建它，再构建两个 TUI：
+服务端监控端会拉起**同目录**的 `opcua-server` 可执行文件，所以先构建它，再构建两个 TUI（需要标准 LDS 发现时一并构建 `opcua-lds`）：
 
 ```sh
-cargo build -p opcua-server -p opcua-client-tui -p opcua-server-tui
+cargo build -p opcua-server -p opcua-client-tui -p opcua-server-tui -p opcua-lds
 ```
 
-### 4. 启动 Server 与 Client
+### 4. 启动独立 LDS（可选，标准发现）
+
+标准发现由独立进程 `opcua-lds` 提供：async-opcua 0.20.1 服务端不提供内嵌 LDS Server（`lds_server.enabled` 必须保持 `false`，开启会被启动预检拒绝）。需要 Server 自动注册、Client TUI 按 `l` 查询时，先另开一个终端启动它（端口 4840，配置独立于业务 Server）：
+
+```sh
+cargo run -p opcua-lds -- --config config/lds.toml
+
+# 带 TUI 启动：实时显示当前已注册的服务（q / Esc / Ctrl-C 退出）
+cargo run -p opcua-lds -- --config config/lds.toml --tui
+
+# 编译后直接运行（等价）
+./target/debug/opcua-lds --config config/lds.toml --tui
+
+# 查看参数与默认配置路径
+cargo run -p opcua-lds -- --help
+```
+
+- 默认配置 `config/lds.toml`，监听 `0.0.0.0:4840`，端点 `opc.tcp://<host>:4840/UADiscovery`；支持 `-c/--config <path>`、`--config=<path>`、`--tui`、`-h/--help`。
+- `--tui` 在启动 LDS 的同进程内打开只读监控界面：顶部显示端点、已注册数量 / 容量、TTL 与清理周期，表格按注册顺序列出 `#`（record_id）、名称、类型、Server URI、Discovery URL 与最近刷新时间（每 0.5s 自动刷新，`r` 立即刷新）；不带 `--tui` 时仍是纯日志模式。
+- 只提供 SecurityPolicy None / 匿名通道的发现服务：`RegisterServer` / `RegisterServer2` / `FindServers` / `FindServersOnNetwork` / `GetEndpoints`，注册表带 TTL 清理与容量淘汰。
+- 启动日志会打印端点与注册表策略（TTL / 容量 / 清理周期）；`Ctrl-C`、`SIGTERM`、`SIGHUP` 优雅退出并释放 4840。
+- `config/server_common.toml`、`server-no-security.toml` 与 `client.toml` 的 `discovery.lds.enabled` 默认均为 `true`，指向 `opc.tcp://127.0.0.1:4840`：LDS 启动后，业务 Server 启动时自动注册、每 30s 刷新、停服注销，Client TUI 按 `l` 可发现。
+- 未启动 LDS 时：Server 只在日志打印注册/刷新失败并继续重试，不影响业务服务；Client TUI 按 `l` 报连接失败，可改用 `d` 扫描、`m` mDNS 或 `a` 手动添加。
+- 自检（LDS 与业务 Server 都启动后另开终端执行）：`cargo run -p comm-opcua --example lds_check -- opc.tcp://127.0.0.1:4840`，应列出 LDS 自身与已注册的业务 Server。
+
+### 5. 启动 Server 与 Client
 
 终端 A：启动服务端监控端（同时拉起 `opcua-server` 子进程，退出时停止子进程）：
 
@@ -154,9 +179,9 @@ config/server-no-security.toml  8850 无安全档（独立完整配置，不继�
 config/lds.toml                 独立 LDS（opcua-lds）专用配置：应用标识、监听 0.0.0.0:4840、注册表 TTL/容量
 ```
 
-继承规则：子文件同名字段覆盖公共默认值；表逐层合并，数组（`users`）整体替换；只支持一层继承，公共配置里不能写 `[[connections]]`；热重载只监听入口文件（`server_8840.toml` / `server_8841.toml`），改 `server_common.toml` 后需重启进程。
+继承规则：子文件同名字段覆盖公共默认值；表逐层合并，数组（`users`）整体替换；只支持一层继承，公共配置里不能写 `[[connections]]`。当前 async-opcua 迁移版**不包含配置/点位热重载**：修改任意 server 配置（包括 `server_common.toml`）、`points.toml` 或证书后都需要重启 Server 生效。
 
-`no_security` 的业务端点使用 `8850`，与安全档的 `8840/8841` 错开。async-opcua 0.20.1 服务端不提供内嵌 LDS Server（`lds_server.enabled` 必须保持 `false`，开启会被启动预检拒绝），标准发现改为独立进程 `opcua-lds`：它按 `config/lds.toml` 监听 `0.0.0.0:4840`，提供 `RegisterServer` / `RegisterServer2` / `FindServers` / `FindServersOnNetwork` / `GetEndpoints`（SecurityPolicy None、匿名）。`server_common.toml`、`server-no-security.toml` 与 `client.toml` 的 `discovery.lds.enabled` 默认均为 `true`，指向 `opc.tcp://127.0.0.1:4840`：启动 LDS 后 Server 自动注册并按 30s 周期刷新、停服注销，Client TUI 按 `l` 可发现；LDS 未启动时只打失败日志，不影响业务服务。
+`no_security` 的业务端点使用 `8850`，与安全档的 `8840/8841` 错开。`lds_server.enabled` 必须保持 `false`，标准发现统一使用独立进程 `opcua-lds`（启动命令与行为见第 4 步）。
 
 `--config` / `--points` 仍保留为直接指定文件的逃生口，但不要和 `--profile` 混用；两个都给出时不会读取 `active.toml`。TUI 会把解析后的实际路径同时用于自身和它拉起的 `opcua-server` 子进程。UaExpert 直连 `no_security` 端点时，Endpoint 写 `opc.tcp://127.0.0.1:8850`（跨机改成 Server 的局域网 IP），安全策略选 `None / None`、认证选 `Anonymous`；发现优先用 mDNS，或启动独立 `opcua-lds` 后通过 LDS 发现。
 
@@ -170,7 +195,7 @@ cargo run -p opcua-server-tui -- --profile secure_8841
 
 `--server <id>` 用于在包含多条连接的配置里指定主面板监控对象（拆分后的单连接配置可不传）。
 
-Server TUI 顶部 `Server overview` 汇总实例/端点、连接状态、会话数、点位数与质量统计；宽屏追加 uptime 与进程 CPU/RSS，终端高度不足 30 行时自动进入 compact。右侧 `Server instances` 列出本进程拉起的其他启用实例（拆分后每个进程只有当前一个实例），底部默认 `Server log`（`e` 聚焦，`Tab` 切换 `UA events`；默认保留最近 20 条，可在 `config/active.toml` 的 `[tui].log_lines` 调整；聚焦后 `↑↓` / `PgUp` / `PgDn` / `Home` / `End` 滚动查看历史、`x` 清空）。
+Server TUI 分三页：`F1` Overview 首页（实例/端点、连接状态、会话数、点位数、质量统计，宽屏追加 uptime 与进程 CPU/RSS，高度不足 30 行进入 compact；主体为 `Server log`，`Tab` 切 `UA events`，默认保留最近 20 条，可在 `config/active.toml` 的 `[tui].log_lines` 调整）、`F2` Views（组服务端 View 并按 `s` 写回 `points.toml`）、`F3` View Data（当前单个 View 的节点树/实时值/点位详情，`[` / `]` 切 View）。`i` 点位页与 `S` 安全页为覆盖层。F2 保存 View、点位页编辑写回 `points.toml` 后，当前迁移版需**重启 Server** 才生效（无热重载）。
 
 数据源可选（`--source` 会透传给 `opcua-server` 子进程）：
 
@@ -185,19 +210,7 @@ cargo run -p opcua-server-tui -- --source static
 cargo run -p opcua-server -- --source static
 ```
 
-需要标准 LDS 发现（Server 注册 + 客户端 TUI 按 `l` 查询）时，另开一个终端启动独立 LDS（端口 4840，配置独立于业务 Server）：
-
-```sh
-cargo run -p opcua-lds -- --config config/lds.toml
-
-# 带 TUI 启动：实时显示当前已注册的服务（q / Esc / Ctrl-C 退出）
-cargo run -p opcua-lds -- --config config/lds.toml --tui
-
-# 编译后直接运行（等价）
-./target/debug/opcua-lds --config config/lds.toml --tui
-```
-
-- `--tui` 在启动 LDS 的同进程内打开只读监控界面：顶部显示端点、已注册数量 / 容量、TTL 与清理周期，表格按注册顺序列出 `#`（record_id）、名称、类型、Server URI、Discovery URL 与最近刷新时间（每 0.5s 自动刷新，`r` 立即刷新）；不带 `--tui` 时仍是纯日志模式。
+需要标准 LDS 发现（Server 注册 + 客户端 TUI 按 `l` 查询）时，先按第 4 步另开终端启动 `opcua-lds`。
 
 终端 B：启动客户端调试端：
 
@@ -225,7 +238,7 @@ cargo run -p opcua-server
 
 但不要同时手动启动 `opcua-server` 和 Server TUI：两者默认都走 `secure_8840`，会同时监听 8840 导致后启动的失败；8841 同理，`secure_8841` 只跑一份。
 
-### 5. 客户端常用操作
+### 6. 客户端常用操作
 
 | 按键                                  | 作用                                                                |
 | ------------------------------------- | ------------------------------------------------------------------- |
@@ -271,7 +284,7 @@ cargo run -p opcua-server
 
 按 `K` 打开当前 Server 标签的证书页：查看证书摘要；`g` 生成客户端证书（有本地 CA 时 CA 签发）、`e` 导出 CSR、`a` 用本地 CA 代签 CSR、`i` 导入已有证书/私钥（校验密钥匹配、Application URI 与有效期）、`[` / `]` 切换多证书组、`s` 通过 GetEndpoints 读取并展示服务端证书（校验 endpoint SAN，显示到期日与信任状态）、`u` 或 `t` 信任服务端证书/CA；动作需 `y` 二次确认，路径写回 `client.toml`，已有证书先备份。
 
-### 5.1 当前项目保存
+### 6.1 当前项目保存
 
 Client TUI 默认读写 `config/client_project.toml`，按 `S` 保存，`q` / `Ctrl-C` 退出前也会保存。项目文件只保存工作区状态：激活的 Server 标签、每个连接的方式/浏览根、Watch View 及点位/启停状态；连接端点、安全策略、证书和密码仍以 `client.toml` 为准，不会复制到项目文件。
 
@@ -282,7 +295,7 @@ cargo run -p opcua-client-tui -- --project config/lab-a.toml
 
 项目文件不存在时使用默认工作区；文件解析失败会显示在顶部状态行并继续启动，不会覆盖坏文件。
 
-### 6. 打包可执行文件（release）
+### 7. 打包可执行文件（release）
 
 仓库不提交二进制，也没有安装器；发布版需要自己构建。`opcua-server` 与 `opcua-server-tui` 必须放在**同一目录**，因为 Server TUI 会拉起同目录的 `opcua-server`；需要标准 LDS 发现时把 `opcua-lds` 一并构建分发：
 
@@ -336,44 +349,51 @@ opcua-lab-release/
 
 脚本用临时配置和空闲端口启动 release `opcua-server`，确认 TCP 可连接、日志无 panic、SIGTERM 正常退出，并确认两个 TUI 二进制参数解析入口可运行；不依赖本机 `config/`。CI 的 `release` job 在 ubuntu-22.04（glibc 2.35）上执行同一脚本，详见 [CI 与性能基准](docs/CI-与性能基准.md)。
 
-### 7. Windows 说明
+### 8. Windows 说明
 
 **Ratatui 不是 Unix-only**：它本身只是终端渲染库，配 `crossterm` 后端在 Windows 10/11 上可用，Server/Client TUI 都能跑。`tokio::signal` 的 HUP/TERM 处理已用 `#[cfg(unix)]` 隔离，Windows 走 `Ctrl-C` 分支。
 
-Windows 上真正的门槛是**编译 open62541/mbedTLS**，不是 TUI：
+迁移到 async-opcua 后是纯 Rust 构建，不再需要 CMake / mbedTLS，也没有 open62541 原生编译步骤：
 
-- Rust 使用 MSVC toolchain（`x86_64-pc-windows-msvc`）
-- 安装 Visual Studio Build Tools，勾选“使用 C++ 的桌面开发”和 Windows SDK
-- 安装 CMake 并加入 `PATH`；`open62541-sys` 会用 CMake 编译内置 open62541 + mbedTLS
+- Rust 使用 MSVC toolchain（`x86_64-pc-windows-msvc`）；链接仍需要 MSVC linker，可安装 Visual Studio Build Tools（勾选“使用 C++ 的桌面开发”和 Windows SDK）
+- 证书脚本是 bash：用 Git Bash / WSL 执行 `./scripts/gen-dev-certs.sh`，或把已生成的 `config/pki` 一起复制过去（仅实验环境）；`openssl` 需可用
 - 建议在 Windows Terminal 里运行；老版控制台请先 `chcp 65001`，否则中文/边框可能异常
-- 证书脚本是 bash：用 Git Bash / WSL 执行 `./scripts/gen-dev-certs.sh`，或把已生成的 `config/pki` 一起复制过去（仅实验环境）
-- mDNS 首次运行会被 Windows 防火墙询问，需允许专用网络；否则只能扫描发现或手动添加端点
-- 不能把 macOS/Linux 的二进制直接复制到 Windows；也不建议从 macOS 交叉编译（open62541 的 CMake/C 依赖很容易失败），优先在 Windows 本机或 CI 构建
-- CI 已有 `windows` job 验证 `windows-latest`（MSVC）下全 workspace/all-targets 编译与核心 crate 单测；该 job 尚未实跑，完整集成测试、证书脚本与发布包冒烟仍以 Unix 为先，详见 [CI 与性能基准](docs/CI-与性能基准.md)
+- mDNS 首次运行会被 Windows 防火墙询问，需允许专用网络；否则只能扫描发现、LDS 发现或手动添加端点
+- 不能把 macOS/Linux 的二进制直接复制到 Windows；优先在 Windows 本机或 CI 构建。本机可用 `cargo check --workspace --all-targets --target x86_64-pc-windows-gnu` 做交叉编译检查（仅编译，未在 Windows 运行）
+- CI 已有 `windows` job（`windows-latest` / MSVC）编译全 workspace 与核心 crate 单测，但尚未在托管 runner 实跑；Windows 真机完整集成测试、证书脚本与发布包冒烟仍待补，详见 [CI 与性能基准](docs/CI-与性能基准.md)
 
-### 8. 验证与测试
+### 9. 验证与测试
 
 ```sh
-# 全量单测 + 集成测试
-cargo test --workspace
+# 全量单测 + 集成测试（离线数据已缓存时可加 --offline）
+cargo test --workspace --offline
 
-# 静态检查
-cargo clippy --workspace --all-targets
+# 静态检查与格式
+cargo clippy --workspace --all-targets --offline -- -D warnings
+cargo fmt --all -- --check
 
-# mDNS 自检（另开终端；期望看到 first ...ms / window ...）
+# mDNS 自检（先启动 Server；另开终端执行，期望浏览到本机实例并 GetEndpoints）
 cargo run -p comm-opcua --example mdns_check
+
+# LDS 自检（先启动 opcua-lds 与业务 Server）
+cargo run -p comm-opcua --example lds_check -- opc.tcp://127.0.0.1:4840
+
+# 性能冒烟（1000 点位启动、顺序/批量读写，debug 与 release 可分别跑）
+cargo run -p comm-opcua --example perf_smoke
 ```
 
-可选：故障注入约 70s，压力测试生成临时 1,000/10,000 点配置、不碰本地 8840/8841，命令见 [docs/TUI-使用与测试.md](docs/TUI-使用与测试.md)。
+迁移后的端到端测试位于 `crates/comm-opcua/tests/`：`async_server_client`、`multi_instance_shared_store`、`multi_client_concurrent`、`security_username`、`reconnect_recovery`、`network_recovery`、`lds_discovery`、`events`、`methods`、`history`；测试覆盖、未执行项与已知能力边界见 [docs/migration/07-test-report.md](docs/migration/07-test-report.md) 与 [docs/migration/08-final-migration-report.md](docs/migration/08-final-migration-report.md)。旧版 `apps/opcua-server/tests/` 的故障注入/压力/soak/旧互操作用例已随 open62541 迁移移除，需要时在 Git 历史（基线 `bed9077`）中查阅。
 
 - [CI 与性能基准](docs/CI-与性能基准.md)：流水线结构、基准怎么跑、本机基线数字
-- [T8.2 升级与回滚指引](docs/T8.2-升级与回滚指引.md)：open62541 依赖升级回归清单、配置变更校验、热重载失败判读与备份回滚操作
+- [T8.2 升级与回滚指引](docs/T8.2-升级与回滚指引.md)：配置变更校验、备份与回滚操作（其中 open62541 升级清单为迁移前历史记录）
 - [MQTT 桥接](docs/MQTT-桥接.md)：topic/payload 约定、合并节流、断线重连、接入方式
 - [Modbus TCP 采集](docs/Modbus-TCP-采集.md)：地址映射、批量合并、失败降级、数据类型对照
 
-### 9. 常见问题
+### 10. 常见问题
 
-- **启动报端口被占 / Server TUI 子进程退出**：TUI 启动前已做端口预检，会直接告诉你「哪个端口、被哪个 PID 占着、用什么命令清掉」，按提示 `kill <PID>`（无效再 `kill -9`）或 `pkill -f target/debug/opcua-server` 即可。手动排查用 `lsof -nP -iTCP:8840 -sTCP:LISTEN`（8841 同理）。open62541 允许 `SO_REUSEPORT` 共存，但客户端可能连到另一个实例，必须清掉旧进程。
+- **启动报端口被占 / Server TUI 子进程退出**：TUI 启动前已做端口预检，会直接告诉你「哪个端口、被哪个 PID 占着、用什么命令清掉」，按提示 `kill <PID>`（无效再 `kill -9`）或 `pkill -f target/debug/opcua-server` 即可。手动排查用 `lsof -nP -iTCP:8840 -sTCP:LISTEN`（8841 同理）。端口被占时后启动的实例会直接失败，必须清掉旧进程。子进程提前退出时 TUI 会附带最近 8 行服务端日志；若仍看不出原因，按提示直接运行 `cargo run -p opcua-server -- --config <server.toml> --points <points.toml>` 查看完整报错。
+- **LDS 起不来或发现不到 Server**：先确认 `config/lds.toml` 存在，再查 4840 是否被占（`lsof -nP -iTCP:4840 -sTCP:LISTEN`）；`cargo run -p opcua-lds -- --help` 可看用法。Server TUI 启动前报“配置启用了内置 LDS……但 async-opcua 0.20.1 服务端不提供内嵌 LDS Server”时，把对应配置的 `lds_server.enabled` 改为 `false`，再按第 4 步另起 `opcua-lds`；Server 与 Client 的 `discovery.lds.enabled` 保持 `true`、`url = "opc.tcp://127.0.0.1:4840"`。LDS 没启动时 Server 不会崩，只是注册失败日志；Client TUI 按 `l` 也会失败，可先用 `m`/`d`/`a`。
+- **改了 `points.toml`、`server_*.toml` 或证书不生效**：当前迁移版已移除点位/配置热重载与服务端证书热轮换，修改配置文件、F2/点位页写回 View 或点位、轮换/导入证书后都需重启 Server（Server TUI 退出重开，或单独重启 `opcua-server`）；界面里“约 1 秒后热重载”的旧提示以本条为准。
 - **终端直接关掉后仍占端口**：已做三层防护，正常情况下不会留下孤儿——
     1. TUI 退出时先发 `SIGTERM`，2 秒内不退才 `SIGKILL`（`request_graceful_shutdown`）；
     2. Server 侧监听 `SIGINT` / `SIGTERM` / `SIGHUP`（Ctrl-C、`kill`、终端关闭都能触发），置取消标志后关监听、注销 mDNS/LDS 注册；
@@ -388,10 +408,14 @@ cargo run -p comm-opcua --example mdns_check
 
 ## 已实现能力（摘要）
 
-- **Server**：同一配置内多实例共享 `PointStore`（拆成 `server_8840.toml` / `server_8841.toml` 后是两个进程、各自一份点位存储）、单端点多 Namespace（对象/点位/View 按 URI 归属，方法随父对象，诊断固定主 ns）、安全通道与角色授权、诊断节点、写入/会话审计、点位配置热重载；
-- **可替换点位数据源**：`comm-core::source` 定义推送式 `PointValueSource`，数据源自己控制节奏，通过 `PointUpdateSink::send` 交给生命周期写入 `PointStore`；`comm-simulation` 提供默认 `SimulationSource`（内部按 20ms tick 检查、按点位 `interval_ms` 推送，默认 1s，可配 20ms）与不产数的 `StaticSource`，由 `apps/opcua-server` 启动时注入，入口已打通：`opcua-server --source simulation|static`（Server TUI 同名参数透传）；正式采集用 `CollectorSource` 适配器骨架（采集线程 `handle.publish`，按点位合并最新值后转发）或自实现 trait，经 `run_server_with_source` 注入，地址空间、订阅、诊断与热重载全部复用；
+- **Server**：同一配置内多实例共享 `PointStore`（拆成 `server_8840.toml` / `server_8841.toml` 后是两个进程、各自一份点位存储）、单端点多 Namespace（对象/点位/View 按 URI 归属，方法随父对象，诊断固定主 ns）、安全通道与角色授权、诊断节点、写入/会话审计；
+- **Events**：`points.toml` 的 `[[events]]` 阈值上升沿规则（`above` / `below`、持续越限不重复、回落复位），可选 `[[event_types]]` 自定义事件类型与字段模板；服务端只对被规则引用的对象打开 `EventNotifier`，客户端 `EventSession`（`min_severity` 服务端 WhereClause + 客户端过滤兜底、`extra_fields`）与 Client TUI `e` 事件面板。仅启动时加载，修改需重启；无死区/延时/事件历史；
+- **Methods**：`points.toml` 的 `[[methods]]` 在父对象下注册 Method 节点与 `InputArguments` / `OutputArguments`；支持固定值或单输入参数写目标点位（复用 `write_external` 的只读/类型/`write_limits` 校验并通知订阅），角色授权（`admin` 始终可调，其余匹配 `role`），Client TUI 选中 Method 节点按 `c` 调用并二次确认。仅启动时加载，不接 `WriteBackQueue`，不支持结构体/多维数组；
+- **History（内存）**：`[history]` 与点位 `history` / `sample_interval_ms` / `deadband` 控制进程内环形缓冲；支持 `HistoryRead` raw（时间范围、`returnBounds`、分页/continuation point、`TimestampsToReturn`）、`readAtTime`（保持值/线性插值）、`readModified`（INSERT/REPLACE/UPDATE 元信息）、`HistoryUpdate` 的 `updateData`（Insert/Replace/Update/Remove）与 `deleteRawModified`；`Historizing` 与 `AccessLevel`/`UserAccessLevel` 的 HistoryRead/HistoryWrite 位联动角色权限。不支持 `sqlite_path`（配置即报错）、`readProcessed` 聚合与事件历史；
+- **当前迁移版的已知收缩**：点位/配置热重载与热重载 NodeManager、服务端证书热轮换、Browse ACL 节点隐藏（无权节点 Browse 仍可见，仅 Read/Write/订阅被拒）、写入队列 JSON 持久化、结构体字段写入、CRL/OCSP 已移除或未实现；详见 [docs/migration/08-final-migration-report.md](docs/migration/08-final-migration-report.md)；
+- **可替换点位数据源**：`comm-core::source` 定义推送式 `PointValueSource`，数据源自己控制节奏，通过 `PointUpdateSink::send` 交给生命周期写入 `PointStore`；`comm-simulation` 提供默认 `SimulationSource`（内部按 20ms tick 检查、按点位 `interval_ms` 推送，默认 1s，可配 20ms）与不产数的 `StaticSource`，由 `apps/opcua-server` 启动时注入，入口已打通：`opcua-server --source simulation|static`（Server TUI 同名参数透传）；正式采集用 `CollectorSource` 适配器骨架（采集线程 `handle.publish`，按点位合并最新值后转发）或自实现 trait，经 `run_server_with_source` 注入，地址空间、订阅与诊断复用；
 - **Client**：连接状态机 + 心跳判活 + 指数退避、递归 Browse（多 Namespace 发现与别名前缀）、类型化读写、批处理、订阅重建；
-- **数据质量**：`FreshnessPolicy`（`reliability.stale_after_ms`）把陈旧值降为 `Uncertain`，断线置 `Bad` 并清空值，三条断线路径统一处理；
+- **数据质量**：TUI 按 `reliability.stale_after_ms` 把陈旧值展示为 `Uncertain`，断线置 `Bad` 并清空值；当前迁移版服务端 Read/Subscription 尚未接入逐点/数据源陈旧降级；
 - **端点发现**：`GetEndpoints` 封装 + 按安全策略/模式筛选排序，`connect_with_discovery` 发现失败即报错（不回退直连）；
 - **标准 mDNS 发现（B 路线）**：引 `mdns-sd`，Server 启动时按 `discovery.mdns.enabled` 把自身注册成 `_opcua-tcp._tcp.local.`（实例名 `<application>-<端口>@<网卡>` + `xxx.local.` + 本机地址（IPv4 优先，双栈同时宣告）+ 端口），注册与协议栈解耦（基于 `mdns-sd`，TXT 带 Part 12 约定的 `path=/` 与 `application`），UaExpert 等标准客户端也能看到；Client TUI 按 `m` 浏览同一服务类型 → 解析出 `host:port`（IPv6 自动补方括号）→ 逐台 `GetEndpoints`，结果并入同一份分组设备列表（`mDNS · <实例名>` 标注）。浏览结果分 `first_match`（第一条匹配耗时）与 `window`（配置窗口），摘要形如 `first 12ms / window 3.0s`；`d` 与 `m` 可并行跑，面板按实际在跑的任务显示状态行。多播在容器/防火墙里可能被拦，失败只打日志、不阻断 Server 启动；自检：`cargo run -p comm-opcua --example mdns_check`；
 - **标准 LDS 发现**：独立进程 `apps/opcua-lds`（配置 `config/lds.toml`）实现标准 DiscoveryServer，协议服务在 `crates/comm-opcua/src/discovery_server/`（复用 `opcua::core`/`opcua::types` 公开类型手工封装 OPC UA TCP，None/匿名，支持 `RegisterServer`/`RegisterServer2`/`FindServers`/`FindServersOnNetwork`/`GetEndpoints`，注册表带 TTL 清理与容量淘汰）。Client TUI 按 `l` 向 `discovery.lds.url`（缺省 `opc.tcp://127.0.0.1:4840`）发 `FindServers` → 逐台 `GetEndpoints` → 按安全策略并入同一份设备列表（`LDS · <名称>` 标注，与 `d`/`m` 可并行）；Server 侧 `discovery.lds.enabled = true` 时 `LdsRegistration` 任务立即注册并按 `register_interval_secs`（缺省 30s）周期刷新，注册信息取 `application_uri` 与 endpoint（通配地址自动换本机真实地址），停服时取消任务并发送 `is_online=false` 注销。仅 `applicationType = DiscoveryServer` 的对端接受注册；LDS 不可达只打失败日志并重试，不影响主服务。自检：`cargo run -p comm-opcua --example lds_check -- opc.tcp://<lds>:4840`；端到端测试 `crates/comm-opcua/tests/lds_discovery.rs`（真实 Server 注册/查询/注销 + 独立 LDS 自身用例）；
@@ -400,7 +424,7 @@ cargo run -p comm-opcua --example mdns_check
 - **发现结果直接切换 + 分组**：客户端 TUI 里按 `d` 才扫描（示例配置 `cidr = "127.0.0.1/32"` 本机演示、`ports = [4840, 4841, 8840, 8841]`、超时 200ms），扫描中/有设备时才出现独立 Discovery 面板；设备按**安全策略（设备类型）**分组，组标题带台数，多设备时窗口滚动且选中项居中。`↑/↓` 选、`Enter` 断开当前会话并按该端点重连（只收起面板，设备列表保留，再按 `Tab` 可重新打开）、`Esc`/`Tab` 回到节点树、`d` 重扫、`a` 手动添加 `host:port`（固定落 `Manual` 组，重扫不覆盖；发现结果与手动设备随 `client_project.toml` 保存，下次启动直接回到列表，不必重扫）。切换只改端点 URL，安全设置仍取 `security` 段——若目标服务器只公布 `None` 策略，需要先把 `security_policy/security_mode` 改成 `None`；
 - **订阅可观测性**：`SubscriptionSnapshot`（监控项数、通知数、Bad 通知数、最后通知时间），TUI 单行展示；
 - **当前项目与 Watch View**：连上后默认订阅全部点位；按 `g` 打开 Watch Views 面板（没有视图时先输入视图名，节点树 `Space` 把当前节点/整棵子树勾进视图 → 再按 `g` 回到面板 `Enter` 应用）。面板首行 `All points` 与命名视图互斥，多个启用视图取并集；应用时只重建订阅范围（不重连），节点树自动切到 Watch 视图（`[视图名]` 顶层 + 视图内点位），`v` 可在 Watch 视图/完整 Browse 树之间切换；Live values 只显示订阅范围内的点位（视图头不占行，切回完整树时未订阅点位也不出现）；应用失败自动回滚到上次成功范围，界面与订阅保持一致；切换 Server 后视图内缺失的点位会打日志（`Watch view points not on this server`），`Scope` 显示实际/配置数（如 `1/2 pts`）；取消订阅的点位值会被清掉。`S` 或退出时保存当前项目到 `config/client_project.toml`，下次启动恢复激活标签、浏览方式和各连接的 Watch View；连接凭据仍只在 `client.toml`；
-- **点位元数据**：`description` / `point_kind`（telemetry/setpoint/status/command）/ `io_type`（ai/ao/di/do）/ `engineering_unit` 写进地址空间——open62541 0.12 的封装不能直接写 `Description` 属性，因此统一用标准 `HasProperty` 子节点承载（`Description`、`PointKind`、`IoType`、`EngineeringUnits`，NodeId 约定 `<点位id>.__meta.<属性名>`），UaExpert 可见；客户端 `read_point_metadata()` 按 `HasProperty` 浏览发现并读值，TUI `Details` 面板展示 `Kind` / `IoType` / `Unit` / `Description` / `Namespace`（`ns` 索引来自运行时按 URI 解析，配置里不存）；
+- **点位元数据**：`description` / `point_kind`（telemetry/setpoint/status/command）/ `io_type`（ai/ao/di/do）/ `engineering_unit` 写进地址空间——统一用标准 `HasProperty` 子节点承载（`Description`、`PointKind`、`IoType`、`EngineeringUnits`，NodeId 约定 `<点位id>.__meta.<属性名>`），UaExpert 可见；`EURange` / `WriteLimits` / `AccessLevel` / `UserAccessLevel` 直接映射到点位变量节点。客户端 `read_point_metadata()` 按 `HasProperty` 浏览发现并读值，TUI `Details` 面板展示 `Kind` / `IoType` / `Unit` / `Description` / `Namespace`（`ns` 索引来自运行时按 URI 解析，配置里不存）；
 - **类型体系**：标量 5 种 + `DoubleArray`/`Int32Array`（ValueRank=1）+ `Struct`（配置语法糖，加载期展开为 Object + 子点位，只能按字段读写）。
 
 ## 设计约定
