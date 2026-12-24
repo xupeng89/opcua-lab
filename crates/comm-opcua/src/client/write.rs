@@ -4,7 +4,8 @@ use anyhow::{Context, Result};
 use opcua::types::{DataValue, StatusCode, Variant, WriteValue};
 
 use crate::client::attributes::{
-    read_data_type, read_enum_values, read_struct_schema, read_user_access_level, read_value_rank,
+    StructSchema, read_data_type, read_enum_values, read_struct_schema, read_user_access_level,
+    read_value_rank,
 };
 use crate::client::handle::ClientHandle;
 use crate::client::node_ref::NodeRef;
@@ -23,6 +24,8 @@ pub struct BatchWriteItem {
 pub struct PreparedWrite {
     node_id: NodeRef,
     value: DataValue,
+    /// 自定义结构写入的 schema（用于写队列 JSON 持久化与补发类型校验）。
+    structure: Option<StructSchema>,
 }
 
 impl PreparedWrite {
@@ -30,7 +33,24 @@ impl PreparedWrite {
         Self {
             node_id,
             value: DataValue::new_now(value),
+            structure: None,
         }
+    }
+
+    pub(crate) fn new_with_structure(
+        node_id: NodeRef,
+        value: Variant,
+        structure: StructSchema,
+    ) -> Self {
+        Self {
+            node_id,
+            value: DataValue::new_now(value),
+            structure: Some(structure),
+        }
+    }
+
+    pub(crate) fn structure_schema(&self) -> Option<&StructSchema> {
+        self.structure.as_ref()
     }
 
     #[must_use]
@@ -131,7 +151,7 @@ pub async fn prepare_typed_write(
         let variant = compiled.parse_json_variant(input)?;
         validate_variant_for_data_type(&variant, PointDataType::Structure)
             .map_err(|reason| anyhow::anyhow!(reason))?;
-        return Ok(PreparedWrite::new(node_id, variant));
+        return Ok(PreparedWrite::new_with_structure(node_id, variant, schema));
     }
     let mut data_type = data_type_from_node_id(&data_type_node);
     if let Some(enum_values) = read_enum_values(client, &data_type_node)

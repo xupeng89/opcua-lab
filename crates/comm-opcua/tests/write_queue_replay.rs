@@ -3,7 +3,7 @@
 use std::{collections::HashMap, time::Duration, time::SystemTime};
 
 use comm_config::OpcuaConfig;
-use comm_core::{PointStore, PointValue};
+use comm_core::{PointStore, PointValue, StructureFieldValue};
 use comm_opcua::{
     client::{
         ClientHandle, NamespaceScope, NodeRef, QueuedWrite, ReplayPolicy, ServerIdentity,
@@ -67,6 +67,35 @@ display_name = "Counter"
 data_type = "int32"
 initial_value = 7
 access = "read_only"
+
+[[enums]]
+id = "ProcessMode"
+display_name = "过程模式"
+variants = [
+  { name = "Idle", value = 0 },
+  { name = "Running", value = 10, display_name = "运行" },
+]
+
+[[struct_types]]
+id = "ControllerConfig"
+display_name = "控制器配置"
+fields = [
+  { name = "Enabled", data_type = "boolean" },
+  { name = "Gain", data_type = "double" },
+  { name = "Mode", data_type = "enum", enum_type = "ProcessMode" },
+  { name = "Label", data_type = "string" },
+  { name = "Count", data_type = "int64" },
+]
+
+[[points]]
+id = "controller"
+parent = "plant"
+browse_name = "Controller"
+display_name = "Controller"
+data_type = "structure"
+struct_type = "ControllerConfig"
+initial_value = { Enabled = true, Gain = 1.5, Mode = "Idle", Label = "main", Count = 7 }
+access = "read_write"
 "#,
     )
     .unwrap()
@@ -306,5 +335,113 @@ async fn flush_one_validates_path_access_type_and_rank_before_replay() {
     assert!(queue.is_empty());
     assert_eq!(store.get("temp").unwrap().value, PointValue::Double(33.5));
 
+    server.shutdown().await.expect("shutdown server");
+}
+
+#[tokio::test]
+async fn flush_one_replays_persisted_structure_write_and_checks_type() {
+    let port = free_port();
+    let config = config(port);
+    let points = points();
+    let store = PointStore::new(256);
+    sync_points_to_store(&store, &points).unwrap();
+    let cancel = CancellationToken::new();
+    let server = start_server_instance(&config, &points, store.clone(), cancel.child_token())
+        .await
+        .expect("start server");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let security = SecuritySettings::from_config(&config).unwrap();
+    let client = ClientHandle::connect(&config, &security)
+        .await
+        .expect("connect client");
+    let ns = resolve_namespace(&client, "urn:opcua-lab:test")
+        .await
+        .expect("resolve namespace");
+    let scope =
+        NamespaceScope::new(&["urn:opcua-lab:test".to_owned()], &[ns], &HashMap::new()).unwrap();
+    let controller = NodeRef::string(ns, "controller");
+    let identity = ServerIdentity::new(
+        config.endpoint.clone(),
+        Some(config.application_uri.clone()),
+    );
+
+    let prepared = prepare_typed_write(
+        &client,
+        controller.clone(),
+        r#"{"Enabled":false,"Gain":4.5,"Mode":"运行","Label":"queued","Count":9}"#,
+    )
+    .await
+    .expect("prepare structure write");
+    let queued = QueuedWrite::new(
+        "controller = {...}",
+        prepared,
+        target(&controller, "urn:opcua-lab:test", "Plant.Controller"),
+        identity.clone(),
+        "连接中断",
+        SystemTime::now(),
+    )
+    .with_replay_policy(ReplayPolicy::Idempotent);
+    let json = queued
+        .to_json()
+        .expect("structure queue item should serialize");
+    let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(parsed["value"]["type"], "structure");
+    let restored = QueuedWrite::from_json(&json).expect("restore structure queue item");
+
+    let mut queue = WriteQueue::new(8);
+    assert!(queue.push(restored));
+    let outcome = flush_one(
+        &client,
+        &mut queue,
+        &identity,
+        &scope,
+        Duration::from_secs(2),
+    )
+    .await
+    .expect("outcome");
+    assert!(
+        matches!(outcome, WriteQueueOutcome::Wrote { .. }),
+        "expected structure replay success, got {outcome:?}"
+    );
+    assert!(queue.is_empty());
+    let PointValue::Structure(value) = store.get("controller").unwrap().value else {
+        panic!("controller should stay structure in PointStore");
+    };
+    assert_eq!(value.field("Gain"), Some(&StructureFieldValue::Double(4.5)));
+    assert_eq!(value.field("Mode"), Some(&StructureFieldValue::Int32(10)));
+    assert_eq!(
+        value.field("Label"),
+        Some(&StructureFieldValue::String("queued".to_owned()))
+    );
+
+    // 结构类型改变后的旧队列条目应被校验拦截，不写入。
+    let mut wrong = parsed;
+    wrong["value"]["schema"]["type_id"] = serde_json::Value::String("ns=2;s=OtherStruct".into());
+    let wrong = QueuedWrite::from_json(&wrong.to_string()).expect("restore changed schema item");
+    assert!(queue.push(wrong));
+    let outcome = flush_one(
+        &client,
+        &mut queue,
+        &identity,
+        &scope,
+        Duration::from_secs(2),
+    )
+    .await
+    .expect("outcome");
+    match outcome {
+        WriteQueueOutcome::Dropped { state, reason, .. } => {
+            assert_eq!(state, comm_opcua::client::WriteQueueState::TargetChanged);
+            assert!(reason.contains("数据类型已变化"), "{reason}");
+        }
+        other => panic!("预期 Dropped，实际 {other:?}"),
+    }
+    assert!(queue.is_empty());
+    let PointValue::Structure(value) = store.get("controller").unwrap().value else {
+        panic!("controller should stay structure in PointStore");
+    };
+    assert_eq!(value.field("Gain"), Some(&StructureFieldValue::Double(4.5)));
+
+    client.disconnect().await.expect("disconnect");
     server.shutdown().await.expect("shutdown server");
 }

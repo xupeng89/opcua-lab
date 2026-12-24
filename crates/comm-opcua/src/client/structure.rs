@@ -66,5 +66,9 @@ pub async fn prepare_struct_field_write(
         .inner_as::<DynamicStructure>()
         .context("结构点位当前值无法按结构 schema 解码")?;
     let updated = compiled.replace_field(dynamic, &field_meta.name, new_value)?;
-    Ok(PreparedWrite::new(node_id, updated))
+    Ok(PreparedWrite::new_with_structure(
+        node_id,
+        updated,
+        schema.clone(),
+    ))
 }

@@ -301,11 +301,11 @@ fn ensure_enum_value(field: &StructFieldMeta, value: i32) -> Result<()> {
     Ok(())
 }
 
-/// 将解码后的 `DynamicStructure` 按 schema 字段名格式化为 JSON；不支持的值返回 `None`。
-pub(crate) fn dynamic_structure_to_json(
+/// 将解码后的 `DynamicStructure` 按 schema 字段名转换为 JSON 对象；不支持的值返回 `None`。
+pub(crate) fn dynamic_structure_to_json_value(
     schema: &StructSchema,
     dynamic: &DynamicStructure,
-) -> Option<String> {
+) -> Option<Value> {
     let values = dynamic.values();
     if schema.fields.len() != values.len() {
         return None;
@@ -314,7 +314,15 @@ pub(crate) fn dynamic_structure_to_json(
     for (field, value) in schema.fields.iter().zip(values) {
         map.insert(field.name.clone(), variant_to_json(value)?);
     }
-    Some(Value::Object(map).to_string())
+    Some(Value::Object(map))
+}
+
+/// 将解码后的 `DynamicStructure` 按 schema 字段名格式化为 JSON 字符串；不支持的值返回 `None`。
+pub(crate) fn dynamic_structure_to_json(
+    schema: &StructSchema,
+    dynamic: &DynamicStructure,
+) -> Option<String> {
+    Some(dynamic_structure_to_json_value(schema, dynamic)?.to_string())
 }
 
 /// 把结构体 `Variant::ExtensionObject` 解析成 JSON；不是动态结构返回 `None`。

@@ -14,11 +14,14 @@ use std::str::FromStr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
-use opcua::types::{Array, ByteString, Guid, Identifier, Variant, VariantScalarTypeId};
+use opcua::types::{
+    Array, ByteString, Guid, Identifier, Variant, VariantScalarTypeId, custom::DynamicStructure,
+};
 use serde_json::{Map, Value, json};
 
 use crate::client::attributes::{
-    read_data_type, read_enum_values, read_user_access_level, read_value_rank,
+    EnumValue, StructFieldKind, StructFieldMeta, StructSchema, read_data_type, read_enum_values,
+    read_user_access_level, read_value_rank,
 };
 use crate::client::browse::resolve_path_scoped;
 use crate::client::handle::ClientHandle;
@@ -26,6 +29,7 @@ use crate::client::namespace::NamespaceScope;
 use crate::client::node_ref::NodeRef;
 use crate::client::write::{PreparedWrite, WriteFailureKind, classify_write_error, write_prepared};
 use crate::node_mapping::identifier_of;
+use crate::structure::{CompiledStruct, dynamic_structure_to_json_value};
 
 pub const DEFAULT_WRITE_QUEUE_CAPACITY: usize = 256;
 pub const DEFAULT_WRITE_QUEUE_MAX_AGE: Duration = Duration::from_secs(300);
@@ -360,7 +364,7 @@ impl QueuedWrite {
             "state": self.state.as_str(),
             "replay_policy": self.replay_policy.as_str(),
             "cached_node_id": self.write.node_id().to_string(),
-            "value": encode_variant(variant)?,
+            "value": encode_variant(variant, self.write.structure_schema())?,
         }))
     }
 
@@ -411,6 +415,11 @@ impl QueuedWrite {
             .checked_add(Duration::from_millis(created_at_ms))
             .context("created_at_unix_ms 超出范围")?;
 
+        let (variant, structure) = decode_variant(required_value(object, "value")?)?;
+        let write = match structure {
+            Some(schema) => PreparedWrite::new_with_structure(cached_node_id, variant, schema),
+            None => PreparedWrite::new(cached_node_id, variant),
+        };
         Ok(Self {
             label: required_str(object, "label")?.to_owned(),
             target,
@@ -422,10 +431,7 @@ impl QueuedWrite {
                 Some(text) => ReplayPolicy::parse(&text)?,
                 None => ReplayPolicy::NonIdempotent,
             },
-            write: PreparedWrite::new(
-                cached_node_id,
-                decode_variant(required_value(object, "value")?)?,
-            ),
+            write,
         })
     }
 }
@@ -613,10 +619,11 @@ enum ValueShape {
     Int32Array,
     DoubleArray,
     StringArray,
+    Structure,
 }
 
 impl ValueShape {
-    fn of(variant: &Variant) -> Result<Self> {
+    fn of(variant: &Variant, structure: Option<&StructSchema>) -> Result<Self> {
         match variant {
             Variant::Boolean(_) => Ok(Self::Boolean),
             Variant::Int32(_) => Ok(Self::Int32),
@@ -624,6 +631,13 @@ impl ValueShape {
             Variant::Int64(_) => Ok(Self::Int64),
             Variant::Double(_) => Ok(Self::Double),
             Variant::String(_) => Ok(Self::String),
+            Variant::ExtensionObject(_) => {
+                ensure!(
+                    structure.is_some(),
+                    "结构 ExtensionObject 写入缺少结构 schema"
+                );
+                Ok(Self::Structure)
+            }
             Variant::Array(array) if array.dimensions.is_none() => match array.value_type {
                 VariantScalarTypeId::Boolean => Ok(Self::BooleanArray),
                 VariantScalarTypeId::Int32 => Ok(Self::Int32Array),
@@ -650,6 +664,7 @@ impl ValueShape {
             Self::Int64 => "Int64",
             Self::Double | Self::DoubleArray => "Double",
             Self::String | Self::StringArray => "String",
+            Self::Structure => "Structure",
         }
     }
 }
@@ -665,6 +680,16 @@ pub async fn resolve_replay_target(
     scope: &NamespaceScope,
     target: &WriteTarget,
     variant: &Variant,
+) -> Result<NodeRef> {
+    resolve_replay_target_with_schema(client, scope, target, variant, None).await
+}
+
+async fn resolve_replay_target_with_schema(
+    client: &ClientHandle,
+    scope: &NamespaceScope,
+    target: &WriteTarget,
+    variant: &Variant,
+    structure: Option<&StructSchema>,
 ) -> Result<NodeRef> {
     let namespace_index = scope
         .index_of(&target.namespace_uri)
@@ -688,7 +713,7 @@ pub async fn resolve_replay_target(
         }
     }
 
-    validate_replay_target(client, &rebuilt, variant).await?;
+    validate_replay_target(client, &rebuilt, variant, structure).await?;
     Ok(rebuilt)
 }
 
@@ -696,8 +721,9 @@ async fn validate_replay_target(
     client: &ClientHandle,
     node_id: &NodeRef,
     variant: &Variant,
+    structure: Option<&StructSchema>,
 ) -> Result<()> {
-    let shape = ValueShape::of(variant)?;
+    let shape = ValueShape::of(variant, structure)?;
     let access = read_user_access_level(client, node_id.clone())
         .await
         .context("读取目标节点 UserAccessLevel 失败")?;
@@ -726,6 +752,18 @@ async fn validate_replay_target(
             .flatten()
             .is_some()
     {
+        return Ok(());
+    }
+    if shape == ValueShape::Structure {
+        let schema = structure.context("结构写入缺少结构 schema")?;
+        let expected = schema
+            .type_id
+            .as_ref()
+            .context("结构 schema 缺少 DataType NodeId")?;
+        ensure!(
+            &data_type_node == expected,
+            "目标节点数据类型已变化（写入结构类型 {expected}，当前 {data_type_node}）"
+        );
         return Ok(());
     }
     bail!(
@@ -810,9 +848,16 @@ pub async fn flush_one(
             "队列写入条目缺少写入值",
         );
     };
+    let structure = front.write.structure_schema().cloned();
     let resolved = match tokio::time::timeout(
         timeout,
-        resolve_replay_target(client, scope, &front.target, &variant),
+        resolve_replay_target_with_schema(
+            client,
+            scope,
+            &front.target,
+            &variant,
+            structure.as_ref(),
+        ),
     )
     .await
     {
@@ -907,8 +952,121 @@ fn system_time_to_unix_ms(time: SystemTime) -> Result<u64> {
     u64::try_from(millis).context("写入队列条目时间超出范围")
 }
 
-fn encode_variant(variant: &Variant) -> Result<Value> {
+fn encode_struct_schema(schema: &StructSchema) -> Result<Value> {
+    let fields = schema
+        .fields
+        .iter()
+        .map(|field| {
+            let kind = match field.kind {
+                StructFieldKind::Boolean => "boolean",
+                StructFieldKind::Int32 => "int32",
+                StructFieldKind::Int64 => "int64",
+                StructFieldKind::Double => "double",
+                StructFieldKind::String => "string",
+                StructFieldKind::Enum => "enum",
+            };
+            let enum_values = field
+                .enum_values
+                .iter()
+                .map(|entry| json!({"value": entry.value, "label": &entry.label}))
+                .collect::<Vec<_>>();
+            json!({
+                "name": &field.name,
+                "kind": kind,
+                "enum_values": enum_values,
+                "type_id": field.type_id.as_ref().map(ToString::to_string),
+            })
+        })
+        .collect::<Vec<_>>();
+    Ok(json!({
+        "type_id": schema.type_id.as_ref().map(ToString::to_string),
+        "encoding_id": schema.encoding_id.as_ref().map(ToString::to_string),
+        "fields": fields,
+    }))
+}
+
+fn decode_node_ref(value: &Value, label: &str) -> Result<NodeRef> {
+    value
+        .as_str()
+        .with_context(|| format!("{label} 必须是 NodeId 字符串"))?
+        .parse::<opcua::types::NodeId>()
+        .map(NodeRef::from)
+        .map_err(|error| anyhow::anyhow!("{label} 解析失败: {error}"))
+}
+
+fn decode_struct_schema(value: &Value) -> Result<StructSchema> {
+    let object = value.as_object().context("结构 schema 必须是 JSON 对象")?;
+    let type_id = match object.get("type_id") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(decode_node_ref(value, "schema.type_id")?),
+    };
+    let encoding_id = match object.get("encoding_id") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(decode_node_ref(value, "schema.encoding_id")?),
+    };
+    let raw_fields = required_array(object, "fields")?;
+    let mut fields = Vec::with_capacity(raw_fields.len());
+    for raw_field in raw_fields {
+        let field = raw_field.as_object().context("结构字段必须是 JSON 对象")?;
+        let kind = match required_str(field, "kind")? {
+            "boolean" => StructFieldKind::Boolean,
+            "int32" => StructFieldKind::Int32,
+            "int64" => StructFieldKind::Int64,
+            "double" => StructFieldKind::Double,
+            "string" => StructFieldKind::String,
+            "enum" => StructFieldKind::Enum,
+            other => bail!("未知结构字段类型: {other}"),
+        };
+        let enum_values = match field.get("enum_values") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(items)) => items
+                .iter()
+                .map(|item| {
+                    let entry = item.as_object().context("枚举值必须是 JSON 对象")?;
+                    Ok(EnumValue {
+                        value: value_as_i32(required_value(entry, "value")?)?,
+                        label: required_str(entry, "label")?.to_owned(),
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?,
+            Some(_) => bail!("enum_values 必须是数组"),
+        };
+        let type_id = match field.get("type_id") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(decode_node_ref(value, "field.type_id")?),
+        };
+        fields.push(StructFieldMeta {
+            name: required_str(field, "name")?.to_owned(),
+            kind,
+            enum_values,
+            type_id,
+        });
+    }
+    let schema = StructSchema {
+        fields,
+        type_id,
+        encoding_id,
+    };
+    CompiledStruct::from_schema(&schema)?;
+    Ok(schema)
+}
+
+fn encode_variant(variant: &Variant, structure: Option<&StructSchema>) -> Result<Value> {
     match variant {
+        Variant::ExtensionObject(object) => {
+            let schema =
+                structure.context("结构 ExtensionObject 写入缺少结构 schema，无法序列化")?;
+            let dynamic = object
+                .inner_as::<DynamicStructure>()
+                .context("结构 ExtensionObject 写入无法解码为 DynamicStructure")?;
+            let value = dynamic_structure_to_json_value(schema, dynamic)
+                .context("结构写入值包含不支持的字段类型")?;
+            Ok(json!({
+                "type": "structure",
+                "schema": encode_struct_schema(schema)?,
+                "value": value,
+            }))
+        }
         Variant::Empty => bail!("写入值为空，无法序列化"),
         Variant::Boolean(value) => Ok(json!({"type": "boolean", "value": value})),
         Variant::Int32(value) => Ok(json!({"type": "int32", "value": value})),
@@ -951,34 +1109,42 @@ fn encode_variant(variant: &Variant) -> Result<Value> {
     }
 }
 
-fn decode_variant(value: &Value) -> Result<Variant> {
+fn decode_variant(value: &Value) -> Result<(Variant, Option<StructSchema>)> {
     let map = value.as_object().context("写入值必须是 JSON 对象")?;
     let kind = required_str(map, "type")?;
     let payload = required_value(map, "value")?;
-    match kind {
-        "boolean" => Ok(Variant::Boolean(required_bool(payload, "boolean")?)),
-        "int32" => Ok(Variant::Int32(value_as_i32(payload)?)),
+    if kind == "structure" {
+        let schema = decode_struct_schema(required_value(map, "schema")?)?;
+        let payload_object = payload
+            .as_object()
+            .context("structure 写入值必须是 JSON 对象")?;
+        let compiled = CompiledStruct::from_schema(&schema)?;
+        let variant =
+            compiled.parse_json_variant(&Value::Object(payload_object.clone()).to_string())?;
+        return Ok((variant, Some(schema)));
+    }
+    let variant = match kind {
+        "boolean" => Variant::Boolean(required_bool(payload, "boolean")?),
+        "int32" => Variant::Int32(value_as_i32(payload)?),
         "uint32" => {
             let number = payload
                 .as_u64()
                 .and_then(|number| u32::try_from(number).ok())
                 .context("uint32 写入值超出范围")?;
-            Ok(Variant::UInt32(number))
+            Variant::UInt32(number)
         }
-        "int64" => Ok(Variant::Int64(
-            payload.as_i64().context("int64 写入值必须是整数")?,
-        )),
+        "int64" => Variant::Int64(payload.as_i64().context("int64 写入值必须是整数")?),
         "double" => {
             let number = payload.as_f64().context("double 写入值必须是数字")?;
             ensure!(number.is_finite(), "double 写入值不能是 NaN/Infinity");
-            Ok(Variant::Double(number))
+            Variant::Double(number)
         }
-        "string" => Ok(Variant::String(
+        "string" => Variant::String(
             payload
                 .as_str()
                 .context("string 写入值必须是字符串")?
                 .into(),
-        )),
+        ),
         "double_array" | "int32_array" | "boolean_array" | "string_array" => {
             let items = required_array(map, "value")?;
             let mut values = Vec::with_capacity(items.len());
@@ -1016,10 +1182,11 @@ fn decode_variant(value: &Value) -> Result<Variant> {
                 _ => unreachable!(),
             };
             let array = Array::new(scalar_type, values).context("数组写入值类型不一致")?;
-            Ok(Variant::Array(Box::new(array)))
+            Variant::Array(Box::new(array))
         }
         other => bail!("未知写入值类型: {other}"),
-    }
+    };
+    Ok((variant, None))
 }
 
 fn required_bool(value: &Value, label: &str) -> Result<bool> {
@@ -1070,6 +1237,94 @@ mod tests {
             UNIX_EPOCH + Duration::from_millis(1_700_000_000_000),
         )
         .with_replay_policy(ReplayPolicy::Idempotent)
+    }
+
+    fn sample_struct_schema() -> StructSchema {
+        StructSchema {
+            fields: vec![
+                StructFieldMeta {
+                    name: "Enabled".into(),
+                    kind: StructFieldKind::Boolean,
+                    enum_values: Vec::new(),
+                    type_id: Some(NodeRef::from(opcua::types::NodeId::from(
+                        opcua::types::DataTypeId::Boolean,
+                    ))),
+                },
+                StructFieldMeta {
+                    name: "Gain".into(),
+                    kind: StructFieldKind::Double,
+                    enum_values: Vec::new(),
+                    type_id: Some(NodeRef::from(opcua::types::NodeId::from(
+                        opcua::types::DataTypeId::Double,
+                    ))),
+                },
+                StructFieldMeta {
+                    name: "Mode".into(),
+                    kind: StructFieldKind::Enum,
+                    enum_values: vec![
+                        EnumValue {
+                            value: 0,
+                            label: "Idle".into(),
+                        },
+                        EnumValue {
+                            value: 10,
+                            label: "Running".into(),
+                        },
+                    ],
+                    type_id: Some(NodeRef::string(2, "ProcessMode")),
+                },
+            ],
+            type_id: Some(NodeRef::string(2, "ControllerConfig")),
+            encoding_id: Some(NodeRef::string(
+                2,
+                "ControllerConfig__Encoding_DefaultBinary",
+            )),
+        }
+    }
+
+    #[test]
+    fn queued_write_json_round_trips_structure_value() {
+        let schema = sample_struct_schema();
+        let compiled = CompiledStruct::from_schema(&schema).unwrap();
+        let variant = compiled
+            .parse_json_variant(r#"{"Enabled":true,"Gain":1.5,"Mode":"Running"}"#)
+            .unwrap();
+        let item = QueuedWrite::new(
+            "controller = {...}",
+            PreparedWrite::new_with_structure(NodeRef::string(2, "controller"), variant, schema),
+            sample_target(),
+            sample_server(),
+            "连接中断",
+            UNIX_EPOCH + Duration::from_millis(1_700_000_000_000),
+        )
+        .with_replay_policy(ReplayPolicy::Idempotent);
+        let json = item.to_json().unwrap();
+        let parsed: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed["value"]["type"], "structure");
+        assert_eq!(
+            parsed["value"]["value"]["Mode"],
+            Value::from(10),
+            "结构值应按字段名序列化，枚举保留数值"
+        );
+
+        let restored = QueuedWrite::from_json(&json).unwrap();
+        assert!(restored.write.structure_schema().is_some());
+        let restored_variant = restored.write.variant().expect("restored variant");
+        let Variant::ExtensionObject(object) = restored_variant else {
+            panic!("恢复后的结构写入应为 ExtensionObject");
+        };
+        let dynamic = object
+            .inner_as::<DynamicStructure>()
+            .expect("恢复后的结构写入应可解码");
+        assert_eq!(
+            dynamic.get_field_by_name("Enabled"),
+            Some(&Variant::Boolean(true))
+        );
+        assert_eq!(
+            dynamic.get_field_by_name("Gain"),
+            Some(&Variant::Double(1.5))
+        );
+        assert_eq!(dynamic.get_field_by_name("Mode"), Some(&Variant::Int32(10)));
     }
 
     #[test]
