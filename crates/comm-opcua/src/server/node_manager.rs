@@ -95,10 +95,11 @@ pub struct ServerShared {
     pub event_types: Arc<RwLock<HashMap<String, NodeId>>>,
     /// 方法节点：NodeId → 执行绑定。
     pub(crate) methods: Arc<RwLock<HashMap<NodeId, crate::server::methods::MethodBinding>>>,
-    /// 历史数据存储；`[history].enabled = false` 时为 `None`。
-    pub(crate) history: Option<Arc<HistoryStore>>,
-    /// 事件历史存储；与 `history` 同步启停，`[history].enabled = false` 时为 `None`。
-    pub(crate) event_history: Option<Arc<crate::server::event_history::EventHistoryStore>>,
+    /// 历史数据存储；`[history].enabled = false` 时为 `None`，通过读写锁支持运行时热更新交换。
+    pub(crate) history: Arc<RwLock<Option<Arc<HistoryStore>>>>,
+    /// 事件历史存储；与 `history` 同步启停，支持运行时热更新交换。
+    pub(crate) event_history:
+        Arc<RwLock<Option<Arc<crate::server::event_history::EventHistoryStore>>>>,
     pub counters: Arc<ServerCounters>,
     pub started_at: Instant,
 }
@@ -114,11 +115,42 @@ impl ServerShared {
             event_sources: Arc::new(RwLock::new(HashMap::new())),
             event_types: Arc::new(RwLock::new(HashMap::new())),
             methods: Arc::new(RwLock::new(HashMap::new())),
-            history: None,
-            event_history: None,
+            history: Arc::new(RwLock::new(None)),
+            event_history: Arc::new(RwLock::new(None)),
             counters: Arc::new(ServerCounters::default()),
             started_at: Instant::now(),
         }
+    }
+
+    /// 读取当前历史存储快照；后台记录与请求处理都通过该入口，热更新交换后可立即生效。
+    pub(crate) fn history_store(&self) -> Option<Arc<HistoryStore>> {
+        self.history
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// 读取当前事件历史存储快照。
+    pub(crate) fn event_history_store(
+        &self,
+    ) -> Option<Arc<crate::server::event_history::EventHistoryStore>> {
+        self.event_history
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// 原子替换两个历史存储（历史配置热更新使用）。
+    pub(crate) fn replace_history_stores(
+        &self,
+        history: Option<Arc<HistoryStore>>,
+        event_history: Option<Arc<crate::server::event_history::EventHistoryStore>>,
+    ) {
+        *self.history.write().unwrap_or_else(|e| e.into_inner()) = history;
+        *self
+            .event_history
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = event_history;
     }
 
     pub fn register_point(&self, node_id: NodeId, binding: PointBinding) {
@@ -474,7 +506,7 @@ impl InMemoryNodeManagerImpl for LabNodeManagerImpl {
         nodes: &mut [&mut &mut HistoryNode],
         _timestamps_to_return: TimestampsToReturn,
     ) -> Result<(), StatusCode> {
-        let Some(event_history) = self.shared.event_history.clone() else {
+        let Some(event_history) = self.shared.event_history_store() else {
             for node in nodes.iter_mut() {
                 node.set_status(StatusCode::BadHistoryOperationUnsupported);
             }
@@ -557,7 +589,7 @@ impl InMemoryNodeManagerImpl for LabNodeManagerImpl {
         nodes: &mut [&mut &mut HistoryNode],
         timestamps_to_return: TimestampsToReturn,
     ) -> Result<(), StatusCode> {
-        let Some(history) = self.shared.history.as_ref() else {
+        let Some(history) = self.shared.history_store() else {
             for node in nodes.iter_mut() {
                 node.set_status(StatusCode::BadHistoryOperationUnsupported);
             }
@@ -660,7 +692,7 @@ impl InMemoryNodeManagerImpl for LabNodeManagerImpl {
         nodes: &mut [&mut &mut HistoryNode],
         timestamps_to_return: TimestampsToReturn,
     ) -> Result<(), StatusCode> {
-        let Some(history) = self.shared.history.as_ref() else {
+        let Some(history) = self.shared.history_store() else {
             for node in nodes.iter_mut() {
                 node.set_status(StatusCode::BadHistoryOperationUnsupported);
             }
@@ -772,7 +804,7 @@ impl InMemoryNodeManagerImpl for LabNodeManagerImpl {
         nodes: &mut [&mut &mut HistoryNode],
         timestamps_to_return: TimestampsToReturn,
     ) -> Result<(), StatusCode> {
-        let Some(history) = self.shared.history.as_ref() else {
+        let Some(history) = self.shared.history_store() else {
             for node in nodes.iter_mut() {
                 node.set_status(StatusCode::BadHistoryOperationUnsupported);
             }
@@ -848,7 +880,7 @@ impl InMemoryNodeManagerImpl for LabNodeManagerImpl {
         _context: &RequestContext,
         nodes: &mut [&mut &mut HistoryUpdateNode],
     ) -> Result<(), StatusCode> {
-        let Some(history) = self.shared.history.clone() else {
+        let Some(history) = self.shared.history_store() else {
             for node in nodes.iter_mut() {
                 node.set_status(StatusCode::BadHistoryOperationUnsupported);
             }
@@ -857,7 +889,7 @@ impl InMemoryNodeManagerImpl for LabNodeManagerImpl {
         for node in nodes.iter_mut() {
             let details = node.details().clone();
             if let HistoryUpdateDetails::DeleteEvent(details) = &details {
-                let Some(event_history) = self.shared.event_history.clone() else {
+                let Some(event_history) = self.shared.event_history_store() else {
                     node.set_status(StatusCode::BadHistoryOperationUnsupported);
                     continue;
                 };

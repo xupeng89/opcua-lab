@@ -23,8 +23,9 @@ pub use crate::mapping::{
 };
 pub use attributes::{
     EnumValue, PointMetadata, StructFieldKind, StructFieldMeta, StructSchema, read_access_level,
-    read_data_type, read_enum_values, read_point_metadata, read_point_metadata_with_data_type,
-    read_struct_schema, read_user_access_level, read_value_rank,
+    read_data_type, read_enum_values, read_historizing, read_point_metadata,
+    read_point_metadata_with_data_type, read_struct_schema, read_user_access_level,
+    read_value_rank,
 };
 pub use browse::{
     BrowseNode, MAX_BROWSE_DEPTH, NodeClass, browse_objects, browse_objects_scoped, browse_tree,

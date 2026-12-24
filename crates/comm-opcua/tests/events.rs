@@ -604,3 +604,82 @@ event_type = "ProcessAlarm"
     client.disconnect().await.expect("disconnect");
     server.shutdown().await.expect("server shutdown");
 }
+
+#[tokio::test]
+async fn reload_history_enables_event_history_and_preserves_events() {
+    let port = free_port();
+    let config = test_config(port);
+    let points_text = format!("{BASE_POINTS}\n[history]\nenabled = false\n");
+    let points: PointsConfig = toml::from_str(&points_text).unwrap();
+    let store = PointStore::new(256);
+    sync_points_to_store(&store, &points).unwrap();
+    let cancel = CancellationToken::new();
+    let server = start_server_instance(&config, &points, store.clone(), cancel.child_token())
+        .await
+        .expect("start server");
+    let security = SecuritySettings::from_config(&config).unwrap();
+    let client = ClientHandle::connect(&config, &security)
+        .await
+        .expect("connect client");
+    let ns = *server
+        .shared()
+        .namespaces
+        .read()
+        .unwrap()
+        .get("urn:opcua-lab:events")
+        .expect("primary namespace registered");
+    let plant = NodeRef::string(ns, "plant");
+
+    // 关闭状态下触发一次事件并等待监控任务处理，此时不应写入事件历史。
+    set_temp(&store, 45.0).await;
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    set_temp(&store, 30.0).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    let enabled: PointsConfig = toml::from_str(&format!(
+        "{BASE_POINTS}\n[history]\nenabled = true\ncapacity = 8\n"
+    ))
+    .unwrap();
+    server
+        .reload_history(&enabled)
+        .expect("reload history enabled");
+
+    let start = SystemTime::now() - Duration::from_secs(60);
+    let end = SystemTime::now() + Duration::from_secs(60);
+    let before = read_event_history(&client, &plant, &HistoryEventOptions::new(start, end))
+        .await
+        .expect("read disabled event history");
+    assert!(before.is_empty(), "启用前的事件不应出现在历史中");
+
+    // 热更新后触发新事件，事件历史存储及事件源历史通知位立即生效。
+    set_temp(&store, 50.0).await;
+    let mut events = Vec::new();
+    for _ in 0..40 {
+        events = read_event_history(&client, &plant, &HistoryEventOptions::new(start, end))
+            .await
+            .expect("read reloaded event history");
+        if events.len() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(events.len(), 1, "热更新后应记录一条事件: {events:?}");
+    assert!(events[0].message.contains("50.000"));
+
+    // 再次热更新收缩容量：合并保留事件窗口。
+    let compact: PointsConfig = toml::from_str(&format!(
+        "{BASE_POINTS}\n[history]\nenabled = true\ncapacity = 1\n"
+    ))
+    .unwrap();
+    server
+        .reload_history(&compact)
+        .expect("reload history compact");
+    let preserved = read_event_history(&client, &plant, &HistoryEventOptions::new(start, end))
+        .await
+        .expect("read preserved event history");
+    assert_eq!(preserved.len(), 1);
+    assert!(preserved[0].message.contains("50.000"));
+
+    client.disconnect().await.expect("disconnect");
+    server.shutdown().await.expect("server shutdown");
+}

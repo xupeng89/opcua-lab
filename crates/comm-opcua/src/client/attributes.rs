@@ -152,6 +152,20 @@ pub async fn read_access_level(client: &ClientHandle, node_id: impl Into<NodeRef
     }
 }
 
+/// 读取 Historizing 属性（是否记录历史）。
+pub async fn read_historizing(client: &ClientHandle, node_id: impl Into<NodeRef>) -> Result<bool> {
+    let node_id = node_id.into();
+    let variant =
+        read_scalar_variant(client, node_id.as_ua_node_id(), AttributeId::Historizing).await?;
+    match variant {
+        Variant::Boolean(value) => Ok(value),
+        other => anyhow::bail!(
+            "Historizing 属性不是 Boolean: {}",
+            variant_to_string(&other)
+        ),
+    }
+}
+
 /// 读取 UserAccessLevel 位。
 pub async fn read_user_access_level(
     client: &ClientHandle,

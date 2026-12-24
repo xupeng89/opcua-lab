@@ -2,7 +2,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc, RwLock,
         atomic::{AtomicBool, Ordering},
@@ -58,6 +58,9 @@ pub struct RunningServer {
     cancel: CancellationToken,
     tasks: TaskManager,
     pub shared: ServerShared,
+    node_manager: Arc<LabNodeManager>,
+    auth: Arc<LabAuthManager>,
+    history_base_dir: PathBuf,
     lds_registration: Option<LdsRegistration>,
     mdns_registrations: Vec<MdnsRegistration>,
     _pki: PkiLayout,
@@ -78,6 +81,130 @@ impl RunningServer {
 
     pub fn shared(&self) -> &ServerShared {
         &self.shared
+    }
+
+    /// 热更新历史配置：重新读取 `[history]` 与点位级历史开关，保留旧存储中仍启用的
+    /// 内存样本/事件窗口，并同步更新地址空间节点的 `Historizing`、`AccessLevel` /
+    /// `UserAccessLevel` 与事件源 `EventNotifier`。
+    ///
+    /// 仅处理历史配置与点位历史开关，不重载对象/点位/事件节点结构；点位结构变化仍应
+    /// 走完整配置重载流程。SQLite 相对路径按服务端启动时的配置目录解析。
+    pub fn reload_history(&self, points: &PointsConfig) -> Result<()> {
+        let old_history = self.shared.history_store();
+        let old_event_history = self.shared.event_history_store();
+        if let Some(history) = &old_history {
+            history.flush_sqlite();
+        }
+        if let Some(event_history) = &old_event_history {
+            event_history.flush_sqlite();
+        }
+
+        let new_history =
+            crate::server::history::HistoryStore::from_config_in(points, &self.history_base_dir)
+                .map_err(|error| OpcuaError::Configuration(format!("重载历史配置失败: {error:#}")))?
+                .map(Arc::new);
+        if let (Some(new), Some(old)) = (new_history.as_ref(), old_history.as_ref()) {
+            new.merge_from(old);
+        }
+
+        let new_event_history = if new_history.is_some() {
+            let store = crate::server::event_history::EventHistoryStore::from_config_in(
+                points,
+                &self.history_base_dir,
+            )
+            .map_err(|error| OpcuaError::Configuration(format!("重载事件历史失败: {error:#}")))?;
+            if let (Some(new), Some(old)) = (store.as_ref(), old_event_history.as_ref()) {
+                new.merge_from(old);
+            }
+            store.map(Arc::new)
+        } else {
+            None
+        };
+        if let Some(event_history) = &new_event_history {
+            event_history.set_event_type_parents(event_type_parent_map(points, &self.shared));
+        }
+        self.shared
+            .replace_history_stores(new_history.clone(), new_event_history.clone());
+
+        let bindings = self
+            .shared
+            .bindings
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let points_by_id: HashMap<&str, _> = points
+            .points
+            .iter()
+            .map(|point| (point.id.as_str(), point))
+            .collect();
+        let mut updates = Vec::with_capacity(bindings.len() * 3 + 4);
+        for (node_id, binding) in &bindings {
+            let enabled = new_history
+                .as_ref()
+                .is_some_and(|history| history.point_enabled(&binding.point_id));
+            let point = points_by_id.get(binding.point_id.as_str()).copied();
+            let base_bits = point.map_or_else(
+                || comm_points::AccessLevel::from_point_access(binding.access).bits(),
+                |point| point.access_level().bits(),
+            );
+            let mut bits = base_bits;
+            if enabled {
+                bits |= crate::server::history::HISTORY_READ_BIT
+                    | crate::server::history::HISTORY_WRITE_BIT;
+            }
+            let access = AccessLevel::from_bits_truncate(bits);
+            if let Some(point) = point {
+                self.auth.register_point(node_id.clone(), point, enabled);
+            } else {
+                self.auth.set_point_history(node_id, enabled);
+            }
+            updates.push((
+                node_id.clone(),
+                AttributeId::Historizing,
+                Variant::Boolean(enabled),
+            ));
+            updates.push((
+                node_id.clone(),
+                AttributeId::AccessLevel,
+                Variant::Byte(access.bits()),
+            ));
+            updates.push((
+                node_id.clone(),
+                AttributeId::UserAccessLevel,
+                Variant::Byte(access.bits()),
+            ));
+        }
+        let event_history_enabled = new_history.is_some();
+        let event_sources = self
+            .shared
+            .event_sources
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        for node_id in event_sources.values() {
+            let mut notifier = EventNotifier::SUBSCRIBE_TO_EVENTS;
+            if event_history_enabled {
+                notifier |= EventNotifier::HISTORY_READ | EventNotifier::HISTORY_WRITE;
+            }
+            updates.push((
+                node_id.clone(),
+                AttributeId::EventNotifier,
+                Variant::Byte(notifier.bits()),
+            ));
+        }
+        if !updates.is_empty() {
+            self.node_manager
+                .set_attributes(
+                    self.handle.subscriptions(),
+                    updates
+                        .iter()
+                        .map(|(node_id, attribute, value)| (node_id, *attribute, value.clone())),
+                )
+                .map_err(|status| {
+                    OpcuaError::Internal(format!("更新历史节点属性失败: {status:?}"))
+                })?;
+        }
+        Ok(())
     }
 
     /// 取消并等待服务端主任务、PointStore 通知任务与 LDS 注册任务退出，
@@ -101,8 +228,8 @@ impl RunningServer {
             }
         }
         // 等待后台 SQLite 历史写线程提交已排队的样本/事件，避免停服退出时丢失尾部写入。
-        let history = self.shared.history.clone();
-        let event_history = self.shared.event_history.clone();
+        let history = self.shared.history_store();
+        let event_history = self.shared.event_history_store();
         let flushed = tokio::task::spawn_blocking(move || {
             if let Some(history) = history {
                 history.flush_sqlite();
@@ -398,7 +525,7 @@ fn populate_address_space(
         .organized_by(ObjectId::ObjectsFolder);
         if event_source_ids.contains(object.id.as_str()) {
             let mut notifier = EventNotifier::SUBSCRIBE_TO_EVENTS;
-            if shared.event_history.is_some() {
+            if shared.event_history_store().is_some() {
                 notifier |= EventNotifier::HISTORY_READ | EventNotifier::HISTORY_WRITE;
             }
             builder = builder.event_notifier(notifier);
@@ -444,8 +571,7 @@ fn populate_address_space(
         let data_type_node = crate::mapping::data_type_node_id(point.data_type);
         let value_rank = point.data_type.value_rank().unwrap_or(-1);
         let history_enabled = shared
-            .history
-            .as_ref()
+            .history_store()
             .is_some_and(|history| history.point_enabled(&point.id));
         let mut access_bits = point.access_level().bits();
         if history_enabled {
@@ -677,16 +803,23 @@ pub async fn start_server_instance_in(
         .prepare_pki_dir("server", true)
         .map_err(|error| OpcuaError::Configuration(format!("{error:#}")))?;
     let auth = Arc::new(LabAuthManager::from_security(&security));
-    let mut shared = ServerShared::new(point_store.clone());
+    let shared = ServerShared::new(point_store.clone());
     let history = crate::server::history::HistoryStore::from_config_in(points, base_dir)
         .map_err(|error| OpcuaError::Configuration(format!("{error:#}")))?;
-    if let Some(history) = history {
-        shared.history = Some(Arc::new(history));
-        let event_history =
-            crate::server::event_history::EventHistoryStore::from_config_in(points, base_dir)
-                .map_err(|error| OpcuaError::Configuration(format!("{error:#}")))?;
-        shared.event_history = event_history.map(Arc::new);
-    }
+    let history_enabled = history.is_some();
+    let history = history.map(Arc::new);
+    let event_history = if history_enabled {
+        crate::server::event_history::EventHistoryStore::from_config_in(points, base_dir)
+            .map_err(|error| OpcuaError::Configuration(format!("{error:#}")))?
+            .map(Arc::new)
+    } else {
+        None
+    };
+    *shared.history.write().unwrap_or_else(|e| e.into_inner()) = history;
+    *shared
+        .event_history
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = event_history;
     let credentials = user_credentials(&security);
     let usernames = credentials
         .iter()
@@ -758,7 +891,7 @@ pub async fn start_server_instance_in(
         .get_of_type::<LabNodeManager>()
         .ok_or_else(|| OpcuaError::Internal("未找到 opcua-lab NodeManager".to_owned()))?;
     populate_address_space(&node_manager, &shared, &auth, opcua, points)?;
-    if let Some(event_history) = shared.event_history.as_ref() {
+    if let Some(event_history) = shared.event_history_store() {
         event_history.set_event_type_parents(event_type_parent_map(points, &shared));
     }
 
@@ -818,7 +951,7 @@ pub async fn start_server_instance_in(
     let mut receiver = point_store.subscribe();
     let subscriptions = handle.subscriptions().clone();
     let node_by_point = shared.node_by_point.clone();
-    let history = shared.history.clone();
+    let watcher_shared = shared.clone();
     let watcher_cancel = cancel.clone();
     tasks
         .spawn("point_store_watcher", async move {
@@ -827,7 +960,7 @@ pub async fn start_server_instance_in(
                     _ = watcher_cancel.cancelled() => break Ok::<(), String>(()),
                     event = receiver.recv() => match event {
                         Ok(comm_core::RuntimeEvent::PointChanged(change)) => {
-                            if let Some(history) = &history {
+                            if let Some(history) = watcher_shared.history_store() {
                                 history.record(&change.id, &change.state);
                             }
                             let node_id = node_by_point
@@ -864,6 +997,9 @@ pub async fn start_server_instance_in(
         cancel,
         tasks,
         shared,
+        node_manager,
+        auth,
+        history_base_dir: base_dir.to_path_buf(),
         lds_registration,
         mdns_registrations,
         _pki: pki,

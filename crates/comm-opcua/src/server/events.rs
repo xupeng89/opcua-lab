@@ -299,7 +299,7 @@ fn emit_rule_event(
         severity: rule.severity,
         ..Default::default()
     };
-    if let Some(event_history) = shared.event_history.as_ref() {
+    if let Some(event_history) = shared.event_history_store() {
         event_history.record(
             &rule.source,
             HistoryEventRecord {

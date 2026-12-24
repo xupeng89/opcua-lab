@@ -263,6 +263,52 @@ impl HistoryStore {
             .or(self.sample_interval)
     }
 
+    /// 将旧存储中仍启用点位的内存样本合并到新存储，供历史配置热更新保留窗口数据。
+    ///
+    /// 合并样本会同时写入新存储的 SQLite 队列；同路径重载时新库已加载同一时间戳样本，
+    /// 按时间戳去重后不会重复插入。
+    pub(crate) fn merge_from(&self, old: &Self) {
+        if std::ptr::eq(self, old) {
+            return;
+        }
+        let cutoff = self.cutoff(SystemTime::now());
+        let mut added = Vec::new();
+        {
+            let old_points = old.points.lock().unwrap_or_else(|e| e.into_inner());
+            let mut points = self.points.lock().unwrap_or_else(|e| e.into_inner());
+            for (point_id, old_samples) in old_points.iter() {
+                if !self.point_enabled(point_id) {
+                    continue;
+                }
+                let samples = points.entry(point_id.clone()).or_default();
+                for sample in old_samples {
+                    if cutoff.is_some_and(|cutoff| sample.timestamp < cutoff) {
+                        continue;
+                    }
+                    match samples
+                        .binary_search_by(|existing| existing.timestamp.cmp(&sample.timestamp))
+                    {
+                        Ok(index) => samples[index] = sample.clone(),
+                        Err(index) => {
+                            samples.insert(index, sample.clone());
+                            added.push((point_id.clone(), sample.clone()));
+                        }
+                    }
+                }
+                prune_expired(samples, cutoff);
+                if samples.len() > self.capacity {
+                    let excess = samples.len() - self.capacity;
+                    samples.drain(..excess);
+                }
+            }
+        }
+        if let Some(sqlite) = &self.sqlite {
+            for (point_id, sample) in added {
+                sqlite.upsert_sample(&point_id, &sample);
+            }
+        }
+    }
+
     /// 等待后台 SQLite 写线程提交排队中的样本变更；纯内存模式为空操作。
     pub fn flush_sqlite(&self) {
         if let Some(sqlite) = &self.sqlite {
@@ -1906,5 +1952,55 @@ access = "read_only"
         assert_eq!(store.sample_count("temp"), 2);
         let page = store.read_raw_page("temp", None, None, 0, 0, false);
         assert_eq!(page.samples.len(), 2);
+    }
+
+    #[test]
+    fn merge_from_preserves_enabled_samples_and_applies_new_capacity() {
+        let points = r#"
+[[points]]
+id = "temp"
+parent = "Plant"
+browse_name = "Temp"
+display_name = "Temp"
+data_type = "double"
+initial_value = 0.0
+access = "read_only"
+"#;
+        let old = HistoryStore::from_config(&points_config(
+            "[history]\nenabled = true\ncapacity = 8\n",
+            points,
+        ))
+        .unwrap()
+        .unwrap();
+        let start = UNIX_EPOCH + Duration::from_secs(9_000);
+        old.update_data(
+            "temp",
+            HistoryUpdateMode::Insert,
+            &[
+                sample(start, 10.0),
+                sample(start + Duration::from_secs(1), 20.0),
+                sample(start + Duration::from_secs(2), 30.0),
+            ],
+            None,
+        );
+        let new = HistoryStore::from_config(&points_config(
+            "[history]\nenabled = true\ncapacity = 2\n",
+            points,
+        ))
+        .unwrap()
+        .unwrap();
+        new.merge_from(&old);
+        new.merge_from(&old);
+        let page = new.read_raw_page("temp", None, None, 0, 0, false);
+        assert_eq!(page.samples.len(), 2, "应按新容量裁剪并避免重复合并");
+        let values: Vec<_> = page
+            .samples
+            .iter()
+            .map(|sample| match sample.value {
+                PointValue::Double(value) => value,
+                _ => panic!("double expected"),
+            })
+            .collect();
+        assert_eq!(values, vec![20.0, 30.0]);
     }
 }

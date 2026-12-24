@@ -12,9 +12,9 @@ use comm_opcua::{
         ClientHandle, HistoryAggregate, HistoryAggregateConfiguration, HistoryProcessedOptions,
         HistoryReadError, HistoryReadOptions, HistoryReadPage, HistoryUpdateError, NodeRef,
         clear_modified_history, continue_history_modified, continue_history_raw,
-        delete_raw_modified_history, history_source_time, read_access_level, read_history_at_time,
-        read_history_modified, read_history_processed, read_history_raw, read_user_access_level,
-        update_history_data,
+        delete_raw_modified_history, history_source_time, read_access_level, read_historizing,
+        read_history_at_time, read_history_modified, read_history_processed, read_history_raw,
+        read_user_access_level, update_history_data,
     },
     mapping::system_time_to_datetime,
     security::SecuritySettings,
@@ -1282,6 +1282,130 @@ capacity = 32
         Some(Variant::Double(value)) => assert!((value - 1.75).abs() < 1e-9),
         other => panic!("预期 Double，实际 {other:?}"),
     }
+
+    client.disconnect().await.expect("disconnect");
+    server.shutdown().await.expect("server shutdown");
+}
+
+#[tokio::test]
+async fn reload_history_swaps_stores_updates_attributes_and_preserves_window() {
+    let port = free_port();
+    let config = test_config(port);
+    let points = points_with_history("[history]\nenabled = false\n", POINTS);
+    let store = PointStore::new(64);
+    sync_points_to_store(&store, &points).unwrap();
+    let cancel = CancellationToken::new();
+    let server = start_server_instance(&config, &points, store.clone(), cancel.child_token())
+        .await
+        .expect("start server");
+    let security = SecuritySettings::from_config(&config).unwrap();
+    let client = ClientHandle::connect(&config, &security)
+        .await
+        .expect("connect client");
+    let ns = *server
+        .shared()
+        .namespaces
+        .read()
+        .unwrap()
+        .get("urn:opcua-lab:history")
+        .expect("namespace registered");
+    let temp = NodeRef::string(ns, "temp");
+    let nohist = NodeRef::string(ns, "nohist");
+
+    let base = UNIX_EPOCH + Duration::from_secs(1_700_100_000);
+    assert_eq!(
+        read_access_level(&client, temp.clone()).await.unwrap() & 0x0c,
+        0
+    );
+    assert!(!read_historizing(&client, temp.clone()).await.unwrap());
+    store
+        .update_with_quality_at(
+            "temp",
+            PointValue::Double(10.0),
+            PointQuality::Good,
+            Some(base),
+        )
+        .unwrap();
+    // 等待 PointStore 监听任务在关闭状态下消费该次变化，避免它落到热更新后的新存储。
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // 全局关闭 → 开启：存储被替换，节点属性与历史权限同步更新，旧窗口数据不混入。
+    let enabled = points_with_history("[history]\nenabled = true\ncapacity = 4\n", POINTS);
+    server.reload_history(&enabled).expect("reload history on");
+    let access = read_access_level(&client, temp.clone()).await.unwrap();
+    assert_eq!(
+        access & 0x0c,
+        0x0c,
+        "启用历史后应具备 HistoryRead/Write 位: {access:#x}"
+    );
+    assert_eq!(
+        read_user_access_level(&client, temp.clone()).await.unwrap() & 0x0c,
+        0x0c
+    );
+    assert!(read_historizing(&client, temp.clone()).await.unwrap());
+    assert_eq!(
+        read_access_level(&client, nohist.clone()).await.unwrap() & 0x0c,
+        0
+    );
+    assert!(!read_historizing(&client, nohist.clone()).await.unwrap());
+
+    store
+        .update_with_quality_at(
+            "temp",
+            PointValue::Double(20.0),
+            PointQuality::Good,
+            Some(base + Duration::from_secs(1)),
+        )
+        .unwrap();
+    let page = wait_for_history_len(&client, &temp, 1).await;
+    assert_eq!(double_value(&page), vec![20.0]);
+
+    // 容量收缩热更新：新旧存储合并保留窗口，并按新容量裁剪。
+    let compact = points_with_history("[history]\nenabled = true\ncapacity = 1\n", POINTS);
+    server
+        .reload_history(&compact)
+        .expect("reload history compact");
+    let page = read_history_raw(&client, temp.clone(), &HistoryReadOptions::default())
+        .await
+        .expect("read preserved history");
+    assert_eq!(double_value(&page), vec![20.0]);
+
+    // 点位级历史开关从 false → true。
+    let enable_nohist_points = points_with_history(
+        "[history]\nenabled = true\ncapacity = 4\n",
+        &POINTS.replace("history = false", "history = true"),
+    );
+    server
+        .reload_history(&enable_nohist_points)
+        .expect("reload nohist on");
+    let nohist_access = read_access_level(&client, nohist.clone()).await.unwrap();
+    assert_eq!(nohist_access & 0x0c, 0x0c);
+    assert!(read_historizing(&client, nohist.clone()).await.unwrap());
+
+    // 再次全局关闭：属性清除，HistoryRead 被权限校验拒绝。
+    let disabled = points_with_history("[history]\nenabled = false\n", POINTS);
+    server
+        .reload_history(&disabled)
+        .expect("reload history off");
+    assert_eq!(
+        read_access_level(&client, temp.clone()).await.unwrap() & 0x0c,
+        0
+    );
+    assert!(!read_historizing(&client, temp.clone()).await.unwrap());
+    let rejected = read_history_raw(&client, temp.clone(), &HistoryReadOptions::default())
+        .await
+        .expect_err("history read should be rejected after disabling");
+    assert!(
+        matches!(
+            rejected,
+            HistoryReadError::Rejected {
+                ref status_name,
+                ..
+            } if status_name.contains("BadUserAccessDenied")
+                || status_name.contains("BadHistoryOperationUnsupported")
+        ),
+        "unexpected error: {rejected:?}"
+    );
 
     client.disconnect().await.expect("disconnect");
     server.shutdown().await.expect("server shutdown");

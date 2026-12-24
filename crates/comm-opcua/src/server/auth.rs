@@ -115,6 +115,15 @@ impl LabAuthManager {
         }
     }
 
+    /// 历史配置热更新时更新已注册点位的 History 权限标志。
+    pub fn set_point_history(&self, node_id: &NodeId, history: bool) {
+        if let Ok(mut policies) = self.policies.write()
+            && let Some(policy) = policies.get_mut(node_id)
+        {
+            policy.history = history;
+        }
+    }
+
     fn role_for(&self, token: &UserToken) -> Option<&str> {
         self.users.get(&token.0).map(|user| user.role.as_str())
     }

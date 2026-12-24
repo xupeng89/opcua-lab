@@ -118,6 +118,54 @@ impl EventHistoryStore {
         }))
     }
 
+    /// 将旧事件历史存储中仍保留的事件合并到新存储，供历史配置热更新保留事件窗口。
+    ///
+    /// 以 `event_id` 去重，因此同时间同消息但 ID 不同的事件都会保留；新增事件同时写入
+    /// 新存储的 SQLite 队列，路径切换后重启仍可恢复。
+    pub(crate) fn merge_from(&self, old: &Self) {
+        if std::ptr::eq(self, old) {
+            return;
+        }
+        let cutoff = self.cutoff(SystemTime::now());
+        let mut added = Vec::new();
+        {
+            let old_events = old.events.lock().unwrap_or_else(|e| e.into_inner());
+            let mut events = self.events.lock().unwrap_or_else(|e| e.into_inner());
+            for (source_id, source_events) in old_events.iter() {
+                let target = events.entry(source_id.clone()).or_default();
+                for event in source_events {
+                    if cutoff.is_some_and(|cutoff| event.time < cutoff) {
+                        continue;
+                    }
+                    if target
+                        .iter()
+                        .any(|existing| existing.event_id == event.event_id)
+                    {
+                        continue;
+                    }
+                    target.push_back(event.clone());
+                    added.push((source_id.clone(), event.clone()));
+                }
+                target
+                    .make_contiguous()
+                    .sort_by_key(|event| (event.time, event.receive_time));
+                if let Some(cutoff) = cutoff {
+                    while target.front().is_some_and(|event| event.time < cutoff) {
+                        target.pop_front();
+                    }
+                }
+                while target.len() > self.capacity {
+                    target.pop_front();
+                }
+            }
+        }
+        if let Some(sqlite) = &self.sqlite {
+            for (source_id, event) in added {
+                sqlite.insert_event(&source_id, &event);
+            }
+        }
+    }
+
     /// 设置事件类型继承关系（子类型 NodeId → 父类型 NodeId），供 `OfType` 过滤使用。
     pub fn set_event_type_parents(&self, parents: HashMap<NodeId, NodeId>) {
         *self
@@ -1639,5 +1687,26 @@ mod tests {
         let page = reopened.read_page("plant", None, None, &compiled, 10, 0);
         assert!(page.events.is_empty());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn merge_from_preserves_distinct_events_and_deduplicates_by_id() {
+        let points = points_config("[history]\nenabled = true\ncapacity = 8\n");
+        let old = EventHistoryStore::from_config(&points).unwrap().unwrap();
+        let new = EventHistoryStore::from_config(&points).unwrap().unwrap();
+        let now = SystemTime::now();
+        old.record("plant", record(1, now, 600, "same message"));
+        old.record("plant", record(2, now, 600, "same message"));
+        new.merge_from(&old);
+        new.merge_from(&old);
+        let compiled = compile_event_filter(&EventFilter::default()).unwrap();
+        let page = new.read_page("plant", None, None, &compiled, 10, 0);
+        assert_eq!(
+            page.events.len(),
+            2,
+            "同时间同消息但 ID 不同的事件应保留且不重复"
+        );
+        assert_eq!(page.events[0].event_id[0], 1);
+        assert_eq!(page.events[1].event_id[0], 2);
     }
 }
