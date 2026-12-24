@@ -438,6 +438,8 @@ async fn flush_queued_write(
             }
         }
     }
+    // 补发成功/丢弃/状态变更都可能改变队列快照，立即落盘以支持进程重启恢复。
+    app.persist_write_queue();
 }
 
 /// 当前会话的 Server 身份与命名空间作用域：用于构造可重解析的队列目标身份。
@@ -515,6 +517,7 @@ async fn commit_prepared_write(
                         "Write {} queued for retry after reconnect: {error:#}",
                         request.target
                     ));
+                    app.persist_write_queue();
                 } else {
                     app.log(format!(
                         "Write {} failed and queue is full ({}); dropped: {error:#}",
@@ -1697,6 +1700,7 @@ pub async fn run<U: SessionUi>(
                     app.write_queue.len()
                 ));
                 app.write_queue.clear();
+                app.persist_write_queue();
             }
             active_endpoint = target;
         }

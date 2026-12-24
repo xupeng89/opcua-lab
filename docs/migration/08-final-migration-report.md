@@ -62,7 +62,7 @@
 | CRL / OCSP | 不生效（无上游校验注入点） |
 | 服务端 CA 链完整校验 | 受限：async-opcua 0.20.1 服务端仅按 PKI 目录规范文件名匹配信任叶子，未注入 ICertificateValidator；客户端 `FileTrustValidator` 有链校验 |
 | TransferSubscriptions | 未提供项目级显式 API；`recreate_subscriptions=true` 下由 async-opcua 会话重激活自动调用 `TransferSubscriptions`（同会话重激活在 `network_recovery.rs` 中实测返回 Good）；跨会话转移/失败后重建订阅场景未单独覆盖 |
-| 写入队列持久化 | 简化实现无 JSON 持久化，重启不恢复队列 |
+| 写入队列持久化 | 已支持条目/队列 JSON 与 Client TUI 按连接原子落盘、启动恢复 |
 | 旧 26 个集成测试 | 因直接依赖 open62541 FFI/内部布局已移除（基线 Git 历史保留）；新 e2e 覆盖读写/订阅/元数据/诊断/多实例/安全/多角色读写订阅授权/匿名安全端点/多客户端并发/基础重连恢复/短时网络中断拒连故障注入与 debug+release 轻量性能冒烟，但 channel renewal/高丢包/长时网络分区等复杂故障注入与压力/soak/正式基准/CTT 未覆盖 |
 | 跨平台 | macOS 实测；`x86_64-pc-windows-gnu` 交叉 `cargo check --all-targets` 通过（未在 Windows 真机/MSVC 运行测试）；Linux 目标/CI/Docker 未执行 |
 | 正式性能基准/长时间稳定性/CTT | 未执行（仅 `perf_smoke` debug + release 单机短时冒烟，无多配置/与 open62541 对比基准、无 soak/CTT） |

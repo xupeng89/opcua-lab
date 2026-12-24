@@ -38,6 +38,11 @@ impl PreparedWrite {
         &self.node_id
     }
 
+    /// 待写入的 Variant（供写入队列 JSON 序列化使用）。
+    pub(crate) fn variant(&self) -> Option<&Variant> {
+        self.value.value.as_ref()
+    }
+
     pub(crate) fn set_node_id(&mut self, node_id: NodeRef) {
         self.node_id = node_id;
     }

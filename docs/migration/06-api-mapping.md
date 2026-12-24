@@ -61,7 +61,7 @@
 | 证书解析/校验 | `security/certificate.rs` 使用 `opcua::crypto::{X509, PrivateKey}` + `x509-parser`；`validate_key_pair` 使用 RSA 签名/验签并按证书公钥位数分配签名缓冲区 |
 | 证书生成/CA/CSR/审批/轮换/预检 | 保留原 API；`ca.rs`/`openssl.rs` 继续调用系统 OpenSSL 完成证书签发/轮换，解析与校验走 `opcua::crypto`/`x509-parser` |
 | 诊断 | `server_diagnostics` 与固定诊断节点；客户端 `diagnostics` 快照保持原有结构 |
-| 写入队列 | `client/write_queue.rs` 简化重写：保留 `ServerIdentity`、`WriteTarget`、`ReplayPolicy`、`QueuedWrite`、`WriteQueue`、`flush_one`；不持久化 JSON；重放前校验服务端身份/命名空间/过期/幂等策略；非幂等写入不自动重放 |
+| 写入队列 | `client/write_queue.rs` 简化重写：保留 `ServerIdentity`、`WriteTarget`、`ReplayPolicy`、`QueuedWrite`、`WriteQueue`、`flush_one`；条目与队列快照支持 JSON 序列化与原子落盘（Client TUI 按连接持久化并在启动恢复）；重放前校验服务端身份/命名空间/过期/幂等策略；非幂等写入不自动重放 |
 
 ## 5. 不再支持 / 部分支持（API 级）
 

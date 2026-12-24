@@ -9,6 +9,7 @@ use comm_opcua::client::{
 };
 use std::{
     collections::{BTreeSet, HashMap, HashSet, VecDeque},
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime},
 };
@@ -413,6 +414,10 @@ pub struct App {
     pub write_queue: WriteQueue,
     /// 队首写入连续被阻塞时只记一次日志，成功或换会话后复位。
     pub write_queue_blocked: bool,
+    /// 写入队列磁盘快照路径；None 表示不持久化（如 Server TUI）。
+    pub write_queue_path: Option<PathBuf>,
+    /// 已记录过写入队列落盘错误，成功后复位，避免每次补发重复刷日志。
+    write_queue_persist_failed: bool,
     /// 当前 TUI 进程的 CPU/RSS 采样器与最近值。
     process_sampler: ProcessSampler,
     pub process_cpu: Option<f32>,
@@ -535,6 +540,8 @@ impl App {
             pending_write: None,
             write_queue: WriteQueue::default(),
             write_queue_blocked: false,
+            write_queue_path: None,
+            write_queue_persist_failed: false,
             process_sampler: ProcessSampler::default(),
             process_cpu: None,
             process_rss: None,
@@ -679,6 +686,52 @@ impl App {
             self.logs.drain(..excess);
         }
         self.clamp_log_scroll();
+    }
+
+    /// 从 `write_queue_path` 恢复上次进程未送达的写入队列。
+    pub fn load_write_queue(&mut self) {
+        let Some(path) = self.write_queue_path.clone() else {
+            return;
+        };
+        match WriteQueue::load_from_path(&path) {
+            Ok(queue) => {
+                let count = queue.len();
+                self.write_queue = queue;
+                if count > 0 {
+                    self.log(format!(
+                        "Restored {count} queued write(s) from {}",
+                        path.display()
+                    ));
+                }
+            }
+            Err(error) => {
+                self.log(format!(
+                    "Write queue load failed ({}): {error:#}; starting empty",
+                    path.display()
+                ));
+            }
+        }
+    }
+
+    /// 队列变更后落盘；未配置路径时不做任何事，连续失败只记一次日志。
+    pub fn persist_write_queue(&mut self) {
+        let Some(path) = self.write_queue_path.clone() else {
+            return;
+        };
+        match self.write_queue.save_to_path(&path) {
+            Ok(()) => {
+                self.write_queue_persist_failed = false;
+            }
+            Err(error) => {
+                if !self.write_queue_persist_failed {
+                    self.write_queue_persist_failed = true;
+                    self.log(format!(
+                        "Write queue persist failed ({}): {error:#}",
+                        path.display()
+                    ));
+                }
+            }
+        }
     }
 
     pub fn log(&mut self, text: impl Into<String>) {
@@ -1709,5 +1762,50 @@ mod tests {
             metadata: Default::default(),
         });
         assert_eq!(app.point_name(&app.entries[1]), "Motor");
+    }
+    #[test]
+    fn app_loads_and_persists_write_queue_snapshot() {
+        let dir = std::env::temp_dir().join(format!(
+            "opcua-client-write-queue-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = dir.join("write_queue_test.json");
+        let entry = r#"{
+            "label": "Process.Temperature = 42",
+            "server": {"endpoint": "opc.tcp://127.0.0.1:4840", "application_uri": "urn:server:a", "server_certificate": null},
+            "target": {"namespace_uri": "urn:opcua-lab:test", "identifier_type": "numeric", "identifier": "1001", "point_path": "Process.Temperature"},
+            "reason": "连接中断",
+            "created_at_unix_ms": 1700000000000,
+            "state": "pending",
+            "replay_policy": "idempotent",
+            "cached_node_id": "ns=2;i=1001",
+            "value": {"type": "double", "value": 42.0}
+        }"#;
+        let queue =
+            WriteQueue::from_json(&format!(r#"{{"version":1,"items":[{entry}]}}"#)).unwrap();
+        queue.save_to_path(&path).unwrap();
+
+        let mut app = App::new();
+        app.write_queue_path = Some(path.clone());
+        app.load_write_queue();
+        assert_eq!(app.write_queue.len(), 1);
+        assert!(
+            app.logs
+                .iter()
+                .any(|line| line.contains("Restored 1 queued write"))
+        );
+
+        // 清空并落盘后重启恢复为空队列。
+        app.write_queue.clear();
+        app.persist_write_queue();
+        let mut restored = App::new();
+        restored.write_queue_path = Some(path.clone());
+        restored.load_write_queue();
+        assert!(restored.write_queue.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -7,12 +7,14 @@
 
 use std::collections::VecDeque;
 use std::fmt;
+use std::fs;
+use std::path::Path;
 use std::str::FromStr;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, bail};
-use opcua::types::{ByteString, DataValue, Guid, Identifier};
-use serde_json::Value;
+use anyhow::{Context, Result, bail, ensure};
+use opcua::types::{Array, ByteString, Guid, Identifier, Variant, VariantScalarTypeId};
+use serde_json::{Map, Value, json};
 
 use crate::client::handle::ClientHandle;
 use crate::client::namespace::NamespaceScope;
@@ -72,6 +74,16 @@ impl NodeIdentifierType {
             Self::String => "string",
             Self::Guid => "guid",
             Self::ByteString => "byte_string",
+        }
+    }
+
+    fn parse(text: &str) -> Result<Self> {
+        match text {
+            "numeric" => Ok(Self::Numeric),
+            "string" => Ok(Self::String),
+            "guid" => Ok(Self::Guid),
+            "byte_string" => Ok(Self::ByteString),
+            other => bail!("未知 NodeId 标识符类型: {other}"),
         }
     }
 }
@@ -165,6 +177,14 @@ pub enum ReplayPolicy {
 }
 
 impl ReplayPolicy {
+    fn parse(text: &str) -> Result<Self> {
+        match text {
+            "non_idempotent" => Ok(Self::NonIdempotent),
+            "idempotent" => Ok(Self::Idempotent),
+            other => bail!("未知写入重放策略: {other}"),
+        }
+    }
+
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
@@ -197,6 +217,18 @@ pub enum WriteQueueState {
 }
 
 impl WriteQueueState {
+    fn parse(text: &str) -> Result<Self> {
+        match text {
+            "pending" => Ok(Self::Pending),
+            "retryable" => Ok(Self::Retryable),
+            "rejected" => Ok(Self::Rejected),
+            "unknown" => Ok(Self::Unknown),
+            "expired" => Ok(Self::Expired),
+            "target_changed" => Ok(Self::TargetChanged),
+            other => bail!("未知写入队列状态: {other}"),
+        }
+    }
+
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
@@ -286,6 +318,111 @@ impl QueuedWrite {
         now.duration_since(self.created_at)
             .is_ok_and(|elapsed| elapsed >= max_age)
     }
+
+    /// 序列化为 JSON（包含稳定身份、状态、入队信息与写入值）。
+    pub fn to_json(&self) -> Result<String> {
+        serde_json::to_string(&self.to_json_value()?).context("写入队列条目序列化失败")
+    }
+
+    /// 从 JSON 反序列化；写入值会恢复为当前会话可发送的 [`PreparedWrite`]。
+    pub fn from_json(json: &str) -> Result<Self> {
+        let value: Value = serde_json::from_str(json)
+            .with_context(|| format!("写入队列条目 JSON 解析失败: {json}"))?;
+        Self::from_json_value(&value)
+    }
+
+    fn to_json_value(&self) -> Result<Value> {
+        let variant = self.write.variant().context("写入队列条目缺少写入值")?;
+        Ok(json!({
+            "label": &self.label,
+            "server": {
+                "endpoint": &self.server.endpoint,
+                "application_uri": &self.server.application_uri,
+                "server_certificate": self
+                    .server
+                    .server_certificate
+                    .as_deref()
+                    .map(encode_hex),
+            },
+            "target": {
+                "namespace_uri": &self.target.namespace_uri,
+                "identifier_type": self.target.identifier_type.as_str(),
+                "identifier": &self.target.identifier,
+                "point_path": &self.target.point_path,
+            },
+            "reason": &self.reason,
+            "created_at_unix_ms": system_time_to_unix_ms(self.created_at)?,
+            "state": self.state.as_str(),
+            "replay_policy": self.replay_policy.as_str(),
+            "cached_node_id": self.write.node_id().to_string(),
+            "value": encode_variant(variant)?,
+        }))
+    }
+
+    fn from_json_value(value: &Value) -> Result<Self> {
+        let object = value.as_object().context("写入队列条目必须是 JSON 对象")?;
+
+        let server_object = required_object(object, "server")?;
+        let server_certificate = optional_str(server_object, "server_certificate")?
+            .map(|text| decode_hex(&text))
+            .transpose()?;
+        let server = ServerIdentity::new(
+            required_str(server_object, "endpoint")?,
+            optional_str(server_object, "application_uri")?,
+        )
+        .with_server_certificate(server_certificate);
+        ensure!(
+            !server.endpoint.trim().is_empty(),
+            "写入队列条目的 server.endpoint 不能为空"
+        );
+
+        let target_object = required_object(object, "target")?;
+        let target = WriteTarget {
+            namespace_uri: required_str(target_object, "namespace_uri")?.to_owned(),
+            identifier_type: NodeIdentifierType::parse(required_str(
+                target_object,
+                "identifier_type",
+            )?)?,
+            identifier: required_str(target_object, "identifier")?.to_owned(),
+            point_path: optional_str(target_object, "point_path")?,
+        };
+        ensure!(
+            !target.namespace_uri.trim().is_empty(),
+            "写入队列条目的 target.namespace_uri 不能为空"
+        );
+        target
+            .to_node_id(0)
+            .context("写入队列条目的 target 标识符无效")?;
+
+        let cached_node_id: NodeRef = required_str(object, "cached_node_id")?
+            .parse::<opcua::types::NodeId>()
+            .map(NodeRef::from)
+            .map_err(|error| anyhow::anyhow!("cached_node_id 解析失败: {error}"))?;
+        let created_at_ms = object
+            .get("created_at_unix_ms")
+            .and_then(Value::as_u64)
+            .context("写入队列条目缺少整数 created_at_unix_ms")?;
+        let created_at = UNIX_EPOCH
+            .checked_add(Duration::from_millis(created_at_ms))
+            .context("created_at_unix_ms 超出范围")?;
+
+        Ok(Self {
+            label: required_str(object, "label")?.to_owned(),
+            target,
+            server,
+            reason: required_str(object, "reason")?.to_owned(),
+            created_at,
+            state: WriteQueueState::parse(required_str(object, "state")?)?,
+            replay_policy: match optional_str(object, "replay_policy")? {
+                Some(text) => ReplayPolicy::parse(&text)?,
+                None => ReplayPolicy::NonIdempotent,
+            },
+            write: PreparedWrite::new(
+                cached_node_id,
+                decode_variant(required_value(object, "value")?)?,
+            ),
+        })
+    }
 }
 
 /// 重连补发队列（容量受限，满时拒绝入队）。
@@ -352,6 +489,78 @@ impl WriteQueue {
     #[must_use]
     pub fn front(&self) -> Option<&QueuedWrite> {
         self.items.front()
+    }
+
+    /// 将整个队列序列化为 JSON 快照（稳定身份模型，不含会话状态）。
+    pub fn to_json(&self) -> Result<String> {
+        let mut items = Vec::with_capacity(self.items.len());
+        for item in &self.items {
+            items.push(item.to_json_value()?);
+        }
+        serde_json::to_string(&json!({
+            "version": 1,
+            "items": items,
+        }))
+        .context("写入队列序列化失败")
+    }
+
+    /// 从 JSON 快照恢复队列；条目数量超过容量或版本不支持时返回错误。
+    pub fn from_json(json: &str) -> Result<Self> {
+        let value: Value = serde_json::from_str(json).context("写入队列 JSON 解析失败")?;
+        let object = value.as_object().context("写入队列必须是 JSON 对象")?;
+        let version = object
+            .get("version")
+            .and_then(Value::as_u64)
+            .context("写入队列缺少整数 version")?;
+        ensure!(version == 1, "不支持的写入队列版本: {version}");
+        let items = object
+            .get("items")
+            .and_then(Value::as_array)
+            .context("写入队列缺少 items 数组")?;
+        let mut queue = Self::default();
+        ensure!(
+            items.len() <= queue.capacity(),
+            "写入队列条目数 {} 超过容量 {}",
+            items.len(),
+            queue.capacity()
+        );
+        for item in items {
+            queue.items.push_back(QueuedWrite::from_json_value(item)?);
+        }
+        Ok(queue)
+    }
+
+    /// 原子写入队列文件（先写临时文件再重命名）；仅持久化稳定身份与写入值。
+    pub fn save_to_path(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("创建写入队列目录失败: {}", parent.display()))?;
+        }
+        let json = self.to_json()?;
+        let mut tmp = path.as_os_str().to_os_string();
+        tmp.push(".tmp");
+        let tmp_path = Path::new(&tmp);
+        fs::write(tmp_path, json)
+            .with_context(|| format!("写入队列临时文件写入失败: {}", tmp_path.display()))?;
+        if let Err(error) = fs::rename(tmp_path, path) {
+            let _ = fs::remove_file(tmp_path);
+            return Err(error).with_context(|| format!("写入队列文件替换失败: {}", path.display()));
+        }
+        Ok(())
+    }
+
+    /// 从磁盘恢复队列；文件不存在时返回空队列。
+    pub fn load_from_path(path: &Path) -> Result<Self> {
+        match fs::read_to_string(path) {
+            Ok(json) => Self::from_json(&json)
+                .with_context(|| format!("写入队列文件解析失败: {}", path.display())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => {
+                Err(error).with_context(|| format!("写入队列文件读取失败: {}", path.display()))
+            }
+        }
     }
 }
 
@@ -468,6 +677,288 @@ pub async fn flush_one(
     }
 }
 
-// 保留旧代码使用的 JSON 类型引用，避免调用方直接依赖 serde_json。
-const _: Option<Value> = None;
-const _: Option<DataValue> = None;
+fn required_object<'a>(map: &'a Map<String, Value>, key: &str) -> Result<&'a Map<String, Value>> {
+    map.get(key)
+        .and_then(Value::as_object)
+        .with_context(|| format!("缺少对象字段 {key}"))
+}
+
+fn required_value<'a>(map: &'a Map<String, Value>, key: &str) -> Result<&'a Value> {
+    map.get(key).with_context(|| format!("缺少字段 {key}"))
+}
+
+fn required_str<'a>(map: &'a Map<String, Value>, key: &str) -> Result<&'a str> {
+    map.get(key)
+        .and_then(Value::as_str)
+        .with_context(|| format!("缺少字符串字段 {key}"))
+}
+
+fn optional_str(map: &Map<String, Value>, key: &str) -> Result<Option<String>> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.clone())),
+        Some(_) => bail!("字段 {key} 必须是字符串或 null"),
+    }
+}
+
+fn required_array<'a>(map: &'a Map<String, Value>, key: &str) -> Result<&'a Vec<Value>> {
+    map.get(key)
+        .and_then(Value::as_array)
+        .with_context(|| format!("字段 {key} 必须是数组"))
+}
+
+fn system_time_to_unix_ms(time: SystemTime) -> Result<u64> {
+    let millis = time
+        .duration_since(UNIX_EPOCH)
+        .context("写入队列条目时间早于 Unix epoch")?
+        .as_millis();
+    u64::try_from(millis).context("写入队列条目时间超出范围")
+}
+
+fn encode_variant(variant: &Variant) -> Result<Value> {
+    match variant {
+        Variant::Empty => bail!("写入值为空，无法序列化"),
+        Variant::Boolean(value) => Ok(json!({"type": "boolean", "value": value})),
+        Variant::Int32(value) => Ok(json!({"type": "int32", "value": value})),
+        Variant::UInt32(value) => Ok(json!({"type": "uint32", "value": value})),
+        Variant::Int64(value) => Ok(json!({"type": "int64", "value": value})),
+        Variant::Double(value) => {
+            ensure!(value.is_finite(), "Double 写入值不能是 NaN/Infinity");
+            Ok(json!({"type": "double", "value": value}))
+        }
+        Variant::String(value) => Ok(json!({
+            "type": "string",
+            "value": AsRef::<str>::as_ref(value),
+        })),
+        Variant::Array(array) if array.dimensions.is_none() => {
+            let kind = match array.value_type {
+                VariantScalarTypeId::Double => "double_array",
+                VariantScalarTypeId::Int32 => "int32_array",
+                VariantScalarTypeId::Boolean => "boolean_array",
+                VariantScalarTypeId::String => "string_array",
+                other => bail!("写入队列暂不支持序列化此数组类型: {other:?}"),
+            };
+            let mut items = Vec::with_capacity(array.values.len());
+            for value in &array.values {
+                match value {
+                    Variant::Double(number) if kind == "double_array" => {
+                        ensure!(number.is_finite(), "Double 数组包含 NaN/Infinity");
+                        items.push(json!(number));
+                    }
+                    Variant::Int32(number) if kind == "int32_array" => items.push(json!(number)),
+                    Variant::Boolean(flag) if kind == "boolean_array" => items.push(json!(flag)),
+                    Variant::String(text) if kind == "string_array" => {
+                        items.push(json!(AsRef::<str>::as_ref(text)))
+                    }
+                    _ => bail!("数组元素类型与 value_type 不一致"),
+                }
+            }
+            Ok(json!({"type": kind, "value": items}))
+        }
+        other => bail!("写入队列暂不支持序列化此 Variant 类型: {other:?}"),
+    }
+}
+
+fn decode_variant(value: &Value) -> Result<Variant> {
+    let map = value.as_object().context("写入值必须是 JSON 对象")?;
+    let kind = required_str(map, "type")?;
+    let payload = required_value(map, "value")?;
+    match kind {
+        "boolean" => Ok(Variant::Boolean(required_bool(payload, "boolean")?)),
+        "int32" => Ok(Variant::Int32(value_as_i32(payload)?)),
+        "uint32" => {
+            let number = payload
+                .as_u64()
+                .and_then(|number| u32::try_from(number).ok())
+                .context("uint32 写入值超出范围")?;
+            Ok(Variant::UInt32(number))
+        }
+        "int64" => Ok(Variant::Int64(
+            payload.as_i64().context("int64 写入值必须是整数")?,
+        )),
+        "double" => {
+            let number = payload.as_f64().context("double 写入值必须是数字")?;
+            ensure!(number.is_finite(), "double 写入值不能是 NaN/Infinity");
+            Ok(Variant::Double(number))
+        }
+        "string" => Ok(Variant::String(
+            payload
+                .as_str()
+                .context("string 写入值必须是字符串")?
+                .into(),
+        )),
+        "double_array" | "int32_array" | "boolean_array" | "string_array" => {
+            let items = required_array(map, "value")?;
+            let mut values = Vec::with_capacity(items.len());
+            let scalar_type = match kind {
+                "double_array" => {
+                    for item in items {
+                        let number = item.as_f64().context("double_array 元素必须是数字")?;
+                        ensure!(number.is_finite(), "double_array 包含 NaN/Infinity");
+                        values.push(Variant::Double(number));
+                    }
+                    VariantScalarTypeId::Double
+                }
+                "int32_array" => {
+                    for item in items {
+                        values.push(Variant::Int32(value_as_i32(item)?));
+                    }
+                    VariantScalarTypeId::Int32
+                }
+                "boolean_array" => {
+                    for item in items {
+                        values.push(Variant::Boolean(required_bool(item, "boolean_array 元素")?));
+                    }
+                    VariantScalarTypeId::Boolean
+                }
+                "string_array" => {
+                    for item in items {
+                        values.push(Variant::String(
+                            item.as_str()
+                                .context("string_array 元素必须是字符串")?
+                                .into(),
+                        ));
+                    }
+                    VariantScalarTypeId::String
+                }
+                _ => unreachable!(),
+            };
+            let array = Array::new(scalar_type, values).context("数组写入值类型不一致")?;
+            Ok(Variant::Array(Box::new(array)))
+        }
+        other => bail!("未知写入值类型: {other}"),
+    }
+}
+
+fn required_bool(value: &Value, label: &str) -> Result<bool> {
+    value
+        .as_bool()
+        .with_context(|| format!("{label} 必须是布尔值"))
+}
+
+fn value_as_i32(value: &Value) -> Result<i32> {
+    let number = value.as_i64().context("Int32 写入值必须是整数")?;
+    i32::try_from(number).context("Int32 写入值超出范围")
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(&mut output, "{byte:02x}");
+    }
+    output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_server() -> ServerIdentity {
+        ServerIdentity::new("opc.tcp://127.0.0.1:4840", Some("urn:server:a".into()))
+            .with_server_certificate(Some(vec![0x30, 0x82, 0x01]))
+    }
+
+    fn sample_target() -> WriteTarget {
+        WriteTarget::from_node_id(
+            NodeRef::numeric(2, 1001),
+            "urn:opcua-lab:test",
+            Some("Process.Temperature".into()),
+        )
+        .unwrap()
+    }
+
+    fn sample_item(variant: Variant) -> QueuedWrite {
+        QueuedWrite::new(
+            "Process.Temperature = 1",
+            PreparedWrite::new(NodeRef::numeric(2, 1001), variant),
+            sample_target(),
+            sample_server(),
+            "连接中断",
+            UNIX_EPOCH + Duration::from_millis(1_700_000_000_000),
+        )
+        .with_replay_policy(ReplayPolicy::Idempotent)
+    }
+
+    #[test]
+    fn queued_write_json_round_trips_scalar_and_array_values() {
+        let variants = [
+            Variant::Boolean(true),
+            Variant::Int32(-7),
+            Variant::UInt32(42),
+            Variant::Int64(9_007_199_254_740_993),
+            Variant::Double(2.5),
+            Variant::String("hello".into()),
+            Variant::Array(Box::new(
+                Array::new(
+                    VariantScalarTypeId::Double,
+                    vec![Variant::Double(1.0), Variant::Double(2.5)],
+                )
+                .unwrap(),
+            )),
+            Variant::Array(Box::new(
+                Array::new(
+                    VariantScalarTypeId::Int32,
+                    vec![Variant::Int32(1), Variant::Int32(-2)],
+                )
+                .unwrap(),
+            )),
+        ];
+        for variant in variants {
+            let original = sample_item(variant);
+            let restored = QueuedWrite::from_json(&original.to_json().unwrap()).unwrap();
+            assert_eq!(restored.label, original.label);
+            assert_eq!(restored.target, original.target);
+            assert!(restored.server.matches(&original.server));
+            assert_eq!(restored.created_at, original.created_at);
+            assert_eq!(restored.state, original.state);
+            assert_eq!(restored.replay_policy, original.replay_policy);
+            assert_eq!(restored.write.node_id(), original.write.node_id());
+            assert_eq!(
+                restored.write.variant().cloned(),
+                original.write.variant().cloned()
+            );
+        }
+    }
+
+    #[test]
+    fn queue_json_and_file_round_trip() {
+        let mut queue = WriteQueue::new(4);
+        assert!(queue.push(sample_item(Variant::Double(1.0))));
+        assert!(queue.push(sample_item(Variant::String("second".into()))));
+        let restored = WriteQueue::from_json(&queue.to_json().unwrap()).unwrap();
+        assert_eq!(restored.len(), 2);
+        let front = restored.front().unwrap();
+        assert_eq!(front.label, "Process.Temperature = 1");
+
+        let dir = std::env::temp_dir().join(format!(
+            "opcua-lab-write-queue-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = dir.join("write_queue.json");
+        assert!(WriteQueue::load_from_path(&path).unwrap().is_empty());
+        queue.save_to_path(&path).unwrap();
+        let loaded = WriteQueue::load_from_path(&path).unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(
+            loaded.front().unwrap().write.variant().cloned(),
+            Some(Variant::Double(1.0))
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn queue_json_rejects_oversized_or_invalid_snapshots() {
+        assert!(WriteQueue::from_json(r#"{"version":2,"items":[]}"#).is_err());
+        assert!(WriteQueue::from_json(r#"{"version":1,"items":{}}"#).is_err());
+        let invalid = json!({
+            "type": "double",
+            "value": "not-a-number",
+        });
+        assert!(decode_variant(&invalid).is_err());
+    }
+}

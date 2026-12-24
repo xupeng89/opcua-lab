@@ -309,6 +309,27 @@ fn save_workspace(
     save_client_project(path, &project_from_tabs(tabs, active, parked))
 }
 
+/// 每个连接独立的写入队列快照路径：`<project 目录>/write_queue/<安全化连接 id>.json`。
+fn write_queue_path(project_path: &Path, connection_id: &str) -> PathBuf {
+    let safe_id: String = connection_id
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || character == '_' || character == '-' {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let directory = project_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    directory
+        .join("write_queue")
+        .join(format!("write_queue_{safe_id}.json"))
+}
+
 /// 启动并运行所有 Client 会话；返回时所有后台任务随 LocalSet 结束。
 ///
 /// `specs` 是启动时立即连接的连接，`standby` 是配置里可用但暂不连接的连接；
@@ -357,7 +378,14 @@ pub async fn run_workspace(
         let saved = project
             .as_ref()
             .and_then(|project| project.connection(&spec.id));
-        let tab = start_session(spec, saved, root.as_ref(), next_session, &snapshot_tx);
+        let tab = start_session(
+            spec,
+            saved,
+            root.as_ref(),
+            next_session,
+            &snapshot_tx,
+            &project_path,
+        );
         tabs.push(tab);
     }
 
@@ -496,6 +524,7 @@ pub async fn run_workspace(
                                 root.as_ref(),
                                 next_session,
                                 &snapshot_tx,
+                                &project_path,
                             );
                             parked.retain(|connection| connection.id != id);
                             tabs.push(tab);
@@ -571,10 +600,13 @@ fn start_session(
     root: Option<&BrowseRoot>,
     session: u64,
     snapshot_tx: &mpsc::Sender<Snapshot>,
+    project_path: &Path,
 ) -> Tab {
     let (tab_key_tx, mut tab_key_rx) = mpsc::unbounded_channel();
     let mut app = App::new();
     apply_project_connection(&mut app, saved, root);
+    app.write_queue_path = Some(write_queue_path(project_path, &spec.id));
+    app.load_write_queue();
     let tab = Tab {
         session,
         id: spec.id.clone(),
@@ -631,7 +663,7 @@ fn start_session(
 mod tests {
     use super::{
         SNAPSHOT_MIN_INTERVAL, SNAPSHOT_QUEUE, SnapshotUi, Tab, apply_project_connection,
-        project_connection, project_from_tabs, save_workspace, tab_line,
+        project_connection, project_from_tabs, save_workspace, tab_line, write_queue_path,
     };
     use comm_config::{
         ProjectBrowseMode, ProjectDeviceSource, ProjectWatchSelection, load_client_project,
@@ -905,5 +937,16 @@ mod tests {
         assert_eq!(devices[0].endpoint, "opc.tcp://10.0.0.5:4840");
         assert_eq!(devices[0].source, ProjectDeviceSource::Manual);
         let _ = std::fs::remove_file(&path);
+    }
+    #[test]
+    fn write_queue_path_isolated_per_connection_under_project_directory() {
+        let path = write_queue_path(
+            std::path::Path::new("/tmp/config/client_project.toml"),
+            "line/1 main",
+        );
+        assert_eq!(
+            path,
+            std::path::PathBuf::from("/tmp/config/write_queue/write_queue_line_1_main.json")
+        );
     }
 }
