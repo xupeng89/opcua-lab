@@ -189,7 +189,15 @@ cargo run -p opcua-server -- --source static
 
 ```sh
 cargo run -p opcua-lds -- --config config/lds.toml
+
+# 带 TUI 启动：实时显示当前已注册的服务（q / Esc / Ctrl-C 退出）
+cargo run -p opcua-lds -- --config config/lds.toml --tui
+
+# 编译后直接运行（等价）
+./target/debug/opcua-lds --config config/lds.toml --tui
 ```
+
+- `--tui` 在启动 LDS 的同进程内打开只读监控界面：顶部显示端点、已注册数量 / 容量、TTL 与清理周期，表格按注册顺序列出 `#`（record_id）、名称、类型、Server URI、Discovery URL 与最近刷新时间（每 0.5s 自动刷新，`r` 立即刷新）；不带 `--tui` 时仍是纯日志模式。
 
 终端 B：启动客户端调试端：
 

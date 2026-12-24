@@ -10,11 +10,14 @@ use anyhow::{Context, Result, bail};
 use comm_config::{LdsServiceConfig, load_lds_service_config};
 use comm_opcua::DiscoveryServer;
 
+mod tui;
+
 const DEFAULT_CONFIG: &str = "config/lds.toml";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Args {
     config: PathBuf,
+    tui: bool,
     help: bool,
 }
 
@@ -23,10 +26,12 @@ where
     I: IntoIterator<Item = String>,
 {
     let mut config = PathBuf::from(DEFAULT_CONFIG);
+    let mut tui = false;
     let mut help = false;
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
+            "--tui" => tui = true,
             "-h" | "--help" => help = true,
             "-c" | "--config" => {
                 let value = iter.next().context("--config 缺少配置文件路径")?;
@@ -42,7 +47,7 @@ where
             other => bail!("未知参数: {other}（使用 --help 查看用法）"),
         }
     }
-    Ok(Args { config, help })
+    Ok(Args { config, tui, help })
 }
 
 fn usage() -> String {
@@ -50,10 +55,11 @@ fn usage() -> String {
         "opcua-lds {version} — 独立 OPC UA LDS（Local Discovery Server）\n\
          \n\
          用法:\n  \
-           opcua-lds [--config <path>]\n\
+           opcua-lds [--config <path>] [--tui]\n\
          \n\
          选项:\n  \
            -c, --config <path>   LDS 配置文件路径（默认 {DEFAULT_CONFIG}）\n  \
+               --tui             启动服务并打开 TUI，实时列出当前已注册的服务\n  \
            -h, --help            显示本帮助\n\
          \n\
          说明:\n  \
@@ -71,10 +77,10 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let config = load_lds_service_config(&args.config)?;
-    run(config)
+    run(config, args.tui)
 }
 
-fn run(config: LdsServiceConfig) -> Result<()> {
+fn run(config: LdsServiceConfig, with_tui: bool) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -99,6 +105,13 @@ fn run(config: LdsServiceConfig) -> Result<()> {
             config.registry.max_servers,
             config.registry.cleanup_interval_secs
         );
+        if with_tui {
+            let tui_result = tui::run(&server, &config).await;
+            comm_core::log_out!("[LDS] TUI 已退出，正在关闭发现服务...");
+            server.shutdown().await;
+            comm_core::log_out!("[LDS] 已停止");
+            return tui_result;
+        }
         wait_for_shutdown_signal().await;
         comm_core::log_out!("[LDS] 收到停止信号，正在关闭发现服务...");
         server.shutdown().await;
@@ -148,6 +161,7 @@ mod tests {
             parse_args(Vec::<String>::new()).unwrap(),
             Args {
                 config: PathBuf::from(DEFAULT_CONFIG),
+                tui: false,
                 help: false,
             }
         );
@@ -155,6 +169,7 @@ mod tests {
             parse_args(vec!["--config".to_owned(), "custom/lds.toml".to_owned()]).unwrap(),
             Args {
                 config: PathBuf::from("custom/lds.toml"),
+                tui: false,
                 help: false,
             }
         );
@@ -162,10 +177,25 @@ mod tests {
             parse_args(vec!["--config=custom/lds.toml".to_owned()]).unwrap(),
             Args {
                 config: PathBuf::from("custom/lds.toml"),
+                tui: false,
                 help: false,
             }
         );
         assert!(parse_args(vec!["--help".to_owned()]).unwrap().help);
+    }
+
+    #[test]
+    fn parse_args_supports_tui_flag() {
+        let args = parse_args(vec!["--tui".to_owned()]).unwrap();
+        assert!(args.tui);
+        assert_eq!(args.config, PathBuf::from(DEFAULT_CONFIG));
+        let args = parse_args(vec![
+            "--tui".to_owned(),
+            "--config=custom/lds.toml".to_owned(),
+        ])
+        .unwrap();
+        assert!(args.tui);
+        assert_eq!(args.config, PathBuf::from("custom/lds.toml"));
     }
 
     #[test]
@@ -180,5 +210,6 @@ mod tests {
         let text = usage();
         assert!(text.contains(DEFAULT_CONFIG));
         assert!(text.contains("RegisterServer"));
+        assert!(text.contains("--tui"));
     }
 }

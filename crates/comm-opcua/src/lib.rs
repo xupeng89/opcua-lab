@@ -33,7 +33,7 @@ pub use comm_core::{
     CollectorHandle, CollectorSource, CollectorStats, PointUpdateSink, PointValueSource,
     PointValueUpdate, SourceRuntimeContext,
 };
-pub use discovery_server::DiscoveryServer;
+pub use discovery_server::{DiscoveryServer, RegisteredServerEntry};
 pub use server::{LdsServer, run_server_with_source, start_server_instance, sync_points_to_store};
 
 pub use comm_config::{DiscoveryConfig, DiscoveryScanConfig, MdnsConfig};

@@ -8,4 +8,7 @@ anyhow.workspace = true
 comm-config.workspace = true
 comm-core.workspace = true
 comm-opcua.workspace = true
+comm-tui.workspace = true
+crossterm.workspace = true
+ratatui.workspace = true
 tokio.workspace = true

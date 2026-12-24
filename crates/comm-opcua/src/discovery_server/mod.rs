@@ -17,6 +17,8 @@ pub mod framing;
 mod registry;
 mod service;
 
+pub use registry::RegisteredServerEntry;
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -33,6 +35,7 @@ use crate::discovery_server::service::{SharedState, handle_connection};
 pub struct DiscoveryServer {
     endpoint_url: String,
     local_addr: SocketAddr,
+    state: Arc<SharedState>,
     cancel: CancellationToken,
     accept_task: JoinHandle<()>,
     cleanup_task: JoinHandle<()>,
@@ -119,6 +122,7 @@ impl DiscoveryServer {
         Ok(Self {
             endpoint_url,
             local_addr,
+            state,
             cancel,
             accept_task,
             cleanup_task,
@@ -133,6 +137,11 @@ impl DiscoveryServer {
     /// 实际监听地址（端口设为 0 时这里是系统分配的端口）。
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    /// 当前注册表中在线服务的只读快照（按注册先后排序），供 LDS TUI 展示。
+    pub async fn registered_servers(&self) -> Vec<RegisteredServerEntry> {
+        self.state.registry.lock().await.snapshot()
     }
 
     /// 取消监听与清理任务并等待退出。

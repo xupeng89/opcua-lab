@@ -15,6 +15,19 @@ struct Entry {
     last_seen: Instant,
 }
 
+/// 注册表条目的只读快照，供 LDS TUI 展示当前已注册的服务。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegisteredServerEntry {
+    pub record_id: u32,
+    pub server_uri: String,
+    pub product_uri: String,
+    pub server_name: String,
+    /// `Server` / `Client` / `ClientAndServer` / `DiscoveryServer`。
+    pub server_type: &'static str,
+    pub discovery_urls: Vec<String>,
+    pub last_seen: Instant,
+}
+
 /// 注册表状态（由外层 `tokio::sync::Mutex` 保护）。
 #[derive(Debug)]
 pub struct Registry {
@@ -101,6 +114,27 @@ impl Registry {
             },
         );
         Ok(())
+    }
+
+    /// 按 record_id 升序返回当前所有注册记录的只读快照（LDS TUI 数据源）。
+    pub fn snapshot(&self) -> Vec<RegisteredServerEntry> {
+        let mut entries: Vec<&Entry> = self.entries.values().collect();
+        entries.sort_by_key(|entry| entry.record_id);
+        entries
+            .into_iter()
+            .map(|entry| RegisteredServerEntry {
+                record_id: entry.record_id,
+                server_uri: entry.server.server_uri.as_ref().to_owned(),
+                product_uri: entry.server.product_uri.as_ref().to_owned(),
+                server_name: display_name(&entry.server).text.to_string(),
+                server_type: application_type_label(entry.server.server_type),
+                discovery_urls: discovery_urls(&entry.server)
+                    .into_iter()
+                    .map(|url| url.to_string())
+                    .collect(),
+                last_seen: entry.last_seen,
+            })
+            .collect()
     }
 
     /// 清理超过 TTL 未刷新的记录，返回清理数量。
@@ -203,6 +237,15 @@ fn entry_to_application(server: &RegisteredServer) -> ApplicationDescription {
         gateway_server_uri: server.gateway_server_uri.clone(),
         discovery_profile_uri: UAString::null(),
         discovery_urls: (!urls.is_empty()).then_some(urls),
+    }
+}
+
+fn application_type_label(server_type: ApplicationType) -> &'static str {
+    match server_type {
+        ApplicationType::Server => "Server",
+        ApplicationType::Client => "Client",
+        ApplicationType::ClientAndServer => "ClientAndServer",
+        ApplicationType::DiscoveryServer => "DiscoveryServer",
     }
 }
 
@@ -342,6 +385,35 @@ mod tests {
         let later = now + Duration::from_secs(61);
         assert_eq!(registry.remove_expired(later, Duration::from_secs(60)), 1);
         assert!(registry.is_empty());
+    }
+
+    #[test]
+    fn snapshot_lists_entries_in_registration_order() {
+        let mut registry = Registry::new();
+        let now = Instant::now();
+        assert!(registry.snapshot().is_empty());
+        registry
+            .register(registered("urn:demo1", true), now, None, 10)
+            .unwrap();
+        registry
+            .register(registered("urn:demo2", true), now, None, 10)
+            .unwrap();
+        let snapshot = registry.snapshot();
+        assert_eq!(snapshot.len(), 2);
+        assert_eq!(snapshot[0].record_id, 1);
+        assert_eq!(snapshot[0].server_uri, "urn:demo1");
+        assert_eq!(snapshot[0].server_name, "Demo Server");
+        assert_eq!(snapshot[0].server_type, "Server");
+        assert_eq!(snapshot[0].discovery_urls, vec!["opc.tcp://127.0.0.1:4841"]);
+        assert_eq!(snapshot[1].record_id, 2);
+        assert_eq!(snapshot[1].server_uri, "urn:demo2");
+
+        registry
+            .register(registered("urn:demo1", false), now, None, 10)
+            .unwrap();
+        let snapshot = registry.snapshot();
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot[0].server_uri, "urn:demo2");
     }
 
     #[test]

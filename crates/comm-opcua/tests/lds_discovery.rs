@@ -52,7 +52,8 @@ async fn standalone_lds_serves_find_and_register() {
             .unwrap()
     );
 
-    // 未注册时 FindServers 至少返回 LDS 自身。
+    // 未注册时注册表快照为空，FindServers 至少返回 LDS 自身。
+    assert!(server.registered_servers().await.is_empty());
     let find_url = url.clone();
     let servers =
         tokio::task::spawn_blocking(move || find_servers(&find_url, Duration::from_secs(5)))
@@ -84,6 +85,15 @@ async fn standalone_lds_serves_find_and_register() {
         .expect("注册的服务器应出现在 FindServers 结果中");
     assert_eq!(demo.display_name(), "Demo Server");
     assert_eq!(demo.discovery_urls, vec!["opc.tcp://127.0.0.1:4841"]);
+
+    // 进程内注册表快照（LDS TUI 数据源）包含这台 Server。
+    let snapshot = server.registered_servers().await;
+    assert_eq!(snapshot.len(), 1, "{snapshot:?}");
+    assert_eq!(snapshot[0].server_uri, "urn:opcua-lab:demo");
+    assert_eq!(snapshot[0].server_name, "Demo Server");
+    assert_eq!(snapshot[0].server_type, "Server");
+    assert_eq!(snapshot[0].discovery_urls, vec!["opc.tcp://127.0.0.1:4841"]);
+    assert!(snapshot[0].record_id >= 1);
 
     // FindServersOnNetwork 返回带 record_id 的记录。
     let network_url = url.clone();
@@ -141,6 +151,7 @@ async fn standalone_lds_serves_find_and_register() {
             .iter()
             .all(|server| server.server_uri != "urn:opcua-lab:demo")
     );
+    assert!(server.registered_servers().await.is_empty());
 
     server.shutdown().await;
 }
