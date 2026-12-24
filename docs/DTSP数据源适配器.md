@@ -1,14 +1,16 @@
-# DTSP 数据源适配器（T3.2 / T3.3）
+# DTSP 数据源适配器（过渡实现）
 
-> 状态：**T3.2 已实现并审核通过；T3.3 fake DTSP producer 集成测试已实现并审核通过**。映射契约与规则见 `docs/DTSP-点位映射契约.md`；真实 DTSP 环境手工验收尚未执行。
+> 状态（2026-12-24）：`crates/comm-dtsp-source` 是迁移前遗留的**过渡实现**，当前未接入 `apps/opcua-server` 运行期（`SourceKind` 只有 `simulation` / `static` / `modbus`），仅保留 crate 自身 8 个单测；原 `apps/opcua-server/tests/source.rs` 的 fake DTSP producer 端到端用例已随旧集成测试目录移除。
+>
+> **目标架构**：后续 DTSP 对接收敛到 `crates/comm-points`（配置/映射契约）与 `crates/comm-simulation`（值获取/写回/生命周期），并退役 `comm-dtsp-source`，详见 [`DTSP对接收敛目标.md`](./DTSP对接收敛目标.md)。本文记录过渡实现的现有行为，供 T10.2 迁移对照；退役前不再扩展新能力。映射契约与规则见 `docs/DTSP-点位映射契约.md`；真实 DTSP 环境手工验收尚未执行。
 
 ## 1. 边界与依赖
 
-新增独立 Crate `crates/comm-dtsp-source`，只依赖 `comm-core`、`comm-points`，不依赖 `comm-opcua`：
+过渡 Crate `crates/comm-dtsp-source` 只依赖 `comm-core`、`comm-points`，不依赖 `comm-opcua`：
 
 - 适配器不直接操作 `UA_Server`，上行只通过 `CollectorHandle` → `PointUpdateSink` → 生命周期写入共享 `PointStore`；
 - 下行只消费 `comm_core::WriteBackQueue`（OPC UA Write / Methods 在 `PointStore::write_external` 成功后入队），通过 `DtspWriteHandler` 回调下发 DTSP；
-- 真实 DTSP 业务模型与 SDK 不在本仓库，适配层通过发布句柄与写回调 Trait 隔离：真实 DTSP 回调线程调用 `DtspHandle`，DTSP 写入接口实现 `DtspWriteHandler`。T3.3 已用 fake DTSP producer 测试子进程与真实 OPC UA Client 验证端到端行为。
+- 真实 DTSP 业务模型与 SDK 不在本仓库，适配层通过发布句柄与写回调 Trait 隔离：真实 DTSP 回调线程调用 `DtspHandle`，DTSP 写入接口实现 `DtspWriteHandler`。收敛后这组接口迁入 `comm-simulation`，应用接线见 T10.3。
 
 ## 2. 代码结构
 
@@ -83,7 +85,7 @@ impl DtspHandle {
 
 ## 8. 测试与验收状态
 
-T3.2 单测（`crates/comm-dtsp-source/src/source.rs`，8 个）：
+当前保留的 `crates/comm-dtsp-source/src/source.rs` 单测（8 个）：
 
 1. 高频 200 次同点位发布合并为最新完整值/质量/源时间；
 2. `publish_bad` 保留最近有效值与源时间、无有效样本用 `None` 时间、新样本恢复 `Good`；
@@ -94,17 +96,17 @@ T3.2 单测（`crates/comm-dtsp-source/src/source.rs`，8 个）：
 7. 慢写回调不阻塞样本转发；
 8. generation 变化丢弃旧待写回请求，后续请求使用新映射 `dtsp_id`。
 
-`comm-core` 新增 2 个单测覆盖完整样本合并与 `discard_pending`；`comm-points` 新增 2 个单测覆盖 `dtsp` 配置校验与结构体字段展开。
+`comm-core` 有 2 个单测覆盖完整样本合并与 `discard_pending`；`comm-points` 有 2 个单测覆盖 `dtsp` 配置校验与结构体字段展开。
 
-T3.3 端到端集成测试（`apps/opcua-server/tests/source.rs`，3 个新用例）：
+**已移除的端到端测试（迁移前历史）**：原 `apps/opcua-server/tests/source.rs` 的 3 个 fake DTSP producer 端到端用例已随旧 `apps/opcua-server/tests` 目录整体移除，当前不再作为已验证证据。T10.3 在收敛完成后需以新路径恢复等价端到端测试，覆盖：
 
-- `dtsp_fake_producer_updates_bad_quality_and_recovers`：真实 OPC UA Server + `DtspSource` + fake DTSP producer 子进程，验证正常更新、Read 返回的 Good/Bad 质量与精确 DTSP 源时间戳、真实 Subscription 通知（值/质量/源时间）、断开时保留最近有效值与源时间且质量降为 Bad、新合法样本恢复 Good 与新源时间。
-- `dtsp_client_write_triggers_dtsp_writeback_callback`：真实 OPC UA Client 写入 `read_write` 设定值点位，验证 `PointStore` 即时更新、独立写回线程触发 fake DTSP 回调并收到正确 `dtsp_id` 与值、DTSP 再次发布权威值后 Read 值与源时间戳更新。
-- `dtsp_hot_reload_drops_stale_writeback_and_stops_old_mapping`：用 gate 阻塞首次写回调制造确定性窗口，验证 `points.toml` 热重载改映射后旧代次待写回请求被丢弃（不写往新映射）、旧 DTSP ID 样本不再更新点位、新 DTSP ID 样本与新写入均路由到新映射。
+- 真实 OPC UA Server + `DtspSource` + fake DTSP producer：正常更新、Read/Subscription 的 Good/Bad 质量与精确源时间戳、断开时保留最近有效值且质量降 `Bad`、新合法样本恢复 `Good`；
+- 真实 OPC UA Client 写入 `read_write` 设定值点位：`PointStore` 更新、独立写回线程触发写回调并收到正确 `dtsp_id` 与值、DTSP 再次发布权威值后 Read 值与源时间戳更新；
+- generation 热重载：旧代次待写回请求被丢弃、旧 DTSP ID 样本不再更新点位、新 DTSP ID 样本与写入路由到新映射。
 
-测试辅助进程 `dtsp_fake_server_process` 作为 `#[ignore]` 入口由测试按需启动，不会在普通 `cargo test` 中单独运行。执行结果：`cargo test -p opcua-server --test source -- --nocapture` 为 5 passed / 0 failed / 1 ignored（含原有 2 个 static/simulation 用例与新增 3 个 DTSP 用例）。
+**已知类型边界**：过渡实现的 `mapping.rs` 仅支持标量、枚举、`DoubleArray` / `Int32Array` 及结构中的 Boolean/Int32/Int64/Double/String/Enum 标量字段；嵌套结构、结构数组、`value_rank = 1` 结构字段与 `optional` 字段当前会被拒绝。收敛时需要在 T10.1 明确对齐 `comm-opcua` 现有能力或继续在契约层显式拒绝。
 
-真实 DTSP 环境手工验收（未执行）：
+真实 DTSP 环境手工验收（未执行，T10.4）：
 
 - 当前仓库/执行环境没有真实 DTSP 进程与 SDK，无法执行真实后端联调；未伪造验收通过记录。
 - 接入真实 DTSP 时需替换契约占位 ID，接入真实回调线程调用 `DtspHandle::publish_with_time` / `publish_bad`，实现 `DtspWriteHandler` 对接真实写入接口，并记录：DTSP 版本与配置、正常/断线/恢复、源时间戳精度、写回受理与拒绝、热重载行为及结果。

@@ -2,13 +2,13 @@
 
 > 状态：T9（2026-12-22）已落地，代码与本文一致。
 >
-> 证据来源：`crates/comm-points/src/{domain,points,validator,loader,edit}.rs`、`crates/comm-core/src/point/model.rs`、`crates/comm-core/src/store/memory.rs`、`crates/comm-opcua/src/{authorization.rs,server/{address_space,node_registry,values}.rs}`；配置字段细节见 `docs/点位配置说明.md`，IoType 与 DataType 组合表见 `docs/类型兼容矩阵.md`。
+> 证据来源：`crates/comm-points/src/{domain,points,validator,loader,edit}.rs`、`crates/comm-core/src/point/model.rs`、`crates/comm-core/src/store/memory.rs`、`crates/comm-opcua/src/server/{node_manager,auth,lifecycle}.rs`；配置字段细节见 `docs/点位配置说明.md`，IoType 与 DataType 组合表见 `docs/类型兼容矩阵.md`。
 
 ## 1. 目标与边界
 
 Point 是通信层、仿真与 DTSP 适配器共享的最小工业数据单元。本模型把点位的**工业语义**集中为协议无关的领域类型，把协议细节留给各适配器：
 
-- `comm-core` 保持协议无关，不引入 open62541 的 `NodeId` / `Variant` / `DataValue`。
+- `comm-core` 保持协议无关，不引入当前协议栈（async-opcua）的 `NodeId` / `Variant` / `DataValue` 或其他协议类型。
 - `comm-points` 负责配置解析、默认值、校验与文本编辑；通信适配器只做协议映射和必要的协议级校验。
 - 不把领域元数据塞进 `PointValue`（`PointValue` 仍然只承载值）；保留 `PointKind`、点位 ID 与 NodeId 映射规则。
 - 不引入自动单位换算。

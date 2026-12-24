@@ -1,5 +1,7 @@
 # opcua-lab Workspace 迁移对照
 
+> 状态说明（2026-12-24）：本文是 2026-12 中旬 open62541 时代的 workspace 结构迁移记录，保留用于追溯。当前协议栈已迁移到 async-opcua 0.20.1，`apps/opcua-server/tests/*` 等旧测试路径与 open62541 行为描述已不代表当前代码；**当前真实能力与剩余任务以 `TODO.md` 顶部及 `docs/成熟度与演进路线.md` 为准**。
+
 本文记录 `opcua-lab` 从单体大文件到 crate / 模块结构的迁移过程、每步的验证方式，以及迁移后仍未补的缺口。内容按 **已完成** 与 **剩余** 两部分组织，已完成项只保留结论与验收方式，不再保留过程中的预判与临时方案。
 
 ## 一、总览
@@ -18,12 +20,12 @@
 | `client::discovery`（GetEndpoints） | ✅ 已完成 | `crates/comm-opcua/src/client/discovery.rs` |
 | LDS 发现（`FindServers` / `FindServersOnNetwork` / `RegisterServer`） | ✅ 已完成（async-opcua Client；`LdsRegistration` 周期注册/停服注销） | `crates/comm-opcua/src/lds.rs` |
 | 独立标准 LDS 服务端 | ✅ 已完成（独立进程 `opcua-lds`，`config/lds.toml`，`DiscoveryServer`，None/匿名） | `crates/comm-opcua/src/discovery_server/`、`apps/opcua-lds/`（旧内置入口 `server/lds_server.rs` 仅返回 Unsupported） |
-| 订阅恢复 | ✅ 已完成（会话重激活） | 心跳失败先进入 `session_recovery_ms` 恢复窗口，客户端对象不销毁，open62541 重连后 `ActivateSession` 复用原会话，订阅不重建；`TransferSubscriptions` 协议层保留但不需要用于本端恢复 |
+| 订阅恢复 | ✅ 已完成（当前为 async-opcua managed 重建；历史为会话重激活） | 当前 `managed.rs` 断线/心跳恢复失败后由外层循环重新建连、重新解析命名空间并重建订阅；`TransferSubscriptions` 项目级入口仍为占位。迁移前 open62541 会话重激活细节仅作历史记录 |
 | `comm-mqtt` 接入 workspace | ✅ 已完成 | `crates/comm-mqtt/`：topic/payload/config/bridge + 4 个端到端测试，见 `docs/MQTT-桥接.md` |
 | 诊断指标读取聚合 | ✅ 已完成 | `comm-opcua/src/client/diagnostics.rs`：`ServerMetrics` + `read_server_metrics` |
 | 客户端安全文件热重载 | ✅ 已完成 | `security::SecurityFileWatcher`；CLI/TUI 会话检出变化后重连并重新读盘 |
 | 客户端写入队列 | ✅ 已完成 | `client/write_queue.rs` 有界 FIFO；仅重放未送达错误，TUI 跨会话补发 |
-| SecureChannel 续期验证 | ✅ 已完成 | open62541 自动 OPN renew；2s 短寿命测试验证续期后会话/读值正常 |
+| SecureChannel 续期验证 | ✅ 迁移前已完成（旧协议栈） | open62541 自动 OPN renew 与短寿命测试属于迁移前证据；async-opcua 迁移后需按新协议栈重新验证通道续期 |
 | 跨协议 Point Registry | ⏳ 基座已完成 | `comm-core/src/identity/registry.rs`；元数据、当前值、持久化未纳入 |
 | 跨协议 Communication Router | ❌ 未做 | — |
 | 删除 `client_api` 兼容层 | ✅ 已完成 | 调用方统一走 `comm_opcua::client` |
@@ -51,7 +53,7 @@
 
 `ExternalIdentity`（`endpoint` + 可选 `namespace_uri` + 规范化 `identifier`）与 `RemotePointMapping`（`local_id` ↔ `ExternalIdentity`）。命名空间索引用 URI 表达，索引本身只是运行时下标。
 
-验证：`identity` 模块单测 + `apps/opcua-server/tests/mapping.rs`。
+验证：`identity` 模块单测（迁移前另有 `apps/opcua-server/tests/mapping.rs`，该路径已移除）。
 
 ### 4. `comm-opcua::node_mapping`
 
@@ -121,12 +123,12 @@
 2. **`PointStore` 不改成 Trait**：具体结构体已满足 Server / Client 共享，抽象成 Trait 只引入 `dyn` 分发与 mock 维护成本。
 3. **`comm-core` 保留 tokio 依赖**：目前只有 `subscribe()` 一处暴露 `broadcast::Receiver`；等真正需要“core 可被非 tokio 宿主使用”时再包 `EventStream`。
 4. **`comm-tui::runtime`（461 行）不下沉到 `comm-opcua`**：它是 UI 编排（连接/订阅/重连/读写的界面状态），不属于协议层。
-5. **内置 LDS 必须是独立 `UA_Server` 实例**：open62541 的 `RegisterServer` / `FindServersOnNetwork` 只对 `applicationType = DiscoveryServer` 生效，普通数据 Server 会回 `BadServiceUnsupported`；因此不能把 LDS 能力挂到主 Server 上，只能另起实例、另占端口。应用层启动 LDS 后，对未显式配置 `discovery.lds` 的 Server 连接注入自动注册，现场不配也能被发现。
-6. **外部写入 → 设备回写走 `comm-core::WriteBackQueue`**：UA/MQTT 只负责把写入落到 `PointStore`，成功后再入队；由设备侧数据源（目前是 `ModbusSource`）自己 drain、编码、下发。这样协议层不反向依赖 `comm-modbus`，也避免「采集值与外部写入分不清、自己写自己」。队列有界（256，满丢最旧）且只在 `run_server_with_source` 创建一次，热重载不打断。
+5. **标准 LDS 使用独立进程**：当前由 `apps/opcua-lds` 提供独立 DiscoveryServer（None/匿名，独立 `config/lds.toml`），主 Server 通过 `LdsRegistration` 周期注册；内嵌 `LdsServer::start` 当前返回 Unsupported。（迁移前 open62541 的 `UA_Server` 实例限制为历史背景。）
+6. **外部写入 → 设备回写走 `comm-core::WriteBackQueue`**：UA/MQTT 只负责把写入落到 `PointStore`，成功后再入队；由设备侧数据源（当前是 `ModbusSource`，目标 DTSP 值源在 `comm-simulation`）自己 drain、编码、下发。这样协议层不反向依赖 `comm-modbus`。队列有界（256，满丢最旧）且只在 `run_server_with_source` 创建一次。
 
-7. **订阅恢复走会话重激活，不依赖 `TransferSubscriptions` 本端挂载**：open62541 的 `UA_Client_Subscription` 只在 C 内部头文件，Rust 封装无法「按已有 id 挂载本地订阅」；但通道断开时 open62541 会把会话状态退回 `CREATED`，重连后发 `ActivateSession` 复用原会话，服务端订阅与本地监控项都保留。因此心跳失败只进入 `session_recovery_ms` 恢复窗口、不销毁客户端；窗口失败才重建。回归测试 `subscription_survives_transport_cut_without_resubscribe` 用 TCP 中继断链 1.5s 验证通知继续到达。`TransferSubscriptions` 保留为协议能力，不再作为恢复路径。
+7. **订阅恢复策略（当前实现）**：`managed.rs` 在心跳失败达到阈值后先尝试在 `session_recovery` 窗口内等待原会话 token 恢复；token 不一致或超时则结束当前会话，由外层循环重新建连、重新发现并重建订阅。`client::transfer_subscriptions` 项目级入口仍为占位（Unsupported）。迁移前 open62541 会话重激活与回归测试属于历史记录。
 
-8. **`crates/open62541`（vendored fork）不作为 workspace 成员**：它只通过根 `Cargo.toml` 的 `[patch.crates-io]` 进入依赖图，用来修正 0.12.1 的事件回调签名（open62541 1.4 传 `UA_KeyValueMap`，旧版按 `UA_Variant` 数组解析会崩）。不纳入成员的原因是：它的 `Cargo.toml` 由上游发布流程生成（`autotests/autoexamples=false`），纳入后 `cargo fmt --all` 与 `clippy -D warnings` 会去检查上游代码，而它的测试也不属于本项目。根清单已用 `exclude = ["crates/open62541"]` 固化这一决定；它的编译仍被任何 workspace 构建覆盖，需要单独类型检查时用 `cargo check --manifest-path crates/open62541/Cargo.toml`（会生成自己的 `Cargo.lock`，不要提交）。
+8. **vendored fork 已退役**：`crates/open62541`、根 `Cargo.toml` 的 `[patch.crates-io]` 与 `open62541`/`open62541-sys` 依赖均已随 async-opcua 迁移移除；当前只依赖统一入口 `async-opcua = "=0.20.1"`。
 
 ## 五、明确不做
 

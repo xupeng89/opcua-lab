@@ -1,10 +1,10 @@
 # DTSP 点位映射契约（T3.1）
 
-> 状态：**T3.1 契约已审核；T3.2 适配器已实现并审核通过；T3.3 fake DTSP producer 集成测试已实现并审核通过**。本文定义 DTSP 数据模型到 `PointValue` / `PointConfig` 的映射规则与代表性样例；适配器实现与集成测试说明见 `docs/DTSP数据源适配器.md`。
+> 状态（2026-12-24）：契约规则保留有效；原 `comm-dtsp-source` 是迁移前过渡实现且当前未接入运行期，原 fake DTSP 端到端测试已随旧 `apps/opcua-server/tests` 移除。后续 DTSP 对接收敛到 `crates/comm-points`（配置/映射契约）与 `crates/comm-simulation`（值获取/写回/生命周期），见 [`DTSP对接收敛目标.md`](./DTSP对接收敛目标.md)。本文定义 DTSP 数据模型到 `PointValue` / `PointConfig` 的映射规则与代表性样例；过渡实现行为见 `docs/DTSP数据源适配器.md`。
 >
 > 事实来源：`crates/comm-core/src/point/model.rs`、`crates/comm-core/src/source.rs`、`crates/comm-core/src/write_back.rs`、`crates/comm-core/src/store/memory.rs`、`crates/comm-points/src/points.rs`、`crates/comm-points/src/validator.rs`、`crates/comm-opcua/src/data_source.rs`、`crates/comm-opcua/src/server/lifecycle.rs`、`docs/点位配置说明.md`、`docs/OPC-UA-工程架构与通信流程设计.md`。
 >
-> **证据边界**：真实 DTSP 数据模型与写入接口不在本仓库。下表中的 DTSP 唯一 ID、DTSP 采样周期、DTSP 质量原因和 `apply_write(...)` 名称均为**契约占位示例**，不代表 DTSP 已存在同名字段或函数；适配器只把 DTSP 唯一 ID 当不透明字符串精确匹配，不解析其内部格式。T3.2 开工前需由 DTSP 侧确认这些字段。
+> **证据边界**：真实 DTSP 数据模型与写入接口不在本仓库。下表中的 DTSP 唯一 ID、DTSP 采样周期、DTSP 质量原因和 `apply_write(...)` 名称均为**契约占位示例**，不代表 DTSP 已存在同名字段或函数；适配器只把 DTSP 唯一 ID 当不透明字符串精确匹配，不解析其内部格式。真实 DTSP 接入前仍需由 DTSP 侧确认这些字段。
 
 ## 1. 目标、边界与单一权威来源
 
@@ -17,7 +17,7 @@
 | DTSP 仿真核心 | 点位当前值的权威来源；计算遥测值、维护状态与设定值最终结果；决定写入是否被接受 |
 | `PointStore` | 通信层共享的只读镜像/缓存（Value、Quality、Timestamp、Revision），不是业务真值 |
 | OPC UA Server | 把 `PointStore` 暴露为标准地址空间；接收 Client Write / Method 后经校验写入 `PointStore` 并投递写回请求 |
-| DTSP 适配器（T3.2） | 只做映射与搬运：DTSP 样本 → `CollectorHandle` / `PointUpdateSink`；UA 写回请求 → DTSP 写回调；不直接操作 `UA_Server` |
+| DTSP 值源（目标 `comm-simulation`；过渡 `comm-dtsp-source`） | 只做映射与搬运：DTSP 样本 → `CollectorHandle` / `PointUpdateSink`；UA 写回请求 → DTSP 写回调；不直接操作 OPC UA Server |
 
 约束：
 
@@ -50,8 +50,8 @@ OPC UA Client Write 或 Method Call
 
 ### 1.3 边界规则
 
-- `comm-opcua` 不依赖 DTSP 模块；T3.2 适配器只依赖 `comm-core`、`comm-points`、`comm-config`（若创建独立 crate，建议名为 `comm-dtsp-source`，是否创建待 T3.2 依据真实 DTSP 依赖边界决定）。
-- DTSP 回调线程不做 OPC UA 网络操作、不直接调用 open62541、不同步等待长计算；OPC UA 回调线程不反向等待 DTSP。
+- `comm-opcua` 不依赖 DTSP 模块；目标架构下 DTSP 配置/映射契约归 `comm-points`，值源/写回/生命周期归 `comm-simulation`，二者均不依赖 `comm-opcua` 或 async-opcua。
+- DTSP 回调线程不做 OPC UA 网络操作、不直接操作协议栈、不同步等待长计算；OPC UA 回调线程不反向等待 DTSP。
 - 高频更新经 `CollectorSource` 按点位合并（缺省转发节拍 20ms），内存只保留每个点位一条最新样本；不允许适配器内部为每个点位维护无界队列。
 - 错误不得静默吞掉：映射缺失、类型不匹配、未知点位、写回失败、解码失败均记录日志并按规定发布 `Bad` 或丢弃写回请求。
 
@@ -68,9 +68,9 @@ OPC UA Client Write 或 Method Call
 | 采样周期 | DTSP 仿真核心产生/推送该点位样本的周期（示例：`500ms`、`1s`、事件驱动） | 属于 DTSP 侧节奏，适配器不轮询 OPC UA；`points.toml` 的 `sample_interval_ms` 是**历史采样最小间隔**，不得复用为数据源采样周期；`CollectorSource.forward_interval` 只是合并转发节拍 |
 | 质量码映射 | DTSP 样本状态/错误码 → `PointQuality` → UA StatusCode | 按第 4 节；未知质量按 `Bad`（fail-closed），不得默认成 `Good` |
 | 源时间戳来源 | 本样本在 DTSP 仿真核心被计算/采样出的时刻 | 有 DTSP 样本时间时走 `publish_with_time`，成为 `PointValueUpdate.source_time` → `PointStore.timestamp` → UA `SourceTimestamp`；无样本时间时才回退本地接收时间（见第 5 节） |
-| 写入回调 / 命令下发入口 | 只读点位写“无”；可写点位写 DTSP 写回调语义，如 `apply_write(setpoint, double)` | T3.2 v1 统一经现有 `WriteBackQueue` 投递；不新建持久化命令队列；`[[methods]]` 短动作写点位后走同一队列；执行结果靠下一次 DTSP 权威发布/状态点位回传 |
+| 写入回调 / 命令下发入口 | 只读点位写“无”；可写点位写 DTSP 写回调语义，如 `apply_write(setpoint, double)` | 值源统一经现有 `WriteBackQueue` 投递；不新建持久化命令队列；`[[methods]]` 短动作写点位后走同一队列；执行结果靠下一次 DTSP 权威发布/状态点位回传 |
 
-### 2.1 映射声明方式（T3.2 已实现）
+### 2.1 映射声明方式（配置层已实现）
 
 为了不让 OPC UA 点位 ID 与 DTSP 唯一 ID 强绑定，`points.toml` 为点位提供可选映射块：
 
@@ -130,7 +130,7 @@ id = "line1.reactor.temperature"   # 必填；在该配置内唯一
 | 复合结构语法糖 | `struct` | 加载期展开为对象 + 子点位，无单一 `PointValue` | 子点位各自标量/数组 | 见 4.6；字段不支持嵌套 `struct` |
 | 自定义 Structure DataType | `structure`（配 `struct_type`） | `Structure(StructureValue)` | 自定义 Structure DataType / -1 | 见 4.6；仅标量字段与枚举字段，整值读写 |
 
-**不支持的映射（v1 明确拒绝，不自动降级）**：二维/多维数组、嵌套结构体、`Optional`/`Union`、ByteString/字节数组、DateTime、UUID、XML/ExtensionObject 透传、带单位缩放的隐式数值转换。需要扩展时先修订本契约，不在 T3.2 适配器内临时约定。
+**映射边界**：二维/多维数组、`Union`、ByteString/字节数组、DateTime、UUID、XML/ExtensionObject 透传、带单位缩放的隐式数值转换不在 v1 范围，不自动降级。嵌套结构、结构数组与 `Optional` 字段：`comm-opcua` 类型系统现已支持，但过渡 `comm-dtsp-source/src/mapping.rs` 仍拒绝；T10.1 收敛时需在契约层明确支持范围（支持或配置校验阶段显式拒绝），不得留到运行时静默丢失。
 
 ### 4.2 数值合法性
 
@@ -196,17 +196,17 @@ id = "line1.reactor.temperature"   # 必填；在该配置内唯一
 补充规则：
 
 - `PointQuality` 只表达三态，DTSP 更细的错误码/子状态码在 v1 记录到适配器日志，不进入 `PointState`；不要自行扩展 UA StatusCode 子码，除非后续单独设计并通过评审。
-- 采集失败/断线/解码失败时，T3.2 必须主动向每一个受影响点位发布 `Bad`（值沿用上次，或 `PointValueUpdate::degraded` 等价构造）；不得只停止发布——停止发布会让 `PointStore` 里最后一次 `Good` 值继续被 Read 成 `Good`。
-- 无法从 DTSP 感知失败且长时间无新样本时，服务端当前没有源侧内置超时（陈旧判定属于 T4 `FreshnessPolicy` 范围）；T3.2 应按 DTSP 接口能力实现连接状态/心跳失败检测，收到失败即发布 `Bad`，恢复后先处理数据再恢复真实质量。不得用旧值“重发一次”当作恢复信号。
+- 采集失败/断线/解码失败时，值源必须主动向每一个受影响点位发布 `Bad`（值沿用上次，或 `PointValueUpdate::degraded` 等价构造）；不得只停止发布——停止发布会让 `PointStore` 里最后一次 `Good` 值继续被 Read 成 `Good`。
+- 无法从 DTSP 感知失败且长时间无新样本时，服务端当前没有源侧内置超时（陈旧判定属于 T4 `FreshnessPolicy` 范围）；值源应按 DTSP 接口能力实现连接状态/心跳失败检测，收到失败即发布 `Bad`，恢复后先处理数据再恢复真实质量。不得用旧值“重发一次”当作恢复信号。
 - 恢复语义：失败后的第一条有效 DTSP 样本携带新值（即使恰好等于旧值）和真实 `source_time`，质量才可恢复为 `Good`/`Uncertain`；适配器不得在连接恢复事件上直接发布缓存值为 `Good` 而未收到新样本。
 
 ### 5.2 源时间戳来源与传递
 
 - **源时间戳定义**：DTSP 仿真核心计算/采样出该样本的时刻（UTC wall-clock），是 `SystemTime` 语义；不是 OPC UA 服务端读取/响应时刻。
-- 有 DTSP 样本时间：适配器调用 `CollectorHandle::publish_with_time(point_id, value, source_time)`（T3.2 若扩展质量则质量-时间-值一起入队），经 `PointValueUpdate.source_time` → `PointStore::update_with_quality_at` 写入 `PointState.timestamp` → `PointDataSource::read` 作为 UA `DataValue.SourceTimestamp`。
+- 有 DTSP 样本时间：适配器调用 `CollectorHandle::publish_with_time(point_id, value, source_time)`（质量-时间-值应作为完整样本一起入队），经 `PointValueUpdate.source_time` → `PointStore::update_with_quality_at` 写入 `PointState.timestamp` → `PointDataSource::read` 作为 UA `DataValue.SourceTimestamp`。
 - 无 DTSP 样本时间：只能用 `publish`（`source_time = None`），由生命周期在写入时用本地接收时间填充 `PointState.timestamp`；该时间只是接收时间，不能冒充 DTSP 采样时间，需在映射表/适配器日志中如实标注。
-- UA `ServerTimestamp` 由 open62541 在生成 Read 响应/订阅通知时生成，不从 `PointStore` 覆盖；两者语义不得混用。
-- 合并约束：`CollectorSource` 同点位只保留最新样本，`(value, quality, source_time)` 必须作为同一份完整样本原子替换；禁止把样本 A 的值与样本 B 的时间拼在一起。`CollectorHandle::publish_with_time` 当前已把 `value + source_time` 一起保存，T3.2 扩展质量时必须保持三者同进同出。
+- UA `ServerTimestamp` 由当前协议栈（async-opcua）在生成 Read 响应/订阅通知时生成，不从 `PointStore` 覆盖；两者语义不得混用。
+- 合并约束：`CollectorSource` 同点位只保留最新样本，`(value, quality, source_time)` 必须作为同一份完整样本原子替换；禁止把样本 A 的值与样本 B 的时间拼在一起。`CollectorHandle::publish_with_time` 当前已把 `value + source_time` 一起保存，质量扩展必须保持三者同进同出。
 - 时钟异常（未来时间、回拨、重复时间戳、跨机时钟偏差）在 v1 一律按 DTSP 原值透传，不做钳制/去重；相应异常策略由 T4.1/T4.2 单独立项定义，适配器只需保证附着的样本时间与值同源。
 
 ### 5.3 Bad / Uncached 的时间戳规则
@@ -215,9 +215,9 @@ id = "line1.reactor.temperature"   # 必填；在该配置内唯一
 - **映射解码失败**：失败样本自身的 DTSP 时间不可信/不完整，不写入 `PointStore`；按上一条使用最近有效样本时间或失败检测时间。
 - **Uncertain 携带新样本**：使用该样本的 DTSP 时间；若只是状态降级无新样本，使用最近有效样本时间并在日志说明。
 
-### 5.4 完整样本合并接口（T3.2 已补齐）
+### 5.4 完整样本合并接口（已实现）
 
-T3.1 发现的接口差距已由 T3.2 在 `crates/comm-core/src/source.rs` 补齐：
+T3.1 发现的接口差距已在 `crates/comm-core/src/source.rs` 补齐：
 
 - 新增 `CollectorHandle::publish_sample(point_id, value, quality, source_time: Option<SystemTime>)`，内部缓存改为 `HashMap<String, PointValueUpdate>`，同一点位只保留最后一份完整 `(value, quality, source_time)`；原有 `publish` / `publish_with_time` 签名保留并等价于 `Good` 质量的包装。
 - `CollectorSource` 新增 `drain_pending() -> Vec<PointValueUpdate>` 与 `discard_pending() -> usize`；`PointValueSource::run` 直接转发完整 `PointValueUpdate`，DTSP 等需要按 generation 过滤的适配器可自行取走/丢弃合并缓存。
@@ -243,9 +243,9 @@ T3.1 发现的接口差距已由 T3.2 在 `crates/comm-core/src/source.rs` 补�
 
 ### 7.1 统一入口与队列语义
 
-- T3.2 v1 复用 `comm_core::WriteBackQueue`：`PointWriteRequest { point_id, value }`，有界容量 256，队满丢最旧（`push` 返回丢弃数）。不自建持久化命令队列、不改变 `WriteBackQueue` 公共结构除非 T3.2 单独评审（见 7.3 generation 说明）。
+- 值源复用 `comm_core::WriteBackQueue`：`PointWriteRequest { point_id, value }`，有界容量 256，队满丢最旧（`push` 返回丢弃数）。不自建持久化命令队列、不改变 `WriteBackQueue` 公共结构（见 7.3 generation 说明）。
 - 触发源只有两个，且汇合到同一队列：OPC UA Client Write 成功落 `PointStore` 后入队；`[[methods]]` 短动作成功写目标点位后入队（现有 `methods.rs` 已复用该路径）。不新增第二条命令协议。
-- 适配器在**自己的循环/工作线程**中 drain 队列，不在 DTSP 采集回调线程或 open62541 服务回调线程里做阻塞调用；`apply_write(dtsp_id, value)` 应是短调用或“受理后返回”，长计算由 DTSP 异步执行并通过状态点位回传。
+- 适配器在**自己的循环/工作线程**中 drain 队列，不在 DTSP 采集回调线程或协议栈服务回调线程里做阻塞调用；`apply_write(dtsp_id, value)` 应是短调用或“受理后返回”，长计算由 DTSP 异步执行并通过状态点位回传。
 - 队列条目没有点位类型/DTSP ID 信息，适配器必须用**当前 generation 的映射表**校验 `point_id`：不存在映射、点位已删除、`read_only`（`access.can_write() == false`）、类型不匹配或超出 `write_limits` 的请求丢弃并记录日志；不能把未知点位发送给 DTSP。
 - 写回是“至多一次”尽力投递：队列满丢最旧；进程退出/重启后不持久化重放；v1 不对失败写入自动无限重试（避免重复执行非幂等命令）。需要最终一致确认的上位机应读取点位当前值/状态点位，而不是把 UA Write 响应当成设备执行成功。
 
@@ -267,7 +267,7 @@ T3.1 发现的接口差距已由 T3.2 在 `crates/comm-core/src/source.rs` 补�
   3. 对写回队列中旧 generation 的待处理请求：由于 `PointWriteRequest` 当前不携带 generation，适配器在检测到 generation 变化时必须先 drain 并丢弃旧待处理请求（记录丢弃数量），再启用新映射；宁可要求上位机重写，也不能把旧请求误发到新映射的另一个 DTSP 点位；
   4. 已删除点位停止发布并清理适配器缓存；新增点位按新配置映射；类型变更点位只按新类型发布，旧类型样本丢弃并计数，不做静默强制转换，直到收到新类型合法样本；
   5. 映射重建失败时记录错误并保持不向未知点位发布；不影响 OPC UA Server 现有地址空间与已有 `PointStore` 值（直到新配置校验/生成规则给出后续处理）。
-- 若 T3.2 评审认为需要消除“generation 变化窗口内新写入被一起丢弃”的边界，可另行提议为 `PointWriteRequest` 增加代次字段；T3.1 默认采用不改公共结构、先 drain 丢弃的保守方案。
+- 当前采用不改公共结构、代次变化先 drain 丢弃的保守方案；若后续需要消除“generation 变化窗口内新写入被一起丢弃”的边界，可另行评审为 `PointWriteRequest` 增加代次字段。
 
 ## 8. 样例与可验证性
 
@@ -283,9 +283,9 @@ T3.1 发现的接口差距已由 T3.2 在 `crates/comm-core/src/source.rs` 补�
   4. 真实 DTSP 样本时间戳是否可用（决定走 `publish_with_time` 还是回退本地接收时间）；
   5. 采样周期以 DTSP 为准的边界是否认可（不复用 `sample_interval_ms` 历史采样字段）。
 
-## 9. T3.2 实现落点与约束（已实现，已审核）
+## 9. 实现落点与约束（过渡实现）
 
-- 新增 `crates/comm-dtsp-source`（只依赖 `comm-core`、`comm-points`），不修改 `comm-opcua` 协议实现；适配器实现 `PointValueSource`，通过 `CollectorHandle` / `PointUpdateSink` 供值，不直接操作 `UA_Server`。
+- 过渡实现位于 `crates/comm-dtsp-source`（只依赖 `comm-core`、`comm-points`），不修改 `comm-opcua` 协议实现；适配器实现 `PointValueSource`，通过 `CollectorHandle` / `PointUpdateSink` 供值，不直接操作 OPC UA Server。目标落点为 `crates/comm-points` + `crates/comm-simulation`。
 - 回调线程经 `DtspHandle::{publish, publish_with_time, publish_with_quality, publish_bad}` 发布完整样本；写回由 `DtspSource` 内部独立线程消费 `WriteBackQueue` 并调用 `DtspWriteHandler::apply_write`，慢回调不阻塞样本转发。
 - generation 变化时在映射写锁内丢弃旧代次合并样本、重建 `dtsp_id ↔ point_id` 映射并从 `PointStore` 重置最近有效值缓存；写回线程先丢弃旧代次队列，旧请求不发送到新映射。
-- 详细组件、状态语义、测试清单与 T3.3 集成测试说明见 `docs/DTSP数据源适配器.md`。
+- 详细组件、状态语义、现有单测与已移除端到端测试说明见 `docs/DTSP数据源适配器.md`，收敛任务见 `docs/DTSP对接收敛目标.md`。

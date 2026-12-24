@@ -179,7 +179,7 @@ config/server-no-security.toml  8850 无安全档（独立完整配置，不继�
 config/lds.toml                 独立 LDS（opcua-lds）专用配置：应用标识、监听 0.0.0.0:4840、注册表 TTL/容量
 ```
 
-继承规则：子文件同名字段覆盖公共默认值；表逐层合并，数组（`users`）整体替换；只支持一层继承，公共配置里不能写 `[[connections]]`。当前 async-opcua 迁移版**不包含配置/点位热重载**：修改任意 server 配置（包括 `server_common.toml`）、`points.toml` 或证书后都需要重启 Server 生效。
+继承规则：子文件同名字段覆盖公共默认值；表逐层合并，数组（`users`）整体替换；只支持一层继承，公共配置里不能写 `[[connections]]`。当前 async-opcua 迁移版**仅自动热更新 `points.toml` 的 `[history]` 与点位历史开关**（每秒轮询，日志前缀 `[History]`）；修改 server 配置（包括 `server_common.toml`）、`points.toml` 的非历史内容或证书后都需要重启 Server 生效。
 
 `no_security` 的业务端点使用 `8850`，与安全档的 `8840/8841` 错开。`lds_server.enabled` 必须保持 `false`，标准发现统一使用独立进程 `opcua-lds`（启动命令与行为见第 4 步）。
 
@@ -195,7 +195,7 @@ cargo run -p opcua-server-tui -- --profile secure_8841
 
 `--server <id>` 用于在包含多条连接的配置里指定主面板监控对象（拆分后的单连接配置可不传）。
 
-Server TUI 分三页：`F1` Overview 首页（实例/端点、连接状态、会话数、点位数、质量统计，宽屏追加 uptime 与进程 CPU/RSS，高度不足 30 行进入 compact；主体为 `Server log`，`Tab` 切 `UA events`，默认保留最近 20 条，可在 `config/active.toml` 的 `[tui].log_lines` 调整）、`F2` Views（组服务端 View 并按 `s` 写回 `points.toml`）、`F3` View Data（当前单个 View 的节点树/实时值/点位详情，`[` / `]` 切 View）。`i` 点位页与 `S` 安全页为覆盖层。F2 保存 View、点位页编辑写回 `points.toml` 后，当前迁移版需**重启 Server** 才生效（无热重载）。
+Server TUI 分三页：`F1` Overview 首页（实例/端点、连接状态、会话数、点位数、质量统计，宽屏追加 uptime 与进程 CPU/RSS，高度不足 30 行进入 compact；主体为 `Server log`，`Tab` 切 `UA events`，默认保留最近 20 条，可在 `config/active.toml` 的 `[tui].log_lines` 调整）、`F2` Views（组服务端 View 并按 `s` 写回 `points.toml`）、`F3` View Data（当前单个 View 的节点树/实时值/点位详情，`[` / `]` 切 View）。`i` 点位页与 `S` 安全页为覆盖层。F2 保存 View、点位页编辑写回 `points.toml` 后，除历史相关字段外当前迁移版需**重启 Server** 才生效（详见 `docs/服务端操作说明.md` 第 7 章）。
 
 数据源可选（`--source` 会透传给 `opcua-server` 子进程）：
 
@@ -385,7 +385,7 @@ cargo run -p comm-opcua --example perf_smoke
 迁移后的端到端测试位于 `crates/comm-opcua/tests/`：`async_server_client`、`multi_instance_shared_store`、`multi_client_concurrent`、`security_username`、`reconnect_recovery`、`network_recovery`、`lds_discovery`、`events`、`methods`、`history`；测试覆盖、未执行项与已知能力边界见 [docs/migration/07-test-report.md](docs/migration/07-test-report.md) 与 [docs/migration/08-final-migration-report.md](docs/migration/08-final-migration-report.md)。旧版 `apps/opcua-server/tests/` 的故障注入/压力/soak/旧互操作用例已随 open62541 迁移移除，需要时在 Git 历史（基线 `bed9077`）中查阅。
 
 - [CI 与性能基准](docs/CI-与性能基准.md)：流水线结构、基准怎么跑、本机基线数字
-- [T8.2 升级与回滚指引](docs/T8.2-升级与回滚指引.md)：配置变更校验、备份与回滚操作（其中 open62541 升级清单为迁移前历史记录）
+- [T8.2 升级与回滚指引](docs/T8.2-升级与回滚指引.md)：当前 async-opcua 升级回归清单、配置变更校验、备份、热更新生效范围与回滚操作
 - [MQTT 桥接](docs/MQTT-桥接.md)：topic/payload 约定、合并节流、断线重连、接入方式
 - [Modbus TCP 采集](docs/Modbus-TCP-采集.md)：地址映射、批量合并、失败降级、数据类型对照
 
@@ -393,7 +393,7 @@ cargo run -p comm-opcua --example perf_smoke
 
 - **启动报端口被占 / Server TUI 子进程退出**：TUI 启动前已做端口预检，会直接告诉你「哪个端口、被哪个 PID 占着、用什么命令清掉」，按提示 `kill <PID>`（无效再 `kill -9`）或 `pkill -f target/debug/opcua-server` 即可。手动排查用 `lsof -nP -iTCP:8840 -sTCP:LISTEN`（8841 同理）。端口被占时后启动的实例会直接失败，必须清掉旧进程。子进程提前退出时 TUI 会附带最近 8 行服务端日志；若仍看不出原因，按提示直接运行 `cargo run -p opcua-server -- --config <server.toml> --points <points.toml>` 查看完整报错。
 - **LDS 起不来或发现不到 Server**：先确认 `config/lds.toml` 存在，再查 4840 是否被占（`lsof -nP -iTCP:4840 -sTCP:LISTEN`）；`cargo run -p opcua-lds -- --help` 可看用法。Server TUI 启动前报“配置启用了内置 LDS……但 async-opcua 0.20.1 服务端不提供内嵌 LDS Server”时，把对应配置的 `lds_server.enabled` 改为 `false`，再按第 4 步另起 `opcua-lds`；Server 与 Client 的 `discovery.lds.enabled` 保持 `true`、`url = "opc.tcp://127.0.0.1:4840"`。LDS 没启动时 Server 不会崩，只是注册失败日志；Client TUI 按 `l` 也会失败，可先用 `m`/`d`/`a`。
-- **改了 `points.toml`、`server_*.toml` 或证书不生效**：当前迁移版已移除点位/配置热重载与服务端证书热轮换，修改配置文件、F2/点位页写回 View 或点位、轮换/导入证书后都需重启 Server（Server TUI 退出重开，或单独重启 `opcua-server`）；界面里“约 1 秒后热重载”的旧提示以本条为准。
+- **改了 `points.toml`、`server_*.toml` 或证书不生效**：当前迁移版仅 `points.toml` 的 `[history]` 与点位历史开关自动热更新；其它点位/对象/类型/View 改动、入口配置和证书/安全材料变更都需重启 Server（Server TUI 退出重开，或单独重启 `opcua-server`）。界面里“约 1 秒后热重载”的旧提示以本条为准；完整恢复见 `TODO.md` T12/T13。
 - **终端直接关掉后仍占端口**：已做三层防护，正常情况下不会留下孤儿——
     1. TUI 退出时先发 `SIGTERM`，2 秒内不退才 `SIGKILL`（`request_graceful_shutdown`）；
     2. Server 侧监听 `SIGINT` / `SIGTERM` / `SIGHUP`（Ctrl-C、`kill`、终端关闭都能触发），置取消标志后关监听、注销 mDNS/LDS 注册；
@@ -412,7 +412,7 @@ cargo run -p comm-opcua --example perf_smoke
 - **Events**：`points.toml` 的 `[[events]]` 阈值上升沿规则（`above` / `below`、持续越限不重复、回落复位），可选 `[[event_types]]` 自定义事件类型与字段模板；服务端只对被规则引用的对象打开 `EventNotifier`，客户端 `EventSession`（`min_severity` 服务端 WhereClause + 客户端过滤兜底、`extra_fields`）与 Client TUI `e` 事件面板。仅启动时加载，修改需重启；无死区/延时/事件历史；
 - **Methods**：`points.toml` 的 `[[methods]]` 在父对象下注册 Method 节点与 `InputArguments` / `OutputArguments`；支持固定值或单输入参数写目标点位（复用 `write_external` 的只读/类型/`write_limits` 校验并通知订阅），角色授权（`admin` 始终可调，其余匹配 `role`），Client TUI 选中 Method 节点按 `c` 调用并二次确认。仅启动时加载，不接 `WriteBackQueue`，不支持结构体/多维数组；
 - **History（内存）**：`[history]` 与点位 `history` / `sample_interval_ms` / `deadband` 控制进程内环形缓冲；支持 `HistoryRead` raw（时间范围、`returnBounds`、分页/continuation point、`TimestampsToReturn`）、`readAtTime`（保持值/线性插值）、`readModified`（INSERT/REPLACE/UPDATE 元信息）、`HistoryUpdate` 的 `updateData`（Insert/Replace/Update/Remove）与 `deleteRawModified`；`Historizing` 与 `AccessLevel`/`UserAccessLevel` 的 HistoryRead/HistoryWrite 位联动角色权限。不支持 `sqlite_path`（配置即报错）、`readProcessed` 聚合与事件历史；
-- **当前迁移版的已知收缩**：点位/配置热重载与热重载 NodeManager、服务端证书热轮换、Browse ACL 节点隐藏（无权节点 Browse 仍可见，仅 Read/Write/订阅被拒）、写入队列 JSON 持久化、结构体字段写入、CRL/OCSP 已移除或未实现；详见 [docs/migration/08-final-migration-report.md](docs/migration/08-final-migration-report.md)；
+- **当前迁移版的已知收缩**：完整点位/配置热重载与 NodeManagement 热更新、服务端证书运行时热轮换、Browse/BrowseNext ACL 节点隐藏（无权节点 Browse 仍可能可见，仅 Read/Write/订阅数据被拒）、写入队列 JSON 持久化、CRL/OCSP 与部分上游安全校验受限；结构体嵌套/数组/可选字段与字段级写入已在后续提交补齐（仍缺 `Union`）。详见 [docs/成熟度与演进路线.md](docs/成熟度与演进路线.md)、[docs/migration/08-final-migration-report.md](docs/migration/08-final-migration-report.md) 与 [TODO.md](TODO.md)；
 - **可替换点位数据源**：`comm-core::source` 定义推送式 `PointValueSource`，数据源自己控制节奏，通过 `PointUpdateSink::send` 交给生命周期写入 `PointStore`；`comm-simulation` 提供默认 `SimulationSource`（内部按 20ms tick 检查、按点位 `interval_ms` 推送，默认 1s，可配 20ms）与不产数的 `StaticSource`，由 `apps/opcua-server` 启动时注入，入口已打通：`opcua-server --source simulation|static`（Server TUI 同名参数透传）；正式采集用 `CollectorSource` 适配器骨架（采集线程 `handle.publish`，按点位合并最新值后转发）或自实现 trait，经 `run_server_with_source` 注入，地址空间、订阅与诊断复用；
 - **Client**：连接状态机 + 心跳判活 + 指数退避、递归 Browse（多 Namespace 发现与别名前缀）、类型化读写、批处理、订阅重建；
 - **数据质量**：TUI 按 `reliability.stale_after_ms` 把陈旧值展示为 `Uncertain`，断线置 `Bad` 并清空值；当前迁移版服务端 Read/Subscription 尚未接入逐点/数据源陈旧降级；

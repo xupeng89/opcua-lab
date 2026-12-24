@@ -1,21 +1,22 @@
 # OPC UA 能力补全计划（v2）
 
-> 状态：已完成（P0、P1、P2、6.1–6.3、P3 与 P4 运行时 NodeManagement 增量热重载全部落地；P4 其余观察项与“本期不做”项未排期）
-> 进度：P0-1～P0-7 已完成；P1 服务端方法注册、客户端调用与 TUI 入口已完成；P2 配置校验、服务端事件源、客户端事件订阅、TUI 面板、队列、severity 过滤与重连恢复已完成；6.1 自定义 View、6.2 多 Server Workspace（含项目文件、快照节流与键位收敛）、6.3 服务端 TUI 监控面板已完成；P3 History 已完成（raw、聚合、readAtTime、readModified、Update/Delete、事件历史与 SQLite 持久化）；P4 运行时 NodeManagement（`points.toml` 增量热重载）已完成
-> 未做：P4 观察项 GDS、ECC 安全策略、TransferSubscriptions 跨会话转移（协议层封装已就绪，本端恢复走会话重激活）；本期不做项 PubSub、服务端冗余、GDS 服务端与完整信息模型建模的剩余边界；Methods 长任务 + 状态点位尚未建模
-> 验证：`cargo test --workspace` 全绿、clippy 干净；死区集成测试通过（0.5 变化被抑制、1.5 变化上报）；TUI pty 实测 Details 显示 `Source: 8.0s ago`，Methods 调用 `SetValveOpening(75)` 返回 75；事件端到端测试通过（上升沿触发、持续越限不重复、回落再触发）；客户端 pty 冒烟验证首次会话自动扫描、服务器列表落盘 `client_project.toml` 并在重启后恢复
-> 依据：`docs/成熟度与演进路线.md` + 2026-12-01 对 `crates/comm-opcua`、open62541 源码与绑定 API 的逐项核对
-> v2 修订：按评审意见拆分 P0、补死区语义、安全迁移清单、Methods 契约、事件队列策略、History 线程约束
+> 状态（2026-12-24）：本文件保留作为 P0–P4 历史补全计划与设计记录；**当前真实能力与剩余任务以 `TODO.md` 顶部“当前剩余任务清单”与 `docs/成熟度与演进路线.md` 为准**。文中迁移前 open62541 实现细节、`apps/opcua-server/tests/*` 路径与“全部落地”表述已不代表当前代码。
+>
+> 当前协议栈：`async-opcua = "=0.20.1"` + Tokio；最新本地基线 **639 passed / 0 failed / 2 ignored**（2026-12-24，HEAD `3e12b8c`），`cargo fmt`/`clippy -D warnings` 通过。
+>
+> 当前已落地主线：P0–P3 基础能力在 async-opcua 上重建；自定义 View、多 Server Workspace、Server TUI F1/F2/F3、订阅死区（含百分比）、`modify_intervals`、结构类型（嵌套结构、结构数组、可选字段、整值与字段读写、结构历史/SQLite）、37 个标准聚合、事件历史、独立标准 LDS 进程、mDNS、局域网扫描均已有代码与测试。
+>
+> 当前主要未完成/受限（详见 `TODO.md`）：DTSP 对接收敛到 `comm-points` + `comm-simulation`（T10，`comm-dtsp-source` 为未接入运行期的过渡 crate）；服务端 Browse/BrowseNext 角色裁剪恢复（T11）；完整配置热更新与 TUI/文档提示一致性（T12）；证书运行时热轮换与 CRL/OCSP/服务端 CA 链限制对齐（T13）；类型 `Union`/类型成员嵌套与可选成员（T5.2 续 / T14）；事件历史 `InView`/`RelatedTo`、`HistoryServerCapabilities` 标志、结构点 processed 聚合；Methods 结构体/多维数组/长任务；订阅动态改 deadband/filter 与 TransferSubscriptions 收口；迁移后性能/Soak/故障/Windows/CTT 与真实 DTSP 验证（T17）。
 
 ## 1. 现状判定
 
 当前项目是 **“OPC UA 数据访问（DA）+ 常用服务集子集”的实现**，不是全服务集实现：
 
-- 已通：SecureChannel / Session / Read / Write / Browse / Subscription（含客户端死区）/ GetEndpoints / LDS（客户端发现 + 内置 DiscoveryServer 服务端）/ mDNS / 重连 / 点位 ACL / 审计 / 自定义 View（服务端注册，只做地址空间组织）/ Methods / Events / History（raw、聚合、readAtTime、readModified、Update/Delete、事件历史、SQLite 持久化）/ 运行时 NodeManagement（`points.toml` 增量热重载）/ 配置级枚举、ObjectType、VariableType、自定义 Structure DataType 与标准 `EUInformation`
-- 未通：PubSub、TransferSubscriptions 跨会话转移（协议层封装已就绪，本端恢复走会话重激活）、GDS、ECC 安全策略、X509 用户令牌
-- 半通：类型系统（结构字段不支持嵌套/数组/Optional/Union，结构点不记历史，类型成员仅一级 Mandatory 变量成员）；Methods（仅短动作，不支持结构体参数、嵌套/多维数组、长任务/异步回调）
+- 已在 async-opcua 上具备：SecureChannel / Session / Read / Write / Browse（**权限裁剪待恢复**）/ Subscription（含客户端绝对/百分比死区、`modify_intervals`）/ GetEndpoints / 独立 LDS 进程 `opcua-lds` + 客户端查询 + Server 注册 / mDNS / 重连恢复 / 点位读写与历史角色校验 / 审计 / 自定义 View（服务端注册，只做地址空间组织）/ Methods / Events / History（raw、37 聚合、readAtTime、readModified、Update/Delete、事件历史、SQLite 持久化）/ 配置级枚举、ObjectType、VariableType、自定义 Structure DataType（嵌套、结构数组、可选字段）与标准 `EUInformation`/`EURange`
+- 仍缺/受限：服务端 Browse/BrowseNext 角色裁剪；`points.toml` 非历史配置、入口配置与证书自动热重载；服务端证书运行时热轮换、CRL/OCSP、服务端 CA 链完整校验（async-opcua 0.20.1 限制）；DTSP 运行期接入；PubSub、TransferSubscriptions 项目级入口、GDS、ECC 安全策略、X509 用户令牌
+- 部分：类型系统（缺 `Union`；类型成员仅一级 Mandatory 变量成员，无嵌套对象/方法成员与可选成员；结构点 processed 聚合不支持；枚举字段读取为 Int32；结构点不能绑定 Modbus）；Methods（仅短动作同步写点位，不支持结构体参数、多维数组、长任务/异步回调）；事件历史（缺 `InView`/`RelatedTo`）；事件规则/类型仅启动建模
 
-成熟度自评 60%–70%（历史数据：2026-12-17 实测 613 passed / 0 failed / 7 ignored；当前分支 2026-12-22 最新基线为 832 passed / 0 failed / 8 ignored，详见 `TODO.md`），与代码核对一致。“先正确性、再业务能力、最后交付级”的前三阶段已完成，P4 交付级观察项按需求触发。
+成熟度自评 55%–65%（协议栈迁移后基础能力完整，但安全裁剪、热更新与工业验证需补齐；详见 `docs/成熟度与演进路线.md`）。“先正确性、再业务能力、最后交付级”的前三阶段在旧协议栈上已完成，当前处于 **async-opcua 迁移后的能力对齐与工业验证阶段**。
 
 ## 2. 范围
 
@@ -33,8 +34,8 @@
 - PubSub：无业务驱动，库虽编译开启但配置面与测试成本高
 - 服务端冗余（Redundancy）：超出单机 lab 定位
 - 完整信息模型建模（ObjectType / VariableType / 自定义 DataType）：等真实设备模型需求
-  - 已落地：对象/点位可配 `type_definition` 引用已有 ObjectType；`Double + limits` 的点位按 `AnalogItemType` 建模并暴露 `EURange`；配置级 `[[enums]]`、`[[object_types]]`、`[[variable_types]]`、`[[struct_types]]`（自定义 Structure DataType）；标准 `EUInformation` 工程单位
-  - 仍未做：结构字段嵌套/数组/Optional/Union、结构点历史、类型成员仅一级 Mandatory 变量成员（无嵌套对象/方法成员、无可选成员）
+  - 已落地：对象/点位可配 `type_definition` 引用已有 ObjectType；`Double + limits` 的点位按 `AnalogItemType` 建模并暴露 `EURange`；配置级 `[[enums]]`、`[[object_types]]`、`[[variable_types]]`、`[[struct_types]]`（自定义 Structure DataType，含嵌套结构、结构数组、Optional 字段）；标准 `EUInformation` 工程单位；结构点历史与 SQLite 持久化
+  - 仍未做：结构字段 `Union`；类型成员仅一级 Mandatory 变量成员（无嵌套对象/方法成员、无可选成员）；结构点 processed 聚合
 - GDS 服务端：open62541 不提供，需外部 PKI，单独立项
 
 ## 3. P0-A：正确性与一致性（约 1 周）
@@ -55,7 +56,7 @@
 
 ### P0-2 订阅死区（DataChangeFilter，已完成 2026-12-01）
 
-- 现状：`client/subscription.rs` 的 `SubscriptionOptions` 无过滤项，值抖动即上报
+- 现状（迁移前历史）：`client/subscription.rs` 的 `SubscriptionOptions` 无过滤项，值抖动即上报
 - 语义（评审补充）：
   - **只对数值型生效**：Int32 / Int64 / Double（数组本期不挂）
   - `DataChangeTrigger = StatusValue`：数值变化小于死区被抑制，**状态码变化（Good → Uncertain/Bad）不受死区抑制，必须立即上报**
@@ -124,7 +125,7 @@
 ### 5.1 契约（先冻结再写代码）
 
 - 配置：`[[methods]]`，字段 `id`、`display_name`、`parent`（对象路径）、`role`（可调用角色）、`input_args` / `output_args`
-- 参数类型（v1）：`Boolean`、`Int32`、`UInt32`、`Int64`、`Double`、`String`；数组与结构体本期不支持
+- 参数类型（当前实现）：`Boolean`、`Int32`、`UInt32`、`Int64`、`Double`、`String` 及一维 `Double[]`/`Int32[]`；结构体与多维数组仍不支持
 - 执行模型：
   - `MethodCallback` 在 open62541 服务线程同步执行，**回调内禁止 await、禁止持有 tokio 锁、禁止长阻塞**
   - v1 只允许 < 50ms 的短动作（如置位、复位计数）；长任务改为“投递到核心任务 + 状态点位回传”，不在回调里等结果

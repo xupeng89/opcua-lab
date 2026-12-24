@@ -1,5 +1,7 @@
 # TUI 使用与测试
 
+> 状态（2026-12-24，async-opcua 0.20.1）：TUI 页面与按键以本文为准；**当前服务端仅自动热更新 `points.toml` 的 `[history]` 与点位历史开关，其它点位/字段/View/Methods/Events/入口配置/证书变更写回后需重启 Server 生效**。下文迁移前“约 1 秒热重载/整代重建”的旧描述已按当前行为修正，完整恢复见 `TODO.md` T12/T13。
+
 仓库内置两个 Ratatui 终端调试端，都是本 workspace 的正式成员，不需要额外的复制或安装步骤。服务端启动、配置档、UaExpert 连接与故障排查见 [服务端操作说明](./服务端操作说明.md)。
 
 | 程序 | 包名 | 作用 |
@@ -80,7 +82,7 @@ cargo run -p opcua-client-tui -- --root s=DataAccess
 cargo run -p opcua-server-tui -- --root views
 ```
 
-注意：open62541 服务端不支持 Browse 请求里的 `viewId` 过滤（带 viewId 一律返回 `BadViewIdUnknown`），所以「选中 View」的做法是把这个 View 节点本身当浏览根，而不是发带 view 的 Browse 请求。服务端 View 由 `points.toml` 的 `[[views]]` 定义，示例见 `docs/点位配置说明.md`；UaExpert 在 `Address Space -> Root -> Views` 下查看。
+注意：当前服务端未实现完整的 Browse `viewId` 过滤语义，所以「选中 View」的做法是把这个 View 节点本身当浏览根，而不是依赖带 view 的 Browse 过滤。服务端 View 由 `points.toml` 的 `[[views]]` 定义，示例见 `docs/点位配置说明.md`；UaExpert 在 `Address Space -> Root -> Views` 下查看。
 
 `1` / `2` / `3` 切换浏览方式：Objects、服务端 Views、客户端 Watch。`v` 是 TUI 的“Watch 视图 / 完整 Browse 树”开关，只在已经应用 Watch 范围（`g` 建视图并 `Enter` 应用）后才有意义；没有 Watch View 时按 `v` 不会产生服务端 View，也不会切换节点树。
 
@@ -111,9 +113,9 @@ cargo run -p opcua-server-tui -- --root views
 
 | 区域 | 按键与作用 |
 | --- | --- |
-| 页面切换（Server） | `F1` Overview 首页（连接摘要 + 只读配置 + 实例 + 大幅日志，默认页）；`F2` Views 组服务端 View（节点树勾选 + View 草稿列表 + View details，`s` 写回 `points.toml` 并热重载）；`F3` View Data 单 View 数据页（当前 View 的节点树 / Live values / Point details，`[`/`]` 切换 View）。下面「节点树 / 读写 / 监听范围 / 服务器发现」各键只在 Server TUI 的 F3 生效（F2 另有组 View 键）；首页方向键直接滚动日志，`e`/`Esc` 不退出焦点；F2/F3 `e` 不作用，完整日志按 `F1` 回首页看。Client TUI 不分页，Watch View 行为不变 |
+| 页面切换（Server） | `F1` Overview 首页（连接摘要 + 只读配置 + 实例 + 大幅日志，默认页）；`F2` Views 组服务端 View（节点树勾选 + View 草稿列表 + View details，`s` 写回 `points.toml`，重启 Server 后生效）；`F3` View Data 单 View 数据页（当前 View 的节点树 / Live values / Point details，`[`/`]` 切换 View）。下面「节点树 / 读写 / 监听范围 / 服务器发现」各键只在 Server TUI 的 F3 生效（F2 另有组 View 键）；首页方向键直接滚动日志，`e`/`Esc` 不退出焦点；F2/F3 `e` 不作用，完整日志按 `F1` 回首页看。Client TUI 不分页，Watch View 行为不变 |
 | 节点树 | `↑↓` / `j k` 选中；`Home/End`、`PgUp/PgDn` 跳转；`Enter` 或空格折叠/展开对象节点（`▾` 展开、`▸` 折叠），勾选 Watch View 时空格把当前节点或整棵子树加入/移出该视图，`Esc` 结束勾选；`/` 输入过滤条件（`Enter` 应用、`Esc` 清除）；`o` 把选中的对象/View 设为浏览根，`Backspace` 回到上一个根（标题里的 `Nodes · <根名>` 显示当前根）；`1` / `2` / `3` 切换 Objects / Views / Watch；`v` 在 Watch 视图与完整 Browse 树之间切换 |
-| 点位页 | 选中任意节点按 `i` 打开全屏 Point page：按 `Runtime` / `Config` / `Labels` / `Authorization` / `Simulation` / `Limits` / `History` / `Modbus` / `Structure` 分区展示；`↑↓` / `jk` / `PgUp` / `PgDn` / `Home` / `End` 滚动，`Esc` 或 `i` 关闭，`q` 退出。Server TUI 启动时加载 `--points` 指向的原始 `points.toml`（不展开结构体），带 `*` 的字段按 `Enter` 进入编辑：`Enter` 保存、`Esc` 取消；可编辑 `display_name`、`description`、`point_kind`、`io_type`、`engineering_unit` / `engineering_unit_id`、`access`、`read_roles` / `write_roles`、`simulation.*`（double 点位未配置 `[points.simulation]` 时，编辑任一模拟字段会按默认值 `enabled=true / interval_ms=1000 / mode=increment / step=1 / min=0 / max=100` 创建该段；非 double 点位不可创建）、`limits`（仅 Double/Int32/Int64）、`history` / `sample_interval_ms` / `deadband`。写回用 `toml_edit` 就地改表（保留注释与其他点位），校验通过后备份 `points.toml.bak` 并原子替换，约 1 秒内由服务端热重载，页脚提示结果；校验失败保留输入并在页脚显示原因。点位的新增/删除不在 TUI 提供入口（工程操作，直接编辑 `points.toml` 后约 1 秒热重载生效）。Client TUI 不加载点位配置，页面只读（仅运行时与 UA 元数据）。角色名必须在服务端 `security.users` 中已配置，否则热重载会被服务端拒绝并在 Server log 报错。 |
+| 点位页 | 选中任意节点按 `i` 打开全屏 Point page：按 `Runtime` / `Config` / `Labels` / `Authorization` / `Simulation` / `Limits` / `History` / `Modbus` / `Structure` 分区展示；`↑↓` / `jk` / `PgUp` / `PgDn` / `Home` / `End` 滚动，`Esc` 或 `i` 关闭，`q` 退出。Server TUI 启动时加载 `--points` 指向的原始 `points.toml`（不展开结构体），带 `*` 的字段按 `Enter` 进入编辑：`Enter` 保存、`Esc` 取消；可编辑 `display_name`、`description`、`point_kind`、`io_type`、`engineering_unit` / `engineering_unit_id`、`access`、`read_roles` / `write_roles`、`simulation.*`（double 点位未配置 `[points.simulation]` 时，编辑任一模拟字段会按默认值 `enabled=true / interval_ms=1000 / mode=increment / step=1 / min=0 / max=100` 创建该段；非 double 点位不可创建）、`limits`（仅 Double/Int32/Int64）、`history` / `sample_interval_ms` / `deadband`。写回用 `toml_edit` 就地改表（保留注释与其他点位），校验通过后备份 `points.toml.bak` 并原子替换，页脚提示写盘结果；校验失败保留输入并在页脚显示原因。**当前仅历史相关配置可能自动应用，其它字段（`display_name`、`access`、`simulation`、`limits` 等）需重启 Server 生效**；服务端日志出现非历史变更提示时按需重启。点位的新增/删除不在 TUI 提供入口（工程操作，直接编辑 `points.toml` 并重启服务端生效）。Client TUI 不加载点位配置，页面只读（仅运行时与 UA 元数据）。角色名必须在服务端 `security.users` 中已配置。 |
 | 读写 | `r` 读取选中点位；`R` 一次批量读取当前视图里的全部点位（对象/方法自动跳过，日志给 good/bad 汇总）；`p` 循环发布间隔（100/250/500/1000/2000/5000ms，按当前订阅范围重建订阅后生效，顶部 `Pub` 显示新值）；`b` 打开批量读取面板（空格勾选、`a` 全选、`n` 清空、`Enter` 读取勾选点位，`b`/`Esc` 关闭）；`w` 输入写入值，`Enter` 后按 `y` 确认提交，其他键取消（结构点位先弹出字段面板：首行 `* whole value (JSON)` 整值写入，之后各字段行预填当前值，按字段写走客户端读-改-写）；`c` 调用选中的方法，输入参数后 `Enter`，再按 `y` 下发，其他键取消 |
 | 订阅管理（Client） | `s` 打开订阅管理面板：`/` 按点位路径过滤，`f` 只看失败项，`↑↓`/`j k`/`PgUp`/`PgDn`/`Home`/`End` 选择监控项；`Space` 暂停/恢复选中监控项（基于 `SetMonitoringMode`），`d`/`x` 移除选中监控项（基于 `DeleteMonitoredItems`）；不可用动作显示禁用原因且不产生命令；`Esc` 或 `s` 关闭 |
 | 监听范围 | `g` 打开 Watch Views 面板；面板内 `↑↓` 选择、空格切换 All points 或某个视图、`Enter` 应用（只重建订阅范围，不重连）、`n` 新建视图并输入名称、`x` 删除选中的视图、`Esc` 或 `g` 关闭面板 |
@@ -134,7 +136,7 @@ Server TUI 分三个主页面，`F1` / `F2` / `F3` 切换（默认停在 F1 首�
 只放连接信息与日志，不放节点树：
 
 - 顶部 `Server · Overview [F1]`：实例/端点、连接状态、会话数、点位数、质量统计始终可见；Uptime/Sim updates/Writes/Rejects 与进程 CPU/RSS 仅在高度足够（≥30 行）的宽屏显示。
-- `Configuration (read-only)`：启动快照摘要——profile、监控连接 ID、server 配置文件路径、`points.toml` 路径、数据源（simulation/static）、安全策略/模式、用户认证、证书路径；当前 async-opcua 0.20.1 不支持内嵌 LDS Server，仓库配置均关闭 `lds_server`；若配置开启会在启动前被预检拒绝，因此不追加 `LDS` 行（独立 LDS 由 `opcua-lds` 提供，见 `docs/服务端操作说明.md` 5.1）。运行期不可编辑，改配置走文件 + 热重载/重启；小屏（<30 行）裁剪到 4 行，完整内容仍在配置文件里。证书到期日等动态信息在 `S` 安全页查看。
+- `Configuration (read-only)`：启动快照摘要——profile、监控连接 ID、server 配置文件路径、`points.toml` 路径、数据源（simulation/static）、安全策略/模式、用户认证、证书路径；当前 async-opcua 0.20.1 不支持内嵌 LDS Server，仓库配置均关闭 `lds_server`；若配置开启会在启动前被预检拒绝，因此不追加 `LDS` 行（独立 LDS 由 `opcua-lds` 提供，见 `docs/服务端操作说明.md` 5.1）。运行期不可编辑，改配置走文件修改 + 重启 Server；小屏（<30 行）裁剪到 4 行，完整内容仍在配置文件里。证书到期日等动态信息在 `S` 安全页查看。
 - `Server instances`：仅当本进程还拉起了其他启用的 Server 时出现；首行是 `--server` 选中的主实例，下面每行汇总其他启用 Server，由独立后台监控连接更新；`Cli` 扣除了监控连接自身。单实例时顶部摘要已展示实例名、状态和 Sessions，实例面板隐藏，把高度留给日志。
 - `LDS services`（仅配置文件启用内置 LDS 时才会进入绘制路径；async-opcua 0.20.1 不支持内嵌 LDS，开启 `lds_server.enabled = true` 会在启动前被预检拒绝，仓库配置下不显示）：标准发现改由独立进程 `opcua-lds` 提供，Client TUI 按 `l` 查询。
 - `Server log` 占满剩余高度（首页主体）：默认展示子进程日志与 `[server]` 前缀行，**恒聚焦**——`↑↓` / `jk` / `PgUp/PgDn` / `Home/End` 直接滚动历史，`Tab` 切到 `UA events`，`x` 清空当前页签，滚回最新后恢复自动跟随。首页 `e` / `Esc` 不退出焦点（切页用 F1/F2/F3）。日志默认保留最近 20 条（`config/active.toml` 的 `[tui].log_lines` 可调，最小 1）。
@@ -149,7 +151,7 @@ Server TUI 分三个主页面，`F1` / `F2` / `F3` 切换（默认停在 F1 首�
   - `Nodes · Objects`：完整 Objects 节点树（不是当前 View 子树）；对象/点位前的 `[x]` / `[ ]` 表示是否已加入当前草稿 View，`Space` 加入/移出选中节点（对象按对象配置 ID 写入，F3 会展开其子树；Method/Group 不可加入）。
   - `Views`：View 草稿列表，标题显示 `已保存/未保存 *`；`n` 新建（输入 View 名称，≤64 字符、不可与节点或已有 View 重名），`[` / `]` 切换当前草稿 View，`x` 从草稿删除当前 View。
   - `View details`：当前草稿 View 的 ID、Display、Description、保存状态、最近错误/成功提示与成员 ID 列表。
-- `s` 校验并把整份 View 草稿写回 `--points` 对应的 `points.toml`（按 View ID 增量更新/追加/删除 `[[views]]`，保留其他配置与注释，写前校验、生成 `points.toml.bak`、原子替换、写后再次校验，失败不改文件并保留草稿）；写盘后服务端约 1 秒热重载成 `Root -> Views -> <View>`。写回成功会自动把 F3 当前 View 切到刚保存的 View。
+- `s` 校验并把整份 View 草稿写回 `--points` 对应的 `points.toml`（按 View ID 增量更新/追加/删除 `[[views]]`，保留其他配置与注释，写前校验、生成 `points.toml.bak`、原子替换、写后再次校验，失败不改文件并保留草稿）；写盘后需**重启 Server**，View 才会出现在 `Root -> Views -> <View>`（当前 Views 变更无自动热重载）。写回成功会自动把 F3 当前 View 切到刚保存的 View。
 - `r` 从磁盘快照重新加载 View 草稿并丢弃未保存修改；`/` 过滤节点树，`Enter` 折叠对象。Server TUI 不使用 Client TUI 的 `g` Watch View / `1/2/3` 浏览方式；Watch View 仍仅在 Client TUI 保留。
 - 底部只有一行 `Last: <最近一条日志>`（超宽截断并补 `…`）；Controls 两行（`Nav ↑↓/jk · Enter fold · / filter · Space add/remove node · [ ] switch View · F1 overview · F3 data` / `Act n new · x delete · s save points.toml · r reload · q quit`）。
 
@@ -161,12 +163,12 @@ Server TUI 分三个主页面，`F1` / `F2` / `F3` 切换（默认停在 F1 首�
 - 节点树由完整 Objects 树按当前 View 的 `nodes` 配置 ID 合成：对象目标展开为它的子树（包含子对象、点位、方法），点位目标只显示该点位；并做去重与层级归一化。
 - `Live values` 只订阅当前 View 范围内的点位（服务端 TUI 的订阅范围不再走 Watch View 分组）；切换 View 时先按新 View 重建订阅，成功后才更新 applied View，失败回滚到上次成功的 View 并记日志。
 - `[` / `]` 在已保存的服务端 View 之间循环切换（本页内即可切 View）；节点树导航、`Enter` 折叠、`/` 过滤、`r` 读、`R` 读可见、`b` 批量读、`w` 写、`c` 调方法、`i` 打开 Point page、`p` 切发布间隔均保留；`1/2/3`、`g`、`v`、`X`、`A`、`o`、`Backspace` 在 Server TUI 的 F3 不生效。
-- `Point details` 是选中节点的紧凑摘要（末尾提示 `[i] Point page`），`i` 打开全屏 Point page 编辑 `points.toml` 字段；写盘后约 1 秒热重载，外部改动的 `points.toml` 也会在 500ms 重绘周期内刷新到页面。
+- `Point details` 是选中节点的紧凑摘要（末尾提示 `[i] Point page`），`i` 打开全屏 Point page 编辑 `points.toml` 字段；写盘后当前仅历史相关字段可能自动生效，其余字段需**重启 Server** 后反映到 UA 节点；外部改动的 `points.toml` 会在 TUI 重绘周期内刷新到页面快照，但不代表服务端已应用。
 - 底部只有一行 `Last: <最近一条日志>`（有未读/丢弃 UA 事件时变黄并尾注 `Events: N unread · M dropped (F1)`）；Controls 两行（`Nav ↑↓/jk · Enter fold · [ ] View · / filter · F1/F2/F3 pages` / `Act r read · R visible · b batch · w write · c call · i point · q quit`）。
 
 ### 覆盖层与预检
 
-- 启动前安全预检：证书/私钥/信任目录/用户配置有致命问题时停在预检页，`c` 可先建本地根 CA 并分发到信任目录，`i` 初始化（生成证书/用 CA 签发并写回当前 profile 的实例文件 `server_8840.toml` / `server_8841.toml`，留 `.bak`）、`Enter` 仍要继续、`q` 退出。运行中按 `S` 打开安全页：显示当前证书摘要（CN、签发者、到期日、指纹、SAN）、证书路径、信任目录（信任证书数量与最近到期日）、rejected 目录与被拒证书列表；`a` 输入待签发的 CSR 路径，按 `y` 用本地 CA 签发为 `<csr>.der`；`i` 输入外部 CA 已签发的证书/私钥路径，校验后回填并写回当前 profile 的实例文件；`↑↓` 选择、`t` 选择信任方式、`R` 轮换叶子证书、`y` 二次确认（信任/轮换/导入）、`n` 取消、`r` 刷新、`c` 写回 `rejected_dir` 默认路径、`Esc`/`S` 关闭。信任操作不会删除 rejected 原文件；轮换会先备份旧证书/私钥，有 `pki/ca` 时用现有 CA 签发，否则自签名。两者写入后约 1 秒配置热重载，轮换期间客户端会短暂断线并需重新验证信任。
+- 启动前安全预检：证书/私钥/信任目录/用户配置有致命问题时停在预检页，`c` 可先建本地根 CA 并分发到信任目录，`i` 初始化（生成证书/用 CA 签发并写回当前 profile 的实例文件 `server_8840.toml` / `server_8841.toml`，留 `.bak`）、`Enter` 仍要继续、`q` 退出。运行中按 `S` 打开安全页：显示当前证书摘要（CN、签发者、到期日、指纹、SAN）、证书路径、信任目录（信任证书数量与最近到期日）、rejected 目录与被拒证书列表；`a` 输入待签发的 CSR 路径，按 `y` 用本地 CA 签发为 `<csr>.der`；`i` 输入外部 CA 已签发的证书/私钥路径，校验后回填并写回当前 profile 的实例文件；`↑↓` 选择、`t` 选择信任方式、`R` 轮换叶子证书、`y` 二次确认（信任/轮换/导入）、`n` 取消、`r` 刷新、`c` 写回 `rejected_dir` 默认路径、`Esc`/`S` 关闭。信任操作不会删除 rejected 原文件；轮换会先备份旧证书/私钥，有 `pki/ca` 时用现有 CA 签发，否则自签名。**两者写入后当前均需重启 Server 生效**，重启/轮换期间客户端会短暂断线并需重新验证信任。
 - 80x24 已验证三页均不越界；120x40 已验证首页配置摘要/实例表/大幅日志、F2 组 View 三列与 F3 View Data 的 Nodes/Live values/Point details 完整显示；Point page 在 100x34 与小窗口（40x8）均不越界。
 
 ## 压力与长期运行测试
@@ -250,4 +252,4 @@ Server TUI 三页顶部都是连接/运行摘要（F1 标题 `Server · Overview
 
 关闭窗口、`Ctrl-C`、`kill`（SIGTERM）都会走正常退出流程，向服务端发送 `CloseSession`；`kill -9` 无法拦截，服务端会保留该会话直到超时。
 
-Server TUI 的 Point page（`i`）是监控界面里唯一会写本地文件的功能：它直接改启动参数 `--points`（缺省由 `active.toml` / profile 解析出的 `points.toml`），不经过 OPC UA 写服务，而是走 `comm_points::update_point_field` 的就地 TOML 写回（写前校验、`.bak` 备份、原子替换、写后重新解析并校验，失败回滚并保留编辑输入）。TUI 只做字段级编辑；点位增删属于工程操作，直接编辑 `points.toml` + 热重载完成（`comm_points::add_double_point` / `delete_point` 保留为库函数供测试/脚本使用，不挂在按键上）。因此 `i` 页面上的 `access` / `read_roles` / `write_roles` / `simulation` / `limits` 等修改需要等待服务端约 1 秒热重载后才会反映到 UA 节点，页面顶部不会立即变；Server log 出现 `[ConfigReload]` 行表示重载成功，若角色不存在等校验失败会由服务端日志给出原因并继续使用旧配置。
+Server TUI 的 Point page（`i`）是监控界面里唯一会写本地文件的功能：它直接改启动参数 `--points`（缺省由 `active.toml` / profile 解析出的 `points.toml`），不经过 OPC UA 写服务，而是走 `comm_points::update_point_field` 的就地 TOML 写回（写前校验、`.bak` 备份、原子替换、写后重新解析并校验，失败回滚并保留编辑输入）。TUI 只做字段级编辑；点位增删属于工程操作，直接编辑 `points.toml` 并重启服务端完成（`comm_points::add_double_point` / `delete_point` 保留为库函数供测试/脚本使用，不挂在按键上）。因此 `i` 页面上的 `access` / `read_roles` / `write_roles` / `simulation` / `limits` 等修改**需重启 Server 后才会反映到 UA 节点**，页面顶部不会立即变；当前仅历史相关字段可能自动热更新，以 Server log 的 `[History]` 行为准，其它变更会提示需重启服务端应用完整配置。

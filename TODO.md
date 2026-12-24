@@ -1,52 +1,85 @@
 # OPC UA Lab — TODO
 
-> 本清单以 `main` 分支当前代码与 `docs/opcua_能力补全计划.md`、`docs/成熟度与演进路线.md`、`docs/CI-与性能基准.md` 为基准整理。
+> 本清单以 `feat/reliability-hardening` 当前代码与 `docs/成熟度与演进路线.md`、`docs/migration/08-final-migration-report.md`、`docs/DTSP对接收敛目标.md` 为基准整理。
 >
 > **目标不是补齐 OPC UA 全部规范，而是把当前 OPC UA DA + 常用服务子集做成可长期运行、可集成 DTSP 的通信组件。**
 >
 > 状态标记：`[ ]` 未开始 · `[x]` 已完成 · `[~]` 进行中 · `[?]` 需要业务/外部环境确认  
 > 优先级：`P0` 正确性/安全边界 · `P1` 业务集成 · `P2` 稳定性/性能 · `P3` 交付运维
 
-## 当前基线（async-opcua 迁移，2026-12-23，已提交至 `feat/reliability-hardening`，未 push）
+## 当前基线（2026-12-24，async-opcua 迁移后）
 
-- 已从 open62541（vendored FFI + open62541-sys）迁移到 `async-opcua = { version = "=0.20.1", features = ["all"] }`（lib 名 `opcua`）+ Tokio；`crates/open62541` 与旧 FFI 源码/旧 26 个集成测试已移除（基线提交 `bed9077` 可在 Git 历史查看）。
-- 验证：`cargo check --workspace --offline`、`cargo test --workspace --offline`（**500 passed / 0 failed / 2 ignored**）、`cargo clippy --workspace --offline --all-targets -- -D warnings`（0 warning）、`cargo fmt --all -- --check` 通过；`x86_64-pc-windows-gnu` 交叉 `cargo check --workspace --all-targets` 通过；迁移后 `examples/interop_server.rs` / `interop_client.rs` 与 Python asyncua 3.0.1 双向互操作通过。
-- 新增端到端测试：`crates/comm-opcua/tests/{async_server_client,multi_client_concurrent,multi_instance_shared_store,security_username,reconnect_recovery}.rs`；启动配置关闭不支持的内嵌 LDS，TUI 增加内嵌 LDS 预检与子进程退出最近日志，以及互操作与性能冒烟示例 `crates/comm-opcua/examples/{interop_server,interop_client,perf_smoke}.rs`；核心架构见 `docs/migration/05-new-architecture.md`，能力边界/未实现清单见 `docs/migration/08-final-migration-report.md`。
-- 尚未完成/需后续跟进：旧 26 个集成测试覆盖的复杂故障注入/压力/正式性能/24h soak/CTT 未重跑（基础重连恢复、多客户端并发、多角色读写订阅授权、匿名安全端点开关与 debug/release 性能冒烟已覆盖）；事件订阅、结构体字段写入、服务端 Method/历史/热更新、内嵌 LDS、mDNS、CRL/OCSP、服务端 CA 链校验与服务端证书热轮换在当前版本明确未实现或受限；Linux 目标、Windows 真机/MSVC、CI/Docker 未实测。
-- 下方历史基线记录保留用于追溯（其中测试数/open62541 引用为迁移前状态）。
+- 分支：`feat/reliability-hardening`；代码基线 HEAD `3e12b8c feat: support optional structure fields`；本轮只同步文档，未改 Rust 代码。
+- 协议栈：`async-opcua = { version = "=0.20.1", features = ["all"] }`（lib 名 `opcua`）+ Tokio；`open62541`/`open62541-sys`/`crates/open62541` 已移除，无 vendored fork。
+- Workspace 成员：`crates/{comm-config,comm-points,comm-core,comm-simulation,comm-dtsp-source,comm-opcua,comm-mqtt,comm-modbus,comm-tui}`、`apps/{opcua-server,opcua-client,opcua-client-tui,opcua-server-tui,opcua-lds}`。
+- 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --offline -- -D warnings` 通过；`PATH=/opt/homebrew/bin:$PATH cargo test --workspace --offline` 为 **639 passed / 0 failed / 2 ignored**（macOS 本机 debug 构建）。当前集成测试集中在 `crates/comm-opcua/tests/`；旧 `apps/opcua-server/tests/*` 已随迁移前的 open62541 基线移除。
+- 已落地能力：async-opcua Client/Server、多实例共享 `PointStore`、用户名认证/角色授权、绝对与百分比订阅死区、`modify_intervals`、重连恢复（managed 重建连接/订阅）、写入队列、独立标准 LDS `opcua-lds` + mDNS + 局域网扫描、Methods、Events、History（Raw/Modified/AtTime/processed 37 聚合/事件历史/SQLite）、LDS 查询与注册、Server/Client TUI（含 F1/F2/F3 与订阅管理）；类型体系已支持标量/数组/枚举/ObjectType/VariableType/结构（嵌套结构、结构数组、可选字段、整值与字段读写、结构历史）；`[history]` 与点位历史开关可自动热重载。
+- 当前真实缺口：DTSP 适配器未接入运行期（`comm-dtsp-source` 为过渡 crate）；服务端 Browse/BrowseNext 角色裁剪未迁回；`points.toml` 非历史配置、入口配置与证书/安全材料的运行期自动重载未迁回；服务端证书热轮换/CRL/OCSP/服务端 CA 链完整校验受 async-opcua 0.20.1 限制；类型 Union、类型成员嵌套/可选成员、事件历史 InView/RelatedTo、Methods 结构体/多维数组/长任务、订阅动态改 deadband/filter、TransferSubscriptions 项目级入口仍缺；迁移后的性能/Soak/故障/Windows 24h/CTT 未验证。
+- 迁移前 852/501 等基线、旧 1k/10k 性能与 Soak/多客户端证据属于 open62541 时代，仅作历史参考，不能替代 async-opcua 正式验证。
 
-## 当前基线
+## 当前剩余任务清单（2026-12-24 重排）
 
-- 当前分支：`feat/reliability-hardening`（Server TUI F2 组 View / F3 单 View 数据页已提交为 `234c0e7`，当前分支已包含该改动，工作区干净；`main` 仍为 `d4aa2dc`，本地均未 push）
-- 工作区模块：`comm-core`、`comm-config`、`comm-points`、`comm-dtsp-source`、`comm-opcua`、`comm-mqtt`、`comm-modbus`、`comm-simulation`、`comm-tui`。
-- 当前基线验证（Server TUI F2 组 View / F3 单 View 数据页，2026-12-23，已提交为 `234c0e7`）：`cargo fmt --all -- --check`、`cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace` 为 **862 passed / 0 failed / 11 ignored**（日志 `/tmp/opcua_server_views_workspace_test.log`）；其中 `comm-tui` 109 passed、`comm-points` 新增 `edit::tests::replace_views_adds_updates_deletes_and_validates` 1 个测试。Server TUI 改为 F1/F2/F3 三页：F2 用 Objects 节点树勾选对象/点位组成服务端 View 草稿，`s` 经 `comm_points::replace_views` 增量写回 `points.toml` 的 `[[views]]`（保留注释、`.bak`、原子替换、写前写后校验）并触发热重载；F3 只显示当前选中的单个 View 并在页内用 `[` / `]` 切换、按当前 View 重建节点树与订阅范围，失败回滚；无服务端 View 时回退 `All points (no View)` 全量树与全量订阅；Client TUI Watch View 不变。文档已同步 `docs/TUI-使用与测试.md`、`docs/服务端操作说明.md`、`docs/opcua_能力补全计划.md` 6.3。未在真实运行环境做 F2/F3 端到端手工验收（UaExpert/Windows 24h 等外部待确认项仍保持 `[?]`）。
-- 前次已提交基线（DER CSR LibreSSL 兼容修复，2026-12-23，已提交为 `f757168`）：`cargo fmt --all -- --check`、`cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets -- -D warnings` 通过；默认 PATH（macOS `/usr/bin/openssl` LibreSSL 3.3.6）直接执行 `cargo test --workspace` 为 **855 passed / 0 failed / 11 ignored**（日志 `/tmp/opcua_libressl_der_workspace_test.log`）；按 CI `test` job 的 macOS 系统 OpenSSL 步骤执行 `PATH="/usr/bin:/bin:/usr/sbin:/sbin:$HOME/.cargo/bin" cargo test -p comm-opcua security::` 为 **51 passed / 0 failed**；新增 `security::ca::tests::sign_csr_accepts_der_request`，`security::approval::tests::rejects_ambiguous_uri_and_accepts_der_and_continues_batch` 在默认 PATH 下通过。
-- 前次基线（T6.0 遗留事件洪泛压测治理，2026-12-23，已提交为 `eebd9d0`；提交前工作区验证于 `9e28389` + 改动）：`cargo fmt --all -- --check`、`cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets -- -D warnings` 通过；`PATH=/opt/homebrew/bin:$PATH cargo test --workspace` 连续两轮 **854 passed / 0 failed / 11 ignored**（日志 `/tmp/opcua_t60_residual_workspace_test.log`、`/tmp/opcua_t60_residual_workspace_test_round2.log`；当时默认 PATH 缺少 Homebrew，macOS LibreSSL 3.3.6 无法校验 DER CSR，随后已在当前修复中解决）；`event_burst_thousand_per_second_keeps_delivery_and_server_responsive` 单独 20 进程并发 20/20 均 `received=2000/2000, background=0`。
-- 前次基线（T5.4-B 后续低层签名收敛，2026-12-23，已提交为 `9e28389`）：`cargo fmt --all -- --check`、`cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace` 为 **854 passed / 0 failed / 11 ignored**（日志 `/tmp/opcua_t54c_workspace_test.log`）；`cargo tree -p comm-tui --depth 1 --edges normal` 不含 `open62541`，`crates/comm-tui/src` 与 `comm-tui/Cargo.toml` 中无 `open62541` / `ua::` 引用。
-- 前次基线（T5.4 改造 B，2026-12-23，已提交为 `22dc398`；提交前工作区验证于 `1671f14` + T5.4-B 改动）：`cargo fmt --all -- --check`、`cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace` 为 **854 passed / 0 failed / 11 ignored**（日志 `/tmp/opcua_t54b_workspace_test.log`，较改造 A 增加 2 个 `NodeRef` 单元测试）。`cargo tree -p comm-tui --depth 1 --edges normal` 不含 `open62541`，`crates/comm-tui/src` 与 `comm-tui/Cargo.toml` 中已无 `open62541` / `ua::` 引用。
-- 前次基线（T5.4 改造 A，2026-12-23，已提交为 `1671f14`；提交前工作区验证于 `8a756bb` + T5.4-A 改动）：`cargo fmt --all -- --check`、`cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace` 为 **852 passed / 0 failed / 11 ignored**（日志 `/tmp/opcua_t54a_workspace_test.log`）。本次仅收窄 8 处内部接口可见性（`authorization` / `data_source` 模块及 6 个 helper），无运行时行为变化。
-- 前次基线（T8.2，2026-12-23，已提交为 `8a756bb`；提交前工作区验证于 `2e14e61` + T8.2 改动）：本次仅文档写入，未改 Rust 代码、依赖或行为，未重跑全量测试；最新代码测试基线为 T8.1 的 852 passed / 0 failed / 11 ignored（`/tmp/opcua_t81_workspace_test.log`）。文档中校验命令实际执行通过：`check_config`（`server_8840.toml`、`server-no-security.toml`、`client.toml`）、`check_points`（`points.toml`、`points-no-security.toml`）与 `opcua-server -- --profile no_security --check-security`。
-- 前次基线（T8.1，2026-12-23，已提交为 `2e14e61`；提交前工作区验证于 `e79035a` + T8.1 改动）：`cargo fmt --all -- --check`、`cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace` 为 **852 passed / 0 failed / 11 ignored**（日志 `/tmp/opcua_t81_workspace_test.log`）；交叉目标 `x86_64-pc-windows-gnu` 的 `cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets -- -D warnings`（均带 mingw 头文件参数）通过，7 个核心 crate 的 `cargo test --no-run` 交叉链接通过（未在 Windows 上运行，非 MSVC）；`cargo build --release -p opcua-server -p opcua-server-tui -p opcua-client-tui` 成功，`./scripts/release_smoke.sh target/release` 在 macOS arm64 release 上 PASS（TCP 可连接、日志无 panic、SIGTERM exit 0、两个 TUI 参数解析入口正常）；CI 新增 `windows`（windows-latest）与 `release`（ubuntu-22.04 / glibc 2.35）job，**尚未在 GitHub Actions 实跑**；详见 `docs/T8.1-CI平台与发布包验证.md`。
-- 前次基线（T6.4，2026-12-23，已提交为 `e79035a`；提交前工作区验证于 `839066b` + 未提交 T6.4 改动）：`cargo fmt --all -- --check`、`cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace` 为 **852 passed / 0 failed / 11 ignored**（日志 `/tmp/opcua_t64_workspace_test.log`）；`performance_baseline`（1k/10k 点位、5 客户端）17.50s 通过、0 错误，JSON/CSV 证据归档 `docs/T6.4-性能指标与基线/`；`scripts/compare_perf.py` 自对比通过。
-- 已落地能力：OPC UA Server/Client、Browse/Read/Write、Subscription、重连与写入队列、认证与 ACL（含服务端 Browse/BrowseNext 裁剪）、Methods、Events、History、LDS/mDNS、运行时 NodeManagement 增量热更新、DTSP 适配器、按点位/数据源 FreshnessPolicy 陈旧判定、MQTT/Modbus 适配、Server/Client TUI；Server TUI F1/F2/F3（F2 组服务端 View 写回 `points.toml`，F3 单 View 数据页与订阅范围切换）。
-- 前次基线（T6.3，2026-12-23，提交 `839066b`；提交前工作区验证于 `d1b04d2` + 未提交 T6.3 改动）：`cargo fmt --all -- --check`、`cargo check --workspace --all-targets` 通过；`cargo test --workspace` 为 **851 passed / 0 failed / 10 ignored**（日志 `/tmp/opcua_t63_workspace_test.log`）；新增 `apps/opcua-server/tests/multi_client.rs`：默认 1/5 客户端测试 **2 passed / 0 failed / 1 ignored**；ignored 完整故障组合在 macOS 本机 5 客户端（64.51s）与 20 客户端（68.93s）均通过，`order_violations=0`、清理后会话数=1、无残留进程，证据归档 `docs/T6.3-多客户端与故障组合/`；短时运行不等同于 24h 稳定性或 1k/10k 性能基线。
-- 前次基线（T6.2，2026-12-22，提交 `d1b04d2`；提交前工作区验证于 `61b5105` + 未提交 T6.2 改动）：`cargo fmt --all -- --check`、`cargo check --workspace --all-targets` 通过；`cargo test --workspace` 为 **849 passed / 0 failed / 9 ignored**（日志 `/tmp/opcua_t62_workspace_test.log`，新增 `soak_24h_mixed` 为 ignored）；macOS 30s 短时冒烟通过（三类故障各 1 次，详见 T6.2 结论与 `docs/T6.2-Windows-24小时Soak运行计划.md`）；Windows 24 小时正式运行与 PowerShell 脚本 Windows 实跑待执行。
-- 前次基线（T6.1，2026-12-22，commit `61b5105`）：`cargo test --workspace` 为 **849 passed / 0 failed / 8 ignored**（日志 `/tmp/opcua_t61_workspace_test.log`）；1 小时 Soak 通过（`[1000 点 / 3600s] 完成 3555 轮读写`，报告见 `docs/T6.1-1小时Soak基线.md`）。
-- 前次全量验证（T6.0 阶段，2026-12-22，分支 `feat/reliability-hardening`，T6.0 提交）：`cargo fmt --all -- --check`、`cargo check --workspace --all-targets` 通过；父提交 `f31fc80` + T6.0 测试夹具改动时 `cargo test --workspace` 连续两轮 **834 passed / 0 failed / 8 ignored**（日志 `/tmp/opcua_t60_round1.log`、`/tmp/opcua_t60_round2.log`），`events` 单独连续 10 轮每轮 14 passed；并行会话提交 `ce21a4c` 收敛后 `cargo test -p opcua-server` 为 **184 passed / 0 failed / 5 ignored**（日志 `/tmp/opcua_t60_server_clean.log`）。注：收敛后尝试全量 `cargo test --workspace`（`/tmp/opcua_t60_round4_clean.log`）时，`comm-opcua --lib` 既有压测 `event_burst_thousand_per_second_keeps_delivery_and_server_responsive` 偶发失败（received=1767/2000 < 90%），单跑复测 1816/2000 通过；该失败在本次未改动的 `comm-opcua` 集成测试中，非 T6.0 测试夹具引入，需后续单独治理后再补干净全量轮。
-- 前次基线（T5.3，2026-12-22，`main`，HEAD `094c200`，工作区干净）：`cargo test --workspace` 为 **832 passed / 0 failed / 8 ignored**（日志 `/tmp/opcua_t53_workspace.log`）。
-- 更早基线（2026-12-22，`c17894b` + 工作区 T7 收尾/T1 身份严格匹配修订）：`cargo fmt --all --check`、`cargo check --workspace`、`cargo clippy --workspace --all-targets -- -D warnings` 全部通过；`cargo test --workspace` 为 **832 passed / 0 failed / 8 ignored**（日志 `/tmp/opcua_t1_identity_workspace.log`）。
-- 历史基线（2026-12-21）：commit `8e95508` + 工作区未提交的 T0.1 格式/Clippy 修复为 **766 passed / 0 failed / 7 ignored**；该修复已提交为 `b2321ce`。后续 T1–T7 任务均在 `feat/reliability-hardening` 独立提交，不能把 766 当作最新 HEAD 的结果。
+### P0 — 正确性、安全边界与业务接入
+
+- [ ] **T10 DTSP 对接收敛到 `comm-points` + `comm-simulation`（设计已确认，待实施）**
+    - 目标与职责边界见 `docs/DTSP对接收敛目标.md`：`comm-points` 负责配置/映射契约与类型规格，`comm-simulation` 负责值获取/写回/生命周期；不再扩展 `comm-dtsp-source`，最终退役。
+    - T10.1 `comm-points`：提供只读 DTSP 映射规格/索引构建（`dtsp_id ↔ point_id`、类型、可写性、`WriteLimits`），明确嵌套结构/结构数组/可选字段在 DTSP 映射中“支持或配置校验阶段显式拒绝”，补映射与边界单测，保持 `check_points` 样例通过。
+    - T10.2 `comm-simulation`：迁入 `DtspSource` / `DtspHandle` / `DtspWriteHandler` / 独立写回线程 / generation 热重载 / 统计快照；迁移现有 8 个单测并通过；保持零 `comm-opcua` 依赖。
+    - T10.3 `apps/opcua-server`：恢复 `--source dtsp` 与 TUI 透传、`build_source` 接线；移除 `apps/opcua-server/Cargo.toml` 的 `comm-dtsp-source` dev-dependency；在新的测试位置恢复 fake DTSP 端到端测试（Read/Subscription 质量与源时间戳、Bad/恢复、Client Write 写回、generation 热重载丢弃旧请求）；删除 `crates/comm-dtsp-source` 并清 `Cargo.lock`。
+    - T10.4 真实 DTSP 环境手工验收（外部阻塞，见 `[?]`）。
+
+- [ ] **T11 恢复服务端 Browse/BrowseNext 按会话角色裁剪**
+    - 现状：`crates/comm-opcua/src/server/node_manager.rs` 的 `read_values` 与监控项初始读检查 `effective_user_access_level`，但未覆写/实现按会话过滤 Browse 引用；async-opcua 默认 `InMemoryNodeManager` 的 `browse_node` 不按角色过滤。迁移前依赖 `server/service_hook.rs`、`server/browse_acl.rs` 的 FFI 裁剪已随 open62541 移除。受限节点无法 Read/Write/History，但父对象 Browse 可能仍返回其 NodeId/BrowseName。
+    - 动作：确认 async-opcua 0.20.1 公开 `NodeManager::browse` / 自定义 NodeManager 或上层服务钩子能否实现引用过滤与 ContinuationPoint 分页；实现按会话角色裁剪受限节点并保持 `BadUserAccessDenied` 读取语义；若无法在公开 API 下实现，明确能力限制并记录，不宣称 ACL 已隐藏节点。
+    - 验收：多角色（viewer/operator/writer/admin）真实安全端点 Browse、每页 1 条 BrowseNext 均不泄露受限节点；受限节点直接 Browse/Read 仍拒绝；无角色限制/管理会话不受影响；同步 `docs/安全配置与多实例.md` 与迁移报告。
+
+- [ ] **T12 恢复完整配置热更新或先修正 UI/文档承诺**
+    - 现状：`apps/opcua-server/src/main.rs` + `lifecycle.rs` 只对 `points.toml` 的 `[history]` 与点位 history 开关自动调用 `reload_history`；其它点位/对象/类型/角色/模拟参数/Methods/Events/Views 变更只记录日志“请重启服务端应用完整配置”；入口配置 `server_*.toml`、`active.toml`、`server_common.toml` 与证书/安全材料也无自动热重载。Server TUI View（`comm-tui/src/view_editor.rs`）、Point page 与安全页仍提示“约 1 秒热重载”。
+    - 动作（二选一或分步）：① 基于 async-opcua NodeManagement 公开能力恢复 `points.toml` 增量热更新（不重建 Server、保留会话与订阅；不支持项在线拒绝并保留旧配置，失败回退重建；Views/Methods/Events/类型等按能力边界明确）；② 在恢复前先修正 TUI 提示与操作文档，写回后提示需重启服务端，不制造“已生效”假象。
+    - 验收：明确列出当前支持热更新的配置项与不支持项；测试覆盖历史配置热更新/解析失败保留旧配置；若实现增量，补对象/点位/View/类型增删改、会话与订阅保持、拒绝/回退测试；`服务端操作说明.md`、`T8.2`、`TUI-使用与测试.md`、`点位配置说明.md`、`安全配置与多实例.md` 与实现一致。
+
+- [ ] **T13 安全运行时材料轮换与能力边界对齐**
+    - 现状：服务端证书/私钥运行时热轮换无接口；安全页轮换写盘后提示“约 1 秒热重载”但当前服务端无监听重建逻辑；CRL/OCSP 无上游校验注入点；服务端 CA 链完整校验受 async-opcua 0.20.1 限制；None 通道仅发现、匿名安全端点默认拒绝已覆盖。
+    - 动作：核实现有安全页写回是否需配合重启/重启子进程；决定是否实现受控重建 Server 的轮换流程（明确会话/订阅中断窗口）或修正提示并文档化；把 CRL/OCSP、服务端 CA 链、热轮换限制写入验收矩阵，避免宣称已具备。
+    - 验收：证书轮换脚本/安全页操作与实际行为一致；恢复证书/私钥/信任目录后 `--check-security` 通过并可连接；相关限制在 `docs/安全配置与多实例.md`、`docs/migration/04-security-migration.md` 与本文保持一致。
+
+### P1 — 类型、协议能力与业务扩展
+
+- [ ] **T5.2（续）类型切片补齐（原 T5.2 保持未完成）**
+    - 已完成：嵌套结构、嵌套结构数组、可选字段、结构点 Raw/Modified/AtTime 历史与 `HistoryUpdate`（见 §5）。
+    - 剩余：结构字段 `Union`；类型成员嵌套对象/方法成员、可选成员（当前仅一级 Mandatory 变量成员）；按真实 DTSP 样本确认后再实施，仍遵循一次一种类型能力的约束。
+- [ ] **T14 事件历史/历史服务能力补齐或上游跟踪**
+    - 事件历史缺 `InView`/`RelatedTo` 事件专用操作符；`HistoryServerCapabilities` 节点标志无公开写入入口；结构点 processed 聚合返回 `BadHistoryOperationUnsupported`。先核对 async-opcua 后续版本公开 API，能补则补，不能补则保持明确报错与文档限制。
+- [ ] **T15 Methods 扩展**
+    - 结构体参数、多维数组参数、长任务/异步回调与状态点位；是否接入 `WriteBackQueue` 按真实 DTSP 写回语义确认；补参数编解码与失败语义测试。
+- [ ] **T16 订阅运行期动态调整与 TransferSubscriptions 收口**
+    - 当前 `modify_intervals` 已支持动态改发布/采样间隔；补动态修改 deadband/filter 的 API、失败回滚与测试；`client::transfer_subscriptions` 占位（直接返回 Unsupported）需明确实现或移除，避免调用方误判可用。
+- [?] **T18 Client TUI 逐点陈旧阈值联动**
+    - 服务端 Read/Subscription 已启用逐点位/数据源阈值；Client TUI 仍按客户端全局 `reliability.stale_after_ms` 展示陈旧状态；需确认是否让客户端感知服务端逐点阈值。
+
+### P2 — 迁移后验证与交付
+
+- [ ] **T17 迁移后工业验证**
+    - 性能：在 async-opcua 上重跑正式 1k/10k 点位基线（`examples/perf_smoke.rs` 仅冒烟；旧 `docs/T6.4-*` 为迁移前证据），补齐启动/Browse/单点与批量读写/订阅通知/多客户端吞吐与错误率 CSV/JSON。
+    - 稳定性与故障：重跑 Soak、复杂故障注入（高丢包、长网络分区、慢消费者、服务端重启）、事件洪泛压测；确认 `crates/comm-opcua/tests/{reconnect_recovery,network_recovery,multi_client_concurrent,write_queue_replay}.rs` 在迁移后主干上持续通过。
+    - 外部环境：Windows 24h Soak 实测；GitHub Actions `windows`（MSVC）与 `release`（ubuntu-22.04 / glibc 2.35）job 实跑与发布冒烟；UaExpert / CTT Lite 手工互操作；真实 DTSP 联调（T10.4）。
+    - 验收：留存 commit SHA、机器规格、配置副本、日志与指标；未执行项保持未完成，不以迁移前数字冒充。
 
 ## 外部依赖与待确认项（`[?]`）
 
-- [?] **真实 DTSP 后端手工验收（关联 T3.3 / T4.2 / T4.3）**：当前仅通过 fake DTSP producer 完成进程级端到端验证；待真实 DTSP 环境就绪后执行联调并补充验收记录。
-- [?] **UaExpert 手工互操作验证（关联 T2.2）**：当前已通过 `asyncua 2.2.0` 验证 Browse/BrowseNext ACL 裁剪；本机未安装 UaExpert，需在可用环境补测。
-- [?] **DTSP 真实类型样本确认（关联 T5.1 / T5.2）**：仓库内无真实 DTSP 数据模型，当前以 15 个契约样例为基线；嵌套结构、结构数组、可选字段、联合类型、结构体历史、类型成员嵌套对象/方法均标记延期，待真实业务样本确认后再决定是否进入 T5.2。
-- [?] **Client TUI 逐点阈值同步（关联 T4.2）**：当前服务端 Read/Subscription 已启用逐点/数据源阈值，Client TUI 仍按客户端自身全局 `reliability.stale_after_ms` 展示陈旧状态；需确认是否需要让客户端感知服务端逐点阈值。
-- [?] **Windows 24 小时 Soak 实测（关联 T6.2）**：测试场景、Windows 运行脚本与运行计划已落地；正式 24 小时运行及 PowerShell 脚本冒烟按约定只在 Windows 机器执行，完成后需回填 `summary.txt`/CSV 指标、commit SHA、机器规格、配置副本与证据目录；在此之前不视为 24 小时稳定性已通过。
-- [?] **GitHub Actions Windows 与旧 GLIBC 发布包实跑（关联 T8.1）**：`windows`（windows-latest / MSVC）与 `release`（ubuntu-22.04 / glibc 2.35）job、`scripts/release_smoke.sh` 已落地，本机完成 Windows GNU 目标交叉编译检查与 macOS release 冒烟；两项 CI job 尚未在 GitHub 托管 runner 实跑，首次 push 后需确认结果；在此之前不视为 Windows MSVC CI 与 Linux 旧 GLIBC 发布包验证已通过。Windows 全量集成测试、证书 bash 脚本与 Windows 发布冒烟仍未覆盖；更老 GLIBC（< 2.35）未验证。
+- [?] **真实 DTSP 后端手工验收（T10.4）**：当前仓库无真实 DTSP 进程与 SDK；过渡 `comm-dtsp-source` 未接入运行期，原 fake producer 端到端测试已移除；需在收敛后恢复 fake 端到端验证并完成真实后端联调。
+- [?] **真实 DTSP 类型样本确认（T5.2 续 / T14）**：嵌套结构、结构数组、可选字段已在 `comm-opcua` 实现；联合类型 `Union`、类型成员嵌套对象/方法成员、可选成员、事件历史操作符是否进入范围需按真实业务样本确认。
+- [?] **UaExpert / CTT 手工互操作（T11 / T17）**：迁移前 `asyncua 2.2.0` 仅验证过旧 Browse ACL；迁移后 Browse/BrowseNext ACL 尚未恢复，本机未安装 UaExpert；需在 T11 完成后补手工验证与 CTT Lite 评估。
+- [?] **Client TUI 逐点阈值同步（T18）**：需业务确认是否让客户端感知服务端逐点/数据源陈旧阈值。
+- [?] **Windows 24 小时 Soak 实测（T17）**：历史场景与脚本存在，但正式 24h 运行按约定只在 Windows 机器执行；同步需在迁移后 async-opcua 栈上重新执行并归档。
+- [?] **GitHub Actions Windows / 旧 GLIBC 发布包实跑（T17）**：`windows`、`release` job 与 `scripts/release_smoke.sh` 已配置，但尚未在托管 runner 实跑；迁移后需确认编译、核心单测与冒烟结果。
+- [?] **服务端证书运行时热轮换 / CRL / 服务端 CA 链（T13）**：async-opcua 0.20.1 公开能力受限；若生产要求在线轮换或完整 CRL/CA 链校验，需评估受控重建 Server 或等待上游接口。
 
 ---
+
+## 历史任务记录（迁移前至 2026-12-23）
+
+> 以下 T0–T9 为迁移前 open62541 基线及中间阶段记录，保留用于追溯；其中的 `apps/opcua-server/tests/*` 路径、852/832 等测试数、open62541/Native 热重载/ACL 实现描述已不代表当前代码。当前任务以上方“当前剩余任务清单”为准。
 
 ## 0. 开工前：确认当前基线
 
@@ -81,7 +114,9 @@
 ## 2. P0 — Browse 权限信息泄露边界
 
 > 涉及：`comm-opcua/src/server/{service_hook,browse_acl,mod,lds_server}.rs`、`comm-opcua/src/authorization.rs`、`apps/opcua-server/tests/auth.rs`。  
-> 已知技术约束：依赖 `open62541-sys 0.6.5` 内部服务描述表、`UA_Session` 前缀布局与 DefaultBinary 服务 ID（Browse=527、BrowseNext=533），升级协议栈时必须回归 `auth` 分页用例。
+> **迁移后状态（2026-12-24）**：该 open62541 FFI 方案已随协议栈迁移移除，服务端 Browse/BrowseNext 角色裁剪当前尚未恢复，见上方 T11。以下为迁移前历史记录。
+>
+> 已知技术约束（迁移前）：依赖 `open62541-sys 0.6.5` 内部服务描述表、`UA_Session` 前缀布局与 DefaultBinary 服务 ID（Browse=527、BrowseNext=533），升级协议栈时必须回归 `auth` 分页用例。
 
 - [x] **T2.1 固化安全行为测试矩阵**
     - 结论（2026-12-21）：新增 `apps/opcua-server/tests/auth.rs` 与 `docs/安全配置与多实例.md` 测试矩阵，严格区分“节点不可读”与“节点身份不可见”。
@@ -127,7 +162,7 @@
 
 - [x] **T5.1 先确定 DTSP 必须支持的类型集合**
     - 结论（2026-12-22）：输出 `docs/类型兼容矩阵.md`。基于 15 个契约样例，“必须支持”的标量/枚举/一维数组/`struct` 展开/`structure` 均已覆盖；嵌套结构、结构数组、可选字段、联合类型、结构体历史、类型成员嵌套对象/方法因无真实样本支撑，统一延期（见 `[?]`）。
-- [ ] **T5.2 优先补齐被确认的类型切片**（前置条件：真实 DTSP 样本确认需要新增类型）
+- [~] **T5.2 优先补齐被确认的类型切片**（嵌套结构、结构数组、可选字段、结构历史已完成；剩余 Union、类型成员嵌套/可选成员等，见上方 T5.2（续）/T14）
     - 每次只实现一种类型能力，禁止同时改动全部编码/历史/桥接链路。
     - 若实现结构体数组/嵌套结构，先完成 `comm-points` 类型模型与验证，再接入 `comm-opcua` DataType 编码。
     - 结构点历史若进入范围，明确存储格式、Schema 版本、查询/更新语义与旧数据兼容策略。
@@ -226,7 +261,7 @@
 - [x] **T8.2 完善升级与回滚指引**
     - 记录 `open62541-sys` 升级回归清单（重点回归 `auth`、`write_queue`、`reconnect` 与 `browse_acl` 内部布局依赖）。
     - 补充配置变更校验与异常回滚操作说明。
-    - 结论（2026-12-23，提交前 HEAD `2e14e61` + T8.2 改动；已提交为 `8a756bb`）：新增 `docs/T8.2-升级与回滚指引.md`，并在 `docs/README.md`、`README.md`、`docs/服务端操作说明.md`、`docs/安全配置与多实例.md` 增加入口/交叉链接。① 升级清单记录当前 `open62541 = "=0.12.1"` / `open62541-sys = "=0.6.5"` pin、vendored fork（`crates/open62541`，workspace exclude）及补丁范围，逐项列出 `service_hook.rs` 的 `#[repr(C)] ServiceDescription` 与 `getServiceDescription`、`browse_acl.rs` 的 `RawSessionPrefix`/`BrowseResponsePrefix`/`UA_Server_getConfig.accessControl.allowBrowseNode`、`lds_server.rs` 的 FindServers 钩子、`authorization.rs` 的 `AccessControl::apply` 回调/PKI 字段、`write_queue` 二进制帧探测与 `reconnect` 回归、fork 事件回调 `UA_KeyValueMap` 与自定义类型补丁；给出升级步骤、定向测试命令（`auth` 3、`write_queue` 11、`reconnect` 22 等）与失败回退门槛。② 配置回滚指引覆盖 `active.toml`、入口 `server_8840/8841/no-security`、`server_common.toml`、`points.toml`、`client.toml`、`config/pki`、`client_project.toml` 的校验方式、生效范围、备份来源与回滚步骤；明确 `.bak`（固定名会被覆盖）与 `.bak.<时间戳>` 备份差异、`server_common.toml`/`active.toml` 不热监听需重启、整代重建失败时进程存活但服务等待下一次文件变化、证书/私钥必须成对恢复。③ 本次仅文档改动，未改 Rust 代码、依赖或行为，未重跑全量测试；实际执行文档中的校验命令 `check_config`（3 份配置）、`check_points`（2 份点位）、`opcua-server -- --profile no_security --check-security` 均通过。④ 未改变外部待确认项（UaExpert Browse/BrowseNext 手工验证、真实 DTSP 等）。
+    - 结论（2026-12-23，提交前 HEAD `2e14e61` + T8.2 改动；已提交为 `8a756bb`；**迁移后已重写为 async-opcua 升级与当前回滚语义，旧 open62541 清单已失效**）：新增 `docs/T8.2-升级与回滚指引.md`，并在 `docs/README.md`、`README.md`、`docs/服务端操作说明.md`、`docs/安全配置与多实例.md` 增加入口/交叉链接。① 升级清单记录当前 `open62541 = "=0.12.1"` / `open62541-sys = "=0.6.5"` pin、vendored fork（`crates/open62541`，workspace exclude）及补丁范围，逐项列出 `service_hook.rs` 的 `#[repr(C)] ServiceDescription` 与 `getServiceDescription`、`browse_acl.rs` 的 `RawSessionPrefix`/`BrowseResponsePrefix`/`UA_Server_getConfig.accessControl.allowBrowseNode`、`lds_server.rs` 的 FindServers 钩子、`authorization.rs` 的 `AccessControl::apply` 回调/PKI 字段、`write_queue` 二进制帧探测与 `reconnect` 回归、fork 事件回调 `UA_KeyValueMap` 与自定义类型补丁；给出升级步骤、定向测试命令（`auth` 3、`write_queue` 11、`reconnect` 22 等）与失败回退门槛。② 配置回滚指引覆盖 `active.toml`、入口 `server_8840/8841/no-security`、`server_common.toml`、`points.toml`、`client.toml`、`config/pki`、`client_project.toml` 的校验方式、生效范围、备份来源与回滚步骤；明确 `.bak`（固定名会被覆盖）与 `.bak.<时间戳>` 备份差异、`server_common.toml`/`active.toml` 不热监听需重启、整代重建失败时进程存活但服务等待下一次文件变化、证书/私钥必须成对恢复。③ 本次仅文档改动，未改 Rust 代码、依赖或行为，未重跑全量测试；实际执行文档中的校验命令 `check_config`（3 份配置）、`check_points`（2 份点位）、`opcua-server -- --profile no_security --check-security` 均通过。④ 未改变外部待确认项（UaExpert Browse/BrowseNext 手工验证、真实 DTSP 等）。
 
 ---
 
