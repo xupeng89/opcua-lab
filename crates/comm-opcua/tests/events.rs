@@ -10,7 +10,8 @@ use comm_core::{PointStore, PointValue};
 use comm_opcua::{
     client::{
         ClientHandle, EventOptions, EventSession, HistoryEventOptions, NodeRef,
-        delete_event_history, discover_event_sources, read_event_history,
+        delete_event_history, discover_event_sources, event_filter_with_min_severity,
+        read_event_history, read_event_history_with_filter,
     },
     security::SecuritySettings,
     server::{start_server_instance, sync_points_to_store},
@@ -339,6 +340,30 @@ async fn event_history_read_filter_paginate_and_delete() {
         .await
         .expect("read filtered event history");
     assert_eq!(filtered.len(), 2);
+
+    // Like 过滤：只返回 Message 包含 42.500 的事件（验证服务端 Like 模式匹配）。
+    let mut like_filter = event_filter_with_min_severity(0);
+    like_filter.where_clause = opcua::types::ContentFilter {
+        elements: Some(vec![opcua::types::ContentFilterElement {
+            filter_operator: opcua::types::FilterOperator::Like,
+            filter_operands: Some(vec![
+                opcua::types::ExtensionObject::from_message(opcua::types::SimpleAttributeOperand {
+                    type_definition_id: opcua::types::ObjectTypeId::BaseEventType.into(),
+                    browse_path: Some(vec![opcua::types::QualifiedName::new(0, "Message")]),
+                    attribute_id: 13,
+                    index_range: Default::default(),
+                }),
+                opcua::types::ExtensionObject::from_message(opcua::types::LiteralOperand {
+                    value: opcua::types::Variant::String(opcua::types::UAString::from("%42.500%")),
+                }),
+            ]),
+        }]),
+    };
+    let liked = read_event_history_with_filter(&client, &plant, start, end, 10, &like_filter, &[])
+        .await
+        .expect("read like-filtered event history");
+    assert_eq!(liked.len(), 1, "Like 过滤应只保留 42.500 事件: {liked:?}");
+    assert!(liked[0].message.contains("42.500"));
 
     // 删除首个事件 + 一个未知 ID：逐条状态返回，只删除目标。
     let outcome = delete_event_history(

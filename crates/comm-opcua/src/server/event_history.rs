@@ -290,6 +290,10 @@ enum FilterExpr {
         op: FilterOperator,
         literals: Vec<Variant>,
     },
+    Like {
+        field: String,
+        pattern: LikePattern,
+    },
     Not(usize),
     And(usize, usize),
     Or(usize, usize),
@@ -400,6 +404,25 @@ fn compile_filter_expr(
                 literals: vec![literal],
             })
         }
+        FilterOperator::Like => {
+            if operands.len() != 2 {
+                return Err(StatusCode::BadHistoryOperationUnsupported);
+            }
+            let Some(field) = operands[0]
+                .inner_as::<SimpleAttributeOperand>()
+                .and_then(simple_attribute_name)
+            else {
+                return Err(StatusCode::BadHistoryOperationUnsupported);
+            };
+            let literal = literal_operand(&operands[1])?;
+            let text = variant_text(&literal).ok_or(StatusCode::BadHistoryOperationUnsupported)?;
+            let pattern =
+                LikePattern::parse(&text).ok_or(StatusCode::BadHistoryOperationUnsupported)?;
+            Ok(FilterExpr::Like {
+                field: field.to_owned(),
+                pattern,
+            })
+        }
         op @ (FilterOperator::Between | FilterOperator::InList) => {
             if operands.len() < 2 {
                 return Err(StatusCode::BadHistoryOperationUnsupported);
@@ -471,6 +494,8 @@ impl WhereFilter {
                 op,
                 literals,
             } => compare_field(record, field, *op, literals),
+            FilterExpr::Like { field, pattern } => variant_text(&record.field_variant(field))
+                .is_some_and(|text| pattern.matches(&text)),
             FilterExpr::Not(target) => !self.eval_index(*target, record, memo, depth),
             FilterExpr::And(left, right) => {
                 self.eval_index(*left, record, memo, depth)
@@ -481,6 +506,144 @@ impl WhereFilter {
                     || self.eval_index(*right, record, memo, depth)
             }
         }
+    }
+}
+
+/// OPC UA `Like` 通配符模式：`%` 任意长度、`_` 单字符、`\` 转义、
+/// `[abc]` / `[a-z]` / `[^...]` 字符列表；大小写敏感。
+#[derive(Debug, Clone)]
+struct LikePattern {
+    tokens: Vec<LikeToken>,
+}
+
+#[derive(Debug, Clone)]
+enum LikeToken {
+    AnySequence,
+    AnyChar,
+    Literal(char),
+    Class {
+        negated: bool,
+        items: Vec<LikeClassItem>,
+    },
+}
+
+#[derive(Debug, Clone)]
+enum LikeClassItem {
+    Char(char),
+    Range(char, char),
+}
+
+impl LikePattern {
+    fn parse(pattern: &str) -> Option<Self> {
+        let mut chars = pattern.chars();
+        let mut tokens = Vec::new();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '%' => tokens.push(LikeToken::AnySequence),
+                '_' => tokens.push(LikeToken::AnyChar),
+                '\\' => {
+                    let escaped = chars.next().unwrap_or('\\');
+                    tokens.push(LikeToken::Literal(escaped));
+                }
+                '[' => {
+                    let mut negated = false;
+                    let mut raw: Vec<(char, bool)> = Vec::new();
+                    let mut closed = false;
+                    while let Some(ch) = chars.next() {
+                        match ch {
+                            '\\' => {
+                                let escaped = chars.next()?;
+                                raw.push((escaped, true));
+                            }
+                            ']' if !raw.is_empty() => {
+                                closed = true;
+                                break;
+                            }
+                            '^' if raw.is_empty() && !negated => negated = true,
+                            ch => raw.push((ch, false)),
+                        }
+                    }
+                    if !closed {
+                        return None;
+                    }
+                    let mut items = Vec::new();
+                    let mut index = 0;
+                    while index < raw.len() {
+                        if index + 2 < raw.len() && raw[index + 1] == ('-', false) {
+                            let start = raw[index].0;
+                            let end = raw[index + 2].0;
+                            if start > end {
+                                return None;
+                            }
+                            items.push(LikeClassItem::Range(start, end));
+                            index += 3;
+                        } else {
+                            items.push(LikeClassItem::Char(raw[index].0));
+                            index += 1;
+                        }
+                    }
+                    if items.is_empty() {
+                        return None;
+                    }
+                    tokens.push(LikeToken::Class { negated, items });
+                }
+                ch => tokens.push(LikeToken::Literal(ch)),
+            }
+        }
+        Some(Self { tokens })
+    }
+
+    fn matches(&self, text: &str) -> bool {
+        let chars: Vec<char> = text.chars().collect();
+        let token_count = self.tokens.len();
+        let char_count = chars.len();
+        let mut matched = vec![vec![false; char_count + 1]; token_count + 1];
+        matched[0][0] = true;
+        for (token_index, token) in self.tokens.iter().enumerate() {
+            match token {
+                LikeToken::AnySequence => {
+                    let (done, rest) = matched.split_at_mut(token_index + 1);
+                    let current = &done[token_index];
+                    let next = &mut rest[0];
+                    let mut seen = false;
+                    for (out, hit) in next.iter_mut().zip(current.iter()) {
+                        seen |= *hit;
+                        *out = seen;
+                    }
+                }
+                LikeToken::AnyChar => {
+                    for char_index in 0..char_count {
+                        if matched[token_index][char_index] {
+                            matched[token_index + 1][char_index + 1] = true;
+                        }
+                    }
+                }
+                LikeToken::Literal(expected) => {
+                    for char_index in 0..char_count {
+                        if matched[token_index][char_index] && chars[char_index] == *expected {
+                            matched[token_index + 1][char_index + 1] = true;
+                        }
+                    }
+                }
+                LikeToken::Class { negated, items } => {
+                    for char_index in 0..char_count {
+                        if !matched[token_index][char_index] {
+                            continue;
+                        }
+                        let contains = items.iter().any(|item| match item {
+                            LikeClassItem::Char(expected) => chars[char_index] == *expected,
+                            LikeClassItem::Range(start, end) => {
+                                chars[char_index] >= *start && chars[char_index] <= *end
+                            }
+                        });
+                        if contains != *negated {
+                            matched[token_index + 1][char_index + 1] = true;
+                        }
+                    }
+                }
+            }
+        }
+        matched[token_count][char_count]
     }
 }
 
@@ -658,6 +821,86 @@ mod tests {
             message: message.to_owned(),
             severity,
             fields: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn like_pattern_supports_wildcards_classes_and_escaping() {
+        assert!(
+            LikePattern::parse("inherited-%")
+                .unwrap()
+                .matches("inherited-parent")
+        );
+        assert!(
+            !LikePattern::parse("inherited-%")
+                .unwrap()
+                .matches("other-parent")
+        );
+        assert!(LikePattern::parse("_ould").unwrap().matches("would"));
+        assert!(!LikePattern::parse("_ould").unwrap().matches("world"));
+        assert!(LikePattern::parse("[a-c]bc").unwrap().matches("bbc"));
+        assert!(!LikePattern::parse("[^a-c]bc").unwrap().matches("bbc"));
+        assert!(LikePattern::parse(r"5\%").unwrap().matches("5%"));
+        assert!(LikePattern::parse(r"5\_").unwrap().matches("5_"));
+        assert!(LikePattern::parse("5[%]").unwrap().matches("5%"));
+        assert!(LikePattern::parse("%en%").unwrap().matches("green"));
+        assert!(!LikePattern::parse("Main%").unwrap().matches("main%"));
+        assert!(LikePattern::parse("[").is_none());
+        assert!(LikePattern::parse("[z-a]").is_none());
+    }
+
+    #[test]
+    fn like_filter_matches_text_fields_and_rejects_invalid_patterns() {
+        let like_filter = |field: &str, pattern: Variant| EventFilter {
+            select_clauses: filter("Severity", Variant::UInt16(0)).select_clauses,
+            where_clause: ContentFilter {
+                elements: Some(vec![ContentFilterElement {
+                    filter_operator: FilterOperator::Like,
+                    filter_operands: Some(vec![
+                        operand(field),
+                        ExtensionObject::from_message(LiteralOperand { value: pattern }),
+                    ]),
+                }]),
+            },
+        };
+        let now = SystemTime::now();
+        let mut event = record(1, now, 600, "Temperature 42.500 above threshold");
+        event
+            .fields
+            .insert("Note".to_owned(), Variant::String("alarm high".into()));
+        let other = record(2, now, 600, "Temperature normal");
+
+        let compiled =
+            compile_event_filter(&like_filter("Message", Variant::String("%42.500%".into())))
+                .unwrap();
+        assert!(compiled.matches(&event));
+        assert!(!compiled.matches(&other));
+
+        let compiled = compile_event_filter(&like_filter(
+            "Note",
+            Variant::LocalizedText(Box::new(LocalizedText {
+                locale: UAString::null(),
+                text: UAString::from("alarm%"),
+            })),
+        ))
+        .unwrap();
+        assert!(compiled.matches(&event));
+        assert!(!compiled.matches(&other));
+
+        // Severity 是数值字段，Like 不匹配而不是报错。
+        let compiled =
+            compile_event_filter(&like_filter("Severity", Variant::String("6%".into()))).unwrap();
+        assert!(!compiled.matches(&event));
+
+        for invalid in [
+            Variant::String("[".into()),
+            Variant::String("[z-a]".into()),
+            Variant::UInt16(600),
+        ] {
+            assert_eq!(
+                compile_event_filter(&like_filter("Message", invalid)).unwrap_err(),
+                StatusCode::BadHistoryOperationUnsupported
+            );
         }
     }
 
