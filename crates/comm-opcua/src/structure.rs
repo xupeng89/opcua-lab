@@ -10,7 +10,7 @@ use std::{collections::HashMap, sync::Arc};
 use anyhow::{Context, Result, bail};
 use comm_core::{PointValue, StructureField, StructureFieldValue, StructureValue};
 use opcua::types::{
-    DataTypeId, ExtensionObject, NodeId, StructureType, Variant, VariantScalarTypeId,
+    Array, DataTypeId, ExtensionObject, NodeId, StructureType, Variant, VariantScalarTypeId,
     custom::{
         DataTypeTree, DynamicStructure, DynamicTypeLoader, EncodingIds, ParentIds,
         ParsedStructureField, StructTypeInfo, TypeInfo,
@@ -116,6 +116,12 @@ impl CompiledStruct {
             (StructFieldKind::String, StructureFieldValue::String(value)) => {
                 Ok(Variant::String(value.as_str().into()))
             }
+            (StructFieldKind::DoubleArray, StructureFieldValue::DoubleArray(values)) => {
+                double_array_variant(values)
+            }
+            (StructFieldKind::Int32Array, StructureFieldValue::Int32Array(values)) => {
+                int32_array_variant(values)
+            }
             (StructFieldKind::Structure, StructureFieldValue::Structure(nested)) => {
                 let nested_schema = field
                     .structure
@@ -187,6 +193,12 @@ impl CompiledStruct {
                 }
                 _ => None,
             },
+            StructFieldKind::DoubleArray => Some(StructureFieldValue::DoubleArray(
+                variant_to_double_array(variant)?,
+            )),
+            StructFieldKind::Int32Array => Some(StructureFieldValue::Int32Array(
+                variant_to_int32_array(variant)?,
+            )),
             StructFieldKind::Structure => {
                 let nested_schema = field.structure.as_deref()?;
                 let nested = self.decode_variant_structure(nested_schema, variant)?;
@@ -288,6 +300,36 @@ impl CompiledStruct {
                 .as_str()
                 .map(|text| Variant::String(text.into()))
                 .with_context(|| format!("字段 {} 必须是字符串", field.name)),
+            StructFieldKind::DoubleArray => {
+                let Value::Array(items) = raw else {
+                    bail!("字段 {} 必须是数字数组", field.name);
+                };
+                let mut values = Vec::with_capacity(items.len());
+                for item in items {
+                    let number = item
+                        .as_f64()
+                        .with_context(|| format!("字段 {} 的元素必须是数字", field.name))?;
+                    ensure_finite(number, &field.name)?;
+                    values.push(number);
+                }
+                double_array_variant(&values)
+            }
+            StructFieldKind::Int32Array => {
+                let Value::Array(items) = raw else {
+                    bail!("字段 {} 必须是整数数组", field.name);
+                };
+                let mut values = Vec::with_capacity(items.len());
+                for item in items {
+                    let number = item
+                        .as_i64()
+                        .and_then(|number| i32::try_from(number).ok())
+                        .with_context(|| {
+                            format!("字段 {} 的整数数组元素超出 Int32 范围", field.name)
+                        })?;
+                    values.push(number);
+                }
+                int32_array_variant(&values)
+            }
             StructFieldKind::Enum => match raw {
                 Value::Number(number) => {
                     let value = number
@@ -376,7 +418,14 @@ fn register_struct_type(
         fields.push(ParsedStructureField {
             name: field.name.clone(),
             type_id: field_type_id,
-            value_rank: -1,
+            value_rank: if matches!(
+                field.kind,
+                StructFieldKind::DoubleArray | StructFieldKind::Int32Array
+            ) {
+                1
+            } else {
+                -1
+            },
             array_dimensions: None,
             is_optional: false,
             scalar_type,
@@ -438,6 +487,8 @@ pub(crate) fn parse_field_input(field: &StructFieldMeta, input: &str) -> Result<
             Ok(Variant::Double(number))
         }
         StructFieldKind::String => Ok(Variant::String(input.into())),
+        StructFieldKind::DoubleArray => parse_double_array_text(input),
+        StructFieldKind::Int32Array => parse_int32_array_text(input),
         StructFieldKind::Enum => parse_enum_input(field, trimmed),
         StructFieldKind::Structure => {
             let nested_schema = field
@@ -510,6 +561,17 @@ pub(crate) fn variant_to_dynamic_json(schema: &StructSchema, variant: &Variant) 
 }
 
 fn field_variant_to_json(field: &StructFieldMeta, variant: &Variant) -> Option<Value> {
+    if field.kind == StructFieldKind::DoubleArray {
+        let values = variant_to_double_array(variant)?;
+        if values.iter().any(|value| !value.is_finite()) {
+            return None;
+        }
+        return Some(Value::Array(values.into_iter().map(Value::from).collect()));
+    }
+    if field.kind == StructFieldKind::Int32Array {
+        let values = variant_to_int32_array(variant)?;
+        return Some(Value::Array(values.into_iter().map(Value::from).collect()));
+    }
     if field.kind == StructFieldKind::Structure {
         let nested_schema = field.structure.as_deref()?;
         let Variant::ExtensionObject(object) = variant else {
@@ -544,13 +606,118 @@ fn ensure_finite(value: f64, label: &str) -> Result<()> {
     }
 }
 
+fn double_array_variant(values: &[f64]) -> Result<Variant> {
+    for value in values {
+        ensure_finite(*value, "DoubleArray 字段")?;
+    }
+    Array::new(
+        VariantScalarTypeId::Double,
+        values
+            .iter()
+            .map(|value| Variant::Double(*value))
+            .collect::<Vec<_>>(),
+    )
+    .map(|array| Variant::Array(Box::new(array)))
+    .map_err(|_| anyhow::anyhow!("DoubleArray 内容与类型不匹配"))
+}
+
+fn int32_array_variant(values: &[i32]) -> Result<Variant> {
+    Array::new(
+        VariantScalarTypeId::Int32,
+        values
+            .iter()
+            .map(|value| Variant::Int32(*value))
+            .collect::<Vec<_>>(),
+    )
+    .map(|array| Variant::Array(Box::new(array)))
+    .map_err(|_| anyhow::anyhow!("Int32Array 内容与类型不匹配"))
+}
+
+fn variant_to_double_array(variant: &Variant) -> Option<Vec<f64>> {
+    let Variant::Array(array) = variant else {
+        return None;
+    };
+    if array.value_type != VariantScalarTypeId::Double
+        || array.dimensions.as_ref().is_some_and(|dims| dims.len() > 1)
+    {
+        return None;
+    }
+    array
+        .values
+        .iter()
+        .map(|item| match item {
+            Variant::Double(value) => Some(*value),
+            _ => None,
+        })
+        .collect()
+}
+
+fn variant_to_int32_array(variant: &Variant) -> Option<Vec<i32>> {
+    let Variant::Array(array) = variant else {
+        return None;
+    };
+    if array.value_type != VariantScalarTypeId::Int32
+        || array.dimensions.as_ref().is_some_and(|dims| dims.len() > 1)
+    {
+        return None;
+    }
+    array
+        .values
+        .iter()
+        .map(|item| match item {
+            Variant::Int32(value) => Some(*value),
+            _ => None,
+        })
+        .collect()
+}
+
+fn parse_double_array_text(input: &str) -> Result<Variant> {
+    let trimmed = input.trim();
+    let inner = trimmed
+        .strip_prefix('[')
+        .and_then(|text| text.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    let mut values = Vec::new();
+    if !inner.trim().is_empty() {
+        for part in inner.split(',') {
+            let token = part.trim();
+            let number = token
+                .parse::<f64>()
+                .map_err(|_| anyhow::anyhow!("无法将 '{token}' 解析为 Double"))?;
+            ensure_finite(number, "DoubleArray")?;
+            values.push(number);
+        }
+    }
+    double_array_variant(&values)
+}
+
+fn parse_int32_array_text(input: &str) -> Result<Variant> {
+    let trimmed = input.trim();
+    let inner = trimmed
+        .strip_prefix('[')
+        .and_then(|text| text.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    let mut values = Vec::new();
+    if !inner.trim().is_empty() {
+        for part in inner.split(',') {
+            let token = part.trim();
+            let number = token
+                .parse::<i32>()
+                .map_err(|_| anyhow::anyhow!("无法将 '{token}' 解析为 Int32"))?;
+            values.push(number);
+        }
+    }
+    int32_array_variant(&values)
+}
+
 fn builtin_field_type(kind: StructFieldKind) -> NodeId {
     match kind {
         StructFieldKind::Boolean => NodeId::from(DataTypeId::Boolean),
         StructFieldKind::Int32 | StructFieldKind::Enum => NodeId::from(DataTypeId::Int32),
         StructFieldKind::Int64 => NodeId::from(DataTypeId::Int64),
-        StructFieldKind::Double => NodeId::from(DataTypeId::Double),
+        StructFieldKind::Double | StructFieldKind::DoubleArray => NodeId::from(DataTypeId::Double),
         StructFieldKind::String => NodeId::from(DataTypeId::String),
+        StructFieldKind::Int32Array => NodeId::from(DataTypeId::Int32),
         StructFieldKind::Structure => NodeId::null(),
     }
 }
@@ -560,8 +727,9 @@ fn scalar_type_for(kind: StructFieldKind) -> VariantScalarTypeId {
         StructFieldKind::Boolean => VariantScalarTypeId::Boolean,
         StructFieldKind::Int32 | StructFieldKind::Enum => VariantScalarTypeId::Int32,
         StructFieldKind::Int64 => VariantScalarTypeId::Int64,
-        StructFieldKind::Double => VariantScalarTypeId::Double,
+        StructFieldKind::Double | StructFieldKind::DoubleArray => VariantScalarTypeId::Double,
         StructFieldKind::String => VariantScalarTypeId::String,
+        StructFieldKind::Int32Array => VariantScalarTypeId::Int32,
         StructFieldKind::Structure => VariantScalarTypeId::ExtensionObject,
     }
 }
@@ -683,6 +851,72 @@ mod tests {
             panic!("应为结构值");
         };
         assert_eq!(value.field("Gain"), Some(&StructureFieldValue::Double(4.0)));
+    }
+
+    #[test]
+    fn array_fields_round_trip_json_and_field_input() {
+        let schema = StructSchema {
+            fields: vec![
+                StructFieldMeta {
+                    name: "Curve".into(),
+                    kind: StructFieldKind::DoubleArray,
+                    enum_values: Vec::new(),
+                    type_id: Some(NodeRef::from(NodeId::from(DataTypeId::Double))),
+                    structure: None,
+                },
+                StructFieldMeta {
+                    name: "Codes".into(),
+                    kind: StructFieldKind::Int32Array,
+                    enum_values: Vec::new(),
+                    type_id: Some(NodeRef::from(NodeId::from(DataTypeId::Int32))),
+                    structure: None,
+                },
+            ],
+            type_id: Some(NodeRef::string(2, "TrendConfig")),
+            encoding_id: Some(NodeRef::string(2, "TrendConfig__Encoding_DefaultBinary")),
+        };
+        let compiled = CompiledStruct::from_schema(&schema).unwrap();
+        let variant = compiled
+            .parse_json_variant(r#"{"Curve":[1.5,2.0],"Codes":[3,-4]}"#)
+            .unwrap();
+        let json = variant_to_dynamic_json(&schema, &variant).unwrap();
+        let value: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["Curve"], serde_json::json!([1.5, 2.0]));
+        assert_eq!(value["Codes"], serde_json::json!([3, -4]));
+        let decoded = compiled.decode_point_value(&variant).unwrap();
+        assert_eq!(
+            decoded,
+            PointValue::Structure(StructureValue {
+                fields: vec![
+                    StructureField {
+                        name: "Curve".into(),
+                        value: StructureFieldValue::DoubleArray(vec![1.5, 2.0]),
+                    },
+                    StructureField {
+                        name: "Codes".into(),
+                        value: StructureFieldValue::Int32Array(vec![3, -4]),
+                    },
+                ],
+            })
+        );
+
+        let Variant::ExtensionObject(object) = &variant else {
+            panic!("应为 ExtensionObject");
+        };
+        let dynamic = object.inner_as::<DynamicStructure>().unwrap();
+        let next_curve = parse_field_input(&schema.fields[0], "[2.5, 3, -0.5]").unwrap();
+        let updated = compiled
+            .replace_field(dynamic, "Curve", next_curve)
+            .unwrap();
+        let PointValue::Structure(updated) = compiled.decode_point_value(&updated).unwrap() else {
+            panic!("应为结构值");
+        };
+        assert_eq!(
+            updated.field("Curve"),
+            Some(&StructureFieldValue::DoubleArray(vec![2.5, 3.0, -0.5]))
+        );
+        assert!(parse_field_input(&schema.fields[0], "[NaN]").is_err());
+        assert!(parse_int32_array_text("[]").is_ok());
     }
 
     #[test]

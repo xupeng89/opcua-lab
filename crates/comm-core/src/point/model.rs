@@ -22,7 +22,7 @@ pub enum PointValue {
     Structure(StructureValue),
 }
 
-/// 结构体字段值：内置标量、枚举（以 Int32 存储）或嵌套结构。
+/// 结构体字段值：内置标量/数组、枚举（以 Int32 存储）或嵌套结构。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
 pub enum StructureFieldValue {
@@ -31,6 +31,10 @@ pub enum StructureFieldValue {
     Int64(i64),
     Double(f64),
     String(String),
+    /// Double 数组字段（ValueRank = 1）。
+    DoubleArray(Vec<f64>),
+    /// Int32 数组字段（ValueRank = 1）。
+    Int32Array(Vec<i32>),
     Structure(Box<StructureValue>),
 }
 

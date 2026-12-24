@@ -198,6 +198,8 @@ fn struct_field_value(field: &StructFieldMeta) -> String {
         StructFieldKind::Int64 => "int64",
         StructFieldKind::Double => "double",
         StructFieldKind::String => "string",
+        StructFieldKind::DoubleArray => "double_array",
+        StructFieldKind::Int32Array => "int32_array",
         StructFieldKind::Enum => "enum",
         StructFieldKind::Structure => "structure",
     };

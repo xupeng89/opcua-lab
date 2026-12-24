@@ -590,6 +590,22 @@ pub fn structure_fields_debug(fields: &[StructureField]) -> String {
                 StructureFieldValue::Int64(v) => v.to_string(),
                 StructureFieldValue::Double(v) => v.to_string(),
                 StructureFieldValue::String(v) => v.clone(),
+                StructureFieldValue::DoubleArray(values) => format!(
+                    "[{}]",
+                    values
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                StructureFieldValue::Int32Array(values) => format!(
+                    "[{}]",
+                    values
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
                 StructureFieldValue::Structure(v) => {
                     format!("{{{}}}", structure_fields_debug(&v.fields))
                 }

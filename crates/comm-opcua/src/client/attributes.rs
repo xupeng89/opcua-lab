@@ -19,6 +19,8 @@ pub enum StructFieldKind {
     Int64,
     Double,
     String,
+    DoubleArray,
+    Int32Array,
     Enum,
     Structure,
 }
@@ -385,8 +387,9 @@ fn enum_strings_from_variant(variant: &Variant) -> Option<Vec<EnumValue>> {
 
 /// 读取自定义 Structure DataType 的字段定义与默认二进制编码节点。
 ///
-/// 支持嵌套自定义结构字段；非结构类型（`DataTypeDefinition` 不是 `StructureDefinition`，
-/// 或含数组字段、未知字段类型、循环引用）返回 `Ok(None)`；ns0 内置类型直接跳过。
+/// 支持 Double/Int32 一维数组字段与嵌套自定义结构字段；非结构类型
+/// （`DataTypeDefinition` 不是 `StructureDefinition`，或含未知字段类型、非一维数组、
+/// 循环引用）返回 `Ok(None)`；ns0 内置类型直接跳过。
 pub async fn read_struct_schema(
     client: &ClientHandle,
     data_type: &NodeRef,
@@ -431,10 +434,18 @@ async fn read_struct_schema_inner(
     };
     let mut fields = Vec::with_capacity(definition_fields.len());
     for field in definition_fields {
-        if field.value_rank != -1 {
+        if !matches!(field.value_rank, -1 | 1) {
             return Ok(None);
         }
-        let (kind, enum_values, structure) = if field.data_type == DataTypeId::Boolean {
+        let (kind, enum_values, structure) = if field.value_rank == 1 {
+            if field.data_type == DataTypeId::Double {
+                (StructFieldKind::DoubleArray, Vec::new(), None)
+            } else if field.data_type == DataTypeId::Int32 {
+                (StructFieldKind::Int32Array, Vec::new(), None)
+            } else {
+                return Ok(None);
+            }
+        } else if field.data_type == DataTypeId::Boolean {
             (StructFieldKind::Boolean, Vec::new(), None)
         } else if field.data_type == DataTypeId::Int32 {
             (StructFieldKind::Int32, Vec::new(), None)

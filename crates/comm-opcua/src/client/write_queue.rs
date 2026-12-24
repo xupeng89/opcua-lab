@@ -963,6 +963,8 @@ fn encode_struct_schema(schema: &StructSchema) -> Result<Value> {
                 StructFieldKind::Int64 => "int64",
                 StructFieldKind::Double => "double",
                 StructFieldKind::String => "string",
+                StructFieldKind::DoubleArray => "double_array",
+                StructFieldKind::Int32Array => "int32_array",
                 StructFieldKind::Enum => "enum",
                 StructFieldKind::Structure => "structure",
             };
@@ -1021,6 +1023,8 @@ fn decode_struct_schema(value: &Value) -> Result<StructSchema> {
             "int64" => StructFieldKind::Int64,
             "double" => StructFieldKind::Double,
             "string" => StructFieldKind::String,
+            "double_array" => StructFieldKind::DoubleArray,
+            "int32_array" => StructFieldKind::Int32Array,
             "enum" => StructFieldKind::Enum,
             "structure" => StructFieldKind::Structure,
             other => bail!("未知结构字段类型: {other}"),
@@ -1429,6 +1433,82 @@ mod tests {
             .expect("Inner 应可解码为 DynamicStructure");
         assert_eq!(inner.get_field_by_name("X"), Some(&Variant::Double(1.25)));
         assert_eq!(dynamic.get_field_by_name("Count"), Some(&Variant::Int32(4)));
+    }
+
+    #[test]
+    fn queued_write_json_round_trips_structure_array_fields() {
+        let schema = StructSchema {
+            fields: vec![
+                StructFieldMeta {
+                    name: "Curve".into(),
+                    kind: StructFieldKind::DoubleArray,
+                    enum_values: Vec::new(),
+                    type_id: Some(NodeRef::from(opcua::types::NodeId::from(
+                        opcua::types::DataTypeId::Double,
+                    ))),
+                    structure: None,
+                },
+                StructFieldMeta {
+                    name: "Codes".into(),
+                    kind: StructFieldKind::Int32Array,
+                    enum_values: Vec::new(),
+                    type_id: Some(NodeRef::from(opcua::types::NodeId::from(
+                        opcua::types::DataTypeId::Int32,
+                    ))),
+                    structure: None,
+                },
+            ],
+            type_id: Some(NodeRef::string(2, "TrendConfig")),
+            encoding_id: Some(NodeRef::string(2, "TrendConfig__Encoding_DefaultBinary")),
+        };
+        let compiled = CompiledStruct::from_schema(&schema).unwrap();
+        let variant = compiled
+            .parse_json_variant(r#"{"Curve":[1.5,2.0],"Codes":[3,-4]}"#)
+            .unwrap();
+        let item = QueuedWrite::new(
+            "trend = {...}",
+            PreparedWrite::new_with_structure(NodeRef::string(2, "trend"), variant, schema),
+            sample_target(),
+            sample_server(),
+            "连接中断",
+            UNIX_EPOCH + Duration::from_millis(1_700_000_000_000),
+        )
+        .with_replay_policy(ReplayPolicy::Idempotent);
+        let json = item.to_json().unwrap();
+        let parsed: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            parsed["value"]["schema"]["fields"][0]["kind"],
+            Value::String("double_array".into())
+        );
+        assert_eq!(
+            parsed["value"]["schema"]["fields"][1]["kind"],
+            Value::String("int32_array".into())
+        );
+
+        let restored = QueuedWrite::from_json(&json).unwrap();
+        let restored_schema = restored.write.structure_schema().unwrap();
+        assert_eq!(restored_schema.fields[0].kind, StructFieldKind::DoubleArray);
+        assert_eq!(restored_schema.fields[1].kind, StructFieldKind::Int32Array);
+        let restored_variant = restored.write.variant().expect("restored variant");
+        let Variant::ExtensionObject(object) = restored_variant else {
+            panic!("恢复后的结构写入应为 ExtensionObject");
+        };
+        let dynamic = object
+            .inner_as::<DynamicStructure>()
+            .expect("恢复后的结构写入应可解码");
+        let Some(Variant::Array(curve)) = dynamic.get_field_by_name("Curve") else {
+            panic!("Curve 应为数组");
+        };
+        assert_eq!(curve.value_type, VariantScalarTypeId::Double);
+        assert_eq!(
+            curve.values,
+            vec![Variant::Double(1.5), Variant::Double(2.0)]
+        );
+        let Some(Variant::Array(codes)) = dynamic.get_field_by_name("Codes") else {
+            panic!("Codes 应为数组");
+        };
+        assert_eq!(codes.value_type, VariantScalarTypeId::Int32);
+        assert_eq!(codes.values, vec![Variant::Int32(3), Variant::Int32(-4)]);
     }
 
     #[test]

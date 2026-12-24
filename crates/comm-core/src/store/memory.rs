@@ -324,6 +324,11 @@ fn validate_structure_value(
                     "{id}: 结构字段 {path} 的 Double 不允许 NaN 或 Infinity"
                 )));
             }
+            StructureFieldValue::DoubleArray(values) if values.iter().any(|v| !v.is_finite()) => {
+                return Err(PointError::InvalidValue(format!(
+                    "{id}: 结构字段 {path} 的 DoubleArray 不允许 NaN 或 Infinity"
+                )));
+            }
             StructureFieldValue::Structure(nested) => {
                 validate_structure_value(id, nested, Some(&path))?;
             }

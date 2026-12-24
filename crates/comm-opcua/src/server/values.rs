@@ -178,6 +178,40 @@ fn structure_value_from_toml_inner(
                     .with_context(|| format!("结构字段 {} 必须是字符串", field.name))?
                     .to_owned(),
             ),
+            PointDataType::DoubleArray => {
+                let items = raw
+                    .as_array()
+                    .with_context(|| format!("结构字段 {} 必须是数字数组", field.name))?;
+                let mut values = Vec::with_capacity(items.len());
+                for item in items {
+                    let number = item
+                        .as_float()
+                        .or_else(|| item.as_integer().map(|value| value as f64))
+                        .with_context(|| format!("结构字段 {} 的元素必须是数字", field.name))?;
+                    anyhow::ensure!(
+                        number.is_finite(),
+                        "结构字段 {} 的元素不能是 NaN/Infinity",
+                        field.name
+                    );
+                    values.push(number);
+                }
+                StructureFieldValue::DoubleArray(values)
+            }
+            PointDataType::Int32Array => {
+                let items = raw
+                    .as_array()
+                    .with_context(|| format!("结构字段 {} 必须是整数数组", field.name))?;
+                let mut values = Vec::with_capacity(items.len());
+                for item in items {
+                    let number = item
+                        .as_integer()
+                        .with_context(|| format!("结构字段 {} 的元素必须是整数", field.name))?;
+                    values.push(i32::try_from(number).with_context(|| {
+                        format!("结构字段 {} 的元素超出 Int32 范围", field.name)
+                    })?);
+                }
+                StructureFieldValue::Int32Array(values)
+            }
             PointDataType::Enum => {
                 let enum_name = field
                     .enum_type
@@ -235,6 +269,8 @@ fn zero_structure_field_value(
         PointDataType::Int64 => StructureFieldValue::Int64(0),
         PointDataType::Double => StructureFieldValue::Double(0.0),
         PointDataType::String => StructureFieldValue::String(String::new()),
+        PointDataType::DoubleArray => StructureFieldValue::DoubleArray(Vec::new()),
+        PointDataType::Int32Array => StructureFieldValue::Int32Array(Vec::new()),
         PointDataType::Structure => {
             let nested = field
                 .struct_type
@@ -269,6 +305,14 @@ fn field_value_matches(field: &StructTypeFieldConfig, value: &StructureFieldValu
             | (PointDataType::Int64, StructureFieldValue::Int64(_))
             | (PointDataType::Double, StructureFieldValue::Double(_))
             | (PointDataType::String, StructureFieldValue::String(_))
+            | (
+                PointDataType::DoubleArray,
+                StructureFieldValue::DoubleArray(_)
+            )
+            | (
+                PointDataType::Int32Array,
+                StructureFieldValue::Int32Array(_)
+            )
             | (PointDataType::Structure, StructureFieldValue::Structure(_))
     )
 }

@@ -583,7 +583,11 @@ fn populate_structures(
                     | PointDataType::Int32
                     | PointDataType::Int64
                     | PointDataType::Double
-                    | PointDataType::String => crate::mapping::data_type_node_id(field.data_type),
+                    | PointDataType::String
+                    | PointDataType::DoubleArray
+                    | PointDataType::Int32Array => {
+                        crate::mapping::data_type_node_id(field.data_type)
+                    }
                     other => bail!(
                         "结构 {} 字段 {} 不支持数据类型 {other:?}",
                         struct_type.id,
@@ -595,7 +599,7 @@ fn populate_structures(
                     name: field.name.as_str().into(),
                     description: LocalizedText::new("zh-CN", description),
                     data_type: field_type,
-                    value_rank: -1,
+                    value_rank: field.data_type.value_rank().unwrap_or(-1),
                     array_dimensions: None,
                     max_string_length: 0,
                     is_optional: false,
@@ -801,6 +805,9 @@ fn populate_address_space(
             object.display_name.as_str(),
         )
         .organized_by(ObjectId::ObjectsFolder);
+        if let Some(description) = object.description.as_deref() {
+            builder = builder.description(description);
+        }
         if event_source_ids.contains(object.id.as_str()) {
             let mut notifier = EventNotifier::SUBSCRIBE_TO_EVENTS;
             if shared.event_history_store().is_some() {
@@ -809,6 +816,16 @@ fn populate_address_space(
             builder = builder.event_notifier(notifier);
         }
         builder.insert(&mut *space);
+        if let Some(description) = object.description.as_deref() {
+            add_string_property(
+                &mut space,
+                &node_id,
+                ns,
+                &object.id,
+                crate::PROPERTY_DESCRIPTION,
+                description.to_owned(),
+            );
+        }
         object_nodes.insert(object.id.clone(), node_id);
     }
     *shared
@@ -1108,6 +1125,16 @@ fn build_struct_schema(
             PointDataType::String => (
                 StructFieldKind::String,
                 NodeId::from(DataTypeId::String),
+                None,
+            ),
+            PointDataType::DoubleArray => (
+                StructFieldKind::DoubleArray,
+                NodeId::from(DataTypeId::Double),
+                None,
+            ),
+            PointDataType::Int32Array => (
+                StructFieldKind::Int32Array,
+                NodeId::from(DataTypeId::Int32),
                 None,
             ),
             PointDataType::Enum => {

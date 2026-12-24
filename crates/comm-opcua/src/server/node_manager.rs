@@ -1196,6 +1196,11 @@ fn validate_structure_sample(structure: &comm_core::StructureValue) -> Result<()
             comm_core::StructureFieldValue::Double(number) if !number.is_finite() => {
                 return Err(StatusCode::BadInvalidArgument);
             }
+            comm_core::StructureFieldValue::DoubleArray(values)
+                if values.iter().any(|number| !number.is_finite()) =>
+            {
+                return Err(StatusCode::BadInvalidArgument);
+            }
             comm_core::StructureFieldValue::String(text) if text.contains('\0') => {
                 return Err(StatusCode::BadInvalidArgument);
             }

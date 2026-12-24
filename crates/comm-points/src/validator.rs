@@ -537,7 +537,9 @@ fn validate_struct_types<'a>(config: &'a PointsConfig, ids: &mut HashSet<&'a str
                     | PointDataType::Int32
                     | PointDataType::Int64
                     | PointDataType::Double
-                    | PointDataType::String,
+                    | PointDataType::String
+                    | PointDataType::DoubleArray
+                    | PointDataType::Int32Array,
                     None,
                     None,
                 ) => {}
@@ -617,7 +619,7 @@ fn validate_struct_types<'a>(config: &'a PointsConfig, ids: &mut HashSet<&'a str
                 }
                 _ => {
                     bail!(
-                        "{}: StructType 字段 {} 仅支持内置标量或 enum，以及 structure（boolean/int32/int64/double/string/enum/structure）",
+                        "{}: StructType 字段 {} 仅支持内置标量/数组或 enum，以及 structure（boolean/int32/int64/double/string/double_array/int32_array/enum/structure）",
                         struct_type.id,
                         field.name
                     );
@@ -735,6 +737,34 @@ fn validate_structure_table(
                 };
                 if text.contains('\0') {
                     return Err(format!("结构字段 {} 不能包含 NUL 字符", field.name));
+                }
+            }
+            PointDataType::DoubleArray => {
+                let Some(items) = raw.as_array() else {
+                    return Err(format!("结构字段 {} 必须是数字数组", field.name));
+                };
+                for item in items {
+                    let Some(number) = item
+                        .as_float()
+                        .or_else(|| item.as_integer().map(|number| number as f64))
+                    else {
+                        return Err(format!("结构字段 {} 的元素必须是数字", field.name));
+                    };
+                    if !number.is_finite() {
+                        return Err(format!("结构字段 {} 的元素必须是有限数", field.name));
+                    }
+                }
+            }
+            PointDataType::Int32Array => {
+                let Some(items) = raw.as_array() else {
+                    return Err(format!("结构字段 {} 必须是整数数组", field.name));
+                };
+                for item in items {
+                    let Some(number) = item.as_integer() else {
+                        return Err(format!("结构字段 {} 的元素必须是整数", field.name));
+                    };
+                    i32::try_from(number)
+                        .map_err(|_| format!("结构字段 {} 的元素超出 Int32 范围", field.name))?;
                 }
             }
             PointDataType::Enum => {
@@ -4661,13 +4691,11 @@ members = [{ browse_name = "Text", display_name = "文本", data_type = "string"
 
         let unsupported_field = STRUCTURE_POINTS.replace(
             "{ name = \"Name\", data_type = \"string\" }",
-            "{ name = \"Name\", data_type = \"double_array\" }",
+            "{ name = \"Name\", data_type = \"struct\" }",
         );
-        let error = validate_points(&parse(&unsupported_field)).expect_err("结构数组字段应报错");
-        assert!(
-            error.to_string().contains("仅支持内置标量或 enum"),
-            "{error}"
-        );
+        let error =
+            validate_points(&parse(&unsupported_field)).expect_err("结构 struct 字段应报错");
+        assert!(error.to_string().contains("仅支持内置标量/数组"), "{error}");
 
         let collision = STRUCTURE_POINTS.replace("id = \"PidParam\"", "id = \"Pid\"");
         let error = validate_points(&parse(&collision)).expect_err("结构类型 ID 冲突应报错");
@@ -4678,6 +4706,39 @@ members = [{ browse_name = "Text", display_name = "文本", data_type = "string"
         let error = validate_points(&parse(&stray_struct_type))
             .expect_err("非 structure 点位不应带 struct_type");
         assert!(error.to_string().contains("struct_type"), "{error}");
+    }
+
+    #[test]
+    fn struct_array_fields_validate_values() {
+        let array_config = STRUCTURE_POINTS
+            .replace(
+                "{ name = \"Name\", data_type = \"string\" },",
+                "{ name = \"Name\", data_type = \"string\" },\n  { name = \"Curve\", data_type = \"double_array\" },\n  { name = \"Codes\", data_type = \"int32_array\" },",
+            )
+            .replace(
+                "initial_value = { Kp = 1.0, Enabled = true, Name = \"pid-1\" }",
+                "initial_value = { Kp = 1.0, Enabled = true, Name = \"pid-1\", Curve = [1.0, 2], Codes = [1, -2] }",
+            );
+        validate_points(&parse(&array_config)).expect("合法结构数组字段应通过校验");
+
+        let cases = [
+            ("Curve = \"bad\"", "Curve = [1.0, 2]", "必须是数字数组"),
+            ("Curve = [1.0, \"x\"]", "Curve = [1.0, 2]", "元素必须是数字"),
+            ("Codes = [1.5]", "Codes = [1, -2]", "元素必须是整数"),
+            (
+                "Codes = [1, 2147483648]",
+                "Codes = [1, -2]",
+                "超出 Int32 范围",
+            ),
+        ];
+        for (bad, good, expected) in cases {
+            let error = validate_points(&parse(&array_config.replace(good, bad)))
+                .expect_err("非法结构数组字段初始值应报错");
+            assert!(
+                error.to_string().contains(expected),
+                "期望包含 {expected}，实际为 {error}"
+            );
+        }
     }
 
     #[test]

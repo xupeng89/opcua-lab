@@ -193,6 +193,14 @@ fn structure_value_round_trips_and_skips_numeric_limits() {
                 value: comm_core::StructureFieldValue::String("pid".into()),
             },
             comm_core::StructureField {
+                name: "Curve".into(),
+                value: comm_core::StructureFieldValue::DoubleArray(vec![1.0, 2.5]),
+            },
+            comm_core::StructureField {
+                name: "Codes".into(),
+                value: comm_core::StructureFieldValue::Int32Array(vec![3, -4]),
+            },
+            comm_core::StructureField {
                 name: "Inner".into(),
                 value: comm_core::StructureFieldValue::Structure(Box::new(
                     comm_core::StructureValue {
@@ -296,6 +304,16 @@ fn reject_embedded_nul_strings() {
         });
         assert!(matches!(
             store.register("Struct", structure),
+            Err(PointError::InvalidValue(_))
+        ));
+        let array_structure = PointValue::Structure(StructureValue {
+            fields: vec![StructureField {
+                name: "Values".into(),
+                value: StructureFieldValue::DoubleArray(vec![1.0, number]),
+            }],
+        });
+        assert!(matches!(
+            store.register("ArrayStruct", array_structure),
             Err(PointError::InvalidValue(_))
         ));
     }

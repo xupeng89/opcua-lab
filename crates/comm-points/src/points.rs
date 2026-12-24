@@ -144,7 +144,7 @@ pub struct StructTypeFieldConfig {
     pub name: String,
     #[serde(default)]
     pub description: Option<String>,
-    /// 支持内置标量（boolean/int32/int64/double/string）、`enum` 及 `structure`。
+    /// 支持内置标量/数组（boolean/int32/int64/double/string/double_array/int32_array）、`enum` 及 `structure`。
     pub data_type: PointDataType,
     /// `data_type = "enum"` 时必填，指向配置内 `[[enums]]` 的 id。
     #[serde(default)]

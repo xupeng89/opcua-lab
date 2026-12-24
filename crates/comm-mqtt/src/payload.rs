@@ -73,6 +73,12 @@ fn structure_value_to_json(structure: &comm_core::StructureValue) -> Value {
             comm_core::StructureFieldValue::Int64(v) => Value::from(*v),
             comm_core::StructureFieldValue::Double(v) => Value::from(*v),
             comm_core::StructureFieldValue::String(v) => Value::String(v.clone()),
+            comm_core::StructureFieldValue::DoubleArray(values) => {
+                Value::Array(values.iter().map(|value| Value::from(*value)).collect())
+            }
+            comm_core::StructureFieldValue::Int32Array(values) => {
+                Value::Array(values.iter().map(|value| Value::from(*value)).collect())
+            }
             comm_core::StructureFieldValue::Structure(v) => structure_value_to_json(v),
         };
         object.insert(field.name.clone(), value);
@@ -168,6 +174,12 @@ fn convert_structure(raw: &Value, current: &StructureValue) -> Result<StructureV
             StructureFieldValue::Int64(_) => StructureFieldValue::Int64(as_i64(raw_field)?),
             StructureFieldValue::Double(_) => StructureFieldValue::Double(as_f64(raw_field)?),
             StructureFieldValue::String(_) => StructureFieldValue::String(as_string(raw_field)?),
+            StructureFieldValue::DoubleArray(_) => {
+                StructureFieldValue::DoubleArray(as_array(raw_field, as_f64)?)
+            }
+            StructureFieldValue::Int32Array(_) => {
+                StructureFieldValue::Int32Array(as_array(raw_field, as_i32)?)
+            }
             StructureFieldValue::Structure(template) => {
                 StructureFieldValue::Structure(Box::new(convert_structure(raw_field, template)?))
             }
@@ -455,6 +467,58 @@ mod tests {
             assert!(
                 decode_value(invalid, &current).is_err(),
                 "非法嵌套结构下行应被拒绝: {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn structure_array_fields_encode_and_decode() {
+        let current = PointValue::Structure(comm_core::StructureValue {
+            fields: vec![
+                comm_core::StructureField {
+                    name: "Curve".into(),
+                    value: comm_core::StructureFieldValue::DoubleArray(vec![1.0, 2.5]),
+                },
+                comm_core::StructureField {
+                    name: "Codes".into(),
+                    value: comm_core::StructureFieldValue::Int32Array(vec![3, -4]),
+                },
+            ],
+        });
+        let encoded = encode(&state(current.clone()));
+        let parsed: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(
+            parsed["value"],
+            serde_json::json!({"Curve":[1.0,2.5],"Codes":[3,-4]})
+        );
+
+        let payload = r#"{"value":{"Curve":[4.5,5],"Codes":[6,-7]}}"#;
+        assert_eq!(
+            decode_value(payload, &current).unwrap(),
+            PointValue::Structure(comm_core::StructureValue {
+                fields: vec![
+                    comm_core::StructureField {
+                        name: "Curve".into(),
+                        value: comm_core::StructureFieldValue::DoubleArray(vec![4.5, 5.0]),
+                    },
+                    comm_core::StructureField {
+                        name: "Codes".into(),
+                        value: comm_core::StructureFieldValue::Int32Array(vec![6, -7]),
+                    },
+                ],
+            })
+        );
+
+        for invalid in [
+            r#"{"value":{"Curve":1.0,"Codes":[6]}}"#,
+            r#"{"value":{"Curve":[1.0],"Codes":7}}"#,
+            r#"{"value":{"Curve":[1.0,"bad"],"Codes":[6]}}"#,
+            r#"{"value":{"Curve":[1.0],"Codes":[1.5]}}"#,
+            r#"{"value":{"Curve":[1.0],"Codes":[2147483648]}}"#,
+        ] {
+            assert!(
+                decode_value(invalid, &current).is_err(),
+                "非法结构数组下行应被拒绝: {invalid}"
             );
         }
     }
