@@ -24,6 +24,7 @@ pub mod reliability;
 pub mod runtime;
 pub mod security;
 pub mod server;
+mod structure;
 
 pub use client::POINT_UPDATE_CHANNEL_CAPACITY;
 pub use error::{Error, OpcuaError, Result};

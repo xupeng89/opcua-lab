@@ -29,7 +29,7 @@ use crate::client::diagnostics::{
 };
 use crate::client::handle::ClientHandle;
 use crate::client::node_ref::NodeRef;
-use crate::mapping::{datetime_to_system_time, status_to_quality, variant_to_string};
+use crate::mapping::{datetime_to_system_time, status_to_quality, variant_to_string_with_schema};
 
 /// 一条点位更新：由订阅回调产出，经通道交给上层。
 #[derive(Debug, Clone)]
@@ -233,6 +233,7 @@ struct NotificationSink {
     handles: Arc<RwLock<HashMap<u32, String>>>,
     runtime: Arc<Mutex<SubscriptionRuntime>>,
     counters: Arc<SubscriptionCounters>,
+    schemas: Arc<HashMap<String, StructSchema>>,
 }
 
 impl OnSubscriptionNotification for NotificationSink {
@@ -267,9 +268,13 @@ impl OnSubscriptionNotification for NotificationSink {
                 }
             }
         }
+        let schema = self.schemas.get(&point_id);
         let update = PointUpdate {
             point_id,
-            value: notification.value.as_ref().map(variant_to_string),
+            value: notification
+                .value
+                .as_ref()
+                .map(|variant| variant_to_string_with_schema(variant, schema)),
             quality,
             source_time: notification
                 .source_timestamp
@@ -528,8 +533,11 @@ impl SubscriptionSession {
         points: &[(String, NodeRef)],
         tx: mpsc::Sender<PointUpdate>,
         options: SubscriptionOptions,
-        _schemas: Arc<HashMap<String, StructSchema>>,
+        schemas: Arc<HashMap<String, StructSchema>>,
     ) -> Result<Self> {
+        for schema in schemas.values() {
+            crate::structure::install_schema_loader(client, schema)?;
+        }
         let session = Arc::clone(client.session());
         let handles: Arc<RwLock<HashMap<u32, String>>> = Arc::new(RwLock::new(HashMap::new()));
         let counters = Arc::new(SubscriptionCounters::default());
@@ -554,6 +562,7 @@ impl SubscriptionSession {
             handles: Arc::clone(&handles),
             runtime: Arc::clone(&runtime),
             counters: Arc::clone(&counters),
+            schemas: Arc::clone(&schemas),
         };
         let subscription_id = session
             .create_subscription(

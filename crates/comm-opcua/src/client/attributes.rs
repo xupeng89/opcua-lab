@@ -28,6 +28,8 @@ pub struct StructFieldMeta {
     pub name: String,
     pub kind: StructFieldKind,
     pub enum_values: Vec<EnumValue>,
+    /// 字段 DataType 的 NodeId（枚举字段指向自定义枚举类型节点）。
+    pub type_id: Option<NodeRef>,
 }
 
 impl StructFieldMeta {
@@ -44,6 +46,8 @@ impl StructFieldMeta {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StructSchema {
     pub fields: Vec<StructFieldMeta>,
+    /// 结构 DataType 节点本身。
+    pub type_id: Option<NodeRef>,
     pub encoding_id: Option<NodeRef>,
 }
 
@@ -231,6 +235,11 @@ pub async fn read_point_metadata_with_data_type(
     if let Some(data_type) = data_type {
         metadata.enum_values = read_enum_values(client, data_type).await.ok().flatten();
         metadata.struct_schema = read_struct_schema(client, data_type).await.ok().flatten();
+        if let Some(schema) = metadata.struct_schema.as_ref()
+            && let Err(error) = crate::structure::install_schema_loader(client, schema)
+        {
+            tracing::warn!(%error, "安装结构类型动态加载器失败");
+        }
     }
     let description = BrowseDescription {
         node_id: node_id.to_ua_node_id(),
@@ -429,6 +438,7 @@ pub async fn read_struct_schema(
             name: name.to_owned(),
             kind,
             enum_values,
+            type_id: Some(NodeRef::from(field.data_type.clone())),
         });
     }
     if fields.is_empty() {
@@ -456,6 +466,7 @@ pub async fn read_struct_schema(
         .map(|reference| NodeRef::from(reference.node_id.node_id.clone()));
     Ok(Some(StructSchema {
         fields,
+        type_id: Some(data_type.clone()),
         encoding_id,
     }))
 }

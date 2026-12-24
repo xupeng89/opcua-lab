@@ -16,6 +16,7 @@ use opcua::{
     types::{EndpointDescription, NodeId, StatusCode, UserTokenPolicy, UserTokenType, Variant},
 };
 use std::{
+    collections::HashSet,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -34,6 +35,8 @@ pub struct ClientHandle {
     endpoint: String,
     application_uri: String,
     closed: AtomicBool,
+    /// 已安装动态类型加载器的结构编码节点（避免重复注册）。
+    known_struct_encodings: Mutex<HashSet<NodeId>>,
     /// 保持临时 PKI 目录在整个会话期间存在（清理在 Drop 中）。
     _pki: crate::security::PkiLayout,
     _drop_guard: opcua::client::SessionDropGuard,
@@ -285,6 +288,7 @@ impl ClientHandle {
             endpoint: opcua.endpoint.clone(),
             application_uri: opcua.application_uri.clone(),
             closed: AtomicBool::new(false),
+            known_struct_encodings: Mutex::new(HashSet::new()),
             _pki: pki,
             _drop_guard: drop_guard,
         })
@@ -292,6 +296,15 @@ impl ClientHandle {
 
     pub(crate) fn session(&self) -> &Arc<Session> {
         &self.session
+    }
+
+    /// 记录某结构编码节点已安装动态加载器；已记录过返回 `true`。
+    pub(crate) fn struct_type_registered(&self, encoding_id: &NodeId) -> bool {
+        let mut registered = self
+            .known_struct_encodings
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        !registered.insert(encoding_id.clone())
     }
 
     pub fn connection(&self) -> &ConnectionManager {

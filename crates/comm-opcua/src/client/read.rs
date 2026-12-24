@@ -7,7 +7,7 @@ use opcua::types::{DataValue, ReadValueId, TimestampsToReturn};
 use crate::client::attributes::StructSchema;
 use crate::client::handle::ClientHandle;
 use crate::client::node_ref::NodeRef;
-use crate::mapping::{status_to_quality, variant_to_string};
+use crate::mapping::{status_to_quality, variant_to_string_with_schema};
 
 /// 批量读取的单项结果。
 #[derive(Debug, Clone)]
@@ -38,6 +38,9 @@ where
         .iter()
         .map(|node_id| node_id.into())
         .collect::<Vec<NodeRef>>();
+    for schema in schemas.iter().flatten() {
+        crate::structure::install_schema_loader(client, schema)?;
+    }
     if node_refs.is_empty() {
         return Ok(Vec::new());
     }
@@ -60,11 +63,11 @@ where
         .zip(data_values)
         .enumerate()
         .map(|(index, (node_id, data_value))| {
-            let value = data_value.value.as_ref().map(|variant| {
-                // 结构 schema 解码将在结构注册表迁移完成后启用。
-                let _ = schemas.get(index).and_then(Option::as_ref);
-                variant_to_string(variant)
-            });
+            let schema = schemas.get(index).and_then(Option::as_ref);
+            let value = data_value
+                .value
+                .as_ref()
+                .map(|variant| variant_to_string_with_schema(variant, schema));
             let status = data_value.status.unwrap_or(opcua::types::StatusCode::Good);
             BatchReadItem {
                 node_id,
@@ -87,23 +90,29 @@ pub async fn read_typed_value(
 pub async fn read_typed_value_with_schema(
     client: &ClientHandle,
     node_id: impl Into<NodeRef>,
-    _schema: Option<&StructSchema>,
+    schema: Option<&StructSchema>,
 ) -> Result<String> {
+    if let Some(schema) = schema {
+        crate::structure::install_schema_loader(client, schema)?;
+    }
     let node_id = node_id.into();
     let data_value = client
         .read_value(node_id.as_ua_node_id())
         .await
         .map_err(anyhow::Error::new)
         .with_context(|| format!("读取节点 {node_id} 失败"))?;
-    read_data_value_to_string(&data_value)
+    read_data_value_to_string_with_schema(&data_value, schema)
 }
 
-pub(crate) fn read_data_value_to_string(data_value: &DataValue) -> Result<String> {
+fn read_data_value_to_string_with_schema(
+    data_value: &DataValue,
+    schema: Option<&StructSchema>,
+) -> Result<String> {
     if let Some(status) = data_value.status
         && status.is_bad()
     {
         anyhow::bail!("节点返回 {status}");
     }
     let variant = data_value.value.as_ref().context("节点 Value 为空")?;
-    Ok(variant_to_string(variant))
+    Ok(variant_to_string_with_schema(variant, schema))
 }

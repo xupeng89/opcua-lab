@@ -39,14 +39,15 @@ use opcua::{
 };
 
 use crate::mapping::{
-    datetime_to_system_time, point_data_value, point_value_to_variant, quality_to_status,
-    status_to_quality, system_time_to_datetime, validate_variant_for_data_type,
-    variant_to_point_value,
+    datetime_to_system_time, point_data_value_with_codec, point_value_to_variant,
+    quality_to_status, status_to_quality, system_time_to_datetime, validate_variant_for_data_type,
+    variant_to_point_value, variant_to_point_value_with_codec,
 };
 use crate::server::event_history::{EventHistoryStore, compile_event_filter};
 use crate::server::history::{
     AggregateKind, AggregateValue, HistorySample, HistoryStore, HistoryUpdateMode, ProcessedSample,
 };
+use crate::structure::CompiledStruct;
 
 /// 诊断节点类别。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +80,8 @@ pub struct PointBinding {
     pub data_type: PointDataType,
     pub value_rank: i32,
     pub access: PointAccess,
+    /// 结构点位的动态结构编解码器；非结构点位为 `None`。
+    pub(crate) structure: Option<Arc<CompiledStruct>>,
 }
 
 /// Server 实例内部共享状态（地址空间映射、计数器）。
@@ -151,6 +154,15 @@ impl ServerShared {
             .event_history
             .write()
             .unwrap_or_else(|e| e.into_inner()) = event_history;
+    }
+
+    /// 按节点查询结构类型编解码器（结构点位或结构方法目标节点）。
+    pub(crate) fn structure_codec_for_node(&self, node_id: &NodeId) -> Option<Arc<CompiledStruct>> {
+        self.bindings
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(node_id)
+            .and_then(|binding| binding.structure.clone())
     }
 
     pub fn register_point(&self, node_id: NodeId, binding: PointBinding) {
@@ -327,10 +339,11 @@ impl InMemoryNodeManagerImpl for LabNodeManagerImpl {
                     continue;
                 }
                 match self.shared.point_store.get(&binding.point_id) {
-                    Ok(state) => results.push(point_data_value(
+                    Ok(state) => results.push(point_data_value_with_codec(
                         Some(&state.value),
                         state.quality,
                         Some(state.timestamp),
+                        binding.structure.as_deref(),
                     )),
                     Err(error) => {
                         results.push(bad_data_value(point_error_status(&error), now));
@@ -453,7 +466,9 @@ impl InMemoryNodeManagerImpl for LabNodeManagerImpl {
                     rejected += 1;
                     continue;
                 }
-                let Some(point_value) = variant_to_point_value(&variant) else {
+                let Some(point_value) =
+                    variant_to_point_value_with_codec(&variant, binding.structure.as_deref())
+                else {
                     write.set_status(StatusCode::BadTypeMismatch);
                     rejected += 1;
                     continue;
@@ -465,10 +480,11 @@ impl InMemoryNodeManagerImpl for LabNodeManagerImpl {
                 {
                     Ok(state) => {
                         write.set_status(StatusCode::Good);
-                        let data_value = point_data_value(
+                        let data_value = point_data_value_with_codec(
                             Some(&state.value),
                             state.quality,
                             Some(state.timestamp),
+                            binding.structure.as_deref(),
                         );
                         notifications.push((data_value, node_id, AttributeId::Value));
                     }
@@ -1045,8 +1061,13 @@ impl InMemoryNodeManagerImpl for LabNodeManagerImpl {
                     method.set_outputs(outputs);
                     method.set_status(StatusCode::Good);
                     accepted += 1;
-                    let data_value =
-                        point_data_value(Some(&state.value), state.quality, Some(state.timestamp));
+                    let codec = self.shared.structure_codec_for_node(&binding.target_node);
+                    let data_value = point_data_value_with_codec(
+                        Some(&state.value),
+                        state.quality,
+                        Some(state.timestamp),
+                        codec.as_deref(),
+                    );
                     notifications.push((
                         data_value,
                         binding.target_node.clone(),

@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use opcua::types::{DataValue, StatusCode, Variant, WriteValue};
 
 use crate::client::attributes::{
-    read_data_type, read_enum_values, read_user_access_level, read_value_rank,
+    read_data_type, read_enum_values, read_struct_schema, read_user_access_level, read_value_rank,
 };
 use crate::client::handle::ClientHandle;
 use crate::client::node_ref::NodeRef;
@@ -122,6 +122,16 @@ pub async fn prepare_typed_write(
         "仅支持标量与一维数组写入，ValueRank={rank}"
     );
     let data_type_node = read_data_type(client, &node_id).await?;
+    if data_type_node.namespace_index() != 0
+        && let Some(schema) = read_struct_schema(client, &data_type_node).await?
+    {
+        crate::structure::install_schema_loader(client, &schema)?;
+        let compiled = crate::structure::CompiledStruct::from_schema(&schema)?;
+        let variant = compiled.parse_json_variant(input)?;
+        validate_variant_for_data_type(&variant, PointDataType::Structure)
+            .map_err(|reason| anyhow::anyhow!(reason))?;
+        return Ok(PreparedWrite::new(node_id, variant));
+    }
     let mut data_type = data_type_from_node_id(&data_type_node);
     if let Some(enum_values) = read_enum_values(client, &data_type_node)
         .await

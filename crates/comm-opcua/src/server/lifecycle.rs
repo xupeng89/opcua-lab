@@ -14,7 +14,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use comm_config::{OpcuaConfig, OpcuaConnections};
 use comm_core::source::{PointValueSource, SourceRuntimeContext};
-use comm_core::{PointStore, PointValueUpdate, WriteBackQueue};
+use comm_core::{PointStore, PointValue, PointValueUpdate, WriteBackQueue};
 use comm_points::{EventFieldType, EventTypeConfig, PointDataType, PointsConfig};
 use opcua::{
     crypto::SecurityPolicy as UaSecurityPolicy,
@@ -29,14 +29,17 @@ use opcua::{
         AttributeId, DataTypeId, EnumDefinition, EnumField, EnumValueType, LocalizedText,
         MessageSecurityMode, NodeId, ObjectId, ObjectTypeId, QualifiedName, ReferenceTypeId,
         StructureDefinition, StructureField, StructureType, VariableTypeId, Variant,
+        custom::DynamicTypeLoader,
     },
 };
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
+use crate::client::NodeRef;
+use crate::client::attributes::{StructFieldKind, StructFieldMeta, StructSchema};
 use crate::error::OpcuaError;
 use crate::lds::{LdsRegistration, LdsRegistrationInfo, advertised_endpoint};
-use crate::mapping::point_data_value;
+use crate::mapping::{point_data_value_with_codec, point_value_to_variant};
 use crate::mdns::MdnsRegistration;
 use crate::runtime::TaskManager;
 use crate::security::{PkiLayout, SecurityMode, SecurityPolicy, SecuritySettings};
@@ -46,6 +49,7 @@ use crate::server::node_manager::{
     node_manager_builder,
 };
 use crate::server::values::point_initial_value;
+use crate::structure::CompiledStruct;
 use crate::{
     DIAGNOSTICS_OBJECT_ID, EVENT_TRIGGERS_NODE_ID, EXTERNAL_WRITES_NODE_ID, METHOD_CALLS_NODE_ID,
     METHOD_REJECTS_NODE_ID, POINT_COUNT_NODE_ID, SESSION_COUNT_NODE_ID, SIMULATION_UPDATES_NODE_ID,
@@ -317,12 +321,6 @@ fn user_credentials(security: &SecuritySettings) -> Vec<(String, String)> {
 /// 确保共享 PointStore 含配置点位（幂等），并登记访问能力/写入限制元数据。
 pub fn sync_points_to_store(store: &PointStore, points: &PointsConfig) -> Result<()> {
     for point in &points.points {
-        if point.data_type == PointDataType::Structure || point.data_type == PointDataType::Struct {
-            bail!(
-                "点位 {} 使用自定义结构 DataType，当前 async-opcua 迁移版本尚未支持结构节点建模",
-                point.id
-            );
-        }
         let value = point_initial_value(point, &points.enums, &points.struct_types)
             .with_context(|| format!("点位 {} 初始值无效", point.id))?;
         match store.register(&point.id, value) {
@@ -722,7 +720,7 @@ fn populate_address_space(
     auth: &LabAuthManager,
     opcua: &OpcuaConfig,
     points: &PointsConfig,
-) -> Result<()> {
+) -> Result<HashMap<String, Arc<CompiledStruct>>> {
     let primary_uri = opcua.primary_namespace().to_owned();
     let mut space = node_manager.address_space().write();
     let mut object_nodes: HashMap<String, NodeId> = HashMap::new();
@@ -740,6 +738,7 @@ fn populate_address_space(
 
     // 0.6 自定义结构 DataType（Structure 子类型 + StructureDefinition + 默认二进制编码节点）。
     let struct_nodes = populate_structures(&mut space, shared, opcua, points, &enum_nodes)?;
+    let struct_codecs = build_structure_codecs(points, &struct_nodes, &enum_nodes)?;
 
     // 1. Objects（先全部挂在 ObjectsFolder，再补父子 Organizes 引用）。
     for object in &points.objects {
@@ -795,7 +794,21 @@ fn populate_address_space(
             .with_context(|| format!("点位 {} 的父对象 {} 不存在", point.id, point.parent))?;
         let initial = point_initial_value(point, &points.enums, &points.struct_types)
             .with_context(|| format!("点位 {} 初始值无效", point.id))?;
-        let variant = crate::mapping::point_value_to_variant(&initial);
+        let structure_codec = point
+            .struct_type
+            .as_deref()
+            .and_then(|struct_type| struct_codecs.get(struct_type))
+            .cloned();
+        let variant = if let PointValue::Structure(value) = &initial {
+            let codec = structure_codec
+                .as_deref()
+                .with_context(|| format!("点位 {} 缺少结构类型编解码器", point.id))?;
+            codec
+                .encode_variant(value)
+                .with_context(|| format!("编码点位 {} 初始结构值失败", point.id))?
+        } else {
+            point_value_to_variant(&initial)
+        };
         let data_type_node = match point.data_type {
             PointDataType::Enum => {
                 let enum_type = point
@@ -895,6 +908,7 @@ fn populate_address_space(
                 data_type: point.data_type,
                 value_rank,
                 access: point.access,
+                structure: structure_codec,
             },
         );
         auth.register_point(node_id, point, history_enabled);
@@ -979,7 +993,73 @@ fn populate_address_space(
         .diagnostics
         .write()
         .unwrap_or_else(|e| e.into_inner()) = diagnostics;
-    Ok(())
+    Ok(struct_codecs)
+}
+
+/// 为已注册的结构 DataType 构造动态编解码器（字段顺序与 StructureDefinition 一致）。
+fn build_structure_codecs(
+    points: &PointsConfig,
+    struct_nodes: &HashMap<String, NodeId>,
+    enum_nodes: &HashMap<String, NodeId>,
+) -> Result<HashMap<String, Arc<CompiledStruct>>> {
+    let mut codecs = HashMap::with_capacity(points.struct_types.len());
+    for struct_type in &points.struct_types {
+        let type_node = struct_nodes
+            .get(&struct_type.id)
+            .with_context(|| format!("结构类型 {} 缺少地址空间节点", struct_type.id))?;
+        let encoding_node = NodeId::new(
+            type_node.namespace,
+            format!("{}__Encoding_DefaultBinary", struct_type.id).as_str(),
+        );
+        let mut fields = Vec::with_capacity(struct_type.fields.len());
+        for field in &struct_type.fields {
+            let (kind, field_type) = match field.data_type {
+                PointDataType::Boolean => {
+                    (StructFieldKind::Boolean, NodeId::from(DataTypeId::Boolean))
+                }
+                PointDataType::Int32 => (StructFieldKind::Int32, NodeId::from(DataTypeId::Int32)),
+                PointDataType::Int64 => (StructFieldKind::Int64, NodeId::from(DataTypeId::Int64)),
+                PointDataType::Double => {
+                    (StructFieldKind::Double, NodeId::from(DataTypeId::Double))
+                }
+                PointDataType::String => {
+                    (StructFieldKind::String, NodeId::from(DataTypeId::String))
+                }
+                PointDataType::Enum => {
+                    let enum_name = field.enum_type.as_deref().with_context(|| {
+                        format!("结构 {} 字段 {} 缺少 enum_type", struct_type.id, field.name)
+                    })?;
+                    let enum_node = enum_nodes.get(enum_name).with_context(|| {
+                        format!(
+                            "结构 {} 字段 {} 引用的枚举类型 {enum_name} 未注册",
+                            struct_type.id, field.name
+                        )
+                    })?;
+                    (StructFieldKind::Enum, enum_node.clone())
+                }
+                other => bail!(
+                    "结构 {} 字段 {} 不支持数据类型 {other:?}",
+                    struct_type.id,
+                    field.name
+                ),
+            };
+            fields.push(StructFieldMeta {
+                name: field.name.clone(),
+                kind,
+                enum_values: Vec::new(),
+                type_id: Some(NodeRef::from(field_type)),
+            });
+        }
+        let schema = StructSchema {
+            fields,
+            type_id: Some(NodeRef::from(type_node.clone())),
+            encoding_id: Some(NodeRef::from(encoding_node)),
+        };
+        let codec = CompiledStruct::from_schema(&schema)
+            .with_context(|| format!("构造结构类型 {} 编解码器失败", struct_type.id))?;
+        codecs.insert(struct_type.id.clone(), Arc::new(codec));
+    }
+    Ok(codecs)
 }
 
 /// 为单个 Server 实例注册 mDNS 服务（best-effort：多播被系统/防火墙拦住时只打日志，不阻断启动）。
@@ -1138,7 +1218,12 @@ pub async fn start_server_instance_in(
         .node_managers()
         .get_of_type::<LabNodeManager>()
         .ok_or_else(|| OpcuaError::Internal("未找到 opcua-lab NodeManager".to_owned()))?;
-    populate_address_space(&node_manager, &shared, &auth, opcua, points)?;
+    let struct_codecs = populate_address_space(&node_manager, &shared, &auth, opcua, points)?;
+    for codec in struct_codecs.values() {
+        handle
+            .info()
+            .add_type_loader(Arc::new(DynamicTypeLoader::new(codec.type_tree())));
+    }
     if let Some(event_history) = shared.event_history_store() {
         event_history.set_event_type_parents(event_type_parent_map(points, &shared));
     }
@@ -1217,10 +1302,12 @@ pub async fn start_server_instance_in(
                                 .get(&change.id)
                                 .cloned();
                             if let Some(node_id) = node_id {
-                                let data_value = point_data_value(
+                                let codec = watcher_shared.structure_codec_for_node(&node_id);
+                                let data_value = point_data_value_with_codec(
                                     Some(&change.state.value),
                                     change.state.quality,
                                     Some(change.state.timestamp),
+                                    codec.as_deref(),
                                 );
                                 subscriptions.notify_data_change(
                                     [(data_value, &node_id, AttributeId::Value)].into_iter(),

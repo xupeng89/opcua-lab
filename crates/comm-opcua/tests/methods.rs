@@ -3,13 +3,14 @@
 use std::{collections::HashMap, time::Duration};
 
 use comm_config::OpcuaConfig;
-use comm_core::{PointStore, PointValue};
+use comm_core::{PointStore, PointValue, StructureFieldValue};
 use comm_opcua::{
     METHOD_CALLS_NODE_ID, METHOD_REJECTS_NODE_ID,
     client::{
         ClientHandle, MethodCallError, MethodCallFailure, NodeRef, SubscriptionOptions,
-        SubscriptionSession, call_method_with_default_timeout, read_method_arguments,
-        read_point_metadata, read_struct_schema,
+        SubscriptionSession, call_method_with_default_timeout, prepare_struct_field_write,
+        read_method_arguments, read_point_metadata, read_struct_schema,
+        read_typed_value_with_schema, write_prepared, write_typed_value,
     },
     security::SecuritySettings,
     server::{start_server_instance, sync_points_to_store},
@@ -75,6 +76,16 @@ fields = [
   { name = "Label", data_type = "string" },
   { name = "Count", data_type = "int64" },
 ]
+
+[[points]]
+id = "controller"
+parent = "plant"
+browse_name = "Controller"
+display_name = "Controller"
+data_type = "structure"
+struct_type = "ControllerConfig"
+initial_value = { Enabled = true, Gain = 1.5, Mode = "Idle", Label = "main", Count = 7 }
+access = "read_write"
 
 [[points]]
 id = "batch"
@@ -274,6 +285,114 @@ async fn server_methods_call_write_read_and_audit() {
             "ControllerConfig__Encoding_DefaultBinary"
         ))
     );
+    // 结构点位：整值按 ExtensionObject 编解码，读回来是字段名 JSON。
+    let controller_node = NodeRef::string(ns, "controller");
+    let controller_metadata = read_point_metadata(&client, controller_node.clone())
+        .await
+        .expect("read controller metadata");
+    let controller_schema = controller_metadata
+        .struct_schema
+        .clone()
+        .expect("controller point should expose struct schema");
+    assert_eq!(controller_schema.type_id.as_ref(), Some(&controller_type));
+    let initial_text =
+        read_typed_value_with_schema(&client, controller_node.clone(), Some(&controller_schema))
+            .await
+            .expect("read controller value");
+    let initial_json: serde_json::Value =
+        serde_json::from_str(&initial_text).expect("controller value should be JSON");
+    assert_eq!(initial_json["Enabled"], serde_json::json!(true));
+    assert_eq!(initial_json["Gain"], serde_json::json!(1.5));
+    assert_eq!(initial_json["Mode"], serde_json::json!(0));
+    assert_eq!(initial_json["Label"], serde_json::json!("main"));
+    assert_eq!(initial_json["Count"], serde_json::json!(7));
+
+    // 整值 JSON 写入（枚举可写名称或数值）。
+    write_typed_value(
+        &client,
+        controller_node.clone(),
+        r#"{"Enabled":false,"Gain":2.5,"Mode":"运行","Label":"remote","Count":11}"#,
+    )
+    .await
+    .expect("write controller whole value");
+    let stored = store.get("controller").expect("controller stored").value;
+    let PointValue::Structure(structure) = stored else {
+        panic!("controller should stay structure in PointStore");
+    };
+    assert_eq!(
+        structure.field("Mode"),
+        Some(&StructureFieldValue::Int32(10))
+    );
+    assert_eq!(
+        structure.field("Gain"),
+        Some(&StructureFieldValue::Double(2.5))
+    );
+
+    // 字段级读-改-写：仅替换 Gain，其余字段保持不变。
+    let prepared = prepare_struct_field_write(&client, controller_node.clone(), "Gain", "4.25")
+        .await
+        .expect("prepare struct field write");
+    write_prepared(&client, &prepared)
+        .await
+        .expect("write struct field");
+    let stored = store.get("controller").expect("controller stored").value;
+    let PointValue::Structure(structure) = stored else {
+        panic!("controller should stay structure in PointStore");
+    };
+    assert_eq!(
+        structure.field("Gain"),
+        Some(&StructureFieldValue::Double(4.25))
+    );
+    assert_eq!(
+        structure.field("Label"),
+        Some(&StructureFieldValue::String("remote".to_owned()))
+    );
+    let updated_text =
+        read_typed_value_with_schema(&client, controller_node.clone(), Some(&controller_schema))
+            .await
+            .expect("read controller after field write");
+    let updated_json: serde_json::Value =
+        serde_json::from_str(&updated_text).expect("controller value should be JSON");
+    assert_eq!(updated_json["Gain"], serde_json::json!(4.25));
+
+    // 订阅结构点位：通知值也按 schema 展开为 JSON，且字段写入触发推送。
+    let (struct_tx, mut struct_rx) = mpsc::channel(16);
+    let mut struct_schemas = HashMap::new();
+    struct_schemas.insert("controller".to_owned(), controller_schema.clone());
+    let struct_subscription = SubscriptionSession::start_with_schemas(
+        &client,
+        &[("controller".to_owned(), controller_node.clone())],
+        struct_tx,
+        SubscriptionOptions::default(),
+        struct_schemas,
+    )
+    .await
+    .expect("start struct subscription");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let prepared = prepare_struct_field_write(&client, controller_node.clone(), "Label", "sub")
+        .await
+        .expect("prepare label write");
+    write_prepared(&client, &prepared)
+        .await
+        .expect("write label");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let update = tokio::time::timeout(remaining, struct_rx.recv())
+            .await
+            .expect("struct subscription timeout")
+            .expect("struct subscription closed");
+        if update.point_id == "controller"
+            && let Some(value) = update.value.as_deref()
+            && let Ok(json) = serde_json::from_str::<serde_json::Value>(value)
+            && json["Label"] == serde_json::json!("sub")
+        {
+            assert_eq!(json["Gain"], serde_json::json!(4.25));
+            break;
+        }
+    }
+    let _ = struct_subscription.shutdown().await;
+
     // 方法签名：InputArguments 属性节点存在且类型/维度正确。
     let signature = read_method_arguments(&client, &set_counter)
         .await

@@ -1460,13 +1460,16 @@ mod tests {
                     name: "Kp".into(),
                     kind: StructFieldKind::Double,
                     enum_values: Vec::new(),
+                    type_id: None,
                 },
                 StructFieldMeta {
                     name: "Name".into(),
                     kind: StructFieldKind::String,
                     enum_values: Vec::new(),
+                    type_id: None,
                 },
             ],
+            type_id: Some(NodeRef::string(1, "PidParam")),
             encoding_id: Some(NodeRef::string(1, "PidParam__Encoding_DefaultBinary")),
         }
     }

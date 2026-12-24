@@ -13,6 +13,9 @@ use opcua::types::{
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::client::attributes::StructSchema;
+use crate::structure::{CompiledStruct, variant_to_dynamic_json};
+
 /// 兼容别名。
 pub type DataType = PointDataType;
 /// 兼容别名。
@@ -70,6 +73,26 @@ pub fn point_data_value(
     }
 }
 
+/// 与 [`point_data_value`] 相同，但允许结构点位使用类型编解码器生成 ExtensionObject。
+#[must_use]
+pub(crate) fn point_data_value_with_codec(
+    value: Option<&PointValue>,
+    quality: PointQuality,
+    source_timestamp: Option<SystemTime>,
+    structure: Option<&CompiledStruct>,
+) -> DataValue {
+    let status = quality_to_status(quality);
+    let timestamp = source_timestamp.map(system_time_to_datetime);
+    DataValue {
+        value: value.map(|value| point_value_to_variant_with_codec(value, structure)),
+        status: Some(status),
+        source_timestamp: timestamp,
+        source_picoseconds: None,
+        server_timestamp: timestamp,
+        server_picoseconds: None,
+    }
+}
+
 /// 点位质量映射为 OPC UA 状态码。
 #[must_use]
 pub fn quality_to_status(quality: PointQuality) -> StatusCode {
@@ -109,6 +132,20 @@ pub fn point_value_to_variant(value: &PointValue) -> Variant {
     }
 }
 
+/// 解析 `PointValue` 为 Variant；结构值需要请求上下文提供对应结构编解码器。
+#[must_use]
+pub(crate) fn point_value_to_variant_with_codec(
+    value: &PointValue,
+    structure: Option<&CompiledStruct>,
+) -> Variant {
+    match (value, structure) {
+        (PointValue::Structure(value), Some(codec)) => {
+            codec.encode_variant(value).unwrap_or(Variant::Empty)
+        }
+        _ => point_value_to_variant(value),
+    }
+}
+
 /// 结构体值转换为 `ExtensionObject`（默认二进制编码结构）或可读 JSON 形式。
 ///
 /// 没有全局类型字典时，使用 `ExtensionObject` 的 null body 会丢失数据，因此这里在
@@ -118,6 +155,20 @@ pub fn point_value_to_variant(value: &PointValue) -> Variant {
 /// 上层决定结构映射；非结构的标量/数组不受影响。
 fn structure_to_variant(_structure: &StructureValue) -> Variant {
     Variant::Empty
+}
+
+/// 解析 Variant 为业务 `PointValue`；结构 ExtensionObject 使用对应编解码器还原。
+#[must_use]
+pub(crate) fn variant_to_point_value_with_codec(
+    variant: &Variant,
+    structure: Option<&CompiledStruct>,
+) -> Option<PointValue> {
+    if let Some(codec) = structure
+        && let Some(value) = codec.decode_point_value(variant)
+    {
+        return Some(value);
+    }
+    variant_to_point_value(variant)
 }
 
 /// 尝试把 OPC UA `Variant` 转为业务 `PointValue`。
@@ -204,6 +255,12 @@ pub fn variant_type_name(variant: &Variant) -> &'static str {
 /// 将 Variant 转为人类可读字符串（TUI/日志；不作为写入解析的唯一依据）。
 #[must_use]
 pub fn variant_to_string(variant: &Variant) -> String {
+    variant_to_string_with_schema(variant, None)
+}
+
+/// 将 Variant 转为可读字符串；提供结构 schema 时把结构 ExtensionObject 展开为 JSON。
+#[must_use]
+pub fn variant_to_string_with_schema(variant: &Variant, schema: Option<&StructSchema>) -> String {
     match variant {
         Variant::Empty => String::new(),
         Variant::Boolean(v) => v.to_string(),
@@ -238,7 +295,9 @@ pub fn variant_to_string(variant: &Variant) -> String {
                 .join(",");
             format!("[{items}]")
         }
-        Variant::ExtensionObject(_) => "<ExtensionObject>".to_owned(),
+        Variant::ExtensionObject(_) => schema
+            .and_then(|schema| variant_to_dynamic_json(schema, variant))
+            .unwrap_or_else(|| "<ExtensionObject>".to_owned()),
         other => format!("{other}"),
     }
 }
