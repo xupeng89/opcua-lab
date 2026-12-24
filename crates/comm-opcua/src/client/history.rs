@@ -210,6 +210,11 @@ pub enum HistoryAggregate {
     Maximum,
     MinimumActualTime,
     MaximumActualTime,
+    Minimum2,
+    Maximum2,
+    MinimumActualTime2,
+    MaximumActualTime2,
+    Range2,
     Range,
     Delta,
     Count,
@@ -246,6 +251,15 @@ impl HistoryAggregate {
             Self::Maximum => NodeId::from(ObjectId::AggregateFunction_Maximum),
             Self::MinimumActualTime => NodeId::from(ObjectId::AggregateFunction_MinimumActualTime),
             Self::MaximumActualTime => NodeId::from(ObjectId::AggregateFunction_MaximumActualTime),
+            Self::Minimum2 => NodeId::from(ObjectId::AggregateFunction_Minimum2),
+            Self::Maximum2 => NodeId::from(ObjectId::AggregateFunction_Maximum2),
+            Self::MinimumActualTime2 => {
+                NodeId::from(ObjectId::AggregateFunction_MinimumActualTime2)
+            }
+            Self::MaximumActualTime2 => {
+                NodeId::from(ObjectId::AggregateFunction_MaximumActualTime2)
+            }
+            Self::Range2 => NodeId::from(ObjectId::AggregateFunction_Range2),
             Self::Range => NodeId::from(ObjectId::AggregateFunction_Range),
             Self::Delta => NodeId::from(ObjectId::AggregateFunction_Delta),
             Self::Count => NodeId::from(ObjectId::AggregateFunction_Count),

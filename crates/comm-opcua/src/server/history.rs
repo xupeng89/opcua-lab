@@ -97,6 +97,11 @@ pub enum AggregateKind {
     Maximum,
     MinimumActualTime,
     MaximumActualTime,
+    Minimum2,
+    Maximum2,
+    MinimumActualTime2,
+    MaximumActualTime2,
+    Range2,
     Range,
     Delta,
     Count,
@@ -897,6 +902,11 @@ fn aggregate_bucket(
                 | AggregateKind::DurationInStateZero
                 | AggregateKind::DurationInStateNonZero
                 | AggregateKind::WorstQuality2
+                | AggregateKind::Minimum2
+                | AggregateKind::Maximum2
+                | AggregateKind::MinimumActualTime2
+                | AggregateKind::MaximumActualTime2
+                | AggregateKind::Range2
         )
     {
         return None;
@@ -1109,6 +1119,81 @@ fn aggregate_bucket(
         // DurationGood/DurationBad/PercentGood/PercentBad 的聚合状态始终为 Good Calculated。
         return Some((AggregateValue::Double(value), PointQuality::Good, None));
     }
+    if matches!(
+        kind,
+        AggregateKind::Minimum2
+            | AggregateKind::Maximum2
+            | AggregateKind::MinimumActualTime2
+            | AggregateKind::MaximumActualTime2
+            | AggregateKind::Range2
+    ) {
+        let mut candidates: Vec<(f64, SystemTime)> = bucket_samples
+            .iter()
+            .filter(|sample| config.usable(sample.quality))
+            .filter_map(|sample| {
+                numeric_value(&sample.value).map(|value| (value, sample.timestamp))
+            })
+            .collect();
+        // Simple Bounding Values 的 StartBound 参与“2”系列聚合；Stepped 语义下忽略 EndBound。
+        if let Some((bound, _)) = at_time_sample(samples, bucket_start, true)
+            && config.usable(bound.quality)
+            && let Some(value) = numeric_value(&bound.value)
+        {
+            candidates.insert(0, (value, bucket_start));
+        }
+        if candidates.is_empty() {
+            return None;
+        }
+        let mut total_ns = 0i128;
+        let mut usable_ns = 0i128;
+        let mut bad_ns = 0i128;
+        for (index, sample) in bucket_samples.iter().enumerate() {
+            let sample_end = bucket_samples
+                .get(index + 1)
+                .map_or(bucket_end, |next| next.timestamp.min(bucket_end));
+            let width = duration_nanos(sample.timestamp, sample_end);
+            if width > 0 {
+                total_ns += width;
+                if config.usable(sample.quality) {
+                    usable_ns += width;
+                } else {
+                    bad_ns += width;
+                }
+            }
+        }
+        let quality = config.quality(usable_ns, bad_ns, total_ns);
+        let min = candidates
+            .iter()
+            .copied()
+            .reduce(|best, candidate| {
+                if candidate.0 < best.0 {
+                    candidate
+                } else {
+                    best
+                }
+            })
+            .expect("candidates non-empty");
+        let max = candidates
+            .iter()
+            .copied()
+            .reduce(|best, candidate| {
+                if candidate.0 > best.0 {
+                    candidate
+                } else {
+                    best
+                }
+            })
+            .expect("candidates non-empty");
+        let (value, result_time) = match kind {
+            AggregateKind::Minimum2 => (AggregateValue::Double(min.0), None),
+            AggregateKind::Maximum2 => (AggregateValue::Double(max.0), None),
+            AggregateKind::Range2 => (AggregateValue::Double(max.0 - min.0), None),
+            AggregateKind::MinimumActualTime2 => (AggregateValue::Double(min.0), Some(min.1)),
+            AggregateKind::MaximumActualTime2 => (AggregateValue::Double(max.0), Some(max.1)),
+            _ => unreachable!(),
+        };
+        return Some((value, quality, result_time));
+    }
     let mut total_ns = 0i128;
     let mut usable_ns = 0i128;
     let mut bad_ns = 0i128;
@@ -1225,7 +1310,12 @@ fn aggregate_bucket(
         | AggregateKind::DurationInStateZero
         | AggregateKind::DurationInStateNonZero
         | AggregateKind::WorstQuality
-        | AggregateKind::WorstQuality2 => unreachable!(),
+        | AggregateKind::WorstQuality2
+        | AggregateKind::Minimum2
+        | AggregateKind::Maximum2
+        | AggregateKind::MinimumActualTime2
+        | AggregateKind::MaximumActualTime2
+        | AggregateKind::Range2 => unreachable!(),
     };
     Some((value, quality, result_time))
 }
@@ -2790,5 +2880,63 @@ access = "read_only"
             .unwrap();
         // 区间前没有非 Bad 值：按规范首个非 Bad 值计为一次跳变。
         assert_eq!(transitions.samples[0].value, AggregateValue::Int32(1));
+    }
+    #[test]
+    fn read_processed_supports_bound_inclusive_second_series_aggregates() {
+        let config = points_config(
+            "[history]\nenabled = true\ncapacity = 16\n",
+            r#"
+[[points]]
+id = "temp"
+parent = "Plant"
+browse_name = "Temp"
+display_name = "Temp"
+data_type = "double"
+initial_value = 0.0
+access = "read_only"
+"#,
+        );
+        let store = HistoryStore::from_config(&config).unwrap().unwrap();
+        let base = UNIX_EPOCH + Duration::from_secs(30_000);
+        let at = |secs: u64| base + Duration::from_secs(secs);
+        store.update_data(
+            "temp",
+            HistoryUpdateMode::Insert,
+            &[
+                sample(at(0), 2.0),
+                sample(at(10), 20.0),
+                sample(at(20), 30.0),
+            ],
+            None,
+        );
+        let read = |kind| {
+            store
+                .read_processed_page(
+                    "temp",
+                    at(5),
+                    at(25),
+                    Duration::from_secs(20),
+                    kind,
+                    AggregateConfig::default(),
+                    0,
+                )
+                .unwrap()
+        };
+        let double = |kind| match read(kind).samples[0].value {
+            AggregateValue::Double(value) => value,
+            other => panic!("预期 Double，实际 {other:?}"),
+        };
+        // 区间起点 5s 的 StartBound 为 2.0（Stepped 保持），应参与 Minimum2 等聚合。
+        assert_eq!(double(AggregateKind::Minimum2), 2.0);
+        assert_eq!(double(AggregateKind::Maximum2), 30.0);
+        assert_eq!(double(AggregateKind::Range2), 28.0);
+        let min_actual = read(AggregateKind::MinimumActualTime2);
+        assert_eq!(min_actual.samples[0].value, AggregateValue::Double(2.0));
+        assert_eq!(min_actual.samples[0].timestamp, at(5));
+        let max_actual = read(AggregateKind::MaximumActualTime2);
+        assert_eq!(max_actual.samples[0].value, AggregateValue::Double(30.0));
+        assert_eq!(max_actual.samples[0].timestamp, at(20));
+        assert_eq!(read(AggregateKind::Minimum2).samples[0].timestamp, at(5));
+        assert_eq!(read(AggregateKind::Range2).samples[0].timestamp, at(5));
     }
 }

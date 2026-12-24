@@ -1208,6 +1208,16 @@ fn aggregate_kind(node_id: &NodeId) -> Option<AggregateKind> {
         Some(AggregateKind::PercentGood)
     } else if node_id == &NodeId::from(ObjectId::AggregateFunction_PercentBad) {
         Some(AggregateKind::PercentBad)
+    } else if node_id == &NodeId::from(ObjectId::AggregateFunction_Minimum2) {
+        Some(AggregateKind::Minimum2)
+    } else if node_id == &NodeId::from(ObjectId::AggregateFunction_Maximum2) {
+        Some(AggregateKind::Maximum2)
+    } else if node_id == &NodeId::from(ObjectId::AggregateFunction_MinimumActualTime2) {
+        Some(AggregateKind::MinimumActualTime2)
+    } else if node_id == &NodeId::from(ObjectId::AggregateFunction_MaximumActualTime2) {
+        Some(AggregateKind::MaximumActualTime2)
+    } else if node_id == &NodeId::from(ObjectId::AggregateFunction_Range2) {
+        Some(AggregateKind::Range2)
     } else if node_id == &NodeId::from(ObjectId::AggregateFunction_MinimumActualTime) {
         Some(AggregateKind::MinimumActualTime)
     } else if node_id == &NodeId::from(ObjectId::AggregateFunction_MaximumActualTime) {

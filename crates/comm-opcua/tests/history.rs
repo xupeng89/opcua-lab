@@ -1012,6 +1012,9 @@ async fn server_history_read_processed_aggregates_and_pagination() {
         (HistoryAggregate::StartBound, 1.0, "start_bound"),
         (HistoryAggregate::EndBound, 4.0, "end_bound"),
         (HistoryAggregate::DeltaBounds, 3.0, "delta_bounds"),
+        (HistoryAggregate::Minimum2, 1.0, "minimum2"),
+        (HistoryAggregate::Maximum2, 4.0, "maximum2"),
+        (HistoryAggregate::Range2, 3.0, "range2"),
         (
             HistoryAggregate::StandardDeviationSample,
             (5.0_f64 / 3.0).sqrt(),
@@ -1078,6 +1081,28 @@ async fn server_history_read_processed_aggregates_and_pagination() {
             page.values[0].source_timestamp,
             Some(system_time_to_datetime(at(0))),
             "{label} 应使用区间起点时间戳"
+        );
+    }
+
+    for (aggregate, expected_secs, label) in [
+        (
+            HistoryAggregate::MinimumActualTime2,
+            0,
+            "minimum_actual_time2",
+        ),
+        (
+            HistoryAggregate::MaximumActualTime2,
+            3,
+            "maximum_actual_time2",
+        ),
+    ] {
+        let page = read_history_processed(&client, temp.clone(), &options(aggregate, 120_000.0))
+            .await
+            .unwrap_or_else(|error| panic!("{label} 失败: {error}"));
+        assert_eq!(
+            page.values[0].source_timestamp,
+            Some(system_time_to_datetime(at(expected_secs))),
+            "{label} 应使用极值实际样本时间戳"
         );
     }
 
