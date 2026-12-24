@@ -100,6 +100,21 @@ impl RunningServer {
                 Err(error) => comm_core::log_err!("[LDS] 注销任务异常（{target}）: {error}"),
             }
         }
+        // 等待后台 SQLite 历史写线程提交已排队的样本/事件，避免停服退出时丢失尾部写入。
+        let history = self.shared.history.clone();
+        let event_history = self.shared.event_history.clone();
+        let flushed = tokio::task::spawn_blocking(move || {
+            if let Some(history) = history {
+                history.flush_sqlite();
+            }
+            if let Some(event_history) = event_history {
+                event_history.flush_sqlite();
+            }
+        })
+        .await;
+        if let Err(error) = flushed {
+            comm_core::log_err!("[History] 停服等待 SQLite 写入失败: {error}");
+        }
         // 显式释放 mDNS 句柄：Drop 会注销服务并关闭 daemon（失败只忽略，不影响停服）。
         drop(std::mem::take(&mut self.mdns_registrations));
         if !report.failed.is_empty() {
@@ -637,7 +652,7 @@ pub async fn start_server_instance_in(
     let primary_uri = opcua.primary_namespace().to_owned();
     let namespaces = opcua.namespace_uris.clone();
     let pki = security
-        .prepare_pki_dir("server")
+        .prepare_pki_dir("server", true)
         .map_err(|error| OpcuaError::Configuration(format!("{error:#}")))?;
     let auth = Arc::new(LabAuthManager::from_security(&security));
     let mut shared = ServerShared::new(point_store.clone());

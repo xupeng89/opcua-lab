@@ -261,6 +261,13 @@ impl HistoryStore {
             .or(self.sample_interval)
     }
 
+    /// 等待后台 SQLite 写线程提交排队中的样本变更；纯内存模式为空操作。
+    pub fn flush_sqlite(&self) {
+        if let Some(sqlite) = &self.sqlite {
+            sqlite.flush();
+        }
+    }
+
     fn cutoff(&self, now: SystemTime) -> Option<SystemTime> {
         self.retention
             .and_then(|retention| now.checked_sub(retention))
@@ -1619,6 +1626,36 @@ access = "read_only"
             AggregateValue::Double(value) => assert!((value - 7.0).abs() < 1e-9),
             other => panic!("预期 Double，实际 {other:?}"),
         }
+    }
+
+    #[test]
+    fn sqlite_background_writer_flushes_while_store_stays_open() {
+        let dir = temp_history_dir();
+        let config = base_points("sqlite_path = \"data/history.sqlite3\"\n");
+        let store = HistoryStore::from_config_in(&config, &dir)
+            .unwrap()
+            .unwrap();
+        let start = UNIX_EPOCH + Duration::from_secs(12_000);
+        for offset in 0..3 {
+            let state = PointState {
+                id: "temp".to_owned(),
+                value: PointValue::Double(offset as f64),
+                quality: PointQuality::Good,
+                timestamp: start + Duration::from_secs(offset),
+                received_at_mono: std::time::Instant::now(),
+                received_at_wall: start + Duration::from_secs(offset),
+                revision: offset,
+            };
+            store.record("temp", &state);
+        }
+        store.flush_sqlite();
+        let observer = HistoryStore::from_config_in(&config, &dir)
+            .unwrap()
+            .unwrap();
+        assert_eq!(observer.sample_count("temp"), 3);
+        drop(observer);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -1,14 +1,18 @@
 //! 历史数据 SQLite 持久化。
 //!
-//! 样本与事件在写路径同步镜像到 SQLite，启动时按 `[history]` 的容量与保留期恢复。
-//! 数据库连接由 `Mutex` 串行化，适合实验室/单机场景；内存窗口仍是读路径来源。
+//! 样本与事件通过有界队列交给后台写线程批量落盘（`WAL` + 事务批提交），
+//! 启动时按 `[history]` 的容量与保留期恢复；内存窗口仍是读路径来源。
 
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
-    fs,
+    fmt, fs,
     io::Cursor,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        Arc, Condvar, Mutex,
+        mpsc::{SyncSender, sync_channel},
+    },
+    thread::{self, JoinHandle},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -21,6 +25,11 @@ use rusqlite::{Connection, params};
 
 use crate::server::event_history::HistoryEventRecord;
 use crate::server::history::{HistoryModification, HistorySample};
+
+/// 后台写队列容量；队列满时淘汰最旧命令，避免慢磁盘阻塞协议线程。
+const HISTORY_QUEUE_CAPACITY: usize = 4096;
+/// 单次 SQLite 事务最多合并的命令数。
+const HISTORY_BATCH_SIZE: usize = 128;
 
 /// 打开并初始化 SQLite 历史后端；未配置 `sqlite_path` 时返回 `None`。
 pub(crate) fn open_from_config(
@@ -48,10 +57,16 @@ pub(crate) fn open_from_config(
         .with_context(|| format!("打开 History SQLite 失败: {}", path.display()))?;
     configure_connection(&connection)?;
     init_schema(&connection)?;
+    let connection = Arc::new(Mutex::new(connection));
+    let capacity = points.history.capacity.max(1);
+    let retention = points.history.retention_secs.map(Duration::from_secs);
+    let writer = HistoryWriter::spawn(Arc::clone(&connection), capacity, retention)
+        .context("启动 History SQLite 写线程失败")?;
     Ok(Some(HistorySqlite {
-        connection: Mutex::new(connection),
-        capacity: points.history.capacity.max(1),
-        retention: points.history.retention_secs.map(Duration::from_secs),
+        connection,
+        writer,
+        capacity,
+        retention,
         path,
     }))
 }
@@ -136,7 +151,8 @@ fn ensure_columns(connection: &Connection) -> Result<()> {
 }
 
 pub(crate) struct HistorySqlite {
-    connection: Mutex<Connection>,
+    connection: Arc<Mutex<Connection>>,
+    writer: HistoryWriter,
     capacity: usize,
     retention: Option<Duration>,
     #[allow(dead_code)]
@@ -241,74 +257,19 @@ impl HistorySqlite {
         Ok(points)
     }
 
-    /// 写入或覆盖单条样本，并按保留期与容量裁剪该点位。
+    /// 把写入或覆盖样本的命令交给后台写线程（立即返回）。
     pub(crate) fn upsert_sample(&self, point_id: &str, sample: &HistorySample) {
-        if let Err(error) = self.try_upsert_sample(point_id, sample) {
-            comm_core::log_err!("[History] 写入 SQLite 样本失败 point={point_id}: {error:#}");
-        }
-    }
-
-    fn try_upsert_sample(&self, point_id: &str, sample: &HistorySample) -> Result<()> {
-        let value_json = serde_json::to_string(&sample.value).context("序列化历史样本失败")?;
-        let (has_modification, update_type, modification_time_ns, user_name) =
-            match &sample.modification {
-                Some(modification) => (
-                    1u8,
-                    update_type_code(modification.update_type),
-                    unix_ns(modification.modification_time),
-                    modification.user_name.clone().unwrap_or_default(),
-                ),
-                None => (0u8, 0u8, 0i64, String::new()),
-            };
-        let connection = self.lock();
-        connection
-            .execute(
-                "INSERT OR REPLACE INTO history_samples (
-                    point_id, timestamp_ns, received_at_ns, value_json, quality,
-                    has_modification, update_type, modification_time_ns, user_name
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![
-                    point_id,
-                    unix_ns(sample.timestamp),
-                    unix_ns(sample.received_at),
-                    value_json,
-                    quality_code(sample.quality),
-                    has_modification,
-                    update_type,
-                    modification_time_ns,
-                    user_name,
-                ],
-            )
-            .context("写入历史样本失败")?;
-        if let Some(cutoff) = self.cutoff_ns(SystemTime::now()) {
-            connection.execute(
-                "DELETE FROM history_samples WHERE point_id = ?1 AND timestamp_ns < ?2",
-                params![point_id, cutoff],
-            )?;
-        }
-        let capacity = i64::try_from(self.capacity).unwrap_or(i64::MAX);
-        connection.execute(
-            "DELETE FROM history_samples
-             WHERE point_id = ?1
-               AND timestamp_ns <= (
-                   SELECT timestamp_ns FROM history_samples
-                   WHERE point_id = ?1
-                   ORDER BY timestamp_ns DESC
-                   LIMIT 1 OFFSET ?2
-               )",
-            params![point_id, capacity],
-        )?;
-        Ok(())
+        self.writer.send(HistoryCommand::UpsertSample {
+            point_id: point_id.to_owned(),
+            sample: sample.clone(),
+        });
     }
 
     pub(crate) fn delete_sample(&self, point_id: &str, timestamp: SystemTime) {
-        let result = self.lock().execute(
-            "DELETE FROM history_samples WHERE point_id = ?1 AND timestamp_ns = ?2",
-            params![point_id, unix_ns(timestamp)],
-        );
-        if let Err(error) = result {
-            comm_core::log_err!("[History] 删除 SQLite 样本失败 point={point_id}: {error}");
-        }
+        self.writer.send(HistoryCommand::DeleteSample {
+            point_id: point_id.to_owned(),
+            timestamp,
+        });
     }
 
     pub(crate) fn delete_sample_range(
@@ -317,20 +278,11 @@ impl HistorySqlite {
         start: Option<SystemTime>,
         end: Option<SystemTime>,
     ) {
-        let result = self.lock().execute(
-            "DELETE FROM history_samples
-             WHERE point_id = ?1
-               AND timestamp_ns >= ?2
-               AND timestamp_ns <= ?3",
-            params![
-                point_id,
-                start.map(unix_ns).unwrap_or(i64::MIN),
-                end.map(unix_ns).unwrap_or(i64::MAX)
-            ],
-        );
-        if let Err(error) = result {
-            comm_core::log_err!("[History] 删除 SQLite 范围样本失败 point={point_id}: {error}");
-        }
+        self.writer.send(HistoryCommand::DeleteSampleRange {
+            point_id: point_id.to_owned(),
+            start,
+            end,
+        });
     }
 
     pub(crate) fn clear_sample_modifications(
@@ -339,22 +291,11 @@ impl HistorySqlite {
         start: Option<SystemTime>,
         end: Option<SystemTime>,
     ) {
-        let result = self.lock().execute(
-            "UPDATE history_samples
-             SET has_modification = 0, update_type = 0, modification_time_ns = 0, user_name = ''
-             WHERE point_id = ?1
-               AND has_modification != 0
-               AND timestamp_ns >= ?2
-               AND timestamp_ns <= ?3",
-            params![
-                point_id,
-                start.map(unix_ns).unwrap_or(i64::MIN),
-                end.map(unix_ns).unwrap_or(i64::MAX)
-            ],
-        );
-        if let Err(error) = result {
-            comm_core::log_err!("[History] 清除 SQLite 修改元信息失败 point={point_id}: {error}");
-        }
+        self.writer.send(HistoryCommand::ClearSampleModifications {
+            point_id: point_id.to_owned(),
+            start,
+            end,
+        });
     }
 
     /// 启动时恢复事件历史。
@@ -456,72 +397,448 @@ impl HistorySqlite {
     }
 
     pub(crate) fn insert_event(&self, source_id: &str, record: &HistoryEventRecord) {
-        if let Err(error) = self.try_insert_event(source_id, record) {
-            comm_core::log_err!("[History] 写入 SQLite 事件失败 source={source_id}: {error:#}");
-        }
+        self.writer.send(HistoryCommand::InsertEvent {
+            source_id: source_id.to_owned(),
+            record: record.clone(),
+        });
     }
 
-    fn try_insert_event(&self, source_id: &str, record: &HistoryEventRecord) -> Result<()> {
-        let event_type = encode_node_id(&record.event_type)?;
-        let source_node = encode_node_id(&record.source_node)?;
-        let fields = encode_fields(&record.fields)?;
-        let time_ns = unix_ns(record.time);
-        let connection = self.lock();
-        connection
-            .execute(
-                "INSERT OR REPLACE INTO history_event_records (
-                    event_id, source, source_name, event_type_blob, source_node_blob,
-                    time_ns, receive_time_ns, locale, message, severity, fields_blob
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                params![
-                    record.event_id,
-                    source_id,
-                    record.source_name,
-                    event_type,
-                    source_node,
-                    time_ns,
-                    unix_ns(record.receive_time),
-                    record.locale,
-                    record.message,
-                    record.severity,
-                    fields,
-                ],
-            )
-            .context("写入事件历史失败")?;
-        if let Some(cutoff) = self.cutoff_ns(SystemTime::now()) {
-            connection.execute(
-                "DELETE FROM history_event_records WHERE source = ?1 AND time_ns < ?2",
-                params![source_id, cutoff],
-            )?;
-        }
-        let capacity = i64::try_from(self.capacity).unwrap_or(i64::MAX);
-        connection.execute(
-            "DELETE FROM history_event_records
-             WHERE source = ?1
-               AND event_id IN (
-                   SELECT event_id FROM history_event_records
-                   WHERE source = ?1
-                   ORDER BY time_ns DESC, receive_time_ns DESC, event_id DESC
-                   LIMIT -1 OFFSET ?2
-               )",
-            params![source_id, capacity],
-        )?;
-        Ok(())
-    }
-
-    /// 删除单条持久化事件；返回是否确实删除了一条记录。
+    /// 删除单条持久化事件；同步等待后台写线程返回是否确实删除了一条记录。
     pub(crate) fn delete_event(&self, source_id: &str, event_id: &[u8]) -> bool {
-        match self.lock().execute(
-            "DELETE FROM history_event_records WHERE source = ?1 AND event_id = ?2",
-            params![source_id, event_id],
-        ) {
-            Ok(deleted) => deleted > 0,
+        let (reply, response) = sync_channel(1);
+        self.writer.send(HistoryCommand::DeleteEvent {
+            source_id: source_id.to_owned(),
+            event_id: event_id.to_vec(),
+            reply,
+        });
+        response.recv().unwrap_or(false)
+    }
+
+    /// 等待此前排队的 SQLite 写入全部提交。
+    pub(crate) fn flush(&self) {
+        let (reply, response) = sync_channel(1);
+        self.writer.send(HistoryCommand::Flush(reply));
+        let _ = response.recv();
+    }
+}
+
+#[derive(Debug)]
+enum HistoryCommand {
+    UpsertSample {
+        point_id: String,
+        sample: HistorySample,
+    },
+    DeleteSample {
+        point_id: String,
+        timestamp: SystemTime,
+    },
+    DeleteSampleRange {
+        point_id: String,
+        start: Option<SystemTime>,
+        end: Option<SystemTime>,
+    },
+    ClearSampleModifications {
+        point_id: String,
+        start: Option<SystemTime>,
+        end: Option<SystemTime>,
+    },
+    InsertEvent {
+        source_id: String,
+        record: HistoryEventRecord,
+    },
+    DeleteEvent {
+        source_id: String,
+        event_id: Vec<u8>,
+        reply: SyncSender<bool>,
+    },
+    Flush(SyncSender<bool>),
+}
+
+struct HistoryQueueState {
+    commands: VecDeque<HistoryCommand>,
+    closed: bool,
+    dropped: u64,
+}
+
+struct HistoryQueue {
+    capacity: usize,
+    state: Mutex<HistoryQueueState>,
+    ready: Condvar,
+}
+
+impl HistoryQueue {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            state: Mutex::new(HistoryQueueState {
+                commands: VecDeque::new(),
+                closed: false,
+                dropped: 0,
+            }),
+            ready: Condvar::new(),
+        }
+    }
+
+    /// 返回累计丢弃数（本次发生了淘汰时）；队列已关闭时返回 `None`。
+    fn push(&self, command: HistoryCommand) -> Option<u64> {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if state.closed {
+            return None;
+        }
+        let dropped = if state.commands.len() >= self.capacity {
+            state.commands.pop_front();
+            state.dropped += 1;
+            Some(state.dropped)
+        } else {
+            None
+        };
+        state.commands.push_back(command);
+        drop(state);
+        self.ready.notify_one();
+        dropped
+    }
+
+    fn pop(&self) -> Option<HistoryCommand> {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        loop {
+            if let Some(command) = state.commands.pop_front() {
+                return Some(command);
+            }
+            if state.closed {
+                return None;
+            }
+            state = self
+                .ready
+                .wait(state)
+                .unwrap_or_else(|error| error.into_inner());
+        }
+    }
+
+    fn try_pop(&self) -> Option<HistoryCommand> {
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .commands
+            .pop_front()
+    }
+
+    fn close(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.closed = true;
+        drop(state);
+        self.ready.notify_all();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .commands
+            .len()
+    }
+
+    #[cfg(test)]
+    fn dropped(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .dropped
+    }
+}
+
+struct HistoryWriter {
+    queue: Arc<HistoryQueue>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl fmt::Debug for HistoryWriter {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("HistoryWriter")
+    }
+}
+
+impl HistoryWriter {
+    fn spawn(
+        connection: Arc<Mutex<Connection>>,
+        capacity: usize,
+        retention: Option<Duration>,
+    ) -> Result<Self> {
+        let queue = Arc::new(HistoryQueue::new(HISTORY_QUEUE_CAPACITY));
+        let worker_queue = Arc::clone(&queue);
+        let handle = thread::Builder::new()
+            .name("history-sqlite".to_owned())
+            .spawn(move || writer_loop(worker_queue, connection, capacity, retention))
+            .context("启动 History SQLite 写线程失败")?;
+        Ok(Self {
+            queue,
+            handle: Some(handle),
+        })
+    }
+
+    fn send(&self, command: HistoryCommand) {
+        if let Some(dropped) = self.queue.push(command)
+            && (dropped == 1 || dropped.is_multiple_of(1000))
+        {
+            comm_core::log_err!("[History] SQLite 队列满，已丢弃最旧变更，累计 {dropped} 条");
+        }
+    }
+}
+
+impl Drop for HistoryWriter {
+    fn drop(&mut self) {
+        self.queue.close();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn writer_loop(
+    queue: Arc<HistoryQueue>,
+    connection: Arc<Mutex<Connection>>,
+    capacity: usize,
+    retention: Option<Duration>,
+) {
+    let mut batch = Vec::with_capacity(HISTORY_BATCH_SIZE);
+    while let Some(command) = queue.pop() {
+        batch.push(command);
+        while batch.len() < HISTORY_BATCH_SIZE {
+            let Some(command) = queue.try_pop() else {
+                break;
+            };
+            batch.push(command);
+        }
+        let mut connection = connection.lock().unwrap_or_else(|error| error.into_inner());
+        match write_batch(&mut connection, &batch, capacity, retention) {
+            Ok(replies) => send_replies(replies),
             Err(error) => {
-                comm_core::log_err!("[History] 删除 SQLite 事件失败 source={source_id}: {error}");
-                false
+                comm_core::log_err!("[History] SQLite 批量写入失败，改为逐条重试: {error:#}");
+                for command in &batch {
+                    match write_batch(
+                        &mut connection,
+                        std::slice::from_ref(command),
+                        capacity,
+                        retention,
+                    ) {
+                        Ok(replies) => send_replies(replies),
+                        Err(error) => {
+                            comm_core::log_err!("[History] SQLite 写入失败: {error:#}");
+                        }
+                    }
+                }
+            }
+        }
+        drop(connection);
+        batch.clear();
+    }
+}
+
+fn send_replies(replies: Vec<(SyncSender<bool>, bool)>) {
+    for (reply, value) in replies {
+        let _ = reply.send(value);
+    }
+}
+
+fn write_batch(
+    connection: &mut Connection,
+    commands: &[HistoryCommand],
+    capacity: usize,
+    retention: Option<Duration>,
+) -> Result<Vec<(SyncSender<bool>, bool)>> {
+    let transaction = connection.transaction()?;
+    let now = SystemTime::now();
+    let mut replies = Vec::new();
+    for command in commands {
+        match command {
+            HistoryCommand::UpsertSample { point_id, sample } => {
+                apply_upsert_sample(&transaction, capacity, retention, now, point_id, sample)?;
+            }
+            HistoryCommand::DeleteSample {
+                point_id,
+                timestamp,
+            } => {
+                transaction.execute(
+                    "DELETE FROM history_samples WHERE point_id = ?1 AND timestamp_ns = ?2",
+                    params![point_id, unix_ns(*timestamp)],
+                )?;
+            }
+            HistoryCommand::DeleteSampleRange {
+                point_id,
+                start,
+                end,
+            } => {
+                transaction.execute(
+                    "DELETE FROM history_samples
+                     WHERE point_id = ?1
+                       AND timestamp_ns >= ?2
+                       AND timestamp_ns <= ?3",
+                    params![
+                        point_id,
+                        start.map(unix_ns).unwrap_or(i64::MIN),
+                        end.map(unix_ns).unwrap_or(i64::MAX)
+                    ],
+                )?;
+            }
+            HistoryCommand::ClearSampleModifications {
+                point_id,
+                start,
+                end,
+            } => {
+                transaction.execute(
+                    "UPDATE history_samples
+                     SET has_modification = 0, update_type = 0, modification_time_ns = 0, user_name = ''
+                     WHERE point_id = ?1
+                       AND has_modification != 0
+                       AND timestamp_ns >= ?2
+                       AND timestamp_ns <= ?3",
+                    params![
+                        point_id,
+                        start.map(unix_ns).unwrap_or(i64::MIN),
+                        end.map(unix_ns).unwrap_or(i64::MAX)
+                    ],
+                )?;
+            }
+            HistoryCommand::InsertEvent { source_id, record } => {
+                apply_insert_event(&transaction, capacity, retention, now, source_id, record)?;
+            }
+            HistoryCommand::DeleteEvent {
+                source_id,
+                event_id,
+                reply,
+            } => {
+                let deleted = transaction.execute(
+                    "DELETE FROM history_event_records WHERE source = ?1 AND event_id = ?2",
+                    params![source_id, event_id],
+                )? > 0;
+                replies.push((reply.clone(), deleted));
+            }
+            HistoryCommand::Flush(reply) => {
+                replies.push((reply.clone(), true));
             }
         }
     }
+    transaction.commit()?;
+    Ok(replies)
+}
+
+fn apply_upsert_sample(
+    connection: &Connection,
+    capacity: usize,
+    retention: Option<Duration>,
+    now: SystemTime,
+    point_id: &str,
+    sample: &HistorySample,
+) -> Result<()> {
+    let value_json = serde_json::to_string(&sample.value).context("序列化历史样本失败")?;
+    let (has_modification, update_type, modification_time_ns, user_name) =
+        match &sample.modification {
+            Some(modification) => (
+                1u8,
+                update_type_code(modification.update_type),
+                unix_ns(modification.modification_time),
+                modification.user_name.clone().unwrap_or_default(),
+            ),
+            None => (0u8, 0u8, 0i64, String::new()),
+        };
+    connection
+        .execute(
+            "INSERT OR REPLACE INTO history_samples (
+            point_id, timestamp_ns, received_at_ns, value_json, quality,
+            has_modification, update_type, modification_time_ns, user_name
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                point_id,
+                unix_ns(sample.timestamp),
+                unix_ns(sample.received_at),
+                value_json,
+                quality_code(sample.quality),
+                has_modification,
+                update_type,
+                modification_time_ns,
+                user_name,
+            ],
+        )
+        .context("写入历史样本失败")?;
+    if let Some(cutoff) = retention
+        .and_then(|retention| now.checked_sub(retention))
+        .map(unix_ns)
+    {
+        connection.execute(
+            "DELETE FROM history_samples WHERE point_id = ?1 AND timestamp_ns < ?2",
+            params![point_id, cutoff],
+        )?;
+    }
+    let capacity = i64::try_from(capacity).unwrap_or(i64::MAX);
+    connection.execute(
+        "DELETE FROM history_samples
+         WHERE point_id = ?1
+           AND timestamp_ns <= (
+               SELECT timestamp_ns FROM history_samples
+               WHERE point_id = ?1
+               ORDER BY timestamp_ns DESC
+               LIMIT 1 OFFSET ?2
+           )",
+        params![point_id, capacity],
+    )?;
+    Ok(())
+}
+
+fn apply_insert_event(
+    connection: &Connection,
+    capacity: usize,
+    retention: Option<Duration>,
+    now: SystemTime,
+    source_id: &str,
+    record: &HistoryEventRecord,
+) -> Result<()> {
+    let event_type = encode_node_id(&record.event_type)?;
+    let source_node = encode_node_id(&record.source_node)?;
+    let fields = encode_fields(&record.fields)?;
+    let time_ns = unix_ns(record.time);
+    connection
+        .execute(
+            "INSERT OR REPLACE INTO history_event_records (
+                event_id, source, source_name, event_type_blob, source_node_blob,
+                time_ns, receive_time_ns, locale, message, severity, fields_blob
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                record.event_id,
+                source_id,
+                record.source_name,
+                event_type,
+                source_node,
+                time_ns,
+                unix_ns(record.receive_time),
+                record.locale,
+                record.message,
+                record.severity,
+                fields,
+            ],
+        )
+        .context("写入事件历史失败")?;
+    if let Some(cutoff) = retention
+        .and_then(|retention| now.checked_sub(retention))
+        .map(unix_ns)
+    {
+        connection.execute(
+            "DELETE FROM history_event_records WHERE source = ?1 AND time_ns < ?2",
+            params![source_id, cutoff],
+        )?;
+    }
+    let capacity = i64::try_from(capacity).unwrap_or(i64::MAX);
+    connection.execute(
+        "DELETE FROM history_event_records
+         WHERE source = ?1
+           AND event_id IN (
+               SELECT event_id FROM history_event_records
+               WHERE source = ?1
+               ORDER BY time_ns DESC, receive_time_ns DESC, event_id DESC
+               LIMIT -1 OFFSET ?2
+           )",
+        params![source_id, capacity],
+    )?;
+    Ok(())
 }
 
 fn unix_ns(time: SystemTime) -> i64 {
@@ -637,4 +954,27 @@ fn decode_fields(bytes: &[u8]) -> Result<BTreeMap<String, Variant>> {
         fields.insert(name, value);
     }
     Ok(fields)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queue_is_bounded_and_drops_oldest_commands() {
+        let queue = HistoryQueue::new(2);
+        let (reply, _response) = sync_channel(1);
+        let command = || HistoryCommand::Flush(reply.clone());
+        assert_eq!(queue.push(command()), None);
+        assert_eq!(queue.push(command()), None);
+        assert_eq!(queue.len(), 2);
+        assert_eq!(queue.push(command()), Some(1));
+        assert_eq!(queue.len(), 2);
+        assert_eq!(queue.dropped(), 1);
+        assert!(queue.pop().is_some());
+        assert!(queue.pop().is_some());
+        queue.close();
+        assert!(queue.pop().is_none());
+        assert!(queue.push(command()).is_none());
+    }
 }

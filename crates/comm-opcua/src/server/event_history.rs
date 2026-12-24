@@ -116,6 +116,13 @@ impl EventHistoryStore {
         }))
     }
 
+    /// 等待后台 SQLite 写线程提交排队中的事件变更；纯内存模式为空操作。
+    pub fn flush_sqlite(&self) {
+        if let Some(sqlite) = &self.sqlite {
+            sqlite.flush();
+        }
+    }
+
     fn cutoff(&self, now: SystemTime) -> Option<SystemTime> {
         self.retention
             .and_then(|retention| now.checked_sub(retention))
@@ -996,6 +1003,47 @@ mod tests {
         assert_eq!(page.events.len(), 1);
         assert_eq!(page.events[0].event_id[0], 2);
     }
+    #[test]
+    fn sqlite_background_writer_flushes_events_while_store_stays_open() {
+        let nanos = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "opcua-lab-events-flush-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let points = points_config(
+            "[history]\nenabled = true\ncapacity = 8\nsqlite_path = \"events.sqlite3\"\n",
+        );
+        let store = EventHistoryStore::from_config_in(&points, &dir)
+            .expect("config")
+            .expect("enabled");
+        let now = SystemTime::now();
+        for offset in 0..3u8 {
+            store.record(
+                "plant",
+                record(
+                    offset,
+                    now + Duration::from_secs(u64::from(offset)),
+                    600,
+                    "high",
+                ),
+            );
+        }
+        store.flush_sqlite();
+        let observer = EventHistoryStore::from_config_in(&points, &dir)
+            .expect("config")
+            .expect("enabled");
+        let compiled = compile_event_filter(&EventFilter::default()).unwrap();
+        let page = observer.read_page("plant", None, None, &compiled, 10, 0);
+        assert_eq!(page.events.len(), 3);
+        drop(observer);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn sqlite_round_trips_events_custom_fields_and_deletes() {
         let nanos = SystemTime::now()
