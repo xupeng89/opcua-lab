@@ -92,7 +92,9 @@ pub enum AggregateKind {
     Interpolative,
     Average,
     TimeAverage,
+    TimeAverage2,
     Total,
+    Total2,
     Minimum,
     Maximum,
     MinimumActualTime,
@@ -902,6 +904,8 @@ fn aggregate_bucket(
                 | AggregateKind::DurationInStateZero
                 | AggregateKind::DurationInStateNonZero
                 | AggregateKind::WorstQuality2
+                | AggregateKind::TimeAverage2
+                | AggregateKind::Total2
                 | AggregateKind::Minimum2
                 | AggregateKind::Maximum2
                 | AggregateKind::MinimumActualTime2
@@ -916,6 +920,16 @@ fn aggregate_bucket(
             time_average_bucket(samples, &bucket_samples, bucket_start, bucket_end, config)?;
         let value = if kind == AggregateKind::Total {
             average * duration_nanos(bucket_start, bucket_end) as f64 / 1_000_000_000.0
+        } else {
+            average
+        };
+        return Some((AggregateValue::Double(value), quality, None));
+    }
+    if matches!(kind, AggregateKind::TimeAverage2 | AggregateKind::Total2) {
+        let (average, total, quality) =
+            time_average2_bucket(samples, &bucket_samples, bucket_start, bucket_end, config)?;
+        let value = if kind == AggregateKind::Total2 {
+            total
         } else {
             average
         };
@@ -1296,7 +1310,9 @@ fn aggregate_bucket(
         }
         AggregateKind::Interpolative
         | AggregateKind::TimeAverage
+        | AggregateKind::TimeAverage2
         | AggregateKind::Total
+        | AggregateKind::Total2
         | AggregateKind::Start
         | AggregateKind::End
         | AggregateKind::StartBound
@@ -1466,6 +1482,58 @@ fn time_average_bucket(
         return None;
     };
     Some((value, quality))
+}
+
+/// TimeAverage2 / Total2：按 Simple Bounding Values 做阶梯保持积分。
+///
+/// 点位模型暂未暴露 UA `Stepped` 属性，这里按 Stepped=true 语义计算；非 Good
+/// （或配置视为不可用的 Uncertain）区间既不计入积分，也从平均值的分母中扣除。
+/// 返回 `(平均值, 积分值, 质量)`，积分值单位为“值 × 秒”。
+fn time_average2_bucket(
+    samples: &[HistorySample],
+    bucket_samples: &[&HistorySample],
+    bucket_start: SystemTime,
+    bucket_end: SystemTime,
+    config: AggregateConfig,
+) -> Option<(f64, f64, PointQuality)> {
+    let total_ns = duration_nanos(bucket_start, bucket_end);
+    if total_ns <= 0 {
+        return None;
+    }
+    let mut current = at_time_sample(samples, bucket_start, true)
+        .and_then(|(sample, _)| numeric_value(&sample.value).map(|value| (value, sample.quality)));
+    let mut cursor = bucket_start;
+    let mut usable_ns = 0i128;
+    let mut bad_ns = 0i128;
+    let mut weighted_sum = 0.0;
+    let mut accumulate = |current: Option<(f64, PointQuality)>, width: i128| {
+        if let Some((value, quality)) = current
+            && config.usable(quality)
+        {
+            weighted_sum += value * width as f64;
+            usable_ns += width;
+        } else {
+            bad_ns += width;
+        }
+    };
+    for sample in bucket_samples {
+        let at = sample.timestamp.min(bucket_end);
+        if at > cursor {
+            accumulate(current, duration_nanos(cursor, at));
+            cursor = at;
+        }
+        current = numeric_value(&sample.value).map(|value| (value, sample.quality));
+    }
+    if cursor < bucket_end {
+        accumulate(current, duration_nanos(cursor, bucket_end));
+    }
+    if usable_ns <= 0 {
+        return None;
+    }
+    let average = weighted_sum / usable_ns as f64;
+    let total = weighted_sum / 1_000_000_000.0;
+    let quality = config.quality(usable_ns, bad_ns, total_ns);
+    Some((average, total, quality))
 }
 
 fn at_time_sample(
@@ -2938,5 +3006,96 @@ access = "read_only"
         assert_eq!(max_actual.samples[0].timestamp, at(20));
         assert_eq!(read(AggregateKind::Minimum2).samples[0].timestamp, at(5));
         assert_eq!(read(AggregateKind::Range2).samples[0].timestamp, at(5));
+    }
+    #[test]
+    fn read_processed_supports_simple_bound_time_average2_and_total2() {
+        let config = points_config(
+            "[history]\nenabled = true\ncapacity = 16\n",
+            r#"
+[[points]]
+id = "temp"
+parent = "Plant"
+browse_name = "Temp"
+display_name = "Temp"
+data_type = "double"
+initial_value = 0.0
+access = "read_only"
+"#,
+        );
+        let store = HistoryStore::from_config(&config).unwrap().unwrap();
+        let base = UNIX_EPOCH + Duration::from_secs(40_000);
+        let at = |secs: u64| base + Duration::from_secs(secs);
+        store.update_data(
+            "temp",
+            HistoryUpdateMode::Insert,
+            &[
+                sample(at(0), 10.0),
+                sample(at(10), 20.0),
+                sample(at(20), 30.0),
+            ],
+            None,
+        );
+        let read = |kind| {
+            store
+                .read_processed_page(
+                    "temp",
+                    at(5),
+                    at(25),
+                    Duration::from_secs(20),
+                    kind,
+                    AggregateConfig::default(),
+                    0,
+                )
+                .unwrap()
+        };
+        let expected_total = 10.0 * 5.0 + 20.0 * 10.0 + 30.0 * 5.0;
+        assert_eq!(
+            read(AggregateKind::Total2).samples[0].value,
+            AggregateValue::Double(expected_total)
+        );
+        match read(AggregateKind::TimeAverage2).samples[0].value {
+            AggregateValue::Double(value) => assert!((value - expected_total / 20.0).abs() < 1e-9),
+            other => panic!("预期 Double，实际 {other:?}"),
+        }
+
+        // Bad 区间既不计入积分，也从 TimeAverage2 的分母中扣除。
+        let mixed = HistoryStore::from_config(&config).unwrap().unwrap();
+        mixed.update_data(
+            "temp",
+            HistoryUpdateMode::Insert,
+            &[
+                sample(at(0), 10.0),
+                sample_with_quality(at(10), 20.0, PointQuality::Bad),
+                sample(at(20), 30.0),
+            ],
+            None,
+        );
+        let total2 = mixed
+            .read_processed_page(
+                "temp",
+                at(5),
+                at(25),
+                Duration::from_secs(20),
+                AggregateKind::Total2,
+                AggregateConfig::default(),
+                0,
+            )
+            .unwrap();
+        assert_eq!(total2.samples[0].value, AggregateValue::Double(200.0));
+        let average2 = mixed
+            .read_processed_page(
+                "temp",
+                at(5),
+                at(25),
+                Duration::from_secs(20),
+                AggregateKind::TimeAverage2,
+                AggregateConfig::default(),
+                0,
+            )
+            .unwrap();
+        match average2.samples[0].value {
+            AggregateValue::Double(value) => assert!((value - 20.0).abs() < 1e-9),
+            other => panic!("预期 Double，实际 {other:?}"),
+        }
     }
 }

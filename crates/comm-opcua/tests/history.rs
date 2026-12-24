@@ -1003,6 +1003,8 @@ async fn server_history_read_processed_aggregates_and_pagination() {
         (HistoryAggregate::Range, 3.0, "range"),
         (HistoryAggregate::Delta, 3.0, "delta"),
         (HistoryAggregate::Total, 474.0, "total"),
+        (HistoryAggregate::TimeAverage2, 3.95, "time_average2"),
+        (HistoryAggregate::Total2, 474.0, "total2"),
         (HistoryAggregate::DurationGood, 120_000.0, "duration_good"),
         (HistoryAggregate::DurationBad, 0.0, "duration_bad"),
         (HistoryAggregate::PercentGood, 100.0, "percent_good"),

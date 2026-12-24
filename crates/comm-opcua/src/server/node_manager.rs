@@ -1164,6 +1164,10 @@ fn aggregate_kind(node_id: &NodeId) -> Option<AggregateKind> {
         Some(AggregateKind::TimeAverage)
     } else if node_id == &NodeId::from(ObjectId::AggregateFunction_Total) {
         Some(AggregateKind::Total)
+    } else if node_id == &NodeId::from(ObjectId::AggregateFunction_TimeAverage2) {
+        Some(AggregateKind::TimeAverage2)
+    } else if node_id == &NodeId::from(ObjectId::AggregateFunction_Total2) {
+        Some(AggregateKind::Total2)
     } else if node_id == &NodeId::from(ObjectId::AggregateFunction_Minimum) {
         Some(AggregateKind::Minimum)
     } else if node_id == &NodeId::from(ObjectId::AggregateFunction_Maximum) {
