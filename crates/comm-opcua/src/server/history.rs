@@ -91,12 +91,19 @@ pub struct AtTimeEntry {
 pub enum AggregateKind {
     Average,
     TimeAverage,
+    Total,
     Minimum,
     Maximum,
+    Range,
+    Delta,
     Count,
+    DurationGood,
+    DurationBad,
+    PercentGood,
+    PercentBad,
 }
 
-/// 聚合结果值（Average/Minimum/Maximum/TimeAverage 为 Double，Count 为 UInt32）。
+/// 聚合结果值（Count 为 UInt32，其余聚合为 Double；Duration/Percent 按 OPC UA 约定为 Double）。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum AggregateValue {
     Double(f64),
@@ -500,7 +507,9 @@ impl HistoryStore {
 
     /// 按处理间隔 `[start, end]` 分桶聚合（`HistoryRead` processed）。
     ///
-    /// 仅统计质量 Good 的数值样本；空桶跳过；每页最多 [`MAX_VALUES_PER_READ`] 个桶结果。
+    /// 数值聚合仅统计可用质量（默认 Good 与 Uncertain，可通过配置把 Uncertain 视为 Bad）的数值样本；
+    /// `DurationGood`/`DurationBad`/`PercentGood`/`PercentBad` 按桶内各质量区间持续时间计算；
+    /// 空桶跳过；每页最多 [`MAX_VALUES_PER_READ`] 个桶结果。
     #[allow(clippy::too_many_arguments)]
     pub fn read_processed_page(
         &self,
@@ -844,12 +853,47 @@ fn aggregate_bucket(
         .iter()
         .filter(|sample| in_bucket(sample, bucket_start, bucket_end, inclusive_end))
         .collect();
-    if bucket_samples.is_empty() && kind != AggregateKind::TimeAverage {
+    if bucket_samples.is_empty()
+        && !matches!(
+            kind,
+            AggregateKind::TimeAverage
+                | AggregateKind::Total
+                | AggregateKind::DurationGood
+                | AggregateKind::DurationBad
+                | AggregateKind::PercentGood
+                | AggregateKind::PercentBad
+        )
+    {
         return None;
     }
-    if kind == AggregateKind::TimeAverage {
-        return time_average_bucket(samples, &bucket_samples, bucket_start, bucket_end, config)
-            .map(|(value, quality)| (AggregateValue::Double(value), quality));
+    if matches!(kind, AggregateKind::TimeAverage | AggregateKind::Total) {
+        let (average, quality) =
+            time_average_bucket(samples, &bucket_samples, bucket_start, bucket_end, config)?;
+        let value = if kind == AggregateKind::Total {
+            average * duration_nanos(bucket_start, bucket_end) as f64 / 1_000_000_000.0
+        } else {
+            average
+        };
+        return Some((AggregateValue::Double(value), quality));
+    }
+    if matches!(
+        kind,
+        AggregateKind::DurationGood
+            | AggregateKind::DurationBad
+            | AggregateKind::PercentGood
+            | AggregateKind::PercentBad
+    ) {
+        let (good_ns, bad_ns, total_ns) =
+            quality_durations(samples, &bucket_samples, bucket_start, bucket_end, config)?;
+        let value = match kind {
+            AggregateKind::DurationGood => good_ns as f64 / 1_000_000.0,
+            AggregateKind::DurationBad => bad_ns as f64 / 1_000_000.0,
+            AggregateKind::PercentGood => good_ns as f64 * 100.0 / total_ns.max(1) as f64,
+            AggregateKind::PercentBad => bad_ns as f64 * 100.0 / total_ns.max(1) as f64,
+            _ => unreachable!(),
+        };
+        // DurationGood/DurationBad/PercentGood/PercentBad 的聚合状态始终为 Good Calculated。
+        return Some((AggregateValue::Double(value), PointQuality::Good));
     }
     let mut total_ns = 0i128;
     let mut usable_ns = 0i128;
@@ -883,17 +927,72 @@ fn aggregate_bucket(
             AggregateValue::Double(values.iter().sum::<f64>() / values.len() as f64)
         }
         AggregateKind::Minimum => {
-            AggregateValue::Double(values.into_iter().reduce(f64::min).unwrap_or(f64::NAN))
+            AggregateValue::Double(values.iter().copied().reduce(f64::min).unwrap_or(f64::NAN))
         }
         AggregateKind::Maximum => {
-            AggregateValue::Double(values.into_iter().reduce(f64::max).unwrap_or(f64::NAN))
+            AggregateValue::Double(values.iter().copied().reduce(f64::max).unwrap_or(f64::NAN))
+        }
+        AggregateKind::Range => {
+            let min = values.iter().copied().reduce(f64::min).unwrap_or(f64::NAN);
+            let max = values.iter().copied().reduce(f64::max).unwrap_or(f64::NAN);
+            AggregateValue::Double(max - min)
+        }
+        AggregateKind::Delta => {
+            AggregateValue::Double(values.last().copied().unwrap_or(0.0) - values[0])
         }
         AggregateKind::Count => {
             AggregateValue::UInt32(u32::try_from(values.len()).unwrap_or(u32::MAX))
         }
-        AggregateKind::TimeAverage => unreachable!(),
+        AggregateKind::TimeAverage
+        | AggregateKind::Total
+        | AggregateKind::DurationGood
+        | AggregateKind::DurationBad
+        | AggregateKind::PercentGood
+        | AggregateKind::PercentBad => unreachable!(),
     };
     Some((value, quality))
+}
+
+/// 计算桶内可用（Good/按配置视为可用的 Uncertain）与不可用质量区间持续时间。
+///
+/// 区间起点若没有样本，则第一段按 Bad 处理；若桶内没有任何样本且桶起点前也没有
+/// 样本（数据起点之前），返回 `None`。返回 `(good_ns, bad_ns, total_ns)`。
+fn quality_durations(
+    samples: &[HistorySample],
+    bucket_samples: &[&HistorySample],
+    bucket_start: SystemTime,
+    bucket_end: SystemTime,
+    config: AggregateConfig,
+) -> Option<(i128, i128, i128)> {
+    let total_ns = duration_nanos(bucket_start, bucket_end);
+    if total_ns <= 0 {
+        return None;
+    }
+    let prior = samples
+        .iter()
+        .rev()
+        .find(|sample| sample.timestamp <= bucket_start);
+    if prior.is_none() && bucket_samples.is_empty() {
+        return None;
+    }
+    let mut current_usable = prior.is_some_and(|sample| config.usable(sample.quality));
+    let mut cursor = bucket_start;
+    let mut good_ns = 0i128;
+    for sample in bucket_samples {
+        let at = sample.timestamp.min(bucket_end);
+        if at > cursor {
+            if current_usable {
+                good_ns += duration_nanos(cursor, at);
+            }
+            cursor = at;
+        }
+        current_usable = config.usable(sample.quality);
+    }
+    if cursor < bucket_end && current_usable {
+        good_ns += duration_nanos(cursor, bucket_end);
+    }
+    let good_ns = good_ns.clamp(0, total_ns);
+    Some((good_ns, total_ns - good_ns, total_ns))
 }
 
 fn time_average_bucket(
@@ -2002,5 +2101,123 @@ access = "read_only"
             })
             .collect();
         assert_eq!(values, vec![20.0, 30.0]);
+    }
+    #[test]
+    fn read_processed_supports_range_delta_total_and_duration_percent() {
+        let config = points_config(
+            "[history]\nenabled = true\ncapacity = 16\n",
+            r#"
+[[points]]
+id = "temp"
+parent = "Plant"
+browse_name = "Temp"
+display_name = "Temp"
+data_type = "double"
+initial_value = 0.0
+access = "read_only"
+"#,
+        );
+        let store = HistoryStore::from_config(&config).unwrap().unwrap();
+        let start = UNIX_EPOCH + Duration::from_secs(8_000);
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        store.update_data(
+            "temp",
+            HistoryUpdateMode::Insert,
+            &[
+                sample(at(0), 1.0),
+                sample(at(1), 2.0),
+                sample(at(2), 3.0),
+                sample(at(3), 4.0),
+            ],
+            None,
+        );
+        let interval = Duration::from_secs(120);
+        let read = |kind| {
+            store
+                .read_processed_page(
+                    "temp",
+                    at(0),
+                    at(120),
+                    interval,
+                    kind,
+                    AggregateConfig::default(),
+                    0,
+                )
+                .unwrap()
+        };
+        let range = read(AggregateKind::Range);
+        assert_eq!(range.samples[0].value, AggregateValue::Double(3.0));
+        let delta = read(AggregateKind::Delta);
+        assert_eq!(delta.samples[0].value, AggregateValue::Double(3.0));
+        let total = read(AggregateKind::Total);
+        match total.samples[0].value {
+            AggregateValue::Double(value) => assert!((value - 474.0).abs() < 1e-9),
+            other => panic!("预期 Double，实际 {other:?}"),
+        }
+        let duration_good = read(AggregateKind::DurationGood);
+        match duration_good.samples[0].value {
+            AggregateValue::Double(value) => assert!((value - 120_000.0).abs() < 1e-9),
+            other => panic!("预期 Double，实际 {other:?}"),
+        }
+        let duration_bad = read(AggregateKind::DurationBad);
+        assert_eq!(duration_bad.samples[0].value, AggregateValue::Double(0.0));
+        let percent_good = read(AggregateKind::PercentGood);
+        match percent_good.samples[0].value {
+            AggregateValue::Double(value) => assert!((value - 100.0).abs() < 1e-9),
+            other => panic!("预期 Double，实际 {other:?}"),
+        }
+        let percent_bad = read(AggregateKind::PercentBad);
+        assert_eq!(percent_bad.samples[0].value, AggregateValue::Double(0.0));
+
+        // 质量区间：0s Good、30s Bad、60s Good，120s 桶 -> Good 90s / Bad 30s。
+        let mixed = HistoryStore::from_config(&config).unwrap().unwrap();
+        mixed.update_data(
+            "temp",
+            HistoryUpdateMode::Insert,
+            &[
+                sample_with_quality(at(0), 1.0, PointQuality::Good),
+                sample_with_quality(at(30), 99.0, PointQuality::Bad),
+                sample_with_quality(at(60), 3.0, PointQuality::Good),
+            ],
+            None,
+        );
+        let read_mixed = |kind| {
+            mixed
+                .read_processed_page(
+                    "temp",
+                    at(0),
+                    at(120),
+                    interval,
+                    kind,
+                    AggregateConfig::default(),
+                    0,
+                )
+                .unwrap()
+        };
+        let good = read_mixed(AggregateKind::DurationGood);
+        match good.samples[0].value {
+            AggregateValue::Double(value) => assert!((value - 90_000.0).abs() < 1e-9),
+            other => panic!("预期 Double，实际 {other:?}"),
+        }
+        assert_eq!(good.samples[0].quality, PointQuality::Good);
+        let bad = read_mixed(AggregateKind::DurationBad);
+        match bad.samples[0].value {
+            AggregateValue::Double(value) => assert!((value - 30_000.0).abs() < 1e-9),
+            other => panic!("预期 Double，实际 {other:?}"),
+        }
+        let percent_good = read_mixed(AggregateKind::PercentGood);
+        match percent_good.samples[0].value {
+            AggregateValue::Double(value) => assert!((value - 75.0).abs() < 1e-9),
+            other => panic!("预期 Double，实际 {other:?}"),
+        }
+        let percent_bad = read_mixed(AggregateKind::PercentBad);
+        match percent_bad.samples[0].value {
+            AggregateValue::Double(value) => assert!((value - 25.0).abs() < 1e-9),
+            other => panic!("预期 Double，实际 {other:?}"),
+        }
+        let range = read_mixed(AggregateKind::Range);
+        assert_eq!(range.samples[0].value, AggregateValue::Double(2.0));
+        let delta = read_mixed(AggregateKind::Delta);
+        assert_eq!(delta.samples[0].value, AggregateValue::Double(2.0));
     }
 }

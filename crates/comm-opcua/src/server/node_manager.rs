@@ -1160,12 +1160,26 @@ fn aggregate_kind(node_id: &NodeId) -> Option<AggregateKind> {
         Some(AggregateKind::Average)
     } else if node_id == &NodeId::from(ObjectId::AggregateFunction_TimeAverage) {
         Some(AggregateKind::TimeAverage)
+    } else if node_id == &NodeId::from(ObjectId::AggregateFunction_Total) {
+        Some(AggregateKind::Total)
     } else if node_id == &NodeId::from(ObjectId::AggregateFunction_Minimum) {
         Some(AggregateKind::Minimum)
     } else if node_id == &NodeId::from(ObjectId::AggregateFunction_Maximum) {
         Some(AggregateKind::Maximum)
+    } else if node_id == &NodeId::from(ObjectId::AggregateFunction_Range) {
+        Some(AggregateKind::Range)
+    } else if node_id == &NodeId::from(ObjectId::AggregateFunction_Delta) {
+        Some(AggregateKind::Delta)
     } else if node_id == &NodeId::from(ObjectId::AggregateFunction_Count) {
         Some(AggregateKind::Count)
+    } else if node_id == &NodeId::from(ObjectId::AggregateFunction_DurationGood) {
+        Some(AggregateKind::DurationGood)
+    } else if node_id == &NodeId::from(ObjectId::AggregateFunction_DurationBad) {
+        Some(AggregateKind::DurationBad)
+    } else if node_id == &NodeId::from(ObjectId::AggregateFunction_PercentGood) {
+        Some(AggregateKind::PercentGood)
+    } else if node_id == &NodeId::from(ObjectId::AggregateFunction_PercentBad) {
+        Some(AggregateKind::PercentBad)
     } else {
         None
     }

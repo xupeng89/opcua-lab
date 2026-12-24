@@ -204,9 +204,16 @@ pub fn history_source_time(value: &HistoryValue) -> Option<SystemTime> {
 pub enum HistoryAggregate {
     Average,
     TimeAverage,
+    Total,
     Minimum,
     Maximum,
+    Range,
+    Delta,
     Count,
+    DurationGood,
+    DurationBad,
+    PercentGood,
+    PercentBad,
 }
 
 impl HistoryAggregate {
@@ -216,9 +223,16 @@ impl HistoryAggregate {
         match self {
             Self::Average => NodeId::from(ObjectId::AggregateFunction_Average),
             Self::TimeAverage => NodeId::from(ObjectId::AggregateFunction_TimeAverage),
+            Self::Total => NodeId::from(ObjectId::AggregateFunction_Total),
             Self::Minimum => NodeId::from(ObjectId::AggregateFunction_Minimum),
             Self::Maximum => NodeId::from(ObjectId::AggregateFunction_Maximum),
+            Self::Range => NodeId::from(ObjectId::AggregateFunction_Range),
+            Self::Delta => NodeId::from(ObjectId::AggregateFunction_Delta),
             Self::Count => NodeId::from(ObjectId::AggregateFunction_Count),
+            Self::DurationGood => NodeId::from(ObjectId::AggregateFunction_DurationGood),
+            Self::DurationBad => NodeId::from(ObjectId::AggregateFunction_DurationBad),
+            Self::PercentGood => NodeId::from(ObjectId::AggregateFunction_PercentGood),
+            Self::PercentBad => NodeId::from(ObjectId::AggregateFunction_PercentBad),
         }
     }
 }

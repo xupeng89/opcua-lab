@@ -989,6 +989,34 @@ async fn server_history_read_processed_aggregates_and_pagination() {
         Some(Variant::UInt32(value)) => assert_eq!(*value, 4),
         other => panic!("预期 UInt32，实际 {other:?}"),
     }
+    for (aggregate, expected, label) in [
+        (HistoryAggregate::Range, 3.0, "range"),
+        (HistoryAggregate::Delta, 3.0, "delta"),
+        (HistoryAggregate::Total, 474.0, "total"),
+        (HistoryAggregate::DurationGood, 120_000.0, "duration_good"),
+        (HistoryAggregate::DurationBad, 0.0, "duration_bad"),
+        (HistoryAggregate::PercentGood, 100.0, "percent_good"),
+        (HistoryAggregate::PercentBad, 0.0, "percent_bad"),
+    ] {
+        let page = read_history_processed(&client, temp.clone(), &options(aggregate, 120_000.0))
+            .await
+            .unwrap_or_else(|error| panic!("{label} 失败: {error}"));
+        assert_eq!(page.values.len(), 1, "{label}");
+        assert_eq!(
+            page.values[0].status.bits() & 0x0000_0403,
+            0x0000_0401,
+            "{label} 应设置 DataValue/Calculated 信息位"
+        );
+        match page.values[0].value.as_ref() {
+            Some(Variant::Double(value)) => {
+                assert!(
+                    (value - expected).abs() < 1e-9,
+                    "{label}: {value} != {expected}"
+                )
+            }
+            other => panic!("{label} 预期 Double，实际 {other:?}"),
+        }
+    }
 
     // 单样本 + 1ms 桶 + TimeAverage：1005 个结果，客户端自动跟随 continuation point。
     let single_port = free_port();
