@@ -223,6 +223,45 @@ impl HistoryAggregate {
     }
 }
 
+/// `readProcessed` 的 `AggregateConfiguration` 客户端配置。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HistoryAggregateConfiguration {
+    /// 为 `true` 时忽略其余字段，使用服务端默认聚合配置。
+    pub use_server_capabilities_defaults: bool,
+    /// 把 Uncertain 质量视为不可用（默认按可用处理）。
+    pub treat_uncertain_as_bad: bool,
+    /// 桶内 Bad 数据时长占比达到该百分比时，聚合结果质量判为 Bad。
+    pub percent_data_bad: u8,
+    /// 桶内可用数据时长占比达到该百分比时，聚合结果质量判为 Good，否则 Uncertain。
+    pub percent_data_good: u8,
+    /// `TimeAverage` 在桶末尾用最后两个样本的斜率外推。
+    pub use_sloped_extrapolation: bool,
+}
+
+impl Default for HistoryAggregateConfiguration {
+    fn default() -> Self {
+        Self {
+            use_server_capabilities_defaults: true,
+            treat_uncertain_as_bad: false,
+            percent_data_bad: 100,
+            percent_data_good: 100,
+            use_sloped_extrapolation: false,
+        }
+    }
+}
+
+impl HistoryAggregateConfiguration {
+    fn to_wire(self) -> AggregateConfiguration {
+        AggregateConfiguration {
+            use_server_capabilities_defaults: self.use_server_capabilities_defaults,
+            treat_uncertain_as_bad: self.treat_uncertain_as_bad,
+            percent_data_bad: self.percent_data_bad,
+            percent_data_good: self.percent_data_good,
+            use_sloped_extrapolation: self.use_sloped_extrapolation,
+        }
+    }
+}
+
 /// `readProcessed` 聚合读取参数。
 #[derive(Debug, Clone)]
 pub struct HistoryProcessedOptions {
@@ -232,6 +271,7 @@ pub struct HistoryProcessedOptions {
     pub processing_interval_ms: f64,
     pub aggregate: HistoryAggregate,
     pub timestamps_to_return: TimestampsToReturn,
+    pub aggregate_configuration: HistoryAggregateConfiguration,
 }
 
 /// 聚合读取历史值（`HistoryRead` processed），自动跟随 continuation point 直到读完。
@@ -246,10 +286,7 @@ pub async fn read_history_processed(
         end_time: system_time_to_datetime(options.end_time),
         processing_interval: options.processing_interval_ms,
         aggregate_type: Some(vec![options.aggregate.node_id()]),
-        aggregate_configuration: AggregateConfiguration {
-            use_server_capabilities_defaults: true,
-            ..AggregateConfiguration::default()
-        },
+        aggregate_configuration: options.aggregate_configuration.to_wire(),
     };
     let mut all_values = Vec::new();
     let mut continuation_point = ByteString::null();

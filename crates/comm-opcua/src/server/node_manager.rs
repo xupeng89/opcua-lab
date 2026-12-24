@@ -731,14 +731,24 @@ impl InMemoryNodeManagerImpl for LabNodeManagerImpl {
                     }
                 },
             };
-            let page =
-                match history.read_processed_page(&point_id, start, end, interval, kind, offset) {
-                    Ok(page) => page,
-                    Err(status) => {
-                        node.set_status(status);
-                        continue;
-                    }
-                };
+            let aggregate_config = crate::server::history::AggregateConfig::from_details(
+                &details.aggregate_configuration,
+            );
+            let page = match history.read_processed_page(
+                &point_id,
+                start,
+                end,
+                interval,
+                kind,
+                aggregate_config,
+                offset,
+            ) {
+                Ok(page) => page,
+                Err(status) => {
+                    node.set_status(status);
+                    continue;
+                }
+            };
             let values = page
                 .samples
                 .iter()
@@ -1136,7 +1146,7 @@ fn processed_data_value(sample: &ProcessedSample, timestamps: TimestampsToReturn
     };
     DataValue {
         value: Some(value),
-        status: Some(StatusCode::Good),
+        status: Some(quality_to_status(sample.quality)),
         source_timestamp,
         source_picoseconds: None,
         server_timestamp,

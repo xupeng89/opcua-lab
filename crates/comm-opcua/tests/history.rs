@@ -9,11 +9,12 @@ use comm_config::OpcuaConfig;
 use comm_core::{PointQuality, PointStore, PointValue};
 use comm_opcua::{
     client::{
-        ClientHandle, HistoryAggregate, HistoryProcessedOptions, HistoryReadError,
-        HistoryReadOptions, HistoryReadPage, HistoryUpdateError, NodeRef, clear_modified_history,
-        continue_history_modified, continue_history_raw, delete_raw_modified_history,
-        history_source_time, read_access_level, read_history_at_time, read_history_modified,
-        read_history_processed, read_history_raw, read_user_access_level, update_history_data,
+        ClientHandle, HistoryAggregate, HistoryAggregateConfiguration, HistoryProcessedOptions,
+        HistoryReadError, HistoryReadOptions, HistoryReadPage, HistoryUpdateError, NodeRef,
+        clear_modified_history, continue_history_modified, continue_history_raw,
+        delete_raw_modified_history, history_source_time, read_access_level, read_history_at_time,
+        read_history_modified, read_history_processed, read_history_raw, read_user_access_level,
+        update_history_data,
     },
     mapping::system_time_to_datetime,
     security::SecuritySettings,
@@ -441,6 +442,13 @@ fn history_dv(timestamp: SystemTime, value: Variant) -> DataValue {
         status: Some(StatusCode::Good),
         source_timestamp: Some(system_time_to_datetime(timestamp)),
         ..Default::default()
+    }
+}
+
+fn history_dv_with_status(timestamp: SystemTime, value: Variant, status: StatusCode) -> DataValue {
+    DataValue {
+        status: Some(status),
+        ..history_dv(timestamp, value)
     }
 }
 
@@ -897,6 +905,7 @@ async fn server_history_read_processed_aggregates_and_pagination() {
         processing_interval_ms: interval_ms,
         aggregate,
         timestamps_to_return: TimestampsToReturn::Both,
+        aggregate_configuration: HistoryAggregateConfiguration::default(),
     };
     let average = read_history_processed(
         &client,
@@ -987,6 +996,7 @@ async fn server_history_read_processed_aggregates_and_pagination() {
             processing_interval_ms: 1.0,
             aggregate: HistoryAggregate::TimeAverage,
             timestamps_to_return: TimestampsToReturn::Both,
+            aggregate_configuration: HistoryAggregateConfiguration::default(),
         },
     )
     .await
@@ -1088,4 +1098,154 @@ async fn history_sqlite_persists_across_server_restart() {
     client2.disconnect().await.expect("disconnect client 2");
     server2.shutdown().await.expect("shutdown server 2");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn history_processed_aggregate_configuration_round_trips() {
+    let port = free_port();
+    let config = test_config(port);
+    let points = points_with_history(
+        "[history]
+enabled = true
+capacity = 32
+",
+        POINTS,
+    );
+    let store = PointStore::new(64);
+    sync_points_to_store(&store, &points).unwrap();
+    let cancel = CancellationToken::new();
+    let server = start_server_instance(&config, &points, store, cancel.child_token())
+        .await
+        .expect("start server");
+    let security = SecuritySettings::from_config(&config).unwrap();
+    let client = ClientHandle::connect(&config, &security)
+        .await
+        .expect("connect client");
+    let ns = *server
+        .shared()
+        .namespaces
+        .read()
+        .unwrap()
+        .get("urn:opcua-lab:history")
+        .expect("namespace registered");
+    let temp = NodeRef::string(ns, "temp");
+    let base = UNIX_EPOCH + Duration::from_secs(1_700_900_000);
+    let at = |millis: u64| base + Duration::from_millis(millis);
+    update_history_data(
+        &client,
+        temp.clone(),
+        PerformUpdateType::Insert,
+        vec![
+            history_dv_with_status(at(0), Variant::Double(1.0), StatusCode::Good),
+            history_dv_with_status(at(10), Variant::Double(10.0), StatusCode::Bad),
+            history_dv_with_status(at(20), Variant::Double(3.0), StatusCode::Good),
+        ],
+    )
+    .await
+    .expect("insert mixed quality history");
+
+    let options = |aggregate, end, configuration| HistoryProcessedOptions {
+        start_time: base,
+        end_time: end,
+        processing_interval_ms: 100.0,
+        aggregate,
+        timestamps_to_return: TimestampsToReturn::Both,
+        aggregate_configuration: configuration,
+    };
+
+    let default = read_history_processed(
+        &client,
+        temp.clone(),
+        &options(
+            HistoryAggregate::Average,
+            at(100),
+            HistoryAggregateConfiguration::default(),
+        ),
+    )
+    .await
+    .expect("default aggregate");
+    assert_eq!(default.values.len(), 1);
+    assert!(default.values[0].status.is_uncertain());
+    match default.values[0].value.as_ref() {
+        Some(Variant::Double(value)) => assert!((value - 2.0).abs() < 1e-9),
+        other => panic!("预期 Double，实际 {other:?}"),
+    }
+
+    let bad = read_history_processed(
+        &client,
+        temp.clone(),
+        &options(
+            HistoryAggregate::Average,
+            at(100),
+            HistoryAggregateConfiguration {
+                use_server_capabilities_defaults: false,
+                percent_data_bad: 10,
+                ..HistoryAggregateConfiguration::default()
+            },
+        ),
+    )
+    .await
+    .expect("bad aggregate");
+    assert!(bad.values[0].status.is_bad());
+
+    let good = read_history_processed(
+        &client,
+        temp.clone(),
+        &options(
+            HistoryAggregate::Average,
+            at(100),
+            HistoryAggregateConfiguration {
+                use_server_capabilities_defaults: false,
+                percent_data_good: 50,
+                ..HistoryAggregateConfiguration::default()
+            },
+        ),
+    )
+    .await
+    .expect("good aggregate");
+    assert!(good.values[0].status.is_good());
+
+    // TimeAverage 的斜率外推配置：样本 1@0ms、2@50ms，桶 [0,100ms]。
+    let slope_base = base + Duration::from_secs(60);
+    let slope_at = |millis: u64| slope_base + Duration::from_millis(millis);
+    update_history_data(
+        &client,
+        temp.clone(),
+        PerformUpdateType::Insert,
+        vec![
+            history_dv(slope_at(0), Variant::Double(1.0)),
+            history_dv(slope_at(50), Variant::Double(2.0)),
+        ],
+    )
+    .await
+    .expect("insert slope history");
+    let slope_options = |use_sloped_extrapolation| HistoryProcessedOptions {
+        start_time: slope_base,
+        end_time: slope_at(100),
+        processing_interval_ms: 100.0,
+        aggregate: HistoryAggregate::TimeAverage,
+        timestamps_to_return: TimestampsToReturn::Both,
+        aggregate_configuration: HistoryAggregateConfiguration {
+            use_server_capabilities_defaults: false,
+            use_sloped_extrapolation,
+            ..HistoryAggregateConfiguration::default()
+        },
+    };
+    let stepped = read_history_processed(&client, temp.clone(), &slope_options(false))
+        .await
+        .expect("stepped time average");
+    match stepped.values[0].value.as_ref() {
+        Some(Variant::Double(value)) => assert!((value - 1.5).abs() < 1e-9),
+        other => panic!("预期 Double，实际 {other:?}"),
+    }
+    let sloped = read_history_processed(&client, temp.clone(), &slope_options(true))
+        .await
+        .expect("sloped time average");
+    match sloped.values[0].value.as_ref() {
+        Some(Variant::Double(value)) => assert!((value - 1.75).abs() < 1e-9),
+        other => panic!("预期 Double，实际 {other:?}"),
+    }
+
+    client.disconnect().await.expect("disconnect");
+    server.shutdown().await.expect("server shutdown");
 }

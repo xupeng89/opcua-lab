@@ -13,7 +13,7 @@ use std::{
 use anyhow::Result;
 use comm_core::{PointQuality, PointState, PointValue};
 use comm_points::PointsConfig;
-use opcua::types::{HistoryUpdateType, StatusCode};
+use opcua::types::{AggregateConfiguration, HistoryUpdateType, StatusCode};
 
 use crate::server::history_sqlite::{HistorySqlite, open_from_config};
 
@@ -101,11 +101,73 @@ pub enum AggregateValue {
     UInt32(u32),
 }
 
+/// `readProcessed` 的聚合配置；`use_server_capabilities_defaults = true` 时使用默认值。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AggregateConfig {
+    pub treat_uncertain_as_bad: bool,
+    pub percent_data_bad: u8,
+    pub percent_data_good: u8,
+    pub use_sloped_extrapolation: bool,
+}
+
+impl Default for AggregateConfig {
+    fn default() -> Self {
+        Self {
+            treat_uncertain_as_bad: false,
+            percent_data_bad: 100,
+            percent_data_good: 100,
+            use_sloped_extrapolation: false,
+        }
+    }
+}
+
+impl AggregateConfig {
+    /// 从 OPC UA `AggregateConfiguration` 解析；服务器默认值优先。
+    #[must_use]
+    pub fn from_details(details: &AggregateConfiguration) -> Self {
+        if details.use_server_capabilities_defaults {
+            Self::default()
+        } else {
+            Self {
+                treat_uncertain_as_bad: details.treat_uncertain_as_bad,
+                percent_data_bad: details.percent_data_bad,
+                percent_data_good: details.percent_data_good,
+                use_sloped_extrapolation: details.use_sloped_extrapolation,
+            }
+        }
+    }
+
+    fn usable(self, quality: PointQuality) -> bool {
+        quality == PointQuality::Good
+            || (!self.treat_uncertain_as_bad && quality == PointQuality::Uncertain)
+    }
+
+    /// 按桶内数据持续时间计算聚合质量百分比。
+    fn quality(self, usable_ns: i128, bad_ns: i128, total_ns: i128) -> PointQuality {
+        if total_ns <= 0 {
+            return PointQuality::Good;
+        }
+        let bad_percent = bad_ns.saturating_mul(100) / total_ns;
+        let good_percent = usable_ns.saturating_mul(100) / total_ns;
+        if bad_ns > 0
+            && (self.percent_data_bad == 0 || bad_percent >= i128::from(self.percent_data_bad))
+        {
+            return PointQuality::Bad;
+        }
+        if self.percent_data_good == 0 || good_percent >= i128::from(self.percent_data_good) {
+            PointQuality::Good
+        } else {
+            PointQuality::Uncertain
+        }
+    }
+}
+
 /// 一个聚合桶的结果。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ProcessedSample {
     pub timestamp: SystemTime,
     pub value: AggregateValue,
+    pub quality: PointQuality,
 }
 
 /// 一页 `readProcessed` 结果。
@@ -375,6 +437,7 @@ impl HistoryStore {
     /// 按处理间隔 `[start, end]` 分桶聚合（`HistoryRead` processed）。
     ///
     /// 仅统计质量 Good 的数值样本；空桶跳过；每页最多 [`MAX_VALUES_PER_READ`] 个桶结果。
+    #[allow(clippy::too_many_arguments)]
     pub fn read_processed_page(
         &self,
         point_id: &str,
@@ -382,6 +445,7 @@ impl HistoryStore {
         end: SystemTime,
         interval: Duration,
         kind: AggregateKind,
+        config: AggregateConfig,
         offset: usize,
     ) -> Result<ProcessedPage, StatusCode> {
         if start > end || interval.is_zero() {
@@ -414,10 +478,13 @@ impl HistoryStore {
                 cursor.checked_add(interval).unwrap_or(end).min(end)
             };
             let last = start == end || bucket_end >= end;
-            if let Some(value) = aggregate_bucket(samples, cursor, bucket_end, last, kind) {
+            if let Some((value, quality)) =
+                aggregate_bucket(samples, cursor, bucket_end, last, kind, config)
+            {
                 buckets.push(ProcessedSample {
                     timestamp: cursor,
                     value,
+                    quality,
                 });
             }
             if last {
@@ -681,11 +748,24 @@ fn within_deadband(current: &PointValue, previous: &PointValue, deadband: f64) -
     }
 }
 
-fn numeric_sample_value(sample: &HistorySample) -> Option<f64> {
-    if sample.quality != PointQuality::Good {
-        return None;
-    }
-    numeric_value(&sample.value)
+fn duration_nanos(from: SystemTime, to: SystemTime) -> i128 {
+    to.duration_since(from)
+        .map(|duration| i128::try_from(duration.as_nanos()).unwrap_or(i128::MAX))
+        .unwrap_or(0)
+}
+
+fn in_bucket(
+    sample: &HistorySample,
+    bucket_start: SystemTime,
+    bucket_end: SystemTime,
+    inclusive_end: bool,
+) -> bool {
+    sample.timestamp >= bucket_start
+        && if inclusive_end {
+            sample.timestamp <= bucket_end
+        } else {
+            sample.timestamp < bucket_end
+        }
 }
 
 fn aggregate_bucket(
@@ -694,99 +774,168 @@ fn aggregate_bucket(
     bucket_end: SystemTime,
     inclusive_end: bool,
     kind: AggregateKind,
-) -> Option<AggregateValue> {
-    let in_bucket = |sample: &HistorySample| {
-        sample.timestamp >= bucket_start
-            && if inclusive_end {
-                sample.timestamp <= bucket_end
+    config: AggregateConfig,
+) -> Option<(AggregateValue, PointQuality)> {
+    let bucket_samples: Vec<&HistorySample> = samples
+        .iter()
+        .filter(|sample| in_bucket(sample, bucket_start, bucket_end, inclusive_end))
+        .collect();
+    if bucket_samples.is_empty() && kind != AggregateKind::TimeAverage {
+        return None;
+    }
+    if kind == AggregateKind::TimeAverage {
+        return time_average_bucket(samples, &bucket_samples, bucket_start, bucket_end, config)
+            .map(|(value, quality)| (AggregateValue::Double(value), quality));
+    }
+    let mut total_ns = 0i128;
+    let mut usable_ns = 0i128;
+    let mut bad_ns = 0i128;
+    for (index, sample) in bucket_samples.iter().enumerate() {
+        let sample_end = bucket_samples
+            .get(index + 1)
+            .map_or(bucket_end, |next| next.timestamp.min(bucket_end));
+        let width = duration_nanos(sample.timestamp, sample_end);
+        if width > 0 {
+            total_ns += width;
+            if config.usable(sample.quality) {
+                usable_ns += width;
             } else {
-                sample.timestamp < bucket_end
-            }
-    };
-    match kind {
-        AggregateKind::TimeAverage => {
-            time_average_bucket(samples, bucket_start, bucket_end, inclusive_end)
-                .map(AggregateValue::Double)
-        }
-        kind => {
-            let values: Vec<f64> = samples
-                .iter()
-                .filter(|sample| in_bucket(sample))
-                .filter_map(numeric_sample_value)
-                .collect();
-            if values.is_empty() {
-                return None;
-            }
-            match kind {
-                AggregateKind::Average => Some(AggregateValue::Double(
-                    values.iter().sum::<f64>() / values.len() as f64,
-                )),
-                AggregateKind::Minimum => values
-                    .into_iter()
-                    .reduce(f64::min)
-                    .map(AggregateValue::Double),
-                AggregateKind::Maximum => values
-                    .into_iter()
-                    .reduce(f64::max)
-                    .map(AggregateValue::Double),
-                AggregateKind::Count => {
-                    let count = u32::try_from(values.len()).unwrap_or(u32::MAX);
-                    Some(AggregateValue::UInt32(count))
-                }
-                AggregateKind::TimeAverage => unreachable!(),
+                bad_ns += width;
             }
         }
     }
+
+    let values: Vec<f64> = bucket_samples
+        .iter()
+        .filter(|sample| config.usable(sample.quality))
+        .filter_map(|sample| numeric_value(&sample.value))
+        .collect();
+    if values.is_empty() {
+        return None;
+    }
+    let quality = config.quality(usable_ns, bad_ns, total_ns);
+    let value = match kind {
+        AggregateKind::Average => {
+            AggregateValue::Double(values.iter().sum::<f64>() / values.len() as f64)
+        }
+        AggregateKind::Minimum => {
+            AggregateValue::Double(values.into_iter().reduce(f64::min).unwrap_or(f64::NAN))
+        }
+        AggregateKind::Maximum => {
+            AggregateValue::Double(values.into_iter().reduce(f64::max).unwrap_or(f64::NAN))
+        }
+        AggregateKind::Count => {
+            AggregateValue::UInt32(u32::try_from(values.len()).unwrap_or(u32::MAX))
+        }
+        AggregateKind::TimeAverage => unreachable!(),
+    };
+    Some((value, quality))
 }
 
 fn time_average_bucket(
     samples: &[HistorySample],
+    bucket_samples: &[&HistorySample],
     bucket_start: SystemTime,
     bucket_end: SystemTime,
-    inclusive_end: bool,
-) -> Option<f64> {
-    let end_bound = if inclusive_end {
-        bucket_end
-    } else {
-        bucket_end
-            .checked_sub(Duration::from_nanos(1))
-            .unwrap_or(bucket_end)
-    };
-    let mut points: Vec<(SystemTime, f64)> = Vec::new();
-    // 桶起点之前最近的 Good 数值样本作为保持值。
-    if let Some(previous) = samples
+    config: AggregateConfig,
+) -> Option<(f64, PointQuality)> {
+    let mut usable_ns = 0i128;
+    let mut bad_ns = 0i128;
+    let mut total_ns = 0i128;
+    let mut prior_iter = samples
         .iter()
         .rev()
-        .find(|sample| sample.timestamp <= bucket_start)
-        .and_then(numeric_sample_value)
-    {
-        points.push((bucket_start, previous));
+        .filter(|sample| sample.timestamp <= bucket_start && config.usable(sample.quality))
+        .filter_map(|sample| {
+            numeric_value(&sample.value).map(|value| (value, sample.timestamp, sample.quality))
+        });
+    let mut current = prior_iter.next();
+    let mut previous = prior_iter.next();
+
+    // 桶起点之前的保持值覆盖到桶内第一条样本。
+    if let Some((_, _, quality)) = current {
+        let first_time = bucket_samples
+            .first()
+            .map_or(bucket_end, |sample| sample.timestamp);
+        let width = duration_nanos(bucket_start, first_time);
+        if width > 0 {
+            total_ns += width;
+            if config.usable(quality) {
+                usable_ns += width;
+            } else {
+                bad_ns += width;
+            }
+        }
     }
-    // 桶内（起点之后）的 Good 数值样本。
-    for sample in samples {
-        if sample.timestamp > bucket_start
-            && sample.timestamp <= end_bound
-            && let Some(value) = numeric_sample_value(sample)
+
+    let mut sum = 0.0;
+    let mut count = 0usize;
+    let mut weighted_sum = 0.0;
+    let mut weighted_ns = 0i128;
+    let mut segment_start = bucket_start;
+    for (index, sample) in bucket_samples.iter().enumerate() {
+        let sample_end = bucket_samples
+            .get(index + 1)
+            .map_or(bucket_end, |next| next.timestamp.min(bucket_end));
+        let width = duration_nanos(sample.timestamp, sample_end);
+        if width > 0 {
+            total_ns += width;
+            if config.usable(sample.quality) {
+                usable_ns += width;
+            } else {
+                bad_ns += width;
+            }
+        }
+        if !config.usable(sample.quality) {
+            continue;
+        }
+        let Some(value) = numeric_value(&sample.value) else {
+            continue;
+        };
+        if let Some((previous_value, previous_ns, previous_quality)) = current
+            && previous_ns < sample.timestamp
         {
-            points.push((sample.timestamp, value));
+            let width = duration_nanos(segment_start, sample.timestamp);
+            if width > 0 {
+                weighted_sum += previous_value * width as f64;
+                weighted_ns += width;
+            }
+            previous = Some((previous_value, previous_ns, previous_quality));
+        }
+        current = Some((value, sample.timestamp, sample.quality));
+        segment_start = sample.timestamp;
+        sum += value;
+        count += 1;
+    }
+    if let Some((current_value, current_ns, _)) = current {
+        let width = duration_nanos(segment_start, bucket_end);
+        if width > 0 {
+            let (start_value, end_value) = if config.use_sloped_extrapolation
+                && let Some((previous_value, previous_ns, _)) = previous
+                && current_ns > previous_ns
+            {
+                let slope = (current_value - previous_value)
+                    / duration_nanos(previous_ns, current_ns) as f64;
+                (
+                    current_value + slope * duration_nanos(current_ns, segment_start) as f64,
+                    current_value + slope * duration_nanos(current_ns, bucket_end) as f64,
+                )
+            } else {
+                (current_value, current_value)
+            };
+            weighted_sum += (start_value + end_value) / 2.0 * width as f64;
+            weighted_ns += width;
         }
     }
-    let (first_time, _) = *points.first()?;
-    let mut weighted = 0.0;
-    let mut total_seconds = 0.0;
-    for (index, (time, value)) in points.iter().enumerate() {
-        let next_time = points.get(index + 1).map_or(bucket_end, |(next, _)| *next);
-        let duration = next_time.duration_since(*time).ok()?.as_secs_f64();
-        if duration > 0.0 {
-            weighted += value * duration;
-            total_seconds += duration;
-        }
-    }
-    if total_seconds <= 0.0 {
-        return points.last().map(|(_, value)| *value);
-    }
-    let _ = first_time;
-    Some(weighted / total_seconds)
+    let quality = config.quality(usable_ns, bad_ns, total_ns);
+    let value = if weighted_ns > 0 {
+        weighted_sum / weighted_ns as f64
+    } else if count > 0 {
+        sum / count as f64
+    } else {
+        return None;
+    };
+    Some((value, quality))
 }
 
 fn at_time_sample(
@@ -885,6 +1034,17 @@ mod tests {
             value: PointValue::Double(value),
             quality: PointQuality::Good,
             modification: None,
+        }
+    }
+
+    fn sample_with_quality(
+        timestamp: SystemTime,
+        value: f64,
+        quality: PointQuality,
+    ) -> HistorySample {
+        HistorySample {
+            quality,
+            ..sample(timestamp, value)
         }
     }
 
@@ -1372,20 +1532,52 @@ access = "read_only"
         );
         let interval = Duration::from_secs(120);
         let average = store
-            .read_processed_page("temp", at(0), at(120), interval, AggregateKind::Average, 0)
+            .read_processed_page(
+                "temp",
+                at(0),
+                at(120),
+                interval,
+                AggregateKind::Average,
+                AggregateConfig::default(),
+                0,
+            )
             .unwrap();
         assert_eq!(average.samples.len(), 1);
         assert_eq!(average.samples[0].value, AggregateValue::Double(2.5));
         let minimum = store
-            .read_processed_page("temp", at(0), at(120), interval, AggregateKind::Minimum, 0)
+            .read_processed_page(
+                "temp",
+                at(0),
+                at(120),
+                interval,
+                AggregateKind::Minimum,
+                AggregateConfig::default(),
+                0,
+            )
             .unwrap();
         assert_eq!(minimum.samples[0].value, AggregateValue::Double(1.0));
         let maximum = store
-            .read_processed_page("temp", at(0), at(120), interval, AggregateKind::Maximum, 0)
+            .read_processed_page(
+                "temp",
+                at(0),
+                at(120),
+                interval,
+                AggregateKind::Maximum,
+                AggregateConfig::default(),
+                0,
+            )
             .unwrap();
         assert_eq!(maximum.samples[0].value, AggregateValue::Double(4.0));
         let count = store
-            .read_processed_page("temp", at(0), at(120), interval, AggregateKind::Count, 0)
+            .read_processed_page(
+                "temp",
+                at(0),
+                at(120),
+                interval,
+                AggregateKind::Count,
+                AggregateConfig::default(),
+                0,
+            )
             .unwrap();
         assert_eq!(count.samples[0].value, AggregateValue::UInt32(4));
 
@@ -1404,6 +1596,7 @@ access = "read_only"
                 at(0) + Duration::from_millis(1005),
                 Duration::from_millis(1),
                 AggregateKind::TimeAverage,
+                AggregateConfig::default(),
                 0,
             )
             .unwrap();
@@ -1416,6 +1609,7 @@ access = "read_only"
                 at(0) + Duration::from_millis(1005),
                 Duration::from_millis(1),
                 AggregateKind::TimeAverage,
+                AggregateConfig::default(),
                 page.next_offset.unwrap(),
             )
             .unwrap();
@@ -1425,6 +1619,212 @@ access = "read_only"
             AggregateValue::Double(value) => assert!((value - 7.0).abs() < 1e-9),
             other => panic!("预期 Double，实际 {other:?}"),
         }
+    }
+
+    #[test]
+    fn aggregate_config_controls_quality_percentages_and_uncertain_values() {
+        let config = base_points("");
+        let store = HistoryStore::from_config(&config).unwrap().unwrap();
+        let start = UNIX_EPOCH + Duration::from_secs(8_000);
+        let at = |millis: u64| start + Duration::from_millis(millis);
+        store.update_data(
+            "temp",
+            HistoryUpdateMode::Insert,
+            &[
+                sample(at(0), 1.0),
+                sample_with_quality(at(10), 10.0, PointQuality::Bad),
+                sample(at(20), 3.0),
+            ],
+            None,
+        );
+        let interval = Duration::from_millis(100);
+        let aggregate = |aggregate_config| {
+            store
+                .read_processed_page(
+                    "temp",
+                    at(0),
+                    at(100),
+                    interval,
+                    AggregateKind::Average,
+                    aggregate_config,
+                    0,
+                )
+                .unwrap()
+        };
+
+        let uncertain = aggregate(AggregateConfig::default());
+        assert_eq!(uncertain.samples[0].value, AggregateValue::Double(2.0));
+        assert_eq!(uncertain.samples[0].quality, PointQuality::Uncertain);
+
+        // 三段时长 10ms / 10ms / 80ms，Bad 占 10%。
+        let bad = aggregate(AggregateConfig {
+            percent_data_bad: 10,
+            ..AggregateConfig::default()
+        });
+        assert_eq!(bad.samples[0].quality, PointQuality::Bad);
+
+        let good = aggregate(AggregateConfig {
+            percent_data_good: 50,
+            ..AggregateConfig::default()
+        });
+        assert_eq!(good.samples[0].quality, PointQuality::Good);
+
+        let uncertain_store = HistoryStore::from_config(&config).unwrap().unwrap();
+        uncertain_store.update_data(
+            "temp",
+            HistoryUpdateMode::Insert,
+            &[
+                sample(at(0), 1.0),
+                sample_with_quality(at(10), 10.0, PointQuality::Uncertain),
+                sample(at(20), 3.0),
+            ],
+            None,
+        );
+        let treat_as_bad = uncertain_store
+            .read_processed_page(
+                "temp",
+                at(0),
+                at(100),
+                interval,
+                AggregateKind::Average,
+                AggregateConfig {
+                    treat_uncertain_as_bad: true,
+                    ..AggregateConfig::default()
+                },
+                0,
+            )
+            .unwrap();
+        assert_eq!(treat_as_bad.samples[0].value, AggregateValue::Double(2.0));
+        let keep_uncertain = uncertain_store
+            .read_processed_page(
+                "temp",
+                at(0),
+                at(100),
+                interval,
+                AggregateKind::Average,
+                AggregateConfig::default(),
+                0,
+            )
+            .unwrap();
+        match keep_uncertain.samples[0].value {
+            AggregateValue::Double(value) => {
+                assert!((value - (14.0 / 3.0)).abs() < 1e-9);
+            }
+            other => panic!("预期 Double，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn aggregate_config_time_average_weights_hold_quality_duration() {
+        let config = base_points("");
+        let store = HistoryStore::from_config(&config).unwrap().unwrap();
+        let start = UNIX_EPOCH + Duration::from_secs(8_050);
+        let at = |millis: i128| {
+            if millis >= 0 {
+                start + Duration::from_millis(millis as u64)
+            } else {
+                start - Duration::from_millis((-millis) as u64)
+            }
+        };
+        store.update_data(
+            "temp",
+            HistoryUpdateMode::Insert,
+            &[
+                sample(at(-100), 1.0),
+                sample_with_quality(at(90), 10.0, PointQuality::Bad),
+            ],
+            None,
+        );
+        // 保持值覆盖 [0,90ms]，Bad 样本仅占 [90,100ms]：可用时长 90%。
+        let default = store
+            .read_processed_page(
+                "temp",
+                at(0),
+                at(100),
+                Duration::from_millis(100),
+                AggregateKind::TimeAverage,
+                AggregateConfig::default(),
+                0,
+            )
+            .unwrap();
+        assert_eq!(default.samples[0].value, AggregateValue::Double(1.0));
+        assert_eq!(default.samples[0].quality, PointQuality::Uncertain);
+        let good = store
+            .read_processed_page(
+                "temp",
+                at(0),
+                at(100),
+                Duration::from_millis(100),
+                AggregateKind::TimeAverage,
+                AggregateConfig {
+                    percent_data_good: 90,
+                    ..AggregateConfig::default()
+                },
+                0,
+            )
+            .unwrap();
+        assert_eq!(good.samples[0].quality, PointQuality::Good);
+    }
+
+    #[test]
+    fn aggregate_config_sloped_extrapolation_extends_time_average() {
+        let config = base_points("");
+        let store = HistoryStore::from_config(&config).unwrap().unwrap();
+        let start = UNIX_EPOCH + Duration::from_secs(8_100);
+        let at = |millis: u64| start + Duration::from_millis(millis);
+        store.update_data(
+            "temp",
+            HistoryUpdateMode::Insert,
+            &[sample(at(0), 1.0), sample(at(50), 2.0)],
+            None,
+        );
+        let interval = Duration::from_millis(100);
+        let aggregate = |use_sloped_extrapolation| {
+            store
+                .read_processed_page(
+                    "temp",
+                    at(0),
+                    at(100),
+                    interval,
+                    AggregateKind::TimeAverage,
+                    AggregateConfig {
+                        use_sloped_extrapolation,
+                        ..AggregateConfig::default()
+                    },
+                    0,
+                )
+                .unwrap()
+        };
+        let stepped = aggregate(false);
+        assert_eq!(stepped.samples[0].value, AggregateValue::Double(1.5));
+        let sloped = aggregate(true);
+        assert_eq!(sloped.samples[0].value, AggregateValue::Double(1.75));
+    }
+
+    #[test]
+    fn aggregate_config_reads_details_and_server_defaults() {
+        let details = AggregateConfiguration {
+            use_server_capabilities_defaults: false,
+            treat_uncertain_as_bad: true,
+            percent_data_bad: 30,
+            percent_data_good: 50,
+            use_sloped_extrapolation: true,
+        };
+        let config = AggregateConfig::from_details(&details);
+        assert!(config.treat_uncertain_as_bad);
+        assert_eq!(config.percent_data_bad, 30);
+        assert_eq!(config.percent_data_good, 50);
+        assert!(config.use_sloped_extrapolation);
+
+        let defaults = AggregateConfiguration {
+            use_server_capabilities_defaults: true,
+            ..details
+        };
+        let config = AggregateConfig::from_details(&defaults);
+        assert!(!config.treat_uncertain_as_bad);
+        assert_eq!(config.percent_data_bad, 100);
+        assert_eq!(config.percent_data_good, 100);
+        assert!(!config.use_sloped_extrapolation);
     }
 
     #[test]

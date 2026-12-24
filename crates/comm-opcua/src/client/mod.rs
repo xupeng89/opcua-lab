@@ -54,10 +54,11 @@ pub use events::{
 };
 pub use handle::{AsyncClient, ClientHandle};
 pub use history::{
-    DEFAULT_HISTORY_MAX_VALUES, HistoryAggregate, HistoryEventOptions, HistoryModificationInfo,
-    HistoryModifiedPage, HistoryModifiedValue, HistoryProcessedOptions, HistoryReadError,
-    HistoryReadOptions, HistoryReadPage, HistoryUpdateError, HistoryUpdateOutcome, HistoryValue,
-    clear_modified_history, continue_history_modified, continue_history_raw, delete_event_history,
+    DEFAULT_HISTORY_MAX_VALUES, HistoryAggregate, HistoryAggregateConfiguration,
+    HistoryEventOptions, HistoryModificationInfo, HistoryModifiedPage, HistoryModifiedValue,
+    HistoryProcessedOptions, HistoryReadError, HistoryReadOptions, HistoryReadPage,
+    HistoryUpdateError, HistoryUpdateOutcome, HistoryValue, clear_modified_history,
+    continue_history_modified, continue_history_raw, delete_event_history,
     delete_raw_modified_history, history_source_time, read_event_history,
     read_event_history_with_filter, read_history_at_time, read_history_modified,
     read_history_processed, read_history_raw, update_history_data,
