@@ -549,8 +549,12 @@ impl SecuritySettings {
     }
 
     /// 生成服务端/客户端可用的临时 PKI 目录布局（仅本端证书/私钥 + 预先规范化的 trusted）。
-    pub(crate) fn prepare_pki_dir(&self, label: &str) -> Result<PkiLayout> {
-        PkiLayout::prepare(self, label)
+    ///
+    /// `trust_own_cert` 仅供服务端使用：async-opcua 0.20.1 服务端的信任库只按 `trusted/`
+    /// 下的精确指纹文件判定（不走 CA 链），而 Server TUI 的本机监控连接复用服务端自身
+    /// 证书当客户端证书，必须把自身证书也放进 `trusted/`，否则监控连接会被服务端自己拒绝。
+    pub(crate) fn prepare_pki_dir(&self, label: &str, trust_own_cert: bool) -> Result<PkiLayout> {
+        PkiLayout::prepare(self, label, trust_own_cert)
     }
 }
 
@@ -695,7 +699,11 @@ pub(crate) struct PkiLayout {
 }
 
 impl PkiLayout {
-    pub(crate) fn prepare(security: &SecuritySettings, label: &str) -> Result<Self> {
+    pub(crate) fn prepare(
+        security: &SecuritySettings,
+        label: &str,
+        trust_own_cert: bool,
+    ) -> Result<Self> {
         use std::sync::atomic::{AtomicU64, Ordering};
         static SEQ: AtomicU64 = AtomicU64::new(1);
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
@@ -725,6 +733,10 @@ impl PkiLayout {
             } else {
                 cert_bytes
             };
+            if trust_own_cert && let Ok(x509) = X509::from_der(&cert_der) {
+                let name = CertificateStore::cert_file_name(&x509);
+                let _ = fs::write(root.join("trusted").join(name), &cert_der);
+            }
             fs::write(root.join(&certificate_rel), cert_der)?;
             let key_bytes = fs::read(key_path)
                 .with_context(|| format!("读取私钥失败: {}", key_path.display()))?;

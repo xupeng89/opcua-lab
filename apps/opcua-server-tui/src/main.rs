@@ -11,7 +11,7 @@ use comm_opcua::{
     client::{EventOptions, SubscriptionOptions},
     managed::{ConnectionEvent, ManagedConnection, run_managed_connection},
     reliability::ReliabilitySettings,
-    security::{ADMIN_ROLE, SecuritySettings},
+    security::{ADMIN_ROLE, CertificateInfo, SecuritySettings},
 };
 use comm_tui::{
     input::spawn_keyboard,
@@ -28,6 +28,7 @@ use ratatui::Frame;
 use std::{
     collections::VecDeque,
     io::{BufRead, BufReader, Read},
+    net::IpAddr,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -297,6 +298,101 @@ fn monitor_security(opcua: &OpcuaConfig) -> Result<SecuritySettings> {
     Ok(security)
 }
 
+/// Server TUI 本机监控连接用的 endpoint。
+///
+/// 配置里的 endpoint 是监听地址（如 `opc.tcp://0.0.0.0:8840`），而带用户名认证的安全连接
+/// 会拿 endpoint URL 的主机名校验服务端证书 SAN；开发用服务端证书按 CTT 要求不含
+/// `localhost` / `127.0.0.1` / `0.0.0.0`，只有局域网 IP 与 Application URI，直接用监听
+/// 通配地址去连会一直“Reconnecting”。通配主机在这里换成服务端证书 SAN 里本机可用的地址。
+fn monitor_endpoint(opcua: &OpcuaConfig) -> String {
+    let endpoint = opcua.endpoint.trim();
+    if !endpoint_host(endpoint).is_some_and(is_wildcard_host) {
+        return endpoint.to_owned();
+    }
+    let host = monitor_host_from_cert(opcua).unwrap_or_else(|| "127.0.0.1".to_owned());
+    replace_endpoint_host(endpoint, &host)
+}
+
+/// endpoint 的主机部分（去掉 scheme、端口、路径与 IPv6 方括号）。
+fn endpoint_host(endpoint: &str) -> Option<&str> {
+    let rest = endpoint.split_once("://")?.1;
+    let authority = rest.split('/').next().unwrap_or(rest);
+    if let Some(stripped) = authority.strip_prefix('[') {
+        Some(stripped.split(']').next().unwrap_or(stripped))
+    } else {
+        Some(authority.split(':').next().unwrap_or(authority))
+    }
+}
+
+fn is_wildcard_host(host: &str) -> bool {
+    matches!(host, "0.0.0.0" | "::" | "[::]")
+}
+
+/// 替换 endpoint 的主机部分，保留 scheme、端口与路径。
+fn replace_endpoint_host(endpoint: &str, host: &str) -> String {
+    let Some((scheme, rest)) = endpoint.split_once("://") else {
+        return endpoint.to_owned();
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(index) => rest.split_at(index),
+        None => (rest, ""),
+    };
+    let port_suffix = if let Some(stripped) = authority.strip_prefix('[') {
+        stripped
+            .find(']')
+            .map(|index| &stripped[index + 1..])
+            .unwrap_or("")
+    } else {
+        authority
+            .find(':')
+            .map(|index| &authority[index..])
+            .unwrap_or("")
+    };
+    let host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    };
+    format!("{scheme}://{host}{port_suffix}{path}")
+}
+
+/// 从服务端证书 SAN 里选本机监控连接的主机：优先本机当前 IPv4，其次回环，再退到首个条目。
+fn monitor_host_from_cert(opcua: &OpcuaConfig) -> Option<String> {
+    if opcua.security_policy.eq_ignore_ascii_case("none") {
+        return None;
+    }
+    let path = opcua.security.as_ref()?.certificate.as_deref()?;
+    let bytes = std::fs::read(path).ok()?;
+    let info = comm_opcua::security::inspect(&bytes).ok()?;
+    let local = comm_opcua::client::local_ipv4().map(IpAddr::V4);
+    select_monitor_host(&info, local)
+}
+
+fn select_monitor_host(info: &CertificateInfo, local: Option<IpAddr>) -> Option<String> {
+    if let Some(local) = local
+        && info.ip_addresses.contains(&local)
+    {
+        return Some(local.to_string());
+    }
+    if info
+        .ip_addresses
+        .contains(&IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
+    {
+        return Some("127.0.0.1".to_owned());
+    }
+    if let Some(ip) = info.ip_addresses.iter().find(|ip| !ip.is_unspecified()) {
+        return Some(ip.to_string());
+    }
+    if info
+        .dns_names
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case("localhost"))
+    {
+        return Some("localhost".to_owned());
+    }
+    info.dns_names.first().cloned()
+}
+
 /// 把其他 Server 的连接事件写回共享汇总状态。
 fn apply_peer_event(summaries: &Mutex<Vec<ServerSummary>>, event: ConnectionEvent) {
     let Ok(mut summaries) = summaries.lock() else {
@@ -419,6 +515,7 @@ fn main() -> Result<()> {
     let security_lines =
         comm_opcua::security::ServerSecurityPrecheck::new(&connection_id, opcua).lines();
     let endpoint = opcua.endpoint.clone();
+    let connect_endpoint = monitor_endpoint(opcua);
     let application_uri = opcua.application_uri.clone();
     let namespace_uris = opcua.namespace_uris.clone();
     let namespace_aliases = opcua.namespace_aliases.clone();
@@ -435,7 +532,7 @@ fn main() -> Result<()> {
         }
         peer_connections.push(ManagedConnection {
             id: peer_id.to_owned(),
-            endpoint: peer_opcua.endpoint.clone(),
+            endpoint: monitor_endpoint(peer_opcua),
             namespace_uris: peer_opcua.namespace_uris.clone(),
             namespace_aliases: peer_opcua.namespace_aliases.clone(),
             subscription: SubscriptionOptions::default(),
@@ -563,7 +660,7 @@ fn main() -> Result<()> {
     app.log("Server process started; OPC UA monitor uses a local client connection");
     app.log("Session counts exclude this TUI's own monitor connection");
     app.log(format!(
-        "Monitoring Server connection {connection_id} ({endpoint}); --server <id> selects another"
+        "Monitoring Server connection {connection_id} ({connect_endpoint}); --server <id> selects another"
     ));
     app.log("Security page: S opens certificate / rejected list");
     for line in &security_lines {
@@ -684,7 +781,7 @@ fn main() -> Result<()> {
             capture_keys,
         };
         tokio::select! {
-            result = run(&endpoint, &namespace_uris, &namespace_aliases, &role, &mut app, &mut keys_rx, &mut ui, SubscriptionOptions::default(), EventOptions::default(), ReliabilitySettings::default(), Some(&mut server_logs), security, discovery, None, None, None) => result,
+            result = run(&connect_endpoint, &namespace_uris, &namespace_aliases, &role, &mut app, &mut keys_rx, &mut ui, SubscriptionOptions::default(), EventOptions::default(), ReliabilitySettings::default(), Some(&mut server_logs), security, discovery, None, None, None) => result,
             status = async { loop { tokio::time::sleep(Duration::from_secs(1)).await; if let Ok(Some(status))=server.child.try_wait() { return status; } } } => {
                 // 子进程退出后给日志读取线程一点收尾时间，把最后几行带给用户，
                 // 避免只剩一句误导性的 “Server process exited”。
@@ -730,5 +827,71 @@ mod tests {
         assert!(load_tui_config(&path, true, false).is_err());
 
         let _ = std::fs::remove_file(path);
+    }
+
+    fn cert_info(ips: &[&str], dns: &[&str]) -> CertificateInfo {
+        CertificateInfo {
+            subject_common_name: Some("server".into()),
+            issuer_common_name: Some("ca".into()),
+            not_before_unix: 0,
+            not_after_unix: 0,
+            sha256_fingerprint: String::new(),
+            self_signed: false,
+            application_uris: vec!["urn:dtsp:opcua:server:main".into()],
+            dns_names: dns.iter().map(|name| (*name).to_owned()).collect(),
+            ip_addresses: ips.iter().map(|ip| ip.parse::<IpAddr>().unwrap()).collect(),
+            is_ca: false,
+        }
+    }
+
+    #[test]
+    fn monitor_endpoint_replaces_wildcard_host_and_keeps_rest() {
+        assert_eq!(endpoint_host("opc.tcp://0.0.0.0:8840"), Some("0.0.0.0"));
+        assert!(is_wildcard_host("0.0.0.0"));
+        assert!(is_wildcard_host("::"));
+        assert!(!is_wildcard_host("127.0.0.1"));
+        assert_eq!(
+            replace_endpoint_host("opc.tcp://0.0.0.0:8840", "192.0.2.10"),
+            "opc.tcp://192.0.2.10:8840"
+        );
+        assert_eq!(
+            replace_endpoint_host("opc.tcp://0.0.0.0:8840/opcua-lab", "192.0.2.10"),
+            "opc.tcp://192.0.2.10:8840/opcua-lab"
+        );
+        assert_eq!(
+            replace_endpoint_host("opc.tcp://[::]:8840/x", "::1"),
+            "opc.tcp://[::1]:8840/x"
+        );
+    }
+
+    #[test]
+    fn select_monitor_host_prefers_local_ip_then_loopback_then_first_san() {
+        let local: IpAddr = "192.0.2.10".parse().unwrap();
+        let info = cert_info(&["198.51.100.7", "192.0.2.10"], &["localhost"]);
+        assert_eq!(
+            select_monitor_host(&info, Some(local)),
+            Some("192.0.2.10".into())
+        );
+
+        let other_local: IpAddr = "203.0.113.1".parse().unwrap();
+        assert_eq!(
+            select_monitor_host(&info, Some(other_local)),
+            Some("198.51.100.7".into())
+        );
+
+        let with_loopback = cert_info(&["198.51.100.7", "127.0.0.1"], &[]);
+        assert_eq!(
+            select_monitor_host(&with_loopback, Some(other_local)),
+            Some("127.0.0.1".into())
+        );
+
+        let dns_only = cert_info(&[], &["opcua.example", "localhost"]);
+        assert_eq!(
+            select_monitor_host(&dns_only, Some(other_local)),
+            Some("localhost".into())
+        );
+
+        let empty = cert_info(&[], &[]);
+        assert_eq!(select_monitor_host(&empty, Some(other_local)), None);
     }
 }

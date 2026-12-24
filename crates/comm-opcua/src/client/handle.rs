@@ -81,7 +81,7 @@ impl ClientHandle {
         };
 
         let pki = security
-            .prepare_pki_dir("client")
+            .prepare_pki_dir("client", false)
             .map_err(|error| OpcuaError::Configuration(format!("{error:#}")))?;
         let mut builder = ClientBuilder::new()
             .application_name("opcua-lab-client")
