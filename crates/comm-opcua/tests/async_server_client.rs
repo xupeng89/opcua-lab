@@ -29,6 +29,7 @@ fn test_points() -> PointsConfig {
 id = "plant"
 browse_name = "Plant"
 display_name = "Plant"
+description = "工厂对象描述"
 
 [[points]]
 id = "temp"
@@ -106,6 +107,21 @@ async fn server_client_read_write_and_subscription() {
         .await
         .expect("read description");
     assert_eq!(desc.value, Some(Variant::String("入口温度".into())));
+
+    let plant_desc_node = NodeId::new(ns, "plant.__meta.Description");
+    let plant_desc = client
+        .read_value(&plant_desc_node)
+        .await
+        .expect("read object description property");
+    assert_eq!(plant_desc.status, Some(StatusCode::Good));
+    assert_eq!(
+        plant_desc.value,
+        Some(Variant::String("工厂对象描述".into()))
+    );
+    let plant_meta = comm_opcua::client::read_point_metadata(&client, NodeRef::string(ns, "plant"))
+        .await
+        .expect("read object metadata");
+    assert_eq!(plant_meta.description.as_deref(), Some("工厂对象描述"));
 
     let status = client
         .write_value(&node, Variant::Double(42.25))
