@@ -1,10 +1,11 @@
 //! 节点属性读取：DataType / AccessLevel / UserAccessLevel / ValueRank，以及点位元数据。
 
 use anyhow::{Context, Result};
+use comm_points::EngineeringRange;
 use opcua::types::{
-    AttributeId, BrowseDescription, BrowseDirection, DataTypeId, DataValue, EnumValueType,
-    NodeClass as UaNodeClass, NodeId, ReadValueId, ReferenceTypeId, StructureDefinition,
-    TimestampsToReturn, Variant, VariantScalarTypeId,
+    AttributeId, BrowseDescription, BrowseDirection, DataTypeId, DataValue, EUInformation,
+    EnumValueType, NodeClass as UaNodeClass, NodeId, Range, ReadValueId, ReferenceTypeId,
+    StructureDefinition, TimestampsToReturn, Variant, VariantScalarTypeId,
 };
 
 use crate::client::handle::ClientHandle;
@@ -63,12 +64,14 @@ pub struct EnumValue {
     pub label: String,
 }
 
-/// 点位元数据：描述、工程单位、用途分类，以及运行期解析出的命名空间索引。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// 点位元数据：描述、工程单位、工程量程、用途分类，以及运行期解析出的命名空间索引。
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct PointMetadata {
     pub description: Option<String>,
     pub engineering_unit: Option<String>,
     pub engineering_unit_id: Option<i32>,
+    /// 标准 `EURange` 属性解析出的工程量程。
+    pub engineering_range: Option<EngineeringRange>,
     pub point_kind: Option<String>,
     pub io_type: Option<String>,
     pub enum_values: Option<Vec<EnumValue>>,
@@ -266,7 +269,7 @@ pub async fn read_point_metadata_with_data_type(
         let property_name = reference.browse_name.name.to_string();
         if !matches!(
             property_name.as_str(),
-            "Description" | "EngineeringUnits" | "PointKind" | "IoType"
+            "Description" | "EngineeringUnits" | "EURange" | "PointKind" | "IoType"
         ) {
             continue;
         }
@@ -279,7 +282,24 @@ pub async fn read_point_metadata_with_data_type(
         match property_name.as_str() {
             "Description" => metadata.description = Some(variant_to_string(&variant)),
             "EngineeringUnits" => {
-                metadata.engineering_unit = Some(variant_to_string(&variant));
+                if let Variant::ExtensionObject(object) = &variant
+                    && let Some(info) = object.inner_as::<EUInformation>()
+                {
+                    metadata.engineering_unit = Some(info.display_name.text.to_string());
+                    metadata.engineering_unit_id = Some(info.unit_id);
+                } else {
+                    metadata.engineering_unit = Some(variant_to_string(&variant));
+                }
+            }
+            "EURange" => {
+                if let Variant::ExtensionObject(object) = &variant
+                    && let Some(range) = object.inner_as::<Range>()
+                {
+                    let value = EngineeringRange::new(range.low, range.high);
+                    if value.is_valid() {
+                        metadata.engineering_range = Some(value);
+                    }
+                }
             }
             "PointKind" => metadata.point_kind = Some(variant_to_string(&variant)),
             "IoType" => metadata.io_type = Some(variant_to_string(&variant)),

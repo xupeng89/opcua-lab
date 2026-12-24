@@ -771,6 +771,17 @@ fn default_max_heartbeat_failures() -> u32 {
     2
 }
 
+/// 订阅死区类型：绝对死区或基于 EURange 的百分比死区。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubscriptionDeadbandType {
+    /// 变化量绝对值不超过 `deadband` 时抑制（默认）。
+    #[default]
+    Absolute,
+    /// 变化量占 `EURange` 百分比不超过 `deadband`（0–100）时抑制。
+    Percent,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SubscriptionConfig {
@@ -789,12 +800,15 @@ pub struct SubscriptionConfig {
     /// 无数据时的 keep-alive 周期数（× 发布间隔）。
     #[serde(default = "default_max_keep_alive_count")]
     pub max_keep_alive_count: u32,
-    /// 数值型标量点位的绝对死区；缺省关闭。
+    /// 数值型标量点位的死区；缺省关闭。
     ///
-    /// 只作用于 Int32 / Int64 / Double 标量监控项：变化幅度小于该值不上报，
+    /// 只作用于 Int32 / Int64 / Double 标量监控项：变化幅度未超过该值不上报，
     /// 状态码变化仍会立即上报。数组、Boolean、String 点位会跳过该过滤器。
     #[serde(default)]
     pub deadband: Option<f64>,
+    /// 死区类型；缺省为 `absolute`，`percent` 时 `deadband` 取 0–100 的百分比并按点位 `EURange` 计算。
+    #[serde(default)]
+    pub deadband_type: SubscriptionDeadbandType,
 }
 
 fn default_publishing_interval_ms() -> u64 {

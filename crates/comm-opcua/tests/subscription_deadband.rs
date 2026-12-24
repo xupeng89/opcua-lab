@@ -3,14 +3,17 @@
 
 use std::{collections::HashMap, time::Duration};
 
-use comm_config::OpcuaConfig;
+use comm_config::{OpcuaConfig, SubscriptionDeadbandType};
 use comm_core::{PointQuality, PointStore, PointValue};
 use comm_opcua::{
-    client::{ClientHandle, NodeRef, PointUpdate, SubscriptionOptions, SubscriptionSession},
+    client::{
+        ClientHandle, NodeRef, PointUpdate, SubscriptionOptions, SubscriptionSession,
+        read_point_metadata,
+    },
     security::SecuritySettings,
     server::{start_server_instance, sync_points_to_store},
 };
-use comm_points::PointsConfig;
+use comm_points::{EngineeringRange, PointsConfig};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -55,6 +58,18 @@ display_name = "Curve"
 data_type = "double_array"
 initial_value = [1.0, 2.0]
 access = "read_write"
+
+[[points]]
+id = "temp_range"
+parent = "plant"
+browse_name = "TemperatureRange"
+display_name = "TemperatureRange"
+data_type = "double"
+initial_value = 50.0
+access = "read_write"
+engineering_unit = "°C"
+engineering_unit_id = 4408652
+engineering_range = { low = 0.0, high = 100.0 }
 "#;
 
 fn free_port() -> u16 {
@@ -276,4 +291,126 @@ async fn subscription_deadband_filters_numeric_scalars_only() {
     subscription.shutdown().await;
     client.disconnect().await.expect("disconnect");
     server.shutdown().await.expect("server shutdown");
+}
+
+#[tokio::test]
+async fn subscription_percent_deadband_uses_eurange_and_falls_back_without_range() {
+    let port = free_port();
+    let config = test_config(port);
+    let points: PointsConfig = toml::from_str(POINTS).unwrap();
+    let store = PointStore::new(256);
+    sync_points_to_store(&store, &points).unwrap();
+    let cancel = CancellationToken::new();
+    let server = start_server_instance(&config, &points, store.clone(), cancel.child_token())
+        .await
+        .expect("start server");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let security = SecuritySettings::from_config(&config).unwrap();
+    let client = ClientHandle::connect(&config, &security)
+        .await
+        .expect("connect client");
+    let ns = *server
+        .shared()
+        .namespaces
+        .read()
+        .unwrap()
+        .get("urn:opcua-lab:subscription-deadband")
+        .expect("primary namespace registered");
+
+    // 标准 EUInformation 与 EURange 属性可被客户端解析。
+    let metadata = read_point_metadata(&client, NodeRef::string(ns, "temp_range"))
+        .await
+        .expect("read point metadata");
+    assert_eq!(metadata.engineering_unit.as_deref(), Some("°C"));
+    assert_eq!(metadata.engineering_unit_id, Some(4_408_652));
+    assert_eq!(
+        metadata.engineering_range,
+        Some(EngineeringRange::new(0.0, 100.0))
+    );
+
+    let (tx, mut rx) = mpsc::channel(64);
+    let options = SubscriptionOptions {
+        publishing_interval: Duration::from_millis(100),
+        sampling_interval: Some(Duration::from_millis(50)),
+        queue_size: 1,
+        deadband: Some(10.0),
+        deadband_type: SubscriptionDeadbandType::Percent,
+        ..SubscriptionOptions::default()
+    };
+    let subscription = SubscriptionSession::start(
+        &client,
+        &[
+            ("temp_range".to_owned(), NodeRef::string(ns, "temp_range")),
+            ("temp".to_owned(), NodeRef::string(ns, "temp")),
+        ],
+        tx,
+        options,
+    )
+    .await
+    .expect("start subscription with percent deadband");
+
+    let initial = collect_for(&mut rx, Duration::from_millis(350)).await;
+    for point_id in ["temp_range", "temp"] {
+        assert!(
+            initial.iter().any(|update| update.point_id == point_id),
+            "初始值应包含 {point_id}: {initial:?}"
+        );
+    }
+
+    // 10% × (100 - 0) = 10，变化 8 被抑制。
+    store
+        .update_with_quality("temp_range", PointValue::Double(58.0), PointQuality::Good)
+        .unwrap();
+    let suppressed = collect_for(&mut rx, Duration::from_millis(350)).await;
+    assert!(
+        !suppressed
+            .iter()
+            .any(|update| update.point_id == "temp_range"),
+        "小于百分比死区的变化不应上报: {suppressed:?}"
+    );
+
+    // 缺少 EURange 的数值点位自动回退为无过滤器，变化仍正常上报。
+    store
+        .update_with_quality("temp", PointValue::Double(25.0), PointQuality::Good)
+        .unwrap();
+    let updated = wait_for_point(&mut rx, "temp", |update| {
+        update.value.as_deref() == Some("25")
+    })
+    .await;
+    assert_eq!(updated.quality, PointQuality::Good);
+
+    // 变化 12 超过阈值，正常上报。
+    store
+        .update_with_quality("temp_range", PointValue::Double(62.0), PointQuality::Good)
+        .unwrap();
+    let updated = wait_for_point(&mut rx, "temp_range", |update| {
+        update.value.as_deref() == Some("62")
+    })
+    .await;
+    assert_eq!(updated.quality, PointQuality::Good);
+
+    // 相对最近上报值 62，变化 3 继续被抑制，13 才上报。
+    store
+        .update_with_quality("temp_range", PointValue::Double(65.0), PointQuality::Good)
+        .unwrap();
+    let suppressed = collect_for(&mut rx, Duration::from_millis(350)).await;
+    assert!(
+        !suppressed
+            .iter()
+            .any(|update| update.point_id == "temp_range"),
+        "小于百分比死区的变化不应上报: {suppressed:?}"
+    );
+    store
+        .update_with_quality("temp_range", PointValue::Double(75.0), PointQuality::Good)
+        .unwrap();
+    let updated = wait_for_point(&mut rx, "temp_range", |update| {
+        update.value.as_deref() == Some("75")
+    })
+    .await;
+    assert_eq!(updated.quality, PointQuality::Good);
+
+    subscription.shutdown().await;
+    client.disconnect().await.expect("disconnect client");
+    server.shutdown().await.expect("shutdown server");
 }

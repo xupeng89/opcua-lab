@@ -26,10 +26,10 @@ use opcua::{
         },
     },
     types::{
-        AttributeId, DataTypeId, EnumDefinition, EnumField, EnumValueType, LocalizedText,
-        MessageSecurityMode, NodeId, ObjectId, ObjectTypeId, QualifiedName, ReferenceTypeId,
-        StructureDefinition, StructureField, StructureType, VariableTypeId, Variant,
-        custom::DynamicTypeLoader,
+        AttributeId, DataTypeId, EUInformation, EnumDefinition, EnumField, EnumValueType,
+        ExtensionObject, LocalizedText, MessageSecurityMode, NodeId, ObjectId, ObjectTypeId,
+        QualifiedName, Range, ReferenceTypeId, StructureDefinition, StructureField, StructureType,
+        VariableTypeId, Variant, custom::DynamicTypeLoader,
     },
 };
 use tokio::net::TcpListener;
@@ -359,10 +359,30 @@ fn add_string_property(
     property: &str,
     value: String,
 ) {
+    add_property_value(
+        space,
+        parent,
+        namespace,
+        owner_id,
+        property,
+        Variant::String(value.as_str().into()),
+        DataTypeId::String,
+    );
+}
+
+fn add_property_value(
+    space: &mut opcua::server::address_space::AddressSpace,
+    parent: &NodeId,
+    namespace: u16,
+    owner_id: &str,
+    property: &str,
+    value: Variant,
+    data_type: impl Into<NodeId>,
+) {
     let node_id = NodeId::new(namespace, format!("{owner_id}.__meta.{property}").as_str());
     let _ = VariableBuilder::new(&node_id, property, property)
-        .value(Variant::String(value.as_str().into()))
-        .data_type(DataTypeId::String)
+        .value(value)
+        .data_type(data_type.into())
         .access_level(AccessLevel::CURRENT_READ)
         .user_access_level(AccessLevel::CURRENT_READ)
         .has_type_definition(opcua::types::VariableTypeId::PropertyType)
@@ -908,6 +928,17 @@ fn populate_address_space(
                 | crate::server::history::HISTORY_WRITE_BIT;
         }
         let access = AccessLevel::from_bits_truncate(access_bits);
+        let has_eu_range = matches!(
+            point.data_type,
+            PointDataType::Double | PointDataType::Int32 | PointDataType::Int64
+        ) && point
+            .effective_engineering_range()
+            .is_some_and(|range| range.is_valid());
+        let variable_type = if has_eu_range {
+            VariableTypeId::AnalogItemType
+        } else {
+            VariableTypeId::BaseDataVariableType
+        };
         let mut builder = VariableBuilder::new(
             &node_id,
             point.browse_name.as_str(),
@@ -919,7 +950,7 @@ fn populate_address_space(
         .access_level(access)
         .user_access_level(access)
         .historizing(history_enabled)
-        .has_type_definition(VariableTypeId::BaseDataVariableType)
+        .has_type_definition(variable_type)
         .component_of(parent_node);
         if let Some(description) = point.description.as_deref() {
             builder = builder.description(description);
@@ -941,14 +972,37 @@ fn populate_address_space(
                 description,
             );
         }
-        if let Some(unit) = &point.engineering_unit {
-            add_string_property(
+        if let Some(unit) = point.engineering_unit_domain() {
+            let info = EUInformation {
+                namespace_uri: unit.namespace_uri_or_empty().into(),
+                unit_id: unit.code,
+                display_name: LocalizedText::new("zh-CN", unit.display_name.as_str()),
+                description: LocalizedText::new("zh-CN", unit.display_name.as_str()),
+            };
+            add_property_value(
                 &mut space,
                 &node_id,
                 ns,
                 &point.id,
                 crate::PROPERTY_ENGINEERING_UNITS,
-                unit.clone(),
+                Variant::ExtensionObject(ExtensionObject::from_message(info)),
+                DataTypeId::EUInformation,
+            );
+        }
+        if let Some(range) = point.effective_engineering_range()
+            && range.is_valid()
+        {
+            add_property_value(
+                &mut space,
+                &node_id,
+                ns,
+                &point.id,
+                crate::PROPERTY_EURANGE,
+                Variant::ExtensionObject(ExtensionObject::from_message(Range {
+                    low: range.low,
+                    high: range.high,
+                })),
+                DataTypeId::Range,
             );
         }
         add_string_property(

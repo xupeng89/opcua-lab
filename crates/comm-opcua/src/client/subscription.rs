@@ -1,13 +1,14 @@
 //! 订阅：监控项创建、数据变化回调与生命周期管理（async-opcua + Tokio）。
 
 use anyhow::{Context, Result};
-use comm_config::SubscriptionConfig;
+use comm_config::{SubscriptionConfig, SubscriptionDeadbandType};
 use comm_core::PointQuality;
 use opcua::client::{MonitoredItem, OnSubscriptionNotification};
 use opcua::types::{
-    AttributeId, DataChangeFilter, DataChangeTrigger, DataTypeId, DataValue, DeadbandType,
-    ExtensionObject, Identifier, MonitoredItemCreateRequest, MonitoringMode, MonitoringParameters,
-    NodeId, ReadValueId, StatusCode, TimestampsToReturn, Variant,
+    AttributeId, BrowsePath, DataChangeFilter, DataChangeTrigger, DataTypeId, DataValue,
+    DeadbandType, ExtensionObject, Identifier, MonitoredItemCreateRequest, MonitoringMode,
+    MonitoringParameters, NodeId, Range, ReadValueId, ReferenceTypeId, RelativePath,
+    RelativePathElement, StatusCode, TimestampsToReturn, Variant,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroU32;
@@ -51,6 +52,7 @@ pub struct SubscriptionOptions {
     pub lifetime_count: u32,
     pub max_keep_alive_count: NonZeroU32,
     pub deadband: Option<f64>,
+    pub deadband_type: SubscriptionDeadbandType,
 }
 
 impl Default for SubscriptionOptions {
@@ -63,6 +65,7 @@ impl Default for SubscriptionOptions {
             lifetime_count: 10_000,
             max_keep_alive_count: NonZeroU32::new(10).expect("10 非零"),
             deadband: None,
+            deadband_type: SubscriptionDeadbandType::Absolute,
         }
     }
 }
@@ -80,10 +83,16 @@ impl SubscriptionOptions {
         let max_keep_alive_count = NonZeroU32::new(config.max_keep_alive_count)
             .context("subscription.max_keep_alive_count 必须大于 0")?;
         if let Some(deadband) = config.deadband {
-            anyhow::ensure!(
-                deadband.is_finite() && deadband >= 0.0,
-                "subscription.deadband 必须是 >= 0 的有限数"
-            );
+            match config.deadband_type {
+                SubscriptionDeadbandType::Absolute => anyhow::ensure!(
+                    deadband.is_finite() && deadband >= 0.0,
+                    "subscription.deadband 必须是 >= 0 的有限数"
+                ),
+                SubscriptionDeadbandType::Percent => anyhow::ensure!(
+                    deadband.is_finite() && (0.0..=100.0).contains(&deadband),
+                    "subscription.deadband 在 percent 类型下必须是 0–100 的有限数"
+                ),
+            }
         }
         Ok(Self {
             publishing_interval: Duration::from_millis(config.publishing_interval_ms),
@@ -93,6 +102,7 @@ impl SubscriptionOptions {
             lifetime_count: config.lifetime_count,
             max_keep_alive_count,
             deadband: config.deadband,
+            deadband_type: config.deadband_type,
         })
     }
 }
@@ -214,54 +224,35 @@ pub fn unavailable_updates<T>(points: &[(String, T)]) -> Vec<PointUpdate> {
         .collect()
 }
 
-/// 构造数值型标量监控项的绝对死区 `DataChangeFilter`；未配置死区返回空过滤器。
-fn deadband_filter(deadband: Option<f64>) -> ExtensionObject {
+/// 构造数值型标量监控项的死区 `DataChangeFilter`；未配置死区返回空过滤器。
+fn deadband_filter(
+    deadband: Option<f64>,
+    deadband_type: SubscriptionDeadbandType,
+) -> ExtensionObject {
     match deadband {
         Some(value) => ExtensionObject::from_message(DataChangeFilter {
             trigger: DataChangeTrigger::StatusValue,
-            deadband_type: DeadbandType::Absolute as u32,
+            deadband_type: match deadband_type {
+                SubscriptionDeadbandType::Absolute => DeadbandType::Absolute as u32,
+                SubscriptionDeadbandType::Percent => DeadbandType::Percent as u32,
+            },
             deadband_value: value,
         }),
         None => ExtensionObject::null(),
     }
 }
 
-/// 仅对 `ValueRank = -1` 的 Int32 / Int64 / Double 标量挂载死区过滤器；数组与其它类型跳过。
-#[must_use]
-fn data_change_filter_for_type(
-    deadband: Option<f64>,
-    data_type: Option<&Variant>,
-    value_rank: Option<&Variant>,
-) -> ExtensionObject {
-    let numeric = data_type.is_some_and(|value| {
-        let Variant::NodeId(node_id) = value else {
-            return false;
-        };
-        node_id.namespace == 0
-            && matches!(
-                node_id.identifier,
-                Identifier::Numeric(id)
-                    if id == DataTypeId::Double as u32
-                        || id == DataTypeId::Int32 as u32
-                        || id == DataTypeId::Int64 as u32
-            )
-    });
-    let scalar = matches!(value_rank, Some(Variant::Int32(-1)));
-    if numeric && scalar {
-        deadband_filter(deadband)
-    } else {
-        ExtensionObject::null()
-    }
-}
-
 /// 批量读取监控项的 DataType 与 ValueRank 属性并为每个点位决定是否挂载死区过滤器。
 ///
 /// 读取失败或非数值标量（数组、Boolean、String、枚举、结构等）均回退为空过滤器，
-/// 不影响订阅创建。
+/// 不影响订阅创建。百分比死区还会预先查询每个点位的 `EURange`：只有具备有效
+/// `low < high` 量程的点位才挂载 `Percent` 过滤器，避免整个 CreateMonitoredItems
+/// 因单个点位缺少 `EURange` 而失败。
 async fn resolve_deadband_filters(
     session: &opcua::client::Session,
     points: &[(String, NodeRef)],
     deadband: Option<f64>,
+    deadband_type: SubscriptionDeadbandType,
 ) -> Result<Vec<ExtensionObject>> {
     let Some(deadband) = deadband else {
         return Ok(vec![ExtensionObject::null(); points.len()]);
@@ -283,27 +274,146 @@ async fn resolve_deadband_filters(
         .read(&reads, TimestampsToReturn::Both, 0.0)
         .await
         .context("读取监控项 DataType/ValueRank 失败")?;
+    let mut filters = Vec::with_capacity(points.len());
+    let mut percent_candidates = Vec::new();
+    for (index, (_, _)) in points.iter().enumerate() {
+        let attribute = |offset: usize| {
+            attributes
+                .get(index * 2 + offset)
+                .filter(|value| value.status.is_none_or(|status| !status.is_bad()))
+                .and_then(|value| value.value.as_ref())
+        };
+        let numeric_scalar = is_numeric_scalar(attribute(0), attribute(1));
+        if numeric_scalar && deadband_type == SubscriptionDeadbandType::Percent {
+            percent_candidates.push(index);
+        }
+        filters.push(numeric_scalar);
+    }
+    let ranges = if percent_candidates.is_empty() {
+        HashMap::new()
+    } else {
+        let candidates = percent_candidates
+            .iter()
+            .map(|&index| (index, &points[index].1))
+            .collect::<Vec<_>>();
+        resolve_percent_eu_ranges(session, &candidates).await
+    };
     Ok(points
         .iter()
         .enumerate()
         .map(|(index, (point_id, node_id))| {
-            let attribute = |offset: usize| {
-                attributes
-                    .get(index * 2 + offset)
-                    .filter(|value| value.status.is_none_or(|status| !status.is_bad()))
-                    .and_then(|value| value.value.as_ref())
-            };
-            let filter = data_change_filter_for_type(Some(deadband), attribute(0), attribute(1));
-            if filter.is_null() {
+            let numeric_scalar = filters[index];
+            if !numeric_scalar {
                 tracing::debug!(
                     point_id = %point_id,
                     node_id = %node_id,
                     "非数值标量点位跳过订阅死区过滤器"
                 );
+                return ExtensionObject::null();
             }
-            filter
+            if deadband_type == SubscriptionDeadbandType::Percent && !ranges.contains_key(&index) {
+                tracing::debug!(
+                    point_id = %point_id,
+                    node_id = %node_id,
+                    "点位缺少有效 EURange，跳过百分比订阅死区过滤器"
+                );
+                return ExtensionObject::null();
+            }
+            deadband_filter(Some(deadband), deadband_type)
         })
         .collect())
+}
+
+fn is_numeric_scalar(data_type: Option<&Variant>, value_rank: Option<&Variant>) -> bool {
+    let numeric = data_type.is_some_and(|value| {
+        let Variant::NodeId(node_id) = value else {
+            return false;
+        };
+        node_id.namespace == 0
+            && matches!(
+                node_id.identifier,
+                Identifier::Numeric(id)
+                    if id == DataTypeId::Double as u32
+                        || id == DataTypeId::Int32 as u32
+                        || id == DataTypeId::Int64 as u32
+            )
+    });
+    numeric && matches!(value_rank, Some(Variant::Int32(-1)))
+}
+
+/// 批量翻译并读取候选点位的 `EURange` 属性；无有效量程的点位不进入返回表。
+async fn resolve_percent_eu_ranges(
+    session: &opcua::client::Session,
+    candidates: &[(usize, &NodeRef)],
+) -> HashMap<usize, (f64, f64)> {
+    let mut ranges = HashMap::new();
+    let paths = candidates
+        .iter()
+        .map(|(_, node_id)| BrowsePath {
+            starting_node: node_id.to_ua_node_id(),
+            relative_path: RelativePath {
+                elements: Some(vec![RelativePathElement {
+                    reference_type_id: ReferenceTypeId::HasProperty.into(),
+                    is_inverse: false,
+                    include_subtypes: true,
+                    target_name: "EURange".into(),
+                }]),
+            },
+        })
+        .collect::<Vec<_>>();
+    let results = match session.translate_browse_paths_to_node_ids(&paths).await {
+        Ok(results) => results,
+        Err(error) => {
+            tracing::warn!(%error, "查询 EURange 路径失败，百分比死区回退为无过滤器");
+            return ranges;
+        }
+    };
+    let mut targets = Vec::new();
+    for ((index, _), result) in candidates.iter().zip(results) {
+        if result.status_code.is_bad() {
+            continue;
+        }
+        let Some(target) = result.targets.as_ref().and_then(|targets| targets.first()) else {
+            continue;
+        };
+        if !target.target_id.namespace_uri.is_empty() || target.target_id.server_index != 0 {
+            continue;
+        }
+        targets.push((*index, target.target_id.node_id.clone()));
+    }
+    if targets.is_empty() {
+        return ranges;
+    }
+    let reads = targets
+        .iter()
+        .map(|(_, node_id)| ReadValueId {
+            node_id: node_id.clone(),
+            attribute_id: AttributeId::Value as u32,
+            ..Default::default()
+        })
+        .collect::<Vec<_>>();
+    let values = match session.read(&reads, TimestampsToReturn::Both, 0.0).await {
+        Ok(values) => values,
+        Err(error) => {
+            tracing::warn!(%error, "读取 EURange 失败，百分比死区回退为无过滤器");
+            return ranges;
+        }
+    };
+    for ((index, _), value) in targets.iter().zip(values) {
+        if value.status.is_some_and(|status| status.is_bad()) {
+            continue;
+        }
+        let Some(Variant::ExtensionObject(object)) = value.value.as_ref() else {
+            continue;
+        };
+        let Some(range) = object.inner_as::<Range>() else {
+            continue;
+        };
+        if range.low.is_finite() && range.high.is_finite() && range.low < range.high {
+            ranges.insert(*index, (range.low, range.high));
+        }
+    }
+    ranges
 }
 
 /// 会话关闭后的本地清理校验结果。
@@ -669,7 +779,9 @@ impl SubscriptionSession {
         lock_runtime(&runtime).subscription_id = subscription_id;
 
         if !points.is_empty() {
-            let filters = resolve_deadband_filters(&session, points, options.deadband).await?;
+            let filters =
+                resolve_deadband_filters(&session, points, options.deadband, options.deadband_type)
+                    .await?;
             let mut requests = Vec::with_capacity(points.len());
             let mut local_entries = Vec::with_capacity(points.len());
             for (index, ((point_id, node_id), filter)) in points.iter().zip(filters).enumerate() {
@@ -873,30 +985,43 @@ mod tests {
     }
 
     #[test]
-    fn deadband_filter_uses_status_value_absolute_semantics() {
-        let filter = deadband_filter(Some(1.25));
+    fn deadband_filter_uses_status_value_absolute_or_percent_semantics() {
+        let filter = deadband_filter(Some(1.25), SubscriptionDeadbandType::Absolute);
         let parsed = filter
             .inner_as::<DataChangeFilter>()
             .expect("应生成 DataChangeFilter");
         assert_eq!(parsed.trigger, DataChangeTrigger::StatusValue);
         assert_eq!(parsed.deadband_type, DeadbandType::Absolute as u32);
         assert_eq!(parsed.deadband_value, 1.25);
-        assert!(deadband_filter(None).is_null());
+
+        let percent = deadband_filter(Some(5.0), SubscriptionDeadbandType::Percent);
+        let parsed = percent
+            .inner_as::<DataChangeFilter>()
+            .expect("应生成百分比 DataChangeFilter");
+        assert_eq!(parsed.trigger, DataChangeTrigger::StatusValue);
+        assert_eq!(parsed.deadband_type, DeadbandType::Percent as u32);
+        assert_eq!(parsed.deadband_value, 5.0);
+        assert!(deadband_filter(None, SubscriptionDeadbandType::Percent).is_null());
     }
 
     #[test]
     fn deadband_filter_only_applies_to_numeric_scalars() {
         let scalar = Variant::Int32(-1);
         for data_type in [DataTypeId::Double, DataTypeId::Int32, DataTypeId::Int64] {
-            let filter = data_change_filter_for_type(
-                Some(1.0),
+            assert!(is_numeric_scalar(
                 Some(&node_id_variant(data_type)),
-                Some(&scalar),
-            );
+                Some(&scalar)
+            ));
+            let filter = deadband_filter(Some(1.0), SubscriptionDeadbandType::Absolute);
             let parsed = filter
                 .inner_as::<DataChangeFilter>()
                 .expect("数值标量应挂载过滤器");
             assert_eq!(parsed.deadband_value, 1.0);
+            let percent = deadband_filter(Some(5.0), SubscriptionDeadbandType::Percent);
+            let parsed = percent
+                .inner_as::<DataChangeFilter>()
+                .expect("数值标量应挂载百分比过滤器");
+            assert_eq!(parsed.deadband_type, DeadbandType::Percent as u32);
         }
 
         let array_rank = Variant::Int32(1);
@@ -914,17 +1039,40 @@ mod tests {
             )),
         ];
         for value in &non_numeric {
-            let filter = data_change_filter_for_type(Some(1.0), Some(value), Some(&scalar));
-            assert!(filter.is_null(), "{value:?} 不应挂载死区过滤器");
+            assert!(
+                !is_numeric_scalar(Some(value), Some(&scalar)),
+                "{value:?} 不应视为数值标量"
+            );
         }
 
         // 同一个 Double DataType 在 ValueRank = 1 时是数组，不应挂绝对死区。
         let double_node = Variant::NodeId(Box::new(NodeId::from(DataTypeId::Double)));
-        assert!(
-            data_change_filter_for_type(Some(1.0), Some(&double_node), Some(&array_rank)).is_null()
-        );
-        assert!(data_change_filter_for_type(Some(1.0), Some(&double_node), None).is_null());
-        assert!(data_change_filter_for_type(Some(1.0), None, Some(&scalar)).is_null());
-        assert!(data_change_filter_for_type(None, Some(&double_node), Some(&scalar)).is_null());
+        assert!(!is_numeric_scalar(Some(&double_node), Some(&array_rank)));
+        assert!(!is_numeric_scalar(Some(&double_node), None));
+        assert!(!is_numeric_scalar(None, Some(&scalar)));
+    }
+
+    #[test]
+    fn from_config_validates_percent_and_absolute_deadbands() {
+        let absolute: SubscriptionConfig =
+            toml::from_str("deadband = 1.5\n").expect("absolute config");
+        let options = SubscriptionOptions::from_config(Some(&absolute)).unwrap();
+        assert_eq!(options.deadband, Some(1.5));
+        assert_eq!(options.deadband_type, SubscriptionDeadbandType::Absolute);
+
+        let percent: SubscriptionConfig =
+            toml::from_str("deadband = 100.0\ndeadband_type = \"percent\"\n").unwrap();
+        let options = SubscriptionOptions::from_config(Some(&percent)).unwrap();
+        assert_eq!(options.deadband, Some(100.0));
+        assert_eq!(options.deadband_type, SubscriptionDeadbandType::Percent);
+
+        let invalid_percent: SubscriptionConfig =
+            toml::from_str("deadband = 100.1\ndeadband_type = \"percent\"\n").unwrap();
+        assert!(SubscriptionOptions::from_config(Some(&invalid_percent)).is_err());
+        let negative_percent: SubscriptionConfig =
+            toml::from_str("deadband = -0.1\ndeadband_type = \"percent\"\n").unwrap();
+        assert!(SubscriptionOptions::from_config(Some(&negative_percent)).is_err());
+        let invalid_absolute: SubscriptionConfig = toml::from_str("deadband = -1.0\n").unwrap();
+        assert!(SubscriptionOptions::from_config(Some(&invalid_absolute)).is_err());
     }
 }
