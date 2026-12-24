@@ -1006,6 +1006,25 @@ pub async fn start_server_instance_in(
     })
 }
 
+/// 判断两份点位配置之间是否只有历史相关字段发生变化。
+///
+/// 当前配置监听只自动应用 `[history]` 与点位级 `history` / `sample_interval_ms` /
+/// `deadband`；其余字段变化（对象/点位/事件结构、访问级别、事件规则等）需等待完整
+/// 热重载流程或重启，避免把部分新配置误应用到旧地址空间。
+fn history_only_change(old: &PointsConfig, new: &PointsConfig) -> bool {
+    if old.points.len() != new.points.len() {
+        return false;
+    }
+    let mut normalized = new.clone();
+    normalized.history = old.history.clone();
+    for (new_point, old_point) in normalized.points.iter_mut().zip(&old.points) {
+        new_point.history = old_point.history;
+        new_point.sample_interval_ms = old_point.sample_interval_ms;
+        new_point.deadband = old_point.deadband;
+    }
+    normalized == *old
+}
+
 /// 同步阻塞入口（保留旧 server 应用调用方式）：启动配置中的全部 Server 实例与数据源。
 pub fn run_server_with_source(
     connections: &OpcuaConnections,
@@ -1102,7 +1121,68 @@ pub fn run_server_with_source(
                 );
                 servers.push(server);
             }
-            cancel.cancelled().await;
+            let mut applied_points = points.clone();
+            let mut last_seen_points: Option<PointsConfig> = None;
+            let mut last_watch_error: Option<String> = None;
+            let mut watch_interval = tokio::time::interval(Duration::from_secs(1));
+            watch_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = watch_interval.tick() => {
+                        let Some(points_path) = points_path else {
+                            continue;
+                        };
+                        match comm_points::load_points(points_path) {
+                            Ok(candidate) => {
+                                last_watch_error = None;
+                                if candidate == applied_points {
+                                    last_seen_points = Some(candidate);
+                                    continue;
+                                }
+                                if last_seen_points.as_ref() == Some(&candidate) {
+                                    continue;
+                                }
+                                last_seen_points = Some(candidate.clone());
+                                if !history_only_change(&applied_points, &candidate) {
+                                    comm_core::log_err!(
+                                        "[History] 检测到 {} 包含非历史配置变更，当前仅自动热更新 [history] 与点位历史开关；请重启服务端应用完整配置",
+                                        points_path.display()
+                                    );
+                                    continue;
+                                }
+                                let mut failed = false;
+                                for server in &servers {
+                                    if let Err(error) = server.reload_history(&candidate) {
+                                        comm_core::log_err!(
+                                            "[History] 自动热更新历史配置失败（{}）: {error:#}",
+                                            server.endpoint()
+                                        );
+                                        failed = true;
+                                    }
+                                }
+                                if !failed {
+                                    applied_points = candidate;
+                                    comm_core::log_out!(
+                                        "[History] 已从 {} 自动热更新历史配置",
+                                        points_path.display()
+                                    );
+                                }
+                            }
+                            Err(error) => {
+                                let message = format!("{error:#}");
+                                if last_watch_error.as_deref() != Some(message.as_str()) {
+                                    comm_core::log_err!(
+                                        "[History] 监听 {} 解析失败（保留当前配置）: {message}",
+                                        points_path.display()
+                                    );
+                                    last_watch_error = Some(message);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             for server in servers {
                 server.shutdown().await?;
             }
@@ -1143,5 +1223,61 @@ async fn wait_for_shutdown_signal() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod history_reload_watch_tests {
+    use super::*;
+
+    fn points_with(extra_history: &str, point_history: &str) -> PointsConfig {
+        toml::from_str(&format!(
+            "[history]\nenabled = true\ncapacity = 4\n{extra_history}\n\
+             [[objects]]\nid = \"Plant\"\nbrowse_name = \"Plant\"\ndisplay_name = \"Plant\"\n\n\
+             [[points]]\nid = \"temp\"\nparent = \"Plant\"\nbrowse_name = \"Temp\"\n\
+             display_name = \"Temp\"\ndata_type = \"double\"\ninitial_value = 0.0\n\
+             access = \"read_only\"\n{point_history}\n"
+        ))
+        .expect("points config")
+    }
+
+    #[test]
+    fn history_only_change_accepts_global_and_point_history_fields() {
+        let base = points_with("", "");
+        let mut global = base.clone();
+        global.history.capacity = 8;
+        global.history.enabled = false;
+        global.history.retention_secs = Some(60);
+        global.history.sample_interval_ms = Some(100);
+        global.history.sqlite_path = Some("history.sqlite".to_owned());
+        assert!(history_only_change(&base, &global));
+
+        let mut point = base.clone();
+        point.points[0].history = false;
+        point.points[0].sample_interval_ms = Some(250);
+        point.points[0].deadband = Some(0.5);
+        assert!(history_only_change(&base, &point));
+    }
+
+    #[test]
+    fn history_only_change_rejects_structural_or_access_changes() {
+        let base = points_with("", "");
+        let mut access = base.clone();
+        access.points[0].access = comm_points::PointAccess::ReadWrite;
+        assert!(!history_only_change(&base, &access));
+
+        let mut data_type = base.clone();
+        data_type.points[0].data_type = comm_points::PointDataType::Int32;
+        assert!(!history_only_change(&base, &data_type));
+
+        let mut renamed = base.clone();
+        renamed.points[0].browse_name = "Renamed".to_owned();
+        assert!(!history_only_change(&base, &renamed));
+
+        let mut extra_point = base.clone();
+        let mut extra = base.points[0].clone();
+        extra.id = "extra".to_owned();
+        extra_point.points.push(extra);
+        assert!(!history_only_change(&base, &extra_point));
     }
 }
