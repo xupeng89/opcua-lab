@@ -2,8 +2,9 @@
 
 use anyhow::{Context, Result};
 use opcua::types::{
-    AttributeId, BrowseDescription, BrowseDirection, DataValue, NodeClass as UaNodeClass, NodeId,
-    ReadValueId, ReferenceTypeId, TimestampsToReturn, Variant,
+    AttributeId, BrowseDescription, BrowseDirection, DataValue, EnumValueType,
+    NodeClass as UaNodeClass, NodeId, ReadValueId, ReferenceTypeId, TimestampsToReturn, Variant,
+    VariantScalarTypeId,
 };
 
 use crate::client::handle::ClientHandle;
@@ -274,12 +275,100 @@ pub async fn read_point_metadata_with_data_type(
     Ok(metadata)
 }
 
-/// 读取枚举 DataType 的 EnumStrings（当前版本暂未实现 DataType 节点枚举解析，返回 None）。
+/// 读取自定义枚举 DataType 的取值与标签。
+///
+/// 优先 `EnumValues`（支持任意 Int32 取值）；仅提供 `EnumStrings` 的服务端按
+/// 下标映射为枚举值。ns0 内置类型直接跳过。
 pub async fn read_enum_values(
-    _client: &ClientHandle,
-    _data_type: &NodeRef,
+    client: &ClientHandle,
+    data_type: &NodeRef,
 ) -> Result<Option<Vec<EnumValue>>> {
+    if data_type.namespace_index() == 0 {
+        return Ok(None);
+    }
+    let description = BrowseDescription {
+        node_id: data_type.to_ua_node_id(),
+        browse_direction: BrowseDirection::Forward,
+        reference_type_id: ReferenceTypeId::HasProperty.into(),
+        include_subtypes: true,
+        node_class_mask: 0,
+        result_mask: 0x3f,
+    };
+    let results = client
+        .session()
+        .browse(&[description], 0, None)
+        .await
+        .context("Browse 枚举 DataType 子属性失败")?;
+    let references = results
+        .first()
+        .and_then(|result| result.references.as_ref())
+        .cloned()
+        .unwrap_or_default();
+    let child_id = |name: &str| {
+        references
+            .iter()
+            .find(|reference| reference.browse_name.name.as_ref() == name)
+            .map(|reference| reference.node_id.node_id.clone())
+    };
+
+    if let Some(property_id) = child_id("EnumValues") {
+        let value = read_attribute(client, &property_id, AttributeId::Value).await?;
+        if let Some(entries) = value.value.as_ref().and_then(enum_values_from_variant)
+            && !entries.is_empty()
+        {
+            return Ok(Some(entries));
+        }
+    }
+    if let Some(property_id) = child_id("EnumStrings") {
+        let value = read_attribute(client, &property_id, AttributeId::Value).await?;
+        if let Some(entries) = value.value.as_ref().and_then(enum_strings_from_variant) {
+            return Ok(Some(entries));
+        }
+    }
     Ok(None)
+}
+
+fn enum_values_from_variant(variant: &Variant) -> Option<Vec<EnumValue>> {
+    let Variant::Array(array) = variant else {
+        return None;
+    };
+    if array.value_type != VariantScalarTypeId::ExtensionObject {
+        return None;
+    }
+    let mut values = Vec::with_capacity(array.values.len());
+    for item in &array.values {
+        let Variant::ExtensionObject(object) = item else {
+            return None;
+        };
+        let entry = object.inner_as::<EnumValueType>()?;
+        let value = i32::try_from(entry.value).ok()?;
+        values.push(EnumValue {
+            value,
+            label: entry.display_name.text.to_string(),
+        });
+    }
+    Some(values)
+}
+
+fn enum_strings_from_variant(variant: &Variant) -> Option<Vec<EnumValue>> {
+    let Variant::Array(array) = variant else {
+        return None;
+    };
+    if array.value_type != VariantScalarTypeId::LocalizedText {
+        return None;
+    }
+    let mut values = Vec::with_capacity(array.values.len());
+    for (index, item) in array.values.iter().enumerate() {
+        let Variant::LocalizedText(text) = item else {
+            return None;
+        };
+        let value = i32::try_from(index).ok()?;
+        values.push(EnumValue {
+            value,
+            label: text.text.to_string(),
+        });
+    }
+    Some(values)
 }
 
 /// 读取自定义结构 schema（当前版本仅返回 `None`，保留接口供上层渐进支持）。
@@ -294,4 +383,57 @@ pub async fn read_struct_schema(
 #[must_use]
 pub fn node_class_is_variable(class: UaNodeClass) -> bool {
     matches!(class, UaNodeClass::Variable)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_enum_values_and_enum_strings_arrays() {
+        let entries = vec![
+            EnumValueType {
+                value: 0,
+                display_name: opcua::types::LocalizedText::new("zh-CN", "Idle"),
+                description: opcua::types::LocalizedText::new("zh-CN", "Idle"),
+            },
+            EnumValueType {
+                value: 10,
+                display_name: opcua::types::LocalizedText::new("zh-CN", "运行"),
+                description: opcua::types::LocalizedText::new("zh-CN", "运行"),
+            },
+        ];
+        let variant = Variant::from(entries);
+        assert_eq!(
+            enum_values_from_variant(&variant),
+            Some(vec![
+                EnumValue {
+                    value: 0,
+                    label: "Idle".to_owned()
+                },
+                EnumValue {
+                    value: 10,
+                    label: "运行".to_owned()
+                }
+            ])
+        );
+        let strings = vec![
+            opcua::types::LocalizedText::new("zh-CN", "关闭"),
+            opcua::types::LocalizedText::new("zh-CN", "开启"),
+        ];
+        let variant = Variant::from(strings);
+        assert_eq!(
+            enum_strings_from_variant(&variant),
+            Some(vec![
+                EnumValue {
+                    value: 0,
+                    label: "关闭".to_owned()
+                },
+                EnumValue {
+                    value: 1,
+                    label: "开启".to_owned()
+                }
+            ])
+        );
+    }
 }

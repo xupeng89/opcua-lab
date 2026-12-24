@@ -9,6 +9,7 @@ use comm_opcua::{
     client::{
         ClientHandle, MethodCallError, MethodCallFailure, NodeRef, SubscriptionOptions,
         SubscriptionSession, call_method_with_default_timeout, read_method_arguments,
+        read_point_metadata,
     },
     security::SecuritySettings,
     server::{start_server_instance, sync_points_to_store},
@@ -187,6 +188,32 @@ async fn server_methods_call_write_read_and_audit() {
     let set_valve = NodeRef::string(ns, "SetValve");
     let set_mode = NodeRef::string(ns, "SetModeByLabel");
     let clear_batch = NodeRef::string(ns, "ClearBatch");
+
+    // 枚举点位：DataType 指向配置级枚举节点，客户端可读取 EnumValues 元数据。
+    let mode = NodeRef::string(ns, "mode");
+    let mode_metadata = read_point_metadata(&client, mode.clone())
+        .await
+        .expect("read mode metadata");
+    assert_eq!(
+        mode_metadata.enum_values,
+        Some(vec![
+            comm_opcua::client::EnumValue {
+                value: 0,
+                label: "Idle".to_owned()
+            },
+            comm_opcua::client::EnumValue {
+                value: 10,
+                label: "运行".to_owned()
+            },
+        ])
+    );
+    let mode_data_type = comm_opcua::client::read_data_type(&client, mode.clone())
+        .await
+        .expect("read mode data type");
+    assert_eq!(
+        mode_data_type.as_ua_node_id(),
+        &NodeId::new(ns, "ProcessMode")
+    );
 
     // 方法签名：InputArguments 属性节点存在且类型/维度正确。
     let signature = read_method_arguments(&client, &set_counter)

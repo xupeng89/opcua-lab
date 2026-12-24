@@ -21,12 +21,14 @@ use opcua::{
     server::{
         ServerBuilder, ServerHandle, ServerUserToken,
         address_space::{
-            AccessLevel, EventNotifier, ObjectBuilder, ObjectTypeBuilder, VariableBuilder,
+            AccessLevel, DataTypeBuilder, EventNotifier, ObjectBuilder, ObjectTypeBuilder,
+            VariableBuilder,
         },
     },
     types::{
-        AttributeId, DataTypeId, MessageSecurityMode, NodeId, ObjectId, ObjectTypeId,
-        QualifiedName, ReferenceTypeId, VariableTypeId, Variant,
+        AttributeId, DataTypeId, EnumDefinition, EnumField, EnumValueType, LocalizedText,
+        MessageSecurityMode, NodeId, ObjectId, ObjectTypeId, QualifiedName, ReferenceTypeId,
+        VariableTypeId, Variant,
     },
 };
 use tokio::net::TcpListener;
@@ -370,6 +372,107 @@ fn add_string_property(
         .insert(&mut *space);
 }
 
+/// 注册配置级自定义枚举 DataType：
+/// - DataType 节点（`Enumeration` 子类型，携带 `EnumDefinition` 属性）；
+/// - `EnumValues` 属性（`EnumValueType[]`，支持任意 Int32 值）；
+/// - 取值连续为 `0..n-1` 时额外挂标准 `EnumStrings` 属性。
+fn populate_enums(
+    space: &mut opcua::server::address_space::AddressSpace,
+    shared: &ServerShared,
+    opcua: &OpcuaConfig,
+    points: &PointsConfig,
+) -> Result<HashMap<String, NodeId>> {
+    let primary_uri = opcua.primary_namespace().to_owned();
+    let mut enum_nodes = HashMap::new();
+    for enum_config in &points.enums {
+        let ns = ns_for(shared, enum_config.namespace.as_deref(), &primary_uri)?;
+        let node_id = NodeId::new(ns, enum_config.id.as_str());
+        let mut ordered: Vec<&comm_points::EnumVariantConfig> =
+            enum_config.variants.iter().collect();
+        ordered.sort_by_key(|variant| variant.value);
+        let fields = ordered
+            .iter()
+            .map(|variant| {
+                let label = variant.display_name.as_deref().unwrap_or(&variant.name);
+                EnumField {
+                    value: i64::from(variant.value),
+                    display_name: LocalizedText::new("zh-CN", label),
+                    description: LocalizedText::new("zh-CN", label),
+                    name: variant.name.as_str().into(),
+                }
+            })
+            .collect::<Vec<_>>();
+        let definition = EnumDefinition {
+            fields: Some(fields),
+        };
+        let inserted = DataTypeBuilder::new(
+            &node_id,
+            enum_config.browse_name(),
+            enum_config.display_name.as_str(),
+        )
+        .subtype_of(DataTypeId::Enumeration)
+        .data_type_definition(definition.into())
+        .insert(&mut *space);
+        anyhow::ensure!(
+            inserted,
+            "创建枚举类型节点 {}（{node_id}）失败",
+            enum_config.id
+        );
+
+        let values_node = NodeId::new(ns, format!("{}.EnumValues", enum_config.id).as_str());
+        let values = ordered
+            .iter()
+            .map(|variant| {
+                let label = variant.display_name.as_deref().unwrap_or(&variant.name);
+                EnumValueType {
+                    value: i64::from(variant.value),
+                    display_name: LocalizedText::new("zh-CN", label),
+                    description: LocalizedText::new("zh-CN", label),
+                }
+            })
+            .collect::<Vec<_>>();
+        let inserted = VariableBuilder::new(&values_node, "EnumValues", "EnumValues")
+            .value(Variant::from(values))
+            .data_type(DataTypeId::EnumValueType)
+            .value_rank(1)
+            .access_level(AccessLevel::CURRENT_READ)
+            .user_access_level(AccessLevel::CURRENT_READ)
+            .has_type_definition(VariableTypeId::PropertyType)
+            .property_of(node_id.clone())
+            .insert(&mut *space);
+        anyhow::ensure!(inserted, "创建枚举 {} 的 EnumValues 失败", enum_config.id);
+
+        let contiguous = ordered
+            .iter()
+            .enumerate()
+            .all(|(index, variant)| variant.value == index as i32);
+        if contiguous {
+            let strings_node = NodeId::new(ns, format!("{}.EnumStrings", enum_config.id).as_str());
+            let texts = ordered
+                .iter()
+                .map(|variant| {
+                    LocalizedText::new(
+                        "zh-CN",
+                        variant.display_name.as_deref().unwrap_or(&variant.name),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let inserted = VariableBuilder::new(&strings_node, "EnumStrings", "EnumStrings")
+                .value(Variant::from(texts))
+                .data_type(DataTypeId::LocalizedText)
+                .value_rank(1)
+                .access_level(AccessLevel::CURRENT_READ)
+                .user_access_level(AccessLevel::CURRENT_READ)
+                .has_type_definition(VariableTypeId::PropertyType)
+                .property_of(node_id.clone())
+                .insert(&mut *space);
+            anyhow::ensure!(inserted, "创建枚举 {} 的 EnumStrings 失败", enum_config.id);
+        }
+        enum_nodes.insert(enum_config.id.clone(), node_id);
+    }
+    Ok(enum_nodes)
+}
+
 /// 注册配置级自定义 EventType 节点（ObjectType + HasSubtype + 字段 Property），
 /// 并把配置 ID → NodeId 写入共享映射供事件监控任务引用。
 fn populate_event_types(
@@ -513,6 +616,9 @@ fn populate_address_space(
     // 0. 自定义 EventType（先于事件源对象，便于客户端按类型定义选择字段）。
     populate_event_types(&mut space, shared, opcua, points)?;
 
+    // 0.5 自定义枚举 DataType（Enumeration 子类型 + EnumDefinition + EnumValues/EnumStrings）。
+    let enum_nodes = populate_enums(&mut space, shared, opcua, points)?;
+
     // 1. Objects（先全部挂在 ObjectsFolder，再补父子 Organizes 引用）。
     for object in &points.objects {
         let ns = ns_for(shared, object.namespace.as_deref(), &primary_uri)?;
@@ -568,7 +674,18 @@ fn populate_address_space(
         let initial = point_initial_value(point, &points.enums, &points.struct_types)
             .with_context(|| format!("点位 {} 初始值无效", point.id))?;
         let variant = crate::mapping::point_value_to_variant(&initial);
-        let data_type_node = crate::mapping::data_type_node_id(point.data_type);
+        let data_type_node = match point.data_type {
+            PointDataType::Enum => {
+                let enum_type = point
+                    .enum_type
+                    .as_deref()
+                    .with_context(|| format!("枚举点位 {} 缺少 enum_type", point.id))?;
+                enum_nodes.get(enum_type).cloned().with_context(|| {
+                    format!("点位 {} 引用的枚举类型 {enum_type} 未注册", point.id)
+                })?
+            }
+            _ => crate::mapping::data_type_node_id(point.data_type),
+        };
         let value_rank = point.data_type.value_rank().unwrap_or(-1);
         let history_enabled = shared
             .history_store()
