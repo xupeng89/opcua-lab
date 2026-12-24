@@ -1462,6 +1462,7 @@ mod tests {
                     enum_values: Vec::new(),
                     type_id: None,
                     structure: None,
+                    optional: false,
                 },
                 StructFieldMeta {
                     name: "Name".into(),
@@ -1469,6 +1470,7 @@ mod tests {
                     enum_values: Vec::new(),
                     type_id: None,
                     structure: None,
+                    optional: false,
                 },
             ],
             type_id: Some(NodeRef::string(1, "PidParam")),

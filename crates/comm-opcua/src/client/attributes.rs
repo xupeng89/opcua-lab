@@ -38,6 +38,8 @@ pub struct StructFieldMeta {
     pub type_id: Option<NodeRef>,
     /// `kind = Structure` 时的嵌套结构 schema。
     pub structure: Option<Box<StructSchema>>,
+    /// 是否为可选字段（OPC UA `StructureWithOptionalFields`）。
+    pub optional: bool,
 }
 
 impl StructFieldMeta {
@@ -532,6 +534,7 @@ async fn read_struct_schema_inner(
             enum_values,
             type_id: Some(NodeRef::from(field.data_type.clone())),
             structure,
+            optional: field.is_optional,
         });
     }
     if fields.is_empty() {

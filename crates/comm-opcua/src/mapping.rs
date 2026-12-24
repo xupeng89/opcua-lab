@@ -617,6 +617,7 @@ pub fn structure_fields_debug(fields: &[StructureField]) -> String {
                         .collect::<Vec<_>>()
                         .join(", ")
                 ),
+                StructureFieldValue::Null => "null".to_owned(),
             };
             format!("{}={value}", field.name)
         })

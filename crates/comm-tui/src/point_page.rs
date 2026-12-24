@@ -204,6 +204,9 @@ fn struct_field_value(field: &StructFieldMeta) -> String {
         StructFieldKind::Structure => "structure",
         StructFieldKind::StructureArray => "structure_array",
     };
+    if field.optional {
+        return format!("{kind} (optional)");
+    }
     if field.enum_values.is_empty() {
         kind.into()
     } else {

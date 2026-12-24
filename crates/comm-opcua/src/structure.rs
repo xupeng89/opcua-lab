@@ -83,9 +83,13 @@ impl CompiledStruct {
     ) -> Result<Vec<Variant>> {
         let mut values = Vec::with_capacity(schema.fields.len());
         for field in &schema.fields {
-            let value = structure
-                .field(&field.name)
-                .with_context(|| format!("结构值缺少字段 {}", field.name))?;
+            let Some(value) = structure.field(&field.name) else {
+                if field.optional {
+                    values.push(Variant::Empty);
+                    continue;
+                }
+                bail!("结构值缺少字段 {}", field.name);
+            };
             values.push(
                 self.encode_field_value(field, value)
                     .with_context(|| format!("结构字段 {} 编码失败", field.name))?,
@@ -99,6 +103,12 @@ impl CompiledStruct {
         field: &StructFieldMeta,
         value: &StructureFieldValue,
     ) -> Result<Variant> {
+        if matches!(value, StructureFieldValue::Null) {
+            if field.optional {
+                return Ok(Variant::Empty);
+            }
+            bail!("非可选结构字段 {} 不能为空", field.name);
+        }
         match (field.kind, value) {
             (StructFieldKind::Boolean, StructureFieldValue::Boolean(value)) => {
                 Ok(Variant::Boolean(*value))
@@ -182,6 +192,9 @@ impl CompiledStruct {
         field: &StructFieldMeta,
         variant: &Variant,
     ) -> Option<StructureFieldValue> {
+        if matches!(variant, Variant::Empty) {
+            return field.optional.then_some(StructureFieldValue::Null);
+        }
         match field.kind {
             StructFieldKind::Boolean => match variant {
                 Variant::Boolean(value) => Some(StructureFieldValue::Boolean(*value)),
@@ -282,9 +295,13 @@ impl CompiledStruct {
         self.validate_json_keys(&self.schema, map)?;
         let mut values = Vec::with_capacity(self.schema.fields.len());
         for field in &self.schema.fields {
-            let raw = map
-                .get(&field.name)
-                .with_context(|| format!("结构整值缺少字段 {}", field.name))?;
+            let Some(raw) = map.get(&field.name) else {
+                if field.optional {
+                    values.push(Variant::Empty);
+                    continue;
+                }
+                bail!("结构整值缺少字段 {}", field.name);
+            };
             values.push(self.json_to_variant(field, raw)?);
         }
         self.build_dynamic_variant(&self.schema, values)
@@ -300,6 +317,12 @@ impl CompiledStruct {
     }
 
     fn json_to_variant(&self, field: &StructFieldMeta, raw: &Value) -> Result<Variant> {
+        if raw.is_null() {
+            if field.optional {
+                return Ok(Variant::Empty);
+            }
+            bail!("字段 {} 不能为 null", field.name);
+        }
         match field.kind {
             StructFieldKind::Boolean => raw
                 .as_bool()
@@ -382,9 +405,13 @@ impl CompiledStruct {
                     .with_context(|| format!("字段 {} 无效", field.name))?;
                 let mut values = Vec::with_capacity(nested_schema.fields.len());
                 for nested_field in &nested_schema.fields {
-                    let raw = map.get(&nested_field.name).with_context(|| {
-                        format!("结构整值缺少字段 {}.{}", field.name, nested_field.name)
-                    })?;
+                    let Some(raw) = map.get(&nested_field.name) else {
+                        if nested_field.optional {
+                            values.push(Variant::Empty);
+                            continue;
+                        }
+                        bail!("结构整值缺少字段 {}.{}", field.name, nested_field.name);
+                    };
                     values.push(
                         self.json_to_variant(nested_field, raw)
                             .with_context(|| format!("字段 {} 无效", field.name))?,
@@ -409,12 +436,17 @@ impl CompiledStruct {
                         .with_context(|| format!("字段 {} 第 {index} 个元素无效", field.name))?;
                     let mut values = Vec::with_capacity(nested_schema.fields.len());
                     for nested_field in &nested_schema.fields {
-                        let raw = map.get(&nested_field.name).with_context(|| {
-                            format!(
+                        let Some(raw) = map.get(&nested_field.name) else {
+                            if nested_field.optional {
+                                values.push(Variant::Empty);
+                                continue;
+                            }
+                            bail!(
                                 "字段 {} 第 {index} 个元素缺少字段 {}",
-                                field.name, nested_field.name
-                            )
-                        })?;
+                                field.name,
+                                nested_field.name
+                            );
+                        };
                         values.push(self.json_to_variant(nested_field, raw).with_context(
                             || format!("字段 {} 第 {index} 个元素无效", field.name),
                         )?);
@@ -488,14 +520,19 @@ fn register_struct_type(
                 -1
             },
             array_dimensions: None,
-            is_optional: false,
+            is_optional: field.optional,
             scalar_type,
         });
         index_by_name.insert(field.name.clone(), index);
     }
 
+    let structure_type = if schema.fields.iter().any(|field| field.optional) {
+        StructureType::StructureWithOptionalFields
+    } else {
+        StructureType::Structure
+    };
     let type_def = Arc::new(StructTypeInfo {
-        structure_type: StructureType::Structure,
+        structure_type,
         fields,
         index_by_name,
         encoding_ids: EncodingIds {
@@ -526,6 +563,9 @@ pub(crate) fn install_schema_loader(client: &ClientHandle, schema: &StructSchema
 /// 解析单个结构字段的文本输入（TUI 字段级写入使用）。
 pub(crate) fn parse_field_input(field: &StructFieldMeta, input: &str) -> Result<Variant> {
     let trimmed = input.trim();
+    if field.optional && trimmed.eq_ignore_ascii_case("null") {
+        return Ok(Variant::Empty);
+    }
     match field.kind {
         StructFieldKind::Boolean => match trimmed.to_ascii_lowercase().as_str() {
             "true" | "1" => Ok(Variant::Boolean(true)),
@@ -632,6 +672,9 @@ pub(crate) fn variant_to_dynamic_json(schema: &StructSchema, variant: &Variant) 
 }
 
 fn field_variant_to_json(field: &StructFieldMeta, variant: &Variant) -> Option<Value> {
+    if matches!(variant, Variant::Empty) {
+        return field.optional.then_some(Value::Null);
+    }
     if field.kind == StructFieldKind::DoubleArray {
         let values = variant_to_double_array(variant)?;
         if values.iter().any(|value| !value.is_finite()) {
@@ -854,6 +897,7 @@ mod tests {
                     enum_values: Vec::new(),
                     type_id: Some(NodeRef::from(NodeId::from(DataTypeId::Boolean))),
                     structure: None,
+                    optional: false,
                 },
                 StructFieldMeta {
                     name: "Mode".into(),
@@ -870,6 +914,7 @@ mod tests {
                     ],
                     type_id: Some(NodeRef::string(2, "ProcessMode")),
                     structure: None,
+                    optional: false,
                 },
                 StructFieldMeta {
                     name: "Gain".into(),
@@ -877,6 +922,7 @@ mod tests {
                     enum_values: Vec::new(),
                     type_id: Some(NodeRef::from(NodeId::from(DataTypeId::Double))),
                     structure: None,
+                    optional: false,
                 },
             ],
             type_id: Some(NodeRef::string(2, "ControllerConfig")),
@@ -968,6 +1014,7 @@ mod tests {
                     enum_values: Vec::new(),
                     type_id: Some(NodeRef::from(NodeId::from(DataTypeId::Double))),
                     structure: None,
+                    optional: false,
                 },
                 StructFieldMeta {
                     name: "Codes".into(),
@@ -975,6 +1022,7 @@ mod tests {
                     enum_values: Vec::new(),
                     type_id: Some(NodeRef::from(NodeId::from(DataTypeId::Int32))),
                     structure: None,
+                    optional: false,
                 },
             ],
             type_id: Some(NodeRef::string(2, "TrendConfig")),
@@ -1033,6 +1081,7 @@ mod tests {
                 enum_values: Vec::new(),
                 type_id: Some(NodeRef::from(NodeId::from(DataTypeId::Double))),
                 structure: None,
+                optional: false,
             }],
             type_id: Some(NodeRef::string(2, "InnerConfig")),
             encoding_id: Some(NodeRef::string(2, "InnerConfig__Encoding_DefaultBinary")),
@@ -1045,6 +1094,7 @@ mod tests {
                     enum_values: Vec::new(),
                     type_id: Some(NodeRef::string(2, "InnerConfig")),
                     structure: Some(Box::new(inner_schema.clone())),
+                    optional: false,
                 },
                 StructFieldMeta {
                     name: "Count".into(),
@@ -1052,6 +1102,7 @@ mod tests {
                     enum_values: Vec::new(),
                     type_id: Some(NodeRef::from(NodeId::from(DataTypeId::Int32))),
                     structure: None,
+                    optional: false,
                 },
             ],
             type_id: Some(NodeRef::string(2, "OuterConfig")),
@@ -1103,5 +1154,68 @@ mod tests {
             panic!("Inner 应为嵌套结构");
         };
         assert_eq!(inner.field("X"), Some(&StructureFieldValue::Double(2.5)));
+    }
+
+    #[test]
+    fn optional_fields_encode_empty_mask_and_round_trip_json() {
+        let mut schema = sample_schema();
+        schema.fields[1].optional = true;
+        schema.fields[2].optional = true;
+
+        let compiled = CompiledStruct::from_schema(&schema).unwrap();
+        assert_eq!(
+            compiled.type_def.structure_type,
+            StructureType::StructureWithOptionalFields
+        );
+
+        // 省略可选字段或显式 null 都编码为 Variant::Empty，解码还原为 Null。
+        let variant = compiled
+            .parse_json_variant(r#"{"Enabled":true,"Mode":null}"#)
+            .unwrap();
+        let json = variant_to_dynamic_json(&schema, &variant).unwrap();
+        let value: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["Enabled"], Value::Bool(true));
+        assert_eq!(value["Mode"], Value::Null);
+        assert_eq!(value["Gain"], Value::Null);
+
+        let decoded = compiled.decode_point_value(&variant).unwrap();
+        let PointValue::Structure(structure) = decoded else {
+            panic!("应为结构值");
+        };
+        assert_eq!(structure.field("Mode"), Some(&StructureFieldValue::Null));
+        assert_eq!(structure.field("Gain"), Some(&StructureFieldValue::Null));
+
+        // 可选字段可经字段输入设为 null，重新构造动态值时掩码更新。
+        let Variant::ExtensionObject(object) = &variant else {
+            panic!("应为 ExtensionObject");
+        };
+        let dynamic = object.inner_as::<DynamicStructure>().unwrap();
+        let next_gain = parse_field_input(&schema.fields[2], "null").unwrap();
+        assert!(matches!(next_gain, Variant::Empty));
+        let updated = compiled.replace_field(dynamic, "Gain", next_gain).unwrap();
+        let PointValue::Structure(updated) = compiled.decode_point_value(&updated).unwrap() else {
+            panic!("应为结构值");
+        };
+        assert_eq!(updated.field("Gain"), Some(&StructureFieldValue::Null));
+
+        // 可选字段非空值仍按原类型编码；必填字段显式 null 必须拒绝。
+        let filled = compiled
+            .parse_json_variant(r#"{"Enabled":true,"Mode":"Running","Gain":2.5}"#)
+            .unwrap();
+        let PointValue::Structure(filled) = compiled.decode_point_value(&filled).unwrap() else {
+            panic!("应为结构值");
+        };
+        assert_eq!(
+            filled.field("Gain"),
+            Some(&StructureFieldValue::Double(2.5))
+        );
+        assert_eq!(filled.field("Mode"), Some(&StructureFieldValue::Int32(10)));
+        assert!(
+            compiled
+                .parse_json_variant(r#"{"Enabled":null,"Mode":0,"Gain":1.0}"#)
+                .is_err()
+        );
+        // 必填字段仍不可省略。
+        assert!(compiled.parse_json_variant(r#"{"Mode":0}"#).is_err());
     }
 }

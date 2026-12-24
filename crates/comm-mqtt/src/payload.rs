@@ -83,6 +83,7 @@ fn structure_value_to_json(structure: &comm_core::StructureValue) -> Value {
             comm_core::StructureFieldValue::StructureArray(values) => {
                 Value::Array(values.iter().map(structure_value_to_json).collect())
             }
+            comm_core::StructureFieldValue::Null => Value::Null,
         };
         object.insert(field.name.clone(), value);
     }
@@ -168,6 +169,20 @@ fn convert_structure(raw: &Value, current: &StructureValue) -> Result<StructureV
     }
     let mut fields = Vec::with_capacity(current.fields.len());
     for field in &current.fields {
+        if matches!(field.value, StructureFieldValue::Null) {
+            let value = match object.get(&field.name) {
+                None | Some(Value::Null) => StructureFieldValue::Null,
+                Some(_) => bail!(
+                    "结构字段 {} 当前为空（可选字段），缺少类型模板，无法解码非空输入",
+                    field.name
+                ),
+            };
+            fields.push(StructureField {
+                name: field.name.clone(),
+                value,
+            });
+            continue;
+        }
         let raw_field = object
             .get(&field.name)
             .with_context(|| format!("缺少结构字段 {}", field.name))?;
@@ -210,6 +225,7 @@ fn convert_structure(raw: &Value, current: &StructureValue) -> Result<StructureV
                     StructureFieldValue::StructureArray(values)
                 }
             }
+            StructureFieldValue::Null => unreachable!("已在循环开头处理 Null 模板"),
         };
         fields.push(StructureField {
             name: field.name.clone(),
@@ -667,6 +683,49 @@ mod tests {
                 "非法嵌套结构数组下行应被拒绝: {invalid}"
             );
         }
+    }
+
+    #[test]
+    fn optional_structure_null_fields_encode_and_decode() {
+        let structure = |gain: Option<f64>| {
+            PointValue::Structure(comm_core::StructureValue {
+                fields: vec![
+                    comm_core::StructureField {
+                        name: "Name".into(),
+                        value: comm_core::StructureFieldValue::String("dev".into()),
+                    },
+                    comm_core::StructureField {
+                        name: "Gain".into(),
+                        value: gain.map_or(
+                            comm_core::StructureFieldValue::Null,
+                            comm_core::StructureFieldValue::Double,
+                        ),
+                    },
+                ],
+            })
+        };
+        let encoded = encode(&state(structure(None)));
+        let parsed: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(
+            parsed["value"],
+            serde_json::json!({"Name":"dev","Gain":null})
+        );
+
+        // 当前值提供类型模板时可写入非空值。
+        assert_eq!(
+            decode_value(
+                r#"{"value":{"Name":"dev","Gain":2.5}}"#,
+                &structure(Some(1.0))
+            )
+            .unwrap(),
+            structure(Some(2.5))
+        );
+        // 当前可选字段为空时缺少类型模板：可保持 null，非空输入明确报错。
+        assert_eq!(
+            decode_value(r#"{"value":{"Name":"dev","Gain":null}}"#, &structure(None)).unwrap(),
+            structure(None)
+        );
+        assert!(decode_value(r#"{"value":{"Name":"dev","Gain":2.5}}"#, &structure(None)).is_err());
     }
 
     #[test]

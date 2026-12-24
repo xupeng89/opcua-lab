@@ -155,6 +155,9 @@ pub struct StructTypeFieldConfig {
     /// 仅 `data_type = "structure"` 时可选：`-1` 标量（默认），`1` 一维结构数组（数组元素为该结构类型）。
     #[serde(default)]
     pub value_rank: Option<i32>,
+    /// `true` 时该字段为可选字段（OPC UA `StructureWithOptionalFields`），初始值与 JSON 输入允许省略或写 `null`。
+    #[serde(default)]
+    pub optional: bool,
 }
 
 /// 类型节点的成员变量声明（实例声明模板）：实例化类型时作为 Mandatory 子节点复制到实例。

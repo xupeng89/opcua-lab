@@ -626,13 +626,18 @@ fn populate_structures(
                     },
                     array_dimensions: None,
                     max_string_length: 0,
-                    is_optional: false,
+                    is_optional: field.optional,
                 });
             }
+            let structure_type = if struct_type.fields.iter().any(|field| field.optional) {
+                StructureType::StructureWithOptionalFields
+            } else {
+                StructureType::Structure
+            };
             let definition = StructureDefinition {
                 default_encoding_id: encoding_node_id.clone(),
                 base_data_type: NodeId::from(DataTypeId::Structure),
-                structure_type: StructureType::Structure,
+                structure_type,
                 fields: Some(fields),
             };
             let inserted = DataTypeBuilder::new(
@@ -1250,6 +1255,7 @@ fn build_struct_schema(
             enum_values: Vec::new(),
             type_id: Some(NodeRef::from(field_type)),
             structure,
+            optional: field.optional,
         });
     }
     Ok(StructSchema {

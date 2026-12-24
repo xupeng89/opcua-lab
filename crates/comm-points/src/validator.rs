@@ -718,6 +718,9 @@ fn validate_structure_table(
         .ok_or("Structure 初始值必须是 TOML 表（字段名 = 值）")?;
     for field in &struct_type.fields {
         let Some(raw) = table.get(&field.name) else {
+            if field.optional {
+                continue;
+            }
             return Err(format!("缺少结构字段 {} 的初始值", field.name));
         };
         match field.data_type {
@@ -4805,6 +4808,26 @@ members = [{ browse_name = "Text", display_name = "文本", data_type = "string"
         let error = validate_points(&parse(&scalar_field_rank))
             .expect_err("非 structure 字段设置 value_rank 应报错");
         assert!(error.to_string().contains("value_rank"), "{error}");
+    }
+
+    #[test]
+    fn optional_structure_fields_allow_omitted_initial_values() {
+        let optional_config = STRUCTURE_POINTS
+            .replace(
+                "{ name = \"Name\", data_type = \"string\" }",
+                "{ name = \"Name\", data_type = \"string\", optional = true }",
+            )
+            .replace(
+                "initial_value = { Kp = 1.0, Enabled = true, Name = \"pid-1\" }",
+                "initial_value = { Kp = 1.0, Enabled = true }",
+            );
+        validate_points(&parse(&optional_config)).expect("可选字段省略初始值应通过校验");
+
+        let wrong_optional =
+            optional_config.replace("Enabled = true }", "Enabled = true, Name = 42 }");
+        let error =
+            validate_points(&parse(&wrong_optional)).expect_err("可选字段提供错误类型初始值应报错");
+        assert!(error.to_string().contains("Name"), "{error}");
     }
 
     #[test]

@@ -145,9 +145,16 @@ fn structure_value_from_toml_inner(
     let table = value.as_table().context("Structure 初始值必须是 TOML 表")?;
     let mut fields = Vec::with_capacity(struct_type.fields.len());
     for field in &struct_type.fields {
-        let raw = table
-            .get(&field.name)
-            .with_context(|| format!("结构字段 {} 缺少初始值", field.name))?;
+        let Some(raw) = table.get(&field.name) else {
+            if field.optional {
+                fields.push(StructureField {
+                    name: field.name.clone(),
+                    value: StructureFieldValue::Null,
+                });
+                continue;
+            }
+            anyhow::bail!("结构字段 {} 缺少初始值", field.name);
+        };
         let value = match field.data_type {
             PointDataType::Boolean => StructureFieldValue::Boolean(
                 raw.as_bool()
@@ -284,6 +291,9 @@ fn zero_structure_field_value(
     field: &StructTypeFieldConfig,
     struct_types: &[StructTypeConfig],
 ) -> StructureFieldValue {
+    if field.optional {
+        return StructureFieldValue::Null;
+    }
     match field.data_type {
         PointDataType::Boolean => StructureFieldValue::Boolean(false),
         PointDataType::Int32 | PointDataType::Enum => StructureFieldValue::Int32(0),
@@ -334,6 +344,7 @@ fn field_value_matches(field: &StructTypeFieldConfig, value: &StructureFieldValu
         (PointDataType::Structure, StructureFieldValue::StructureArray(_)) => {
             field.value_rank == Some(1)
         }
+        (_, StructureFieldValue::Null) => field.optional,
         _ => false,
     }
 }
@@ -342,6 +353,7 @@ fn field_value_matches(field: &StructTypeFieldConfig, value: &StructureFieldValu
 fn fields_are_compatible(old: &StructTypeFieldConfig, next: &StructTypeFieldConfig) -> bool {
     old.data_type == next.data_type
         && (old.data_type != PointDataType::Enum || old.enum_type == next.enum_type)
+        && old.optional == next.optional
         && (old.data_type != PointDataType::Structure
             || (old.struct_type == next.struct_type
                 && old.value_rank.unwrap_or(-1) == next.value_rank.unwrap_or(-1)))
@@ -464,6 +476,7 @@ display_name = "P"
             enum_type: enum_type.map(str::to_owned),
             struct_type: None,
             value_rank: None,
+            optional: false,
         }
     }
 

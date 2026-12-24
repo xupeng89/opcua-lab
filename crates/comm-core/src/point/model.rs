@@ -38,6 +38,8 @@ pub enum StructureFieldValue {
     Structure(Box<StructureValue>),
     /// 嵌套结构一维数组字段（ValueRank = 1）。
     StructureArray(Vec<StructureValue>),
+    /// 可选字段未提供（OPC UA 可选字段掩码未置位，JSON 表示为 `null`）。
+    Null,
 }
 
 /// 结构体字段（名字 + 值），顺序与类型定义一致。

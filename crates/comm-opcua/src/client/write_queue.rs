@@ -985,6 +985,7 @@ fn encode_struct_schema(schema: &StructSchema) -> Result<Value> {
                 "enum_values": enum_values,
                 "type_id": field.type_id.as_ref().map(ToString::to_string),
                 "structure": structure,
+                "optional": field.optional,
             }))
         })
         .collect::<Result<Vec<_>>>()?;
@@ -1067,12 +1068,18 @@ fn decode_struct_schema(value: &Value) -> Result<StructSchema> {
             None | Some(Value::Null) => None,
             Some(value) => Some(decode_node_ref(value, "field.type_id")?),
         };
+        let optional = match field.get("optional") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => bail!("field.optional 必须是布尔值"),
+        };
         fields.push(StructFieldMeta {
             name: required_str(field, "name")?.to_owned(),
             kind,
             enum_values,
             type_id,
             structure,
+            optional,
         });
     }
     let schema = StructSchema {
@@ -1283,6 +1290,7 @@ mod tests {
                         opcua::types::DataTypeId::Boolean,
                     ))),
                     structure: None,
+                    optional: false,
                 },
                 StructFieldMeta {
                     name: "Gain".into(),
@@ -1292,6 +1300,7 @@ mod tests {
                         opcua::types::DataTypeId::Double,
                     ))),
                     structure: None,
+                    optional: false,
                 },
                 StructFieldMeta {
                     name: "Mode".into(),
@@ -1308,6 +1317,7 @@ mod tests {
                     ],
                     type_id: Some(NodeRef::string(2, "ProcessMode")),
                     structure: None,
+                    optional: false,
                 },
             ],
             type_id: Some(NodeRef::string(2, "ControllerConfig")),
@@ -1374,6 +1384,7 @@ mod tests {
                     opcua::types::DataTypeId::Double,
                 ))),
                 structure: None,
+                optional: false,
             }],
             type_id: Some(NodeRef::string(2, "InnerConfig")),
             encoding_id: Some(NodeRef::string(2, "InnerConfig__Encoding_DefaultBinary")),
@@ -1386,6 +1397,7 @@ mod tests {
                     enum_values: Vec::new(),
                     type_id: Some(NodeRef::string(2, "InnerConfig")),
                     structure: Some(Box::new(inner_schema)),
+                    optional: false,
                 },
                 StructFieldMeta {
                     name: "Count".into(),
@@ -1395,6 +1407,7 @@ mod tests {
                         opcua::types::DataTypeId::Int32,
                     ))),
                     structure: None,
+                    optional: false,
                 },
             ],
             type_id: Some(NodeRef::string(2, "OuterConfig")),
@@ -1446,6 +1459,45 @@ mod tests {
     }
 
     #[test]
+    fn queued_write_json_round_trips_optional_structure_fields() {
+        let mut schema = sample_struct_schema();
+        schema.fields[1].optional = true;
+        let compiled = CompiledStruct::from_schema(&schema).unwrap();
+        let variant = compiled
+            .parse_json_variant(r#"{"Enabled":true,"Mode":"Running"}"#)
+            .unwrap();
+        let item = QueuedWrite::new(
+            "controller = {...}",
+            PreparedWrite::new_with_structure(NodeRef::string(2, "controller"), variant, schema),
+            sample_target(),
+            sample_server(),
+            "连接中断",
+            UNIX_EPOCH + Duration::from_millis(1_700_000_000_000),
+        )
+        .with_replay_policy(ReplayPolicy::Idempotent);
+        let json = item.to_json().unwrap();
+        let parsed: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            parsed["value"]["schema"]["fields"][1]["optional"],
+            Value::Bool(true)
+        );
+        assert_eq!(parsed["value"]["value"]["Gain"], Value::Null);
+
+        let restored = QueuedWrite::from_json(&json).unwrap();
+        let restored_schema = restored.write.structure_schema().unwrap();
+        assert!(restored_schema.fields[1].optional);
+        let restored_variant = restored.write.variant().expect("restored variant");
+        let Variant::ExtensionObject(object) = restored_variant else {
+            panic!("恢复后的结构写入应为 ExtensionObject");
+        };
+        let dynamic = object
+            .inner_as::<DynamicStructure>()
+            .expect("恢复后的结构写入应可解码");
+        assert_eq!(dynamic.get_field_by_name("Gain"), Some(&Variant::Empty));
+        assert_eq!(dynamic.get_field_by_name("Mode"), Some(&Variant::Int32(10)));
+    }
+
+    #[test]
     fn queued_write_json_round_trips_structure_array_fields() {
         let schema = StructSchema {
             fields: vec![
@@ -1457,6 +1509,7 @@ mod tests {
                         opcua::types::DataTypeId::Double,
                     ))),
                     structure: None,
+                    optional: false,
                 },
                 StructFieldMeta {
                     name: "Codes".into(),
@@ -1466,6 +1519,7 @@ mod tests {
                         opcua::types::DataTypeId::Int32,
                     ))),
                     structure: None,
+                    optional: false,
                 },
             ],
             type_id: Some(NodeRef::string(2, "TrendConfig")),
@@ -1533,6 +1587,7 @@ mod tests {
                         opcua::types::DataTypeId::String,
                     ))),
                     structure: None,
+                    optional: false,
                 },
                 StructFieldMeta {
                     name: "Gain".into(),
@@ -1542,6 +1597,7 @@ mod tests {
                         opcua::types::DataTypeId::Double,
                     ))),
                     structure: None,
+                    optional: false,
                 },
             ],
             type_id: Some(NodeRef::string(2, "DeviceConfig")),
@@ -1554,6 +1610,7 @@ mod tests {
                 enum_values: Vec::new(),
                 type_id: Some(NodeRef::string(2, "DeviceConfig")),
                 structure: Some(Box::new(device_schema)),
+                optional: false,
             }],
             type_id: Some(NodeRef::string(2, "RackConfig")),
             encoding_id: Some(NodeRef::string(2, "RackConfig__Encoding_DefaultBinary")),
