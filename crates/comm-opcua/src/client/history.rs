@@ -219,6 +219,7 @@ pub enum HistoryAggregate {
     Range2,
     Range,
     Delta,
+    AnnotationCount,
     Count,
     NumberOfTransitions,
     Start,
@@ -266,6 +267,7 @@ impl HistoryAggregate {
             Self::Range2 => NodeId::from(ObjectId::AggregateFunction_Range2),
             Self::Range => NodeId::from(ObjectId::AggregateFunction_Range),
             Self::Delta => NodeId::from(ObjectId::AggregateFunction_Delta),
+            Self::AnnotationCount => NodeId::from(ObjectId::AggregateFunction_AnnotationCount),
             Self::Count => NodeId::from(ObjectId::AggregateFunction_Count),
             Self::NumberOfTransitions => {
                 NodeId::from(ObjectId::AggregateFunction_NumberOfTransitions)

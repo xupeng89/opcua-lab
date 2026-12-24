@@ -106,6 +106,7 @@ pub enum AggregateKind {
     Range2,
     Range,
     Delta,
+    AnnotationCount,
     Count,
     NumberOfTransitions,
     Start,
@@ -536,7 +537,8 @@ impl HistoryStore {
     ///
     /// 数值聚合仅统计可用质量（默认 Good 与 Uncertain，可通过配置把 Uncertain 视为 Bad）的数值样本；
     /// `DurationGood`/`DurationBad`/`PercentGood`/`PercentBad` 按桶内各质量区间持续时间计算；
-    /// 空桶跳过；每页最多 [`MAX_VALUES_PER_READ`] 个桶结果。
+    /// `AnnotationCount` 在当前无注解写入入口时每个区间恒返回 `UInt32(0)`（不因空桶跳过）；
+    /// 其余聚合空桶跳过；每页最多 [`MAX_VALUES_PER_READ`] 个桶结果。
     #[allow(clippy::too_many_arguments)]
     pub fn read_processed_page(
         &self,
@@ -876,6 +878,10 @@ fn aggregate_bucket(
     kind: AggregateKind,
     config: AggregateConfig,
 ) -> Option<(AggregateValue, PointQuality, Option<SystemTime>)> {
+    if kind == AggregateKind::AnnotationCount {
+        // 服务端暂不支持写入历史注解，因此每个处理区间都没有注解可计数，恒为 0。
+        return Some((AggregateValue::UInt32(0), PointQuality::Good, None));
+    }
     if kind == AggregateKind::Interpolative {
         let (sample, _) = at_time_sample(samples, bucket_start, false)?;
         let value = numeric_value(&sample.value)?;
@@ -1309,6 +1315,7 @@ fn aggregate_bucket(
             AggregateValue::UInt32(u32::try_from(values.len()).unwrap_or(u32::MAX))
         }
         AggregateKind::Interpolative
+        | AggregateKind::AnnotationCount
         | AggregateKind::TimeAverage
         | AggregateKind::TimeAverage2
         | AggregateKind::Total
@@ -3097,5 +3104,83 @@ access = "read_only"
             AggregateValue::Double(value) => assert!((value - 20.0).abs() < 1e-9),
             other => panic!("预期 Double，实际 {other:?}"),
         }
+    }
+
+    #[test]
+    fn read_processed_annotation_count_returns_zero_for_every_interval() {
+        let config = points_config(
+            "[history]\nenabled = true\ncapacity = 16\n",
+            r#"
+[[points]]
+id = "temp"
+parent = "Plant"
+browse_name = "Temp"
+display_name = "Temp"
+data_type = "double"
+initial_value = 0.0
+access = "read_only"
+"#,
+        );
+        let store = HistoryStore::from_config(&config).unwrap().unwrap();
+        let base = UNIX_EPOCH + Duration::from_secs(50_000);
+        let at = |secs: u64| base + Duration::from_secs(secs);
+        // 点位尚无历史记录时与其他聚合一致返回空页。
+        let untracked = store
+            .read_processed_page(
+                "temp",
+                at(0),
+                at(30),
+                Duration::from_secs(10),
+                AggregateKind::AnnotationCount,
+                AggregateConfig::default(),
+                0,
+            )
+            .unwrap();
+        assert!(untracked.samples.is_empty());
+
+        // 有样本后，即使区间内无样本也不受值/质量影响，每个处理区间恒返回 UInt32(0)。
+        store.update_data(
+            "temp",
+            HistoryUpdateMode::Insert,
+            &[sample(at(0), 10.0), sample(at(10), 20.0)],
+            None,
+        );
+        let empty = store
+            .read_processed_page(
+                "temp",
+                at(40),
+                at(70),
+                Duration::from_secs(10),
+                AggregateKind::AnnotationCount,
+                AggregateConfig::default(),
+                0,
+            )
+            .unwrap();
+        assert_eq!(empty.samples.len(), 3);
+        for (index, value) in empty.samples.iter().enumerate() {
+            assert_eq!(value.value, AggregateValue::UInt32(0));
+            assert_eq!(value.quality, PointQuality::Good);
+            assert_eq!(value.timestamp, at(40 + index as u64 * 10));
+        }
+
+        let page = store
+            .read_processed_page(
+                "temp",
+                at(0),
+                at(30),
+                Duration::from_secs(10),
+                AggregateKind::AnnotationCount,
+                AggregateConfig::default(),
+                1,
+            )
+            .unwrap();
+        assert_eq!(page.samples.len(), 2);
+        assert!(
+            page.samples
+                .iter()
+                .all(|sample| sample.value == AggregateValue::UInt32(0))
+        );
+        assert_eq!(page.next_offset, None);
+        assert_eq!(page.samples[0].timestamp, at(10));
     }
 }

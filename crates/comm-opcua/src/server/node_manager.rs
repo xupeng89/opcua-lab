@@ -1234,6 +1234,8 @@ fn aggregate_kind(node_id: &NodeId) -> Option<AggregateKind> {
         Some(AggregateKind::Range)
     } else if node_id == &NodeId::from(ObjectId::AggregateFunction_Delta) {
         Some(AggregateKind::Delta)
+    } else if node_id == &NodeId::from(ObjectId::AggregateFunction_AnnotationCount) {
+        Some(AggregateKind::AnnotationCount)
     } else if node_id == &NodeId::from(ObjectId::AggregateFunction_Count) {
         Some(AggregateKind::Count)
     } else if node_id == &NodeId::from(ObjectId::AggregateFunction_NumberOfTransitions) {

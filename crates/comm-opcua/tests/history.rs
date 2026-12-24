@@ -999,6 +999,26 @@ async fn server_history_read_processed_aggregates_and_pagination() {
         Some(Variant::UInt32(value)) => assert_eq!(*value, 4),
         other => panic!("预期 UInt32，实际 {other:?}"),
     }
+    let annotation_count = read_history_processed(
+        &client,
+        temp.clone(),
+        &options(HistoryAggregate::AnnotationCount, 40_000.0),
+    )
+    .await
+    .expect("annotation count");
+    assert_eq!(annotation_count.values.len(), 3);
+    for (index, value) in annotation_count.values.iter().enumerate() {
+        assert_eq!(
+            value.value,
+            Some(Variant::UInt32(0)),
+            "annotation count[{index}]"
+        );
+        assert_eq!(value.status.bits() & 0x0000_0403, 0x0000_0401);
+        assert_eq!(
+            value.source_timestamp,
+            Some(system_time_to_datetime(at(index as u64 * 40)))
+        );
+    }
     for (aggregate, expected, label) in [
         (HistoryAggregate::Interpolative, 1.0, "interpolative"),
         (HistoryAggregate::Range, 3.0, "range"),
