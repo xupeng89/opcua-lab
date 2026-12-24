@@ -12,12 +12,25 @@ use std::{
 use anyhow::{Result, bail};
 use comm_core::{PointQuality, PointState, PointValue};
 use comm_points::PointsConfig;
+use opcua::types::StatusCode;
 
 /// 单次历史读取最多返回的样本数（与旧实现一致），也是分页上限。
 pub const MAX_VALUES_PER_READ: usize = 1000;
 
 /// OPC UA `AccessLevel` / `UserAccessLevel` 的 HistoryRead 位。
 pub const HISTORY_READ_BIT: u8 = 0x04;
+
+/// OPC UA `AccessLevel` / `UserAccessLevel` 的 HistoryWrite 位。
+pub const HISTORY_WRITE_BIT: u8 = 0x08;
+
+/// HistoryUpdate `updateData` 的写入模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryUpdateMode {
+    Insert,
+    Replace,
+    Update,
+    Remove,
+}
 
 /// 一条历史样本。
 #[derive(Debug, Clone)]
@@ -224,6 +237,91 @@ impl HistoryStore {
         }
     }
 
+    /// 按 `PerformUpdateType` 语义写入/修改/删除样本，逐条返回操作状态。
+    ///
+    /// 早于保留期截止时间的样本返回 `BadInvalidArgument`；按源时间戳定位同时间戳样本。
+    pub fn update_data(
+        &self,
+        point_id: &str,
+        mode: HistoryUpdateMode,
+        entries: &[HistorySample],
+    ) -> Vec<StatusCode> {
+        let cutoff = self.cutoff(SystemTime::now());
+        let mut points = self.points.lock().unwrap_or_else(|e| e.into_inner());
+        let samples = points.entry(point_id.to_owned()).or_default();
+        prune_expired(samples, cutoff);
+        let mut results = Vec::with_capacity(entries.len());
+
+        for entry in entries {
+            if cutoff.is_some_and(|cutoff| entry.timestamp < cutoff) {
+                results.push(StatusCode::BadInvalidArgument);
+                continue;
+            }
+            let index = samples.partition_point(|sample| sample.timestamp < entry.timestamp);
+            let exists = samples
+                .get(index)
+                .is_some_and(|sample| sample.timestamp == entry.timestamp);
+            match mode {
+                HistoryUpdateMode::Insert => {
+                    if exists {
+                        results.push(StatusCode::BadEntryExists);
+                    } else {
+                        samples.insert(index, entry.clone());
+                        enforce_capacity(samples, self.capacity);
+                        results.push(StatusCode::Good);
+                    }
+                }
+                HistoryUpdateMode::Replace => {
+                    if exists {
+                        samples[index] = entry.clone();
+                        results.push(StatusCode::Good);
+                    } else {
+                        results.push(StatusCode::BadNoEntryExists);
+                    }
+                }
+                HistoryUpdateMode::Update => {
+                    if exists {
+                        samples[index] = entry.clone();
+                    } else {
+                        samples.insert(index, entry.clone());
+                        enforce_capacity(samples, self.capacity);
+                    }
+                    results.push(StatusCode::Good);
+                }
+                HistoryUpdateMode::Remove => {
+                    if exists {
+                        samples.remove(index);
+                        results.push(StatusCode::Good);
+                    } else {
+                        results.push(StatusCode::BadNoEntryExists);
+                    }
+                }
+            }
+        }
+        results
+    }
+
+    /// 删除源时间闭区间 `[start, end]` 内的原始样本，返回删除条数。
+    pub fn delete_raw(
+        &self,
+        point_id: &str,
+        start: Option<SystemTime>,
+        end: Option<SystemTime>,
+    ) -> usize {
+        let cutoff = self.cutoff(SystemTime::now());
+        let mut points = self.points.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(samples) = points.get_mut(point_id) else {
+            return 0;
+        };
+        prune_expired(samples, cutoff);
+        let before = samples.len();
+        samples.retain(|sample| {
+            !start.is_none_or(|start| sample.timestamp >= start)
+                || !end.is_none_or(|end| sample.timestamp <= end)
+        });
+        before - samples.len()
+    }
+
     /// 当前存在于内存中的样本数（仅用于测试与诊断）。
     #[cfg(test)]
     pub(crate) fn sample_count(&self, point_id: &str) -> usize {
@@ -256,6 +354,12 @@ fn within_deadband(current: &PointValue, previous: &PointValue, deadband: f64) -
     match (numeric_value(current), numeric_value(previous)) {
         (Some(current), Some(previous)) => (current - previous).abs() < deadband,
         _ => false,
+    }
+}
+
+fn enforce_capacity(samples: &mut Vec<HistorySample>, capacity: usize) {
+    while samples.len() > capacity {
+        samples.remove(0);
     }
 }
 
@@ -466,6 +570,75 @@ history = false
         let second = store.read_raw_page("temp", None, None, 2, 2, false);
         assert_eq!(second.samples.len(), 2);
         assert_eq!(second.next_offset, None);
+    }
+
+    #[test]
+    fn update_data_modes_and_delete_range() {
+        let config = points_config(
+            "[history]\nenabled = true\ncapacity = 8\n",
+            r#"
+[[points]]
+id = "temp"
+parent = "Plant"
+browse_name = "Temp"
+display_name = "Temp"
+data_type = "double"
+initial_value = 0.0
+access = "read_only"
+"#,
+        );
+        let store = HistoryStore::from_config(&config).unwrap().unwrap();
+        let start = UNIX_EPOCH + Duration::from_secs(4_000);
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        let results = store.update_data(
+            "temp",
+            HistoryUpdateMode::Insert,
+            &[sample(at(0), 1.0), sample(at(1), 2.0)],
+        );
+        assert_eq!(results, vec![StatusCode::Good, StatusCode::Good]);
+        let results = store.update_data(
+            "temp",
+            HistoryUpdateMode::Insert,
+            &[sample(at(1), 9.0), sample(at(2), 3.0)],
+        );
+        assert_eq!(results, vec![StatusCode::BadEntryExists, StatusCode::Good]);
+        let results = store.update_data(
+            "temp",
+            HistoryUpdateMode::Replace,
+            &[sample(at(2), 30.0), sample(at(9), 1.0)],
+        );
+        assert_eq!(
+            results,
+            vec![StatusCode::Good, StatusCode::BadNoEntryExists]
+        );
+        let results = store.update_data(
+            "temp",
+            HistoryUpdateMode::Update,
+            &[sample(at(0), 10.0), sample(at(3), 4.0)],
+        );
+        assert_eq!(results, vec![StatusCode::Good, StatusCode::Good]);
+        let results = store.update_data(
+            "temp",
+            HistoryUpdateMode::Remove,
+            &[sample(at(3), 0.0), sample(at(9), 0.0)],
+        );
+        assert_eq!(
+            results,
+            vec![StatusCode::Good, StatusCode::BadNoEntryExists]
+        );
+        let page = store.read_raw_page("temp", None, None, 0, 0, false);
+        let values: Vec<_> = page
+            .samples
+            .iter()
+            .map(|sample| match sample.value {
+                PointValue::Double(value) => value,
+                _ => panic!("double expected"),
+            })
+            .collect();
+        assert_eq!(values, vec![10.0, 2.0, 30.0]);
+        assert_eq!(store.delete_raw("temp", Some(at(0)), Some(at(1))), 2);
+        let page = store.read_raw_page("temp", None, None, 0, 0, false);
+        assert_eq!(page.samples.len(), 1);
     }
 
     #[test]

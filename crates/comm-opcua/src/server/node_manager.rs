@@ -22,8 +22,8 @@ use opcua::{
         address_space::{AccessLevel, AddressSpace},
         diagnostics::NamespaceMetadata,
         node_manager::{
-            HistoryNode, MethodCall, NodeManagersRef, ParsedReadValueId, RequestContext,
-            ServerContext, WriteNode,
+            HistoryNode, HistoryUpdateDetails, HistoryUpdateNode, MethodCall, NodeManagersRef,
+            ParsedReadValueId, RequestContext, ServerContext, WriteNode,
             memory::{
                 InMemoryNodeManager, InMemoryNodeManagerBuilder, InMemoryNodeManagerImpl,
                 InMemoryNodeManagerImplBuilder,
@@ -31,16 +31,17 @@ use opcua::{
         },
     },
     types::{
-        AttributeId, DataValue, DateTime, HistoryData, NodeId, ReadRawModifiedDetails, StatusCode,
-        TimestampsToReturn, Variant,
+        AttributeId, DataValue, DateTime, HistoryData, NodeId, PerformUpdateType,
+        ReadRawModifiedDetails, StatusCode, TimestampsToReturn, Variant,
     },
 };
 
 use crate::mapping::{
-    point_data_value, point_value_to_variant, quality_to_status, system_time_to_datetime,
-    validate_variant_for_data_type, variant_to_point_value,
+    datetime_to_system_time, point_data_value, point_value_to_variant, quality_to_status,
+    status_to_quality, system_time_to_datetime, validate_variant_for_data_type,
+    variant_to_point_value,
 };
-use crate::server::history::{HistorySample, HistoryStore};
+use crate::server::history::{HistorySample, HistoryStore, HistoryUpdateMode};
 
 /// 诊断节点类别。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -523,6 +524,105 @@ impl InMemoryNodeManagerImpl for LabNodeManagerImpl {
         Ok(())
     }
 
+    async fn history_update(
+        &self,
+        _context: &RequestContext,
+        nodes: &mut [&mut &mut HistoryUpdateNode],
+    ) -> Result<(), StatusCode> {
+        let Some(history) = self.shared.history.clone() else {
+            for node in nodes.iter_mut() {
+                node.set_status(StatusCode::BadHistoryOperationUnsupported);
+            }
+            return Ok(());
+        };
+        for node in nodes.iter_mut() {
+            let details = node.details().clone();
+            let binding = self
+                .shared
+                .bindings
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(details.node_id())
+                .cloned();
+            let Some(binding) = binding else {
+                node.set_status(StatusCode::BadNodeIdUnknown);
+                continue;
+            };
+            if !history.point_enabled(&binding.point_id) {
+                node.set_status(StatusCode::BadHistoryOperationUnsupported);
+                continue;
+            }
+            match details {
+                HistoryUpdateDetails::UpdateData(details) => {
+                    let values = details.update_values.unwrap_or_default();
+                    if values.is_empty() {
+                        node.set_status(StatusCode::BadNothingToDo);
+                        continue;
+                    }
+                    let mode = match details.perform_insert_replace {
+                        PerformUpdateType::Insert => HistoryUpdateMode::Insert,
+                        PerformUpdateType::Replace => HistoryUpdateMode::Replace,
+                        PerformUpdateType::Update => HistoryUpdateMode::Update,
+                        PerformUpdateType::Remove => HistoryUpdateMode::Remove,
+                    };
+                    let mut results = vec![StatusCode::Good; values.len()];
+                    let mut valid_samples = Vec::new();
+                    let mut valid_indices = Vec::new();
+                    for (index, value) in values.iter().enumerate() {
+                        let parsed = if mode == HistoryUpdateMode::Remove {
+                            value
+                                .source_timestamp
+                                .as_ref()
+                                .and_then(datetime_to_system_time)
+                                .ok_or(StatusCode::BadInvalidArgument)
+                                .map(|timestamp| HistorySample {
+                                    timestamp,
+                                    received_at: std::time::SystemTime::now(),
+                                    value: comm_core::PointValue::Double(0.0),
+                                    quality: comm_core::PointQuality::Good,
+                                })
+                        } else {
+                            history_sample_from_value(value, binding.data_type)
+                        };
+                        match parsed {
+                            Ok(sample) => {
+                                valid_samples.push(sample);
+                                valid_indices.push(index);
+                            }
+                            Err(status) => results[index] = status,
+                        }
+                    }
+                    if !valid_samples.is_empty() {
+                        let applied = history.update_data(&binding.point_id, mode, &valid_samples);
+                        for (position, status) in applied.into_iter().enumerate() {
+                            results[valid_indices[position]] = status;
+                        }
+                    }
+                    node.set_operation_results(Some(results));
+                    node.set_status(StatusCode::Good);
+                }
+                HistoryUpdateDetails::DeleteRawModified(details) => {
+                    if details.is_delete_modified {
+                        node.set_status(StatusCode::BadHistoryOperationUnsupported);
+                        continue;
+                    }
+                    let start = datetime_to_system_time(&details.start_time);
+                    let end = datetime_to_system_time(&details.end_time);
+                    if let (Some(start), Some(end)) = (start, end)
+                        && start > end
+                    {
+                        node.set_status(StatusCode::BadInvalidArgument);
+                        continue;
+                    }
+                    history.delete_raw(&binding.point_id, start, end);
+                    node.set_status(StatusCode::Good);
+                }
+                _ => node.set_status(StatusCode::BadHistoryOperationUnsupported),
+            }
+        }
+        Ok(())
+    }
+
     async fn call(
         &self,
         context: &RequestContext,
@@ -641,6 +741,39 @@ pub fn node_manager_builder(
     builder: LabNodeManagerBuilder,
 ) -> InMemoryNodeManagerBuilder<LabNodeManagerBuilder> {
     InMemoryNodeManagerBuilder::new(builder)
+}
+
+fn history_sample_from_value(
+    value: &DataValue,
+    data_type: PointDataType,
+) -> Result<HistorySample, StatusCode> {
+    let timestamp = value
+        .source_timestamp
+        .as_ref()
+        .and_then(datetime_to_system_time)
+        .ok_or(StatusCode::BadInvalidArgument)?;
+    let variant = value.value.as_ref().ok_or(StatusCode::BadTypeMismatch)?;
+    validate_variant_for_data_type(variant, data_type)
+        .map_err(|_reason| StatusCode::BadTypeMismatch)?;
+    let point_value = variant_to_point_value(variant).ok_or(StatusCode::BadTypeMismatch)?;
+    match &point_value {
+        comm_core::PointValue::String(text) if text.contains('\0') => {
+            return Err(StatusCode::BadInvalidArgument);
+        }
+        comm_core::PointValue::Double(number) if !number.is_finite() => {
+            return Err(StatusCode::BadInvalidArgument);
+        }
+        comm_core::PointValue::DoubleArray(numbers) if numbers.iter().any(|n| !n.is_finite()) => {
+            return Err(StatusCode::BadInvalidArgument);
+        }
+        _ => {}
+    }
+    Ok(HistorySample {
+        timestamp,
+        received_at: std::time::SystemTime::now(),
+        value: point_value,
+        quality: status_to_quality(value.status),
+    })
 }
 
 fn history_data_value(sample: &HistorySample, timestamps: TimestampsToReturn) -> DataValue {

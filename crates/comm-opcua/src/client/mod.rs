@@ -55,7 +55,8 @@ pub use events::{
 pub use handle::{AsyncClient, ClientHandle};
 pub use history::{
     DEFAULT_HISTORY_MAX_VALUES, HistoryReadError, HistoryReadOptions, HistoryReadPage,
-    HistoryValue, continue_history_raw, history_source_time, read_history_raw,
+    HistoryUpdateError, HistoryUpdateOutcome, HistoryValue, continue_history_raw,
+    delete_raw_modified_history, history_source_time, read_history_raw, update_history_data,
 };
 pub use namespace::{NamespaceBinding, NamespaceScope, strip_namespace_prefix};
 pub use node_ref::NodeRef;

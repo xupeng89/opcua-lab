@@ -54,6 +54,10 @@ impl NodePolicy {
         if self.history && self.access.can_read() && read {
             bits |= crate::server::history::HISTORY_READ_BIT;
         }
+        // 历史写入跟随写权限（与旧实现一致复用 write_roles）。
+        if self.history && self.allows_write(role) {
+            bits |= crate::server::history::HISTORY_WRITE_BIT;
+        }
         AccessLevel::from_bits_truncate(bits)
     }
 }
@@ -310,6 +314,35 @@ mod tests {
             !no_history
                 .user_access("operator")
                 .contains(AccessLevel::HISTORY_READ)
+        );
+    }
+
+    #[test]
+    fn point_history_write_follows_write_permission() {
+        let policy = NodePolicy {
+            access: PointAccess::READ_WRITE,
+            read_roles: Some(HashSet::from(["operator".to_owned()])),
+            write_roles: Some(HashSet::from(["operator".to_owned()])),
+            history: true,
+        };
+        assert!(
+            policy
+                .user_access("operator")
+                .contains(AccessLevel::HISTORY_WRITE)
+        );
+        assert!(
+            !policy
+                .user_access("viewer")
+                .contains(AccessLevel::HISTORY_WRITE)
+        );
+        let no_history = NodePolicy {
+            history: false,
+            ..policy
+        };
+        assert!(
+            !no_history
+                .user_access("operator")
+                .contains(AccessLevel::HISTORY_WRITE)
         );
     }
 

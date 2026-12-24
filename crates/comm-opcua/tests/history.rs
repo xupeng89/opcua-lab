@@ -9,15 +9,19 @@ use comm_config::OpcuaConfig;
 use comm_core::{PointQuality, PointStore, PointValue};
 use comm_opcua::{
     client::{
-        ClientHandle, HistoryReadError, HistoryReadOptions, HistoryReadPage, NodeRef,
-        continue_history_raw, history_source_time, read_access_level, read_history_raw,
-        read_user_access_level,
+        ClientHandle, HistoryReadError, HistoryReadOptions, HistoryReadPage, HistoryUpdateError,
+        NodeRef, continue_history_raw, delete_raw_modified_history, history_source_time,
+        read_access_level, read_history_raw, read_user_access_level, update_history_data,
     },
+    mapping::system_time_to_datetime,
     security::SecuritySettings,
     server::{start_server_instance, sync_points_to_store},
 };
 use comm_points::PointsConfig;
-use opcua::types::{ByteString, StatusCode, TimestampsToReturn, Variant};
+use opcua::types::{
+    ByteString, DataValue, PerformUpdateType, StatusCode, TimestampsToReturn, Variant,
+};
+use std::time::SystemTime;
 use tokio_util::sync::CancellationToken;
 
 fn free_port() -> u16 {
@@ -424,6 +428,223 @@ async fn server_history_global_disabled_does_not_mark_historizing() {
         .await
         .expect_err("history globally disabled");
     assert!(matches!(error, HistoryReadError::Rejected { .. }));
+    client.disconnect().await.expect("disconnect");
+    server.shutdown().await.expect("server shutdown");
+}
+
+fn history_dv(timestamp: SystemTime, value: Variant) -> DataValue {
+    DataValue {
+        value: Some(value),
+        status: Some(StatusCode::Good),
+        source_timestamp: Some(system_time_to_datetime(timestamp)),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn server_history_update_data_and_delete_raw() {
+    let port = free_port();
+    let config = test_config(port);
+    let points = points_with_history("[history]\nenabled = true\ncapacity = 8\n", POINTS);
+    let store = PointStore::new(64);
+    sync_points_to_store(&store, &points).unwrap();
+    let cancel = CancellationToken::new();
+    let server = start_server_instance(&config, &points, store, cancel.child_token())
+        .await
+        .expect("start server");
+    let security = SecuritySettings::from_config(&config).unwrap();
+    let client = ClientHandle::connect(&config, &security)
+        .await
+        .expect("connect client");
+    let ns = *server
+        .shared()
+        .namespaces
+        .read()
+        .unwrap()
+        .get("urn:opcua-lab:history")
+        .expect("namespace registered");
+    let temp = NodeRef::string(ns, "temp");
+    let nohist = NodeRef::string(ns, "nohist");
+    let base = UNIX_EPOCH + Duration::from_secs(1_700_200_000);
+    let at = |secs: u64| base + Duration::from_secs(secs);
+
+    assert_ne!(
+        read_access_level(&client, temp.clone()).await.unwrap() & 0x08,
+        0,
+        "AccessLevel 应含 HistoryWrite 位"
+    );
+    assert_ne!(
+        read_user_access_level(&client, temp.clone()).await.unwrap() & 0x08,
+        0,
+        "UserAccessLevel 应含 HistoryWrite 位"
+    );
+    assert_eq!(
+        read_access_level(&client, nohist.clone()).await.unwrap() & 0x08,
+        0
+    );
+
+    // Insert：写入两条。
+    let outcome = update_history_data(
+        &client,
+        temp.clone(),
+        PerformUpdateType::Insert,
+        vec![
+            history_dv(at(0), Variant::Double(11.0)),
+            history_dv(at(1), Variant::Double(22.0)),
+        ],
+    )
+    .await
+    .expect("insert history");
+    assert_eq!(outcome.status, StatusCode::Good);
+    assert_eq!(
+        outcome.operation_results,
+        vec![StatusCode::Good, StatusCode::Good]
+    );
+    let page = wait_for_history_len(&client, &temp, 2).await;
+    assert_eq!(double_value(&page), vec![11.0, 22.0]);
+
+    // Insert 重复时间戳返回 BadEntryExists，新时间戳成功。
+    let outcome = update_history_data(
+        &client,
+        temp.clone(),
+        PerformUpdateType::Insert,
+        vec![
+            history_dv(at(1), Variant::Double(99.0)),
+            history_dv(at(2), Variant::Double(33.0)),
+        ],
+    )
+    .await
+    .expect("insert duplicate");
+    assert_eq!(
+        outcome.operation_results,
+        vec![StatusCode::BadEntryExists, StatusCode::Good]
+    );
+    let page = read_history_raw(&client, temp.clone(), &HistoryReadOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(double_value(&page), vec![11.0, 22.0, 33.0]);
+
+    // Replace：缺失返回 BadNoEntryExists，已存在替换。
+    let outcome = update_history_data(
+        &client,
+        temp.clone(),
+        PerformUpdateType::Replace,
+        vec![
+            history_dv(at(5), Variant::Double(1.0)),
+            history_dv(at(1), Variant::Double(25.0)),
+        ],
+    )
+    .await
+    .expect("replace history");
+    assert_eq!(
+        outcome.operation_results,
+        vec![StatusCode::BadNoEntryExists, StatusCode::Good]
+    );
+
+    // Update：存在则替换，不存在则插入。
+    let outcome = update_history_data(
+        &client,
+        temp.clone(),
+        PerformUpdateType::Update,
+        vec![
+            history_dv(at(0), Variant::Double(15.0)),
+            history_dv(at(3), Variant::Double(44.0)),
+        ],
+    )
+    .await
+    .expect("update history");
+    assert_eq!(
+        outcome.operation_results,
+        vec![StatusCode::Good, StatusCode::Good]
+    );
+    let page = read_history_raw(&client, temp.clone(), &HistoryReadOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(double_value(&page), vec![15.0, 25.0, 33.0, 44.0]);
+
+    // 逐条校验：类型不符/非有限值/缺源时间戳被拒绝，合法值仍写入。
+    let mut missing_ts = history_dv(at(4), Variant::Double(1.0));
+    missing_ts.source_timestamp = None;
+    let outcome = update_history_data(
+        &client,
+        temp.clone(),
+        PerformUpdateType::Insert,
+        vec![
+            history_dv(at(4), Variant::String("bad".into())),
+            history_dv(at(4), Variant::Double(f64::NAN)),
+            missing_ts,
+            history_dv(at(4), Variant::Double(55.0)),
+        ],
+    )
+    .await
+    .expect("validation update");
+    assert_eq!(
+        outcome.operation_results,
+        vec![
+            StatusCode::BadTypeMismatch,
+            StatusCode::BadInvalidArgument,
+            StatusCode::BadInvalidArgument,
+            StatusCode::Good
+        ]
+    );
+    let page = read_history_raw(&client, temp.clone(), &HistoryReadOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(double_value(&page), vec![15.0, 25.0, 33.0, 44.0, 55.0]);
+
+    // Remove：按源时间戳删除；缺失返回 BadNoEntryExists。
+    let remove_ts = DataValue {
+        source_timestamp: Some(system_time_to_datetime(at(4))),
+        ..Default::default()
+    };
+    let outcome = update_history_data(
+        &client,
+        temp.clone(),
+        PerformUpdateType::Remove,
+        vec![remove_ts, history_dv(at(9), Variant::Double(0.0))],
+    )
+    .await
+    .expect("remove history");
+    assert_eq!(
+        outcome.operation_results,
+        vec![StatusCode::Good, StatusCode::BadNoEntryExists]
+    );
+    let page = read_history_raw(&client, temp.clone(), &HistoryReadOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(double_value(&page), vec![15.0, 25.0, 33.0, 44.0]);
+
+    // deleteRawModified：闭区间删除，空范围再次删除仍成功。
+    let outcome = delete_raw_modified_history(&client, temp.clone(), at(1), at(2))
+        .await
+        .expect("delete raw range");
+    assert_eq!(outcome.status, StatusCode::Good);
+    let page = read_history_raw(&client, temp.clone(), &HistoryReadOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(double_value(&page), vec![15.0, 44.0]);
+
+    let error = delete_raw_modified_history(&client, temp.clone(), at(5), at(1))
+        .await
+        .expect_err("invalid delete range");
+    assert!(matches!(error, HistoryUpdateError::Rejected { .. }));
+
+    let empty = delete_raw_modified_history(&client, temp.clone(), at(1), at(2))
+        .await
+        .expect("empty delete");
+    assert_eq!(empty.status, StatusCode::Good);
+
+    // 未启用历史的点位拒绝历史写入。
+    let error = update_history_data(
+        &client,
+        nohist,
+        PerformUpdateType::Insert,
+        vec![history_dv(at(0), Variant::Double(1.0))],
+    )
+    .await
+    .expect_err("history disabled point update");
+    assert!(matches!(error, HistoryUpdateError::Rejected { .. }));
+
     client.disconnect().await.expect("disconnect");
     server.shutdown().await.expect("server shutdown");
 }

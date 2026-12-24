@@ -1,15 +1,16 @@
-//! 客户端历史数据读取（HistoryRead Raw / Modified 的 Raw 子集）。
+//! 客户端历史数据读取与更新（HistoryRead Raw、HistoryUpdate updateData/deleteRawModified）。
 //!
 //! 返回页结构保留 `continuation_point`，调用方可用 [`continue_history_raw`] 连续拉取；
-//! 服务端本次仅实现内存原始历史，HistoryUpdate、事件历史与聚合读取未迁移。
+//! 服务端本次仅实现内存原始历史，Modified/Processed/AtTime 读取、事件历史与持久化未迁移。
 
 use std::time::SystemTime;
 
 use opcua::{
-    client::HistoryReadAction,
+    client::{HistoryReadAction, HistoryUpdateAction},
     types::{
-        ByteString, DataValue, DateTime, HistoryData, HistoryReadValueId, ReadRawModifiedDetails,
-        StatusCode, TimestampsToReturn, Variant,
+        ByteString, DataValue, DateTime, DeleteRawModifiedDetails, HistoryData, HistoryReadValueId,
+        PerformUpdateType, ReadRawModifiedDetails, StatusCode, TimestampsToReturn,
+        UpdateDataDetails, Variant,
     },
 };
 use thiserror::Error;
@@ -193,4 +194,102 @@ pub fn history_source_time(value: &HistoryValue) -> Option<SystemTime> {
         .source_timestamp
         .as_ref()
         .and_then(datetime_to_system_time)
+}
+
+/// 历史更新结果：`status` 为整体状态，`operation_results` 为逐条操作状态（如 updateData 的每条值）。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HistoryUpdateOutcome {
+    pub status: StatusCode,
+    pub operation_results: Vec<StatusCode>,
+}
+
+/// 历史更新失败分类。
+#[derive(Debug, Error)]
+pub enum HistoryUpdateError {
+    #[error("历史更新被拒绝: {status_name}（0x{status_code:08X}）")]
+    Rejected {
+        status_code: u32,
+        status_name: String,
+    },
+
+    #[error("历史更新协议错误: {message}")]
+    Protocol { message: String },
+}
+
+impl HistoryUpdateError {
+    #[must_use]
+    pub fn status_code(&self) -> Option<u32> {
+        match self {
+            Self::Rejected { status_code, .. } => Some(*status_code),
+            Self::Protocol { .. } => None,
+        }
+    }
+}
+
+/// 通过 `HistoryUpdate` 的 `updateData` 写入/替换/更新/删除历史值。
+///
+/// 整体请求被拒绝时返回 `Err(HistoryUpdateError::Rejected)`；请求被处理但个别值失败时返回
+/// `Ok(outcome)`，失败原因在 `outcome.operation_results` 中逐条给出。
+pub async fn update_history_data(
+    client: &ClientHandle,
+    node_id: impl Into<NodeRef>,
+    perform: PerformUpdateType,
+    values: Vec<DataValue>,
+) -> Result<HistoryUpdateOutcome, HistoryUpdateError> {
+    let node_id = node_id.into().to_ua_node_id();
+    let details = UpdateDataDetails {
+        node_id,
+        perform_insert_replace: perform,
+        update_values: Some(values),
+    };
+    request_history_update(client, HistoryUpdateAction::UpdateDataDetails(details)).await
+}
+
+/// 通过 `HistoryUpdate` 的 `deleteRawModified` 删除源时间闭区间 `[start_time, end_time]` 内的原始历史。
+pub async fn delete_raw_modified_history(
+    client: &ClientHandle,
+    node_id: impl Into<NodeRef>,
+    start_time: SystemTime,
+    end_time: SystemTime,
+) -> Result<HistoryUpdateOutcome, HistoryUpdateError> {
+    let node_id = node_id.into().to_ua_node_id();
+    let details = DeleteRawModifiedDetails {
+        node_id,
+        is_delete_modified: false,
+        start_time: system_time_to_datetime(start_time),
+        end_time: system_time_to_datetime(end_time),
+    };
+    request_history_update(
+        client,
+        HistoryUpdateAction::DeleteRawModifiedDetails(details),
+    )
+    .await
+}
+
+async fn request_history_update(
+    client: &ClientHandle,
+    action: HistoryUpdateAction,
+) -> Result<HistoryUpdateOutcome, HistoryUpdateError> {
+    let results = client
+        .session()
+        .history_update(&[action])
+        .await
+        .map_err(|error| HistoryUpdateError::Protocol {
+            message: format!("{error}"),
+        })?;
+    let Some(result) = results.into_iter().next() else {
+        return Err(HistoryUpdateError::Protocol {
+            message: "HistoryUpdate 响应中没有结果".to_owned(),
+        });
+    };
+    if result.status_code.is_bad() {
+        return Err(HistoryUpdateError::Rejected {
+            status_code: result.status_code.bits(),
+            status_name: format!("{:?}", result.status_code),
+        });
+    }
+    Ok(HistoryUpdateOutcome {
+        status: result.status_code,
+        operation_results: result.operation_results.unwrap_or_default(),
+    })
 }

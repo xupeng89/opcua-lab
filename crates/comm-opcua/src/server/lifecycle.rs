@@ -408,7 +408,8 @@ fn populate_address_space(
             .is_some_and(|history| history.point_enabled(&point.id));
         let mut access_bits = point.access_level().bits();
         if history_enabled {
-            access_bits |= crate::server::history::HISTORY_READ_BIT;
+            access_bits |= crate::server::history::HISTORY_READ_BIT
+                | crate::server::history::HISTORY_WRITE_BIT;
         }
         let access = AccessLevel::from_bits_truncate(access_bits);
         let mut builder = VariableBuilder::new(
