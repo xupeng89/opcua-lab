@@ -32,7 +32,7 @@ use opcua::{
     },
     types::{
         AttributeId, DataValue, DateTime, HistoryData, NodeId, PerformUpdateType,
-        ReadRawModifiedDetails, StatusCode, TimestampsToReturn, Variant,
+        ReadAtTimeDetails, ReadRawModifiedDetails, StatusCode, TimestampsToReturn, Variant,
     },
 };
 
@@ -524,6 +524,77 @@ impl InMemoryNodeManagerImpl for LabNodeManagerImpl {
         Ok(())
     }
 
+    async fn history_read_at_time(
+        &self,
+        _context: &RequestContext,
+        details: &ReadAtTimeDetails,
+        nodes: &mut [&mut &mut HistoryNode],
+        timestamps_to_return: TimestampsToReturn,
+    ) -> Result<(), StatusCode> {
+        let Some(history) = self.shared.history.as_ref() else {
+            for node in nodes.iter_mut() {
+                node.set_status(StatusCode::BadHistoryOperationUnsupported);
+            }
+            return Ok(());
+        };
+        let raw_times = details.req_times.clone().unwrap_or_default();
+        let mut req_times = Vec::with_capacity(raw_times.len());
+        for time in &raw_times {
+            let Some(converted) = datetime_to_system_time(time) else {
+                for node in nodes.iter_mut() {
+                    node.set_status(StatusCode::BadInvalidArgument);
+                }
+                return Ok(());
+            };
+            req_times.push(converted);
+        }
+        for node in nodes.iter_mut() {
+            let point_id = self
+                .shared
+                .bindings
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(node.node_id())
+                .map(|binding| binding.point_id.clone());
+            let Some(point_id) = point_id else {
+                node.set_status(StatusCode::BadNodeIdUnknown);
+                continue;
+            };
+            if !history.point_enabled(&point_id) {
+                node.set_status(StatusCode::BadHistoryOperationUnsupported);
+                continue;
+            }
+            let offset = match node.continuation_point() {
+                None => 0,
+                Some(point) => match point.get::<usize>() {
+                    Some(offset) => *offset,
+                    None => {
+                        node.set_status(StatusCode::BadContinuationPointInvalid);
+                        continue;
+                    }
+                },
+            };
+            let page =
+                history.read_at_time_page(&point_id, &req_times, details.use_simple_bounds, offset);
+            let values = page
+                .entries
+                .iter()
+                .map(|entry| match &entry.sample {
+                    Some(sample) => history_data_value(sample, timestamps_to_return),
+                    None => at_time_bad_no_data(entry.requested_at, timestamps_to_return),
+                })
+                .collect();
+            node.set_result(HistoryData {
+                data_values: Some(values),
+            });
+            node.set_status(StatusCode::Good);
+            if let Some(next) = page.next_offset {
+                node.set_next_continuation_point(Some(ContinuationPoint::new(Box::new(next))));
+            }
+        }
+        Ok(())
+    }
+
     async fn history_update(
         &self,
         _context: &RequestContext,
@@ -774,6 +845,25 @@ fn history_sample_from_value(
         value: point_value,
         quality: status_to_quality(value.status),
     })
+}
+
+fn at_time_bad_no_data(
+    requested_at: std::time::SystemTime,
+    timestamps: TimestampsToReturn,
+) -> DataValue {
+    let source_timestamp = matches!(
+        timestamps,
+        TimestampsToReturn::Source | TimestampsToReturn::Both
+    )
+    .then(|| system_time_to_datetime(requested_at));
+    DataValue {
+        value: None,
+        status: Some(StatusCode::BadNoData),
+        source_timestamp,
+        source_picoseconds: None,
+        server_timestamp: None,
+        server_picoseconds: None,
+    }
 }
 
 fn history_data_value(sample: &HistorySample, timestamps: TimestampsToReturn) -> DataValue {

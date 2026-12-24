@@ -51,6 +51,22 @@ pub struct HistoryPage {
     pub next_offset: Option<usize>,
 }
 
+/// `readAtTime` 单个请求时间的解析结果。
+#[derive(Debug, Clone)]
+pub struct AtTimeEntry {
+    pub requested_at: SystemTime,
+    /// 该时刻的值；早于首条样本时为 `None`（对应 `BadNoData`）。
+    pub sample: Option<HistorySample>,
+}
+
+/// 一页 `readAtTime` 结果。
+#[derive(Debug, Clone, Default)]
+pub struct AtTimePage {
+    pub entries: Vec<AtTimeEntry>,
+    /// 下一页的偏移量（按请求时间列表）；没有更多时为 `None`。
+    pub next_offset: Option<usize>,
+}
+
 /// 进程内历史存储。
 pub struct HistoryStore {
     capacity: usize,
@@ -237,6 +253,57 @@ impl HistoryStore {
         }
     }
 
+    /// 按请求时间列表读取历史值（`HistoryRead` atTime）。
+    ///
+    /// `use_simple_bounds = true` 返回请求时间前最近样本（保持值）；`false` 时在两个同类型
+    /// 数值样本之间线性插值，无法插值或结果非有限值时回退保持值；早于首条样本的位置返回
+    /// `None`。每次最多处理 [`MAX_VALUES_PER_READ`] 个请求时间。
+    #[must_use]
+    pub fn read_at_time_page(
+        &self,
+        point_id: &str,
+        req_times: &[SystemTime],
+        use_simple_bounds: bool,
+        offset: usize,
+    ) -> AtTimePage {
+        let cutoff = self.cutoff(SystemTime::now());
+        let mut points = self.points.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(samples) = points.get_mut(point_id) else {
+            return AtTimePage {
+                entries: req_times
+                    .iter()
+                    .skip(offset)
+                    .take(MAX_VALUES_PER_READ)
+                    .map(|requested_at| AtTimeEntry {
+                        requested_at: *requested_at,
+                        sample: None,
+                    })
+                    .collect(),
+                next_offset: (offset.saturating_add(MAX_VALUES_PER_READ) < req_times.len())
+                    .then_some(offset.saturating_add(MAX_VALUES_PER_READ)),
+            };
+        };
+        prune_expired(samples, cutoff);
+        let page_times: Vec<SystemTime> = req_times
+            .iter()
+            .skip(offset)
+            .take(MAX_VALUES_PER_READ)
+            .copied()
+            .collect();
+        let entries: Vec<AtTimeEntry> = page_times
+            .into_iter()
+            .map(|requested_at| AtTimeEntry {
+                requested_at,
+                sample: at_time_sample(samples, requested_at, use_simple_bounds),
+            })
+            .collect();
+        let consumed = offset.saturating_add(entries.len());
+        AtTimePage {
+            entries,
+            next_offset: (consumed < req_times.len()).then_some(consumed),
+        }
+    }
+
     /// 按 `PerformUpdateType` 语义写入/修改/删除样本，逐条返回操作状态。
     ///
     /// 早于保留期截止时间的样本返回 `BadInvalidArgument`；按源时间戳定位同时间戳样本。
@@ -355,6 +422,68 @@ fn within_deadband(current: &PointValue, previous: &PointValue, deadband: f64) -
         (Some(current), Some(previous)) => (current - previous).abs() < deadband,
         _ => false,
     }
+}
+
+fn at_time_sample(
+    samples: &[HistorySample],
+    requested_at: SystemTime,
+    use_simple_bounds: bool,
+) -> Option<HistorySample> {
+    let previous_index = samples.partition_point(|sample| sample.timestamp <= requested_at);
+    let previous = previous_index.checked_sub(1).and_then(|i| samples.get(i))?;
+    if previous.timestamp == requested_at {
+        let mut exact = previous.clone();
+        exact.timestamp = requested_at;
+        return Some(exact);
+    }
+    let next = samples.get(previous_index);
+    let base = previous.clone();
+    let value = if use_simple_bounds {
+        base.value
+    } else {
+        next.and_then(|next| {
+            interpolate_value(
+                &base.value,
+                &next.value,
+                base.timestamp,
+                next.timestamp,
+                requested_at,
+            )
+        })
+        .unwrap_or(base.value)
+    };
+    Some(HistorySample {
+        timestamp: requested_at,
+        received_at: base.received_at,
+        value,
+        quality: base.quality,
+    })
+}
+
+fn interpolate_value(
+    previous: &PointValue,
+    next: &PointValue,
+    previous_at: SystemTime,
+    next_at: SystemTime,
+    requested_at: SystemTime,
+) -> Option<PointValue> {
+    let total = next_at.duration_since(previous_at).ok()?.as_secs_f64();
+    if total <= 0.0 {
+        return None;
+    }
+    let elapsed = requested_at.duration_since(previous_at).ok()?.as_secs_f64();
+    let fraction = elapsed / total;
+    let value = match (previous, next) {
+        (PointValue::Double(a), PointValue::Double(b)) => a + (b - a) * fraction,
+        (PointValue::Int32(a), PointValue::Int32(b)) => {
+            f64::from(*a) + (f64::from(*b) - f64::from(*a)) * fraction
+        }
+        (PointValue::Int64(a), PointValue::Int64(b)) => {
+            *a as f64 + (*b as f64 - *a as f64) * fraction
+        }
+        _ => return None,
+    };
+    value.is_finite().then_some(PointValue::Double(value))
 }
 
 fn enforce_capacity(samples: &mut Vec<HistorySample>, capacity: usize) {
@@ -639,6 +768,62 @@ access = "read_only"
         assert_eq!(store.delete_raw("temp", Some(at(0)), Some(at(1))), 2);
         let page = store.read_raw_page("temp", None, None, 0, 0, false);
         assert_eq!(page.samples.len(), 1);
+    }
+
+    #[test]
+    fn read_at_time_interpolates_holds_and_reports_before_first() {
+        let config = points_config(
+            "[history]\nenabled = true\ncapacity = 8\n",
+            r#"
+[[points]]
+id = "temp"
+parent = "Plant"
+browse_name = "Temp"
+display_name = "Temp"
+data_type = "double"
+initial_value = 0.0
+access = "read_only"
+"#,
+        );
+        let store = HistoryStore::from_config(&config).unwrap().unwrap();
+        let start = UNIX_EPOCH + Duration::from_secs(5_000);
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        store.update_data(
+            "temp",
+            HistoryUpdateMode::Insert,
+            &[sample(at(0), 10.0), sample(at(2), 20.0)],
+        );
+        let request = [at(0) - Duration::from_secs(1), at(0), at(1), at(2), at(3)];
+
+        let interpolated = store.read_at_time_page("temp", &request, false, 0);
+        assert_eq!(interpolated.entries.len(), 5);
+        assert!(interpolated.entries[0].sample.is_none());
+        let values: Vec<_> = interpolated
+            .entries
+            .iter()
+            .skip(1)
+            .map(|entry| match entry.sample.as_ref().expect("sample").value {
+                PointValue::Double(value) => value,
+                _ => panic!("double expected"),
+            })
+            .collect();
+        assert_eq!(values, vec![10.0, 15.0, 20.0, 20.0]);
+        assert_eq!(
+            interpolated.entries[2].sample.as_ref().unwrap().timestamp,
+            at(1)
+        );
+
+        let simple = store.read_at_time_page("temp", &request, true, 0);
+        let values: Vec<_> = simple
+            .entries
+            .iter()
+            .skip(1)
+            .map(|entry| match entry.sample.as_ref().expect("sample").value {
+                PointValue::Double(value) => value,
+                _ => panic!("double expected"),
+            })
+            .collect();
+        assert_eq!(values, vec![10.0, 10.0, 20.0, 20.0]);
     }
 
     #[test]

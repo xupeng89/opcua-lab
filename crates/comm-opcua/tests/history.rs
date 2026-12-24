@@ -11,7 +11,8 @@ use comm_opcua::{
     client::{
         ClientHandle, HistoryReadError, HistoryReadOptions, HistoryReadPage, HistoryUpdateError,
         NodeRef, continue_history_raw, delete_raw_modified_history, history_source_time,
-        read_access_level, read_history_raw, read_user_access_level, update_history_data,
+        read_access_level, read_history_at_time, read_history_raw, read_user_access_level,
+        update_history_data,
     },
     mapping::system_time_to_datetime,
     security::SecuritySettings,
@@ -644,6 +645,92 @@ async fn server_history_update_data_and_delete_raw() {
     .await
     .expect_err("history disabled point update");
     assert!(matches!(error, HistoryUpdateError::Rejected { .. }));
+
+    client.disconnect().await.expect("disconnect");
+    server.shutdown().await.expect("server shutdown");
+}
+
+#[tokio::test]
+async fn server_history_read_at_time() {
+    let port = free_port();
+    let config = test_config(port);
+    let points = points_with_history("[history]\nenabled = true\ncapacity = 8\n", POINTS);
+    let store = PointStore::new(64);
+    sync_points_to_store(&store, &points).unwrap();
+    let cancel = CancellationToken::new();
+    let server = start_server_instance(&config, &points, store, cancel.child_token())
+        .await
+        .expect("start server");
+    let security = SecuritySettings::from_config(&config).unwrap();
+    let client = ClientHandle::connect(&config, &security)
+        .await
+        .expect("connect client");
+    let ns = *server
+        .shared()
+        .namespaces
+        .read()
+        .unwrap()
+        .get("urn:opcua-lab:history")
+        .expect("namespace registered");
+    let temp = NodeRef::string(ns, "temp");
+    let base = UNIX_EPOCH + Duration::from_secs(1_700_300_000);
+    let at = |secs: u64| base + Duration::from_secs(secs);
+    let outcome = update_history_data(
+        &client,
+        temp.clone(),
+        PerformUpdateType::Insert,
+        vec![
+            history_dv(at(0), Variant::Double(10.0)),
+            history_dv(at(2), Variant::Double(20.0)),
+        ],
+    )
+    .await
+    .expect("insert history");
+    assert_eq!(
+        outcome.operation_results,
+        vec![StatusCode::Good, StatusCode::Good]
+    );
+
+    let before = at(0) - Duration::from_secs(1);
+    let request = [before, at(1), at(2), at(3)];
+    let page = read_history_at_time(
+        &client,
+        temp.clone(),
+        &request,
+        false,
+        TimestampsToReturn::Both,
+    )
+    .await
+    .expect("read at time");
+    assert_eq!(page.values.len(), 4);
+    assert_eq!(page.values[0].status, StatusCode::BadNoData);
+    assert!(page.values[0].value.is_none());
+    assert_eq!(page.values[1].status, StatusCode::Good);
+    let mut numbers = Vec::new();
+    for value in &page.values[1..] {
+        match value.value.as_ref() {
+            Some(Variant::Double(number)) => numbers.push(*number),
+            other => panic!("预期 Double，实际 {other:?}"),
+        }
+    }
+    assert_eq!(numbers, vec![15.0, 20.0, 20.0]);
+    assert_eq!(history_source_time(&page.values[1]), Some(at(1)));
+    assert_eq!(history_source_time(&page.values[2]), Some(at(2)));
+
+    let simple = read_history_at_time(
+        &client,
+        temp.clone(),
+        &request,
+        true,
+        TimestampsToReturn::Both,
+    )
+    .await
+    .expect("simple bounds read at time");
+    match simple.values[1].value.as_ref() {
+        Some(Variant::Double(number)) => assert_eq!(*number, 10.0),
+        other => panic!("预期保持值 10.0，实际 {other:?}"),
+    }
+    assert_eq!(simple.values[0].status, StatusCode::BadNoData);
 
     client.disconnect().await.expect("disconnect");
     server.shutdown().await.expect("server shutdown");

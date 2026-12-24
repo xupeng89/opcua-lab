@@ -1,7 +1,7 @@
-//! 客户端历史数据读取与更新（HistoryRead Raw、HistoryUpdate updateData/deleteRawModified）。
+//! 客户端历史数据读取与更新（HistoryRead Raw/AtTime、HistoryUpdate updateData/deleteRawModified）。
 //!
 //! 返回页结构保留 `continuation_point`，调用方可用 [`continue_history_raw`] 连续拉取；
-//! 服务端本次仅实现内存原始历史，Modified/Processed/AtTime 读取、事件历史与持久化未迁移。
+//! 服务端本次仅实现内存原始历史，Modified/Processed 读取、事件历史与持久化未迁移。
 
 use std::time::SystemTime;
 
@@ -9,8 +9,8 @@ use opcua::{
     client::{HistoryReadAction, HistoryUpdateAction},
     types::{
         ByteString, DataValue, DateTime, DeleteRawModifiedDetails, HistoryData, HistoryReadValueId,
-        PerformUpdateType, ReadRawModifiedDetails, StatusCode, TimestampsToReturn,
-        UpdateDataDetails, Variant,
+        PerformUpdateType, ReadAtTimeDetails, ReadRawModifiedDetails, StatusCode,
+        TimestampsToReturn, UpdateDataDetails, Variant,
     },
 };
 use thiserror::Error;
@@ -194,6 +194,79 @@ pub fn history_source_time(value: &HistoryValue) -> Option<SystemTime> {
         .source_timestamp
         .as_ref()
         .and_then(datetime_to_system_time)
+}
+
+/// 按请求时间列表读取历史值（`HistoryRead` atTime），自动跟随 continuation point 直到读完。
+///
+/// 返回的 `values` 与 `times` 一一对应；早于首条历史样本的位置返回 `BadNoData`。
+pub async fn read_history_at_time(
+    client: &ClientHandle,
+    node_id: impl Into<NodeRef>,
+    times: &[SystemTime],
+    use_simple_bounds: bool,
+    timestamps_to_return: TimestampsToReturn,
+) -> Result<HistoryReadPage, HistoryReadError> {
+    let node_id = node_id.into().to_ua_node_id();
+    let details = ReadAtTimeDetails {
+        req_times: Some(times.iter().copied().map(system_time_to_datetime).collect()),
+        use_simple_bounds,
+    };
+    let mut all_values = Vec::new();
+    let mut continuation_point = ByteString::null();
+    for _ in 0..1024 {
+        let value_id = HistoryReadValueId {
+            node_id: node_id.clone(),
+            continuation_point: continuation_point.clone(),
+            ..HistoryReadValueId::default()
+        };
+        let results = client
+            .session()
+            .history_read(
+                HistoryReadAction::ReadAtTimeDetails(details.clone()),
+                timestamps_to_return,
+                false,
+                &[value_id],
+            )
+            .await
+            .map_err(|error| HistoryReadError::Protocol {
+                message: format!("{error}"),
+            })?;
+        let Some(result) = results.into_iter().next() else {
+            return Err(HistoryReadError::Protocol {
+                message: "HistoryRead 响应中没有结果".to_owned(),
+            });
+        };
+        if result.status_code.is_bad() {
+            return Err(HistoryReadError::Rejected {
+                status_code: result.status_code.bits(),
+                status_name: format!("{:?}", result.status_code),
+            });
+        }
+        if !result.history_data.is_null() {
+            let Some(data) = result.history_data.inner_as::<HistoryData>() else {
+                return Err(HistoryReadError::Protocol {
+                    message: "HistoryRead 响应不是 HistoryData".to_owned(),
+                });
+            };
+            all_values.extend(
+                data.data_values
+                    .clone()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(history_value),
+            );
+        }
+        if result.continuation_point.is_null_or_empty() {
+            return Ok(HistoryReadPage {
+                values: all_values,
+                continuation_point: None,
+            });
+        }
+        continuation_point = result.continuation_point;
+    }
+    Err(HistoryReadError::Protocol {
+        message: "HistoryRead atTime 分页次数超过上限".to_owned(),
+    })
 }
 
 /// 历史更新结果：`status` 为整体状态，`operation_results` 为逐条操作状态（如 updateData 的每条值）。
