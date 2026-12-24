@@ -15,8 +15,8 @@ use std::{
 use comm_points::PointsConfig;
 use opcua::types::{
     ByteString, ContentFilterElement, ElementOperand, EventFilter, FilterOperator, HistoryEvent,
-    HistoryEventFieldList, LiteralOperand, LocalizedText, NodeId, SimpleAttributeOperand,
-    StatusCode, UAString, Variant,
+    HistoryEventFieldList, Identifier, LiteralOperand, LocalizedText, NodeId,
+    SimpleAttributeOperand, StatusCode, UAString, Variant,
 };
 
 use crate::mapping::system_time_to_datetime;
@@ -291,18 +291,29 @@ fn simple_attribute_name(clause: &SimpleAttributeOperand) -> Option<&str> {
 }
 
 #[derive(Debug, Clone)]
+enum OperandSource {
+    Field(String),
+    Element(usize),
+    Literal(Variant),
+}
+
+#[derive(Debug, Clone)]
 enum FilterExpr {
     Compare {
-        field: String,
+        actual: OperandSource,
         op: FilterOperator,
         literals: Vec<Variant>,
     },
     Like {
-        field: String,
+        actual: OperandSource,
         pattern: LikePattern,
     },
     IsNull {
-        field: String,
+        actual: OperandSource,
+    },
+    Cast {
+        source: OperandSource,
+        target: NodeId,
     },
     Not(usize),
     And(usize, usize),
@@ -337,11 +348,16 @@ fn compile_where_clause(
             FilterExpr::Compare { .. } | FilterExpr::Like { .. } | FilterExpr::IsNull { .. }
         )
     });
-    if let Some(FilterExpr::Not(target) | FilterExpr::And(target, _) | FilterExpr::Or(target, _)) =
-        exprs.first()
-        && *target >= exprs.len()
-    {
-        return Err(StatusCode::BadFilterNotAllowed);
+    if let Some(first) = exprs.first() {
+        if matches!(first, FilterExpr::Cast { .. }) {
+            return Err(StatusCode::BadFilterNotAllowed);
+        }
+        if let FilterExpr::Not(target) | FilterExpr::And(target, _) | FilterExpr::Or(target, _) =
+            first
+            && *target >= exprs.len()
+        {
+            return Err(StatusCode::BadFilterNotAllowed);
+        }
     }
     Ok(Some(WhereFilter { exprs, legacy_and }))
 }
@@ -366,6 +382,36 @@ fn literal_operand(operand: &opcua::types::ExtensionObject) -> Result<Variant, S
         .inner_as::<LiteralOperand>()
         .map(|literal| literal.value.clone())
         .ok_or(StatusCode::BadHistoryOperationUnsupported)
+}
+
+fn compile_operand_source(
+    operand: &opcua::types::ExtensionObject,
+    index: usize,
+    total: usize,
+) -> Result<OperandSource, StatusCode> {
+    if let Some(field) = operand
+        .inner_as::<SimpleAttributeOperand>()
+        .and_then(simple_attribute_name)
+    {
+        return Ok(OperandSource::Field(field.to_owned()));
+    }
+    if let Some(literal) = operand.inner_as::<LiteralOperand>() {
+        return Ok(OperandSource::Literal(literal.value.clone()));
+    }
+    Ok(OperandSource::Element(element_target(
+        operand, index, total,
+    )?))
+}
+
+fn compile_cast_target(operand: &opcua::types::ExtensionObject) -> Result<NodeId, StatusCode> {
+    let Variant::NodeId(node) = literal_operand(operand)? else {
+        return Err(StatusCode::BadHistoryOperationUnsupported);
+    };
+    let supported = node.namespace == 0 && matches!(node.identifier, Identifier::Numeric(1..=12));
+    if !supported {
+        return Err(StatusCode::BadHistoryOperationUnsupported);
+    }
+    Ok(*node)
 }
 
 fn compile_filter_expr(
@@ -400,15 +446,16 @@ fn compile_filter_expr(
             if operands.len() != 1 {
                 return Err(StatusCode::BadHistoryOperationUnsupported);
             }
-            let Some(field) = operands[0]
-                .inner_as::<SimpleAttributeOperand>()
-                .and_then(simple_attribute_name)
-            else {
+            let actual = compile_operand_source(&operands[0], index, total)?;
+            Ok(FilterExpr::IsNull { actual })
+        }
+        FilterOperator::Cast => {
+            if operands.len() != 2 {
                 return Err(StatusCode::BadHistoryOperationUnsupported);
-            };
-            Ok(FilterExpr::IsNull {
-                field: field.to_owned(),
-            })
+            }
+            let source = compile_operand_source(&operands[0], index, total)?;
+            let target = compile_cast_target(&operands[1])?;
+            Ok(FilterExpr::Cast { source, target })
         }
         op @ (FilterOperator::Equals
         | FilterOperator::GreaterThan
@@ -420,12 +467,7 @@ fn compile_filter_expr(
             if operands.len() != 2 {
                 return Err(StatusCode::BadHistoryOperationUnsupported);
             }
-            let Some(field) = operands[0]
-                .inner_as::<SimpleAttributeOperand>()
-                .and_then(simple_attribute_name)
-            else {
-                return Err(StatusCode::BadHistoryOperationUnsupported);
-            };
+            let actual = compile_operand_source(&operands[0], index, total)?;
             let literal = literal_operand(&operands[1])?;
             if matches!(op, FilterOperator::BitwiseAnd | FilterOperator::BitwiseOr)
                 && variant_integer(&literal).is_none()
@@ -433,7 +475,7 @@ fn compile_filter_expr(
                 return Err(StatusCode::BadHistoryOperationUnsupported);
             }
             Ok(FilterExpr::Compare {
-                field: field.to_owned(),
+                actual,
                 op,
                 literals: vec![literal],
             })
@@ -442,31 +484,18 @@ fn compile_filter_expr(
             if operands.len() != 2 {
                 return Err(StatusCode::BadHistoryOperationUnsupported);
             }
-            let Some(field) = operands[0]
-                .inner_as::<SimpleAttributeOperand>()
-                .and_then(simple_attribute_name)
-            else {
-                return Err(StatusCode::BadHistoryOperationUnsupported);
-            };
+            let actual = compile_operand_source(&operands[0], index, total)?;
             let literal = literal_operand(&operands[1])?;
             let text = variant_text(&literal).ok_or(StatusCode::BadHistoryOperationUnsupported)?;
             let pattern =
                 LikePattern::parse(&text).ok_or(StatusCode::BadHistoryOperationUnsupported)?;
-            Ok(FilterExpr::Like {
-                field: field.to_owned(),
-                pattern,
-            })
+            Ok(FilterExpr::Like { actual, pattern })
         }
         op @ (FilterOperator::Between | FilterOperator::InList) => {
             if operands.len() < 2 {
                 return Err(StatusCode::BadHistoryOperationUnsupported);
             }
-            let Some(field) = operands[0]
-                .inner_as::<SimpleAttributeOperand>()
-                .and_then(simple_attribute_name)
-            else {
-                return Err(StatusCode::BadHistoryOperationUnsupported);
-            };
+            let actual = compile_operand_source(&operands[0], index, total)?;
             let mut literals = Vec::with_capacity(operands.len() - 1);
             for operand in &operands[1..] {
                 literals.push(literal_operand(operand)?);
@@ -475,7 +504,7 @@ fn compile_filter_expr(
                 return Err(StatusCode::BadHistoryOperationUnsupported);
             }
             Ok(FilterExpr::Compare {
-                field: field.to_owned(),
+                actual,
                 op,
                 literals,
             })
@@ -486,32 +515,32 @@ fn compile_filter_expr(
 
 impl WhereFilter {
     fn matches(&self, record: &HistoryEventRecord) -> bool {
-        let mut memo = vec![None; self.exprs.len()];
+        let mut bool_memo = vec![None; self.exprs.len()];
+        let mut value_memo = vec![None; self.exprs.len()];
         if self.legacy_and {
-            return self
-                .exprs
-                .iter()
-                .enumerate()
-                .all(|(index, _)| self.eval_index(index, record, &mut memo, 0));
+            return self.exprs.iter().enumerate().all(|(index, _)| {
+                self.eval_index(index, record, &mut bool_memo, &mut value_memo, 0)
+            });
         }
-        self.eval_index(0, record, &mut memo, 0)
+        self.eval_index(0, record, &mut bool_memo, &mut value_memo, 0)
     }
 
     fn eval_index(
         &self,
         index: usize,
         record: &HistoryEventRecord,
-        memo: &mut [Option<bool>],
+        bool_memo: &mut [Option<bool>],
+        value_memo: &mut [Option<Option<Variant>>],
         depth: usize,
     ) -> bool {
         if depth > MAX_FILTER_DEPTH {
             return false;
         }
-        if let Some(value) = memo[index] {
+        if let Some(value) = bool_memo[index] {
             return value;
         }
-        let value = self.eval_expr(&self.exprs[index], record, memo, depth + 1);
-        memo[index] = Some(value);
+        let value = self.eval_expr(&self.exprs[index], record, bool_memo, value_memo, depth + 1);
+        bool_memo[index] = Some(value);
         value
     }
 
@@ -519,30 +548,75 @@ impl WhereFilter {
         &self,
         expr: &FilterExpr,
         record: &HistoryEventRecord,
-        memo: &mut [Option<bool>],
+        bool_memo: &mut [Option<bool>],
+        value_memo: &mut [Option<Option<Variant>>],
         depth: usize,
     ) -> bool {
         match expr {
             FilterExpr::Compare {
-                field,
+                actual,
                 op,
                 literals,
-            } => compare_field(record, field, *op, literals),
-            FilterExpr::Like { field, pattern } => variant_text(&record.field_variant(field))
+            } => self
+                .resolve_source(actual, record, value_memo, depth)
+                .is_some_and(|value| compare_variant(&value, *op, literals)),
+            FilterExpr::Like { actual, pattern } => self
+                .resolve_source(actual, record, value_memo, depth)
+                .and_then(|value| variant_text(&value))
                 .is_some_and(|text| pattern.matches(&text)),
-            FilterExpr::IsNull { field } => {
-                matches!(record.field_variant(field), Variant::Empty)
+            FilterExpr::IsNull { actual } => self
+                .resolve_source(actual, record, value_memo, depth)
+                .is_none_or(|value| matches!(value, Variant::Empty)),
+            FilterExpr::Cast { .. } => false,
+            FilterExpr::Not(target) => {
+                !self.eval_index(*target, record, bool_memo, value_memo, depth)
             }
-            FilterExpr::Not(target) => !self.eval_index(*target, record, memo, depth),
             FilterExpr::And(left, right) => {
-                self.eval_index(*left, record, memo, depth)
-                    && self.eval_index(*right, record, memo, depth)
+                self.eval_index(*left, record, bool_memo, value_memo, depth)
+                    && self.eval_index(*right, record, bool_memo, value_memo, depth)
             }
             FilterExpr::Or(left, right) => {
-                self.eval_index(*left, record, memo, depth)
-                    || self.eval_index(*right, record, memo, depth)
+                self.eval_index(*left, record, bool_memo, value_memo, depth)
+                    || self.eval_index(*right, record, bool_memo, value_memo, depth)
             }
         }
+    }
+
+    fn resolve_source(
+        &self,
+        source: &OperandSource,
+        record: &HistoryEventRecord,
+        value_memo: &mut [Option<Option<Variant>>],
+        depth: usize,
+    ) -> Option<Variant> {
+        match source {
+            OperandSource::Field(field) => Some(record.field_variant(field)),
+            OperandSource::Literal(value) => Some(value.clone()),
+            OperandSource::Element(index) => self.eval_value(*index, record, value_memo, depth),
+        }
+    }
+
+    fn eval_value(
+        &self,
+        index: usize,
+        record: &HistoryEventRecord,
+        value_memo: &mut [Option<Option<Variant>>],
+        depth: usize,
+    ) -> Option<Variant> {
+        if depth > MAX_FILTER_DEPTH {
+            return None;
+        }
+        if let Some(cached) = &value_memo[index] {
+            return cached.clone();
+        }
+        let result = match &self.exprs[index] {
+            FilterExpr::Cast { source, target } => self
+                .resolve_source(source, record, value_memo, depth + 1)
+                .and_then(|value| cast_variant(&value, target)),
+            _ => None,
+        };
+        value_memo[index] = Some(result.clone());
+        result
     }
 }
 
@@ -757,23 +831,17 @@ fn matches_ordering(ordering: Option<Ordering>, op: FilterOperator) -> bool {
     )
 }
 
-fn compare_field(
-    record: &HistoryEventRecord,
-    field: &str,
-    op: FilterOperator,
-    literals: &[Variant],
-) -> bool {
-    let actual = record.field_variant(field);
+fn compare_variant(actual: &Variant, op: FilterOperator, literals: &[Variant]) -> bool {
     match op {
         FilterOperator::Equals => literals
             .iter()
-            .any(|literal| variant_equals(&actual, literal)),
+            .any(|literal| variant_equals(actual, literal)),
         FilterOperator::GreaterThan
         | FilterOperator::LessThan
         | FilterOperator::GreaterThanOrEqual
         | FilterOperator::LessThanOrEqual => {
             let (Some(left), Some(right)) = (
-                variant_number(&actual),
+                variant_number(actual),
                 literals.first().and_then(variant_number),
             ) else {
                 return false;
@@ -785,7 +853,7 @@ fn compare_field(
                 return false;
             }
             let (Some(actual), Some(min), Some(max)) = (
-                variant_number(&actual),
+                variant_number(actual),
                 variant_number(&literals[0]),
                 variant_number(&literals[1]),
             ) else {
@@ -798,10 +866,10 @@ fn compare_field(
         }
         FilterOperator::InList => literals
             .iter()
-            .any(|literal| variant_equals(&actual, literal)),
+            .any(|literal| variant_equals(actual, literal)),
         FilterOperator::BitwiseAnd | FilterOperator::BitwiseOr => {
             let (Some(left), Some(right)) = (
-                variant_integer(&actual),
+                variant_integer(actual),
                 literals.first().and_then(variant_integer),
             ) else {
                 return false;
@@ -813,6 +881,77 @@ fn compare_field(
             }
         }
         _ => false,
+    }
+}
+
+fn cast_variant(value: &Variant, target: &NodeId) -> Option<Variant> {
+    if target.namespace != 0 {
+        return None;
+    }
+    let Identifier::Numeric(id) = target.identifier else {
+        return None;
+    };
+    match id {
+        1 => match value {
+            Variant::Boolean(flag) => Some(Variant::Boolean(*flag)),
+            Variant::String(_) | Variant::LocalizedText(_) => {
+                let text = variant_text(value)?;
+                match text.to_ascii_lowercase().as_str() {
+                    "true" => Some(Variant::Boolean(true)),
+                    "false" => Some(Variant::Boolean(false)),
+                    _ => None,
+                }
+            }
+            _ => number_to_f64(value).map(|number| Variant::Boolean(number != 0.0)),
+        },
+        2 => Some(Variant::SByte(i8::try_from(cast_integer(value)?).ok()?)),
+        3 => Some(Variant::Byte(u8::try_from(cast_integer(value)?).ok()?)),
+        4 => Some(Variant::Int16(i16::try_from(cast_integer(value)?).ok()?)),
+        5 => Some(Variant::UInt16(u16::try_from(cast_integer(value)?).ok()?)),
+        6 => Some(Variant::Int32(i32::try_from(cast_integer(value)?).ok()?)),
+        7 => Some(Variant::UInt32(u32::try_from(cast_integer(value)?).ok()?)),
+        8 => Some(Variant::Int64(i64::try_from(cast_integer(value)?).ok()?)),
+        9 => Some(Variant::UInt64(u64::try_from(cast_integer(value)?).ok()?)),
+        10 => {
+            let number = number_to_f64(value)? as f32;
+            number.is_finite().then_some(Variant::Float(number))
+        }
+        11 => number_to_f64(value).map(Variant::Double),
+        12 => variant_to_string(value).map(|text| Variant::String(UAString::from(text))),
+        _ => None,
+    }
+}
+
+fn number_to_f64(value: &Variant) -> Option<f64> {
+    match variant_number(value)? {
+        Number::Int(value) => Some(value as f64),
+        Number::Float(value) => value.is_finite().then_some(value),
+    }
+}
+
+fn cast_integer(value: &Variant) -> Option<i128> {
+    match variant_number(value)? {
+        Number::Int(value) => Some(value),
+        Number::Float(value) => {
+            if !value.is_finite() || value < i128::MIN as f64 || value > i128::MAX as f64 {
+                None
+            } else {
+                Some(value.trunc() as i128)
+            }
+        }
+    }
+}
+
+fn variant_to_string(value: &Variant) -> Option<String> {
+    if let Some(text) = variant_text(value) {
+        return Some(text);
+    }
+    match value {
+        Variant::Boolean(flag) => Some(flag.to_string()),
+        _ => match variant_number(value)? {
+            Number::Int(value) => Some(value.to_string()),
+            Number::Float(value) => Some(value.to_string()),
+        },
     }
 }
 
@@ -962,7 +1101,7 @@ mod tests {
     }
 
     #[test]
-    fn is_null_and_bitwise_filters_work_and_cast_is_unsupported() {
+    fn is_null_and_bitwise_filters_work_and_invalid_cast_is_unsupported() {
         let single = |operator: FilterOperator, operands: Vec<ExtensionObject>| EventFilter {
             select_clauses: filter("Severity", Variant::UInt16(0)).select_clauses,
             where_clause: ContentFilter {
@@ -1019,6 +1158,123 @@ mod tests {
             compile_event_filter(&single(FilterOperator::Cast, vec![operand("Severity")]))
                 .unwrap_err(),
             StatusCode::BadHistoryOperationUnsupported
+        );
+    }
+
+    #[test]
+    fn cast_filter_feeds_comparison_and_like_with_converted_values() {
+        let cast_target = |identifier: u32| {
+            ExtensionObject::from_message(LiteralOperand {
+                value: Variant::NodeId(Box::new(NodeId::new(0, identifier))),
+            })
+        };
+        let cast_element =
+            |source: ExtensionObject, target: ExtensionObject| ContentFilterElement {
+                filter_operator: FilterOperator::Cast,
+                filter_operands: Some(vec![source, target]),
+            };
+        let compare_element =
+            |op: FilterOperator, actual: ExtensionObject, right: Variant| ContentFilterElement {
+                filter_operator: op,
+                filter_operands: Some(vec![
+                    actual,
+                    ExtensionObject::from_message(LiteralOperand { value: right }),
+                ]),
+            };
+        let element_ref = |index: u32| ExtensionObject::from_message(ElementOperand { index });
+        let compile_pair =
+            |first: ContentFilterElement, second: ContentFilterElement| EventFilter {
+                select_clauses: filter("Severity", Variant::UInt16(0)).select_clauses,
+                where_clause: ContentFilter {
+                    elements: Some(vec![first, second]),
+                },
+            };
+        let now = SystemTime::now();
+        let mut event = record(1, now, 600, "Temperature high");
+        event
+            .fields
+            .insert("Counter".to_owned(), Variant::Int32(42));
+        event
+            .fields
+            .insert("Ratio".to_owned(), Variant::Double(1.5));
+
+        // Severity(600) Cast Double >= 600.0。
+        let compiled = compile_event_filter(&compile_pair(
+            compare_element(
+                FilterOperator::GreaterThanOrEqual,
+                element_ref(1),
+                Variant::Double(600.0),
+            ),
+            cast_element(operand("Severity"), cast_target(11)),
+        ))
+        .unwrap();
+        assert!(compiled.matches(&event));
+        let compiled = compile_event_filter(&compile_pair(
+            compare_element(
+                FilterOperator::GreaterThan,
+                element_ref(1),
+                Variant::Double(600.5),
+            ),
+            cast_element(operand("Severity"), cast_target(11)),
+        ))
+        .unwrap();
+        assert!(!compiled.matches(&event));
+
+        // Cast Int32(42) -> String 后参与 Like。
+        let compiled = compile_event_filter(&compile_pair(
+            compare_element(
+                FilterOperator::Like,
+                element_ref(1),
+                Variant::String("%42%".into()),
+            ),
+            cast_element(operand("Counter"), cast_target(12)),
+        ))
+        .unwrap();
+        assert!(compiled.matches(&event));
+
+        // Double(1.5) Cast UInt32 截断为 1。
+        let compiled = compile_event_filter(&compile_pair(
+            compare_element(FilterOperator::Equals, element_ref(1), Variant::UInt32(1)),
+            cast_element(operand("Ratio"), cast_target(7)),
+        ))
+        .unwrap();
+        assert!(compiled.matches(&event));
+
+        // 根元素不能直接是值类型操作 Cast。
+        assert_eq!(
+            compile_event_filter(&EventFilter {
+                select_clauses: filter("Severity", Variant::UInt16(0)).select_clauses,
+                where_clause: ContentFilter {
+                    elements: Some(vec![cast_element(operand("Severity"), cast_target(11))]),
+                },
+            })
+            .unwrap_err(),
+            StatusCode::BadFilterNotAllowed
+        );
+        // 不支持的 DataType 目标与向后引用。
+        assert_eq!(
+            compile_event_filter(&compile_pair(
+                compare_element(
+                    FilterOperator::Equals,
+                    element_ref(1),
+                    Variant::Double(600.0),
+                ),
+                cast_element(operand("Severity"), cast_target(999)),
+            ))
+            .unwrap_err(),
+            StatusCode::BadHistoryOperationUnsupported
+        );
+        assert_eq!(
+            compile_event_filter(&compile_pair(
+                compare_element(
+                    FilterOperator::Equals,
+                    element_ref(0),
+                    Variant::Double(600.0),
+                ),
+                cast_element(operand("Severity"), cast_target(11)),
+            ))
+            .unwrap_err(),
+            StatusCode::BadFilterNotAllowed
         );
     }
 

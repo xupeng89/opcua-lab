@@ -418,6 +418,39 @@ async fn event_history_read_filter_paginate_and_delete() {
             .expect("read is-null message event history");
     assert!(non_null.is_empty(), "Message 非空不应匹配 IsNull");
 
+    // Cast：Severity(UInt16, 600) -> Double 后与 600.0 比较。
+    let mut cast_filter = event_filter_with_min_severity(0);
+    cast_filter.where_clause = opcua::types::ContentFilter {
+        elements: Some(vec![
+            opcua::types::ContentFilterElement {
+                filter_operator: opcua::types::FilterOperator::GreaterThanOrEqual,
+                filter_operands: Some(vec![
+                    opcua::types::ExtensionObject::from_message(opcua::types::ElementOperand {
+                        index: 1,
+                    }),
+                    opcua::types::ExtensionObject::from_message(opcua::types::LiteralOperand {
+                        value: opcua::types::Variant::Double(600.0),
+                    }),
+                ]),
+            },
+            opcua::types::ContentFilterElement {
+                filter_operator: opcua::types::FilterOperator::Cast,
+                filter_operands: Some(vec![
+                    field_operand("Severity"),
+                    opcua::types::ExtensionObject::from_message(opcua::types::LiteralOperand {
+                        value: opcua::types::Variant::NodeId(Box::new(opcua::types::NodeId::new(
+                            0, 11u32,
+                        ))),
+                    }),
+                ]),
+            },
+        ]),
+    };
+    let casted = read_event_history_with_filter(&client, &plant, start, end, 10, &cast_filter, &[])
+        .await
+        .expect("read cast-filtered event history");
+    assert_eq!(casted.len(), 2, "Severity Cast Double 后应匹配 >= 600.0");
+
     // 删除首个事件 + 一个未知 ID：逐条状态返回，只删除目标。
     let outcome = delete_event_history(
         &client,
