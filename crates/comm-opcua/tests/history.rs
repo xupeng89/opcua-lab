@@ -108,6 +108,15 @@ initial_value = 0.0
 access = "read_write"
 
 [[points]]
+id = "pump"
+parent = "Plant"
+browse_name = "Pump"
+display_name = "Pump"
+data_type = "boolean"
+initial_value = false
+access = "read_only"
+
+[[points]]
 id = "nohist"
 parent = "Plant"
 browse_name = "NoHist"
@@ -1116,6 +1125,82 @@ async fn server_history_read_processed_aggregates_and_pagination() {
         other => panic!("预期 StatusCode，实际 {other:?}"),
     }
     assert_eq!(worst.values[0].status.bits() & 0x0000_0403, 0x0000_0401);
+    let worst2 = read_history_processed(
+        &client,
+        temp.clone(),
+        &options(HistoryAggregate::WorstQuality2, 120_000.0),
+    )
+    .await
+    .expect("worst quality 2");
+    assert_eq!(worst2.values.len(), 1);
+    match worst2.values[0].value.as_ref() {
+        Some(Variant::StatusCode(status)) => assert_eq!(*status, StatusCode::Good),
+        other => panic!("预期 StatusCode，实际 {other:?}"),
+    }
+    assert_eq!(worst2.values[0].status.bits() & 0x0000_0403, 0x0000_0401);
+
+    // 布尔点位状态聚合：区间前 false 保持，区间内 false -> true -> false。
+    let pump = NodeRef::string(ns, "pump");
+    update_history_data(
+        &client,
+        pump.clone(),
+        PerformUpdateType::Insert,
+        vec![
+            history_dv(at(0), Variant::Boolean(false)),
+            history_dv(at(10), Variant::Boolean(false)),
+            history_dv(at(20), Variant::Boolean(true)),
+            history_dv(at(30), Variant::Boolean(true)),
+            history_dv(at(40), Variant::Boolean(false)),
+        ],
+    )
+    .await
+    .expect("insert pump history");
+    let state_options = |aggregate| HistoryProcessedOptions {
+        start_time: at(10),
+        end_time: at(50),
+        processing_interval_ms: 40_000.0,
+        aggregate,
+        timestamps_to_return: TimestampsToReturn::Both,
+        aggregate_configuration: HistoryAggregateConfiguration::default(),
+    };
+    let transitions = read_history_processed(
+        &client,
+        pump.clone(),
+        &state_options(HistoryAggregate::NumberOfTransitions),
+    )
+    .await
+    .expect("number of transitions");
+    assert_eq!(transitions.values.len(), 1);
+    match transitions.values[0].value.as_ref() {
+        Some(Variant::Int32(value)) => assert_eq!(*value, 2),
+        other => panic!("预期 Int32，实际 {other:?}"),
+    }
+    assert_eq!(
+        transitions.values[0].status.bits() & 0x0000_0403,
+        0x0000_0401
+    );
+    for (aggregate, expected, label) in [
+        (
+            HistoryAggregate::DurationInStateZero,
+            20_000.0,
+            "duration_zero",
+        ),
+        (
+            HistoryAggregate::DurationInStateNonZero,
+            20_000.0,
+            "duration_nonzero",
+        ),
+    ] {
+        let page = read_history_processed(&client, pump.clone(), &state_options(aggregate))
+            .await
+            .unwrap_or_else(|error| panic!("{label} 失败: {error}"));
+        assert_eq!(page.values.len(), 1, "{label}");
+        match page.values[0].value.as_ref() {
+            Some(Variant::Double(value)) => assert!((value - expected).abs() < 1e-6),
+            other => panic!("{label} 预期 Double，实际 {other:?}"),
+        }
+        assert_eq!(page.values[0].status.bits() & 0x0000_0403, 0x0000_0401);
+    }
 
     // 单样本 + 1ms 桶 + TimeAverage：1005 个结果，客户端自动跟随 continuation point。
     let single_port = free_port();

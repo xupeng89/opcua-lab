@@ -100,6 +100,7 @@ pub enum AggregateKind {
     Range,
     Delta,
     Count,
+    NumberOfTransitions,
     Start,
     End,
     StartBound,
@@ -109,7 +110,10 @@ pub enum AggregateKind {
     DurationBad,
     PercentGood,
     PercentBad,
+    DurationInStateZero,
+    DurationInStateNonZero,
     WorstQuality,
+    WorstQuality2,
     StandardDeviationSample,
     VarianceSample,
     StandardDeviationPopulation,
@@ -121,6 +125,7 @@ pub enum AggregateKind {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum AggregateValue {
     Double(f64),
+    Int32(i32),
     UInt32(u32),
     StatusCode(opcua::types::StatusCode),
 }
@@ -889,6 +894,9 @@ fn aggregate_bucket(
                 | AggregateKind::DurationBad
                 | AggregateKind::PercentGood
                 | AggregateKind::PercentBad
+                | AggregateKind::DurationInStateZero
+                | AggregateKind::DurationInStateNonZero
+                | AggregateKind::WorstQuality2
         )
     {
         return None;
@@ -962,9 +970,107 @@ fn aggregate_bucket(
             _ => unreachable!(),
         }
     }
-    if kind == AggregateKind::WorstQuality {
-        let mut worst = PointQuality::Good;
+    if matches!(
+        kind,
+        AggregateKind::DurationInStateZero | AggregateKind::DurationInStateNonZero
+    ) {
+        let (start_bound, _) = at_time_sample(samples, bucket_start, true)?;
+        let mut current = boolean_value(&start_bound.value)?;
+        let mut current_usable = config.usable(start_bound.quality);
+        let total_ns = duration_nanos(bucket_start, bucket_end);
+        if total_ns <= 0 {
+            return None;
+        }
+        let mut cursor = bucket_start;
+        let mut zero_ns = 0i128;
+        let mut nonzero_ns = 0i128;
+        let mut usable_ns = 0i128;
         for sample in &bucket_samples {
+            let at = sample.timestamp.min(bucket_end);
+            let width = duration_nanos(cursor, at);
+            if width > 0 && current_usable {
+                usable_ns += width;
+                if current {
+                    nonzero_ns += width;
+                } else {
+                    zero_ns += width;
+                }
+            }
+            cursor = at;
+            if let Some(value) = boolean_value(&sample.value) {
+                current = value;
+                current_usable = config.usable(sample.quality);
+            } else {
+                current_usable = false;
+            }
+        }
+        let tail = duration_nanos(cursor, bucket_end);
+        if tail > 0 && current_usable {
+            usable_ns += tail;
+            if current {
+                nonzero_ns += tail;
+            } else {
+                zero_ns += tail;
+            }
+        }
+        let quality = config.quality(usable_ns, total_ns - usable_ns, total_ns);
+        let duration_ns = if kind == AggregateKind::DurationInStateZero {
+            zero_ns
+        } else {
+            nonzero_ns
+        };
+        return Some((
+            AggregateValue::Double(duration_ns as f64 / 1_000_000.0),
+            quality,
+            None,
+        ));
+    }
+    if kind == AggregateKind::NumberOfTransitions {
+        let prior = samples
+            .iter()
+            .rev()
+            .find(|sample| sample.timestamp < bucket_start && sample.quality != PointQuality::Bad)
+            .and_then(|sample| boolean_value(&sample.value));
+        let mut previous = prior;
+        let mut count = 0i32;
+        let mut total = 0i128;
+        let mut usable = 0i128;
+        for sample in &bucket_samples {
+            if sample.quality == PointQuality::Bad {
+                continue;
+            }
+            let Some(value) = boolean_value(&sample.value) else {
+                continue;
+            };
+            total += 1;
+            if config.usable(sample.quality) {
+                usable += 1;
+            }
+            if previous != Some(value) {
+                count = count.saturating_add(1);
+            }
+            previous = Some(value);
+        }
+        if total == 0 {
+            return None;
+        }
+        let quality = config.quality(usable, total - usable, total);
+        return Some((AggregateValue::Int32(count), quality, None));
+    }
+    if matches!(
+        kind,
+        AggregateKind::WorstQuality | AggregateKind::WorstQuality2
+    ) {
+        let mut worst = PointQuality::Good;
+        let mut any = false;
+        if kind == AggregateKind::WorstQuality2
+            && let Some((bound, _)) = at_time_sample(samples, bucket_start, true)
+        {
+            worst = bound.quality;
+            any = true;
+        }
+        for sample in &bucket_samples {
+            any = true;
             worst = match (worst, sample.quality) {
                 (PointQuality::Bad, _) | (_, PointQuality::Bad) => PointQuality::Bad,
                 (PointQuality::Uncertain, _) | (_, PointQuality::Uncertain) => {
@@ -973,12 +1079,15 @@ fn aggregate_bucket(
                 (PointQuality::Good, PointQuality::Good) => PointQuality::Good,
             };
         }
+        if !any {
+            return None;
+        }
         let status = match worst {
             PointQuality::Good => StatusCode::Good,
             PointQuality::Uncertain => StatusCode::Uncertain,
             PointQuality::Bad => StatusCode::Bad,
         };
-        // WorstQuality 的 DataValue 状态恒为 Good Calculated，最差质量放在值中。
+        // WorstQuality/WorstQuality2 的 DataValue 状态恒为 Good Calculated，最差质量放在值中。
         return Some((AggregateValue::StatusCode(status), PointQuality::Good, None));
     }
     if matches!(
@@ -1108,11 +1217,15 @@ fn aggregate_bucket(
         | AggregateKind::StartBound
         | AggregateKind::EndBound
         | AggregateKind::DeltaBounds
+        | AggregateKind::NumberOfTransitions
         | AggregateKind::DurationGood
         | AggregateKind::DurationBad
         | AggregateKind::PercentGood
         | AggregateKind::PercentBad
-        | AggregateKind::WorstQuality => unreachable!(),
+        | AggregateKind::DurationInStateZero
+        | AggregateKind::DurationInStateNonZero
+        | AggregateKind::WorstQuality
+        | AggregateKind::WorstQuality2 => unreachable!(),
     };
     Some((value, quality, result_time))
 }
@@ -1334,6 +1447,13 @@ fn interpolate_value(
 fn enforce_capacity(samples: &mut Vec<HistorySample>, capacity: usize) {
     while samples.len() > capacity {
         samples.remove(0);
+    }
+}
+
+fn boolean_value(value: &PointValue) -> Option<bool> {
+    match value {
+        PointValue::Boolean(value) => Some(*value),
+        _ => None,
     }
 }
 
@@ -2577,5 +2697,98 @@ access = "read_only"
             )
             .unwrap();
         assert_eq!(single_read.samples[0].value, AggregateValue::Double(0.0));
+    }
+    #[test]
+    fn read_processed_supports_state_aggregates_and_worst_quality2() {
+        let config = points_config(
+            "[history]\nenabled = true\ncapacity = 16\n",
+            r#"
+[[points]]
+id = "pump"
+parent = "Plant"
+browse_name = "Pump"
+display_name = "Pump"
+data_type = "boolean"
+initial_value = false
+access = "read_only"
+"#,
+        );
+        let store = HistoryStore::from_config(&config).unwrap().unwrap();
+        let base = UNIX_EPOCH + Duration::from_secs(20_000);
+        let at = |secs: u64| base + Duration::from_secs(secs);
+        let bool_sample = |timestamp: SystemTime, value: bool| HistorySample {
+            timestamp,
+            received_at: timestamp,
+            value: PointValue::Boolean(value),
+            quality: PointQuality::Good,
+            modification: None,
+        };
+        // 区间前 10s 的非 Bad 值作为前状态：false -> true -> false，共 2 次跳变。
+        store.update_data(
+            "pump",
+            HistoryUpdateMode::Insert,
+            &[
+                bool_sample(at(0), false),
+                bool_sample(at(10), false),
+                bool_sample(at(20), true),
+                bool_sample(at(30), true),
+                bool_sample(at(40), false),
+            ],
+            None,
+        );
+        let read = |kind| {
+            store
+                .read_processed_page(
+                    "pump",
+                    at(10),
+                    at(50),
+                    Duration::from_secs(40),
+                    kind,
+                    AggregateConfig::default(),
+                    0,
+                )
+                .unwrap()
+        };
+        assert_eq!(
+            read(AggregateKind::NumberOfTransitions).samples[0].value,
+            AggregateValue::Int32(2)
+        );
+        assert_eq!(
+            read(AggregateKind::DurationInStateZero).samples[0].value,
+            AggregateValue::Double(20_000.0)
+        );
+        assert_eq!(
+            read(AggregateKind::DurationInStateNonZero).samples[0].value,
+            AggregateValue::Double(20_000.0)
+        );
+        assert_eq!(
+            read(AggregateKind::DurationInStateZero).samples[0].quality,
+            PointQuality::Good
+        );
+        assert_eq!(
+            read(AggregateKind::WorstQuality2).samples[0].value,
+            AggregateValue::StatusCode(StatusCode::Good)
+        );
+
+        let single = HistoryStore::from_config(&config).unwrap().unwrap();
+        single.update_data(
+            "pump",
+            HistoryUpdateMode::Insert,
+            &[bool_sample(at(0), true)],
+            None,
+        );
+        let transitions = single
+            .read_processed_page(
+                "pump",
+                at(0),
+                at(10),
+                Duration::from_secs(10),
+                AggregateKind::NumberOfTransitions,
+                AggregateConfig::default(),
+                0,
+            )
+            .unwrap();
+        // 区间前没有非 Bad 值：按规范首个非 Bad 值计为一次跳变。
+        assert_eq!(transitions.samples[0].value, AggregateValue::Int32(1));
     }
 }

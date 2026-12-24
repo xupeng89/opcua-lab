@@ -1174,6 +1174,8 @@ fn aggregate_kind(node_id: &NodeId) -> Option<AggregateKind> {
         Some(AggregateKind::Delta)
     } else if node_id == &NodeId::from(ObjectId::AggregateFunction_Count) {
         Some(AggregateKind::Count)
+    } else if node_id == &NodeId::from(ObjectId::AggregateFunction_NumberOfTransitions) {
+        Some(AggregateKind::NumberOfTransitions)
     } else if node_id == &NodeId::from(ObjectId::AggregateFunction_Start) {
         Some(AggregateKind::Start)
     } else if node_id == &NodeId::from(ObjectId::AggregateFunction_End) {
@@ -1184,6 +1186,12 @@ fn aggregate_kind(node_id: &NodeId) -> Option<AggregateKind> {
         Some(AggregateKind::EndBound)
     } else if node_id == &NodeId::from(ObjectId::AggregateFunction_DeltaBounds) {
         Some(AggregateKind::DeltaBounds)
+    } else if node_id == &NodeId::from(ObjectId::AggregateFunction_DurationInStateZero) {
+        Some(AggregateKind::DurationInStateZero)
+    } else if node_id == &NodeId::from(ObjectId::AggregateFunction_DurationInStateNonZero) {
+        Some(AggregateKind::DurationInStateNonZero)
+    } else if node_id == &NodeId::from(ObjectId::AggregateFunction_WorstQuality2) {
+        Some(AggregateKind::WorstQuality2)
     } else if node_id == &NodeId::from(ObjectId::AggregateFunction_StandardDeviationSample) {
         Some(AggregateKind::StandardDeviationSample)
     } else if node_id == &NodeId::from(ObjectId::AggregateFunction_VarianceSample) {
@@ -1221,6 +1229,7 @@ fn processed_data_value(sample: &ProcessedSample, timestamps: TimestampsToReturn
     };
     let value = match sample.value {
         AggregateValue::Double(value) => Variant::Double(value),
+        AggregateValue::Int32(value) => Variant::Int32(value),
         AggregateValue::UInt32(value) => Variant::UInt32(value),
         AggregateValue::StatusCode(value) => Variant::StatusCode(value),
     };

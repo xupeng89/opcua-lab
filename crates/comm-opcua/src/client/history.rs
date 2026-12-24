@@ -213,6 +213,7 @@ pub enum HistoryAggregate {
     Range,
     Delta,
     Count,
+    NumberOfTransitions,
     Start,
     End,
     StartBound,
@@ -222,7 +223,10 @@ pub enum HistoryAggregate {
     DurationBad,
     PercentGood,
     PercentBad,
+    DurationInStateZero,
+    DurationInStateNonZero,
     WorstQuality,
+    WorstQuality2,
     StandardDeviationSample,
     VarianceSample,
     StandardDeviationPopulation,
@@ -245,6 +249,9 @@ impl HistoryAggregate {
             Self::Range => NodeId::from(ObjectId::AggregateFunction_Range),
             Self::Delta => NodeId::from(ObjectId::AggregateFunction_Delta),
             Self::Count => NodeId::from(ObjectId::AggregateFunction_Count),
+            Self::NumberOfTransitions => {
+                NodeId::from(ObjectId::AggregateFunction_NumberOfTransitions)
+            }
             Self::Start => NodeId::from(ObjectId::AggregateFunction_Start),
             Self::End => NodeId::from(ObjectId::AggregateFunction_End),
             Self::StartBound => NodeId::from(ObjectId::AggregateFunction_StartBound),
@@ -254,7 +261,14 @@ impl HistoryAggregate {
             Self::DurationBad => NodeId::from(ObjectId::AggregateFunction_DurationBad),
             Self::PercentGood => NodeId::from(ObjectId::AggregateFunction_PercentGood),
             Self::PercentBad => NodeId::from(ObjectId::AggregateFunction_PercentBad),
+            Self::DurationInStateZero => {
+                NodeId::from(ObjectId::AggregateFunction_DurationInStateZero)
+            }
+            Self::DurationInStateNonZero => {
+                NodeId::from(ObjectId::AggregateFunction_DurationInStateNonZero)
+            }
             Self::WorstQuality => NodeId::from(ObjectId::AggregateFunction_WorstQuality),
+            Self::WorstQuality2 => NodeId::from(ObjectId::AggregateFunction_WorstQuality2),
             Self::StandardDeviationSample => {
                 NodeId::from(ObjectId::AggregateFunction_StandardDeviationSample)
             }
