@@ -24,6 +24,8 @@ pub enum StructFieldKind {
     Int32Array,
     Enum,
     Structure,
+    /// 嵌套结构一维数组字段（ValueRank = 1）。
+    StructureArray,
 }
 
 /// 结构字段元数据（名字 + 字段类型；枚举带取值与标签，嵌套结构带子 schema）。
@@ -462,6 +464,26 @@ async fn read_struct_schema_inner(
                 (StructFieldKind::DoubleArray, Vec::new(), None)
             } else if field.data_type == DataTypeId::Int32 {
                 (StructFieldKind::Int32Array, Vec::new(), None)
+            } else if field.data_type.namespace != 0 {
+                let field_type = NodeRef::from(field.data_type.clone());
+                if read_enum_values(client, &field_type).await?.is_some() {
+                    return Ok(None);
+                }
+                match Box::pin(read_struct_schema_inner(
+                    client,
+                    &field_type,
+                    &next_visiting,
+                    depth + 1,
+                ))
+                .await?
+                {
+                    Some(nested) => (
+                        StructFieldKind::StructureArray,
+                        Vec::new(),
+                        Some(Box::new(nested)),
+                    ),
+                    None => return Ok(None),
+                }
             } else {
                 return Ok(None);
             }

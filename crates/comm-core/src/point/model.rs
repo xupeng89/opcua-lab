@@ -36,6 +36,8 @@ pub enum StructureFieldValue {
     /// Int32 数组字段（ValueRank = 1）。
     Int32Array(Vec<i32>),
     Structure(Box<StructureValue>),
+    /// 嵌套结构一维数组字段（ValueRank = 1）。
+    StructureArray(Vec<StructureValue>),
 }
 
 /// 结构体字段（名字 + 值），顺序与类型定义一致。

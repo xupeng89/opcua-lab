@@ -80,6 +80,9 @@ fn structure_value_to_json(structure: &comm_core::StructureValue) -> Value {
                 Value::Array(values.iter().map(|value| Value::from(*value)).collect())
             }
             comm_core::StructureFieldValue::Structure(v) => structure_value_to_json(v),
+            comm_core::StructureFieldValue::StructureArray(values) => {
+                Value::Array(values.iter().map(structure_value_to_json).collect())
+            }
         };
         object.insert(field.name.clone(), value);
     }
@@ -182,6 +185,30 @@ fn convert_structure(raw: &Value, current: &StructureValue) -> Result<StructureV
             }
             StructureFieldValue::Structure(template) => {
                 StructureFieldValue::Structure(Box::new(convert_structure(raw_field, template)?))
+            }
+            StructureFieldValue::StructureArray(templates) => {
+                let Value::Array(items) = raw_field else {
+                    bail!("结构字段 {} 必须是 JSON 对象数组", field.name);
+                };
+                if items.is_empty() {
+                    StructureFieldValue::StructureArray(Vec::new())
+                } else {
+                    let template = templates.as_slice().first().with_context(|| {
+                        format!(
+                            "结构数组字段 {} 当前为空数组，缺少元素模板，无法解码",
+                            field.name
+                        )
+                    })?;
+                    let mut values = Vec::with_capacity(items.len());
+                    for item in items {
+                        values.push(
+                            convert_structure(item, template).with_context(|| {
+                                format!("结构数组字段 {} 的元素无效", field.name)
+                            })?,
+                        );
+                    }
+                    StructureFieldValue::StructureArray(values)
+                }
             }
         };
         fields.push(StructureField {
@@ -557,6 +584,89 @@ mod tests {
             }],
         });
         assert!(decode_value(r#"{"Count":1e20}"#, &structure).is_err());
+    }
+
+    #[test]
+    fn nested_structure_array_fields_encode_and_decode() {
+        let value = |name: &str, gain: f64| comm_core::StructureValue {
+            fields: vec![
+                comm_core::StructureField {
+                    name: "Name".into(),
+                    value: comm_core::StructureFieldValue::String(name.into()),
+                },
+                comm_core::StructureField {
+                    name: "Gain".into(),
+                    value: comm_core::StructureFieldValue::Double(gain),
+                },
+            ],
+        };
+        let current = PointValue::Structure(comm_core::StructureValue {
+            fields: vec![comm_core::StructureField {
+                name: "Devices".into(),
+                value: comm_core::StructureFieldValue::StructureArray(vec![value("A", 1.0)]),
+            }],
+        });
+        let encoded = encode(&state(current.clone()));
+        let parsed: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(
+            parsed["value"],
+            serde_json::json!({"Devices":[{"Name":"A","Gain":1.0}]})
+        );
+
+        let payload = r#"{"value":{"Devices":[{"Name":"B","Gain":2.5},{"Name":"C","Gain":3.0}]}}"#;
+        assert_eq!(
+            decode_value(payload, &current).unwrap(),
+            PointValue::Structure(comm_core::StructureValue {
+                fields: vec![comm_core::StructureField {
+                    name: "Devices".into(),
+                    value: comm_core::StructureFieldValue::StructureArray(vec![
+                        value("B", 2.5),
+                        value("C", 3.0),
+                    ]),
+                }],
+            })
+        );
+        assert_eq!(
+            decode_value(r#"{"value":{"Devices":[]}}"#, &current).unwrap(),
+            PointValue::Structure(comm_core::StructureValue {
+                fields: vec![comm_core::StructureField {
+                    name: "Devices".into(),
+                    value: comm_core::StructureFieldValue::StructureArray(Vec::new()),
+                }],
+            })
+        );
+
+        // 当前为空数组时缺少元素模板：仅允许空数组，非空输入必须明确报错。
+        let empty_current = PointValue::Structure(comm_core::StructureValue {
+            fields: vec![comm_core::StructureField {
+                name: "Devices".into(),
+                value: comm_core::StructureFieldValue::StructureArray(Vec::new()),
+            }],
+        });
+        assert!(
+            decode_value(
+                r#"{"value":{"Devices":[{"Name":"A","Gain":1.0}]}}"#,
+                &empty_current
+            )
+            .is_err()
+        );
+        assert_eq!(
+            decode_value(r#"{"value":{"Devices":[]}}"#, &empty_current).unwrap(),
+            empty_current
+        );
+
+        for invalid in [
+            r#"{"value":{"Devices":{"Name":"A","Gain":1.0}}}"#,
+            r#"{"value":{"Devices":["bad"]}}"#,
+            r#"{"value":{"Devices":[{"Name":"A"}]}}"#,
+            r#"{"value":{"Devices":[{"Name":"A","Gain":"bad"}]}}"#,
+            r#"{"value":{"Devices":[{"Name":"A","Gain":1.0,"Extra":1}]}}"#,
+        ] {
+            assert!(
+                decode_value(invalid, &current).is_err(),
+                "非法嵌套结构数组下行应被拒绝: {invalid}"
+            );
+        }
     }
 
     #[test]

@@ -609,6 +609,14 @@ pub fn structure_fields_debug(fields: &[StructureField]) -> String {
                 StructureFieldValue::Structure(v) => {
                     format!("{{{}}}", structure_fields_debug(&v.fields))
                 }
+                StructureFieldValue::StructureArray(values) => format!(
+                    "[{}]",
+                    values
+                        .iter()
+                        .map(|value| format!("{{{}}}", structure_fields_debug(&value.fields)))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
             };
             format!("{}={value}", field.name)
         })

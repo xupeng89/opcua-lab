@@ -1207,6 +1207,11 @@ fn validate_structure_sample(structure: &comm_core::StructureValue) -> Result<()
             comm_core::StructureFieldValue::Structure(nested) => {
                 validate_structure_sample(nested)?;
             }
+            comm_core::StructureFieldValue::StructureArray(values) => {
+                for nested in values {
+                    validate_structure_sample(nested)?;
+                }
+            }
             _ => {}
         }
     }

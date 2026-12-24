@@ -332,6 +332,11 @@ fn validate_structure_value(
             StructureFieldValue::Structure(nested) => {
                 validate_structure_value(id, nested, Some(&path))?;
             }
+            StructureFieldValue::StructureArray(values) => {
+                for (index, nested) in values.iter().enumerate() {
+                    validate_structure_value(id, nested, Some(&format!("{path}[{index}]")))?;
+                }
+            }
             _ => {}
         }
     }

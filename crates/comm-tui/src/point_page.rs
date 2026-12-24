@@ -202,6 +202,7 @@ fn struct_field_value(field: &StructFieldMeta) -> String {
         StructFieldKind::Int32Array => "int32_array",
         StructFieldKind::Enum => "enum",
         StructFieldKind::Structure => "structure",
+        StructFieldKind::StructureArray => "structure_array",
     };
     if field.enum_values.is_empty() {
         kind.into()

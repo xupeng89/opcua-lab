@@ -130,6 +130,18 @@ impl CompiledStruct {
                 let values = self.encode_fields(nested_schema, nested)?;
                 self.build_dynamic_variant(nested_schema, values)
             }
+            (StructFieldKind::StructureArray, StructureFieldValue::StructureArray(items)) => {
+                let nested_schema = field
+                    .structure
+                    .as_deref()
+                    .context("结构数组字段缺少 schema")?;
+                let mut variants = Vec::with_capacity(items.len());
+                for item in items {
+                    let values = self.encode_fields(nested_schema, item)?;
+                    variants.push(self.build_dynamic_variant(nested_schema, values)?);
+                }
+                extension_object_array_variant(variants)
+            }
             _ => bail!("结构字段值类型与 schema 不一致"),
         }
     }
@@ -203,6 +215,22 @@ impl CompiledStruct {
                 let nested_schema = field.structure.as_deref()?;
                 let nested = self.decode_variant_structure(nested_schema, variant)?;
                 Some(StructureFieldValue::Structure(Box::new(nested)))
+            }
+            StructFieldKind::StructureArray => {
+                let nested_schema = field.structure.as_deref()?;
+                let Variant::Array(array) = variant else {
+                    return None;
+                };
+                if array.value_type != VariantScalarTypeId::ExtensionObject
+                    || array.dimensions.as_ref().is_some_and(|dims| dims.len() > 1)
+                {
+                    return None;
+                }
+                let mut items = Vec::with_capacity(array.values.len());
+                for item in &array.values {
+                    items.push(self.decode_variant_structure(nested_schema, item)?);
+                }
+                Some(StructureFieldValue::StructureArray(items))
             }
         }
     }
@@ -364,6 +392,37 @@ impl CompiledStruct {
                 }
                 self.build_dynamic_variant(nested_schema, values)
             }
+            StructFieldKind::StructureArray => {
+                let nested_schema = field
+                    .structure
+                    .as_deref()
+                    .with_context(|| format!("字段 {} 缺少嵌套结构 schema", field.name))?;
+                let Value::Array(items) = raw else {
+                    bail!("字段 {} 必须是 JSON 对象数组", field.name);
+                };
+                let mut variants = Vec::with_capacity(items.len());
+                for (index, item) in items.iter().enumerate() {
+                    let Value::Object(map) = item else {
+                        bail!("字段 {} 第 {index} 个元素必须是 JSON 对象", field.name);
+                    };
+                    self.validate_json_keys(nested_schema, map)
+                        .with_context(|| format!("字段 {} 第 {index} 个元素无效", field.name))?;
+                    let mut values = Vec::with_capacity(nested_schema.fields.len());
+                    for nested_field in &nested_schema.fields {
+                        let raw = map.get(&nested_field.name).with_context(|| {
+                            format!(
+                                "字段 {} 第 {index} 个元素缺少字段 {}",
+                                field.name, nested_field.name
+                            )
+                        })?;
+                        values.push(self.json_to_variant(nested_field, raw).with_context(
+                            || format!("字段 {} 第 {index} 个元素无效", field.name),
+                        )?);
+                    }
+                    variants.push(self.build_dynamic_variant(nested_schema, values)?);
+                }
+                extension_object_array_variant(variants)
+            }
         }
     }
 }
@@ -389,7 +448,7 @@ fn register_struct_type(
     let mut index_by_name = HashMap::with_capacity(schema.fields.len());
     for (index, field) in schema.fields.iter().enumerate() {
         let (field_type_id, scalar_type) = match field.kind {
-            StructFieldKind::Structure => {
+            StructFieldKind::Structure | StructFieldKind::StructureArray => {
                 let nested_schema = field
                     .structure
                     .as_deref()
@@ -420,7 +479,9 @@ fn register_struct_type(
             type_id: field_type_id,
             value_rank: if matches!(
                 field.kind,
-                StructFieldKind::DoubleArray | StructFieldKind::Int32Array
+                StructFieldKind::DoubleArray
+                    | StructFieldKind::Int32Array
+                    | StructFieldKind::StructureArray
             ) {
                 1
             } else {
@@ -497,6 +558,16 @@ pub(crate) fn parse_field_input(field: &StructFieldMeta, input: &str) -> Result<
                 .with_context(|| format!("结构字段 {} 缺少嵌套 schema", field.name))?;
             let compiled = CompiledStruct::from_schema(nested_schema)?;
             compiled.parse_json_variant(input)
+        }
+        StructFieldKind::StructureArray => {
+            let nested_schema = field
+                .structure
+                .as_deref()
+                .with_context(|| format!("结构字段 {} 缺少嵌套 schema", field.name))?;
+            let compiled = CompiledStruct::from_schema(nested_schema)?;
+            let parsed: Value = serde_json::from_str(input)
+                .with_context(|| format!("字段 {} 必须是 JSON 对象数组", field.name))?;
+            compiled.json_to_variant(field, &parsed)
         }
     }
 }
@@ -580,6 +651,26 @@ fn field_variant_to_json(field: &StructFieldMeta, variant: &Variant) -> Option<V
         let dynamic = object.inner_as::<DynamicStructure>()?;
         return dynamic_structure_to_json_value(nested_schema, dynamic);
     }
+    if field.kind == StructFieldKind::StructureArray {
+        let nested_schema = field.structure.as_deref()?;
+        let Variant::Array(array) = variant else {
+            return None;
+        };
+        if array.value_type != VariantScalarTypeId::ExtensionObject
+            || array.dimensions.as_ref().is_some_and(|dims| dims.len() > 1)
+        {
+            return None;
+        }
+        let mut items = Vec::with_capacity(array.values.len());
+        for item in &array.values {
+            let Variant::ExtensionObject(object) = item else {
+                return None;
+            };
+            let dynamic = object.inner_as::<DynamicStructure>()?;
+            items.push(dynamic_structure_to_json_value(nested_schema, dynamic)?);
+        }
+        return Some(Value::Array(items));
+    }
     match variant {
         Variant::Empty => Some(Value::Null),
         Variant::Boolean(value) => Some(Value::Bool(*value)),
@@ -619,6 +710,18 @@ fn double_array_variant(values: &[f64]) -> Result<Variant> {
     )
     .map(|array| Variant::Array(Box::new(array)))
     .map_err(|_| anyhow::anyhow!("DoubleArray 内容与类型不匹配"))
+}
+
+fn extension_object_array_variant(items: Vec<Variant>) -> Result<Variant> {
+    if items
+        .iter()
+        .any(|item| !matches!(item, Variant::ExtensionObject(_)))
+    {
+        bail!("结构数组元素必须是 ExtensionObject");
+    }
+    Array::new(VariantScalarTypeId::ExtensionObject, items)
+        .map(|array| Variant::Array(Box::new(array)))
+        .map_err(|_| anyhow::anyhow!("结构数组内容与类型不匹配"))
 }
 
 fn int32_array_variant(values: &[i32]) -> Result<Variant> {
@@ -718,7 +821,7 @@ fn builtin_field_type(kind: StructFieldKind) -> NodeId {
         StructFieldKind::Double | StructFieldKind::DoubleArray => NodeId::from(DataTypeId::Double),
         StructFieldKind::String => NodeId::from(DataTypeId::String),
         StructFieldKind::Int32Array => NodeId::from(DataTypeId::Int32),
-        StructFieldKind::Structure => NodeId::null(),
+        StructFieldKind::Structure | StructFieldKind::StructureArray => NodeId::null(),
     }
 }
 
@@ -730,7 +833,9 @@ fn scalar_type_for(kind: StructFieldKind) -> VariantScalarTypeId {
         StructFieldKind::Double | StructFieldKind::DoubleArray => VariantScalarTypeId::Double,
         StructFieldKind::String => VariantScalarTypeId::String,
         StructFieldKind::Int32Array => VariantScalarTypeId::Int32,
-        StructFieldKind::Structure => VariantScalarTypeId::ExtensionObject,
+        StructFieldKind::Structure | StructFieldKind::StructureArray => {
+            VariantScalarTypeId::ExtensionObject
+        }
     }
 }
 

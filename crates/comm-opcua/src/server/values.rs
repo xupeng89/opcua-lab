@@ -237,15 +237,36 @@ fn structure_value_from_toml_inner(
                     .with_context(|| {
                         format!("结构字段 {} 找不到结构类型 {nested_name}", field.name)
                     })?;
-                let nested = structure_value_from_toml_inner(
-                    raw,
-                    nested_type,
-                    enums,
-                    struct_types,
-                    depth + 1,
-                )
-                .with_context(|| format!("结构字段 {} 初始值无效", field.name))?;
-                StructureFieldValue::Structure(Box::new(nested))
+                if field.value_rank == Some(1) {
+                    let items = raw
+                        .as_array()
+                        .with_context(|| format!("结构字段 {} 必须是结构数组", field.name))?;
+                    let mut values = Vec::with_capacity(items.len());
+                    for (index, item) in items.iter().enumerate() {
+                        let nested = structure_value_from_toml_inner(
+                            item,
+                            nested_type,
+                            enums,
+                            struct_types,
+                            depth + 1,
+                        )
+                        .with_context(|| {
+                            format!("结构字段 {} 第 {index} 个元素初始值无效", field.name)
+                        })?;
+                        values.push(nested);
+                    }
+                    StructureFieldValue::StructureArray(values)
+                } else {
+                    let nested = structure_value_from_toml_inner(
+                        raw,
+                        nested_type,
+                        enums,
+                        struct_types,
+                        depth + 1,
+                    )
+                    .with_context(|| format!("结构字段 {} 初始值无效", field.name))?;
+                    StructureFieldValue::Structure(Box::new(nested))
+                }
             }
             _ => anyhow::bail!("结构字段 {} 类型不受支持", field.name),
         };
@@ -272,22 +293,26 @@ fn zero_structure_field_value(
         PointDataType::DoubleArray => StructureFieldValue::DoubleArray(Vec::new()),
         PointDataType::Int32Array => StructureFieldValue::Int32Array(Vec::new()),
         PointDataType::Structure => {
-            let nested = field
-                .struct_type
-                .as_deref()
-                .and_then(|name| struct_types.iter().find(|item| item.id == name))
-                .map(|nested_type| StructureValue {
-                    fields: nested_type
-                        .fields
-                        .iter()
-                        .map(|nested_field| StructureField {
-                            name: nested_field.name.clone(),
-                            value: zero_structure_field_value(nested_field, struct_types),
-                        })
-                        .collect(),
-                })
-                .unwrap_or(StructureValue { fields: Vec::new() });
-            StructureFieldValue::Structure(Box::new(nested))
+            if field.value_rank == Some(1) {
+                StructureFieldValue::StructureArray(Vec::new())
+            } else {
+                let nested = field
+                    .struct_type
+                    .as_deref()
+                    .and_then(|name| struct_types.iter().find(|item| item.id == name))
+                    .map(|nested_type| StructureValue {
+                        fields: nested_type
+                            .fields
+                            .iter()
+                            .map(|nested_field| StructureField {
+                                name: nested_field.name.clone(),
+                                value: zero_structure_field_value(nested_field, struct_types),
+                            })
+                            .collect(),
+                    })
+                    .unwrap_or(StructureValue { fields: Vec::new() });
+                StructureFieldValue::Structure(Box::new(nested))
+            }
         }
         _ => StructureFieldValue::String(String::new()),
     }
@@ -295,33 +320,31 @@ fn zero_structure_field_value(
 
 #[cfg(test)]
 fn field_value_matches(field: &StructTypeFieldConfig, value: &StructureFieldValue) -> bool {
-    matches!(
-        (field.data_type, value),
+    match (field.data_type, value) {
         (PointDataType::Boolean, StructureFieldValue::Boolean(_))
-            | (
-                PointDataType::Int32 | PointDataType::Enum,
-                StructureFieldValue::Int32(_)
-            )
-            | (PointDataType::Int64, StructureFieldValue::Int64(_))
-            | (PointDataType::Double, StructureFieldValue::Double(_))
-            | (PointDataType::String, StructureFieldValue::String(_))
-            | (
-                PointDataType::DoubleArray,
-                StructureFieldValue::DoubleArray(_)
-            )
-            | (
-                PointDataType::Int32Array,
-                StructureFieldValue::Int32Array(_)
-            )
-            | (PointDataType::Structure, StructureFieldValue::Structure(_))
-    )
+        | (PointDataType::Int32 | PointDataType::Enum, StructureFieldValue::Int32(_))
+        | (PointDataType::Int64, StructureFieldValue::Int64(_))
+        | (PointDataType::Double, StructureFieldValue::Double(_))
+        | (PointDataType::String, StructureFieldValue::String(_))
+        | (PointDataType::DoubleArray, StructureFieldValue::DoubleArray(_))
+        | (PointDataType::Int32Array, StructureFieldValue::Int32Array(_)) => true,
+        (PointDataType::Structure, StructureFieldValue::Structure(_)) => {
+            field.value_rank != Some(1)
+        }
+        (PointDataType::Structure, StructureFieldValue::StructureArray(_)) => {
+            field.value_rank == Some(1)
+        }
+        _ => false,
+    }
 }
 
 #[cfg(test)]
 fn fields_are_compatible(old: &StructTypeFieldConfig, next: &StructTypeFieldConfig) -> bool {
     old.data_type == next.data_type
         && (old.data_type != PointDataType::Enum || old.enum_type == next.enum_type)
-        && (old.data_type != PointDataType::Structure || old.struct_type == next.struct_type)
+        && (old.data_type != PointDataType::Structure
+            || (old.struct_type == next.struct_type
+                && old.value_rank.unwrap_or(-1) == next.value_rank.unwrap_or(-1)))
 }
 
 /// 把旧结构布局下的结构值迁移到新布局：同名字段类型一致时保留当前值，新增或类型变化的
@@ -440,6 +463,7 @@ display_name = "P"
             data_type,
             enum_type: enum_type.map(str::to_owned),
             struct_type: None,
+            value_rank: None,
         }
     }
 

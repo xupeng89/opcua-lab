@@ -619,7 +619,11 @@ fn populate_structures(
                     name: field.name.as_str().into(),
                     description: LocalizedText::new("zh-CN", description),
                     data_type: field_type,
-                    value_rank: field.data_type.value_rank().unwrap_or(-1),
+                    value_rank: if field.data_type == PointDataType::Structure {
+                        field.value_rank.unwrap_or(-1)
+                    } else {
+                        field.data_type.value_rank().unwrap_or(-1)
+                    },
                     array_dimensions: None,
                     max_string_length: 0,
                     is_optional: false,
@@ -1227,11 +1231,12 @@ fn build_struct_schema(
                 })?;
                 let nested_schema =
                     build_struct_schema(nested_type, points, struct_nodes, enum_nodes, depth + 1)?;
-                (
-                    StructFieldKind::Structure,
-                    nested_node.clone(),
-                    Some(Box::new(nested_schema)),
-                )
+                let kind = if field.value_rank == Some(1) {
+                    StructFieldKind::StructureArray
+                } else {
+                    StructFieldKind::Structure
+                };
+                (kind, nested_node.clone(), Some(Box::new(nested_schema)))
             }
             other => bail!(
                 "结构 {} 字段 {} 不支持数据类型 {other:?}",

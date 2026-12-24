@@ -967,6 +967,7 @@ fn encode_struct_schema(schema: &StructSchema) -> Result<Value> {
                 StructFieldKind::Int32Array => "int32_array",
                 StructFieldKind::Enum => "enum",
                 StructFieldKind::Structure => "structure",
+                StructFieldKind::StructureArray => "structure_array",
             };
             let enum_values = field
                 .enum_values
@@ -1027,17 +1028,26 @@ fn decode_struct_schema(value: &Value) -> Result<StructSchema> {
             "int32_array" => StructFieldKind::Int32Array,
             "enum" => StructFieldKind::Enum,
             "structure" => StructFieldKind::Structure,
+            "structure_array" => StructFieldKind::StructureArray,
             other => bail!("未知结构字段类型: {other}"),
         };
         let structure = match field.get("structure") {
             None | Some(Value::Null) => None,
             Some(raw) => Some(Box::new(decode_struct_schema(raw)?)),
         };
-        if kind == StructFieldKind::Structure && structure.is_none() {
-            bail!("structure 字段缺少嵌套结构 schema");
+        if matches!(
+            kind,
+            StructFieldKind::Structure | StructFieldKind::StructureArray
+        ) && structure.is_none()
+        {
+            bail!("structure / structure_array 字段缺少嵌套结构 schema");
         }
-        if kind != StructFieldKind::Structure && structure.is_some() {
-            bail!("只有 structure 字段才能携带嵌套结构 schema");
+        if !matches!(
+            kind,
+            StructFieldKind::Structure | StructFieldKind::StructureArray
+        ) && structure.is_some()
+        {
+            bail!("只有 structure / structure_array 字段才能携带嵌套结构 schema");
         }
         let enum_values = match field.get("enum_values") {
             None | Some(Value::Null) => Vec::new(),
@@ -1509,6 +1519,97 @@ mod tests {
         };
         assert_eq!(codes.value_type, VariantScalarTypeId::Int32);
         assert_eq!(codes.values, vec![Variant::Int32(3), Variant::Int32(-4)]);
+    }
+
+    #[test]
+    fn queued_write_json_round_trips_nested_structure_array_fields() {
+        let device_schema = StructSchema {
+            fields: vec![
+                StructFieldMeta {
+                    name: "Name".into(),
+                    kind: StructFieldKind::String,
+                    enum_values: Vec::new(),
+                    type_id: Some(NodeRef::from(opcua::types::NodeId::from(
+                        opcua::types::DataTypeId::String,
+                    ))),
+                    structure: None,
+                },
+                StructFieldMeta {
+                    name: "Gain".into(),
+                    kind: StructFieldKind::Double,
+                    enum_values: Vec::new(),
+                    type_id: Some(NodeRef::from(opcua::types::NodeId::from(
+                        opcua::types::DataTypeId::Double,
+                    ))),
+                    structure: None,
+                },
+            ],
+            type_id: Some(NodeRef::string(2, "DeviceConfig")),
+            encoding_id: Some(NodeRef::string(2, "DeviceConfig__Encoding_DefaultBinary")),
+        };
+        let schema = StructSchema {
+            fields: vec![StructFieldMeta {
+                name: "Devices".into(),
+                kind: StructFieldKind::StructureArray,
+                enum_values: Vec::new(),
+                type_id: Some(NodeRef::string(2, "DeviceConfig")),
+                structure: Some(Box::new(device_schema)),
+            }],
+            type_id: Some(NodeRef::string(2, "RackConfig")),
+            encoding_id: Some(NodeRef::string(2, "RackConfig__Encoding_DefaultBinary")),
+        };
+        let compiled = CompiledStruct::from_schema(&schema).unwrap();
+        let variant = compiled
+            .parse_json_variant(r#"{"Devices":[{"Name":"A","Gain":1.5},{"Name":"B","Gain":2.5}]}"#)
+            .unwrap();
+        let item = QueuedWrite::new(
+            "rack = {...}",
+            PreparedWrite::new_with_structure(NodeRef::string(2, "rack"), variant, schema),
+            sample_target(),
+            sample_server(),
+            "连接中断",
+            UNIX_EPOCH + Duration::from_millis(1_700_000_000_000),
+        )
+        .with_replay_policy(ReplayPolicy::Idempotent);
+        let json = item.to_json().unwrap();
+        let parsed: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            parsed["value"]["schema"]["fields"][0]["kind"],
+            Value::String("structure_array".into())
+        );
+        assert_eq!(
+            parsed["value"]["schema"]["fields"][0]["structure"]["type_id"],
+            Value::String("ns=2;s=DeviceConfig".into())
+        );
+
+        let restored = QueuedWrite::from_json(&json).unwrap();
+        let restored_schema = restored.write.structure_schema().unwrap();
+        assert_eq!(
+            restored_schema.fields[0].kind,
+            StructFieldKind::StructureArray
+        );
+        let restored_variant = restored.write.variant().expect("restored variant");
+        let Variant::ExtensionObject(object) = restored_variant else {
+            panic!("恢复后的结构写入应为 ExtensionObject");
+        };
+        let dynamic = object
+            .inner_as::<DynamicStructure>()
+            .expect("恢复后的结构写入应可解码");
+        let Some(Variant::Array(devices)) = dynamic.get_field_by_name("Devices") else {
+            panic!("Devices 应为字段数组");
+        };
+        assert_eq!(devices.value_type, VariantScalarTypeId::ExtensionObject);
+        let Variant::ExtensionObject(first) = &devices.values[0] else {
+            panic!("Devices 元素应为 ExtensionObject");
+        };
+        let first = first
+            .inner_as::<DynamicStructure>()
+            .expect("Devices 元素应可解码为 DynamicStructure");
+        assert_eq!(
+            first.get_field_by_name("Name"),
+            Some(&Variant::String("A".into()))
+        );
+        assert_eq!(first.get_field_by_name("Gain"), Some(&Variant::Double(1.5)));
     }
 
     #[test]

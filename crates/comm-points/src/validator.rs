@@ -527,6 +527,22 @@ fn validate_struct_types<'a>(config: &'a PointsConfig, ids: &mut HashSet<&'a str
             if !names.insert(field.name.as_str()) {
                 bail!("{}: StructType 字段名重复: {}", struct_type.id, field.name);
             }
+            if let Some(value_rank) = field.value_rank {
+                if !matches!(value_rank, -1 | 1) {
+                    bail!(
+                        "{}: StructType 字段 {} 的 value_rank 仅支持 -1 或 1（当前 {value_rank}）",
+                        struct_type.id,
+                        field.name
+                    );
+                }
+                if field.data_type != PointDataType::Structure {
+                    bail!(
+                        "{}: StructType 字段 {} 只有 data_type = \"structure\" 才能配置 value_rank",
+                        struct_type.id,
+                        field.name
+                    );
+                }
+            }
             match (
                 field.data_type,
                 field.enum_type.as_deref(),
@@ -619,7 +635,7 @@ fn validate_struct_types<'a>(config: &'a PointsConfig, ids: &mut HashSet<&'a str
                 }
                 _ => {
                     bail!(
-                        "{}: StructType 字段 {} 仅支持内置标量/数组或 enum，以及 structure（boolean/int32/int64/double/string/double_array/int32_array/enum/structure）",
+                        "{}: StructType 字段 {} 仅支持内置标量/数组或 enum，以及 structure（boolean/int32/int64/double/string/double_array/int32_array/enum/structure；structure 字段可配 value_rank = 1 表示结构数组）",
                         struct_type.id,
                         field.name
                     );
@@ -795,8 +811,21 @@ fn validate_structure_table(
                             field.name
                         )
                     })?;
-                validate_structure_table(raw, nested_type, enums, struct_types)
-                    .map_err(|error| format!("结构字段 {} 无效: {error}", field.name))?;
+                if field.value_rank == Some(1) {
+                    let items = raw.as_array().ok_or_else(|| {
+                        format!("结构字段 {} 必须是结构数组（TOML 表数组）", field.name)
+                    })?;
+                    for (index, item) in items.iter().enumerate() {
+                        validate_structure_table(item, nested_type, enums, struct_types).map_err(
+                            |error| {
+                                format!("结构字段 {} 第 {index} 个元素无效: {error}", field.name)
+                            },
+                        )?;
+                    }
+                } else {
+                    validate_structure_table(raw, nested_type, enums, struct_types)
+                        .map_err(|error| format!("结构字段 {} 无效: {error}", field.name))?;
+                }
             }
             _ => unreachable!("结构字段类型已在定义校验中限制"),
         }
@@ -4739,6 +4768,43 @@ members = [{ browse_name = "Text", display_name = "文本", data_type = "string"
                 "期望包含 {expected}，实际为 {error}"
             );
         }
+    }
+
+    #[test]
+    fn nested_structure_array_fields_validate_value_rank_and_initial_value() {
+        let base = STRUCTURE_POINTS.replace(
+            "{ name = \"Name\", data_type = \"string\" },",
+            "{ name = \"Name\", data_type = \"string\" },\n  { name = \"Devices\", data_type = \"structure\", struct_type = \"InnerParam\", value_rank = 1 },",
+        );
+        let with_inner = format!(
+            "{base}\n[[struct_types]]\nid = \"InnerParam\"\ndisplay_name = \"内层\"\nfields = [\n  {{ name = \"Gain\", data_type = \"double\" }},\n]\n"
+        );
+        let valid = with_inner.replace(
+            "initial_value = { Kp = 1.0, Enabled = true, Name = \"pid-1\" }",
+            "initial_value = { Kp = 1.0, Enabled = true, Name = \"pid-1\", Devices = [{ Gain = 1.5 }, { Gain = 2.0 }] }",
+        );
+        validate_points(&parse(&valid)).expect("合法嵌套结构数组字段应通过校验");
+
+        let scalar_with_array = with_inner.replace(
+            "initial_value = { Kp = 1.0, Enabled = true, Name = \"pid-1\" }",
+            "initial_value = { Kp = 1.0, Enabled = true, Name = \"pid-1\", Devices = { Gain = 1.5 } }",
+        );
+        let error = validate_points(&parse(&scalar_with_array))
+            .expect_err("value_rank = 1 但初始值不是数组应报错");
+        assert!(error.to_string().contains("Devices"), "{error}");
+
+        let invalid_rank = base.replace("value_rank = 1", "value_rank = 2");
+        let error =
+            validate_points(&parse(&invalid_rank)).expect_err("不支持的结构字段 value_rank 应报错");
+        assert!(error.to_string().contains("value_rank"), "{error}");
+
+        let scalar_field_rank = STRUCTURE_POINTS.replace(
+            "{ name = \"Name\", data_type = \"string\" }",
+            "{ name = \"Name\", data_type = \"string\", value_rank = 1 }",
+        );
+        let error = validate_points(&parse(&scalar_field_rank))
+            .expect_err("非 structure 字段设置 value_rank 应报错");
+        assert!(error.to_string().contains("value_rank"), "{error}");
     }
 
     #[test]
