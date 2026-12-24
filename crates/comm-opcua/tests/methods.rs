@@ -9,7 +9,7 @@ use comm_opcua::{
     client::{
         ClientHandle, MethodCallError, MethodCallFailure, NodeRef, SubscriptionOptions,
         SubscriptionSession, call_method_with_default_timeout, read_method_arguments,
-        read_point_metadata,
+        read_point_metadata, read_struct_schema,
     },
     security::SecuritySettings,
     server::{start_server_instance, sync_points_to_store},
@@ -64,6 +64,17 @@ data_type = "enum"
 enum_type = "ProcessMode"
 initial_value = "Idle"
 access = "read_write"
+
+[[struct_types]]
+id = "ControllerConfig"
+display_name = "控制器配置"
+fields = [
+  { name = "Enabled", data_type = "boolean" },
+  { name = "Gain", data_type = "double" },
+  { name = "Mode", data_type = "enum", enum_type = "ProcessMode" },
+  { name = "Label", data_type = "string" },
+  { name = "Count", data_type = "int64" },
+]
 
 [[points]]
 id = "batch"
@@ -215,6 +226,54 @@ async fn server_methods_call_write_read_and_audit() {
         &NodeId::new(ns, "ProcessMode")
     );
 
+    // 自定义结构 DataType：服务端暴露 StructureDefinition 与编码节点，客户端解析字段 schema。
+    let controller_type = NodeRef::string(ns, "ControllerConfig");
+    let schema = read_struct_schema(&client, &controller_type)
+        .await
+        .expect("read controller struct schema")
+        .expect("controller type should expose struct schema");
+    let field_names: Vec<&str> = schema.fields.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(field_names, ["Enabled", "Gain", "Mode", "Label", "Count"]);
+    assert_eq!(
+        schema.fields[0].kind,
+        comm_opcua::client::StructFieldKind::Boolean
+    );
+    assert_eq!(
+        schema.fields[1].kind,
+        comm_opcua::client::StructFieldKind::Double
+    );
+    assert_eq!(
+        schema.fields[2].kind,
+        comm_opcua::client::StructFieldKind::Enum
+    );
+    assert_eq!(
+        schema.fields[2].enum_values,
+        vec![
+            comm_opcua::client::EnumValue {
+                value: 0,
+                label: "Idle".to_owned()
+            },
+            comm_opcua::client::EnumValue {
+                value: 10,
+                label: "运行".to_owned()
+            },
+        ]
+    );
+    assert_eq!(
+        schema.fields[3].kind,
+        comm_opcua::client::StructFieldKind::String
+    );
+    assert_eq!(
+        schema.fields[4].kind,
+        comm_opcua::client::StructFieldKind::Int64
+    );
+    assert_eq!(
+        schema.encoding_id,
+        Some(NodeRef::string(
+            ns,
+            "ControllerConfig__Encoding_DefaultBinary"
+        ))
+    );
     // 方法签名：InputArguments 属性节点存在且类型/维度正确。
     let signature = read_method_arguments(&client, &set_counter)
         .await

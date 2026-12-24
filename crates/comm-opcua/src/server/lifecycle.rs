@@ -28,7 +28,7 @@ use opcua::{
     types::{
         AttributeId, DataTypeId, EnumDefinition, EnumField, EnumValueType, LocalizedText,
         MessageSecurityMode, NodeId, ObjectId, ObjectTypeId, QualifiedName, ReferenceTypeId,
-        VariableTypeId, Variant,
+        StructureDefinition, StructureField, StructureType, VariableTypeId, Variant,
     },
 };
 use tokio::net::TcpListener;
@@ -473,6 +473,125 @@ fn populate_enums(
     Ok(enum_nodes)
 }
 
+/// 注册配置级结构 DataType：
+/// - DataType 节点（`Structure` 或其配置内父类型子类型，携带 `StructureDefinition`）；
+/// - `Default Binary` 编码对象节点（`DataTypeEncodingType`），并通过 `HasEncoding` 关联。
+fn populate_structures(
+    space: &mut opcua::server::address_space::AddressSpace,
+    shared: &ServerShared,
+    opcua: &OpcuaConfig,
+    points: &PointsConfig,
+    enum_nodes: &HashMap<String, NodeId>,
+) -> Result<HashMap<String, NodeId>> {
+    let primary_uri = opcua.primary_namespace().to_owned();
+    let mut resolved: HashMap<String, NodeId> = HashMap::new();
+    let mut pending: Vec<&comm_points::StructTypeConfig> = points.struct_types.iter().collect();
+    while !pending.is_empty() {
+        let before = pending.len();
+        let mut unresolved = Vec::new();
+        for struct_type in pending {
+            let ns = ns_for(shared, struct_type.namespace.as_deref(), &primary_uri)?;
+            let super_type = match struct_type.super_type.as_deref() {
+                None => NodeId::from(DataTypeId::Structure),
+                Some(text) => {
+                    if let Some(parent) = points.struct_type_by_reference(text) {
+                        if let Some(parent_node) = resolved.get(&parent.id) {
+                            parent_node.clone()
+                        } else {
+                            unresolved.push(struct_type);
+                            continue;
+                        }
+                    } else {
+                        text.parse::<NodeId>().with_context(|| {
+                            format!(
+                                "StructType {} 的 super_type 无法解析: {text}",
+                                struct_type.id
+                            )
+                        })?
+                    }
+                }
+            };
+            let node_id = NodeId::new(ns, struct_type.id.as_str());
+            let encoding_node_id = NodeId::new(
+                ns,
+                format!("{}__Encoding_DefaultBinary", struct_type.id).as_str(),
+            );
+            let mut fields = Vec::with_capacity(struct_type.fields.len());
+            for field in &struct_type.fields {
+                let field_type = match field.data_type {
+                    PointDataType::Enum => {
+                        let enum_type = field.enum_type.as_deref().with_context(|| {
+                            format!("结构 {} 字段 {} 缺少 enum_type", struct_type.id, field.name)
+                        })?;
+                        enum_nodes.get(enum_type).cloned().with_context(|| {
+                            format!(
+                                "结构 {} 字段 {} 引用的枚举类型 {enum_type} 未注册",
+                                struct_type.id, field.name
+                            )
+                        })?
+                    }
+                    PointDataType::Boolean
+                    | PointDataType::Int32
+                    | PointDataType::Int64
+                    | PointDataType::Double
+                    | PointDataType::String => crate::mapping::data_type_node_id(field.data_type),
+                    other => bail!(
+                        "结构 {} 字段 {} 不支持数据类型 {other:?}",
+                        struct_type.id,
+                        field.name
+                    ),
+                };
+                let description = field.description.as_deref().unwrap_or(&field.name);
+                fields.push(StructureField {
+                    name: field.name.as_str().into(),
+                    description: LocalizedText::new("zh-CN", description),
+                    data_type: field_type,
+                    value_rank: -1,
+                    array_dimensions: None,
+                    max_string_length: 0,
+                    is_optional: false,
+                });
+            }
+            let definition = StructureDefinition {
+                default_encoding_id: encoding_node_id.clone(),
+                base_data_type: NodeId::from(DataTypeId::Structure),
+                structure_type: StructureType::Structure,
+                fields: Some(fields),
+            };
+            let inserted = DataTypeBuilder::new(
+                &node_id,
+                struct_type.browse_name(),
+                struct_type.display_name.as_str(),
+            )
+            .subtype_of(super_type)
+            .data_type_definition(definition.into())
+            .insert(&mut *space);
+            anyhow::ensure!(
+                inserted,
+                "创建结构类型节点 {}（{node_id}）失败",
+                struct_type.id
+            );
+            let encoding_inserted =
+                ObjectBuilder::new(&encoding_node_id, "Default Binary", "Default Binary")
+                    .has_type_definition(ObjectTypeId::DataTypeEncodingType)
+                    .insert(&mut *space);
+            anyhow::ensure!(
+                encoding_inserted,
+                "创建结构类型 {} 的默认二进制编码节点失败",
+                struct_type.id
+            );
+            space.insert_reference(&node_id, &encoding_node_id, ReferenceTypeId::HasEncoding);
+            resolved.insert(struct_type.id.clone(), node_id);
+        }
+        anyhow::ensure!(
+            unresolved.len() < before,
+            "StructType super_type 无法解析：父类型不存在或存在循环依赖"
+        );
+        pending = unresolved;
+    }
+    Ok(resolved)
+}
+
 /// 注册配置级自定义 EventType 节点（ObjectType + HasSubtype + 字段 Property），
 /// 并把配置 ID → NodeId 写入共享映射供事件监控任务引用。
 fn populate_event_types(
@@ -619,6 +738,9 @@ fn populate_address_space(
     // 0.5 自定义枚举 DataType（Enumeration 子类型 + EnumDefinition + EnumValues/EnumStrings）。
     let enum_nodes = populate_enums(&mut space, shared, opcua, points)?;
 
+    // 0.6 自定义结构 DataType（Structure 子类型 + StructureDefinition + 默认二进制编码节点）。
+    let struct_nodes = populate_structures(&mut space, shared, opcua, points, &enum_nodes)?;
+
     // 1. Objects（先全部挂在 ObjectsFolder，再补父子 Organizes 引用）。
     for object in &points.objects {
         let ns = ns_for(shared, object.namespace.as_deref(), &primary_uri)?;
@@ -682,6 +804,15 @@ fn populate_address_space(
                     .with_context(|| format!("枚举点位 {} 缺少 enum_type", point.id))?;
                 enum_nodes.get(enum_type).cloned().with_context(|| {
                     format!("点位 {} 引用的枚举类型 {enum_type} 未注册", point.id)
+                })?
+            }
+            PointDataType::Struct | PointDataType::Structure => {
+                let struct_type = point
+                    .struct_type
+                    .as_deref()
+                    .with_context(|| format!("结构点位 {} 缺少 struct_type", point.id))?;
+                struct_nodes.get(struct_type).cloned().with_context(|| {
+                    format!("点位 {} 引用的结构类型 {struct_type} 未注册", point.id)
                 })?
             }
             _ => crate::mapping::data_type_node_id(point.data_type),

@@ -2,9 +2,9 @@
 
 use anyhow::{Context, Result};
 use opcua::types::{
-    AttributeId, BrowseDescription, BrowseDirection, DataValue, EnumValueType,
-    NodeClass as UaNodeClass, NodeId, ReadValueId, ReferenceTypeId, TimestampsToReturn, Variant,
-    VariantScalarTypeId,
+    AttributeId, BrowseDescription, BrowseDirection, DataTypeId, DataValue, EnumValueType,
+    NodeClass as UaNodeClass, NodeId, ReadValueId, ReferenceTypeId, StructureDefinition,
+    TimestampsToReturn, Variant, VariantScalarTypeId,
 };
 
 use crate::client::handle::ClientHandle;
@@ -371,12 +371,93 @@ fn enum_strings_from_variant(variant: &Variant) -> Option<Vec<EnumValue>> {
     Some(values)
 }
 
-/// 读取自定义结构 schema（当前版本仅返回 `None`，保留接口供上层渐进支持）。
+/// 读取自定义 Structure DataType 的字段定义与默认二进制编码节点。
+///
+/// 非结构类型（`DataTypeDefinition` 不是 `StructureDefinition`，或含数组字段、
+/// 未知字段类型）返回 `Ok(None)`；ns0 内置类型直接跳过。
 pub async fn read_struct_schema(
-    _client: &ClientHandle,
-    _data_type: &NodeRef,
+    client: &ClientHandle,
+    data_type: &NodeRef,
 ) -> Result<Option<StructSchema>> {
-    Ok(None)
+    if data_type.namespace_index() == 0 {
+        return Ok(None);
+    }
+    let value = read_attribute(
+        client,
+        data_type.as_ua_node_id(),
+        AttributeId::DataTypeDefinition,
+    )
+    .await?;
+    let Some(Variant::ExtensionObject(object)) = value.value.as_ref() else {
+        return Ok(None);
+    };
+    let Some(definition) = object.inner_as::<StructureDefinition>() else {
+        return Ok(None);
+    };
+    let Some(definition_fields) = definition.fields.as_ref() else {
+        return Ok(None);
+    };
+    let mut fields = Vec::with_capacity(definition_fields.len());
+    for field in definition_fields {
+        if field.value_rank != -1 {
+            return Ok(None);
+        }
+        let (kind, enum_values) = if field.data_type == DataTypeId::Boolean {
+            (StructFieldKind::Boolean, Vec::new())
+        } else if field.data_type == DataTypeId::Int32 {
+            (StructFieldKind::Int32, Vec::new())
+        } else if field.data_type == DataTypeId::Int64 {
+            (StructFieldKind::Int64, Vec::new())
+        } else if field.data_type == DataTypeId::Double {
+            (StructFieldKind::Double, Vec::new())
+        } else if field.data_type == DataTypeId::String {
+            (StructFieldKind::String, Vec::new())
+        } else if field.data_type.namespace != 0 {
+            let field_type = NodeRef::from(field.data_type.clone());
+            match read_enum_values(client, &field_type).await? {
+                Some(values) => (StructFieldKind::Enum, values),
+                None => return Ok(None),
+            }
+        } else {
+            return Ok(None);
+        };
+        let name = field.name.as_ref();
+        if name.is_empty() {
+            return Ok(None);
+        }
+        fields.push(StructFieldMeta {
+            name: name.to_owned(),
+            kind,
+            enum_values,
+        });
+    }
+    if fields.is_empty() {
+        return Ok(None);
+    }
+
+    // 默认二进制编码节点：DataType --HasEncoding--> Encoding。
+    let description = BrowseDescription {
+        node_id: data_type.to_ua_node_id(),
+        browse_direction: BrowseDirection::Forward,
+        reference_type_id: ReferenceTypeId::HasEncoding.into(),
+        include_subtypes: true,
+        node_class_mask: 0,
+        result_mask: 0x3f,
+    };
+    let results = client
+        .session()
+        .browse(&[description], 0, None)
+        .await
+        .context("Browse 结构 DataType 编码节点失败")?;
+    let encoding_id = results
+        .first()
+        .and_then(|result| result.references.as_ref())
+        .and_then(|references| references.first())
+        .map(|reference| NodeRef::from(reference.node_id.node_id.clone()));
+    Ok(Some(StructSchema {
+        fields,
+        encoding_id,
+    }))
 }
 
 /// 供 UI 展示的节点类别映射辅助。
