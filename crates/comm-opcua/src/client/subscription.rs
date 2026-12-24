@@ -5,8 +5,9 @@ use comm_config::SubscriptionConfig;
 use comm_core::PointQuality;
 use opcua::client::{MonitoredItem, OnSubscriptionNotification};
 use opcua::types::{
-    AttributeId, DataValue, ExtensionObject, MonitoredItemCreateRequest, MonitoringMode,
-    MonitoringParameters, NodeId, ReadValueId, StatusCode, TimestampsToReturn,
+    AttributeId, DataChangeFilter, DataChangeTrigger, DataTypeId, DataValue, DeadbandType,
+    ExtensionObject, Identifier, MonitoredItemCreateRequest, MonitoringMode, MonitoringParameters,
+    NodeId, ReadValueId, StatusCode, TimestampsToReturn, Variant,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroU32;
@@ -138,6 +139,7 @@ struct MonitoredItemRuntime {
     point_path: Option<String>,
     sampling_interval_ms: u64,
     queue_size: u32,
+    filter: ExtensionObject,
     monitoring_mode: MonitoringModeState,
     last_status_code: u32,
     last_status_name: String,
@@ -210,6 +212,98 @@ pub fn unavailable_updates<T>(points: &[(String, T)]) -> Vec<PointUpdate> {
             source_time: None,
         })
         .collect()
+}
+
+/// 构造数值型标量监控项的绝对死区 `DataChangeFilter`；未配置死区返回空过滤器。
+fn deadband_filter(deadband: Option<f64>) -> ExtensionObject {
+    match deadband {
+        Some(value) => ExtensionObject::from_message(DataChangeFilter {
+            trigger: DataChangeTrigger::StatusValue,
+            deadband_type: DeadbandType::Absolute as u32,
+            deadband_value: value,
+        }),
+        None => ExtensionObject::null(),
+    }
+}
+
+/// 仅对 `ValueRank = -1` 的 Int32 / Int64 / Double 标量挂载死区过滤器；数组与其它类型跳过。
+#[must_use]
+fn data_change_filter_for_type(
+    deadband: Option<f64>,
+    data_type: Option<&Variant>,
+    value_rank: Option<&Variant>,
+) -> ExtensionObject {
+    let numeric = data_type.is_some_and(|value| {
+        let Variant::NodeId(node_id) = value else {
+            return false;
+        };
+        node_id.namespace == 0
+            && matches!(
+                node_id.identifier,
+                Identifier::Numeric(id)
+                    if id == DataTypeId::Double as u32
+                        || id == DataTypeId::Int32 as u32
+                        || id == DataTypeId::Int64 as u32
+            )
+    });
+    let scalar = matches!(value_rank, Some(Variant::Int32(-1)));
+    if numeric && scalar {
+        deadband_filter(deadband)
+    } else {
+        ExtensionObject::null()
+    }
+}
+
+/// 批量读取监控项的 DataType 与 ValueRank 属性并为每个点位决定是否挂载死区过滤器。
+///
+/// 读取失败或非数值标量（数组、Boolean、String、枚举、结构等）均回退为空过滤器，
+/// 不影响订阅创建。
+async fn resolve_deadband_filters(
+    session: &opcua::client::Session,
+    points: &[(String, NodeRef)],
+    deadband: Option<f64>,
+) -> Result<Vec<ExtensionObject>> {
+    let Some(deadband) = deadband else {
+        return Ok(vec![ExtensionObject::null(); points.len()]);
+    };
+    let mut reads = Vec::with_capacity(points.len() * 2);
+    for (_, node_id) in points {
+        reads.push(ReadValueId {
+            node_id: node_id.to_ua_node_id(),
+            attribute_id: AttributeId::DataType as u32,
+            ..Default::default()
+        });
+        reads.push(ReadValueId {
+            node_id: node_id.to_ua_node_id(),
+            attribute_id: AttributeId::ValueRank as u32,
+            ..Default::default()
+        });
+    }
+    let attributes = session
+        .read(&reads, TimestampsToReturn::Both, 0.0)
+        .await
+        .context("读取监控项 DataType/ValueRank 失败")?;
+    Ok(points
+        .iter()
+        .enumerate()
+        .map(|(index, (point_id, node_id))| {
+            let attribute = |offset: usize| {
+                attributes
+                    .get(index * 2 + offset)
+                    .filter(|value| value.status.is_none_or(|status| !status.is_bad()))
+                    .and_then(|value| value.value.as_ref())
+            };
+            let filter = data_change_filter_for_type(Some(deadband), attribute(0), attribute(1));
+            if filter.is_null() {
+                tracing::debug!(
+                    point_id = %point_id,
+                    node_id = %node_id,
+                    "非数值标量点位跳过订阅死区过滤器"
+                );
+            }
+            filter
+        })
+        .collect())
 }
 
 /// 会话关闭后的本地清理校验结果。
@@ -465,20 +559,16 @@ impl SubscriptionSession {
             )
             .await
             .context("ModifySubscription 请求失败")?;
-        let item_ids = lock_runtime(&self.runtime)
-            .items
-            .keys()
-            .copied()
-            .collect::<Vec<_>>();
         if let Some(interval) = sampling_interval_ms {
-            let requests = item_ids
+            let requests = lock_runtime(&self.runtime)
+                .items
                 .iter()
-                .map(|id| opcua::types::MonitoredItemModifyRequest {
+                .map(|(id, item)| opcua::types::MonitoredItemModifyRequest {
                     monitored_item_id: *id,
                     requested_parameters: MonitoringParameters {
-                        client_handle: 0,
+                        client_handle: item.client_handle,
                         sampling_interval: interval as f64,
-                        filter: ExtensionObject::null(),
+                        filter: item.filter.clone(),
                         queue_size: self.options.queue_size,
                         discard_oldest: self.options.discard_oldest,
                     },
@@ -579,9 +669,10 @@ impl SubscriptionSession {
         lock_runtime(&runtime).subscription_id = subscription_id;
 
         if !points.is_empty() {
+            let filters = resolve_deadband_filters(&session, points, options.deadband).await?;
             let mut requests = Vec::with_capacity(points.len());
             let mut local_entries = Vec::with_capacity(points.len());
-            for (index, (point_id, node_id)) in points.iter().enumerate() {
+            for (index, ((point_id, node_id), filter)) in points.iter().zip(filters).enumerate() {
                 let client_handle = u32::try_from(index + 1).context("监控项数量超过 u32")?;
                 handles
                     .write()
@@ -600,12 +691,12 @@ impl SubscriptionSession {
                             .sampling_interval
                             .unwrap_or(options.publishing_interval)
                             .as_millis() as f64,
-                        filter: ExtensionObject::null(),
+                        filter: filter.clone(),
                         queue_size: options.queue_size,
                         discard_oldest: options.discard_oldest,
                     },
                 });
-                local_entries.push((client_handle, point_id.clone(), node_id.clone()));
+                local_entries.push((client_handle, point_id.clone(), node_id.clone(), filter));
             }
             let created = session
                 .create_monitored_items(subscription_id, TimestampsToReturn::Both, requests)
@@ -616,7 +707,8 @@ impl SubscriptionSession {
                 "CreateMonitoredItems 返回结果数量不匹配"
             );
             let mut first_error = None;
-            for ((client_handle, point_id, node_id), item) in local_entries.into_iter().zip(created)
+            for ((client_handle, point_id, node_id, filter), item) in
+                local_entries.into_iter().zip(created)
             {
                 let status = item.result.status_code;
                 if status.is_bad() {
@@ -649,6 +741,7 @@ impl SubscriptionSession {
                         point_path: Some(point_id),
                         sampling_interval_ms,
                         queue_size,
+                        filter,
                         monitoring_mode: MonitoringModeState::Reporting,
                         last_status_code: 0,
                         last_status_name: "Good".to_owned(),
@@ -770,3 +863,68 @@ pub async fn transfer_subscriptions(
 /// 类型占位以保持 `NodeId` 导入在未使用场景下无警告。
 #[allow(dead_code)]
 fn _node_id_hint(_: &NodeId) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node_id_variant(data_type: DataTypeId) -> Variant {
+        Variant::NodeId(Box::new(NodeId::from(data_type)))
+    }
+
+    #[test]
+    fn deadband_filter_uses_status_value_absolute_semantics() {
+        let filter = deadband_filter(Some(1.25));
+        let parsed = filter
+            .inner_as::<DataChangeFilter>()
+            .expect("应生成 DataChangeFilter");
+        assert_eq!(parsed.trigger, DataChangeTrigger::StatusValue);
+        assert_eq!(parsed.deadband_type, DeadbandType::Absolute as u32);
+        assert_eq!(parsed.deadband_value, 1.25);
+        assert!(deadband_filter(None).is_null());
+    }
+
+    #[test]
+    fn deadband_filter_only_applies_to_numeric_scalars() {
+        let scalar = Variant::Int32(-1);
+        for data_type in [DataTypeId::Double, DataTypeId::Int32, DataTypeId::Int64] {
+            let filter = data_change_filter_for_type(
+                Some(1.0),
+                Some(&node_id_variant(data_type)),
+                Some(&scalar),
+            );
+            let parsed = filter
+                .inner_as::<DataChangeFilter>()
+                .expect("数值标量应挂载过滤器");
+            assert_eq!(parsed.deadband_value, 1.0);
+        }
+
+        let array_rank = Variant::Int32(1);
+        let non_numeric = [
+            node_id_variant(DataTypeId::Boolean),
+            node_id_variant(DataTypeId::String),
+            node_id_variant(DataTypeId::Structure),
+            Variant::Double(1.0),
+            Variant::Array(Box::new(
+                opcua::types::Array::new(
+                    opcua::types::VariantScalarTypeId::Double,
+                    vec![Variant::Double(1.0)],
+                )
+                .unwrap(),
+            )),
+        ];
+        for value in &non_numeric {
+            let filter = data_change_filter_for_type(Some(1.0), Some(value), Some(&scalar));
+            assert!(filter.is_null(), "{value:?} 不应挂载死区过滤器");
+        }
+
+        // 同一个 Double DataType 在 ValueRank = 1 时是数组，不应挂绝对死区。
+        let double_node = Variant::NodeId(Box::new(NodeId::from(DataTypeId::Double)));
+        assert!(
+            data_change_filter_for_type(Some(1.0), Some(&double_node), Some(&array_rank)).is_null()
+        );
+        assert!(data_change_filter_for_type(Some(1.0), Some(&double_node), None).is_null());
+        assert!(data_change_filter_for_type(Some(1.0), None, Some(&scalar)).is_null());
+        assert!(data_change_filter_for_type(None, Some(&double_node), Some(&scalar)).is_null());
+    }
+}
