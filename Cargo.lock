@@ -525,15 +525,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "comm-dtsp-source"
-version = "0.1.0"
-dependencies = [
- "comm-core",
- "comm-points",
- "toml",
-]
-
-[[package]]
 name = "comm-modbus"
 version = "0.1.0"
 dependencies = [
@@ -1666,18 +1657,15 @@ name = "opcua-server"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-opcua",
  "comm-config",
  "comm-core",
- "comm-dtsp-source",
  "comm-modbus",
  "comm-opcua",
  "comm-points",
  "comm-simulation",
- "comm-tui",
- "libc",
- "serde",
- "serde_json",
  "tokio",
+ "toml",
 ]
 
 [[package]]

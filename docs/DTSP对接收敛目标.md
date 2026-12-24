@@ -1,6 +1,6 @@
 # DTSP 对接收敛目标
 
-> 状态：**部分实施**（2026-12-24）：T10.1 已在 `crates/comm-points` 落地 DTSP 映射契约（`DtspMapping`），T10.2 已在 `crates/comm-simulation` 落地 DTSP 值源/写回/生命周期运行时；T10.3–T10.4 待实施。当前仓库中的 `crates/comm-dtsp-source` 是迁移前遗留的过渡实现，**尚未退役且未接入运行期**，待 T10.3 删除；DTSP 对接只保留 `crates/comm-points` 与 `crates/comm-simulation` 两个职责点。
+> 状态：**已收敛（2026-12-24）**：T10.1（`comm-points` 映射契约）、T10.2（`comm-simulation` 值源/写回/生命周期）、T10.3（`apps/opcua-server` 接线、Server TUI 透传、fake DTSP 端到端测试与旧 crate 退役）均已完成；仅剩 T10.4 真实 DTSP 环境手工验收（外部阻塞）。旧 `crates/comm-dtsp-source` 已删除，DTSP 对接只保留 `crates/comm-points` 与 `crates/comm-simulation` 两个职责点。
 
 ## 1. 目标与职责划分
 
@@ -11,16 +11,17 @@ DTSP 对接只保留两处落点：
 | `crates/comm-points` | **获取配置 / 映射契约** | `[points.dtsp]` 配置模型（点位级与结构字段级）、展开复制、`dtsp.id` 唯一性与可写性校验、DTSP 映射规格（`dtsp_id ↔ point_id` 与类型/权限/限值描述）的构建与校验 | 不持有回调句柄、线程、队列、运行时状态，不依赖 `comm-core` 运行时或 `comm-opcua` |
 | `crates/comm-simulation` | **获取值 / 写回 / 生命周期** | `DtspSource`（实现 `PointValueSource`）、`DtspHandle` 发布句柄、`DtspWriteHandler` 写回调、独立写回线程、generation 热重载、统计快照、按映射规格做样本校验与 `Bad` 降级 | 不解析 `points.toml` 细节、不重复实现映射校验规则、不依赖 `comm-opcua` 或 `comm-config` |
 
-边界保持不变：`comm-core`、`comm-points`、`comm-simulation`、其他协议适配器均不依赖 async-opcua；`comm-opcua` 不感知 DTSP。运行时只通过 `PointValueSource` / `PointUpdateSink` 与 `WriteBackQueue` 衔接。
+边界保持不变：`comm-core`、`comm-points`、`comm-simulation`、其他协议适配器均不依赖 async-opcua；`comm-opcua` 不感知 DTSP。运行时只通过 `PointValueSource` / `PointUpdateSink` / `WriteBackQueue` 衔接。
 
-## 2. 当前现状（待收敛）
+## 2. 当前现状（已收敛）
 
-| 位置 | 当前内容 | 问题 |
+| 位置 | 当前内容 | 状态 |
 | --- | --- | --- |
-| `crates/comm-points` | `DtspPointConfig`、`PointConfig.dtsp`、`StructFieldConfig.dtsp`、`expand_structs()` 复制字段级映射、`validator.rs` 校验 `dtsp.id` 非空/NUL/唯一及 `telemetry`/`status` 只读；**T10.1 已新增 `src/dtsp.rs`**，提供 `DtspMapping` 只读规格与双向索引，并在 `expand_structs()` 显式拒绝结构语法糖的点位级 `dtsp` | 映射契约已完成；T10.2 的运行时直接消费 `DtspMapping` |
-| `crates/comm-simulation` | `SimulationSource`、`StaticSource`；**T10.2 已新增 `src/dtsp.rs`**，导出 `DtspSource` / `DtspHandle` / `DtspWriteHandler` / `DtspWriteError` / `DtspStatsSnapshot`，含独立写回线程、generation 热重载与统计 | DTSP 运行时已完成，等待 T10.3 接入 `apps/opcua-server`；不依赖 `comm-opcua`/`comm-config` |
-| `crates/comm-dtsp-source` | `DtspSource`、`DtspHandle`、`DtspWriteHandler`、`mapping.rs`（9 个自有单测） | 旧过渡 crate，待 T10.3 删除；`apps/opcua-server` 运行期 `SourceKind` 只有 `simulation` / `static` / `modbus`，`build_source` 不构造 `DtspSource`；仅在 `apps/opcua-server/Cargo.toml` 的 `dev-dependencies` 中残留引用，相关 fake producer 端到端测试已随旧 `apps/opcua-server/tests` 移除 |
-| `crates/comm-dtsp-source/src/mapping.rs` | 支持标量、枚举、`DoubleArray` / `Int32Array` 及结构中 Boolean/Int32/Int64/Double/String/Enum 标量字段 | 旧过渡实现限制；不再作为契约来源，随旧 crate 在 T10.3 删除；新实现 `comm-simulation` 已按 `comm-points` 契约支持嵌套结构、结构数组与可选字段 |
+| `crates/comm-points` | `DtspPointConfig`、`PointConfig.dtsp`、`StructFieldConfig.dtsp`、`expand_structs()` 复制字段级映射、`validator.rs` 校验 `dtsp.id` 非空/NUL/唯一及 `telemetry`/`status` 只读；`src/dtsp.rs` 提供 `DtspMapping` 只读规格与双向索引，并在 `expand_structs()` 显式拒绝结构语法糖的点位级 `dtsp` | 已完成（T10.1） |
+| `crates/comm-simulation` | `SimulationSource`、`StaticSource`；`src/dtsp.rs` 导出 `DtspSource` / `DtspHandle` / `DtspWriteHandler` / `DtspWriteError` / `DtspStatsSnapshot`，含独立写回线程、generation 热重载与统计 | 已完成（T10.2） |
+| `apps/opcua-server` | `--source dtsp` 与 `SourceKind::Dtsp`、`src/dtsp.rs` 应用接线边界（构造 `DtspSource`；当前占位 `DtspWriteHandler` 明确拒绝写入并输出日志，真实 SDK 由外部集成边界注入）、`node_manager` 写入成功后将 `PointWriteRequest` 投递 `WriteBackQueue`、`run_server_with_source` 监听 `points.toml` 的纯 DTSP 映射变更并递增 generation | 已完成（T10.3） |
+| `apps/opcua-server/tests/dtsp.rs` | fake DTSP 端到端测试：真实 `run_server_with_source` + `DtspSource` + fake producer/写回调子进程，由 async-opcua Client 验证 Read/Subscription、断开恢复、写回与 generation 热重载；另有真实 `opcua-server --source dtsp` 启动冒烟 | 已完成（T10.3） |
+| `crates/comm-dtsp-source` | 迁移前过渡实现 | **已删除（T10.3）**；`Cargo.toml`/`Cargo.lock`/CI/活动文档引用已清理 |
 
 ## 3. 目标结构
 
@@ -38,7 +39,7 @@ DTSP 对接只保留两处落点：
 
 ### 3.2 `comm-simulation`：值获取、写回与生命周期
 
-已落地 `crates/comm-simulation/src/dtsp.rs`（T10.2，与 `SimulationSource` / `StaticSource` 并列由 crate 根导出）：
+已落地 `crates/comm-simulation/src/dtsp.rs`（与 `SimulationSource` / `StaticSource` 并列由 crate 根导出）：
 
 - `DtspSource`：实现 `PointValueSource`，构造时接收 `DtspWriteHandler`；运行时从 `SourceRuntimeContext::points()` 与 `comm-points` 的映射规格构建当前 generation 映射（不自行解析 `dtsp` 字段规则）；
 - `DtspHandle`：DTSP 回调线程入口，保持 `publish` / `publish_with_time` / `publish_with_quality` / `publish_bad` / `stats` 语义；仅在完整样本缓存上短持锁，不做网络操作或长计算；
@@ -50,12 +51,13 @@ DTSP 对接只保留两处落点：
 
 `comm-simulation` 仍只依赖 `comm-core`、`comm-points`，不依赖 `comm-opcua`、`comm-config`；不新增网络线程或异步运行时依赖。测试位于 `crates/comm-simulation/tests/dtsp.rs`（迁移旧过渡实现 9 个测试 + 新增 2 个测试）。
 
-### 3.3 应用接线与过渡 crate 退役
+### 3.3 应用接线与旧 crate 退役（已完成）
 
-- `apps/opcua-server` 恢复 DTSP 运行期入口（`--source dtsp` 与 TUI 透传），`build_source` 在启用 DTSP 时构造 `comm_simulation::DtspSource` / `DtspHandle` / `DtspWriteHandler`，并与 `SimulationSource`、`StaticSource`、`ModbusSource` 并列；
-- 实际 DTSP SDK 适配层放在应用/外部集成边界：回调线程调用 `DtspHandle`，DTSP 写接口实现 `DtspWriteHandler`；
-- 迁移完成后删除 `crates/comm-dtsp-source` 与 `apps/opcua-server` 中残留的 dev-dependency，并同步 `Cargo.toml`、`Cargo.lock` 与文档；
-- `comm-dtsp-source` 在退役前不再增加新能力；上述迁移未完成前，不把它描述为已接入运行期能力。
+- `apps/opcua-server` 已恢复 DTSP 运行期入口：`SourceKind::Dtsp`、`--source dtsp`、`build_source` 在启用 DTSP 时校验映射非空并构造 `comm_simulation::DtspSource`，与 `SimulationSource`、`StaticSource`、`ModbusSource` 并列；`apps/opcua-server-tui/src/main.rs` 帮助文案与参数提示已包含 `dtsp`，并将 `--source dtsp` 原样透传给子进程；
+- 当前仓库未内置真实 DTSP SDK：`apps/opcua-server/src/dtsp.rs` 使用占位 `DtspWriteHandler`，启动日志明确说明需在应用集成边界注入 `DtspHandle` 与 `DtspWriteHandler`，未接入时写回会被拒绝；真实 SDK 适配层留在应用/外部集成边界（回调线程调用 `DtspHandle`，DTSP 写接口实现 `DtspWriteHandler`）；
+- 服务端写回链路已恢复：`NodeManager` 在 `PointStore::write_external` 成功后将 `PointWriteRequest { point_id, value }` 投递到 `WriteBackQueue`，`run_server_with_source` 通过内部 `start_server_instance_impl` 将同一队列注入 Server，供 `DtspSource` 独立写回线程消费；
+- `run_server_with_source` 的 points 文件监听新增“仅 DTSP 映射变更”分类：仅允许新增/删除 `dtsp` 映射或修改 `dtsp.id`（其他点位字段与 `dtsp.stale_after_ms` 必须不变），将新配置写入共享 `points_config` 并递增 generation；完整点位结构/类型/访问级别等配置热重载仍属 T12；
+- 已删除 `crates/comm-dtsp-source`，并清理 `Cargo.toml`、`Cargo.lock`、CI 与活动文档引用。
 
 ## 4. 任务拆分
 
@@ -63,7 +65,7 @@ DTSP 对接只保留两处落点：
 | --- | --- | --- |
 | T10.1 ✅ | `comm-points` 收口配置/映射契约与类型规格（含嵌套/结构数组/可选字段支持或显式拒绝的决策） | 已完成（2026-12-24）：`DtspMapping` + 12 个映射单测 + `check_points` 样例通过 |
 | T10.2 ✅ | `comm-simulation` 收口 `DtspSource` / `DtspHandle` / `DtspWriteHandler` / 写回线程 / generation / 统计 | 已完成（2026-12-24）：迁移旧 `comm-dtsp-source` 9 个单测并保持通过，新增嵌套/可选/字段数组与映射失败恢复 2 个测试，共 11 个通过；`comm-simulation` 不新增 `comm-opcua` 依赖 |
-| T10.3 | `apps/opcua-server` 恢复 `--source dtsp` 接线与 fake DTSP 端到端测试，移除 `comm-dtsp-source` | 新端到端测试覆盖 Read/Subscription 值质量与源时间戳、断开恢复、Client Write 触发写回调、generation 热重载旧映射不再写新点位；workspace 无残留引用 |
+| T10.3 ✅ | `apps/opcua-server` 恢复 `--source dtsp` 接线与 fake DTSP 端到端测试，移除 `comm-dtsp-source` | 已完成（2026-12-24）：`--source dtsp`/TUI 透传、`build_source` 接线、`WriteBackQueue` 写回链路与仅 DTSP 映射 generation 热更新落地；`apps/opcua-server/tests/dtsp.rs` 覆盖 Read/Subscription 值质量与源时间戳、断开恢复、Client Write 写回、generation 热重载丢弃旧请求/旧映射失效，以及真实 `opcua-server --source dtsp` 启动冒烟；旧 crate 已删除，workspace 无残留引用 |
 | T10.4 | 真实 DTSP 环境手工验收（外部阻塞） | 记录 DTSP 版本/配置、正常/断线/恢复、源时间戳精度、写回受理与拒绝、热重载结果 |
 
 ## 5. 非目标
@@ -71,4 +73,4 @@ DTSP 对接只保留两处落点：
 - 不在 `comm-points` 或 `comm-simulation` 中引入 OPC UA 类型或 async-opcua 依赖；
 - 不恢复同点位多源冗余仲裁/质量合成；
 - 不把真实 DTSP SDK 依赖带进协议层或 `comm-simulation`；
-- T10.1/T10.2 不包含应用运行期接线与旧 crate 退役；这两项由 T10.3 完成。
+- T10.3 不包含完整点位结构/类型/访问级别热重载（T12），也不包含真实 DTSP SDK 联调（T10.4）。

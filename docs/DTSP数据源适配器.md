@@ -1,6 +1,6 @@
 # DTSP 数据源适配器
 
-> 状态（2026-12-24）：T10.1（`comm-points` 映射契约）与 T10.2（`comm-simulation` 值源/写回/生命周期）已完成。运行期入口与 fake 端到端测试尚未接线（T10.3），当前 `apps/opcua-server` 的 `SourceKind` 仍只有 `simulation` / `static` / `modbus`；`crates/comm-dtsp-source` 是待 T10.3 退役的旧过渡 crate（9 个单测，不再扩展）。真实 DTSP 环境手工验收（T10.4）尚未执行。
+> 状态（2026-12-24）：T10.1（`comm-points` 映射契约）、T10.2（`comm-simulation` 值源/写回/生命周期）与 T10.3（`apps/opcua-server` 接线、Server TUI 透传、fake 端到端测试与旧 crate 退役）均已完成。`apps/opcua-server` 已支持 `--source dtsp`；真实 DTSP SDK 尚未在仓库内提供，应用边界当前使用明确拒绝写入的占位写回调，真实 DTSP 环境手工验收（T10.4）尚未执行。
 >
 > 架构目标与任务拆分见 [`DTSP对接收敛目标.md`](./DTSP对接收敛目标.md)；映射契约与规则见 [`DTSP-点位映射契约.md`](./DTSP-点位映射契约.md)。
 
@@ -8,10 +8,10 @@
 
 DTSP 适配器位于 `crates/comm-simulation/src/dtsp.rs`，由 `comm_simulation` 根导出 `DtspSource` / `DtspHandle` / `DtspWriteHandler` / `DtspWriteError` / `DtspStatsSnapshot`。它只依赖 `comm-core`、`comm-points`，不依赖 `comm-opcua` 或 `comm-config`：
 
-- 适配器不直接操作 `UA_Server`，上行只通过 `CollectorHandle` → `PointUpdateSink` → 生命周期写入共享 `PointStore`；
-- 下行只消费 `comm_core::WriteBackQueue`（OPC UA Write / Methods 在 `PointStore::write_external` 成功后入队），通过 `DtspWriteHandler` 回调下发 DTSP；
-- 真实 DTSP 业务模型与 SDK 不在本仓库，适配层通过发布句柄与写回调 Trait 隔离：真实 DTSP 回调线程调用 `DtspHandle`，DTSP 写入接口实现 `DtspWriteHandler`。应用接线见 T10.3；
-- 旧 `crates/comm-dtsp-source` 保留在 workspace 直到 T10.3 删除；其旧 `mapping.rs` 不再作为契约来源，也不接入运行期。
+- 适配器不直接操作 OPC UA Server，上行只通过 `CollectorHandle` → `PointUpdateSink` → 生命周期写入共享 `PointStore`；
+- 下行只消费 `comm_core::WriteBackQueue`（OPC UA Server 在 `PointStore::write_external` 成功后将 `PointWriteRequest` 入队，见 `comm-opcua/src/server/node_manager.rs` 与 `lifecycle.rs`），通过 `DtspWriteHandler` 回调下发 DTSP；
+- 真实 DTSP 业务模型与 SDK 不在本仓库，适配层通过发布句柄与写回调 Trait 隔离：真实 DTSP 回调线程调用 `DtspHandle`，DTSP 写入接口实现 `DtspWriteHandler`；`apps/opcua-server/src/dtsp.rs` 是应用接线边界，当前未接入真实 SDK 时使用明确拒绝写入的占位处理器；
+- 旧 `crates/comm-dtsp-source` 已在 T10.3 删除，workspace、`Cargo.lock` 与 CI 不再引用它。
 
 ## 2. 代码结构
 
@@ -20,7 +20,9 @@ DTSP 适配器位于 `crates/comm-simulation/src/dtsp.rs`，由 `comm_simulation
 | `crates/comm-points/src/dtsp.rs` | DTSP 映射契约：`DtspMapping`、点位规格、递归结构/枚举规格、`dtsp_id ↔ point_id` 双向索引与构建错误 |
 | `crates/comm-simulation/src/dtsp.rs` | `DtspSource`（实现 `PointValueSource`）、`DtspHandle`（回调线程发布句柄）、`DtspWriteHandler` / `DtspWriteError`、独立写回线程、generation 热重载、样本校验、诊断统计快照 |
 | `crates/comm-simulation/tests/dtsp.rs` | 11 个 DTSP 集成测试：迁移旧过渡实现的 9 个测试 + 嵌套结构/可选字段/字段数组与映射重建失败恢复 2 个测试 |
-| `crates/comm-dtsp-source` | 迁移前遗留的过渡实现（9 个自有单测），T10.3 删除；不得再新增能力 |
+| `apps/opcua-server/src/dtsp.rs` | 应用接线边界：校验 `DtspMapping` 非空、构造 `DtspSource`；未接入真实 SDK 时的占位 `DtspWriteHandler` 明确拒绝写入并说明日志 |
+| `apps/opcua-server/tests/dtsp.rs` | 4 个端到端测试（另 1 个 `#[ignore]` helper）：fake DTSP 子进程验证 Read/Subscription/Bad 恢复/Client Write 写回/generation 热重载，以及真实 `opcua-server --source dtsp` 启动冒烟 |
+| `crates/comm-opcua/src/server/node_manager.rs` / `lifecycle.rs` | OPC UA Write 成功后入队 `WriteBackQueue`，并把队列注入 Server 供数据源写回线程消费；points 文件监听支持仅 DTSP 映射变更的 generation 热更新 |
 
 公共 API：
 
@@ -84,6 +86,7 @@ impl DtspHandle {
 1. 适配器循环检测 `context.generation()` 变化。
 2. 在映射写锁内：丢弃 `CollectorSource` 中旧代次待转发样本（`discard_pending`），从新 `PointsConfig` 调用 `DtspMapping::from_points` 重建映射，清空并从 `PointStore` 当前值重置最近有效值缓存。回调线程在映射读锁上发布，因此不会出现旧样本在清空后混入新映射的窗口。
 3. 写回线程发现 generation 变化后先 drain 并丢弃旧代次写回队列，等待新映射生效后再处理后续请求；`point_id` 相同但 `dtsp_id` 改变时，旧请求不会发往新映射。
+   - 生产触发路径：`run_server_with_source` 每秒检查 `points.toml`，仅当变化属于“只修改/新增/删除 `[points.dtsp]` 映射（`dtsp.id`），其他点位字段与 `dtsp.stale_after_ms` 不变”时，更新共享 `points_config` 并递增 generation；完整点位结构/类型/访问级别等修改仍需重启（T12）。
 4. 行为总结：
    - 新增点位：新映射生效后可发布；
    - 删除点位：旧 `dtsp_id` 样本计入 `dropped_unknown`，不再发布到旧点位；旧缓存清除；
@@ -92,7 +95,7 @@ impl DtspHandle {
 
 ## 8. 测试与验收状态
 
-当前 `crates/comm-simulation/tests/dtsp.rs` 的 11 个测试：
+`crates/comm-simulation/tests/dtsp.rs` 的 11 个单元/集成测试：
 
 1. 高频 200 次同点位发布合并为最新完整值/质量/源时间；
 2. `publish_bad` 保留最近有效值与源时间、无有效样本用 `None` 时间、新样本恢复 `Good`；
@@ -106,17 +109,20 @@ impl DtspHandle {
 10. 嵌套 Structure / Structure 数组 / `optional` 字段缺省或 Null / 字段一维数值数组变长与非法值校验；
 11. 映射构建失败切换空映射，并在下一 generation 构建成功后恢复。
 
-旧 `crates/comm-dtsp-source` 仍保留自身 9 个单测直至 T10.3 删除；它们不代表最终运行期实现。`comm-core` 有 2 个单测覆盖完整样本合并与 `discard_pending`；`comm-points` 有 `dtsp_mapping.rs` 12 个契约测试。
+`comm-core` 有 2 个单测覆盖完整样本合并与 `discard_pending`；`comm-points` 有 `dtsp_mapping.rs` 12 个契约测试；`comm-opcua` 的 `server::lifecycle` 有 2 个 DTSP 映射热更新分类单测。
 
-**已移除的端到端测试（迁移前历史）**：原 `apps/opcua-server/tests/source.rs` 的 3 个 fake DTSP producer 端到端用例已随旧 `apps/opcua-server/tests` 目录整体移除，当前不再作为已验证证据。T10.3 在收敛完成后需以新路径恢复等价端到端测试，覆盖：
+**端到端测试（T10.3 已恢复）**：`apps/opcua-server/tests/dtsp.rs` 使用子进程运行真实 `run_server_with_source` + `DtspSource` + fake DTSP producer/写回调（文件命令/状态/写日志/gate），父进程使用 async-opcua `ClientHandle` / `SubscriptionSession` 验证：
 
-- 真实 OPC UA Server + `DtspSource` + fake DTSP producer：正常更新、Read/Subscription 的 Good/Bad 质量与精确源时间戳、断开时保留最近有效值且质量降 `Bad`、新合法样本恢复 `Good`；
-- 真实 OPC UA Client 写入 `read_write` 设定值点位：`PointStore` 更新、独立写回线程触发写回调并收到正确 `dtsp_id` 与值、DTSP 再次发布权威值后 Read 值与源时间戳更新；
-- generation 热重载：旧代次待写回请求被丢弃、旧 DTSP ID 样本不再更新点位、新 DTSP ID 样本与写入路由到新映射。
+- 正常更新、Read/Subscription 的 Good/Bad 质量与精确源时间戳、断开时保留最近有效值且质量降 `Bad`、新合法样本恢复 `Good`；
+- 真实 OPC UA Client 写入 `read_write` 设定值点位：`PointStore` 更新、写回队列触发写回调并收到正确 `dtsp_id` 与值、DTSP 再次发布权威值后 Read 值与源时间戳更新；
+- generation 热重载：改写 `points.toml` 中同一点位的 `dtsp.id` 后，旧代次待写回请求被丢弃、旧 DTSP ID 样本不再更新点位、新 DTSP ID 样本与写入路由到新映射；
+- 启动冒烟：真实 `opcua-server --config ... --points ... --source dtsp` 进程可启动、初始点位可读且日志提示真实 SDK 尚未注入。
 
-**已知类型边界**：`comm-simulation` 消费的 `comm-points::DtspMapping` 已支持嵌套结构、结构数组（`value_rank = 1`）、可选字段与字段数值数组，并明确 `Union` 不在当前配置类型模型与映射范围；服务端应用尚未接线（T10.3）。
+**未恢复的历史时间边界用例**：迁移前 `apps/opcua-server/tests/source.rs` 还包含服务端逐点陈旧降级/时钟偏移/发布间隔通知用例；当前 async-opcua 服务端尚未实现 T4.2 的服务端 Read/Subscription 逐点陈旧降级，因此这 2 个用例未纳入 T10.3，属于独立缺口（需单独立项恢复服务端陈旧降级后再补端到端回归）。
+
+**已知类型边界**：`comm-simulation` 消费的 `comm-points::DtspMapping` 已支持嵌套结构、结构数组（`value_rank = 1`）、可选字段与字段数值数组，并明确 `Union` 不在当前配置类型模型与映射范围；服务端应用已接线（T10.3），真实 SDK 适配仍待 T10.4。
 
 真实 DTSP 环境手工验收（未执行，T10.4）：
 
 - 当前仓库/执行环境没有真实 DTSP 进程与 SDK，无法执行真实后端联调；未伪造验收通过记录。
-- 接入真实 DTSP 时需替换契约占位 ID，接入真实回调线程调用 `DtspHandle::publish_with_time` / `publish_bad`，实现 `DtspWriteHandler` 对接真实写入接口，并记录：DTSP 版本与配置、正常/断线/恢复、源时间戳精度、写回受理与拒绝、热重载行为及结果。
+- 接入真实 DTSP 时需替换契约占位 ID，在 `apps/opcua-server/src/dtsp.rs` 边界注入回调线程调用 `DtspHandle::publish_with_time` / `publish_bad`，用真实写入接口实现 `DtspWriteHandler`，并记录：DTSP 版本与配置、正常/断线/恢复、源时间戳精度、写回受理与拒绝、热重载行为及结果。

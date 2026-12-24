@@ -1315,7 +1315,7 @@ pub async fn start_server_instance(
     point_store: PointStore,
     cancel: CancellationToken,
 ) -> Result<RunningServer> {
-    start_server_instance_in(opcua, points, point_store, cancel, Path::new(".")).await
+    start_server_instance_impl(opcua, points, point_store, cancel, Path::new("."), None).await
 }
 
 /// 与 [`start_server_instance`] 相同，但相对 `[history].sqlite_path` 按 `base_dir` 解析。
@@ -1326,6 +1326,17 @@ pub async fn start_server_instance_in(
     cancel: CancellationToken,
     base_dir: &Path,
 ) -> Result<RunningServer> {
+    start_server_instance_impl(opcua, points, point_store, cancel, base_dir, None).await
+}
+
+async fn start_server_instance_impl(
+    opcua: &OpcuaConfig,
+    points: &PointsConfig,
+    point_store: PointStore,
+    cancel: CancellationToken,
+    base_dir: &Path,
+    write_back: Option<WriteBackQueue>,
+) -> Result<RunningServer> {
     let security = security_settings(opcua)?;
     let (host, port, path) = parse_endpoint(&opcua.endpoint)?;
     let primary_uri = opcua.primary_namespace().to_owned();
@@ -1334,7 +1345,10 @@ pub async fn start_server_instance_in(
         .prepare_pki_dir("server", true)
         .map_err(|error| OpcuaError::Configuration(format!("{error:#}")))?;
     let auth = Arc::new(LabAuthManager::from_security(&security));
-    let shared = ServerShared::new(point_store.clone());
+    let mut shared = ServerShared::new(point_store.clone());
+    if let Some(queue) = write_back {
+        shared.set_write_back(queue);
+    }
     let history = crate::server::history::HistoryStore::from_config_in(points, base_dir)
         .map_err(|error| OpcuaError::Configuration(format!("{error:#}")))?;
     let history_enabled = history.is_some();
@@ -1563,6 +1577,29 @@ fn history_only_change(old: &PointsConfig, new: &PointsConfig) -> bool {
     normalized == *old
 }
 
+/// 判断两份点位配置之间是否只有 `[points.dtsp]` 映射发生变化。
+///
+/// DTSP 映射变更不需要重建地址空间：`dtsp.stale_after_ms` 会影响服务端启动时
+/// 计算出的点位陈旧阈值，因此只允许新增/删除映射或调整 `dtsp.id`，其余字段及
+/// 陈旧阈值必须保持不变；数据源会在 generation 递增后重建映射。
+fn dtsp_mapping_only_change(old: &PointsConfig, new: &PointsConfig) -> bool {
+    if old.points.len() != new.points.len() {
+        return false;
+    }
+    for (new_point, old_point) in new.points.iter().zip(&old.points) {
+        let new_stale = new_point.dtsp.as_ref().and_then(|dtsp| dtsp.stale_after_ms);
+        let old_stale = old_point.dtsp.as_ref().and_then(|dtsp| dtsp.stale_after_ms);
+        if new_stale != old_stale {
+            return false;
+        }
+    }
+    let mut normalized = new.clone();
+    for (new_point, old_point) in normalized.points.iter_mut().zip(&old.points) {
+        new_point.dtsp = old_point.dtsp.clone();
+    }
+    normalized == *old
+}
+
 /// 同步阻塞入口（保留旧 server 应用调用方式）：启动配置中的全部 Server 实例与数据源。
 pub fn run_server_with_source(
     connections: &OpcuaConnections,
@@ -1641,12 +1678,13 @@ pub fn run_server_with_source(
                 .filter(|parent| !parent.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new("."));
             for connection in connections.iter() {
-                let server = start_server_instance_in(
+                let server = start_server_instance_impl(
                     &connection.opcua,
                     points,
                     point_store.clone(),
                     cancel.child_token(),
                     history_base_dir,
+                    Some(write_back.clone()),
                 )
                 .await
                 .with_context(|| format!("启动 Server 实例 {} 失败", connection.id))?;
@@ -1683,8 +1721,24 @@ pub fn run_server_with_source(
                                 }
                                 last_seen_points = Some(candidate.clone());
                                 if !history_only_change(&applied_points, &candidate) {
+                                    if dtsp_mapping_only_change(&applied_points, &candidate) {
+                                        {
+                                            let mut guard = points_config
+                                                .write()
+                                                .unwrap_or_else(|error| error.into_inner());
+                                            *guard = candidate.clone();
+                                        }
+                                        let next_generation =
+                                            generation.fetch_add(1, Ordering::Relaxed) + 1;
+                                        applied_points = candidate;
+                                        comm_core::log_out!(
+                                            "[DTSP] 已从 {} 自动热更新 DTSP 映射配置（generation={next_generation}）",
+                                            points_path.display()
+                                        );
+                                        continue;
+                                    }
                                     comm_core::log_err!(
-                                        "[History] 检测到 {} 包含非历史配置变更，当前仅自动热更新 [history] 与点位历史开关；请重启服务端应用完整配置",
+                                        "[History] 检测到 {} 包含非历史配置变更，当前仅自动热更新 [history] 与 DTSP 映射；请重启服务端应用完整配置",
                                         points_path.display()
                                     );
                                     continue;
@@ -1817,5 +1871,68 @@ mod history_reload_watch_tests {
         extra.id = "extra".to_owned();
         extra_point.points.push(extra);
         assert!(!history_only_change(&base, &extra_point));
+    }
+
+    fn dtsp_points(dtsp_id: &str, access: &str, stale: &str) -> PointsConfig {
+        toml::from_str(&format!(
+            r#"[[objects]]
+id = "Plant"
+browse_name = "Plant"
+display_name = "Plant"
+
+[[points]]
+id = "valve"
+parent = "Plant"
+browse_name = "Valve"
+display_name = "Valve"
+point_kind = "setpoint"
+data_type = "double"
+initial_value = 0.0
+access = "{access}"
+
+[points.dtsp]
+id = "{dtsp_id}"
+{stale}
+"#
+        ))
+        .expect("dtsp points config")
+    }
+
+    #[test]
+    fn dtsp_mapping_only_change_accepts_mapping_id_and_presence_changes() {
+        let base = dtsp_points("line.old", "read_write", "");
+        let remapped = dtsp_points("line.new", "read_write", "");
+        assert!(dtsp_mapping_only_change(&base, &remapped));
+        assert!(!history_only_change(&base, &remapped));
+
+        let without_dtsp = points_with("", "");
+        let mut with_dtsp = without_dtsp.clone();
+        with_dtsp.points[0].dtsp = Some(comm_points::DtspPointConfig {
+            id: "line.new".to_owned(),
+            stale_after_ms: None,
+        });
+        assert!(dtsp_mapping_only_change(&without_dtsp, &with_dtsp));
+        assert!(dtsp_mapping_only_change(&with_dtsp, &without_dtsp));
+    }
+
+    #[test]
+    fn dtsp_mapping_only_change_rejects_non_mapping_or_stale_changes() {
+        let base = dtsp_points("line.old", "read_write", "");
+        let access_changed = dtsp_points("line.new", "read_only", "");
+        assert!(!dtsp_mapping_only_change(&base, &access_changed));
+
+        let stale_changed = dtsp_points("line.new", "read_write", "stale_after_ms = 3000");
+        assert!(!dtsp_mapping_only_change(&base, &stale_changed));
+
+        let mut renamed = base.clone();
+        renamed.points[0].browse_name = "Renamed".to_owned();
+        assert!(!dtsp_mapping_only_change(&base, &renamed));
+
+        let mut added = base.clone();
+        let mut extra = base.points[0].clone();
+        extra.id = "valve2".to_owned();
+        extra.dtsp = None;
+        added.points.push(extra);
+        assert!(!dtsp_mapping_only_change(&base, &added));
     }
 }

@@ -205,13 +205,17 @@ struct Args {
 /// `--config <path>`、`--points <path>`。
 /// `--server` 只决定监控目标；配置解析结果和 `--source` 原样透传给 opcua-server 子进程。
 fn parse_args() -> Result<Args> {
+    parse_args_from(std::env::args().skip(1))
+}
+
+fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Args> {
     let mut requested = None;
     let mut browse_root = None;
     let mut source_args = Vec::new();
     let mut profile = None;
     let mut config = None;
     let mut points = None;
-    let mut args = std::env::args().skip(1);
+    let mut args = args;
     while let Some(arg) = args.next() {
         if let Some(id) = arg.strip_prefix("--server=") {
             requested = Some(id.to_owned());
@@ -244,7 +248,7 @@ fn parse_args() -> Result<Args> {
             "--source" => {
                 let kind = args
                     .next()
-                    .context("--source 缺少取值（simulation|static）")?;
+                    .context("--source 缺少取值（simulation|static|modbus|dtsp）")?;
                 source_args = vec!["--source".to_owned(), kind];
             }
             "--profile" => {
@@ -262,7 +266,7 @@ fn parse_args() -> Result<Args> {
             }
             other => anyhow::bail!(
                 "未知参数: {other}（可用: --server <id> / --root <objects|views|i=<n>|s=<名称>> / \
-                 --source <simulation|static> / --profile secure_8840|secure_8841|no_security / \
+                 --source <simulation|static|modbus|dtsp> / --profile secure_8840|secure_8841|no_security / \
                  --config <server.toml> / --points <points.toml>）"
             ),
         }
@@ -827,6 +831,16 @@ mod tests {
         assert!(load_tui_config(&path, true, false).is_err());
 
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn dtsp_source_args_are_passed_through() {
+        let args = parse_args_from(["--source", "dtsp"].into_iter().map(String::from)).unwrap();
+        assert_eq!(
+            args.source_args,
+            vec!["--source".to_owned(), "dtsp".to_owned()]
+        );
+        assert_eq!(args.requested, None);
     }
 
     fn cert_info(ips: &[&str], dns: &[&str]) -> CertificateInfo {

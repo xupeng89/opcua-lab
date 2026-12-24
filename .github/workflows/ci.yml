@@ -106,7 +106,7 @@ jobs:
       # 第一阶段只跑不依赖 bash 证书脚本 / 平台进程语义的核心 crate 单测；
       # opcua-server 集成测试与 TUI 全量测试暂不纳入 Windows CI。
       - name: Core crate tests
-        run: cargo test -p comm-config -p comm-points -p comm-core -p comm-simulation -p comm-dtsp-source -p comm-mqtt -p comm-modbus
+        run: cargo test -p comm-config -p comm-points -p comm-core -p comm-simulation -p comm-mqtt -p comm-modbus
 
   release:
     name: release smoke (ubuntu-22.04, glibc 2.35)

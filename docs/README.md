@@ -21,8 +21,8 @@
 | [Point-领域模型设计.md](./Point-领域模型设计.md) | T9 点位领域模型：`PointIoType`/`PointDataType` 兼容矩阵、`AccessLevel`/`UserAccessLevel` 权限分层、`EngineeringUnit`/`EngineeringRange`/`WriteLimits` 领域类型、OPC UA `EUInformation`/`EURange` 映射、旧 `limits` 兼容规则与各模块职责 |
 | [OPC-UA-工程架构与通信流程设计.md](./OPC-UA-工程架构与通信流程设计.md) | 六层目标架构及与当前 workspace 的落点、两条数据通路、Server 七步与 Client 九步流程及时序图、生命周期、远程点位映射、协议表述校正清单 |
 | [DTSP-点位映射契约.md](./DTSP-点位映射契约.md) | DTSP 数据模型到 `PointValue` / `PointConfig` 的映射契约：映射表字段、15 个代表性点位、单位/枚举/数组/结构体规则、质量与源时间戳、写回入口；样例 `docs/dtsp_points_sample.toml` |
-| [DTSP对接收敛目标.md](./DTSP对接收敛目标.md) | DTSP 对接收敛状态：配置/映射契约在 `crates/comm-points`（T10.1 完成），值获取/写回/生命周期在 `crates/comm-simulation`（T10.2 完成），T10.3 待应用接线与退役旧 `comm-dtsp-source`，含 T10.1–T10.4 任务拆分 |
-| [DTSP数据源适配器.md](./DTSP数据源适配器.md) | 当前 DTSP 适配器实现说明：`comm-simulation` 中的 `DtspSource` / `DtspHandle` / 写回线程 / generation / 校验边界，T10.3 应用接线待办、已移除的 fake 端到端测试记录及真实 DTSP 手工验收清单 |
+| [DTSP对接收敛目标.md](./DTSP对接收敛目标.md) | DTSP 对接收敛状态：配置/映射契约在 `crates/comm-points`（T10.1），值获取/写回/生命周期在 `crates/comm-simulation`（T10.2），应用接线/端到端测试/旧 crate 退役（T10.3）已完成；T10.4 真实 DTSP 手工验收待执行，含任务拆分 |
+| [DTSP数据源适配器.md](./DTSP数据源适配器.md) | 当前 DTSP 适配器实现说明：`comm-simulation` 中的 `DtspSource` / `DtspHandle` / 写回线程 / generation / 校验边界，`apps/opcua-server` 接线、fake 端到端测试与真实 DTSP 手工验收清单 |
 | [时间语义与陈旧判定.md](./时间语义与陈旧判定.md) | T4.1/T4.2/T4.3 时间语义与陈旧判定：`source_time` / `received_at` / OPC UA SourceTimestamp / ServerTimestamp 的职责边界，异常时间策略，质量与新鲜度状态转换表，点位/数据源/全局阈值优先级与服务端接入落点，以及时间边界自动化测试映射 |
 | [OPC-UA-客户端连接路线-工程使用说明.md](./OPC-UA-客户端连接路线-工程使用说明.md) | 七步连接路线（发现 → 端点 → 证书 → 会话 → 定位 → 通讯 → 重连），每步给出协议动作、本工程对应代码、失败态与配置项 |
 

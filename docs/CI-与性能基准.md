@@ -6,7 +6,7 @@
 |---|---|---|
 | `lint` | ubuntu-latest | `cargo fmt --all --check` + `cargo clippy --workspace --all-targets -- -D warnings` |
 | `test` | ubuntu-latest、macos-latest | `cargo build --workspace --all-targets` + `cargo test --workspace` |
-| `windows` | windows-latest（MSVC） | 设置 `LIBCLANG_PATH` 后 `cargo build --workspace --all-targets`；运行 `comm-config` / `comm-points` / `comm-core` / `comm-simulation` / `comm-dtsp-source` / `comm-mqtt` / `comm-modbus` 核心单测 |
+| `windows` | windows-latest（MSVC） | 设置 `LIBCLANG_PATH` 后 `cargo build --workspace --all-targets`；运行 `comm-config` / `comm-points` / `comm-core` / `comm-simulation` / `comm-mqtt` / `comm-modbus` 核心单测 |
 | `release` | ubuntu-22.04（glibc 2.35） | `cargo build --release -p opcua-server -p opcua-server-tui -p opcua-client-tui`，再跑 `./scripts/release_smoke.sh target/release` |
 
 要点：

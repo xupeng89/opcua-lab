@@ -19,6 +19,8 @@ use comm_points::{load_points, validate_points};
 use comm_simulation::{SimulationSource, StaticSource};
 use std::path::{Path, PathBuf};
 
+mod dtsp;
+
 /// `--approve-csrs --watch` 的默认轮询间隔（秒）。
 const DEFAULT_APPROVAL_INTERVAL_SECS: u64 = 2;
 
@@ -28,6 +30,7 @@ enum SourceKind {
     Simulation,
     Static,
     Modbus,
+    Dtsp,
 }
 
 /// `--trust` 的信任方式。
@@ -87,7 +90,7 @@ fn parse_interval(value: &str) -> Result<u64> {
     Ok(seconds)
 }
 
-/// 解析 `--source <simulation|static|modbus>`、`--profile <name>`、
+/// 解析 `--source <simulation|static|modbus|dtsp>`、`--profile <name>`、
 /// `--config <path>`、`--points <path>`。
 fn parse_args(args: impl Iterator<Item = String>) -> Result<Args> {
     let mut kind = SourceKind::Simulation;
@@ -227,13 +230,14 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args> {
             }
             "--source" => {
                 let Some(value) = args.next() else {
-                    bail!("--source 需要一个取值：simulation / static / modbus");
+                    bail!("--source 需要一个取值：simulation / static / modbus / dtsp");
                 };
                 kind = match value.as_str() {
                     "simulation" => SourceKind::Simulation,
                     "static" => SourceKind::Static,
                     "modbus" => SourceKind::Modbus,
-                    other => bail!("未知数据源 {other}；可选 simulation / static / modbus"),
+                    "dtsp" => SourceKind::Dtsp,
+                    other => bail!("未知数据源 {other}；可选 simulation / static / modbus / dtsp"),
                 };
             }
             "--profile" => {
@@ -256,7 +260,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args> {
             }
             other => {
                 bail!(
-                    "未知参数 {other}；用法：opcua-server [--source simulation|static|modbus] \
+                    "未知参数 {other}；用法：opcua-server [--source simulation|static|modbus|dtsp] \
                      [--profile secure_8840|secure_8841|no_security] [--config <server.toml>] \
                      [--points <points.toml>] [--init-ca] [--init-security] \
                      [--csr <name>] [--sign-csr <csr>] [--sign-out <cert>] \
@@ -474,6 +478,7 @@ fn backfill_local_certificate(
 fn build_source(
     kind: SourceKind,
     app: &comm_config::AppConfig,
+    points: &comm_points::PointsConfig,
 ) -> Result<Box<dyn PointValueSource + Send>> {
     Ok(match kind {
         SourceKind::Simulation => Box::new(SimulationSource::default()),
@@ -495,6 +500,7 @@ fn build_source(
             );
             Box::new(ModbusSource::from_connection(connection))
         }
+        SourceKind::Dtsp => dtsp::build_source(points)?,
     })
 }
 
@@ -1100,7 +1106,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let source = build_source(args.source, &app)?;
+    let source = build_source(args.source, &app, &points)?;
     comm_core::log_out!("[Source] 数据源: {}", source.name());
 
     // 旧版内置 LDS 入口：async-opcua 0.20.1 不支持内嵌 DiscoveryServer，开启会由
@@ -1171,11 +1177,40 @@ mod tests {
         }
     }
 
+    fn empty_points() -> comm_points::PointsConfig {
+        toml::from_str("").unwrap()
+    }
+
+    fn points_with_dtsp() -> comm_points::PointsConfig {
+        toml::from_str(
+            r#"
+[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+[[points]]
+id = "Temperature"
+parent = "Process"
+browse_name = "Temperature"
+display_name = "Temperature"
+point_kind = "telemetry"
+data_type = "double"
+initial_value = 25.0
+access = "read_only"
+
+[points.dtsp]
+id = "line.temperature"
+"#,
+        )
+        .unwrap()
+    }
+
     #[test]
     fn default_source_is_simulation() {
         let kind = source_kind(&[]).unwrap();
         assert_eq!(kind, SourceKind::Simulation);
-        let source = build_source(kind, &empty_app()).unwrap();
+        let source = build_source(kind, &empty_app(), &empty_points()).unwrap();
         assert_eq!(source.name(), "Simulation");
     }
 
@@ -1183,19 +1218,39 @@ mod tests {
     fn static_source_is_selectable() {
         let kind = source_kind(&["--source", "static"]).unwrap();
         assert_eq!(kind, SourceKind::Static);
-        assert_eq!(build_source(kind, &empty_app()).unwrap().name(), "Static");
+        assert_eq!(
+            build_source(kind, &empty_app(), &empty_points())
+                .unwrap()
+                .name(),
+            "Static"
+        );
     }
 
     #[test]
     fn modbus_without_connection_fails_with_actionable_message() {
         let kind = source_kind(&["--source", "modbus"]).unwrap();
         assert_eq!(kind, SourceKind::Modbus);
-        let result = build_source(kind, &empty_app());
+        let result = build_source(kind, &empty_app(), &empty_points());
         let Err(error) = result else {
             panic!("没有 Modbus 连接时应当报错");
         };
         let message = format!("{error:#}");
         assert!(message.contains("modbus_tcp"), "{message}");
+    }
+
+    #[test]
+    fn dtsp_source_is_selectable_and_requires_mapping() {
+        let kind = source_kind(&["--source", "dtsp"]).unwrap();
+        assert_eq!(kind, SourceKind::Dtsp);
+        let result = build_source(kind, &empty_app(), &empty_points());
+        let Err(error) = result else {
+            panic!("没有 DTSP 映射时应当报错");
+        };
+        let message = format!("{error:#}");
+        assert!(message.contains("points.dtsp"), "{message}");
+
+        let source = build_source(kind, &empty_app(), &points_with_dtsp()).unwrap();
+        assert_eq!(source.name(), "DTSP");
     }
 
     #[test]

@@ -77,8 +77,8 @@
 - **类型与历史**：补齐配置内结构字段嵌套结构、结构数组、可选字段（`StructureWithOptionalFields` + `Variant::Empty` 掩码）、整值/嵌套字段 JSON 读写、字段级读-改-写、MQTT 桥接、写队列与 TUI 链路；结构点支持 Raw/Modified/AtTime 历史、`HistoryUpdate` 与 SQLite 持久化；仍缺 `Union`、结构点 processed 聚合（返回 `BadHistoryOperationUnsupported`）、类型成员嵌套对象/方法成员与可选成员。
 - **其他已落地能力**：客户端绝对死区与基于 `EURange` 的百分比死区、`SubscriptionSession::modify_intervals`、`AnnotationCount` 等全部 37 个标准聚合、`EUInformation`/`EURange` 分离与 `WriteLimits`、`IoType` 模型、独立标准 LDS 进程 `opcua-lds`、事件历史、SQLite 历史持久化、Client TUI 订阅管理视图、Server TUI F1/F2/F3 布局。
 - **仍未迁回/受限**：服务端 Browse/BrowseNext 按角色裁剪引用（当前受限节点身份可能通过 Browse 泄漏，需 T11 恢复）；`points.toml` 非历史配置（对象/点位/类型/Methods/Events/Views）的运行期增量热更新、入口配置/证书自动热重载（需 T12/T13）；服务端证书运行时热轮换、CRL/OCSP 与服务端 CA 链完整校验（async-opcua 0.20.1 限制）；事件历史 `InView`/`RelatedTo` 与 `HistoryServerCapabilities` 标志；Methods 结构体/多维数组/长任务参数；订阅运行期动态修改 deadband/filter 与 TransferSubscriptions 项目级入口。
-- **DTSP 对接收敛**：T10.1 已在 `comm-points` 落地映射契约、T10.2 已在 `comm-simulation` 落地值源/写回/生命周期运行时；`apps/opcua-server` 尚未接线，旧 `comm-dtsp-source` 仍待 T10.3 删除，详见 `docs/DTSP对接收敛目标.md`。
-- **验证基线**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --offline -- -D warnings` 通过；`PATH=/opt/homebrew/bin:$PATH cargo test --workspace --offline` 为 **639 passed / 0 failed / 2 ignored**（2026-12-24 本机）。迁移前 852/501 等测试数与 1k/10k 性能、Soak、故障组合证据属于旧协议栈基线，不能替代迁移后正式验证。
+- **DTSP 对接收敛**：T10.1 已在 `comm-points` 落地映射契约、T10.2 在 `comm-simulation` 落地值源/写回/生命周期运行时、T10.3 完成 `apps/opcua-server --source dtsp` 与 Server TUI 透传、`WriteBackQueue` 写回链路、纯 DTSP 映射热更新与 fake 端到端测试，旧 `comm-dtsp-source` 已删除；仅 T10.4 真实 DTSP 环境手工验收待外部环境，详见 `docs/DTSP对接收敛目标.md`。
+- **验证基线**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --offline -- -D warnings` 通过；`PATH=/opt/homebrew/bin:$PATH cargo test --workspace --offline` 为 **661 passed / 0 failed / 3 ignored**（2026-12-24 本机，T10.3 后）。迁移前 852/501 等测试数与 1k/10k 性能、Soak、故障组合证据属于旧协议栈基线，不能替代迁移后正式验证。
 
 ---
 

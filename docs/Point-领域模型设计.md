@@ -142,7 +142,7 @@ PointMetadata（comm-core，运行时元数据）
 
 - 两者可以不同（例如 `engineering_range = 0..200`、`write_limits = 0..150`）；只有 `write_limits` 时点位仍为 `BaseDataVariableType`，无 `EURange`；只有 `engineering_range` 时写入不受限。
 - 数值校验规则：`WriteLimits::is_valid()` 要求有限数值且 `min <= max`；整数类型点位的 `min/max` 必须是整数值，Int32 必须在 Int32 范围，Int64 限 ±2^53（与配置校验一致）；`allows(value)` 要求有限且在 `[min, max]` 内；`NaN`/`Infinity` 一律拒绝。
-- 校验位置：`validator.rs::validate_engineering_range` / `validate_write_limits` 在启动与热重载时校验参数与适用类型；`PointStore::write_external` 在运行时对数值标量执行写入限制；`comm-simulation` 的 DTSP 写回路径（`src/dtsp.rs`）在写回前复用同一领域规则（旧 `comm-dtsp-source` 待 T10.3 删除）。
+- 校验位置：`validator.rs::validate_engineering_range` / `validate_write_limits` 在启动与热重载时校验参数与适用类型；`PointStore::write_external` 在运行时对数值标量执行写入限制；`comm-simulation` 的 DTSP 写回路径（`src/dtsp.rs`）在写回前复用同一领域规则；旧 `comm-dtsp-source` 已在 T10.3 删除。
 - 旧 `limits` 兼容迁移：
   - 旧 `[points.limits]`（`min/max`）仍可加载，**等值映射**为 `engineering_range(low=min, high=max)` 与 `write_limits(min, max)`，语义不静默改变（旧配置原本既作为 `EURange` 又作为写入范围）；
   - `limits` 不能与 `engineering_range` 或 `write_limits` 同一层级同时配置，校验直接报错；
@@ -189,7 +189,7 @@ max = 150.0
 | `comm-points` | 新增 `domain.rs` 领域原语；`points.rs` 兼容矩阵与配置访问方法；`validator.rs` IoType/范围/写入限制校验；`loader.rs` 旧 limits 警告；`edit.rs` TUI 字段与新字段迁移；测试 90 个 |
 | `comm-core` | `PointMetadata` 改为 `AccessLevel` + `EngineeringUnit` + `EngineeringRange` + `WriteLimits`；重导出领域类型；`PointStore::write_external` 统一 access / write_limits |
 | `comm-opcua` | `AccessLevel`/`UserAccessLevel` 属性与授权回调；`EUInformation`、`EURange` 映射；元数据热更新；新增工程属性与角色权限集成测试 |
-| `comm-simulation`（DTSP） | `DtspPointSpec.write_limits`、`validate_write`、写回路径复用领域规则；`writable` 来自 `access_level()`；旧 `comm-dtsp-source` 待 T10.3 删除 |
+| `comm-simulation`（DTSP） | `DtspPointSpec.write_limits`、`validate_write`、写回路径复用领域规则；`writable` 来自 `access_level()`；旧 `comm-dtsp-source` 已删除 |
 | `comm-mqtt` | 下行写回本就走 `PointStore::write_external`，无旁路；测试夹具适配 `PointMetadata` 新字段并补权限/写入限制测试 |
 | `comm-modbus` | 无独立外部写入入口，仅做类型映射；仅机械适配 `tests/e2e.rs` 的 `PointMetadata` 字面量 |
 | `comm-simulation` | 仅生成 Double 仿真值并通过内部 `update()` 写入，无外部写入入口，无需修改 |

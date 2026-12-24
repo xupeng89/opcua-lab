@@ -13,7 +13,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use comm_core::{PointError, PointStore};
+use comm_core::{PointError, PointStore, PointWriteRequest, WriteBackQueue};
 use comm_points::{PointAccess, PointDataType};
 use opcua::{
     core::sync::RwLock as UaRwLock,
@@ -103,6 +103,8 @@ pub struct ServerShared {
     /// 事件历史存储；与 `history` 同步启停，支持运行时热更新交换。
     pub(crate) event_history:
         Arc<RwLock<Option<Arc<crate::server::event_history::EventHistoryStore>>>>,
+    /// 上层 OPC UA 写入落库后需要下发给设备侧的回写队列；未绑定数据源时为 `None`。
+    pub(crate) write_back: Option<WriteBackQueue>,
     pub counters: Arc<ServerCounters>,
     pub started_at: Instant,
 }
@@ -120,9 +122,15 @@ impl ServerShared {
             methods: Arc::new(RwLock::new(HashMap::new())),
             history: Arc::new(RwLock::new(None)),
             event_history: Arc::new(RwLock::new(None)),
+            write_back: None,
             counters: Arc::new(ServerCounters::default()),
             started_at: Instant::now(),
         }
+    }
+
+    /// 绑定设备侧回写队列；仅在 Server 启动装配阶段调用。
+    pub(crate) fn set_write_back(&mut self, queue: WriteBackQueue) {
+        self.write_back = Some(queue);
     }
 
     /// 读取当前历史存储快照；后台记录与请求处理都通过该入口，热更新交换后可立即生效。
@@ -480,6 +488,12 @@ impl InMemoryNodeManagerImpl for LabNodeManagerImpl {
                 {
                     Ok(state) => {
                         write.set_status(StatusCode::Good);
+                        if let Some(queue) = &self.shared.write_back {
+                            queue.push(PointWriteRequest {
+                                point_id: binding.point_id.clone(),
+                                value: state.value.clone(),
+                            });
+                        }
                         let data_value = point_data_value_with_codec(
                             Some(&state.value),
                             state.quality,
