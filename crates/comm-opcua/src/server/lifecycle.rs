@@ -345,6 +345,28 @@ fn populate_event_types(
     Ok(())
 }
 
+/// 构建事件类型子类 → 父类映射，供事件历史 `OfType` 过滤沿继承链判断。
+fn event_type_parent_map(points: &PointsConfig, shared: &ServerShared) -> HashMap<NodeId, NodeId> {
+    let resolved = shared.event_types.read().unwrap_or_else(|e| e.into_inner());
+    let mut parents = HashMap::new();
+    for event_type in &points.event_types {
+        let Some(child) = resolved.get(&event_type.id) else {
+            continue;
+        };
+        let parent = match event_type.super_type.as_deref() {
+            None => Some(NodeId::from(ObjectTypeId::BaseEventType)),
+            Some(text) => points
+                .event_type_by_reference(text)
+                .and_then(|parent| resolved.get(&parent.id).cloned())
+                .or_else(|| text.parse::<NodeId>().ok()),
+        };
+        if let Some(parent) = parent {
+            parents.insert(child.clone(), parent);
+        }
+    }
+    parents
+}
+
 fn populate_address_space(
     node_manager: &LabNodeManager,
     shared: &ServerShared,
@@ -736,6 +758,9 @@ pub async fn start_server_instance_in(
         .get_of_type::<LabNodeManager>()
         .ok_or_else(|| OpcuaError::Internal("未找到 opcua-lab NodeManager".to_owned()))?;
     populate_address_space(&node_manager, &shared, &auth, opcua, points)?;
+    if let Some(event_history) = shared.event_history.as_ref() {
+        event_history.set_event_type_parents(event_type_parent_map(points, &shared));
+    }
 
     let listener = TcpListener::bind((host.as_str(), port))
         .await

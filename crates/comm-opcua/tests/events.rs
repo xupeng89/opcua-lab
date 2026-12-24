@@ -491,3 +491,116 @@ async fn event_history_read_filter_paginate_and_delete() {
     client.disconnect().await.expect("disconnect");
     server.shutdown().await.expect("server shutdown");
 }
+
+#[tokio::test]
+async fn event_history_of_type_filter_matches_subtype_chain() {
+    let port = free_port();
+    let config = test_config(port);
+    let points_text = format!(
+        r#"{BASE_POINTS}
+
+[history]
+enabled = true
+capacity = 8
+
+[[event_types]]
+id = "ProcessEvent"
+display_name = "Process Event"
+fields = []
+
+[[event_types]]
+id = "ProcessAlarm"
+display_name = "Process Alarm"
+super_type = "ProcessEvent"
+fields = []
+
+[[events]]
+id = "SubtypeHigh"
+display_name = "Subtype High"
+source = "plant"
+point = "temp"
+condition = "above"
+threshold = 30.0
+severity = 700
+event_type = "ProcessAlarm"
+"#
+    );
+    let points: PointsConfig = toml::from_str(&points_text).unwrap();
+    let store = PointStore::new(256);
+    sync_points_to_store(&store, &points).unwrap();
+    let cancel = CancellationToken::new();
+    let server = start_server_instance(&config, &points, store.clone(), cancel.child_token())
+        .await
+        .expect("start server");
+    let security = SecuritySettings::from_config(&config).unwrap();
+    let client = ClientHandle::connect(&config, &security)
+        .await
+        .expect("connect client");
+    let ns = *server
+        .shared()
+        .namespaces
+        .read()
+        .unwrap()
+        .get("urn:opcua-lab:events")
+        .expect("primary namespace registered");
+    let plant = NodeRef::string(ns, "plant");
+
+    let start = SystemTime::now() - Duration::from_secs(60);
+    set_temp(&store, 35.0).await;
+    let end = SystemTime::now() + Duration::from_secs(60);
+    let mut all = Vec::new();
+    for _ in 0..40 {
+        all = read_event_history(&client, &plant, &HistoryEventOptions::new(start, end))
+            .await
+            .expect("read event history");
+        if !all.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(all.len(), 1, "应记录一条自定义子类型事件: {all:?}");
+
+    let read_matching = |target: opcua::types::NodeId| {
+        let mut filter = event_filter_with_min_severity(0);
+        filter.where_clause = opcua::types::ContentFilter {
+            elements: Some(vec![opcua::types::ContentFilterElement {
+                filter_operator: opcua::types::FilterOperator::OfType,
+                filter_operands: Some(vec![opcua::types::ExtensionObject::from_message(
+                    opcua::types::LiteralOperand {
+                        value: opcua::types::Variant::NodeId(Box::new(target)),
+                    },
+                )]),
+            }]),
+        };
+        filter
+    };
+
+    let exact_filter = read_matching(opcua::types::NodeId::new(ns, "ProcessAlarm"));
+    let exact = read_event_history_with_filter(&client, &plant, start, end, 10, &exact_filter, &[])
+        .await
+        .expect("read exact of-type filtered event history");
+    assert_eq!(exact.len(), 1, "OfType 应匹配精确事件类型");
+
+    let parent_filter = read_matching(opcua::types::NodeId::new(ns, "ProcessEvent"));
+    let parent =
+        read_event_history_with_filter(&client, &plant, start, end, 10, &parent_filter, &[])
+            .await
+            .expect("read parent of-type filtered event history");
+    assert_eq!(parent.len(), 1, "OfType 应匹配配置的父事件类型");
+
+    let base_filter = read_matching(opcua::types::ObjectTypeId::BaseEventType.into());
+    let base = read_event_history_with_filter(&client, &plant, start, end, 10, &base_filter, &[])
+        .await
+        .expect("read base of-type filtered event history");
+    assert_eq!(base.len(), 1, "OfType 应沿配置继承链匹配 BaseEventType");
+
+    let unrelated_filter = read_matching(opcua::types::NodeId::new(ns, "OtherEvent"));
+    let unrelated =
+        read_event_history_with_filter(&client, &plant, start, end, 10, &unrelated_filter, &[])
+            .await
+            .expect("read unrelated of-type filtered event history");
+    assert!(unrelated.is_empty(), "无关事件类型不应匹配");
+
+    client.disconnect().await.expect("disconnect");
+    server.shutdown().await.expect("server shutdown");
+}

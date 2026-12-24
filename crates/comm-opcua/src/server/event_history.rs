@@ -8,7 +8,7 @@ use std::{
     cmp::Ordering,
     collections::{BTreeMap, HashMap, VecDeque},
     path::Path,
-    sync::Mutex,
+    sync::{Mutex, RwLock},
     time::{Duration, SystemTime},
 };
 
@@ -86,6 +86,7 @@ pub struct EventHistoryStore {
     capacity: usize,
     retention: Option<Duration>,
     events: Mutex<HashMap<String, VecDeque<HistoryEventRecord>>>,
+    event_type_parents: RwLock<HashMap<NodeId, NodeId>>,
     sqlite: Option<HistorySqlite>,
 }
 
@@ -112,8 +113,17 @@ impl EventHistoryStore {
             capacity,
             retention,
             events: Mutex::new(loaded),
+            event_type_parents: RwLock::new(HashMap::new()),
             sqlite,
         }))
+    }
+
+    /// 设置事件类型继承关系（子类型 NodeId → 父类型 NodeId），供 `OfType` 过滤使用。
+    pub fn set_event_type_parents(&self, parents: HashMap<NodeId, NodeId>) {
+        *self
+            .event_type_parents
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = parents;
     }
 
     /// 等待后台 SQLite 写线程提交排队中的事件变更；纯内存模式为空操作。
@@ -208,11 +218,15 @@ impl EventHistoryStore {
         if let Some(cutoff) = cutoff {
             queue.retain(|event| event.time >= cutoff);
         }
+        let type_parents = self
+            .event_type_parents
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let events: Vec<HistoryEventRecord> = queue
             .iter()
             .filter(|event| start.is_none_or(|start| event.time >= start))
             .filter(|event| end.is_none_or(|end| event.time <= end))
-            .filter(|event| filter.matches(event))
+            .filter(|event| filter.matches_with_parents(event, &type_parents))
             .skip(offset)
             .take(limit)
             .cloned()
@@ -222,7 +236,7 @@ impl EventHistoryStore {
             .iter()
             .filter(|event| start.is_none_or(|start| event.time >= start))
             .filter(|event| end.is_none_or(|end| event.time <= end))
-            .filter(|event| filter.matches(event))
+            .filter(|event| filter.matches_with_parents(event, &type_parents))
             .nth(consumed)
             .is_some();
         EventHistoryPage {
@@ -255,10 +269,19 @@ pub struct CompiledEventFilter {
 }
 
 impl CompiledEventFilter {
+    #[cfg(test)]
     fn matches(&self, record: &HistoryEventRecord) -> bool {
+        self.matches_with_parents(record, &HashMap::new())
+    }
+
+    fn matches_with_parents(
+        &self,
+        record: &HistoryEventRecord,
+        event_type_parents: &HashMap<NodeId, NodeId>,
+    ) -> bool {
         self.where_clause
             .as_ref()
-            .is_none_or(|filter| filter.matches(record))
+            .is_none_or(|filter| filter.matches_with_parents(record, event_type_parents))
     }
 }
 
@@ -315,6 +338,9 @@ enum FilterExpr {
         source: OperandSource,
         target: NodeId,
     },
+    OfType {
+        target: NodeId,
+    },
     Not(usize),
     And(usize, usize),
     Or(usize, usize),
@@ -345,7 +371,10 @@ fn compile_where_clause(
     let legacy_and = exprs.iter().all(|expr| {
         matches!(
             expr,
-            FilterExpr::Compare { .. } | FilterExpr::Like { .. } | FilterExpr::IsNull { .. }
+            FilterExpr::Compare { .. }
+                | FilterExpr::Like { .. }
+                | FilterExpr::IsNull { .. }
+                | FilterExpr::OfType { .. }
         )
     });
     if let Some(first) = exprs.first() {
@@ -457,6 +486,15 @@ fn compile_filter_expr(
             let target = compile_cast_target(&operands[1])?;
             Ok(FilterExpr::Cast { source, target })
         }
+        FilterOperator::OfType => {
+            if operands.len() != 1 {
+                return Err(StatusCode::BadHistoryOperationUnsupported);
+            }
+            let Variant::NodeId(target) = literal_operand(&operands[0])? else {
+                return Err(StatusCode::BadHistoryOperationUnsupported);
+            };
+            Ok(FilterExpr::OfType { target: *target })
+        }
         op @ (FilterOperator::Equals
         | FilterOperator::GreaterThan
         | FilterOperator::LessThan
@@ -514,21 +552,41 @@ fn compile_filter_expr(
 }
 
 impl WhereFilter {
-    fn matches(&self, record: &HistoryEventRecord) -> bool {
+    fn matches_with_parents(
+        &self,
+        record: &HistoryEventRecord,
+        event_type_parents: &HashMap<NodeId, NodeId>,
+    ) -> bool {
         let mut bool_memo = vec![None; self.exprs.len()];
         let mut value_memo = vec![None; self.exprs.len()];
         if self.legacy_and {
             return self.exprs.iter().enumerate().all(|(index, _)| {
-                self.eval_index(index, record, &mut bool_memo, &mut value_memo, 0)
+                self.eval_index(
+                    index,
+                    record,
+                    event_type_parents,
+                    &mut bool_memo,
+                    &mut value_memo,
+                    0,
+                )
             });
         }
-        self.eval_index(0, record, &mut bool_memo, &mut value_memo, 0)
+        self.eval_index(
+            0,
+            record,
+            event_type_parents,
+            &mut bool_memo,
+            &mut value_memo,
+            0,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn eval_index(
         &self,
         index: usize,
         record: &HistoryEventRecord,
+        event_type_parents: &HashMap<NodeId, NodeId>,
         bool_memo: &mut [Option<bool>],
         value_memo: &mut [Option<Option<Variant>>],
         depth: usize,
@@ -539,15 +597,24 @@ impl WhereFilter {
         if let Some(value) = bool_memo[index] {
             return value;
         }
-        let value = self.eval_expr(&self.exprs[index], record, bool_memo, value_memo, depth + 1);
+        let value = self.eval_expr(
+            &self.exprs[index],
+            record,
+            event_type_parents,
+            bool_memo,
+            value_memo,
+            depth + 1,
+        );
         bool_memo[index] = Some(value);
         value
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn eval_expr(
         &self,
         expr: &FilterExpr,
         record: &HistoryEventRecord,
+        event_type_parents: &HashMap<NodeId, NodeId>,
         bool_memo: &mut [Option<bool>],
         value_memo: &mut [Option<Option<Variant>>],
         depth: usize,
@@ -568,16 +635,50 @@ impl WhereFilter {
                 .resolve_source(actual, record, value_memo, depth)
                 .is_none_or(|value| matches!(value, Variant::Empty)),
             FilterExpr::Cast { .. } => false,
-            FilterExpr::Not(target) => {
-                !self.eval_index(*target, record, bool_memo, value_memo, depth)
+            FilterExpr::OfType { target } => {
+                event_type_is_subtype(&record.event_type, target, event_type_parents)
             }
+            FilterExpr::Not(target) => !self.eval_index(
+                *target,
+                record,
+                event_type_parents,
+                bool_memo,
+                value_memo,
+                depth,
+            ),
             FilterExpr::And(left, right) => {
-                self.eval_index(*left, record, bool_memo, value_memo, depth)
-                    && self.eval_index(*right, record, bool_memo, value_memo, depth)
+                self.eval_index(
+                    *left,
+                    record,
+                    event_type_parents,
+                    bool_memo,
+                    value_memo,
+                    depth,
+                ) && self.eval_index(
+                    *right,
+                    record,
+                    event_type_parents,
+                    bool_memo,
+                    value_memo,
+                    depth,
+                )
             }
             FilterExpr::Or(left, right) => {
-                self.eval_index(*left, record, bool_memo, value_memo, depth)
-                    || self.eval_index(*right, record, bool_memo, value_memo, depth)
+                self.eval_index(
+                    *left,
+                    record,
+                    event_type_parents,
+                    bool_memo,
+                    value_memo,
+                    depth,
+                ) || self.eval_index(
+                    *right,
+                    record,
+                    event_type_parents,
+                    bool_memo,
+                    value_memo,
+                    depth,
+                )
             }
         }
     }
@@ -802,6 +903,28 @@ fn variant_text(value: &Variant) -> Option<String> {
         Variant::LocalizedText(text) => Some(text.text.to_string()),
         _ => None,
     }
+}
+
+fn event_type_is_subtype(
+    actual: &NodeId,
+    target: &NodeId,
+    parents: &HashMap<NodeId, NodeId>,
+) -> bool {
+    if actual == target {
+        return true;
+    }
+    let mut current = actual.clone();
+    let mut visited = std::collections::HashSet::new();
+    while visited.insert(current.clone()) {
+        let Some(parent) = parents.get(&current) else {
+            return false;
+        };
+        if parent == target {
+            return true;
+        }
+        current = parent.clone();
+    }
+    false
 }
 
 fn variant_equals(actual: &Variant, expected: &Variant) -> bool {
@@ -1275,6 +1398,61 @@ mod tests {
             ))
             .unwrap_err(),
             StatusCode::BadFilterNotAllowed
+        );
+    }
+
+    #[test]
+    fn of_type_filter_matches_exact_and_configured_subtypes() {
+        let of_type = |operands: Vec<ExtensionObject>| EventFilter {
+            select_clauses: filter("Severity", Variant::UInt16(0)).select_clauses,
+            where_clause: ContentFilter {
+                elements: Some(vec![ContentFilterElement {
+                    filter_operator: FilterOperator::OfType,
+                    filter_operands: Some(operands),
+                }]),
+            },
+        };
+        let literal = |value: Variant| ExtensionObject::from_message(LiteralOperand { value });
+        let target = |node: NodeId| literal(Variant::NodeId(Box::new(node)));
+        let child = NodeId::new(2, "ProcessAlarm");
+        let parent = NodeId::new(2, "ProcessEvent");
+        let base = NodeId::from(ObjectTypeId::BaseEventType);
+        let unrelated = NodeId::new(2, "OtherEvent");
+        let mut event = record(1, SystemTime::now(), 600, "Temperature high");
+        event.event_type = child.clone();
+
+        assert!(
+            compile_event_filter(&of_type(vec![target(child.clone())]))
+                .unwrap()
+                .matches(&event)
+        );
+        let mut parents = HashMap::new();
+        parents.insert(child.clone(), parent.clone());
+        parents.insert(parent.clone(), base.clone());
+
+        let matches_parent = compile_event_filter(&of_type(vec![target(parent.clone())])).unwrap();
+        assert!(!matches_parent.matches(&event));
+        assert!(matches_parent.matches_with_parents(&event, &parents));
+        let matches_base = compile_event_filter(&of_type(vec![target(base)])).unwrap();
+        assert!(matches_base.matches_with_parents(&event, &parents));
+        let matches_unrelated = compile_event_filter(&of_type(vec![target(unrelated)])).unwrap();
+        assert!(!matches_unrelated.matches_with_parents(&event, &parents));
+
+        // OfType 仅接受单个 NodeId 字面量操作数。
+        assert_eq!(
+            compile_event_filter(&of_type(vec![])).unwrap_err(),
+            StatusCode::BadHistoryOperationUnsupported
+        );
+        assert_eq!(
+            compile_event_filter(&of_type(vec![target(child.clone()), target(child)])).unwrap_err(),
+            StatusCode::BadHistoryOperationUnsupported
+        );
+        assert_eq!(
+            compile_event_filter(&of_type(vec![literal(Variant::String(
+                "ProcessAlarm".into()
+            ))]))
+            .unwrap_err(),
+            StatusCode::BadHistoryOperationUnsupported
         );
     }
 
