@@ -10,9 +10,9 @@ use comm_core::{PointQuality, PointStore, PointValue};
 use comm_opcua::{
     client::{
         ClientHandle, HistoryReadError, HistoryReadOptions, HistoryReadPage, HistoryUpdateError,
-        NodeRef, continue_history_raw, delete_raw_modified_history, history_source_time,
-        read_access_level, read_history_at_time, read_history_raw, read_user_access_level,
-        update_history_data,
+        NodeRef, clear_modified_history, continue_history_modified, continue_history_raw,
+        delete_raw_modified_history, history_source_time, read_access_level, read_history_at_time,
+        read_history_modified, read_history_raw, read_user_access_level, update_history_data,
     },
     mapping::system_time_to_datetime,
     security::SecuritySettings,
@@ -20,7 +20,8 @@ use comm_opcua::{
 };
 use comm_points::PointsConfig;
 use opcua::types::{
-    ByteString, DataValue, PerformUpdateType, StatusCode, TimestampsToReturn, Variant,
+    ByteString, DataValue, HistoryUpdateType, PerformUpdateType, StatusCode, TimestampsToReturn,
+    Variant,
 };
 use std::time::SystemTime;
 use tokio_util::sync::CancellationToken;
@@ -731,6 +732,120 @@ async fn server_history_read_at_time() {
         other => panic!("预期保持值 10.0，实际 {other:?}"),
     }
     assert_eq!(simple.values[0].status, StatusCode::BadNoData);
+
+    client.disconnect().await.expect("disconnect");
+    server.shutdown().await.expect("server shutdown");
+}
+
+#[tokio::test]
+async fn server_history_read_modified_and_clear_modified() {
+    let port = free_port();
+    let config = test_config(port);
+    let points = points_with_history("[history]\nenabled = true\ncapacity = 8\n", POINTS);
+    let store = PointStore::new(64);
+    sync_points_to_store(&store, &points).unwrap();
+    let cancel = CancellationToken::new();
+    let server = start_server_instance(&config, &points, store, cancel.child_token())
+        .await
+        .expect("start server");
+    let security = SecuritySettings::from_config(&config).unwrap();
+    let client = ClientHandle::connect(&config, &security)
+        .await
+        .expect("connect client");
+    let ns = *server
+        .shared()
+        .namespaces
+        .read()
+        .unwrap()
+        .get("urn:opcua-lab:history")
+        .expect("namespace registered");
+    let temp = NodeRef::string(ns, "temp");
+    let base = UNIX_EPOCH + Duration::from_secs(1_700_400_000);
+    let at = |secs: u64| base + Duration::from_secs(secs);
+
+    update_history_data(
+        &client,
+        temp.clone(),
+        PerformUpdateType::Insert,
+        vec![
+            history_dv(at(0), Variant::Double(10.0)),
+            history_dv(at(1), Variant::Double(20.0)),
+        ],
+    )
+    .await
+    .expect("insert history");
+    update_history_data(
+        &client,
+        temp.clone(),
+        PerformUpdateType::Replace,
+        vec![history_dv(at(1), Variant::Double(25.0))],
+    )
+    .await
+    .expect("replace history");
+    update_history_data(
+        &client,
+        temp.clone(),
+        PerformUpdateType::Update,
+        vec![history_dv(at(2), Variant::Double(30.0))],
+    )
+    .await
+    .expect("update history");
+
+    // 分页读取修改历史。
+    let options = HistoryReadOptions {
+        num_values_per_node: 2,
+        ..HistoryReadOptions::default()
+    };
+    let first = read_history_modified(&client, temp.clone(), &options)
+        .await
+        .expect("read modified page 1");
+    assert_eq!(first.values.len(), 2);
+    assert_eq!(
+        first
+            .values
+            .iter()
+            .map(|value| value.modification.update_type)
+            .collect::<Vec<_>>(),
+        vec![HistoryUpdateType::Insert, HistoryUpdateType::Replace]
+    );
+    assert!(
+        first
+            .values
+            .iter()
+            .all(|value| value.modification.user_name.is_none())
+    );
+    let continuation = first.continuation_point.expect("next continuation point");
+    let second = continue_history_modified(&client, temp.clone(), &options, continuation)
+        .await
+        .expect("read modified page 2");
+    assert_eq!(second.values.len(), 1);
+    assert_eq!(
+        second.values[0].modification.update_type,
+        HistoryUpdateType::Update
+    );
+    assert!(second.continuation_point.is_none());
+
+    // 清除 [t0,t1] 的修改元信息：raw 样本仍保留，modified 只剩 t2。
+    let outcome = clear_modified_history(&client, temp.clone(), at(0), at(1))
+        .await
+        .expect("clear modified");
+    assert_eq!(outcome.status, StatusCode::Good);
+    let raw = read_history_raw(&client, temp.clone(), &HistoryReadOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(double_value(&raw), vec![10.0, 25.0, 30.0]);
+    let modified = read_history_modified(&client, temp.clone(), &HistoryReadOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(modified.values.len(), 1);
+    assert_eq!(
+        modified.values[0].modification.update_type,
+        HistoryUpdateType::Update
+    );
+    match modified.values[0].value.value.as_ref() {
+        Some(Variant::Double(number)) => assert_eq!(*number, 30.0),
+        other => panic!("预期 Double，实际 {other:?}"),
+    }
 
     client.disconnect().await.expect("disconnect");
     server.shutdown().await.expect("server shutdown");

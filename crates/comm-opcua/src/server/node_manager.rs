@@ -31,8 +31,9 @@ use opcua::{
         },
     },
     types::{
-        AttributeId, DataValue, DateTime, HistoryData, NodeId, PerformUpdateType,
-        ReadAtTimeDetails, ReadRawModifiedDetails, StatusCode, TimestampsToReturn, Variant,
+        AttributeId, DataValue, DateTime, HistoryData, HistoryModifiedData, HistoryUpdateType,
+        ModificationInfo, NodeId, PerformUpdateType, ReadAtTimeDetails, ReadRawModifiedDetails,
+        StatusCode, TimestampsToReturn, UAString, Variant,
     },
 };
 
@@ -463,12 +464,6 @@ impl InMemoryNodeManagerImpl for LabNodeManagerImpl {
             }
             return Ok(());
         };
-        if details.is_read_modified {
-            for node in nodes.iter_mut() {
-                node.set_status(StatusCode::BadHistoryOperationUnsupported);
-            }
-            return Ok(());
-        }
         let start = crate::mapping::datetime_to_system_time(&details.start_time);
         let end = crate::mapping::datetime_to_system_time(&details.end_time);
         if let (Some(start), Some(end)) = (start, end)
@@ -506,16 +501,51 @@ impl InMemoryNodeManagerImpl for LabNodeManagerImpl {
                     }
                 },
             };
-            let page =
-                history.read_raw_page(&point_id, start, end, max, offset, details.return_bounds);
-            let values = page
+            let page = if details.is_read_modified {
+                history.read_modified_page(
+                    &point_id,
+                    start,
+                    end,
+                    max,
+                    offset,
+                    details.return_bounds,
+                )
+            } else {
+                history.read_raw_page(&point_id, start, end, max, offset, details.return_bounds)
+            };
+            let values: Vec<DataValue> = page
                 .samples
                 .iter()
                 .map(|sample| history_data_value(sample, timestamps_to_return))
                 .collect();
-            node.set_result(HistoryData {
-                data_values: Some(values),
-            });
+            if details.is_read_modified {
+                let infos = page
+                    .samples
+                    .iter()
+                    .map(|sample| {
+                        let modification = sample.modification.as_ref();
+                        ModificationInfo {
+                            modification_time: modification.map_or_else(
+                                || system_time_to_datetime(sample.received_at),
+                                |info| system_time_to_datetime(info.modification_time),
+                            ),
+                            update_type: modification
+                                .map_or(HistoryUpdateType::Insert, |info| info.update_type),
+                            user_name: modification
+                                .and_then(|info| info.user_name.as_deref())
+                                .map_or_else(UAString::null, UAString::from),
+                        }
+                    })
+                    .collect();
+                node.set_result(HistoryModifiedData {
+                    data_values: Some(values),
+                    modification_infos: Some(infos),
+                });
+            } else {
+                node.set_result(HistoryData {
+                    data_values: Some(values),
+                });
+            }
             node.set_status(StatusCode::Good);
             if let Some(next) = page.next_offset {
                 node.set_next_continuation_point(Some(ContinuationPoint::new(Box::new(next))));
@@ -651,6 +681,7 @@ impl InMemoryNodeManagerImpl for LabNodeManagerImpl {
                                     received_at: std::time::SystemTime::now(),
                                     value: comm_core::PointValue::Double(0.0),
                                     quality: comm_core::PointQuality::Good,
+                                    modification: None,
                                 })
                         } else {
                             history_sample_from_value(value, binding.data_type)
@@ -664,7 +695,14 @@ impl InMemoryNodeManagerImpl for LabNodeManagerImpl {
                         }
                     }
                     if !valid_samples.is_empty() {
-                        let applied = history.update_data(&binding.point_id, mode, &valid_samples);
+                        let user_name =
+                            (!_context.token.is_anonymous()).then(|| _context.token.0.clone());
+                        let applied = history.update_data(
+                            &binding.point_id,
+                            mode,
+                            &valid_samples,
+                            user_name.as_deref(),
+                        );
                         for (position, status) in applied.into_iter().enumerate() {
                             results[valid_indices[position]] = status;
                         }
@@ -673,10 +711,6 @@ impl InMemoryNodeManagerImpl for LabNodeManagerImpl {
                     node.set_status(StatusCode::Good);
                 }
                 HistoryUpdateDetails::DeleteRawModified(details) => {
-                    if details.is_delete_modified {
-                        node.set_status(StatusCode::BadHistoryOperationUnsupported);
-                        continue;
-                    }
                     let start = datetime_to_system_time(&details.start_time);
                     let end = datetime_to_system_time(&details.end_time);
                     if let (Some(start), Some(end)) = (start, end)
@@ -685,7 +719,11 @@ impl InMemoryNodeManagerImpl for LabNodeManagerImpl {
                         node.set_status(StatusCode::BadInvalidArgument);
                         continue;
                     }
-                    history.delete_raw(&binding.point_id, start, end);
+                    if details.is_delete_modified {
+                        history.clear_modified(&binding.point_id, start, end);
+                    } else {
+                        history.delete_raw(&binding.point_id, start, end);
+                    }
                     node.set_status(StatusCode::Good);
                 }
                 _ => node.set_status(StatusCode::BadHistoryOperationUnsupported),
@@ -844,6 +882,7 @@ fn history_sample_from_value(
         received_at: std::time::SystemTime::now(),
         value: point_value,
         quality: status_to_quality(value.status),
+        modification: None,
     })
 }
 

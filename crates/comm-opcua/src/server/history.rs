@@ -12,7 +12,7 @@ use std::{
 use anyhow::{Result, bail};
 use comm_core::{PointQuality, PointState, PointValue};
 use comm_points::PointsConfig;
-use opcua::types::StatusCode;
+use opcua::types::{HistoryUpdateType, StatusCode};
 
 /// 单次历史读取最多返回的样本数（与旧实现一致），也是分页上限。
 pub const MAX_VALUES_PER_READ: usize = 1000;
@@ -32,6 +32,25 @@ pub enum HistoryUpdateMode {
     Remove,
 }
 
+impl HistoryUpdateMode {
+    fn history_update_type(self) -> HistoryUpdateType {
+        match self {
+            Self::Insert => HistoryUpdateType::Insert,
+            Self::Replace => HistoryUpdateType::Replace,
+            Self::Update => HistoryUpdateType::Update,
+            Self::Remove => HistoryUpdateType::Delete,
+        }
+    }
+}
+
+/// 样本的修改元信息（`HistoryRead` modified 返回）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryModification {
+    pub update_type: HistoryUpdateType,
+    pub modification_time: SystemTime,
+    pub user_name: Option<String>,
+}
+
 /// 一条历史样本。
 #[derive(Debug, Clone)]
 pub struct HistorySample {
@@ -41,6 +60,9 @@ pub struct HistorySample {
     pub received_at: SystemTime,
     pub value: PointValue,
     pub quality: PointQuality,
+    /// 修改元信息；实时采集或 `updateData` 写入时带有 INSERT/REPLACE/UPDATE，
+    /// `deleteRawModified` 的 `isDeleteModified=true` 清除后为 `None`（仍保留 raw 样本）。
+    pub modification: Option<HistoryModification>,
 }
 
 /// 一页历史读取结果。
@@ -188,6 +210,11 @@ impl HistoryStore {
                 received_at: state.received_at_wall,
                 value: state.value.clone(),
                 quality: state.quality,
+                modification: Some(HistoryModification {
+                    update_type: HistoryUpdateType::Insert,
+                    modification_time: state.received_at_wall,
+                    user_name: None,
+                }),
             },
         );
     }
@@ -304,6 +331,95 @@ impl HistoryStore {
         }
     }
 
+    /// 读取一页修改历史：只返回仍带修改元信息的样本，按源时间过滤、可选边界与偏移分页。
+    #[must_use]
+    pub fn read_modified_page(
+        &self,
+        point_id: &str,
+        start: Option<SystemTime>,
+        end: Option<SystemTime>,
+        max: usize,
+        offset: usize,
+        return_bounds: bool,
+    ) -> HistoryPage {
+        let limit = if max == 0 {
+            MAX_VALUES_PER_READ
+        } else {
+            max.min(MAX_VALUES_PER_READ)
+        };
+        let cutoff = self.cutoff(SystemTime::now());
+        let mut points = self.points.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(samples) = points.get_mut(point_id) else {
+            return HistoryPage::default();
+        };
+        prune_expired(samples, cutoff);
+
+        let mut selected: Vec<HistorySample> = samples
+            .iter()
+            .filter(|sample| sample.modification.is_some())
+            .filter(|sample| start.is_none_or(|start| sample.timestamp >= start))
+            .filter(|sample| end.is_none_or(|end| sample.timestamp <= end))
+            .cloned()
+            .collect();
+
+        if return_bounds {
+            if let Some(start) = start
+                && let Some(before) = samples
+                    .iter()
+                    .rev()
+                    .find(|sample| sample.modification.is_some() && sample.timestamp < start)
+                && selected
+                    .first()
+                    .is_none_or(|first| first.timestamp != before.timestamp)
+            {
+                selected.insert(0, before.clone());
+            }
+            if let Some(end) = end
+                && let Some(after) = samples
+                    .iter()
+                    .find(|sample| sample.modification.is_some() && sample.timestamp > end)
+                && selected
+                    .last()
+                    .is_none_or(|last| last.timestamp != after.timestamp)
+            {
+                selected.push(after.clone());
+            }
+        }
+
+        let total = selected.len();
+        let page: Vec<HistorySample> = selected.into_iter().skip(offset).take(limit).collect();
+        let consumed = offset.saturating_add(page.len());
+        let next_offset = (consumed < total).then_some(consumed);
+        HistoryPage {
+            samples: page,
+            next_offset,
+        }
+    }
+
+    /// 清除源时间闭区间内样本的修改元信息（保留 raw 样本），返回清除条数。
+    pub fn clear_modified(
+        &self,
+        point_id: &str,
+        start: Option<SystemTime>,
+        end: Option<SystemTime>,
+    ) -> usize {
+        let cutoff = self.cutoff(SystemTime::now());
+        let mut points = self.points.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(samples) = points.get_mut(point_id) else {
+            return 0;
+        };
+        prune_expired(samples, cutoff);
+        let mut cleared = 0;
+        for sample in samples.iter_mut() {
+            let in_range = start.is_none_or(|start| sample.timestamp >= start)
+                && end.is_none_or(|end| sample.timestamp <= end);
+            if in_range && sample.modification.take().is_some() {
+                cleared += 1;
+            }
+        }
+        cleared
+    }
+
     /// 按 `PerformUpdateType` 语义写入/修改/删除样本，逐条返回操作状态。
     ///
     /// 早于保留期截止时间的样本返回 `BadInvalidArgument`；按源时间戳定位同时间戳样本。
@@ -312,6 +428,7 @@ impl HistoryStore {
         point_id: &str,
         mode: HistoryUpdateMode,
         entries: &[HistorySample],
+        user_name: Option<&str>,
     ) -> Vec<StatusCode> {
         let cutoff = self.cutoff(SystemTime::now());
         let mut points = self.points.lock().unwrap_or_else(|e| e.into_inner());
@@ -328,19 +445,27 @@ impl HistoryStore {
             let exists = samples
                 .get(index)
                 .is_some_and(|sample| sample.timestamp == entry.timestamp);
+            let mut stored = entry.clone();
+            if mode != HistoryUpdateMode::Remove {
+                stored.modification = Some(HistoryModification {
+                    update_type: mode.history_update_type(),
+                    modification_time: entry.received_at,
+                    user_name: user_name.map(str::to_owned),
+                });
+            }
             match mode {
                 HistoryUpdateMode::Insert => {
                     if exists {
                         results.push(StatusCode::BadEntryExists);
                     } else {
-                        samples.insert(index, entry.clone());
+                        samples.insert(index, stored);
                         enforce_capacity(samples, self.capacity);
                         results.push(StatusCode::Good);
                     }
                 }
                 HistoryUpdateMode::Replace => {
                     if exists {
-                        samples[index] = entry.clone();
+                        samples[index] = stored;
                         results.push(StatusCode::Good);
                     } else {
                         results.push(StatusCode::BadNoEntryExists);
@@ -348,9 +473,9 @@ impl HistoryStore {
                 }
                 HistoryUpdateMode::Update => {
                     if exists {
-                        samples[index] = entry.clone();
+                        samples[index] = stored;
                     } else {
-                        samples.insert(index, entry.clone());
+                        samples.insert(index, stored);
                         enforce_capacity(samples, self.capacity);
                     }
                     results.push(StatusCode::Good);
@@ -457,6 +582,7 @@ fn at_time_sample(
         received_at: base.received_at,
         value,
         quality: base.quality,
+        modification: base.modification,
     })
 }
 
@@ -518,6 +644,7 @@ mod tests {
             received_at: timestamp,
             value: PointValue::Double(value),
             quality: PointQuality::Good,
+            modification: None,
         }
     }
 
@@ -723,18 +850,21 @@ access = "read_only"
             "temp",
             HistoryUpdateMode::Insert,
             &[sample(at(0), 1.0), sample(at(1), 2.0)],
+            None,
         );
         assert_eq!(results, vec![StatusCode::Good, StatusCode::Good]);
         let results = store.update_data(
             "temp",
             HistoryUpdateMode::Insert,
             &[sample(at(1), 9.0), sample(at(2), 3.0)],
+            None,
         );
         assert_eq!(results, vec![StatusCode::BadEntryExists, StatusCode::Good]);
         let results = store.update_data(
             "temp",
             HistoryUpdateMode::Replace,
             &[sample(at(2), 30.0), sample(at(9), 1.0)],
+            None,
         );
         assert_eq!(
             results,
@@ -744,12 +874,14 @@ access = "read_only"
             "temp",
             HistoryUpdateMode::Update,
             &[sample(at(0), 10.0), sample(at(3), 4.0)],
+            None,
         );
         assert_eq!(results, vec![StatusCode::Good, StatusCode::Good]);
         let results = store.update_data(
             "temp",
             HistoryUpdateMode::Remove,
             &[sample(at(3), 0.0), sample(at(9), 0.0)],
+            None,
         );
         assert_eq!(
             results,
@@ -792,6 +924,7 @@ access = "read_only"
             "temp",
             HistoryUpdateMode::Insert,
             &[sample(at(0), 10.0), sample(at(2), 20.0)],
+            None,
         );
         let request = [at(0) - Duration::from_secs(1), at(0), at(1), at(2), at(3)];
 
@@ -824,6 +957,80 @@ access = "read_only"
             })
             .collect();
         assert_eq!(values, vec![10.0, 10.0, 20.0, 20.0]);
+    }
+
+    #[test]
+    fn modified_history_tracks_update_types_and_clear_keeps_raw() {
+        let config = points_config(
+            "[history]\nenabled = true\ncapacity = 8\n",
+            r#"
+[[points]]
+id = "temp"
+parent = "Plant"
+browse_name = "Temp"
+display_name = "Temp"
+data_type = "double"
+initial_value = 0.0
+access = "read_only"
+"#,
+        );
+        let store = HistoryStore::from_config(&config).unwrap().unwrap();
+        let start = UNIX_EPOCH + Duration::from_secs(6_000);
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        store.update_data(
+            "temp",
+            HistoryUpdateMode::Insert,
+            &[sample(at(0), 1.0), sample(at(1), 2.0)],
+            Some("operator"),
+        );
+        store.update_data(
+            "temp",
+            HistoryUpdateMode::Replace,
+            &[sample(at(1), 2.5)],
+            Some("operator"),
+        );
+        store.update_data(
+            "temp",
+            HistoryUpdateMode::Update,
+            &[sample(at(2), 3.0)],
+            None,
+        );
+        let page = store.read_modified_page("temp", None, None, 0, 0, false);
+        let types: Vec<_> = page
+            .samples
+            .iter()
+            .map(|sample| sample.modification.as_ref().unwrap().update_type)
+            .collect();
+        assert_eq!(
+            types,
+            vec![
+                HistoryUpdateType::Insert,
+                HistoryUpdateType::Replace,
+                HistoryUpdateType::Update
+            ]
+        );
+        assert_eq!(
+            page.samples[0]
+                .modification
+                .as_ref()
+                .unwrap()
+                .user_name
+                .as_deref(),
+            Some("operator")
+        );
+        assert_eq!(store.clear_modified("temp", Some(at(0)), Some(at(1))), 2);
+        let modified = store.read_modified_page("temp", None, None, 0, 0, false);
+        assert_eq!(modified.samples.len(), 1);
+        assert_eq!(
+            modified.samples[0]
+                .modification
+                .as_ref()
+                .unwrap()
+                .update_type,
+            HistoryUpdateType::Update
+        );
+        let raw = store.read_raw_page("temp", None, None, 0, 0, false);
+        assert_eq!(raw.samples.len(), 3);
     }
 
     #[test]

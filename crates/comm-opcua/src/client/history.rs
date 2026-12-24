@@ -8,9 +8,10 @@ use std::time::SystemTime;
 use opcua::{
     client::{HistoryReadAction, HistoryUpdateAction},
     types::{
-        ByteString, DataValue, DateTime, DeleteRawModifiedDetails, HistoryData, HistoryReadValueId,
-        PerformUpdateType, ReadAtTimeDetails, ReadRawModifiedDetails, StatusCode,
-        TimestampsToReturn, UpdateDataDetails, Variant,
+        ByteString, DataValue, DateTime, DeleteRawModifiedDetails, HistoryData,
+        HistoryModifiedData, HistoryReadValueId, HistoryUpdateType, PerformUpdateType,
+        ReadAtTimeDetails, ReadRawModifiedDetails, StatusCode, TimestampsToReturn,
+        UpdateDataDetails, Variant,
     },
 };
 use thiserror::Error;
@@ -196,6 +197,137 @@ pub fn history_source_time(value: &HistoryValue) -> Option<SystemTime> {
         .and_then(datetime_to_system_time)
 }
 
+/// 修改历史中的修改元信息。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryModificationInfo {
+    pub modification_time: Option<DateTime>,
+    /// OPC UA `HistoryUpdateType`：Insert / Replace / Update / Delete。
+    pub update_type: HistoryUpdateType,
+    /// 修改用户；匿名会话或实时采集样本为 `None`。
+    pub user_name: Option<String>,
+}
+
+/// 一条修改历史（值 + 修改元信息）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct HistoryModifiedValue {
+    pub value: HistoryValue,
+    pub modification: HistoryModificationInfo,
+}
+
+/// 一页修改历史读取结果。
+#[derive(Debug, Clone, Default)]
+pub struct HistoryModifiedPage {
+    pub values: Vec<HistoryModifiedValue>,
+    /// 下一页延续点；没有更多数据时为 `None`。
+    pub continuation_point: Option<ByteString>,
+}
+
+/// 读取一页修改历史（`HistoryRead` rawModified 且 `isReadModified=true`）。
+pub async fn read_history_modified(
+    client: &ClientHandle,
+    node_id: impl Into<NodeRef>,
+    options: &HistoryReadOptions,
+) -> Result<HistoryModifiedPage, HistoryReadError> {
+    request_history_modified(client, node_id.into(), options, ByteString::null()).await
+}
+
+/// 使用上一页返回的 `continuation_point` 继续读取修改历史。
+pub async fn continue_history_modified(
+    client: &ClientHandle,
+    node_id: impl Into<NodeRef>,
+    options: &HistoryReadOptions,
+    continuation_point: ByteString,
+) -> Result<HistoryModifiedPage, HistoryReadError> {
+    request_history_modified(client, node_id.into(), options, continuation_point).await
+}
+
+async fn request_history_modified(
+    client: &ClientHandle,
+    node_id: NodeRef,
+    options: &HistoryReadOptions,
+    continuation_point: ByteString,
+) -> Result<HistoryModifiedPage, HistoryReadError> {
+    let details = ReadRawModifiedDetails {
+        is_read_modified: true,
+        start_time: options
+            .start_time
+            .map(system_time_to_datetime)
+            .unwrap_or_else(DateTime::null),
+        end_time: options
+            .end_time
+            .map(system_time_to_datetime)
+            .unwrap_or_else(DateTime::null),
+        num_values_per_node: options.num_values_per_node,
+        return_bounds: options.return_bounds,
+    };
+    let value_id = HistoryReadValueId {
+        node_id: node_id.to_ua_node_id(),
+        continuation_point,
+        ..HistoryReadValueId::default()
+    };
+    let results = client
+        .session()
+        .history_read(
+            HistoryReadAction::ReadRawModifiedDetails(details),
+            options.timestamps_to_return,
+            false,
+            &[value_id],
+        )
+        .await
+        .map_err(|error| HistoryReadError::Protocol {
+            message: format!("{error}"),
+        })?;
+    let Some(result) = results.into_iter().next() else {
+        return Err(HistoryReadError::Protocol {
+            message: "HistoryRead 响应中没有结果".to_owned(),
+        });
+    };
+    if result.status_code.is_bad() {
+        return Err(HistoryReadError::Rejected {
+            status_code: result.status_code.bits(),
+            status_name: format!("{:?}", result.status_code),
+        });
+    }
+    let mut values = Vec::new();
+    if !result.history_data.is_null() {
+        let Some(data) = result.history_data.inner_as::<HistoryModifiedData>() else {
+            return Err(HistoryReadError::Protocol {
+                message: "HistoryRead 响应不是 HistoryModifiedData".to_owned(),
+            });
+        };
+        let data_values = data.data_values.clone().unwrap_or_default();
+        let infos = data.modification_infos.clone().unwrap_or_default();
+        if data_values.len() != infos.len() {
+            return Err(HistoryReadError::Protocol {
+                message: format!(
+                    "HistoryModifiedData 值与修改信息数量不一致: {} != {}",
+                    data_values.len(),
+                    infos.len()
+                ),
+            });
+        }
+        values.extend(
+            data_values
+                .into_iter()
+                .zip(infos)
+                .map(|(data_value, info)| HistoryModifiedValue {
+                    value: history_value(data_value),
+                    modification: HistoryModificationInfo {
+                        modification_time: Some(info.modification_time),
+                        update_type: info.update_type,
+                        user_name: (!info.user_name.is_null()).then(|| info.user_name.to_string()),
+                    },
+                }),
+        );
+    }
+    let continuation_point =
+        (!result.continuation_point.is_null_or_empty()).then(|| result.continuation_point.clone());
+    Ok(HistoryModifiedPage {
+        values,
+        continuation_point,
+    })
+}
+
 /// 按请求时间列表读取历史值（`HistoryRead` atTime），自动跟随 continuation point 直到读完。
 ///
 /// 返回的 `values` 与 `times` 一一对应；早于首条历史样本的位置返回 `BadNoData`。
@@ -316,6 +448,27 @@ pub async fn update_history_data(
         update_values: Some(values),
     };
     request_history_update(client, HistoryUpdateAction::UpdateDataDetails(details)).await
+}
+
+/// 通过 `HistoryUpdate` 的 `deleteRawModified`（`isDeleteModified=true`）清除修改元信息，保留原始历史样本。
+pub async fn clear_modified_history(
+    client: &ClientHandle,
+    node_id: impl Into<NodeRef>,
+    start_time: SystemTime,
+    end_time: SystemTime,
+) -> Result<HistoryUpdateOutcome, HistoryUpdateError> {
+    let node_id = node_id.into().to_ua_node_id();
+    let details = DeleteRawModifiedDetails {
+        node_id,
+        is_delete_modified: true,
+        start_time: system_time_to_datetime(start_time),
+        end_time: system_time_to_datetime(end_time),
+    };
+    request_history_update(
+        client,
+        HistoryUpdateAction::DeleteRawModifiedDetails(details),
+    )
+    .await
 }
 
 /// 通过 `HistoryUpdate` 的 `deleteRawModified` 删除源时间闭区间 `[start_time, end_time]` 内的原始历史。
