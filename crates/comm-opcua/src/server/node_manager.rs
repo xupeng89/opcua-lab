@@ -39,9 +39,9 @@ use opcua::{
 };
 
 use crate::mapping::{
-    datetime_to_system_time, point_data_value_with_codec, point_value_to_variant,
+    datetime_to_system_time, point_data_value_with_codec, point_value_to_variant_with_codec,
     quality_to_status, status_to_quality, system_time_to_datetime, validate_variant_for_data_type,
-    variant_to_point_value, variant_to_point_value_with_codec,
+    variant_to_point_value_with_codec,
 };
 use crate::server::event_history::{EventHistoryStore, compile_event_filter};
 use crate::server::history::{
@@ -623,18 +623,19 @@ impl InMemoryNodeManagerImpl for LabNodeManagerImpl {
         }
         let max = usize::try_from(details.num_values_per_node).unwrap_or(0);
         for node in nodes.iter_mut() {
-            let point_id = self
+            let binding = self
                 .shared
                 .bindings
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .get(node.node_id())
-                .map(|binding| binding.point_id.clone());
-            let Some(point_id) = point_id else {
+                .cloned();
+            let Some(binding) = binding else {
                 node.set_status(StatusCode::BadNodeIdUnknown);
                 continue;
             };
-            if !history.point_enabled(&point_id) {
+            let point_id = &binding.point_id;
+            if !history.point_enabled(point_id) {
                 node.set_status(StatusCode::BadHistoryOperationUnsupported);
                 continue;
             }
@@ -649,21 +650,16 @@ impl InMemoryNodeManagerImpl for LabNodeManagerImpl {
                 },
             };
             let page = if details.is_read_modified {
-                history.read_modified_page(
-                    &point_id,
-                    start,
-                    end,
-                    max,
-                    offset,
-                    details.return_bounds,
-                )
+                history.read_modified_page(point_id, start, end, max, offset, details.return_bounds)
             } else {
-                history.read_raw_page(&point_id, start, end, max, offset, details.return_bounds)
+                history.read_raw_page(point_id, start, end, max, offset, details.return_bounds)
             };
             let values: Vec<DataValue> = page
                 .samples
                 .iter()
-                .map(|sample| history_data_value(sample, timestamps_to_return))
+                .map(|sample| {
+                    history_data_value(sample, timestamps_to_return, binding.structure.as_deref())
+                })
                 .collect();
             if details.is_read_modified {
                 let infos = page
@@ -754,18 +750,23 @@ impl InMemoryNodeManagerImpl for LabNodeManagerImpl {
         };
 
         for node in nodes.iter_mut() {
-            let point_id = self
+            let binding = self
                 .shared
                 .bindings
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .get(node.node_id())
-                .map(|binding| binding.point_id.clone());
-            let Some(point_id) = point_id else {
+                .cloned();
+            let Some(binding) = binding else {
                 node.set_status(StatusCode::BadNodeIdUnknown);
                 continue;
             };
-            if !history.point_enabled(&point_id) {
+            if binding.structure.is_some() {
+                node.set_status(StatusCode::BadHistoryOperationUnsupported);
+                continue;
+            }
+            let point_id = &binding.point_id;
+            if !history.point_enabled(point_id) {
                 node.set_status(StatusCode::BadHistoryOperationUnsupported);
                 continue;
             }
@@ -783,7 +784,7 @@ impl InMemoryNodeManagerImpl for LabNodeManagerImpl {
                 &details.aggregate_configuration,
             );
             let page = match history.read_processed_page(
-                &point_id,
+                point_id,
                 start,
                 end,
                 interval,
@@ -838,18 +839,19 @@ impl InMemoryNodeManagerImpl for LabNodeManagerImpl {
             req_times.push(converted);
         }
         for node in nodes.iter_mut() {
-            let point_id = self
+            let binding = self
                 .shared
                 .bindings
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .get(node.node_id())
-                .map(|binding| binding.point_id.clone());
-            let Some(point_id) = point_id else {
+                .cloned();
+            let Some(binding) = binding else {
                 node.set_status(StatusCode::BadNodeIdUnknown);
                 continue;
             };
-            if !history.point_enabled(&point_id) {
+            let point_id = &binding.point_id;
+            if !history.point_enabled(point_id) {
                 node.set_status(StatusCode::BadHistoryOperationUnsupported);
                 continue;
             }
@@ -864,7 +866,7 @@ impl InMemoryNodeManagerImpl for LabNodeManagerImpl {
                 },
             };
             let page =
-                history.read_at_time_page(&point_id, &req_times, details.use_simple_bounds, offset);
+                history.read_at_time_page(point_id, &req_times, details.use_simple_bounds, offset);
             let values = page
                 .entries
                 .iter()
@@ -875,7 +877,12 @@ impl InMemoryNodeManagerImpl for LabNodeManagerImpl {
                         } else {
                             StatusCodeValueType::Raw
                         };
-                        history_data_value_with_type(sample, timestamps_to_return, value_type)
+                        history_data_value_with_type(
+                            sample,
+                            timestamps_to_return,
+                            value_type,
+                            binding.structure.as_deref(),
+                        )
                     }
                     None => at_time_bad_no_data(entry.requested_at, timestamps_to_return),
                 })
@@ -969,7 +976,11 @@ impl InMemoryNodeManagerImpl for LabNodeManagerImpl {
                                     modification: None,
                                 })
                         } else {
-                            history_sample_from_value(value, binding.data_type)
+                            history_sample_from_value(
+                                value,
+                                binding.data_type,
+                                binding.structure.as_deref(),
+                            )
                         };
                         match parsed {
                             Ok(sample) => {
@@ -1145,6 +1156,7 @@ pub fn node_manager_builder(
 fn history_sample_from_value(
     value: &DataValue,
     data_type: PointDataType,
+    structure: Option<&CompiledStruct>,
 ) -> Result<HistorySample, StatusCode> {
     let timestamp = value
         .source_timestamp
@@ -1154,7 +1166,8 @@ fn history_sample_from_value(
     let variant = value.value.as_ref().ok_or(StatusCode::BadTypeMismatch)?;
     validate_variant_for_data_type(variant, data_type)
         .map_err(|_reason| StatusCode::BadTypeMismatch)?;
-    let point_value = variant_to_point_value(variant).ok_or(StatusCode::BadTypeMismatch)?;
+    let point_value =
+        variant_to_point_value_with_codec(variant, structure).ok_or(StatusCode::BadTypeMismatch)?;
     match &point_value {
         comm_core::PointValue::String(text) if text.contains('\0') => {
             return Err(StatusCode::BadInvalidArgument);
@@ -1164,6 +1177,19 @@ fn history_sample_from_value(
         }
         comm_core::PointValue::DoubleArray(numbers) if numbers.iter().any(|n| !n.is_finite()) => {
             return Err(StatusCode::BadInvalidArgument);
+        }
+        comm_core::PointValue::Structure(structure) => {
+            for field in &structure.fields {
+                match &field.value {
+                    comm_core::StructureFieldValue::Double(number) if !number.is_finite() => {
+                        return Err(StatusCode::BadInvalidArgument);
+                    }
+                    comm_core::StructureFieldValue::String(text) if text.contains('\0') => {
+                        return Err(StatusCode::BadInvalidArgument);
+                    }
+                    _ => {}
+                }
+            }
         }
         _ => {}
     }
@@ -1300,14 +1326,19 @@ fn at_time_bad_no_data(
     }
 }
 
-fn history_data_value(sample: &HistorySample, timestamps: TimestampsToReturn) -> DataValue {
-    history_data_value_with_type(sample, timestamps, StatusCodeValueType::Raw)
+fn history_data_value(
+    sample: &HistorySample,
+    timestamps: TimestampsToReturn,
+    structure: Option<&CompiledStruct>,
+) -> DataValue {
+    history_data_value_with_type(sample, timestamps, StatusCodeValueType::Raw, structure)
 }
 
 fn history_data_value_with_type(
     sample: &HistorySample,
     timestamps: TimestampsToReturn,
     value_type: StatusCodeValueType,
+    structure: Option<&CompiledStruct>,
 ) -> DataValue {
     let source = system_time_to_datetime(sample.timestamp);
     let server = system_time_to_datetime(sample.received_at);
@@ -1318,7 +1349,7 @@ fn history_data_value_with_type(
         TimestampsToReturn::Neither | TimestampsToReturn::Invalid => (None, None),
     };
     DataValue {
-        value: Some(point_value_to_variant(&sample.value)),
+        value: Some(point_value_to_variant_with_codec(&sample.value, structure)),
         status: Some(historical_status(
             quality_to_status(sample.quality),
             value_type,

@@ -12,9 +12,10 @@ use comm_opcua::{
         ClientHandle, HistoryAggregate, HistoryAggregateConfiguration, HistoryProcessedOptions,
         HistoryReadError, HistoryReadOptions, HistoryReadPage, HistoryUpdateError, NodeRef,
         clear_modified_history, continue_history_modified, continue_history_raw,
-        delete_raw_modified_history, history_source_time, read_access_level, read_historizing,
-        read_history_at_time, read_history_modified, read_history_processed, read_history_raw,
-        read_user_access_level, update_history_data,
+        delete_raw_modified_history, history_source_time, prepare_typed_write, read_access_level,
+        read_historizing, read_history_at_time, read_history_modified, read_history_processed,
+        read_history_raw, read_point_metadata, read_user_access_level, update_history_data,
+        write_typed_value,
     },
     mapping::system_time_to_datetime,
     security::SecuritySettings,
@@ -23,7 +24,7 @@ use comm_opcua::{
 use comm_points::PointsConfig;
 use opcua::types::{
     ByteString, DataValue, HistoryUpdateType, PerformUpdateType, StatusCode, TimestampsToReturn,
-    Variant,
+    Variant, custom::DynamicStructure,
 };
 use std::time::SystemTime;
 use tokio_util::sync::CancellationToken;
@@ -1644,6 +1645,183 @@ async fn reload_history_swaps_stores_updates_attributes_and_preserves_window() {
                 || status_name.contains("BadHistoryOperationUnsupported")
         ),
         "unexpected error: {rejected:?}"
+    );
+
+    client.disconnect().await.expect("disconnect");
+    server.shutdown().await.expect("server shutdown");
+}
+
+#[tokio::test]
+async fn server_history_supports_structure_samples_and_history_update() {
+    const STRUCT_POINTS: &str = r#"
+[[objects]]
+id = "Plant"
+browse_name = "Plant"
+display_name = "Plant"
+
+[[enums]]
+id = "ProcessMode"
+display_name = "过程模式"
+variants = [
+  { name = "Idle", value = 0 },
+  { name = "Running", value = 10, display_name = "运行" },
+]
+
+[[struct_types]]
+id = "ControllerConfig"
+display_name = "控制器配置"
+fields = [
+  { name = "Enabled", data_type = "boolean" },
+  { name = "Gain", data_type = "double" },
+  { name = "Mode", data_type = "enum", enum_type = "ProcessMode" },
+  { name = "Label", data_type = "string" },
+  { name = "Count", data_type = "int64" },
+]
+
+[[points]]
+id = "controller"
+parent = "Plant"
+browse_name = "Controller"
+display_name = "Controller"
+data_type = "structure"
+struct_type = "ControllerConfig"
+initial_value = { Enabled = true, Gain = 1.5, Mode = "Idle", Label = "main", Count = 7 }
+access = "read_write"
+"#;
+    let port = free_port();
+    let config = test_config(port);
+    let points = points_with_history("[history]\nenabled = true\ncapacity = 8\n", STRUCT_POINTS);
+    let store = PointStore::new(64);
+    sync_points_to_store(&store, &points).unwrap();
+    let cancel = CancellationToken::new();
+    let server = start_server_instance(&config, &points, store.clone(), cancel.child_token())
+        .await
+        .expect("start server");
+    let security = SecuritySettings::from_config(&config).unwrap();
+    let client = ClientHandle::connect(&config, &security)
+        .await
+        .expect("connect client");
+    let ns = *server
+        .shared()
+        .namespaces
+        .read()
+        .unwrap()
+        .get("urn:opcua-lab:history")
+        .expect("namespace index");
+    let controller = NodeRef::string(ns, "controller");
+
+    // 读取元数据会安装客户端动态结构加载器，历史响应中的 ExtensionObject 才能解码为 DynamicStructure。
+    let metadata = read_point_metadata(&client, controller.clone())
+        .await
+        .expect("read controller metadata");
+    assert!(metadata.struct_schema.is_some());
+
+    write_typed_value(
+        &client,
+        controller.clone(),
+        r#"{"Enabled":true,"Gain":2.5,"Mode":"运行","Label":"first","Count":1}"#,
+    )
+    .await
+    .expect("write first structure value");
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    write_typed_value(
+        &client,
+        controller.clone(),
+        r#"{"Enabled":false,"Gain":3.5,"Mode":"Idle","Label":"second","Count":2}"#,
+    )
+    .await
+    .expect("write second structure value");
+
+    let page = wait_for_history_len(&client, &controller, 2).await;
+    let dynamic_samples: Vec<&DynamicStructure> = page
+        .values
+        .iter()
+        .map(|value| {
+            let Some(Variant::ExtensionObject(object)) = value.value.as_ref() else {
+                panic!("结构历史样本应为 ExtensionObject，实际 {:?}", value.value);
+            };
+            object
+                .inner_as::<DynamicStructure>()
+                .expect("历史响应的结构 ExtensionObject 应按 schema 解码")
+        })
+        .collect();
+    assert_eq!(dynamic_samples.len(), 2);
+    assert_eq!(
+        dynamic_samples[0].get_field_by_name("Gain"),
+        Some(&Variant::Double(2.5))
+    );
+    assert_eq!(
+        dynamic_samples[0].get_field_by_name("Label"),
+        Some(&Variant::String("first".into()))
+    );
+    assert_eq!(
+        dynamic_samples[1].get_field_by_name("Gain"),
+        Some(&Variant::Double(3.5))
+    );
+    assert_eq!(
+        dynamic_samples[1].get_field_by_name("Mode"),
+        Some(&Variant::Int32(0))
+    );
+
+    // HistoryUpdate：插入结构样本（ExtensionObject 经服务端类型加载器解码后入库）。
+    let prepared = prepare_typed_write(
+        &client,
+        controller.clone(),
+        r#"{"Enabled":true,"Gain":9.5,"Mode":"运行","Label":"inserted","Count":3}"#,
+    )
+    .await
+    .expect("prepare structure history insert");
+    let variant = prepared.variant().cloned().expect("prepared variant");
+    let inserted_at = SystemTime::now() + Duration::from_secs(5);
+    let outcome = update_history_data(
+        &client,
+        controller.clone(),
+        PerformUpdateType::Insert,
+        vec![history_dv(inserted_at, variant)],
+    )
+    .await
+    .expect("insert structure history");
+    assert_eq!(outcome.status, StatusCode::Good);
+    let page = wait_for_history_len(&client, &controller, 3).await;
+    let last = page.values.last().expect("inserted sample");
+    let Some(Variant::ExtensionObject(object)) = last.value.as_ref() else {
+        panic!("插入的结构历史样本应为 ExtensionObject");
+    };
+    let dynamic = object
+        .inner_as::<DynamicStructure>()
+        .expect("插入后读回的结构样本应可解码");
+    assert_eq!(
+        dynamic.get_field_by_name("Gain"),
+        Some(&Variant::Double(9.5))
+    );
+    assert_eq!(
+        dynamic.get_field_by_name("Label"),
+        Some(&Variant::String("inserted".into()))
+    );
+    assert_eq!(dynamic.get_field_by_name("Mode"), Some(&Variant::Int32(10)));
+
+    // 数值聚合不适用于结构点位，应明确返回不支持。
+    let base = SystemTime::now();
+    let options = HistoryProcessedOptions {
+        start_time: base,
+        end_time: base + Duration::from_secs(10),
+        processing_interval_ms: 60_000.0,
+        aggregate: HistoryAggregate::Average,
+        timestamps_to_return: TimestampsToReturn::Both,
+        aggregate_configuration: HistoryAggregateConfiguration::default(),
+    };
+    let rejected = read_history_processed(&client, controller.clone(), &options)
+        .await
+        .expect_err("structure processed history should be rejected");
+    assert!(
+        matches!(
+            rejected,
+            HistoryReadError::Rejected {
+                ref status_name,
+                ..
+            } if status_name.contains("BadHistoryOperationUnsupported")
+        ),
+        "unexpected processed error: {rejected:?}"
     );
 
     client.disconnect().await.expect("disconnect");

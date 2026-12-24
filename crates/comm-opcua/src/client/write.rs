@@ -38,8 +38,9 @@ impl PreparedWrite {
         &self.node_id
     }
 
-    /// 待写入的 Variant（供写入队列 JSON 序列化使用）。
-    pub(crate) fn variant(&self) -> Option<&Variant> {
+    /// 待写入的 Variant（供历史写入与写入队列序列化复用）。
+    #[must_use]
+    pub fn variant(&self) -> Option<&Variant> {
         self.value.value.as_ref()
     }
 
