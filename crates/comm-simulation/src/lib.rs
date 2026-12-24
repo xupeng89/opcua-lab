@@ -1,8 +1,13 @@
-//! 模拟与静态数据源实现。
+//! 模拟、静态与 DTSP 数据源实现。
 //!
 //! 数据源抽象（[`PointValueSource`] / [`PointUpdateSink`] / [`PointValueUpdate`] /
-//! [`SourceRuntimeContext`]）在 `comm-core::source`；本 crate 只负责产生模拟值，
-//! 不依赖 OPC UA 协议层，由 `apps/opcua-server` 启动时注入。
+//! [`SourceRuntimeContext`]）在 `comm-core::source`；本 crate 负责产生模拟值、
+//! 静态值以及承接 DTSP 上行样本与写回回调，不依赖 OPC UA 协议层，由
+//! `apps/opcua-server` 启动时注入。
+
+mod dtsp;
+
+pub use dtsp::{DtspHandle, DtspSource, DtspStatsSnapshot, DtspWriteError, DtspWriteHandler};
 
 use comm_core::source::{
     PointUpdateSink, PointValueSource, PointValueUpdate, SourceRuntimeContext,

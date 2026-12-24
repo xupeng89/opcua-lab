@@ -1,6 +1,6 @@
 # DTSP 点位映射契约（T3.1）
 
-> 状态（2026-12-24）：契约规则保留有效；`crates/comm-points/src/dtsp.rs` 已落地 `DtspMapping` 映射契约（T10.1），原 `comm-dtsp-source` 仍是迁移前过渡实现且当前未接入运行期，原 fake DTSP 端到端测试已随旧 `apps/opcua-server/tests` 移除。后续 DTSP 对接收敛到 `crates/comm-points`（配置/映射契约）与 `crates/comm-simulation`（值获取/写回/生命周期），见 [`DTSP对接收敛目标.md`](./DTSP对接收敛目标.md)。本文定义 DTSP 数据模型到 `PointValue` / `PointConfig` 的映射规则与代表性样例；过渡实现行为见 `docs/DTSP数据源适配器.md`。
+> 状态（2026-12-24）：契约规则保留有效；T10.1 已在 `crates/comm-points/src/dtsp.rs` 落地 `DtspMapping` 映射契约，T10.2 已在 `crates/comm-simulation/src/dtsp.rs` 落地消费该契约的 `DtspSource` / `DtspHandle` / 写回线程 / generation 运行时。原 `comm-dtsp-source` 是待 T10.3 删除的迁移前过渡实现，当前未接入运行期；原 fake DTSP 端到端测试已随旧 `apps/opcua-server/tests` 移除。应用接线见 [`DTSP对接收敛目标.md`](./DTSP对接收敛目标.md)。本文定义 DTSP 数据模型到 `PointValue` / `PointConfig` 的映射规则与代表性样例；实现行为见 `docs/DTSP数据源适配器.md`。
 >
 > 事实来源：`crates/comm-core/src/point/model.rs`、`crates/comm-core/src/source.rs`、`crates/comm-core/src/write_back.rs`、`crates/comm-core/src/store/memory.rs`、`crates/comm-points/src/points.rs`、`crates/comm-points/src/validator.rs`、`crates/comm-opcua/src/data_source.rs`、`crates/comm-opcua/src/server/lifecycle.rs`、`docs/点位配置说明.md`、`docs/OPC-UA-工程架构与通信流程设计.md`。
 >
@@ -17,7 +17,7 @@
 | DTSP 仿真核心 | 点位当前值的权威来源；计算遥测值、维护状态与设定值最终结果；决定写入是否被接受 |
 | `PointStore` | 通信层共享的只读镜像/缓存（Value、Quality、Timestamp、Revision），不是业务真值 |
 | OPC UA Server | 把 `PointStore` 暴露为标准地址空间；接收 Client Write / Method 后经校验写入 `PointStore` 并投递写回请求 |
-| DTSP 值源（目标 `comm-simulation`；过渡 `comm-dtsp-source`） | 只做映射与搬运：DTSP 样本 → `CollectorHandle` / `PointUpdateSink`；UA 写回请求 → DTSP 写回调；不直接操作 OPC UA Server |
+| DTSP 值源（`comm-simulation`；旧 `comm-dtsp-source` 待 T10.3 删除） | 只做映射与搬运：DTSP 样本 → `CollectorHandle` / `PointUpdateSink`；UA 写回请求 → DTSP 写回调；不直接操作 OPC UA Server |
 
 约束：
 
@@ -130,7 +130,7 @@ id = "line1.reactor.temperature"   # 必填；在该配置内唯一
 | 复合结构语法糖 | `struct` | 加载期展开为对象 + 子点位，无单一 `PointValue` | 子点位各自标量/数组 | 见 4.6；字段不支持嵌套 `struct` |
 | 自定义 Structure DataType | `structure`（配 `struct_type`） | `Structure(StructureValue)` | 自定义 Structure DataType / -1 | 见 4.6；仅标量字段与枚举字段，整值读写 |
 
-**映射边界**：二维/多维数组、`Union`、ByteString/字节数组、DateTime、UUID、XML/ExtensionObject 透传、带单位缩放的隐式数值转换不在 v1 范围，不自动降级。嵌套结构、结构数组与 `optional` 字段：**契约与 `comm-opcua` 类型系统均支持**，由 `comm-points::DtspMapping` 递归展开为类型规格（见 4.6）；`Union` 不在当前配置类型模型内，不提供映射规格。过渡 `comm-dtsp-source/src/mapping.rs` 仍保留旧限制，待 T10.2 迁入 `comm-simulation` 时改为消费 `comm-points::DtspMapping`。
+**映射边界**：二维/多维数组、`Union`、ByteString/字节数组、DateTime、UUID、XML/ExtensionObject 透传、带单位缩放的隐式数值转换不在 v1 范围，不自动降级。嵌套结构、结构数组与 `optional` 字段：**契约与 `comm-opcua` 类型系统均支持**，由 `comm-points::DtspMapping` 递归展开为类型规格（见 4.6）；`Union` 不在当前配置类型模型内，不提供映射规格。T10.2 的 `comm-simulation/src/dtsp.rs` 已改为消费 `comm-points::DtspMapping`；仍保留在仓库中的旧 `comm-dtsp-source/src/mapping.rs` 仍是旧限制实现，待 T10.3 删除。
 
 ### 4.2 数值合法性
 
@@ -286,7 +286,7 @@ T3.1 发现的接口差距已在 `crates/comm-core/src/source.rs` 补齐：
 ## 9. 实现落点与约束
 
 - T10.1 契约实现位于 `crates/comm-points/src/dtsp.rs`（`DtspMapping` / `DtspPointSpec` / `DtspValueSpec` / `DtspFieldValueSpec` / `DtspStructureSpec` / `DtspEnumSpec` / `DtspMappingError`），`check_points` 示例已构建并校验该映射；单元测试见 `crates/comm-points/tests/dtsp_mapping.rs`；
-- 过渡实现仍位于 `crates/comm-dtsp-source`（只依赖 `comm-core`、`comm-points`），不修改 `comm-opcua` 协议实现；适配器实现 `PointValueSource`，通过 `CollectorHandle` / `PointUpdateSink` 供值，不直接操作 OPC UA Server。目标落点为 `crates/comm-points` + `crates/comm-simulation`。
+- T10.2 运行时实现位于 `crates/comm-simulation/src/dtsp.rs`（只依赖 `comm-core`、`comm-points`），测试见 `crates/comm-simulation/tests/dtsp.rs`（11 个）；不修改 `comm-opcua` 协议实现；适配器实现 `PointValueSource`，通过 `CollectorHandle` / `PointUpdateSink` 供值，不直接操作 OPC UA Server。旧 `crates/comm-dtsp-source` 保留至 T10.3 删除。
 - 回调线程经 `DtspHandle::{publish, publish_with_time, publish_with_quality, publish_bad}` 发布完整样本；写回由 `DtspSource` 内部独立线程消费 `WriteBackQueue` 并调用 `DtspWriteHandler::apply_write`，慢回调不阻塞样本转发。
 - generation 变化时在映射写锁内丢弃旧代次合并样本、重建 `dtsp_id ↔ point_id` 映射并从 `PointStore` 重置最近有效值缓存；写回线程先丢弃旧代次队列，旧请求不发送到新映射。
 - 详细组件、状态语义、现有单测与已移除端到端测试说明见 `docs/DTSP数据源适配器.md`，收敛任务见 `docs/DTSP对接收敛目标.md`。

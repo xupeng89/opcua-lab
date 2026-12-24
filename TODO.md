@@ -9,23 +9,24 @@
 
 ## 当前基线（2026-12-24，async-opcua 迁移后）
 
-- 分支：`feat/reliability-hardening`；最新提交基线 HEAD `58f7ff3 docs: sync async-opcua status and DTSP convergence plan`；工作区包含 T10.1 未提交改动（`comm-points` DTSP 映射契约）。
+- 分支：`feat/reliability-hardening`；最新提交基线 HEAD `d3c89fa feat: add DTSP mapping contract in comm-points`；工作区包含 T10.2 未提交改动（`comm-simulation` DTSP 运行时）。
 - 协议栈：`async-opcua = { version = "=0.20.1", features = ["all"] }`（lib 名 `opcua`）+ Tokio；`open62541`/`open62541-sys`/`crates/open62541` 已移除，无 vendored fork。
 - Workspace 成员：`crates/{comm-config,comm-points,comm-core,comm-simulation,comm-dtsp-source,comm-opcua,comm-mqtt,comm-modbus,comm-tui}`、`apps/{opcua-server,opcua-client,opcua-client-tui,opcua-server-tui,opcua-lds}`。
-- 验证（含 T10.1 工作区改动）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --offline -- -D warnings` 通过；`PATH=/opt/homebrew/bin:$PATH cargo test --workspace --offline` 为 **651 passed / 0 failed / 2 ignored**（macOS 本机 debug 构建）。当前集成测试集中在 `crates/comm-opcua/tests/` 与 `crates/comm-points/tests/dtsp_mapping.rs`；旧 `apps/opcua-server/tests/*` 已随迁移前的 open62541 基线移除。
+- 验证（含 T10.2 工作区改动）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --offline -- -D warnings` 通过；`PATH=/opt/homebrew/bin:$PATH cargo test --workspace --offline` 为 **662 passed / 0 failed / 2 ignored**（macOS 本机 debug 构建）。当前集成测试集中在 `crates/comm-opcua/tests/`、`crates/comm-points/tests/dtsp_mapping.rs` 与 `crates/comm-simulation/tests/dtsp.rs`；旧 `apps/opcua-server/tests/*` 已随迁移前的 open62541 基线移除。
 - 已落地能力：async-opcua Client/Server、多实例共享 `PointStore`、用户名认证/角色授权、绝对与百分比订阅死区、`modify_intervals`、重连恢复（managed 重建连接/订阅）、写入队列、独立标准 LDS `opcua-lds` + mDNS + 局域网扫描、Methods、Events、History（Raw/Modified/AtTime/processed 37 聚合/事件历史/SQLite）、LDS 查询与注册、Server/Client TUI（含 F1/F2/F3 与订阅管理）；类型体系已支持标量/数组/枚举/ObjectType/VariableType/结构（嵌套结构、结构数组、可选字段、整值与字段读写、结构历史）；`[history]` 与点位历史开关可自动热重载。
-- 当前真实缺口：DTSP 适配器未接入运行期（`comm-dtsp-source` 为过渡 crate；T10.1 的 `comm-points::DtspMapping` 契约已完成，T10.2–T10.4 待实施）；服务端 Browse/BrowseNext 角色裁剪未迁回；`points.toml` 非历史配置、入口配置与证书/安全材料的运行期自动重载未迁回；服务端证书热轮换/CRL/OCSP/服务端 CA 链完整校验受 async-opcua 0.20.1 限制；类型 Union、类型成员嵌套/可选成员、事件历史 InView/RelatedTo、Methods 结构体/多维数组/长任务、订阅动态改 deadband/filter、TransferSubscriptions 项目级入口仍缺；迁移后的性能/Soak/故障/Windows 24h/CTT 未验证。
+- 当前真实缺口：DTSP 适配器已迁入 `comm-simulation`（T10.2），但尚未接入运行期（`apps/opcua-server` 仍不构造 DTSP 源，`comm-dtsp-source` 为待 T10.3 退役的过渡 crate；T10.3–T10.4 待实施）；服务端 Browse/BrowseNext 角色裁剪未迁回；`points.toml` 非历史配置、入口配置与证书/安全材料的运行期自动重载未迁回；服务端证书热轮换/CRL/OCSP/服务端 CA 链完整校验受 async-opcua 0.20.1 限制；类型 Union、类型成员嵌套/可选成员、事件历史 InView/RelatedTo、Methods 结构体/多维数组/长任务、订阅动态改 deadband/filter、TransferSubscriptions 项目级入口仍缺；迁移后的性能/Soak/故障/Windows 24h/CTT 未验证。
 - 迁移前 852/501 等基线、旧 1k/10k 性能与 Soak/多客户端证据属于 open62541 时代，仅作历史参考，不能替代 async-opcua 正式验证。
 
 ## 当前剩余任务清单（2026-12-24 重排）
 
 ### P0 — 正确性、安全边界与业务接入
 
-- [~] **T10 DTSP 对接收敛到 `comm-points` + `comm-simulation`（T10.1 已完成，T10.2–T10.4 待实施）**
+- [~] **T10 DTSP 对接收敛到 `comm-points` + `comm-simulation`（T10.1、T10.2 已完成，T10.3–T10.4 待实施）**
     - 目标与职责边界见 `docs/DTSP对接收敛目标.md`：`comm-points` 负责配置/映射契约与类型规格，`comm-simulation` 负责值获取/写回/生命周期；不再扩展 `comm-dtsp-source`，最终退役。
     - [x] T10.1 `comm-points`：提供只读 DTSP 映射规格/索引构建（`dtsp_id ↔ point_id`、类型、可写性、`WriteLimits`），明确嵌套结构/结构数组/可选字段在 DTSP 映射中“支持或配置校验阶段显式拒绝”，补映射与边界单测，保持 `check_points` 样例通过。
         - 结论（2026-12-24）：新增 `crates/comm-points/src/dtsp.rs` 并在 crate 根导出 `DtspMapping` / `DtspPointSpec` / `DtspValueSpec` / `DtspFieldValueSpec` / `DtspStructureSpec` / `DtspEnumSpec` / `DtspMappingError`；`DtspMapping::from_points(&PointsConfig)` 汇总所有带 `dtsp` 的点位，提供配置顺序迭代、`dtsp_id ↔ point_id` 双向索引、`access` / `writable` / `effective_write_limits()` 与递归类型规格。v1 决策：顶层标量/枚举/固定非空长度数值数组/Structure；Structure 字段支持标量、枚举、一维数值数组、嵌套结构、一维结构数组（`value_rank = 1`）与可选字段；`Union` 不在配置模型内明确拒绝。`expand_structs()` 现在显式拒绝 `data_type = "struct"` 点位携带点位级 `dtsp`（映射只能写在字段上），避免展开时静默丢失。`check_points` 示例同时构建并打印 DTSP 映射数量。验证：`comm-points` 95 个单测 + `tests/dtsp_mapping.rs` 12 个测试通过；`docs/dtsp_points_sample.toml`（15 映射）与 `config/points-no-security.toml`（0 映射）`check_points` 通过；fmt/clippy 通过。
-    - T10.2 `comm-simulation`：迁入 `DtspSource` / `DtspHandle` / `DtspWriteHandler` / 独立写回线程 / generation 热重载 / 统计快照；迁移现有 8 个单测并通过；保持零 `comm-opcua` 依赖。
+    - [x] T10.2 `comm-simulation`：迁入 `DtspSource` / `DtspHandle` / `DtspWriteHandler` / 独立写回线程 / generation 热重载 / 统计快照；迁移现有单测并通过；保持零 `comm-opcua` 依赖。
+        - 结论（2026-12-24）：新增 `crates/comm-simulation/src/dtsp.rs`，由 `comm_simulation` 根导出 `DtspSource` / `DtspHandle` / `DtspWriteHandler` / `DtspWriteError` / `DtspStatsSnapshot`；运行时通过 `DtspMapping::from_points(&PointsConfig)` 构建当前 generation 映射，不再复用旧 `comm-dtsp-source/src/mapping.rs`。样本校验支持顶层标量/枚举/固定长度非空数值数组/Structure，以及结构字段标量/枚举/一维数值数组（非空、无固定长度）/嵌套 Structure/一维 Structure 数组/optional 字段（缺省或显式 Null）；写回继续校验 `writable`、类型与 `write_limits`。映射构建失败切换空映射并在下一 generation 恢复。新增 `crates/comm-simulation/tests/dtsp.rs`：迁移旧过渡实现 9 个测试（旧文档误记为 8）+ 2 个新测试（嵌套/可选/字段数组、映射构建失败恢复），共 11 个通过；`comm-simulation` 直接依赖仍只有 `comm-core`、`comm-points`（dev 依赖 `toml`），无 `comm-opcua`。
     - T10.3 `apps/opcua-server`：恢复 `--source dtsp` 与 TUI 透传、`build_source` 接线；移除 `apps/opcua-server/Cargo.toml` 的 `comm-dtsp-source` dev-dependency；在新的测试位置恢复 fake DTSP 端到端测试（Read/Subscription 质量与源时间戳、Bad/恢复、Client Write 写回、generation 热重载丢弃旧请求）；删除 `crates/comm-dtsp-source` 并清 `Cargo.lock`。
     - T10.4 真实 DTSP 环境手工验收（外部阻塞，见 `[?]`）。
 
