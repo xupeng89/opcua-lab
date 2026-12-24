@@ -192,6 +192,17 @@ fn structure_value_round_trips_and_skips_numeric_limits() {
                 name: "Name".into(),
                 value: comm_core::StructureFieldValue::String("pid".into()),
             },
+            comm_core::StructureField {
+                name: "Inner".into(),
+                value: comm_core::StructureFieldValue::Structure(Box::new(
+                    comm_core::StructureValue {
+                        fields: vec![comm_core::StructureField {
+                            name: "X".into(),
+                            value: comm_core::StructureFieldValue::Double(2.5),
+                        }],
+                    },
+                )),
+            },
         ],
     });
     let json = serde_json::to_string(&value).expect("序列化结构值失败");
@@ -288,6 +299,25 @@ fn reject_embedded_nul_strings() {
             Err(PointError::InvalidValue(_))
         ));
     }
+
+    let nested = PointValue::Structure(StructureValue {
+        fields: vec![StructureField {
+            name: "Inner".into(),
+            value: StructureFieldValue::Structure(Box::new(StructureValue {
+                fields: vec![StructureField {
+                    name: "X".into(),
+                    value: StructureFieldValue::Double(f64::NAN),
+                }],
+            })),
+        }],
+    });
+    let error = store
+        .register("Struct", nested)
+        .expect_err("嵌套 Double NaN 应被拒绝");
+    assert!(
+        matches!(error, PointError::InvalidValue(ref message) if message.contains("Inner.X")),
+        "{error}"
+    );
 }
 
 #[test]

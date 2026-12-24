@@ -116,9 +116,7 @@ pub(crate) fn point_initial_value(
                 .iter()
                 .find(|item| item.id == struct_name)
                 .with_context(|| format!("找不到结构类型 {struct_name}"))?;
-            let structure = structure_value_from_toml(value, struct_type, |enum_name| {
-                enums.iter().find(|item| item.id == enum_name)
-            })?;
+            let structure = structure_value_from_toml(value, struct_type, enums, struct_types)?;
             PointValue::Structure(structure)
         }
     };
@@ -127,11 +125,23 @@ pub(crate) fn point_initial_value(
 }
 
 /// TOML 表按结构类型字段顺序解析为内部结构值；点位与类型成员初始值共用。
-pub(crate) fn structure_value_from_toml<'a>(
+pub(crate) fn structure_value_from_toml(
     value: &toml::Value,
     struct_type: &StructTypeConfig,
-    find_enum: impl Fn(&str) -> Option<&'a EnumConfig>,
+    enums: &[EnumConfig],
+    struct_types: &[StructTypeConfig],
 ) -> Result<StructureValue> {
+    structure_value_from_toml_inner(value, struct_type, enums, struct_types, 0)
+}
+
+fn structure_value_from_toml_inner(
+    value: &toml::Value,
+    struct_type: &StructTypeConfig,
+    enums: &[EnumConfig],
+    struct_types: &[StructTypeConfig],
+    depth: usize,
+) -> Result<StructureValue> {
+    anyhow::ensure!(depth <= 32, "结构字段嵌套层级过深（最多 32 层）");
     let table = value.as_table().context("Structure 初始值必须是 TOML 表")?;
     let mut fields = Vec::with_capacity(struct_type.fields.len());
     for field in &struct_type.fields {
@@ -173,11 +183,35 @@ pub(crate) fn structure_value_from_toml<'a>(
                     .enum_type
                     .as_deref()
                     .with_context(|| format!("结构字段 {} 缺少 enum_type", field.name))?;
-                let enum_config = find_enum(enum_name).with_context(|| {
-                    format!("结构字段 {} 找不到枚举类型 {enum_name}", field.name)
-                })?;
+                let enum_config = enums
+                    .iter()
+                    .find(|item| item.id == enum_name)
+                    .with_context(|| {
+                        format!("结构字段 {} 找不到枚举类型 {enum_name}", field.name)
+                    })?;
                 let resolved = enum_config.resolve_value(raw).map_err(anyhow::Error::msg)?;
                 StructureFieldValue::Int32(resolved)
+            }
+            PointDataType::Structure => {
+                let nested_name = field
+                    .struct_type
+                    .as_deref()
+                    .with_context(|| format!("结构字段 {} 缺少 struct_type", field.name))?;
+                let nested_type = struct_types
+                    .iter()
+                    .find(|item| item.id == nested_name)
+                    .with_context(|| {
+                        format!("结构字段 {} 找不到结构类型 {nested_name}", field.name)
+                    })?;
+                let nested = structure_value_from_toml_inner(
+                    raw,
+                    nested_type,
+                    enums,
+                    struct_types,
+                    depth + 1,
+                )
+                .with_context(|| format!("结构字段 {} 初始值无效", field.name))?;
+                StructureFieldValue::Structure(Box::new(nested))
             }
             _ => anyhow::bail!("结构字段 {} 类型不受支持", field.name),
         };
@@ -191,13 +225,34 @@ pub(crate) fn structure_value_from_toml<'a>(
 
 /// 单个结构字段的零值（未配置初始值且无法从旧值保留时使用）。
 #[cfg(test)]
-fn zero_structure_field_value(field: &StructTypeFieldConfig) -> StructureFieldValue {
+fn zero_structure_field_value(
+    field: &StructTypeFieldConfig,
+    struct_types: &[StructTypeConfig],
+) -> StructureFieldValue {
     match field.data_type {
         PointDataType::Boolean => StructureFieldValue::Boolean(false),
         PointDataType::Int32 | PointDataType::Enum => StructureFieldValue::Int32(0),
         PointDataType::Int64 => StructureFieldValue::Int64(0),
         PointDataType::Double => StructureFieldValue::Double(0.0),
         PointDataType::String => StructureFieldValue::String(String::new()),
+        PointDataType::Structure => {
+            let nested = field
+                .struct_type
+                .as_deref()
+                .and_then(|name| struct_types.iter().find(|item| item.id == name))
+                .map(|nested_type| StructureValue {
+                    fields: nested_type
+                        .fields
+                        .iter()
+                        .map(|nested_field| StructureField {
+                            name: nested_field.name.clone(),
+                            value: zero_structure_field_value(nested_field, struct_types),
+                        })
+                        .collect(),
+                })
+                .unwrap_or(StructureValue { fields: Vec::new() });
+            StructureFieldValue::Structure(Box::new(nested))
+        }
         _ => StructureFieldValue::String(String::new()),
     }
 }
@@ -214,6 +269,7 @@ fn field_value_matches(field: &StructTypeFieldConfig, value: &StructureFieldValu
             | (PointDataType::Int64, StructureFieldValue::Int64(_))
             | (PointDataType::Double, StructureFieldValue::Double(_))
             | (PointDataType::String, StructureFieldValue::String(_))
+            | (PointDataType::Structure, StructureFieldValue::Structure(_))
     )
 }
 
@@ -221,6 +277,7 @@ fn field_value_matches(field: &StructTypeFieldConfig, value: &StructureFieldValu
 fn fields_are_compatible(old: &StructTypeFieldConfig, next: &StructTypeFieldConfig) -> bool {
     old.data_type == next.data_type
         && (old.data_type != PointDataType::Enum || old.enum_type == next.enum_type)
+        && (old.data_type != PointDataType::Structure || old.struct_type == next.struct_type)
 }
 
 /// 把旧结构布局下的结构值迁移到新布局：同名字段类型一致时保留当前值，新增或类型变化的
@@ -229,6 +286,7 @@ fn fields_are_compatible(old: &StructTypeFieldConfig, next: &StructTypeFieldConf
 pub(crate) fn migrate_structure_value(
     old_fields: &[StructTypeFieldConfig],
     new_fields: &[StructTypeFieldConfig],
+    struct_types: &[StructTypeConfig],
     old_value: &StructureValue,
     new_default: &StructureValue,
 ) -> StructureValue {
@@ -248,7 +306,7 @@ pub(crate) fn migrate_structure_value(
                         .filter(|value| field_value_matches(field, value))
                         .cloned()
                 })
-                .unwrap_or_else(|| zero_structure_field_value(field));
+                .unwrap_or_else(|| zero_structure_field_value(field, struct_types));
             StructureField {
                 name: field.name.clone(),
                 value,
@@ -337,6 +395,7 @@ display_name = "P"
             description: None,
             data_type,
             enum_type: enum_type.map(str::to_owned),
+            struct_type: None,
         }
     }
 
@@ -378,7 +437,8 @@ display_name = "P"
             ("Gain", StructureFieldValue::Double(1.25)),
             ("Count", StructureFieldValue::Int64(3)),
         ]);
-        let migrated = migrate_structure_value(&old_fields, &new_fields, &old_value, &new_default);
+        let migrated =
+            migrate_structure_value(&old_fields, &new_fields, &[], &old_value, &new_default);
         assert_eq!(
             migrated.fields,
             vec![
@@ -406,6 +466,7 @@ display_name = "P"
         let migrated = migrate_structure_value(
             &new_fields[..1],
             &new_fields,
+            &[],
             &structure(&[]),
             &partial_default,
         );
@@ -430,7 +491,8 @@ display_name = "P"
         let new_fields = vec![struct_field("Mode", PointDataType::Enum, Some("NewMode"))];
         let old_value = structure(&[("Mode", StructureFieldValue::Int32(5))]);
         let new_default = structure(&[("Mode", StructureFieldValue::Int32(1))]);
-        let migrated = migrate_structure_value(&old_fields, &new_fields, &old_value, &new_default);
+        let migrated =
+            migrate_structure_value(&old_fields, &new_fields, &[], &old_value, &new_default);
         assert_eq!(migrated.fields[0].value, StructureFieldValue::Int32(1));
     }
 

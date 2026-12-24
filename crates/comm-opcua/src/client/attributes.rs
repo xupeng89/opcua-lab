@@ -11,7 +11,7 @@ use crate::client::handle::ClientHandle;
 use crate::client::node_ref::NodeRef;
 use crate::mapping::variant_to_string;
 
-/// 结构部字段的标量类型（与服务器支持范围一致；枚举字段按 Int32 存储）。
+/// 结构部字段类型（与服务器支持范围一致；枚举字段按 Int32 存储）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StructFieldKind {
     Boolean,
@@ -20,16 +20,19 @@ pub enum StructFieldKind {
     Double,
     String,
     Enum,
+    Structure,
 }
 
-/// 结构字段元数据（名字 + 标量类型；枚举字段附带取值与标签）。
+/// 结构字段元数据（名字 + 字段类型；枚举带取值与标签，嵌套结构带子 schema）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StructFieldMeta {
     pub name: String,
     pub kind: StructFieldKind,
     pub enum_values: Vec<EnumValue>,
-    /// 字段 DataType 的 NodeId（枚举字段指向自定义枚举类型节点）。
+    /// 字段 DataType 的 NodeId（枚举字段指向自定义枚举类型节点，结构字段指向子结构类型节点）。
     pub type_id: Option<NodeRef>,
+    /// `kind = Structure` 时的嵌套结构 schema。
+    pub structure: Option<Box<StructSchema>>,
 }
 
 impl StructFieldMeta {
@@ -382,8 +385,8 @@ fn enum_strings_from_variant(variant: &Variant) -> Option<Vec<EnumValue>> {
 
 /// 读取自定义 Structure DataType 的字段定义与默认二进制编码节点。
 ///
-/// 非结构类型（`DataTypeDefinition` 不是 `StructureDefinition`，或含数组字段、
-/// 未知字段类型）返回 `Ok(None)`；ns0 内置类型直接跳过。
+/// 支持嵌套自定义结构字段；非结构类型（`DataTypeDefinition` 不是 `StructureDefinition`，
+/// 或含数组字段、未知字段类型、循环引用）返回 `Ok(None)`；ns0 内置类型直接跳过。
 pub async fn read_struct_schema(
     client: &ClientHandle,
     data_type: &NodeRef,
@@ -391,6 +394,26 @@ pub async fn read_struct_schema(
     if data_type.namespace_index() == 0 {
         return Ok(None);
     }
+    let visiting = std::collections::HashSet::new();
+    read_struct_schema_inner(client, data_type, &visiting, 0).await
+}
+
+async fn read_struct_schema_inner(
+    client: &ClientHandle,
+    data_type: &NodeRef,
+    visiting: &std::collections::HashSet<NodeId>,
+    depth: usize,
+) -> Result<Option<StructSchema>> {
+    if data_type.namespace_index() == 0 || depth > 16 {
+        return Ok(None);
+    }
+    let node_id = data_type.as_ua_node_id().clone();
+    if visiting.contains(&node_id) {
+        return Ok(None);
+    }
+    let mut next_visiting = visiting.clone();
+    next_visiting.insert(node_id);
+
     let value = read_attribute(
         client,
         data_type.as_ua_node_id(),
@@ -411,21 +434,37 @@ pub async fn read_struct_schema(
         if field.value_rank != -1 {
             return Ok(None);
         }
-        let (kind, enum_values) = if field.data_type == DataTypeId::Boolean {
-            (StructFieldKind::Boolean, Vec::new())
+        let (kind, enum_values, structure) = if field.data_type == DataTypeId::Boolean {
+            (StructFieldKind::Boolean, Vec::new(), None)
         } else if field.data_type == DataTypeId::Int32 {
-            (StructFieldKind::Int32, Vec::new())
+            (StructFieldKind::Int32, Vec::new(), None)
         } else if field.data_type == DataTypeId::Int64 {
-            (StructFieldKind::Int64, Vec::new())
+            (StructFieldKind::Int64, Vec::new(), None)
         } else if field.data_type == DataTypeId::Double {
-            (StructFieldKind::Double, Vec::new())
+            (StructFieldKind::Double, Vec::new(), None)
         } else if field.data_type == DataTypeId::String {
-            (StructFieldKind::String, Vec::new())
+            (StructFieldKind::String, Vec::new(), None)
         } else if field.data_type.namespace != 0 {
             let field_type = NodeRef::from(field.data_type.clone());
             match read_enum_values(client, &field_type).await? {
-                Some(values) => (StructFieldKind::Enum, values),
-                None => return Ok(None),
+                Some(values) => (StructFieldKind::Enum, values, None),
+                None => {
+                    match Box::pin(read_struct_schema_inner(
+                        client,
+                        &field_type,
+                        &next_visiting,
+                        depth + 1,
+                    ))
+                    .await?
+                    {
+                        Some(nested) => (
+                            StructFieldKind::Structure,
+                            Vec::new(),
+                            Some(Box::new(nested)),
+                        ),
+                        None => return Ok(None),
+                    }
+                }
             }
         } else {
             return Ok(None);
@@ -439,6 +478,7 @@ pub async fn read_struct_schema(
             kind,
             enum_values,
             type_id: Some(NodeRef::from(field.data_type.clone())),
+            structure,
         });
     }
     if fields.is_empty() {

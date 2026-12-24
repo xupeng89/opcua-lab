@@ -956,7 +956,7 @@ fn encode_struct_schema(schema: &StructSchema) -> Result<Value> {
     let fields = schema
         .fields
         .iter()
-        .map(|field| {
+        .map(|field| -> Result<Value> {
             let kind = match field.kind {
                 StructFieldKind::Boolean => "boolean",
                 StructFieldKind::Int32 => "int32",
@@ -964,20 +964,27 @@ fn encode_struct_schema(schema: &StructSchema) -> Result<Value> {
                 StructFieldKind::Double => "double",
                 StructFieldKind::String => "string",
                 StructFieldKind::Enum => "enum",
+                StructFieldKind::Structure => "structure",
             };
             let enum_values = field
                 .enum_values
                 .iter()
                 .map(|entry| json!({"value": entry.value, "label": &entry.label}))
                 .collect::<Vec<_>>();
-            json!({
+            let structure = field
+                .structure
+                .as_deref()
+                .map(encode_struct_schema)
+                .transpose()?;
+            Ok(json!({
                 "name": &field.name,
                 "kind": kind,
                 "enum_values": enum_values,
                 "type_id": field.type_id.as_ref().map(ToString::to_string),
-            })
+                "structure": structure,
+            }))
         })
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>>>()?;
     Ok(json!({
         "type_id": schema.type_id.as_ref().map(ToString::to_string),
         "encoding_id": schema.encoding_id.as_ref().map(ToString::to_string),
@@ -1015,8 +1022,19 @@ fn decode_struct_schema(value: &Value) -> Result<StructSchema> {
             "double" => StructFieldKind::Double,
             "string" => StructFieldKind::String,
             "enum" => StructFieldKind::Enum,
+            "structure" => StructFieldKind::Structure,
             other => bail!("未知结构字段类型: {other}"),
         };
+        let structure = match field.get("structure") {
+            None | Some(Value::Null) => None,
+            Some(raw) => Some(Box::new(decode_struct_schema(raw)?)),
+        };
+        if kind == StructFieldKind::Structure && structure.is_none() {
+            bail!("structure 字段缺少嵌套结构 schema");
+        }
+        if kind != StructFieldKind::Structure && structure.is_some() {
+            bail!("只有 structure 字段才能携带嵌套结构 schema");
+        }
         let enum_values = match field.get("enum_values") {
             None | Some(Value::Null) => Vec::new(),
             Some(Value::Array(items)) => items
@@ -1040,6 +1058,7 @@ fn decode_struct_schema(value: &Value) -> Result<StructSchema> {
             kind,
             enum_values,
             type_id,
+            structure,
         });
     }
     let schema = StructSchema {
@@ -1249,6 +1268,7 @@ mod tests {
                     type_id: Some(NodeRef::from(opcua::types::NodeId::from(
                         opcua::types::DataTypeId::Boolean,
                     ))),
+                    structure: None,
                 },
                 StructFieldMeta {
                     name: "Gain".into(),
@@ -1257,6 +1277,7 @@ mod tests {
                     type_id: Some(NodeRef::from(opcua::types::NodeId::from(
                         opcua::types::DataTypeId::Double,
                     ))),
+                    structure: None,
                 },
                 StructFieldMeta {
                     name: "Mode".into(),
@@ -1272,6 +1293,7 @@ mod tests {
                         },
                     ],
                     type_id: Some(NodeRef::string(2, "ProcessMode")),
+                    structure: None,
                 },
             ],
             type_id: Some(NodeRef::string(2, "ControllerConfig")),
@@ -1325,6 +1347,88 @@ mod tests {
             Some(&Variant::Double(1.5))
         );
         assert_eq!(dynamic.get_field_by_name("Mode"), Some(&Variant::Int32(10)));
+    }
+
+    #[test]
+    fn queued_write_json_round_trips_nested_structure_value() {
+        let inner_schema = StructSchema {
+            fields: vec![StructFieldMeta {
+                name: "X".into(),
+                kind: StructFieldKind::Double,
+                enum_values: Vec::new(),
+                type_id: Some(NodeRef::from(opcua::types::NodeId::from(
+                    opcua::types::DataTypeId::Double,
+                ))),
+                structure: None,
+            }],
+            type_id: Some(NodeRef::string(2, "InnerConfig")),
+            encoding_id: Some(NodeRef::string(2, "InnerConfig__Encoding_DefaultBinary")),
+        };
+        let schema = StructSchema {
+            fields: vec![
+                StructFieldMeta {
+                    name: "Inner".into(),
+                    kind: StructFieldKind::Structure,
+                    enum_values: Vec::new(),
+                    type_id: Some(NodeRef::string(2, "InnerConfig")),
+                    structure: Some(Box::new(inner_schema)),
+                },
+                StructFieldMeta {
+                    name: "Count".into(),
+                    kind: StructFieldKind::Int32,
+                    enum_values: Vec::new(),
+                    type_id: Some(NodeRef::from(opcua::types::NodeId::from(
+                        opcua::types::DataTypeId::Int32,
+                    ))),
+                    structure: None,
+                },
+            ],
+            type_id: Some(NodeRef::string(2, "OuterConfig")),
+            encoding_id: Some(NodeRef::string(2, "OuterConfig__Encoding_DefaultBinary")),
+        };
+        let compiled = CompiledStruct::from_schema(&schema).unwrap();
+        let variant = compiled
+            .parse_json_variant(r#"{"Inner":{"X":1.25},"Count":4}"#)
+            .unwrap();
+        let item = QueuedWrite::new(
+            "nested = {...}",
+            PreparedWrite::new_with_structure(NodeRef::string(2, "nested"), variant, schema),
+            sample_target(),
+            sample_server(),
+            "连接中断",
+            UNIX_EPOCH + Duration::from_millis(1_700_000_000_000),
+        )
+        .with_replay_policy(ReplayPolicy::Idempotent);
+        let json = item.to_json().unwrap();
+        let parsed: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed["value"]["type"], "structure");
+        assert_eq!(parsed["value"]["value"]["Inner"]["X"], Value::from(1.25));
+        assert_eq!(
+            parsed["value"]["schema"]["fields"][0]["kind"],
+            Value::String("structure".into())
+        );
+        assert_eq!(
+            parsed["value"]["schema"]["fields"][0]["structure"]["type_id"],
+            Value::String("ns=2;s=InnerConfig".into())
+        );
+
+        let restored = QueuedWrite::from_json(&json).unwrap();
+        let restored_variant = restored.write.variant().expect("restored variant");
+        let Variant::ExtensionObject(object) = restored_variant else {
+            panic!("恢复后的嵌套结构写入应为 ExtensionObject");
+        };
+        let dynamic = object
+            .inner_as::<DynamicStructure>()
+            .expect("恢复后的结构写入应可解码");
+        let Some(Variant::ExtensionObject(inner_object)) = dynamic.get_field_by_name("Inner")
+        else {
+            panic!("Inner 应为 ExtensionObject");
+        };
+        let inner = inner_object
+            .inner_as::<DynamicStructure>()
+            .expect("Inner 应可解码为 DynamicStructure");
+        assert_eq!(inner.get_field_by_name("X"), Some(&Variant::Double(1.25)));
+        assert_eq!(dynamic.get_field_by_name("Count"), Some(&Variant::Int32(4)));
     }
 
     #[test]

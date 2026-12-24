@@ -6,7 +6,9 @@
 use crate::{
     error::PointError,
     event::{PointEvent, RuntimeEvent},
-    point::{PointMetadata, PointQuality, PointState, PointValue, StructureFieldValue},
+    point::{
+        PointMetadata, PointQuality, PointState, PointValue, StructureFieldValue, StructureValue,
+    },
 };
 use std::{
     collections::HashMap,
@@ -294,30 +296,41 @@ fn validate_value(id: &str, value: &PointValue) -> Result<(), PointError> {
             Ok(())
         }
         PointValue::String(text) => validate_string_value(id, text),
-        PointValue::Structure(structure) => {
-            for field in &structure.fields {
-                match &field.value {
-                    StructureFieldValue::String(text) => {
-                        validate_string_value(id, text).map_err(|_| {
-                            PointError::InvalidValue(format!(
-                                "{id}: 结构字段 {} 的字符串不能包含 NUL 字符",
-                                field.name
-                            ))
-                        })?;
-                    }
-                    StructureFieldValue::Double(number) if !number.is_finite() => {
-                        return Err(PointError::InvalidValue(format!(
-                            "{id}: 结构字段 {} 的 Double 不允许 NaN 或 Infinity",
-                            field.name
-                        )));
-                    }
-                    _ => {}
-                }
-            }
-            Ok(())
-        }
+        PointValue::Structure(structure) => validate_structure_value(id, structure, None),
         _ => Ok(()),
     }
+}
+
+fn validate_structure_value(
+    id: &str,
+    structure: &StructureValue,
+    parent: Option<&str>,
+) -> Result<(), PointError> {
+    for field in &structure.fields {
+        let path = match parent {
+            Some(parent) => format!("{parent}.{}", field.name),
+            None => field.name.clone(),
+        };
+        match &field.value {
+            StructureFieldValue::String(text) => {
+                validate_string_value(id, text).map_err(|_| {
+                    PointError::InvalidValue(format!(
+                        "{id}: 结构字段 {path} 的字符串不能包含 NUL 字符"
+                    ))
+                })?;
+            }
+            StructureFieldValue::Double(number) if !number.is_finite() => {
+                return Err(PointError::InvalidValue(format!(
+                    "{id}: 结构字段 {path} 的 Double 不允许 NaN 或 Infinity"
+                )));
+            }
+            StructureFieldValue::Structure(nested) => {
+                validate_structure_value(id, nested, Some(&path))?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn validate_string_value(id: &str, text: &str) -> Result<(), PointError> {

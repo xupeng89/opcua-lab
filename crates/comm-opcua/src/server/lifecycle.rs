@@ -509,6 +509,34 @@ fn populate_structures(
                     }
                 }
             };
+            let mut waiting_nested = false;
+            for field in &struct_type.fields {
+                if field.data_type != PointDataType::Structure {
+                    continue;
+                }
+                let nested_name = field.struct_type.as_deref().with_context(|| {
+                    format!(
+                        "结构 {} 字段 {} 缺少 struct_type",
+                        struct_type.id, field.name
+                    )
+                })?;
+                let nested = points
+                    .struct_type_by_reference(nested_name)
+                    .with_context(|| {
+                        format!(
+                            "结构 {} 字段 {} 引用的结构类型 {nested_name} 不存在",
+                            struct_type.id, field.name
+                        )
+                    })?;
+                if !resolved.contains_key(&nested.id) {
+                    waiting_nested = true;
+                    break;
+                }
+            }
+            if waiting_nested {
+                unresolved.push(struct_type);
+                continue;
+            }
             let node_id = NodeId::new(ns, struct_type.id.as_str());
             let encoding_node_id = NodeId::new(
                 ns,
@@ -524,6 +552,29 @@ fn populate_structures(
                         enum_nodes.get(enum_type).cloned().with_context(|| {
                             format!(
                                 "结构 {} 字段 {} 引用的枚举类型 {enum_type} 未注册",
+                                struct_type.id, field.name
+                            )
+                        })?
+                    }
+                    PointDataType::Structure => {
+                        let nested_name = field.struct_type.as_deref().with_context(|| {
+                            format!(
+                                "结构 {} 字段 {} 缺少 struct_type",
+                                struct_type.id, field.name
+                            )
+                        })?;
+                        let nested =
+                            points
+                                .struct_type_by_reference(nested_name)
+                                .with_context(|| {
+                                    format!(
+                                        "结构 {} 字段 {} 引用的结构类型 {nested_name} 不存在",
+                                        struct_type.id, field.name
+                                    )
+                                })?;
+                        resolved.get(&nested.id).cloned().with_context(|| {
+                            format!(
+                                "结构 {} 字段 {} 引用的结构类型 {nested_name} 未注册",
                                 struct_type.id, field.name
                             )
                         })?
@@ -583,7 +634,7 @@ fn populate_structures(
         }
         anyhow::ensure!(
             unresolved.len() < before,
-            "StructType super_type 无法解析：父类型不存在或存在循环依赖"
+            "StructType super_type 或嵌套结构字段无法解析：依赖不存在或存在循环引用"
         );
         pending = unresolved;
     }
@@ -1004,62 +1055,122 @@ fn build_structure_codecs(
 ) -> Result<HashMap<String, Arc<CompiledStruct>>> {
     let mut codecs = HashMap::with_capacity(points.struct_types.len());
     for struct_type in &points.struct_types {
-        let type_node = struct_nodes
-            .get(&struct_type.id)
-            .with_context(|| format!("结构类型 {} 缺少地址空间节点", struct_type.id))?;
-        let encoding_node = NodeId::new(
-            type_node.namespace,
-            format!("{}__Encoding_DefaultBinary", struct_type.id).as_str(),
-        );
-        let mut fields = Vec::with_capacity(struct_type.fields.len());
-        for field in &struct_type.fields {
-            let (kind, field_type) = match field.data_type {
-                PointDataType::Boolean => {
-                    (StructFieldKind::Boolean, NodeId::from(DataTypeId::Boolean))
-                }
-                PointDataType::Int32 => (StructFieldKind::Int32, NodeId::from(DataTypeId::Int32)),
-                PointDataType::Int64 => (StructFieldKind::Int64, NodeId::from(DataTypeId::Int64)),
-                PointDataType::Double => {
-                    (StructFieldKind::Double, NodeId::from(DataTypeId::Double))
-                }
-                PointDataType::String => {
-                    (StructFieldKind::String, NodeId::from(DataTypeId::String))
-                }
-                PointDataType::Enum => {
-                    let enum_name = field.enum_type.as_deref().with_context(|| {
-                        format!("结构 {} 字段 {} 缺少 enum_type", struct_type.id, field.name)
-                    })?;
-                    let enum_node = enum_nodes.get(enum_name).with_context(|| {
-                        format!(
-                            "结构 {} 字段 {} 引用的枚举类型 {enum_name} 未注册",
-                            struct_type.id, field.name
-                        )
-                    })?;
-                    (StructFieldKind::Enum, enum_node.clone())
-                }
-                other => bail!(
-                    "结构 {} 字段 {} 不支持数据类型 {other:?}",
-                    struct_type.id,
-                    field.name
-                ),
-            };
-            fields.push(StructFieldMeta {
-                name: field.name.clone(),
-                kind,
-                enum_values: Vec::new(),
-                type_id: Some(NodeRef::from(field_type)),
-            });
-        }
-        let schema = StructSchema {
-            fields,
-            type_id: Some(NodeRef::from(type_node.clone())),
-            encoding_id: Some(NodeRef::from(encoding_node)),
-        };
+        let schema = build_struct_schema(struct_type, points, struct_nodes, enum_nodes, 0)?;
         let codec = CompiledStruct::from_schema(&schema)
             .with_context(|| format!("构造结构类型 {} 编解码器失败", struct_type.id))?;
         codecs.insert(struct_type.id.clone(), Arc::new(codec));
     }
     Ok(codecs)
+}
+
+fn build_struct_schema(
+    struct_type: &comm_points::StructTypeConfig,
+    points: &PointsConfig,
+    struct_nodes: &HashMap<String, NodeId>,
+    enum_nodes: &HashMap<String, NodeId>,
+    depth: usize,
+) -> Result<StructSchema> {
+    anyhow::ensure!(
+        depth <= 32,
+        "结构类型 {} 嵌套层级过深（最多 32 层）",
+        struct_type.id
+    );
+    let type_node = struct_nodes
+        .get(&struct_type.id)
+        .with_context(|| format!("结构类型 {} 缺少地址空间节点", struct_type.id))?;
+    let encoding_node = NodeId::new(
+        type_node.namespace,
+        format!("{}__Encoding_DefaultBinary", struct_type.id).as_str(),
+    );
+    let mut fields = Vec::with_capacity(struct_type.fields.len());
+    for field in &struct_type.fields {
+        let (kind, field_type, structure) = match field.data_type {
+            PointDataType::Boolean => (
+                StructFieldKind::Boolean,
+                NodeId::from(DataTypeId::Boolean),
+                None,
+            ),
+            PointDataType::Int32 => (
+                StructFieldKind::Int32,
+                NodeId::from(DataTypeId::Int32),
+                None,
+            ),
+            PointDataType::Int64 => (
+                StructFieldKind::Int64,
+                NodeId::from(DataTypeId::Int64),
+                None,
+            ),
+            PointDataType::Double => (
+                StructFieldKind::Double,
+                NodeId::from(DataTypeId::Double),
+                None,
+            ),
+            PointDataType::String => (
+                StructFieldKind::String,
+                NodeId::from(DataTypeId::String),
+                None,
+            ),
+            PointDataType::Enum => {
+                let enum_name = field.enum_type.as_deref().with_context(|| {
+                    format!("结构 {} 字段 {} 缺少 enum_type", struct_type.id, field.name)
+                })?;
+                let enum_node = enum_nodes.get(enum_name).with_context(|| {
+                    format!(
+                        "结构 {} 字段 {} 引用的枚举类型 {enum_name} 未注册",
+                        struct_type.id, field.name
+                    )
+                })?;
+                (StructFieldKind::Enum, enum_node.clone(), None)
+            }
+            PointDataType::Structure => {
+                let nested_name = field.struct_type.as_deref().with_context(|| {
+                    format!(
+                        "结构 {} 字段 {} 缺少 struct_type",
+                        struct_type.id, field.name
+                    )
+                })?;
+                let nested_type =
+                    points
+                        .struct_type_by_reference(nested_name)
+                        .with_context(|| {
+                            format!(
+                                "结构 {} 字段 {} 引用的结构类型 {nested_name} 不存在",
+                                struct_type.id, field.name
+                            )
+                        })?;
+                let nested_node = struct_nodes.get(&nested_type.id).with_context(|| {
+                    format!(
+                        "结构 {} 字段 {} 引用的结构类型 {nested_name} 未注册",
+                        struct_type.id, field.name
+                    )
+                })?;
+                let nested_schema =
+                    build_struct_schema(nested_type, points, struct_nodes, enum_nodes, depth + 1)?;
+                (
+                    StructFieldKind::Structure,
+                    nested_node.clone(),
+                    Some(Box::new(nested_schema)),
+                )
+            }
+            other => bail!(
+                "结构 {} 字段 {} 不支持数据类型 {other:?}",
+                struct_type.id,
+                field.name
+            ),
+        };
+        fields.push(StructFieldMeta {
+            name: field.name.clone(),
+            kind,
+            enum_values: Vec::new(),
+            type_id: Some(NodeRef::from(field_type)),
+            structure,
+        });
+    }
+    Ok(StructSchema {
+        fields,
+        type_id: Some(NodeRef::from(type_node.clone())),
+        encoding_id: Some(NodeRef::from(encoding_node)),
+    })
 }
 
 /// 为单个 Server 实例注册 mDNS 服务（best-effort：多播被系统/防火墙拦住时只打日志，不阻断启动）。

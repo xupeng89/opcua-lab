@@ -60,21 +60,24 @@ fn value_to_json(value: &PointValue) -> Value {
         PointValue::Int32Array(values) => {
             Value::Array(values.iter().map(|value| Value::from(*value)).collect())
         }
-        PointValue::Structure(structure) => {
-            let mut object = Map::new();
-            for field in &structure.fields {
-                let value = match &field.value {
-                    comm_core::StructureFieldValue::Boolean(v) => Value::from(*v),
-                    comm_core::StructureFieldValue::Int32(v) => Value::from(*v),
-                    comm_core::StructureFieldValue::Int64(v) => Value::from(*v),
-                    comm_core::StructureFieldValue::Double(v) => Value::from(*v),
-                    comm_core::StructureFieldValue::String(v) => Value::String(v.clone()),
-                };
-                object.insert(field.name.clone(), value);
-            }
-            Value::Object(object)
-        }
+        PointValue::Structure(structure) => structure_value_to_json(structure),
     }
+}
+
+fn structure_value_to_json(structure: &comm_core::StructureValue) -> Value {
+    let mut object = Map::new();
+    for field in &structure.fields {
+        let value = match &field.value {
+            comm_core::StructureFieldValue::Boolean(v) => Value::from(*v),
+            comm_core::StructureFieldValue::Int32(v) => Value::from(*v),
+            comm_core::StructureFieldValue::Int64(v) => Value::from(*v),
+            comm_core::StructureFieldValue::Double(v) => Value::from(*v),
+            comm_core::StructureFieldValue::String(v) => Value::String(v.clone()),
+            comm_core::StructureFieldValue::Structure(v) => structure_value_to_json(v),
+        };
+        object.insert(field.name.clone(), value);
+    }
+    Value::Object(object)
 }
 
 fn unix_millis(time: SystemTime) -> u64 {
@@ -165,6 +168,9 @@ fn convert_structure(raw: &Value, current: &StructureValue) -> Result<StructureV
             StructureFieldValue::Int64(_) => StructureFieldValue::Int64(as_i64(raw_field)?),
             StructureFieldValue::Double(_) => StructureFieldValue::Double(as_f64(raw_field)?),
             StructureFieldValue::String(_) => StructureFieldValue::String(as_string(raw_field)?),
+            StructureFieldValue::Structure(template) => {
+                StructureFieldValue::Structure(Box::new(convert_structure(raw_field, template)?))
+            }
         };
         fields.push(StructureField {
             name: field.name.clone(),
@@ -408,6 +414,47 @@ mod tests {
             assert!(
                 decode_value(invalid, &current).is_err(),
                 "非法结构下行应被拒绝: {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_structure_encodes_and_decodes_recursively() {
+        let nested_structure = |x: f64| {
+            PointValue::Structure(comm_core::StructureValue {
+                fields: vec![comm_core::StructureField {
+                    name: "Inner".into(),
+                    value: comm_core::StructureFieldValue::Structure(Box::new(
+                        comm_core::StructureValue {
+                            fields: vec![comm_core::StructureField {
+                                name: "X".into(),
+                                value: comm_core::StructureFieldValue::Double(x),
+                            }],
+                        },
+                    )),
+                }],
+            })
+        };
+        let current = nested_structure(1.0);
+        let encoded = encode(&state(current.clone()));
+        let parsed: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(parsed["value"], serde_json::json!({"Inner":{"X":1.0}}));
+
+        let payload = r#"{"value":{"Inner":{"X":2.5}}}"#;
+        assert_eq!(
+            decode_value(payload, &current).unwrap(),
+            nested_structure(2.5)
+        );
+
+        for invalid in [
+            r#"{"value":{"Inner":1}}"#,
+            r#"{"value":{"Inner":{}}}"#,
+            r#"{"value":{"Inner":{"X":"bad"}}}"#,
+            r#"{"value":{"Inner":{"X":1.0,"Extra":1}}}"#,
+        ] {
+            assert!(
+                decode_value(invalid, &current).is_err(),
+                "非法嵌套结构下行应被拒绝: {invalid}"
             );
         }
     }

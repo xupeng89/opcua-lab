@@ -1178,19 +1178,7 @@ fn history_sample_from_value(
         comm_core::PointValue::DoubleArray(numbers) if numbers.iter().any(|n| !n.is_finite()) => {
             return Err(StatusCode::BadInvalidArgument);
         }
-        comm_core::PointValue::Structure(structure) => {
-            for field in &structure.fields {
-                match &field.value {
-                    comm_core::StructureFieldValue::Double(number) if !number.is_finite() => {
-                        return Err(StatusCode::BadInvalidArgument);
-                    }
-                    comm_core::StructureFieldValue::String(text) if text.contains('\0') => {
-                        return Err(StatusCode::BadInvalidArgument);
-                    }
-                    _ => {}
-                }
-            }
-        }
+        comm_core::PointValue::Structure(structure) => validate_structure_sample(structure)?,
         _ => {}
     }
     Ok(HistorySample {
@@ -1200,6 +1188,24 @@ fn history_sample_from_value(
         quality: status_to_quality(value.status),
         modification: None,
     })
+}
+
+fn validate_structure_sample(structure: &comm_core::StructureValue) -> Result<(), StatusCode> {
+    for field in &structure.fields {
+        match &field.value {
+            comm_core::StructureFieldValue::Double(number) if !number.is_finite() => {
+                return Err(StatusCode::BadInvalidArgument);
+            }
+            comm_core::StructureFieldValue::String(text) if text.contains('\0') => {
+                return Err(StatusCode::BadInvalidArgument);
+            }
+            comm_core::StructureFieldValue::Structure(nested) => {
+                validate_structure_sample(nested)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn aggregate_kind(node_id: &NodeId) -> Option<AggregateKind> {

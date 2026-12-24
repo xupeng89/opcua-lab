@@ -112,7 +112,7 @@ impl PointIoType {
     }
 }
 
-/// 配置级 Structure DataType 定义（标量字段 + 配置内枚举字段）。
+/// 配置级 Structure DataType 定义（支持标量、配置内枚举与嵌套结构字段）。
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StructTypeConfig {
@@ -137,18 +137,21 @@ impl StructTypeConfig {
     }
 }
 
-/// Structure DataType 的字段定义；支持内置标量类型与配置内枚举。
+/// Structure DataType 的字段定义；支持内置标量、配置内枚举与嵌套结构。
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StructTypeFieldConfig {
     pub name: String,
     #[serde(default)]
     pub description: Option<String>,
-    /// 支持内置标量（boolean/int32/int64/double/string）及 `enum`。
+    /// 支持内置标量（boolean/int32/int64/double/string）、`enum` 及 `structure`。
     pub data_type: PointDataType,
     /// `data_type = "enum"` 时必填，指向配置内 `[[enums]]` 的 id。
     #[serde(default)]
     pub enum_type: Option<String>,
+    /// `data_type = "structure"` 时必填，指向配置内 `[[struct_types]]` 的 id。
+    #[serde(default)]
+    pub struct_type: Option<String>,
 }
 
 /// 类型节点的成员变量声明（实例声明模板）：实例化类型时作为 Mandatory 子节点复制到实例。

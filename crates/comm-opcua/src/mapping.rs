@@ -590,6 +590,9 @@ pub fn structure_fields_debug(fields: &[StructureField]) -> String {
                 StructureFieldValue::Int64(v) => v.to_string(),
                 StructureFieldValue::Double(v) => v.to_string(),
                 StructureFieldValue::String(v) => v.clone(),
+                StructureFieldValue::Structure(v) => {
+                    format!("{{{}}}", structure_fields_debug(&v.fields))
+                }
             };
             format!("{}={value}", field.name)
         })

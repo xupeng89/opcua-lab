@@ -199,6 +199,7 @@ fn struct_field_value(field: &StructFieldMeta) -> String {
         StructFieldKind::Double => "double",
         StructFieldKind::String => "string",
         StructFieldKind::Enum => "enum",
+        StructFieldKind::Structure => "structure",
     };
     if field.enum_values.is_empty() {
         kind.into()
