@@ -1,4 +1,5 @@
 pub mod domain;
+pub mod dtsp;
 pub mod edit;
 pub mod events;
 pub mod loader;
@@ -9,6 +10,10 @@ pub mod validator;
 pub use domain::{
     AccessLevel, ENGINEERING_UNIT_NAMESPACE_URI, EngineeringRange, EngineeringUnit,
     UserAccessLevel, WriteLimits, is_io_type_compatible,
+};
+pub use dtsp::{
+    DtspEnumSpec, DtspFieldSpec, DtspFieldValueSpec, DtspMapping, DtspMappingError, DtspPointSpec,
+    DtspStructureSpec, DtspValueSpec,
 };
 pub use edit::*;
 pub use events::*;

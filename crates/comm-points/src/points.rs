@@ -475,6 +475,12 @@ impl PointsConfig {
             if point.simulation.is_some() {
                 return Err(format!("{}: 结构体不支持 simulation", point.id));
             }
+            if point.dtsp.is_some() {
+                return Err(format!(
+                    "{}: 结构体不支持点位级 dtsp，DTSP 映射请配置在字段上",
+                    point.id
+                ));
+            }
 
             // 结构体节点本身是 Object，字段是其 HasComponent 子变量。
             self.objects.push(ObjectConfig {

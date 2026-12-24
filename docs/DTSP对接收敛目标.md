@@ -1,6 +1,6 @@
 # DTSP 对接收敛目标
 
-> 状态：**架构目标，尚未实施**（2026-12-24 确认）。当前仓库中的 `crates/comm-dtsp-source` 是迁移前遗留的过渡实现；后续 DTSP 对接不再扩展该 crate，而是收敛到 `crates/comm-points` 与 `crates/comm-simulation` 两个职责点。
+> 状态：**部分实施**（2026-12-24）：T10.1 已在 `crates/comm-points` 落地 DTSP 映射契约（`DtspMapping`）；T10.2–T10.4 待实施。当前仓库中的 `crates/comm-dtsp-source` 仍是迁移前遗留的过渡实现，**尚未退役且未接入运行期**；后续 DTSP 对接不再扩展该 crate，而是收敛到 `crates/comm-points` 与 `crates/comm-simulation` 两个职责点。
 
 ## 1. 目标与职责划分
 
@@ -17,7 +17,7 @@ DTSP 对接只保留两处落点：
 
 | 位置 | 当前内容 | 问题 |
 | --- | --- | --- |
-| `crates/comm-points` | `DtspPointConfig`、`PointConfig.dtsp`、`StructFieldConfig.dtsp`、`expand_structs()` 复制字段级映射、`validator.rs` 校验 `dtsp.id` 非空/NUL/唯一及 `telemetry`/`status` 只读 | 仅完成配置层校验，尚未提供可供值源复用的类型化映射规格；`comm-dtsp-source` 仍直接读取 `PointsConfig` 并重复遍历类型定义 |
+| `crates/comm-points` | `DtspPointConfig`、`PointConfig.dtsp`、`StructFieldConfig.dtsp`、`expand_structs()` 复制字段级映射、`validator.rs` 校验 `dtsp.id` 非空/NUL/唯一及 `telemetry`/`status` 只读；**T10.1 已新增 `src/dtsp.rs`**，提供 `DtspMapping` 只读规格与双向索引，并在 `expand_structs()` 显式拒绝结构语法糖的点位级 `dtsp` | 映射契约为值源准备完毕，但 `comm-dtsp-source` 过渡实现尚未改为消费 `DtspMapping`（T10.2），运行期仍未接线 |
 | `crates/comm-simulation` | 只有 `SimulationSource` 与 `StaticSource` | 尚无 DTSP 数据源、发布句柄、写回线程与统计 |
 | `crates/comm-dtsp-source` | `DtspSource`、`DtspHandle`、`DtspWriteHandler`、`mapping.rs`（约 8 个单测） | 过渡 crate；`apps/opcua-server` 运行期 `SourceKind` 只有 `simulation` / `static` / `modbus`，`build_source` 不构造 `DtspSource`；仅在 `apps/opcua-server/Cargo.toml` 的 `dev-dependencies` 中残留引用，相关 fake producer 端到端测试已随旧 `apps/opcua-server/tests` 移除 |
 | `crates/comm-dtsp-source/src/mapping.rs` | 支持标量、枚举、`DoubleArray` / `Int32Array` 及结构中 Boolean/Int32/Int64/Double/String/Enum 标量字段 | 明确拒绝嵌套结构、结构数组、`value_rank = 1` 结构字段与 `optional` 字段；与 `comm-opcua` 当前已具备的嵌套结构、结构数组、可选字段能力不一致 |
@@ -26,13 +26,13 @@ DTSP 对接只保留两处落点：
 
 ### 3.1 `comm-points`：配置与映射契约
 
-建议在 `comm-points` 内新增独立模块（例如 `src/dtsp.rs`，并在 crate 根重导出），提供只读、可克隆/可跨线程传递的映射描述，避免运行时适配器自行解释配置结构：
+已落地 `crates/comm-points/src/dtsp.rs`（crate 根重导出），提供只读、可克隆/可跨线程传递的映射描述，避免运行时适配器自行解释配置结构：
 
-- 从 `PointsConfig` 汇总所有带 `dtsp.id` 的点位（含已展开的点位），生成 `dtsp_id` 唯一索引与 `point_id → dtsp 规格` 索引；
-- 每个规格至少包含：`dtsp_id`、`point_id`、点位数据类型（含数组长度、枚举取值集合、结构字段规格）、映射是否可写、写入限制（`WriteLimits`）与点位 `access`；
-- 类型规格应与 `comm-opcua` 现有能力对齐，并明确 DTSP 映射 v1 的支持边界：嵌套结构、结构数组、`optional` 字段、`Union` 是“支持”还是“明确拒绝并在配置校验阶段报错”，不能留到运行时静默丢失；
-- `expand_structs()` 保持字段级 `dtsp` 复制语义；`validator.rs` 保持现有 `dtsp.id` 与只读约束，并在需要时补充类型规格可构建性校验；
-- 映射规格构建失败应返回可定位到点位/字段的结构化错误，不在运行时 panic。
+- `DtspMapping::from_points(&PointsConfig)` 汇总所有带 `dtsp.id` 的点位（含已展开的点位），生成 `dtsp_id` 唯一索引与 `point_id → dtsp 规格` 索引；`iter()` 按配置顺序遍历，`get_by_dtsp_id` / `get_by_point_id` 返回 `Arc<DtspPointSpec>`；
+- `DtspPointSpec` 包含 `dtsp_id`、`point_id`、`access`、`writable`、`write_limits: Option<WriteLimits>` 与 `DtspValueSpec`；`DtspValueSpec` 表达顶层标量/枚举/固定长度数组/`Structure`，`DtspStructureSpec` 递归描述字段（`DtspFieldSpec` 含 `name` / `optional` / `DtspFieldValueSpec`）；
+- v1 边界已明确：顶层 `DoubleArray` / `Int32Array` 长度取 `initial_value` 且非空；Structure 字段支持标量、枚举、一维数值数组、嵌套结构、一维结构数组（`value_rank = 1`）与 `optional` 字段，字段数值数组与结构数组无类型级固定长度（运行期按一维、非空等规则校验）；`Union` 不在当前配置/协议类型能力内，不提供映射规格；
+- `expand_structs()` 保持字段级 `dtsp` 复制语义，并显式拒绝 `data_type = "struct"` 的点位级 `dtsp`（避免展开后静默丢失）；`validator.rs` 保持现有 `dtsp.id` 与只读约束；
+- 构建失败返回 `DtspMappingError { point_id, message }`（`Display` 带点位前缀），不在运行时 panic；`check_points` 示例会同时构建映射并报告映射数量。
 
 `comm-points` 不启动线程、不持有 `DtspHandle`、不消费 `PointUpdateSink`，确保配置层可被 `opcua-server`、Server TUI 与未来工具复用。
 
@@ -60,7 +60,7 @@ DTSP 对接只保留两处落点：
 
 | 编号 | 任务 | 验收 |
 | --- | --- | --- |
-| T10.1 | `comm-points` 收口配置/映射契约与类型规格（含嵌套/结构数组/可选字段支持或显式拒绝的决策） | 映射规格单测：标量、枚举、数组、结构、嵌套/数组/可选字段边界、重复 `dtsp_id`、只读约束、结构字段展开；现有 `check_points` 样例通过 |
+| T10.1 ✅ | `comm-points` 收口配置/映射契约与类型规格（含嵌套/结构数组/可选字段支持或显式拒绝的决策） | 已完成（2026-12-24）：`DtspMapping` + 12 个映射单测 + `check_points` 样例通过 |
 | T10.2 | `comm-simulation` 收口 `DtspSource` / `DtspHandle` / `DtspWriteHandler` / 写回线程 / generation / 统计 | 原 `comm-dtsp-source` 8 个单测迁移并保持通过；`comm-simulation` 不新增 `comm-opcua` 依赖 |
 | T10.3 | `apps/opcua-server` 恢复 `--source dtsp` 接线与 fake DTSP 端到端测试，移除 `comm-dtsp-source` | 新端到端测试覆盖 Read/Subscription 值质量与源时间戳、断开恢复、Client Write 触发写回调、generation 热重载旧映射不再写新点位；workspace 无残留引用 |
 | T10.4 | 真实 DTSP 环境手工验收（外部阻塞） | 记录 DTSP 版本/配置、正常/断线/恢复、源时间戳精度、写回受理与拒绝、热重载结果 |

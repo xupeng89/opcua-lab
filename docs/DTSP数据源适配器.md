@@ -2,7 +2,7 @@
 
 > 状态（2026-12-24）：`crates/comm-dtsp-source` 是迁移前遗留的**过渡实现**，当前未接入 `apps/opcua-server` 运行期（`SourceKind` 只有 `simulation` / `static` / `modbus`），仅保留 crate 自身 8 个单测；原 `apps/opcua-server/tests/source.rs` 的 fake DTSP producer 端到端用例已随旧集成测试目录移除。
 >
-> **目标架构**：后续 DTSP 对接收敛到 `crates/comm-points`（配置/映射契约）与 `crates/comm-simulation`（值获取/写回/生命周期），并退役 `comm-dtsp-source`，详见 [`DTSP对接收敛目标.md`](./DTSP对接收敛目标.md)。本文记录过渡实现的现有行为，供 T10.2 迁移对照；退役前不再扩展新能力。映射契约与规则见 `docs/DTSP-点位映射契约.md`；真实 DTSP 环境手工验收尚未执行。
+> **目标架构**：后续 DTSP 对接收敛到 `crates/comm-points`（配置/映射契约）与 `crates/comm-simulation`（值获取/写回/生命周期），并退役 `comm-dtsp-source`，详见 [`DTSP对接收敛目标.md`](./DTSP对接收敛目标.md)。**T10.1 已在 `comm-points` 落地 `DtspMapping` 契约**（支持嵌套结构/结构数组/可选字段，`Union` 明确不在范围）；本文记录尚未迁移的过渡实现行为，供 T10.2 对照；退役前不再扩展新能力。映射契约与规则见 `docs/DTSP-点位映射契约.md`；真实 DTSP 环境手工验收尚未执行。
 
 ## 1. 边界与依赖
 
@@ -104,7 +104,7 @@ impl DtspHandle {
 - 真实 OPC UA Client 写入 `read_write` 设定值点位：`PointStore` 更新、独立写回线程触发写回调并收到正确 `dtsp_id` 与值、DTSP 再次发布权威值后 Read 值与源时间戳更新；
 - generation 热重载：旧代次待写回请求被丢弃、旧 DTSP ID 样本不再更新点位、新 DTSP ID 样本与写入路由到新映射。
 
-**已知类型边界**：过渡实现的 `mapping.rs` 仅支持标量、枚举、`DoubleArray` / `Int32Array` 及结构中的 Boolean/Int32/Int64/Double/String/Enum 标量字段；嵌套结构、结构数组、`value_rank = 1` 结构字段与 `optional` 字段当前会被拒绝。收敛时需要在 T10.1 明确对齐 `comm-opcua` 现有能力或继续在契约层显式拒绝。
+**已知类型边界**：T10.1 的 `comm-points::DtspMapping` 已支持嵌套结构、结构数组（`value_rank = 1`）、可选字段、字段数值数组，并明确 `Union` 不在范围；但**过渡实现 `comm-dtsp-source/src/mapping.rs` 仍只支持标量、枚举、`DoubleArray` / `Int32Array` 及结构中的标量字段**，嵌套结构/结构数组/`optional` 字段仍会被拒绝。T10.2 迁入 `comm-simulation` 时改为消费 `comm-points::DtspMapping`，以新契约为准。
 
 真实 DTSP 环境手工验收（未执行，T10.4）：
 
