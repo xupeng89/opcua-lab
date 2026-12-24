@@ -174,7 +174,12 @@ async fn server_history_raw_read_timestamps_bounds_and_pagination() {
     let page = wait_for_history_len(&client, &temp, 4).await;
     assert_eq!(double_value(&page), vec![10.0, 20.0, 30.0, 40.0]);
     for (index, value) in page.values.iter().enumerate() {
-        assert_eq!(value.status, StatusCode::Good);
+        assert_eq!(
+            value.status.bits() & 0x0000_0403,
+            0x0000_0400,
+            "raw HistoryRead 应设置 DataValue/Raw 信息位: {:#010x}",
+            value.status.bits()
+        );
         assert_eq!(
             history_source_time(value),
             Some(base + Duration::from_secs(index as u64)),
@@ -715,7 +720,21 @@ async fn server_history_read_at_time() {
     assert_eq!(page.values.len(), 4);
     assert_eq!(page.values[0].status, StatusCode::BadNoData);
     assert!(page.values[0].value.is_none());
-    assert_eq!(page.values[1].status, StatusCode::Good);
+    assert_eq!(
+        page.values[1].status.bits() & 0x0000_0403,
+        0x0000_0402,
+        "插值时刻应设置 DataValue/Interpolated 信息位"
+    );
+    assert_eq!(
+        page.values[2].status.bits() & 0x0000_0403,
+        0x0000_0400,
+        "精确命中样本应设置 DataValue/Raw 信息位"
+    );
+    assert_eq!(
+        page.values[3].status.bits() & 0x0000_0403,
+        0x0000_0402,
+        "保持值时刻应设置 DataValue/Interpolated 信息位"
+    );
     let mut numbers = Vec::new();
     for value in &page.values[1..] {
         match value.value.as_ref() {
@@ -741,6 +760,12 @@ async fn server_history_read_at_time() {
         other => panic!("预期保持值 10.0，实际 {other:?}"),
     }
     assert_eq!(simple.values[0].status, StatusCode::BadNoData);
+    assert_eq!(simple.values[0].status, StatusCode::BadNoData);
+    assert_eq!(
+        simple.values[1].status.bits() & 0x0000_0403,
+        0x0000_0402,
+        "useSimpleBounds 保持值应设置 DataValue/Interpolated 信息位"
+    );
 
     client.disconnect().await.expect("disconnect");
     server.shutdown().await.expect("server shutdown");
@@ -822,6 +847,13 @@ async fn server_history_read_modified_and_clear_modified() {
             .values
             .iter()
             .all(|value| value.modification.user_name.is_none())
+    );
+    assert!(
+        first
+            .values
+            .iter()
+            .all(|value| { value.value.status.bits() & 0x0000_0403 == 0x0000_0400 }),
+        "readModified 应设置 DataValue/Raw 信息位"
     );
     let continuation = first.continuation_point.expect("next continuation point");
     let second = continue_history_modified(&client, temp.clone(), &options, continuation)
@@ -915,6 +947,11 @@ async fn server_history_read_processed_aggregates_and_pagination() {
     .await
     .expect("average");
     assert_eq!(average.values.len(), 1);
+    assert_eq!(
+        average.values[0].status.bits() & 0x0000_0403,
+        0x0000_0401,
+        "聚合结果应设置 DataValue/Calculated 信息位"
+    );
     match average.values[0].value.as_ref() {
         Some(Variant::Double(value)) => assert!((value - 2.5).abs() < 1e-9),
         other => panic!("预期 Double，实际 {other:?}"),

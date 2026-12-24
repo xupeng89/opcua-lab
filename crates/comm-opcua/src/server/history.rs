@@ -82,6 +82,8 @@ pub struct AtTimeEntry {
     pub requested_at: SystemTime,
     /// 该时刻的值；早于首条样本时为 `None`（对应 `BadNoData`）。
     pub sample: Option<HistorySample>,
+    /// 结果是否由插值或保持值产生；精确命中样本时为 `false`。
+    pub interpolated: bool,
 }
 
 /// `readProcessed` 支持的聚合函数。
@@ -414,6 +416,7 @@ impl HistoryStore {
                     .map(|requested_at| AtTimeEntry {
                         requested_at: *requested_at,
                         sample: None,
+                        interpolated: false,
                     })
                     .collect(),
                 next_offset: (offset.saturating_add(MAX_VALUES_PER_READ) < req_times.len())
@@ -429,9 +432,17 @@ impl HistoryStore {
             .collect();
         let entries: Vec<AtTimeEntry> = page_times
             .into_iter()
-            .map(|requested_at| AtTimeEntry {
-                requested_at,
-                sample: at_time_sample(samples, requested_at, use_simple_bounds),
+            .map(|requested_at| {
+                let (sample, interpolated) =
+                    match at_time_sample(samples, requested_at, use_simple_bounds) {
+                        Some((sample, interpolated)) => (Some(sample), interpolated),
+                        None => (None, false),
+                    };
+                AtTimeEntry {
+                    requested_at,
+                    sample,
+                    interpolated,
+                }
             })
             .collect();
         let consumed = offset.saturating_add(entries.len());
@@ -949,13 +960,13 @@ fn at_time_sample(
     samples: &[HistorySample],
     requested_at: SystemTime,
     use_simple_bounds: bool,
-) -> Option<HistorySample> {
+) -> Option<(HistorySample, bool)> {
     let previous_index = samples.partition_point(|sample| sample.timestamp <= requested_at);
     let previous = previous_index.checked_sub(1).and_then(|i| samples.get(i))?;
     if previous.timestamp == requested_at {
         let mut exact = previous.clone();
         exact.timestamp = requested_at;
-        return Some(exact);
+        return Some((exact, false));
     }
     let next = samples.get(previous_index);
     let base = previous.clone();
@@ -973,13 +984,16 @@ fn at_time_sample(
         })
         .unwrap_or(base.value)
     };
-    Some(HistorySample {
-        timestamp: requested_at,
-        received_at: base.received_at,
-        value,
-        quality: base.quality,
-        modification: base.modification,
-    })
+    Some((
+        HistorySample {
+            timestamp: requested_at,
+            received_at: base.received_at,
+            value,
+            quality: base.quality,
+            modification: base.modification,
+        },
+        true,
+    ))
 }
 
 fn interpolate_value(
@@ -1420,8 +1434,14 @@ access = "read_only"
             interpolated.entries[2].sample.as_ref().unwrap().timestamp,
             at(1)
         );
+        assert!(!interpolated.entries[0].interpolated);
+        assert!(!interpolated.entries[1].interpolated);
+        assert!(interpolated.entries[2].interpolated);
+        assert!(!interpolated.entries[3].interpolated);
+        assert!(interpolated.entries[4].interpolated);
 
         let simple = store.read_at_time_page("temp", &request, true, 0);
+        assert!(simple.entries[2].interpolated);
         let values: Vec<_> = simple
             .entries
             .iter()

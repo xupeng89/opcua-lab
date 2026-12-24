@@ -33,8 +33,8 @@ use opcua::{
     types::{
         AttributeId, DataValue, DateTime, HistoryData, HistoryModifiedData, HistoryUpdateType,
         ModificationInfo, NodeId, ObjectId, PerformUpdateType, ReadAtTimeDetails, ReadEventDetails,
-        ReadProcessedDetails, ReadRawModifiedDetails, StatusCode, TimestampsToReturn, UAString,
-        Variant,
+        ReadProcessedDetails, ReadRawModifiedDetails, StatusCode, StatusCodeInfoType,
+        StatusCodeValueType, TimestampsToReturn, UAString, Variant,
     },
 };
 
@@ -821,7 +821,14 @@ impl InMemoryNodeManagerImpl for LabNodeManagerImpl {
                 .entries
                 .iter()
                 .map(|entry| match &entry.sample {
-                    Some(sample) => history_data_value(sample, timestamps_to_return),
+                    Some(sample) => {
+                        let value_type = if entry.interpolated {
+                            StatusCodeValueType::Interpolated
+                        } else {
+                            StatusCodeValueType::Raw
+                        };
+                        history_data_value_with_type(sample, timestamps_to_return, value_type)
+                    }
                     None => at_time_bad_no_data(entry.requested_at, timestamps_to_return),
                 })
                 .collect();
@@ -1146,7 +1153,10 @@ fn processed_data_value(sample: &ProcessedSample, timestamps: TimestampsToReturn
     };
     DataValue {
         value: Some(value),
-        status: Some(quality_to_status(sample.quality)),
+        status: Some(historical_status(
+            quality_to_status(sample.quality),
+            StatusCodeValueType::Calculated,
+        )),
         source_timestamp,
         source_picoseconds: None,
         server_timestamp,
@@ -1174,6 +1184,14 @@ fn at_time_bad_no_data(
 }
 
 fn history_data_value(sample: &HistorySample, timestamps: TimestampsToReturn) -> DataValue {
+    history_data_value_with_type(sample, timestamps, StatusCodeValueType::Raw)
+}
+
+fn history_data_value_with_type(
+    sample: &HistorySample,
+    timestamps: TimestampsToReturn,
+    value_type: StatusCodeValueType,
+) -> DataValue {
     let source = system_time_to_datetime(sample.timestamp);
     let server = system_time_to_datetime(sample.received_at);
     let (source_timestamp, server_timestamp) = match timestamps {
@@ -1184,10 +1202,19 @@ fn history_data_value(sample: &HistorySample, timestamps: TimestampsToReturn) ->
     };
     DataValue {
         value: Some(point_value_to_variant(&sample.value)),
-        status: Some(quality_to_status(sample.quality)),
+        status: Some(historical_status(
+            quality_to_status(sample.quality),
+            value_type,
+        )),
         source_timestamp,
         source_picoseconds: None,
         server_timestamp,
         server_picoseconds: None,
     }
+}
+
+fn historical_status(status: StatusCode, value_type: StatusCodeValueType) -> StatusCode {
+    status
+        .set_info_type(StatusCodeInfoType::DataValue)
+        .set_value_type(value_type)
 }
