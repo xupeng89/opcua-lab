@@ -621,6 +621,17 @@ pub async fn start_server_instance(
     point_store: PointStore,
     cancel: CancellationToken,
 ) -> Result<RunningServer> {
+    start_server_instance_in(opcua, points, point_store, cancel, Path::new(".")).await
+}
+
+/// 与 [`start_server_instance`] 相同，但相对 `[history].sqlite_path` 按 `base_dir` 解析。
+pub async fn start_server_instance_in(
+    opcua: &OpcuaConfig,
+    points: &PointsConfig,
+    point_store: PointStore,
+    cancel: CancellationToken,
+    base_dir: &Path,
+) -> Result<RunningServer> {
     let security = security_settings(opcua)?;
     let (host, port, path) = parse_endpoint(&opcua.endpoint)?;
     let primary_uri = opcua.primary_namespace().to_owned();
@@ -630,12 +641,14 @@ pub async fn start_server_instance(
         .map_err(|error| OpcuaError::Configuration(format!("{error:#}")))?;
     let auth = Arc::new(LabAuthManager::from_security(&security));
     let mut shared = ServerShared::new(point_store.clone());
-    let history = crate::server::history::HistoryStore::from_config(points)
+    let history = crate::server::history::HistoryStore::from_config_in(points, base_dir)
         .map_err(|error| OpcuaError::Configuration(format!("{error:#}")))?;
     if let Some(history) = history {
         shared.history = Some(Arc::new(history));
-        shared.event_history =
-            crate::server::event_history::EventHistoryStore::from_config(points).map(Arc::new);
+        let event_history =
+            crate::server::event_history::EventHistoryStore::from_config_in(points, base_dir)
+                .map_err(|error| OpcuaError::Configuration(format!("{error:#}")))?;
+        shared.event_history = event_history.map(Arc::new);
     }
     let credentials = user_credentials(&security);
     let usernames = credentials
@@ -821,7 +834,7 @@ pub async fn start_server_instance(
 pub fn run_server_with_source(
     connections: &OpcuaConnections,
     points: &PointsConfig,
-    _points_path: Option<&Path>,
+    points_path: Option<&Path>,
     _server_path: Option<&Path>,
     mut source: Box<dyn PointValueSource + Send>,
 ) -> Result<()> {
@@ -890,12 +903,17 @@ pub fn run_server_with_source(
 
         let server_result = main_runtime.block_on(async {
             let mut servers = Vec::new();
+            let history_base_dir = points_path
+                .and_then(Path::parent)
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
             for connection in connections.iter() {
-                let server = start_server_instance(
+                let server = start_server_instance_in(
                     &connection.opcua,
                     points,
                     point_store.clone(),
                     cancel.child_token(),
+                    history_base_dir,
                 )
                 .await
                 .with_context(|| format!("启动 Server 实例 {} 失败", connection.id))?;

@@ -17,7 +17,7 @@ use comm_opcua::{
     },
     mapping::system_time_to_datetime,
     security::SecuritySettings,
-    server::{start_server_instance, sync_points_to_store},
+    server::{start_server_instance, start_server_instance_in, sync_points_to_store},
 };
 use comm_points::PointsConfig;
 use opcua::types::{
@@ -1001,4 +1001,91 @@ async fn server_history_read_processed_aggregates_and_pagination() {
 
     client.disconnect().await.expect("disconnect");
     server.shutdown().await.expect("server shutdown");
+}
+
+#[tokio::test]
+async fn history_sqlite_persists_across_server_restart() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "opcua-lab-history-e2e-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let points = points_with_history(
+        "[history]\nenabled = true\ncapacity = 8\nsqlite_path = \"data/history.sqlite3\"\n",
+        POINTS,
+    );
+    let base = UNIX_EPOCH + Duration::from_secs(1_700_800_000);
+    let at = |secs: u64| base + Duration::from_secs(secs);
+
+    let port1 = free_port();
+    let config1 = test_config(port1);
+    let store1 = PointStore::new(64);
+    sync_points_to_store(&store1, &points).unwrap();
+    let cancel1 = CancellationToken::new();
+    let server1 = start_server_instance_in(&config1, &points, store1, cancel1.child_token(), &dir)
+        .await
+        .expect("start server 1");
+    let security1 = SecuritySettings::from_config(&config1).unwrap();
+    let client1 = ClientHandle::connect(&config1, &security1)
+        .await
+        .expect("connect client 1");
+    let ns = *server1
+        .shared()
+        .namespaces
+        .read()
+        .unwrap()
+        .get("urn:opcua-lab:history")
+        .expect("namespace registered");
+    let temp = NodeRef::string(ns, "temp");
+    update_history_data(
+        &client1,
+        temp.clone(),
+        PerformUpdateType::Insert,
+        vec![
+            history_dv(at(0), Variant::Double(11.0)),
+            history_dv(at(1), Variant::Double(22.0)),
+        ],
+    )
+    .await
+    .expect("insert persisted history");
+    client1.disconnect().await.expect("disconnect client 1");
+    server1.shutdown().await.expect("shutdown server 1");
+
+    let port2 = free_port();
+    let config2 = test_config(port2);
+    let store2 = PointStore::new(64);
+    sync_points_to_store(&store2, &points).unwrap();
+    let cancel2 = CancellationToken::new();
+    let server2 = start_server_instance_in(&config2, &points, store2, cancel2.child_token(), &dir)
+        .await
+        .expect("start server 2");
+    let security2 = SecuritySettings::from_config(&config2).unwrap();
+    let client2 = ClientHandle::connect(&config2, &security2)
+        .await
+        .expect("connect client 2");
+    let page = read_history_raw(&client2, temp, &HistoryReadOptions::default())
+        .await
+        .expect("read persisted history after restart");
+    assert_eq!(double_value(&page), vec![11.0, 22.0]);
+    let modified = read_history_modified(
+        &client2,
+        NodeRef::string(ns, "temp"),
+        &HistoryReadOptions::default(),
+    )
+    .await
+    .expect("read persisted modified history");
+    assert_eq!(modified.values.len(), 2);
+    assert!(
+        modified
+            .values
+            .iter()
+            .all(|value| value.modification.update_type == HistoryUpdateType::Insert)
+    );
+    client2.disconnect().await.expect("disconnect client 2");
+    server2.shutdown().await.expect("shutdown server 2");
+    let _ = std::fs::remove_dir_all(dir);
 }

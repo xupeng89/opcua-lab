@@ -7,6 +7,7 @@
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, HashMap, VecDeque},
+    path::Path,
     sync::Mutex,
     time::{Duration, SystemTime},
 };
@@ -19,6 +20,7 @@ use opcua::types::{
 };
 
 use crate::mapping::system_time_to_datetime;
+use crate::server::history_sqlite::{HistorySqlite, open_from_config};
 
 /// 单次事件历史读取最多返回的事件条数。
 pub const MAX_EVENTS_PER_READ: usize = 1000;
@@ -84,20 +86,34 @@ pub struct EventHistoryStore {
     capacity: usize,
     retention: Option<Duration>,
     events: Mutex<HashMap<String, VecDeque<HistoryEventRecord>>>,
+    sqlite: Option<HistorySqlite>,
 }
 
 impl EventHistoryStore {
     /// 按 `[history]` 配置构造；未启用历史时返回 `None`。
-    #[must_use]
-    pub fn from_config(points: &PointsConfig) -> Option<Self> {
+    #[cfg(test)]
+    pub fn from_config(points: &PointsConfig) -> anyhow::Result<Option<Self>> {
+        Self::from_config_in(points, Path::new("."))
+    }
+
+    /// 与 [`Self::from_config`] 相同，但相对 `sqlite_path` 按 `base_dir` 解析。
+    pub fn from_config_in(points: &PointsConfig, base_dir: &Path) -> anyhow::Result<Option<Self>> {
         if !points.history.enabled {
-            return None;
+            return Ok(None);
         }
-        Some(Self {
-            capacity: points.history.capacity.max(1),
-            retention: points.history.retention_secs.map(Duration::from_secs),
-            events: Mutex::new(HashMap::new()),
-        })
+        let capacity = points.history.capacity.max(1);
+        let retention = points.history.retention_secs.map(Duration::from_secs);
+        let sqlite = open_from_config(points, base_dir)?;
+        let loaded = match &sqlite {
+            Some(sqlite) => sqlite.load_events(capacity)?,
+            None => HashMap::new(),
+        };
+        Ok(Some(Self {
+            capacity,
+            retention,
+            events: Mutex::new(loaded),
+            sqlite,
+        }))
     }
 
     fn cutoff(&self, now: SystemTime) -> Option<SystemTime> {
@@ -107,6 +123,9 @@ impl EventHistoryStore {
 
     /// 记录一条事件；单事件源超过容量时淘汰该源最旧事件。
     pub fn record(&self, source_id: &str, record: HistoryEventRecord) {
+        if let Some(sqlite) = &self.sqlite {
+            sqlite.insert_event(source_id, &record);
+        }
         let cutoff = self.cutoff(SystemTime::now());
         let mut sources = self.events.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(cutoff) = cutoff {
@@ -130,18 +149,26 @@ impl EventHistoryStore {
     /// 删除指定事件源上的事件，返回与 `event_ids` 一一对应的操作状态。
     pub fn delete_events(&self, source_id: &str, event_ids: &[ByteString]) -> Vec<StatusCode> {
         let mut sources = self.events.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(queue) = sources.get_mut(source_id) else {
-            return vec![StatusCode::BadEventIdUnknown; event_ids.len()];
-        };
         event_ids
             .iter()
             .map(|event_id| {
                 let bytes = event_id.as_ref();
-                if let Some(index) = queue
-                    .iter()
-                    .position(|event| event.event_id.as_slice() == bytes)
-                {
-                    queue.remove(index);
+                let removed_memory = sources.get_mut(source_id).is_some_and(|queue| {
+                    if let Some(index) = queue
+                        .iter()
+                        .position(|event| event.event_id.as_slice() == bytes)
+                    {
+                        queue.remove(index);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                let removed_sqlite = self
+                    .sqlite
+                    .as_ref()
+                    .is_some_and(|sqlite| sqlite.delete_event(source_id, bytes));
+                if removed_memory || removed_sqlite {
                     StatusCode::Good
                 } else {
                     StatusCode::BadEventIdUnknown
@@ -638,7 +665,9 @@ mod tests {
     fn capacity_is_per_source_and_retention_prunes_old_events() {
         let points =
             points_config("[history]\nenabled = true\ncapacity = 2\nretention_secs = 60\n");
-        let store = EventHistoryStore::from_config(&points).expect("enabled");
+        let store = EventHistoryStore::from_config(&points)
+            .expect("config")
+            .expect("enabled");
         let now = SystemTime::now();
         store.record("plant", record(1, now, 100, "a"));
         store.record("plant", record(2, now, 100, "b"));
@@ -662,7 +691,9 @@ mod tests {
     #[test]
     fn filter_select_fields_and_pagination() {
         let points = points_config("[history]\nenabled = true\ncapacity = 8\n");
-        let store = EventHistoryStore::from_config(&points).expect("enabled");
+        let store = EventHistoryStore::from_config(&points)
+            .expect("config")
+            .expect("enabled");
         let start = UNIX_EPOCH + Duration::from_secs(1_000);
         store.record("plant", record(1, start, 600, "low"));
         store.record(
@@ -700,7 +731,9 @@ mod tests {
     #[test]
     fn delete_events_reports_unknown_ids() {
         let points = points_config("[history]\nenabled = true\ncapacity = 8\n");
-        let store = EventHistoryStore::from_config(&points).expect("enabled");
+        let store = EventHistoryStore::from_config(&points)
+            .expect("config")
+            .expect("enabled");
         let now = SystemTime::now();
         store.record("plant", record(1, now, 100, "a"));
         store.record("plant", record(2, now, 100, "b"));
@@ -719,5 +752,56 @@ mod tests {
         let page = store.read_page("plant", None, None, &compiled, 10, 0);
         assert_eq!(page.events.len(), 1);
         assert_eq!(page.events[0].event_id[0], 2);
+    }
+    #[test]
+    fn sqlite_round_trips_events_custom_fields_and_deletes() {
+        let nanos = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("opcua-lab-events-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let points = points_config(
+            "[history]\nenabled = true\ncapacity = 8\nsqlite_path = \"events.sqlite3\"\n",
+        );
+        let store = EventHistoryStore::from_config_in(&points, &dir)
+            .expect("config")
+            .expect("enabled");
+        let now = SystemTime::now();
+        let mut custom = record(1, now, 600, "high");
+        custom
+            .fields
+            .insert("Temperature".to_owned(), Variant::Double(42.5));
+        custom
+            .fields
+            .insert("Note".to_owned(), Variant::String("persisted".into()));
+        store.record("plant", custom.clone());
+        drop(store);
+
+        let reopened = EventHistoryStore::from_config_in(&points, &dir)
+            .expect("config")
+            .expect("enabled");
+        let compiled = compile_event_filter(&EventFilter::default()).unwrap();
+        let page = reopened.read_page("plant", None, None, &compiled, 10, 0);
+        assert_eq!(page.events.len(), 1);
+        let loaded = &page.events[0];
+        assert_eq!(loaded.event_id, custom.event_id);
+        assert_eq!(loaded.event_type, custom.event_type);
+        assert_eq!(loaded.source_node, custom.source_node);
+        assert_eq!(loaded.message, "high");
+        assert_eq!(loaded.fields["Temperature"], Variant::Double(42.5));
+        assert_eq!(loaded.fields["Note"], Variant::String("persisted".into()));
+
+        let statuses =
+            reopened.delete_events("plant", &[ByteString::from(custom.event_id.clone())]);
+        assert_eq!(statuses, vec![StatusCode::Good]);
+        drop(reopened);
+        let reopened = EventHistoryStore::from_config_in(&points, &dir)
+            .expect("config")
+            .expect("enabled");
+        let page = reopened.read_page("plant", None, None, &compiled, 10, 0);
+        assert!(page.events.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -1,18 +1,21 @@
-//! 服务端历史数据（Raw/Modified 读取中的 Raw 子集）：内存环形缓冲 + 采样/死区/保留期。
+//! 服务端历史数据：内存窗口 + 可选 SQLite 持久化。
 //!
-//! 当前里程碑只实现进程内历史（`[history]` 未配置 `sqlite_path` 时）；SQLite 持久化、
-//! HistoryUpdate、事件历史与聚合/时间点查询尚未迁移。
+//! 未配置 `[history].sqlite_path` 时只在内存保留窗口；配置后写路径同步镜像到
+//! SQLite，启动时恢复每个启用点位最近的样本。聚合与时间点查询基于同一内存窗口。
 
 use std::{
     collections::{HashMap, HashSet},
+    path::Path,
     sync::Mutex,
     time::{Duration, SystemTime},
 };
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use comm_core::{PointQuality, PointState, PointValue};
 use comm_points::PointsConfig;
 use opcua::types::{HistoryUpdateType, StatusCode};
+
+use crate::server::history_sqlite::{HistorySqlite, open_from_config};
 
 /// 单次历史读取最多返回的样本数（与旧实现一致），也是分页上限。
 pub const MAX_VALUES_PER_READ: usize = 1000;
@@ -129,25 +132,24 @@ pub struct HistoryStore {
     point_deadbands: HashMap<String, f64>,
     enabled_points: HashSet<String>,
     points: Mutex<HashMap<String, Vec<HistorySample>>>,
+    sqlite: Option<HistorySqlite>,
 }
 
 impl HistoryStore {
     /// 从点位配置构建历史存储；全局 `[history].enabled = false` 时返回 `None`。
     ///
-    /// 配置了 `sqlite_path` 时直接报错，避免静默降级为内存历史造成“已持久化”误解。
+    /// 未配置 `sqlite_path` 时为纯内存历史；配置后打开 SQLite 并恢复最近的样本。
+    /// 相对路径按当前工作目录解析；服务端启动入口使用 `from_config_in` 按配置文件目录解析。
+    #[cfg(test)]
     pub fn from_config(points: &PointsConfig) -> Result<Option<Self>> {
+        Self::from_config_in(points, Path::new("."))
+    }
+
+    /// 与 [`Self::from_config`] 相同，但相对 `sqlite_path` 按 `base_dir` 解析。
+    pub fn from_config_in(points: &PointsConfig, base_dir: &Path) -> Result<Option<Self>> {
         let config = &points.history;
         if !config.enabled {
             return Ok(None);
-        }
-        if config
-            .sqlite_path
-            .as_deref()
-            .is_some_and(|path| !path.trim().is_empty())
-        {
-            bail!(
-                "[history].sqlite_path 需要 SQLite 持久化，当前 async-opcua 迁移版本只支持进程内历史；请移除 sqlite_path 配置"
-            );
         }
         let capacity = config.capacity.max(1);
         let retention = config.retention_secs.map(Duration::from_secs);
@@ -167,6 +169,11 @@ impl HistoryStore {
                 point_deadbands.insert(point.id.clone(), deadband);
             }
         }
+        let sqlite = open_from_config(points, base_dir)?;
+        let loaded_points = match &sqlite {
+            Some(sqlite) => sqlite.load_samples(&enabled_points)?,
+            None => HashMap::new(),
+        };
         Ok(Some(Self {
             capacity,
             retention,
@@ -174,7 +181,8 @@ impl HistoryStore {
             point_sample_intervals,
             point_deadbands,
             enabled_points,
-            points: Mutex::new(HashMap::new()),
+            points: Mutex::new(loaded_points),
+            sqlite,
         }))
     }
 
@@ -234,20 +242,22 @@ impl HistoryStore {
         }
         // 淘汰最旧样本后索引可能前移，插入点需重新计算。
         let insert_at = samples.partition_point(|sample| sample.timestamp <= state.timestamp);
-        samples.insert(
-            insert_at,
-            HistorySample {
-                timestamp: state.timestamp,
-                received_at: state.received_at_wall,
-                value: state.value.clone(),
-                quality: state.quality,
-                modification: Some(HistoryModification {
-                    update_type: HistoryUpdateType::Insert,
-                    modification_time: state.received_at_wall,
-                    user_name: None,
-                }),
-            },
-        );
+        let stored = HistorySample {
+            timestamp: state.timestamp,
+            received_at: state.received_at_wall,
+            value: state.value.clone(),
+            quality: state.quality,
+            modification: Some(HistoryModification {
+                update_type: HistoryUpdateType::Insert,
+                modification_time: state.received_at_wall,
+                user_name: None,
+            }),
+        };
+        samples.insert(insert_at, stored.clone());
+        drop(points);
+        if let Some(sqlite) = &self.sqlite {
+            sqlite.upsert_sample(point_id, &stored);
+        }
     }
 
     /// 读取一页原始历史：按源时间过滤、可选边界样本、按偏移分页。
@@ -514,6 +524,12 @@ impl HistoryStore {
                 cleared += 1;
             }
         }
+        drop(points);
+        if cleared > 0
+            && let Some(sqlite) = &self.sqlite
+        {
+            sqlite.clear_sample_modifications(point_id, start, end);
+        }
         cleared
     }
 
@@ -555,14 +571,20 @@ impl HistoryStore {
                     if exists {
                         results.push(StatusCode::BadEntryExists);
                     } else {
-                        samples.insert(index, stored);
+                        samples.insert(index, stored.clone());
                         enforce_capacity(samples, self.capacity);
+                        if let Some(sqlite) = &self.sqlite {
+                            sqlite.upsert_sample(point_id, &stored);
+                        }
                         results.push(StatusCode::Good);
                     }
                 }
                 HistoryUpdateMode::Replace => {
                     if exists {
-                        samples[index] = stored;
+                        samples[index] = stored.clone();
+                        if let Some(sqlite) = &self.sqlite {
+                            sqlite.upsert_sample(point_id, &stored);
+                        }
                         results.push(StatusCode::Good);
                     } else {
                         results.push(StatusCode::BadNoEntryExists);
@@ -570,16 +592,22 @@ impl HistoryStore {
                 }
                 HistoryUpdateMode::Update => {
                     if exists {
-                        samples[index] = stored;
+                        samples[index] = stored.clone();
                     } else {
-                        samples.insert(index, stored);
+                        samples.insert(index, stored.clone());
                         enforce_capacity(samples, self.capacity);
+                    }
+                    if let Some(sqlite) = &self.sqlite {
+                        sqlite.upsert_sample(point_id, &stored);
                     }
                     results.push(StatusCode::Good);
                 }
                 HistoryUpdateMode::Remove => {
                     if exists {
                         samples.remove(index);
+                        if let Some(sqlite) = &self.sqlite {
+                            sqlite.delete_sample(point_id, stored.timestamp);
+                        }
                         results.push(StatusCode::Good);
                     } else {
                         results.push(StatusCode::BadNoEntryExists);
@@ -608,7 +636,14 @@ impl HistoryStore {
             !start.is_none_or(|start| sample.timestamp >= start)
                 || !end.is_none_or(|end| sample.timestamp <= end)
         });
-        before - samples.len()
+        let removed = before - samples.len();
+        drop(points);
+        if removed > 0
+            && let Some(sqlite) = &self.sqlite
+        {
+            sqlite.delete_sample_range(point_id, start, end);
+        }
+        removed
     }
 
     /// 当前存在于内存中的样本数（仅用于测试与诊断）。
@@ -869,8 +904,19 @@ access = "read_only"
         )
     }
 
+    fn temp_history_dir() -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("opcua-lab-history-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     #[test]
-    fn from_config_rejects_sqlite_and_respects_global_switch() {
+    fn from_config_respects_global_switch() {
         let disabled = points_config(
             "[history]\nenabled = false\n",
             r#"
@@ -885,12 +931,69 @@ access = "read_only"
 "#,
         );
         assert!(HistoryStore::from_config(&disabled).unwrap().is_none());
+    }
 
-        let sqlite = base_points("sqlite_path = \"data/history.sqlite3\"\n");
-        let error = HistoryStore::from_config(&sqlite)
-            .err()
-            .expect("must reject");
-        assert!(error.to_string().contains("sqlite_path"), "{error}");
+    #[test]
+    fn sqlite_round_trips_samples_modifications_and_deletes() {
+        let dir = temp_history_dir();
+        let config = base_points("sqlite_path = \"data/history.sqlite3\"\n");
+        let store = HistoryStore::from_config_in(&config, &dir)
+            .unwrap()
+            .unwrap();
+        let start = UNIX_EPOCH + Duration::from_secs(10_000);
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        for (offset, value) in [(0, 1.0), (1, 2.0), (2, 3.0), (3, 4.0)] {
+            let state = PointState {
+                id: "temp".to_owned(),
+                value: PointValue::Double(value),
+                quality: PointQuality::Good,
+                timestamp: at(offset),
+                received_at_mono: std::time::Instant::now(),
+                received_at_wall: at(offset),
+                revision: offset,
+            };
+            store.record("temp", &state);
+        }
+        let results = store.update_data(
+            "temp",
+            HistoryUpdateMode::Replace,
+            &[HistorySample {
+                timestamp: at(1),
+                received_at: at(1) + Duration::from_millis(5),
+                value: PointValue::Double(20.0),
+                quality: PointQuality::Good,
+                modification: None,
+            }],
+            Some("operator"),
+        );
+        assert_eq!(results, vec![StatusCode::Good]);
+        assert_eq!(store.clear_modified("temp", Some(at(2)), Some(at(2))), 1);
+        assert_eq!(store.delete_raw("temp", Some(at(3)), Some(at(3))), 1);
+        drop(store);
+
+        let reopened = HistoryStore::from_config_in(&config, &dir)
+            .unwrap()
+            .unwrap();
+        let page = reopened.read_raw_page("temp", None, None, 0, 0, false);
+        assert_eq!(page.samples.len(), 2);
+        assert_eq!(page.samples[0].value, PointValue::Double(20.0));
+        assert_eq!(
+            page.samples[0].received_at,
+            at(1) + Duration::from_millis(5)
+        );
+        let modification = page.samples[0].modification.as_ref().unwrap();
+        assert_eq!(modification.update_type, HistoryUpdateType::Replace);
+        assert_eq!(modification.user_name.as_deref(), Some("operator"));
+        assert_eq!(page.samples[1].value, PointValue::Double(3.0));
+        assert!(page.samples[1].modification.is_none());
+
+        assert_eq!(reopened.delete_raw("temp", None, None), 2);
+        drop(reopened);
+        let empty = HistoryStore::from_config_in(&config, &dir)
+            .unwrap()
+            .unwrap();
+        assert_eq!(empty.sample_count("temp"), 0);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
