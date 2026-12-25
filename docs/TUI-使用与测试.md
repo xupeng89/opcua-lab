@@ -173,20 +173,20 @@ Server TUI 分三个主页面，`F1` / `F2` / `F3` 切换（默认停在 F1 首�
 
 ## 压力与长期运行测试
 
-测试位于 `apps/opcua-server/tests/stress.rs`：自动生成 1,000/10,000 点的临时配置，用临时端口起停真实 server，不影响本地 8840/8841。
+测试位于 `apps/opcua-server/tests/stress.rs`：自动生成 1,000/10,000 点的临时配置，用临时端口起停真实 server，不影响本地 8840/8841；静态点位显式放宽 `stale_after_ms` 为 7 天。
 
 ```sh
-# 默认：1,000 点完整链路（启动、发现、批量读写、订阅），并检查宽松耗时上限
+# 默认：1,000 点完整链路（启动、发现、批量读写、订阅初始值），并检查宽松耗时上限
 cargo test -p opcua-server --test stress -- --nocapture
 
 # 手动：10,000 点，只打印各阶段耗时
-cargo test -p opcua-server --test stress stress_10000 -- --ignored --nocapture
+cargo test -p opcua-server --test stress stress_10000_points -- --ignored --nocapture --test-threads=1
 
-# 手动：长时间运行，每秒批量读全部点并写一个点回读，默认 60s
-STRESS_SOAK_SECS=3600 cargo test -p opcua-server --test stress soak -- --ignored --nocapture
+# 手动：长时间运行，每秒批量读全部点并写一个点、回读校验值；默认 60s、1000 点
+STRESS_SOAK_SECS=3600 cargo test -p opcua-server --test stress soak_read_write -- --ignored --nocapture --test-threads=1
 ```
 
-参考基线（本机 debug 构建，仅供数量级对比）：1,000 点启动约 1.3s、发现约 0.15s、批量读写各 < 10ms、订阅初始值约 0.5s；10,000 点发现约 1.2s、批量读约 19ms、写约 32ms、订阅约 0.4s。
+参考基线（2026-12-25 本机 async-opcua debug 构建，仅供数量级对比）：1,000 点启动约 1.76s、发现约 1.05s、批量读写约 6–8ms、创建订阅约 12ms、初始值约 0.61s，测试总耗时约 3.5–4.3s；10,000 点发现约 39.9s、批量读约 76ms、写约 100ms、创建订阅约 143ms、初始值约 2.59s，测试总耗时 45.37s。已通过 30s Soak 冒烟（1000 点，30 轮读写，30.58s）；正式 1h Soak 基线尚未执行。
 
 ## 故障注入测试
 
