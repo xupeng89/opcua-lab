@@ -811,14 +811,50 @@ async fn event_burst_1000_events_are_delivered_without_loss() {
 /// 默认连续 5 轮共触发 5000 条事件（持续约 1000 条/秒），同时另一客户端每 100ms
 /// 读取一次点位，验证持续事件洪泛下订阅不丢事件且服务端仍能及时响应普通读。
 /// 可用 `EVENT_FLOOD_SECS` 延长轮数做长时事件洪泛验证。
+/// 设置 `EVENT_FLOOD_HISTORY_SQLITE=<绝对路径>` 时启用事件历史 SQLite 持久化，
+/// 可用 `EVENT_FLOOD_HISTORY_CAPACITY` 指定保留容量（默认 100000，最大 1000000），
+/// 用于验证持续洪泛下事件历史磁盘写入与保留容量裁剪。
 #[tokio::test]
 async fn event_flood_1000_per_second_keeps_delivery_and_server_responsive() {
-    const RULES: usize = 1000;
     let cycles = std::env::var("EVENT_FLOOD_SECS")
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
         .filter(|value| *value >= 1)
         .unwrap_or(5);
+    let history_sqlite = std::env::var("EVENT_FLOOD_HISTORY_SQLITE")
+        .ok()
+        .filter(|path| !path.trim().is_empty());
+    let history_capacity = std::env::var("EVENT_FLOOD_HISTORY_CAPACITY")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(100_000);
+    run_event_flood_1000_per_second(cycles, history_sqlite.as_deref(), history_capacity).await;
+}
+
+/// 回归：`[history]` 开启 SQLite 持久化时，点位样本与事件历史必须共用同一写线程/连接，
+/// 短时并发写入后两张表都应完整落盘（此前各自打开连接会在持续洪泛下互相 `database is locked`）。
+#[tokio::test]
+async fn event_flood_with_sqlite_history_shares_writer_between_samples_and_events() {
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "opcua-event-flood-history-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("create history temp dir");
+    let db = dir.join("events.sqlite3");
+    run_event_flood_1000_per_second(2, Some(db.to_str().unwrap()), 100_000).await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+async fn run_event_flood_1000_per_second(
+    cycles: usize,
+    history_sqlite: Option<&str>,
+    history_capacity: usize,
+) {
+    const RULES: usize = 1000;
     let expected = RULES * cycles;
     let mut toml_text = String::from(
         "[[objects]]\nid = \"plant\"\nbrowse_name = \"Plant\"\ndisplay_name = \"Plant\"\n",
@@ -831,6 +867,12 @@ async fn event_flood_1000_per_second_keeps_delivery_and_server_responsive() {
     for index in 0..RULES {
         toml_text.push_str(&format!(
             "\n[[events]]\nid = \"Flood{index}\"\ndisplay_name = \"Flood {index}\"\nsource = \"plant\"\npoint = \"p{index}\"\ncondition = \"above\"\nthreshold = 10.0\nseverity = 600\nmessage = \"flood\"\n"
+        ));
+    }
+    if let Some(path) = history_sqlite {
+        let escaped = path.replace('\\', "\\\\").replace('"', "\\\"");
+        toml_text.push_str(&format!(
+            "\n[history]\nenabled = true\ncapacity = {history_capacity}\nsqlite_path = \"{escaped}\"\n"
         ));
     }
     let points: PointsConfig = toml::from_str(&toml_text).expect("parse flood points");
@@ -993,4 +1035,63 @@ async fn event_flood_1000_per_second_keeps_delivery_and_server_responsive() {
     session.shutdown().await.expect("shutdown flood session");
     client.disconnect().await.expect("disconnect flood client");
     server.shutdown().await.expect("shutdown flood server");
+
+    if let Some(path) = history_sqlite {
+        let connection = rusqlite::Connection::open(path).expect("open event history sqlite");
+        let integrity: String = connection
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .expect("event history integrity_check");
+        assert_eq!(integrity, "ok");
+        let rows: i64 = connection
+            .query_row("SELECT COUNT(*) FROM history_event_records", [], |row| {
+                row.get(0)
+            })
+            .expect("count event history rows");
+        let (min_ns, max_ns): (i64, i64) = connection
+            .query_row(
+                "SELECT COALESCE(MIN(receive_time_ns), 0), COALESCE(MAX(receive_time_ns), 0) FROM history_event_records",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("event history time range");
+        let recent_10s: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM history_event_records WHERE receive_time_ns >= ?1",
+                rusqlite::params![max_ns.saturating_sub(10_000_000_000)],
+                |row| row.get(0),
+            )
+            .expect("count recent event history rows");
+        let sample_rows: i64 = connection
+            .query_row("SELECT COUNT(*) FROM history_samples", [], |row| row.get(0))
+            .expect("count sample history rows");
+        let retained = expected.min(history_capacity);
+        assert_eq!(
+            rows as usize, retained,
+            "SQLite 事件历史行数应为 min(events, capacity): expected={expected}, capacity={history_capacity}, rows={rows}"
+        );
+        let per_point_samples = (cycles * 2).min(history_capacity);
+        let sample_retained = RULES * per_point_samples;
+        assert_eq!(
+            sample_rows as usize, sample_retained,
+            "SQLite 点位样本行数应为 RULES * min(2 * cycles, capacity): cycles={cycles}, capacity={history_capacity}, rows={sample_rows}, expected={sample_retained}"
+        );
+        let recent_expected = expected.min(RULES * 10).min(history_capacity);
+        assert!(
+            recent_10s as usize >= recent_expected * 8 / 10,
+            "最近 10 秒事件历史行数不足: recent_10s={recent_10s}, expected≈{recent_expected}"
+        );
+        let db_bytes: u64 = ["", "-wal", "-shm"]
+            .iter()
+            .filter_map(|suffix| {
+                std::fs::metadata(format!("{}{suffix}", path))
+                    .ok()
+                    .map(|m| m.len())
+            })
+            .sum();
+        let rate = expected as f64 / flood_elapsed.as_secs_f64();
+        println!(
+            "event history sqlite: path={path}, event_rows={rows}/{retained}, sample_rows={sample_rows}/{sample_retained}, total_events={expected}, capacity={history_capacity}, integrity={integrity}, recent_10s={recent_10s}, receive_span_ms={}, db_bytes={db_bytes}, flood_elapsed={flood_elapsed:?}, persist_rate={rate:.1} events/s",
+            max_ns.saturating_sub(min_ns) / 1_000_000
+        );
+    }
 }

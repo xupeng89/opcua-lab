@@ -4,11 +4,13 @@
 //! 当前只实现进程内存储，容量与保留期复用 `[history]` 配置；事件历史仅在
 //! `[history].enabled = true` 时启用。
 
+#[cfg(test)]
+use std::path::Path;
+
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, HashMap, VecDeque},
-    path::Path,
-    sync::{Mutex, RwLock},
+    sync::{Arc, Mutex, RwLock},
     time::{Duration, SystemTime},
 };
 
@@ -20,7 +22,9 @@ use opcua::types::{
 };
 
 use crate::mapping::system_time_to_datetime;
-use crate::server::history_sqlite::{HistorySqlite, open_from_config};
+use crate::server::history_sqlite::HistorySqlite;
+#[cfg(test)]
+use crate::server::history_sqlite::open_from_config;
 
 /// 单次事件历史读取最多返回的事件条数。
 pub const MAX_EVENTS_PER_READ: usize = 1000;
@@ -87,7 +91,7 @@ pub struct EventHistoryStore {
     retention: Option<Duration>,
     events: Mutex<HashMap<String, VecDeque<HistoryEventRecord>>>,
     event_type_parents: RwLock<HashMap<NodeId, NodeId>>,
-    sqlite: Option<HistorySqlite>,
+    sqlite: Option<Arc<HistorySqlite>>,
 }
 
 impl EventHistoryStore {
@@ -98,13 +102,25 @@ impl EventHistoryStore {
     }
 
     /// 与 [`Self::from_config`] 相同，但相对 `sqlite_path` 按 `base_dir` 解析。
+    #[cfg(test)]
     pub fn from_config_in(points: &PointsConfig, base_dir: &Path) -> anyhow::Result<Option<Self>> {
+        if !points.history.enabled {
+            return Ok(None);
+        }
+        let sqlite = open_from_config(points, base_dir)?;
+        Self::from_config_with_sqlite(points, sqlite)
+    }
+
+    /// 使用已打开的共享 SQLite 后端构造，与点位历史共用写线程，避免并发写锁冲突。
+    pub(crate) fn from_config_with_sqlite(
+        points: &PointsConfig,
+        sqlite: Option<Arc<HistorySqlite>>,
+    ) -> anyhow::Result<Option<Self>> {
         if !points.history.enabled {
             return Ok(None);
         }
         let capacity = points.history.capacity.max(1);
         let retention = points.history.retention_secs.map(Duration::from_secs);
-        let sqlite = open_from_config(points, base_dir)?;
         let loaded = match &sqlite {
             Some(sqlite) => sqlite.load_events(capacity)?,
             None => HashMap::new(),

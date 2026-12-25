@@ -9,10 +9,12 @@
 //! [`MAX_FUTURE_SOURCE_SKEW`] 时按接收时间处理，避免设备时钟偏差或外部写入未来时间戳
 //! 绕过保留期。
 
+#[cfg(test)]
+use std::path::Path;
+
 use std::{
     collections::{HashMap, HashSet},
-    path::Path,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, SystemTime},
 };
 
@@ -21,7 +23,9 @@ use comm_core::{PointQuality, PointState, PointValue};
 use comm_points::PointsConfig;
 use opcua::types::{AggregateConfiguration, HistoryUpdateType, StatusCode};
 
-use crate::server::history_sqlite::{HistorySqlite, open_from_config};
+use crate::server::history_sqlite::HistorySqlite;
+#[cfg(test)]
+use crate::server::history_sqlite::open_from_config;
 
 /// 单次历史读取最多返回的样本数（与旧实现一致），也是分页上限。
 pub const MAX_VALUES_PER_READ: usize = 1000;
@@ -241,7 +245,7 @@ pub struct HistoryStore {
     point_deadbands: HashMap<String, f64>,
     enabled_points: HashSet<String>,
     points: Mutex<HashMap<String, Vec<HistorySample>>>,
-    sqlite: Option<HistorySqlite>,
+    sqlite: Option<Arc<HistorySqlite>>,
 }
 
 impl HistoryStore {
@@ -255,7 +259,21 @@ impl HistoryStore {
     }
 
     /// 与 [`Self::from_config`] 相同，但相对 `sqlite_path` 按 `base_dir` 解析。
+    #[cfg(test)]
     pub fn from_config_in(points: &PointsConfig, base_dir: &Path) -> Result<Option<Self>> {
+        if !points.history.enabled {
+            return Ok(None);
+        }
+        let sqlite = open_from_config(points, base_dir)?;
+        Self::from_config_with_sqlite(points, sqlite)
+    }
+
+    /// 使用已打开的共享 SQLite 后端构造，供服务端同时承载点位样本与事件历史，
+    /// 确保两条写路径共用同一个写线程与数据库连接，避免并发写锁冲突。
+    pub(crate) fn from_config_with_sqlite(
+        points: &PointsConfig,
+        sqlite: Option<Arc<HistorySqlite>>,
+    ) -> Result<Option<Self>> {
         let config = &points.history;
         if !config.enabled {
             return Ok(None);
@@ -278,7 +296,6 @@ impl HistoryStore {
                 point_deadbands.insert(point.id.clone(), deadband);
             }
         }
-        let sqlite = open_from_config(points, base_dir)?;
         let loaded_points = match &sqlite {
             Some(sqlite) => sqlite.load_samples(&enabled_points)?,
             None => HashMap::new(),

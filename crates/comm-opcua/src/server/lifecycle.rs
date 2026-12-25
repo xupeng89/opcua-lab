@@ -111,18 +111,32 @@ impl RunningServer {
             event_history.flush_sqlite();
         }
 
-        let new_history =
-            crate::server::history::HistoryStore::from_config_in(points, &self.history_base_dir)
-                .map_err(|error| OpcuaError::Configuration(format!("重载历史配置失败: {error:#}")))?
-                .map(Arc::new);
+        let history_sqlite = if points.history.enabled {
+            crate::server::history_sqlite::open_from_config(points, &self.history_base_dir)
+                .map_err(|error| {
+                    OpcuaError::Configuration(format!("重载历史配置失败: {error:#}"))
+                })?
+        } else {
+            None
+        };
+        let new_history = if points.history.enabled {
+            crate::server::history::HistoryStore::from_config_with_sqlite(
+                points,
+                history_sqlite.clone(),
+            )
+            .map_err(|error| OpcuaError::Configuration(format!("重载历史配置失败: {error:#}")))?
+            .map(Arc::new)
+        } else {
+            None
+        };
         if let (Some(new), Some(old)) = (new_history.as_ref(), old_history.as_ref()) {
             new.merge_from(old);
         }
 
         let new_event_history = if new_history.is_some() {
-            let store = crate::server::event_history::EventHistoryStore::from_config_in(
+            let store = crate::server::event_history::EventHistoryStore::from_config_with_sqlite(
                 points,
-                &self.history_base_dir,
+                history_sqlite,
             )
             .map_err(|error| OpcuaError::Configuration(format!("重载事件历史失败: {error:#}")))?;
             if let (Some(new), Some(old)) = (store.as_ref(), old_event_history.as_ref()) {
@@ -1371,14 +1385,30 @@ async fn start_server_instance_impl(
     if let Some(queue) = write_back {
         shared.set_write_back(queue);
     }
-    let history = crate::server::history::HistoryStore::from_config_in(points, base_dir)
-        .map_err(|error| OpcuaError::Configuration(format!("{error:#}")))?;
-    let history_enabled = history.is_some();
-    let history = history.map(Arc::new);
-    let event_history = if history_enabled {
-        crate::server::event_history::EventHistoryStore::from_config_in(points, base_dir)
+    let history_enabled = points.history.enabled;
+    let history_sqlite = if history_enabled {
+        crate::server::history_sqlite::open_from_config(points, base_dir)
             .map_err(|error| OpcuaError::Configuration(format!("{error:#}")))?
-            .map(Arc::new)
+    } else {
+        None
+    };
+    let history = if history_enabled {
+        crate::server::history::HistoryStore::from_config_with_sqlite(
+            points,
+            history_sqlite.clone(),
+        )
+        .map_err(|error| OpcuaError::Configuration(format!("{error:#}")))?
+        .map(Arc::new)
+    } else {
+        None
+    };
+    let event_history = if history_enabled {
+        crate::server::event_history::EventHistoryStore::from_config_with_sqlite(
+            points,
+            history_sqlite,
+        )
+        .map_err(|error| OpcuaError::Configuration(format!("{error:#}")))?
+        .map(Arc::new)
     } else {
         None
     };

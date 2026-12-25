@@ -1,0 +1,13 @@
+T17 事件历史 1 小时事件洪泛首次失败运行（2026-12-25，修复前）
+
+运行窗口：2026-12-25T17:00:15+08:00 首次资源采样 至 2026-12-25T17:33:57+08:00 最后资源采样（约 2022s 后被终止）
+命令：EVENT_FLOOD_SECS=3600 EVENT_FLOOD_HISTORY_SQLITE=/tmp/opcua_event_history_1h/events.sqlite3 EVENT_FLOOD_HISTORY_CAPACITY=100000 cargo test -p comm-opcua --test events event_flood_1000_per_second_keeps_delivery_and_server_responsive --offline -- --nocapture --test-threads=1
+结果：未通过，运行约 21 分钟后开始持续出现 SQLite 队列满；终止时累计丢弃 264,000 条（日志中“[History] SQLite 队列满，已丢弃最旧变更，累计 N 条”共 265 行，最后一个打印值为累计 264000 条）。
+首次队列满日志：[History] SQLite 队列满，已丢弃最旧变更，累计 1 条
+日志大小：约 266 MiB（未归档）
+资源采样（first-attempt-resources.csv）：2014 样本，CPU 平均 64.00%、峰值 110.48%；RSS 峰值 934,416 KB，末值 386,992 KB
+数据库大小（first-attempt-db_size.csv）：68 样本，末值 485.5 MiB（见同目录归档副本）
+根因：事件容量裁剪用 `DELETE ... WHERE event_id IN (SELECT ... ORDER BY time_ns DESC LIMIT -1 OFFSET capacity)`，外层 DELETE 在 100k 容量下做全量索引扫描，每批约 8–11ms；样本容量裁剪逐点带 OFFSET 查询，单写线程持续落后于 3000 命令/秒生产速率，最终 4096 队列溢出。
+修复：共享单连接 `Arc<HistorySqlite>` + 单写线程；写线程私有 `HistoryCounts` 行数缓存；`INSERT OR IGNORE` + 冲突 UPDATE 精确计新增；按 `excess` 量删除最旧行替代 OFFSET 全量扫描；补单元测试 `write_batch_keeps_counts_exact_and_trims_oldest_by_capacity` 与端到端回归 `event_flood_with_sqlite_history_shares_writer_between_samples_and_events`。
+
+说明：失败明细原始日志约 266 MiB 体积较大未归档，已在取证后清理；同目录归档了 `first-attempt-resources.csv` 与 `first-attempt-db_size.csv` 两份小体积采样副本。

@@ -1,0 +1,15 @@
+event flood: cycles=3600, flood_elapsed=3630.290761666s, receive_elapsed=3629.608172042s, received=3600000/3600000, probe_samples=34891, probe_errors=0, probe_max_latency=478.710459ms, triggers=3600000
+event history sqlite: path=/tmp/opcua_event_history_1h/events.sqlite3, event_rows=100000/100000, sample_rows=7200000/7200000, total_events=3600000, capacity=100000, integrity=ok, recent_10s=10000, receive_span_ms=99779, db_bytes=894464000, flood_elapsed=3630.290761666s, persist_rate=991.7 events/s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 3652.79s
+
+diagnostics:
+queue_full_log_count=0
+database_is_locked_log_count=0
+write_failed_log_count=0
+panicked_log_count=0
+failed_test_log_count=0
+raw_log_bytes=485208872
+raw_log_sha256=67a814946ba9629d099bd84b1b4d9be8564e777d8ab8f5f37932f4eb35eb0274
+sqlite_file_bytes=894431232
+sqlite_sha256=a30e28ad66efc72206a8e26fd33f26c47d02cd608083d6a84309e449e4bc63be
+note=raw.log（约 463 MiB，含 360 万条 [Event:] 日志行）与 events.sqlite3（约 853 MiB）仅用于本次取证，未归档；归档文件为 summary.log、resources.csv、db_size.csv、metadata.txt 与本目录监控脚本。
