@@ -56,6 +56,9 @@ use crate::{
     UPTIME_NODE_ID, WRITE_REJECTS_NODE_ID,
 };
 
+/// 历史数据过期清扫周期：定期释放内存窗口与 SQLite 中已超过 `retention_secs` 的行。
+const HISTORY_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+
 /// 运行中的单个 OPC UA Server 实例。
 pub struct RunningServer {
     endpoint: String,
@@ -1535,6 +1538,32 @@ async fn start_server_instance_impl(
                         Ok(_) => {}
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break Ok::<(), String>(()),
+                    }
+                }
+            }
+        })
+        .map_err(OpcuaError::Internal)?;
+
+    // 历史保留期清扫：每次取当前存储快照，热更新交换存储后自动对新生效。
+    let sweeper_shared = shared.clone();
+    let sweeper_cancel = cancel.clone();
+    tasks
+        .spawn("history_sweeper", async move {
+            let mut interval = tokio::time::interval_at(
+                tokio::time::Instant::now() + HISTORY_SWEEP_INTERVAL,
+                HISTORY_SWEEP_INTERVAL,
+            );
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = sweeper_cancel.cancelled() => break Ok::<(), String>(()),
+                    _ = interval.tick() => {
+                        if let Some(history) = sweeper_shared.history_store() {
+                            history.sweep_expired();
+                        }
+                        if let Some(event_history) = sweeper_shared.event_history_store() {
+                            event_history.sweep_expired();
+                        }
                     }
                 }
             }

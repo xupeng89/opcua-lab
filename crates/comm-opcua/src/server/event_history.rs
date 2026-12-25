@@ -134,7 +134,7 @@ impl EventHistoryStore {
             for (source_id, source_events) in old_events.iter() {
                 let target = events.entry(source_id.clone()).or_default();
                 for event in source_events {
-                    if cutoff.is_some_and(|cutoff| event.time < cutoff) {
+                    if cutoff.is_some_and(|cutoff| event.receive_time < cutoff) {
                         continue;
                     }
                     if target
@@ -150,9 +150,7 @@ impl EventHistoryStore {
                     .make_contiguous()
                     .sort_by_key(|event| (event.time, event.receive_time));
                 if let Some(cutoff) = cutoff {
-                    while target.front().is_some_and(|event| event.time < cutoff) {
-                        target.pop_front();
-                    }
+                    target.retain(|event| event.receive_time >= cutoff);
                 }
                 while target.len() > self.capacity {
                     target.pop_front();
@@ -186,7 +184,37 @@ impl EventHistoryStore {
             .and_then(|retention| now.checked_sub(retention))
     }
 
+    /// 清除各事件源中按接收时间已超过保留期的内存事件，并通知 SQLite 清扫过期行。
+    ///
+    /// 未配置 `retention_secs` 时为空操作；返回本次清理的内存事件数。
+    pub fn sweep_expired(&self) -> usize {
+        self.sweep_expired_at(SystemTime::now())
+    }
+
+    fn sweep_expired_at(&self, now: SystemTime) -> usize {
+        let Some(cutoff) = self.cutoff(now) else {
+            return 0;
+        };
+        let removed = {
+            let mut sources = self.events.lock().unwrap_or_else(|e| e.into_inner());
+            let mut removed = 0;
+            sources.retain(|_, events| {
+                let before = events.len();
+                events.retain(|event| event.receive_time >= cutoff);
+                removed += before - events.len();
+                !events.is_empty()
+            });
+            removed
+        };
+        if let Some(sqlite) = &self.sqlite {
+            sqlite.sweep_expired_at(now);
+        }
+        removed
+    }
+
     /// 记录一条事件；单事件源超过容量时淘汰该源最旧事件。
+    ///
+    /// 保留期按事件接收时间（`receive_time`）判定。
     pub fn record(&self, source_id: &str, record: HistoryEventRecord) {
         if let Some(sqlite) = &self.sqlite {
             sqlite.insert_event(source_id, &record);
@@ -195,15 +223,13 @@ impl EventHistoryStore {
         let mut sources = self.events.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(cutoff) = cutoff {
             sources.retain(|_, events| {
-                events.retain(|event| event.time >= cutoff);
+                events.retain(|event| event.receive_time >= cutoff);
                 !events.is_empty()
             });
         }
         let queue = sources.entry(source_id.to_owned()).or_default();
         if let Some(cutoff) = cutoff {
-            while queue.front().is_some_and(|event| event.time < cutoff) {
-                queue.pop_front();
-            }
+            queue.retain(|event| event.receive_time >= cutoff);
         }
         queue.push_back(record);
         while queue.len() > self.capacity {
@@ -264,7 +290,7 @@ impl EventHistoryStore {
             return EventHistoryPage::default();
         };
         if let Some(cutoff) = cutoff {
-            queue.retain(|event| event.time >= cutoff);
+            queue.retain(|event| event.receive_time >= cutoff);
         }
         let type_parents = self
             .event_type_parents
@@ -1529,6 +1555,32 @@ mod tests {
         let line = store.read_page("line", None, None, &compiled, 10, 0);
         assert_eq!(line.events.len(), 1);
         assert_eq!(line.events[0].event_id[0], 4);
+    }
+
+    #[test]
+    fn retention_uses_receive_time_for_events() {
+        let points =
+            points_config("[history]\nenabled = true\ncapacity = 8\nretention_secs = 60\n");
+        let store = EventHistoryStore::from_config(&points)
+            .expect("config")
+            .expect("enabled");
+        let now = SystemTime::now();
+        // 事件时间很旧但刚收到：按接收时间保留。
+        let mut delayed = record(1, now - Duration::from_secs(3600), 100, "delayed");
+        delayed.receive_time = now;
+        store.record("plant", delayed);
+        // 事件时间很新但接收时间已过期：读取时被过滤。
+        let mut stale = record(2, now, 100, "stale");
+        stale.receive_time = now - Duration::from_secs(3600);
+        store.record("plant", stale);
+        let compiled = compile_event_filter(&EventFilter::default()).unwrap();
+        let page = store.read_page("plant", None, None, &compiled, 10, 0);
+        assert_eq!(page.events.len(), 1);
+        assert_eq!(page.events[0].message, "delayed");
+
+        assert_eq!(store.sweep_expired_at(now + Duration::from_secs(120)), 1);
+        let page = store.read_page("plant", None, None, &compiled, 10, 0);
+        assert_eq!(page.events.len(), 0);
     }
 
     #[test]

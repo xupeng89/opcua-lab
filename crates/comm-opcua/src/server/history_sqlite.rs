@@ -87,6 +87,15 @@ fn configure_connection(connection: &Connection) -> Result<()> {
     connection
         .execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")
         .context("配置 History SQLite 失败")?;
+    // 允许定期 `incremental_vacuum` 归还过期清理释放的页；已有库需一次 VACUUM 切换模式。
+    let auto_vacuum: i64 = connection
+        .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))
+        .context("读取 History SQLite auto_vacuum 失败")?;
+    if auto_vacuum != 2 {
+        connection
+            .execute_batch("PRAGMA auto_vacuum=INCREMENTAL; VACUUM;")
+            .context("启用 History SQLite 增量回收失败")?;
+    }
     Ok(())
 }
 
@@ -124,7 +133,20 @@ fn init_schema(connection: &Connection) -> Result<()> {
                 ON history_event_records (source, time_ns);",
         )
         .context("创建 History SQLite 表失败")?;
-    ensure_columns(connection)
+    ensure_columns(connection)?;
+    ensure_indexes(connection)
+}
+
+/// 依赖旧库补列之后才能创建的索引（`received_at_ns` 可能只在 `ensure_columns` 后存在）。
+fn ensure_indexes(connection: &Connection) -> Result<()> {
+    connection
+        .execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_history_samples_received
+                ON history_samples (received_at_ns);
+             CREATE INDEX IF NOT EXISTS idx_history_event_records_receive
+                ON history_event_records (receive_time_ns);",
+        )
+        .context("创建 History SQLite 保留期索引失败")
 }
 
 fn ensure_columns(connection: &Connection) -> Result<()> {
@@ -188,7 +210,8 @@ impl HistorySqlite {
                             PARTITION BY point_id ORDER BY timestamp_ns DESC
                         ) AS rn
                  FROM history_samples
-                 WHERE timestamp_ns >= ?1
+                 WHERE (received_at_ns > 0 AND received_at_ns >= ?1)
+                    OR (received_at_ns = 0 AND timestamp_ns >= ?1)
              )
              WHERE rn <= ?2
              ORDER BY point_id ASC, timestamp_ns ASC",
@@ -317,7 +340,8 @@ impl HistorySqlite {
                             ORDER BY time_ns DESC, receive_time_ns DESC, event_id DESC
                         ) AS rn
                  FROM history_event_records
-                 WHERE time_ns >= ?1
+                 WHERE (receive_time_ns != 0 AND receive_time_ns >= ?1)
+                    OR (receive_time_ns = 0 AND time_ns >= ?1)
              )
              WHERE rn <= ?2
              ORDER BY time_ns ASC, receive_time_ns ASC, event_id ASC",
@@ -420,6 +444,13 @@ impl HistorySqlite {
         self.writer.send(HistoryCommand::Flush(reply));
         let _ = response.recv();
     }
+
+    /// 通知后台写线程全局清扫两张表中按接收时间已超过保留期的行。
+    ///
+    /// 与逐条 upsert 时的定点清理互补，保证停写点位与空闲事件源也能释放磁盘空间。
+    pub(crate) fn sweep_expired_at(&self, now: SystemTime) {
+        self.writer.send(HistoryCommand::SweepExpired { now });
+    }
 }
 
 #[derive(Debug)]
@@ -450,6 +481,9 @@ enum HistoryCommand {
         source_id: String,
         event_id: Vec<u8>,
         reply: SyncSender<bool>,
+    },
+    SweepExpired {
+        now: SystemTime,
     },
     Flush(SyncSender<bool>),
 }
@@ -649,6 +683,7 @@ fn write_batch(
     let transaction = connection.transaction()?;
     let now = SystemTime::now();
     let mut replies = Vec::new();
+    let mut swept = false;
     for command in commands {
         match command {
             HistoryCommand::UpsertSample { point_id, sample } => {
@@ -713,12 +748,41 @@ fn write_batch(
                 )? > 0;
                 replies.push((reply.clone(), deleted));
             }
+            HistoryCommand::SweepExpired { now } => {
+                if let Some(cutoff) = retention
+                    .and_then(|retention| now.checked_sub(retention))
+                    .map(unix_ns)
+                {
+                    transaction.execute(
+                        "DELETE FROM history_samples
+                         WHERE (received_at_ns > 0 AND received_at_ns < ?1)
+                            OR (received_at_ns = 0 AND timestamp_ns < ?1)",
+                        params![cutoff],
+                    )?;
+                    transaction.execute(
+                        "DELETE FROM history_event_records
+                         WHERE (receive_time_ns != 0 AND receive_time_ns < ?1)
+                            OR (receive_time_ns = 0 AND time_ns < ?1)",
+                        params![cutoff],
+                    )?;
+                    swept = true;
+                }
+            }
             HistoryCommand::Flush(reply) => {
                 replies.push((reply.clone(), true));
             }
         }
     }
     transaction.commit()?;
+    if swept {
+        // 维护发生在事务提交之后，失败只记录日志，不能向上传播触发整批命令重放
+        // （DeleteEvent 的返回值等非幂等结果会因此失真）；忙时留待下一轮清扫重试。
+        if let Err(error) =
+            connection.execute_batch("PRAGMA incremental_vacuum; PRAGMA wal_checkpoint(TRUNCATE);")
+        {
+            comm_core::log_err!("[History] SQLite 过期清理维护失败: {error}");
+        }
+    }
     Ok(replies)
 }
 
@@ -765,7 +829,10 @@ fn apply_upsert_sample(
         .map(unix_ns)
     {
         connection.execute(
-            "DELETE FROM history_samples WHERE point_id = ?1 AND timestamp_ns < ?2",
+            "DELETE FROM history_samples
+             WHERE point_id = ?1
+               AND ((received_at_ns > 0 AND received_at_ns < ?2)
+                 OR (received_at_ns = 0 AND timestamp_ns < ?2))",
             params![point_id, cutoff],
         )?;
     }
@@ -822,7 +889,10 @@ fn apply_insert_event(
         .map(unix_ns)
     {
         connection.execute(
-            "DELETE FROM history_event_records WHERE source = ?1 AND time_ns < ?2",
+            "DELETE FROM history_event_records
+             WHERE source = ?1
+               AND ((receive_time_ns != 0 AND receive_time_ns < ?2)
+                 OR (receive_time_ns = 0 AND time_ns < ?2))",
             params![source_id, cutoff],
         )?;
     }

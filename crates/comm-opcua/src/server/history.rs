@@ -1,7 +1,13 @@
 //! 服务端历史数据：内存窗口 + 可选 SQLite 持久化。
 //!
 //! 未配置 `[history].sqlite_path` 时只在内存保留窗口；配置后写路径同步镜像到
-//! SQLite，启动时恢复每个启用点位最近的样本。聚合与时间点查询基于同一内存窗口。
+//! SQLite，启动时恢复每个启用点位最近的样本。聚合与时间点查询基于同一内存窗口；
+//! SQLite 只承担写入缓冲与重启恢复，不参与在线读取。
+//!
+//! 保留期（`retention_secs`）按服务端接收时间（`HistorySample::received_at`）判定，
+//! 与 OPC UA 查询按源时间戳过滤的语义解耦；源时间戳超前接收时间超过
+//! [`MAX_FUTURE_SOURCE_SKEW`] 时按接收时间处理，避免设备时钟偏差或外部写入未来时间戳
+//! 绕过保留期。
 
 use std::{
     collections::{HashMap, HashSet},
@@ -25,6 +31,10 @@ pub const HISTORY_READ_BIT: u8 = 0x04;
 
 /// OPC UA `AccessLevel` / `UserAccessLevel` 的 HistoryWrite 位。
 pub const HISTORY_WRITE_BIT: u8 = 0x08;
+
+/// 允许源时间戳超前服务端接收时间的最大容差；超出时实时采集按接收时间钳制，
+/// `HistoryUpdate` 写入返回 `BadInvalidArgument`。
+pub(crate) const MAX_FUTURE_SOURCE_SKEW: Duration = Duration::from_secs(300);
 
 /// HistoryUpdate `updateData` 的写入模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -317,7 +327,7 @@ impl HistoryStore {
                 }
                 let samples = points.entry(point_id.clone()).or_default();
                 for sample in old_samples {
-                    if cutoff.is_some_and(|cutoff| sample.timestamp < cutoff) {
+                    if cutoff.is_some_and(|cutoff| sample.received_at < cutoff) {
                         continue;
                     }
                     match samples
@@ -356,28 +366,67 @@ impl HistoryStore {
             .and_then(|retention| now.checked_sub(retention))
     }
 
-    /// 记录一条点位变化样本；按保留期、采样间隔与死区过滤。
+    /// 清除所有点位中按接收时间已超过保留期的内存样本，并通知 SQLite 清扫过期行。
+    ///
+    /// 未配置 `retention_secs` 时为空操作；返回本次清理的内存样本数。
+    pub fn sweep_expired(&self) -> usize {
+        self.sweep_expired_at(SystemTime::now())
+    }
+
+    fn sweep_expired_at(&self, now: SystemTime) -> usize {
+        let Some(cutoff) = self.cutoff(now) else {
+            return 0;
+        };
+        let removed = {
+            let mut points = self.points.lock().unwrap_or_else(|e| e.into_inner());
+            let mut removed = 0;
+            points.retain(|_, samples| {
+                let before = samples.len();
+                samples.retain(|sample| sample.received_at >= cutoff);
+                removed += before - samples.len();
+                !samples.is_empty()
+            });
+            removed
+        };
+        if let Some(sqlite) = &self.sqlite {
+            sqlite.sweep_expired_at(now);
+        }
+        removed
+    }
+
+    /// 记录一条点位变化样本；按接收时间保留期、采样间隔与死区过滤。
+    ///
+    /// 源时间戳超前接收时间超过 [`MAX_FUTURE_SOURCE_SKEW`] 时钳制为接收时间。
     pub fn record(&self, point_id: &str, state: &PointState) {
         if !self.point_enabled(point_id) {
             return;
         }
+        let received_at = state.received_at_wall;
         let cutoff = self.cutoff(SystemTime::now());
-        if cutoff.is_some_and(|cutoff| state.timestamp < cutoff) {
+        if cutoff.is_some_and(|cutoff| received_at < cutoff) {
             return;
         }
+        let timestamp = if received_at
+            .checked_add(MAX_FUTURE_SOURCE_SKEW)
+            .is_some_and(|limit| state.timestamp > limit)
+        {
+            received_at
+        } else {
+            state.timestamp
+        };
 
         let mut points = self.points.lock().unwrap_or_else(|e| e.into_inner());
         let samples = points.entry(point_id.to_owned()).or_default();
         prune_expired(samples, cutoff);
         // 样本按时间戳有序，允许 HistoryUpdate/乱序时间戳；用插入点前一条做采样间隔和死区判断。
-        let insert_at = samples.partition_point(|sample| sample.timestamp <= state.timestamp);
+        let insert_at = samples.partition_point(|sample| sample.timestamp <= timestamp);
         let previous = insert_at
             .checked_sub(1)
             .and_then(|index| samples.get(index));
 
         if let Some(interval) = self.effective_sample_interval(point_id)
             && let Some(last) = previous
-            && state.timestamp.duration_since(last.timestamp).ok() < Some(interval)
+            && timestamp.duration_since(last.timestamp).ok() < Some(interval)
         {
             return;
         }
@@ -393,15 +442,15 @@ impl HistoryStore {
             samples.remove(0);
         }
         // 淘汰最旧样本后索引可能前移，插入点需重新计算。
-        let insert_at = samples.partition_point(|sample| sample.timestamp <= state.timestamp);
+        let insert_at = samples.partition_point(|sample| sample.timestamp <= timestamp);
         let stored = HistorySample {
-            timestamp: state.timestamp,
-            received_at: state.received_at_wall,
+            timestamp,
+            received_at,
             value: state.value.clone(),
             quality: state.quality,
             modification: Some(HistoryModification {
                 update_type: HistoryUpdateType::Insert,
-                modification_time: state.received_at_wall,
+                modification_time: received_at,
                 user_name: None,
             }),
         };
@@ -704,7 +753,9 @@ impl HistoryStore {
 
     /// 按 `PerformUpdateType` 语义写入/修改/删除样本，逐条返回操作状态。
     ///
-    /// 早于保留期截止时间的样本返回 `BadInvalidArgument`；按源时间戳定位同时间戳样本。
+    /// 按源时间戳定位同时间戳样本；接收时间早于保留期截止时间（`entry.received_at`）或
+    /// 源时间戳超前当前时间超过 [`MAX_FUTURE_SOURCE_SKEW`] 的条目返回 `BadInvalidArgument`。
+    /// 源时间戳早于保留期但接收时间在保留期内的补写条目允许写入（生命周期只看接收时间）。
     pub fn update_data(
         &self,
         point_id: &str,
@@ -712,14 +763,18 @@ impl HistoryStore {
         entries: &[HistorySample],
         user_name: Option<&str>,
     ) -> Vec<StatusCode> {
-        let cutoff = self.cutoff(SystemTime::now());
+        let now = SystemTime::now();
+        let cutoff = self.cutoff(now);
+        let future_limit = now.checked_add(MAX_FUTURE_SOURCE_SKEW);
         let mut points = self.points.lock().unwrap_or_else(|e| e.into_inner());
         let samples = points.entry(point_id.to_owned()).or_default();
         prune_expired(samples, cutoff);
         let mut results = Vec::with_capacity(entries.len());
 
         for entry in entries {
-            if cutoff.is_some_and(|cutoff| entry.timestamp < cutoff) {
+            if cutoff.is_some_and(|cutoff| entry.received_at < cutoff)
+                || future_limit.is_some_and(|limit| entry.timestamp > limit)
+            {
                 results.push(StatusCode::BadInvalidArgument);
                 continue;
             }
@@ -828,13 +883,9 @@ impl HistoryStore {
 
 fn prune_expired(samples: &mut Vec<HistorySample>, cutoff: Option<SystemTime>) {
     if let Some(cutoff) = cutoff {
-        let expired = samples
-            .iter()
-            .take_while(|sample| sample.timestamp < cutoff)
-            .count();
-        if expired > 0 {
-            samples.drain(0..expired);
-        }
+        // 样本按源时间戳排序，而保留期按接收时间判定；补写样本会让两种顺序不一致，
+        // 因此用 retain 全量过滤而不是只裁剪前缀。
+        samples.retain(|sample| sample.received_at >= cutoff);
     }
 }
 
@@ -2500,6 +2551,159 @@ access = "read_only"
         assert_eq!(store.sample_count("temp"), 2);
         let page = store.read_raw_page("temp", None, None, 0, 0, false);
         assert_eq!(page.samples.len(), 2);
+    }
+
+    #[test]
+    fn retention_uses_receive_time_and_clamps_future_source_timestamps() {
+        let config = base_points("retention_secs = 1\n");
+        let store = HistoryStore::from_config(&config).unwrap().unwrap();
+        let now = SystemTime::now();
+        let state = |timestamp: SystemTime, received_at_wall: SystemTime, value: f64| PointState {
+            id: "temp".to_owned(),
+            value: PointValue::Double(value),
+            quality: PointQuality::Good,
+            timestamp,
+            received_at_mono: std::time::Instant::now(),
+            received_at_wall,
+            revision: 1,
+        };
+        // 设备时钟落后：源时间在保留期之外，但服务端刚收到，应保留。
+        store.record("temp", &state(now - Duration::from_secs(86_400), now, 1.0));
+        // 设备时钟超前：源时间超过容差，钳制为接收时间，不会永久占用窗口。
+        store.record("temp", &state(now + Duration::from_secs(86_400), now, 2.0));
+        assert_eq!(store.sample_count("temp"), 2);
+        let page = store.read_raw_page("temp", None, None, 0, 0, false);
+        assert_eq!(page.samples.len(), 2);
+        assert_eq!(page.samples[0].timestamp, now - Duration::from_secs(86_400));
+        let clamped = page
+            .samples
+            .iter()
+            .find(|sample| sample.value == PointValue::Double(2.0))
+            .expect("clamped sample");
+        assert_eq!(clamped.timestamp, now);
+
+        // 周期清扫按接收时间淘汰：接收时间超过保留期的样本被移除。
+        assert_eq!(store.sweep_expired_at(now + Duration::from_secs(5)), 2);
+        assert_eq!(store.sample_count("temp"), 0);
+    }
+
+    #[test]
+    fn update_data_checks_source_skew_and_receive_retention() {
+        let config = base_points("retention_secs = 60\n");
+        let store = HistoryStore::from_config(&config).unwrap().unwrap();
+        let now = SystemTime::now();
+        let entry = |timestamp: SystemTime, received_at: SystemTime, value: f64| HistorySample {
+            timestamp,
+            received_at,
+            value: PointValue::Double(value),
+            quality: PointQuality::Good,
+            modification: None,
+        };
+        let results = store.update_data(
+            "temp",
+            HistoryUpdateMode::Insert,
+            &[
+                entry(now + Duration::from_secs(600), now, 1.0),
+                entry(now, now - Duration::from_secs(120), 2.0),
+                entry(now - Duration::from_secs(86_400), now, 3.0),
+            ],
+            None,
+        );
+        assert_eq!(
+            results,
+            vec![
+                StatusCode::BadInvalidArgument,
+                StatusCode::BadInvalidArgument,
+                StatusCode::Good,
+            ]
+        );
+        let page = store.read_raw_page("temp", None, None, 0, 0, false);
+        assert_eq!(page.samples.len(), 1);
+        assert_eq!(page.samples[0].timestamp, now - Duration::from_secs(86_400));
+    }
+
+    #[test]
+    fn sweep_expired_removes_sqlite_rows_for_idle_points() {
+        let dir = temp_history_dir();
+        let config = base_points("retention_secs = 1\nsqlite_path = \"data/history.sqlite3\"\n");
+        let store = HistoryStore::from_config_in(&config, &dir)
+            .unwrap()
+            .unwrap();
+        let now = SystemTime::now();
+        let state = PointState {
+            id: "temp".to_owned(),
+            value: PointValue::Double(1.0),
+            quality: PointQuality::Good,
+            timestamp: now,
+            received_at_mono: std::time::Instant::now(),
+            received_at_wall: now,
+            revision: 1,
+        };
+        store.record("temp", &state);
+        store.flush_sqlite();
+        let db_path = dir.join("data/history.sqlite3");
+        let count_rows = || -> i64 {
+            rusqlite::Connection::open(&db_path)
+                .unwrap()
+                .query_row("SELECT COUNT(*) FROM history_samples", [], |row| row.get(0))
+                .unwrap()
+        };
+        assert_eq!(count_rows(), 1);
+        store.sweep_expired_at(now + Duration::from_secs(10));
+        store.flush_sqlite();
+        assert_eq!(count_rows(), 0);
+    }
+
+    #[test]
+    fn sqlite_open_migrates_legacy_db_without_received_column() {
+        let dir = temp_history_dir();
+        let db_dir = dir.join("data");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        let db_path = db_dir.join("history.sqlite3");
+        {
+            let connection = rusqlite::Connection::open(&db_path).unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE history_samples (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        point_id TEXT NOT NULL,
+                        timestamp_ns INTEGER NOT NULL,
+                        value_json TEXT NOT NULL,
+                        quality INTEGER NOT NULL,
+                        update_type INTEGER NOT NULL DEFAULT 1
+                    );
+                    CREATE TABLE history_event_records (
+                        event_id BLOB PRIMARY KEY,
+                        source TEXT NOT NULL,
+                        source_name TEXT NOT NULL,
+                        event_type_blob BLOB NOT NULL,
+                        source_node_blob BLOB NOT NULL,
+                        time_ns INTEGER NOT NULL,
+                        receive_time_ns INTEGER NOT NULL,
+                        locale TEXT NOT NULL,
+                        message TEXT NOT NULL,
+                        severity INTEGER NOT NULL,
+                        fields_blob BLOB NOT NULL
+                    );",
+                )
+                .unwrap();
+        }
+        let config = base_points("retention_secs = 3600\nsqlite_path = \"data/history.sqlite3\"\n");
+        let store = HistoryStore::from_config_in(&config, &dir)
+            .unwrap()
+            .unwrap();
+        let now = SystemTime::now();
+        let state = PointState {
+            id: "temp".to_owned(),
+            value: PointValue::Double(1.0),
+            quality: PointQuality::Good,
+            timestamp: now,
+            received_at_mono: std::time::Instant::now(),
+            received_at_wall: now,
+            revision: 1,
+        };
+        store.record("temp", &state);
+        assert_eq!(store.sample_count("temp"), 1);
     }
 
     #[test]
