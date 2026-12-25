@@ -1,6 +1,6 @@
 # TUI 使用与测试
 
-> 状态（2026-12-25，async-opcua 0.20.1）：TUI 页面与按键以本文为准；**当前服务端仅自动热更新 `points.toml` 的 `[history]` 段、点位历史字段（`history`/`sample_interval_ms`/`deadband`）与纯 DTSP 映射变更，其它点位/字段/View/Methods/Events/入口配置/证书变更写回后需重启 Server 生效**。T12 已修正 TUI 提示与文档承诺（View/非历史字段/安全页写回提示需重启，历史字段提示约 1 秒自动热更新）；完整增量热更新与服务端证书运行时热轮换仍未实现；T13 已统一安全页/脚本“需重启 Server”提示与信任提升行为（同时写入叶子证书与 CA）。
+> 状态（2026-12-25，async-opcua 0.20.1）：TUI 页面与按键以本文为准；**当前服务端自动热更新 `points.toml` 的 `[history]` 段、点位历史字段（`history`/`sample_interval_ms`/`deadband`）、点位/数据源陈旧阈值（`stale_after_ms`）与纯 DTSP 映射变更（可组合），其它点位/字段/View/Methods/Events/入口配置/证书变更写回后需重启 Server 生效**。T19 已恢复服务端逐点陈旧降级与阈值热更新；Client TUI 仍按客户端全局 `reliability.stale_after_ms` 展示陈旧（T18 待确认是否联动服务端逐点阈值）。T12 已修正 TUI 提示与文档承诺（View/非历史字段/安全页写回提示需重启，历史字段提示约 1 秒自动热更新）；完整增量热更新与服务端证书运行时热轮换仍未实现；T13 已统一安全页/脚本“需重启 Server”提示与信任提升行为（同时写入叶子证书与 CA）。
 
 仓库内置两个 Ratatui 终端调试端，都是本 workspace 的正式成员，不需要额外的复制或安装步骤。服务端启动、配置档、UaExpert 连接与故障排查见 [服务端操作说明](./服务端操作说明.md)。
 

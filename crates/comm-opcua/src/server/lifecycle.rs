@@ -8,14 +8,14 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
 use comm_config::{OpcuaConfig, OpcuaConnections};
 use comm_core::source::{PointValueSource, SourceRuntimeContext};
 use comm_core::{PointStore, PointValue, PointValueUpdate, WriteBackQueue};
-use comm_points::{EventFieldType, EventTypeConfig, PointDataType, PointsConfig};
+use comm_points::{EventFieldType, EventTypeConfig, PointConfig, PointDataType, PointsConfig};
 use opcua::{
     crypto::SecurityPolicy as UaSecurityPolicy,
     server::{
@@ -58,6 +58,9 @@ use crate::{
 
 /// 历史数据过期清扫周期：定期释放内存窗口与 SQLite 中已超过 `retention_secs` 的行。
 const HISTORY_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+
+/// 陈旧阈值后台清扫周期：决定无新样本时 `Good → Uncertain` 订阅通知的最大延迟。
+const STALE_SWEEP_INTERVAL: Duration = Duration::from_millis(100);
 
 /// 运行中的单个 OPC UA Server 实例。
 pub struct RunningServer {
@@ -213,6 +216,18 @@ impl RunningServer {
                     OpcuaError::Internal(format!("更新历史节点属性失败: {status:?}"))
                 })?;
         }
+        Ok(())
+    }
+
+    /// 热更新逐点陈旧阈值策略（点位级 > 数据源级 > 全局），保留会话、订阅与已有点位值。
+    ///
+    /// 候选配置先做完整点位校验（含 1ms～7 天阈值范围）；后台陈旧清扫会在下一轮
+    /// 比较新策略与上次已上报质量，并补发 `Good → Uncertain` 或阈值放宽后的恢复通知。
+    pub fn reload_freshness(&self, points: &PointsConfig) -> Result<()> {
+        comm_points::validate_points(points).map_err(|error| {
+            OpcuaError::Configuration(format!("重载陈旧阈值配置失败: {error:#}"))
+        })?;
+        self.shared.freshness.refresh(points);
         Ok(())
     }
 
@@ -1348,7 +1363,11 @@ async fn start_server_instance_impl(
         .prepare_pki_dir("server", true)
         .map_err(|error| OpcuaError::Configuration(format!("{error:#}")))?;
     let auth = Arc::new(LabAuthManager::from_security(&security));
+    let reliability =
+        crate::reliability::ReliabilitySettings::from_config(opcua.reliability.as_ref())
+            .map_err(|error| OpcuaError::Configuration(format!("可靠性配置无效: {error:#}")))?;
     let mut shared = ServerShared::new(point_store.clone());
+    shared.configure_freshness(points, reliability.stale_after);
     if let Some(queue) = write_back {
         shared.set_write_back(queue);
     }
@@ -1523,10 +1542,16 @@ async fn start_server_instance_impl(
                                 .get(&change.id)
                                 .cloned();
                             if let Some(node_id) = node_id {
+                                let quality = watcher_shared.freshness.effective_quality(
+                                    &change.id,
+                                    &change.state,
+                                    Instant::now(),
+                                );
+                                watcher_shared.freshness.note_reported(&change.id, quality);
                                 let codec = watcher_shared.structure_codec_for_node(&node_id);
                                 let data_value = point_data_value_with_codec(
                                     Some(&change.state.value),
-                                    change.state.quality,
+                                    quality,
                                     Some(change.state.timestamp),
                                     codec.as_deref(),
                                 );
@@ -1538,6 +1563,63 @@ async fn start_server_instance_impl(
                         Ok(_) => {}
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break Ok::<(), String>(()),
+                    }
+                }
+            }
+        })
+        .map_err(OpcuaError::Internal)?;
+
+    // 陈旧阈值清扫：async-opcua 自定义节点不会周期采样，这里统一检测逐点
+    // Good → Uncertain（以及阈值放宽后的恢复）并仅通知受影响点位一次。
+    let stale_shared = shared.clone();
+    let stale_subscriptions = handle.subscriptions().clone();
+    let stale_cancel = cancel.clone();
+    tasks
+        .spawn("stale_sweeper", async move {
+            let mut interval = tokio::time::interval_at(
+                tokio::time::Instant::now() + STALE_SWEEP_INTERVAL,
+                STALE_SWEEP_INTERVAL,
+            );
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = stale_cancel.cancelled() => break Ok::<(), String>(()),
+                    _ = interval.tick() => {
+                        let now = Instant::now();
+                        let bindings: Vec<(NodeId, PointBinding)> = stale_shared
+                            .bindings
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .iter()
+                            .map(|(node_id, binding)| (node_id.clone(), binding.clone()))
+                            .collect();
+                        let mut notifications = Vec::new();
+                        for (node_id, binding) in bindings {
+                            let Ok(state) = stale_shared.point_store.get(&binding.point_id) else {
+                                continue;
+                            };
+                            let Some(quality) = stale_shared.freshness.take_transition(
+                                &binding.point_id,
+                                &state,
+                                now,
+                            ) else {
+                                continue;
+                            };
+                            let data_value = point_data_value_with_codec(
+                                Some(&state.value),
+                                quality,
+                                Some(state.timestamp),
+                                binding.structure.as_deref(),
+                            );
+                            notifications.push((data_value, node_id, AttributeId::Value));
+                        }
+                        if !notifications.is_empty() {
+                            stale_subscriptions.notify_data_change(
+                                notifications
+                                    .iter()
+                                    .map(|(value, node_id, attribute)| (value.clone(), node_id, *attribute)),
+                            );
+                        }
                     }
                 }
             }
@@ -1588,46 +1670,92 @@ async fn start_server_instance_impl(
     })
 }
 
-/// 判断两份点位配置之间是否只有历史相关字段发生变化。
-///
-/// 当前配置监听只自动应用 `[history]` 与点位级 `history` / `sample_interval_ms` /
-/// `deadband`；其余字段变化（对象/点位/事件结构、访问级别、事件规则等）需等待完整
-/// 热重载流程或重启，避免把部分新配置误应用到旧地址空间。
-fn history_only_change(old: &PointsConfig, new: &PointsConfig) -> bool {
-    if old.points.len() != new.points.len() {
-        return false;
+/// 一次 `points.toml` 变更中可自动热更新的字段分组。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct HotReloadPlan {
+    /// `[history]` 段与点位级历史字段（`history` / `sample_interval_ms` / `deadband`）。
+    history: bool,
+    /// 点位级 / 数据源级 `stale_after_ms`（服务端逐点陈旧策略原地刷新）。
+    freshness: bool,
+    /// `[points.dtsp]` 映射增删或 `dtsp.id` 变化（递增 generation 重建映射）。
+    dtsp_mapping: bool,
+}
+
+/// 把数据源配置里的 `stale_after_ms` 归一化为旧值并标记是否变化。
+fn normalize_source_stale(
+    new_point: &mut PointConfig,
+    old_point: &PointConfig,
+    plan: &mut HotReloadPlan,
+) {
+    let new_sim = new_point.simulation.as_ref().and_then(|s| s.stale_after_ms);
+    let old_sim = old_point.simulation.as_ref().and_then(|s| s.stale_after_ms);
+    if new_sim != old_sim {
+        plan.freshness = true;
     }
+    if let (Some(new_sim), Some(old_sim)) =
+        (new_point.simulation.as_mut(), old_point.simulation.as_ref())
+    {
+        new_sim.stale_after_ms = old_sim.stale_after_ms;
+    }
+
+    let new_modbus = new_point.modbus.as_ref().and_then(|s| s.stale_after_ms);
+    let old_modbus = old_point.modbus.as_ref().and_then(|s| s.stale_after_ms);
+    if new_modbus != old_modbus {
+        plan.freshness = true;
+    }
+    if let (Some(new_modbus), Some(old_modbus)) =
+        (new_point.modbus.as_mut(), old_point.modbus.as_ref())
+    {
+        new_modbus.stale_after_ms = old_modbus.stale_after_ms;
+    }
+}
+
+/// 将候选配置归类为可热更新计划；任何其它字段变化返回 `None`（需重启）。
+///
+/// 当前自动热更新只覆盖三类互不改变地址空间结构的字段：`[history]`/点位历史字段、
+/// 逐点与数据源级陈旧阈值、纯 DTSP 映射。它们可以单独或组合出现；对象/点位/类型/
+/// 权限/模拟参数/Methods/Events/Views 等结构字段变化一律不应用。
+fn hot_reload_plan(old: &PointsConfig, new: &PointsConfig) -> Option<HotReloadPlan> {
+    if old.points.len() != new.points.len() {
+        return None;
+    }
+    let mut plan = HotReloadPlan::default();
     let mut normalized = new.clone();
+    if normalized.history != old.history {
+        plan.history = true;
+    }
     normalized.history = old.history.clone();
     for (new_point, old_point) in normalized.points.iter_mut().zip(&old.points) {
+        if new_point.history != old_point.history
+            || new_point.sample_interval_ms != old_point.sample_interval_ms
+            || new_point.deadband != old_point.deadband
+        {
+            plan.history = true;
+        }
         new_point.history = old_point.history;
         new_point.sample_interval_ms = old_point.sample_interval_ms;
         new_point.deadband = old_point.deadband;
-    }
-    normalized == *old
-}
 
-/// 判断两份点位配置之间是否只有 `[points.dtsp]` 映射发生变化。
-///
-/// DTSP 映射变更不需要重建地址空间：`dtsp.stale_after_ms` 会影响服务端启动时
-/// 计算出的点位陈旧阈值，因此只允许新增/删除映射或调整 `dtsp.id`，其余字段及
-/// 陈旧阈值必须保持不变；数据源会在 generation 递增后重建映射。
-fn dtsp_mapping_only_change(old: &PointsConfig, new: &PointsConfig) -> bool {
-    if old.points.len() != new.points.len() {
-        return false;
-    }
-    for (new_point, old_point) in new.points.iter().zip(&old.points) {
-        let new_stale = new_point.dtsp.as_ref().and_then(|dtsp| dtsp.stale_after_ms);
-        let old_stale = old_point.dtsp.as_ref().and_then(|dtsp| dtsp.stale_after_ms);
-        if new_stale != old_stale {
-            return false;
+        if new_point.stale_after_ms != old_point.stale_after_ms {
+            plan.freshness = true;
         }
-    }
-    let mut normalized = new.clone();
-    for (new_point, old_point) in normalized.points.iter_mut().zip(&old.points) {
+        new_point.stale_after_ms = old_point.stale_after_ms;
+        normalize_source_stale(new_point, old_point, &mut plan);
+
+        let new_dtsp = new_point.dtsp.as_ref();
+        let old_dtsp = old_point.dtsp.as_ref();
+        if new_dtsp.map(|dtsp| dtsp.id.as_str()) != old_dtsp.map(|dtsp| dtsp.id.as_str()) {
+            plan.dtsp_mapping = true;
+        }
+        if new_dtsp.and_then(|dtsp| dtsp.stale_after_ms)
+            != old_dtsp.and_then(|dtsp| dtsp.stale_after_ms)
+        {
+            plan.freshness = true;
+        }
+        // 映射与数据源级阈值均属于允许热更新的字段，一并归一化后用于检查其余字段。
         new_point.dtsp = old_point.dtsp.clone();
     }
-    normalized == *old
+    (normalized == *old).then_some(plan)
 }
 
 /// 一次 `points.toml` 轮询得到的处理结论。
@@ -1635,10 +1763,11 @@ fn dtsp_mapping_only_change(old: &PointsConfig, new: &PointsConfig) -> bool {
 enum PointsWatchOutcome {
     /// 文件未变、与上次已处理候选相同，或重复解析错误（不重复日志）。
     Unchanged,
-    /// 仅历史相关配置变化，可调用 `RunningServer::reload_history`。
-    History(PointsConfig),
-    /// 仅纯 DTSP 映射变化，递增 generation 并刷新共享配置快照。
-    Dtsp(PointsConfig),
+    /// 仅包含可热更新字段变化；按 `plan` 分别应用对应部分。
+    HotReload {
+        plan: HotReloadPlan,
+        candidate: Box<PointsConfig>,
+    },
     /// 包含需要重启服务端的结构/权限/类型等变化。
     RequiresRestart,
     /// 解析/校验失败：`Some` 为新错误，`None` 表示与上次相同的重复错误。
@@ -1666,7 +1795,10 @@ impl PointsFileWatcher {
     }
 
     fn poll(&mut self, path: &Path) -> PointsWatchOutcome {
-        match comm_points::load_points(path) {
+        match comm_points::load_points(path).and_then(|candidate| {
+            comm_points::validate_points(&candidate)?;
+            Ok(candidate)
+        }) {
             Ok(candidate) => {
                 self.last_error = None;
                 if candidate == self.applied {
@@ -1677,11 +1809,11 @@ impl PointsFileWatcher {
                     return PointsWatchOutcome::Unchanged;
                 }
                 self.last_seen = Some(candidate.clone());
-                if history_only_change(&self.applied, &candidate) {
-                    return PointsWatchOutcome::History(candidate);
-                }
-                if dtsp_mapping_only_change(&self.applied, &candidate) {
-                    return PointsWatchOutcome::Dtsp(candidate);
+                if let Some(plan) = hot_reload_plan(&self.applied, &candidate) {
+                    return PointsWatchOutcome::HotReload {
+                        plan,
+                        candidate: Box::new(candidate),
+                    };
                 }
                 PointsWatchOutcome::RequiresRestart
             }
@@ -1806,49 +1938,70 @@ pub fn run_server_with_source(
                         };
                         match points_watcher.poll(points_path) {
                             PointsWatchOutcome::Unchanged => {}
-                            PointsWatchOutcome::Dtsp(candidate) => {
-                                {
-                                    let mut guard = points_config
-                                        .write()
-                                        .unwrap_or_else(|error| error.into_inner());
-                                    *guard = candidate.clone();
-                                }
-                                let next_generation =
-                                    generation.fetch_add(1, Ordering::Relaxed) + 1;
-                                points_watcher.apply(candidate);
-                                comm_core::log_out!(
-                                    "[DTSP] 已从 {} 自动热更新 DTSP 映射配置（generation={next_generation}）",
-                                    points_path.display()
-                                );
-                            }
-                            PointsWatchOutcome::RequiresRestart => {
-                                comm_core::log_err!(
-                                    "[History] 检测到 {} 包含非历史配置变更，当前仅自动热更新 [history] 与 DTSP 映射；请重启服务端应用完整配置",
-                                    points_path.display()
-                                );
-                            }
-                            PointsWatchOutcome::History(candidate) => {
+                            PointsWatchOutcome::HotReload { plan, candidate } => {
                                 let mut failed = false;
-                                for server in &servers {
-                                    if let Err(error) = server.reload_history(&candidate) {
-                                        comm_core::log_err!(
-                                            "[History] 自动热更新历史配置失败（{}）: {error:#}",
-                                            server.endpoint()
-                                        );
-                                        failed = true;
+                                if plan.history {
+                                    for server in &servers {
+                                        if let Err(error) = server.reload_history(&candidate) {
+                                            comm_core::log_err!(
+                                                "[History] 自动热更新历史配置失败（{}）: {error:#}",
+                                                server.endpoint()
+                                            );
+                                            failed = true;
+                                        }
                                     }
                                 }
-                                if !failed {
-                                    points_watcher.apply(candidate);
+                                if !failed && plan.freshness {
+                                    for server in &servers {
+                                        if let Err(error) = server.reload_freshness(&candidate) {
+                                            comm_core::log_err!(
+                                                "[Freshness] 自动热更新陈旧阈值配置失败（{}）: {error:#}",
+                                                server.endpoint()
+                                            );
+                                            failed = true;
+                                        }
+                                    }
+                                }
+                                if failed {
+                                    continue;
+                                }
+                                if plan.dtsp_mapping {
+                                    {
+                                        let mut guard = points_config
+                                            .write()
+                                            .unwrap_or_else(|error| error.into_inner());
+                                        *guard = candidate.as_ref().clone();
+                                    }
+                                    let next_generation =
+                                        generation.fetch_add(1, Ordering::Relaxed) + 1;
+                                    comm_core::log_out!(
+                                        "[DTSP] 已从 {} 自动热更新 DTSP 映射配置（generation={next_generation}）",
+                                        points_path.display()
+                                    );
+                                }
+                                points_watcher.apply(*candidate);
+                                if plan.history {
                                     comm_core::log_out!(
                                         "[History] 已从 {} 自动热更新历史配置",
                                         points_path.display()
                                     );
                                 }
+                                if plan.freshness {
+                                    comm_core::log_out!(
+                                        "[Freshness] 已从 {} 自动热更新陈旧阈值配置",
+                                        points_path.display()
+                                    );
+                                }
+                            }
+                            PointsWatchOutcome::RequiresRestart => {
+                                comm_core::log_err!(
+                                    "[History] 检测到 {} 包含需要重启的结构/权限/类型等配置变更，当前仅自动热更新 [history]、陈旧阈值与 DTSP 映射；请重启服务端应用完整配置",
+                                    points_path.display()
+                                );
                             }
                             PointsWatchOutcome::ParseFailed(Some(message)) => {
                                 comm_core::log_err!(
-                                    "[History] 监听 {} 解析失败（保留当前配置）: {message}",
+                                    "[History] 监听 {} 解析/校验失败（保留当前配置）: {message}",
                                     points_path.display()
                                 );
                             }
@@ -1915,46 +2068,6 @@ mod history_reload_watch_tests {
         .expect("points config")
     }
 
-    #[test]
-    fn history_only_change_accepts_global_and_point_history_fields() {
-        let base = points_with("", "");
-        let mut global = base.clone();
-        global.history.capacity = 8;
-        global.history.enabled = false;
-        global.history.retention_secs = Some(60);
-        global.history.sample_interval_ms = Some(100);
-        global.history.sqlite_path = Some("history.sqlite".to_owned());
-        assert!(history_only_change(&base, &global));
-
-        let mut point = base.clone();
-        point.points[0].history = false;
-        point.points[0].sample_interval_ms = Some(250);
-        point.points[0].deadband = Some(0.5);
-        assert!(history_only_change(&base, &point));
-    }
-
-    #[test]
-    fn history_only_change_rejects_structural_or_access_changes() {
-        let base = points_with("", "");
-        let mut access = base.clone();
-        access.points[0].access = comm_points::PointAccess::ReadWrite;
-        assert!(!history_only_change(&base, &access));
-
-        let mut data_type = base.clone();
-        data_type.points[0].data_type = comm_points::PointDataType::Int32;
-        assert!(!history_only_change(&base, &data_type));
-
-        let mut renamed = base.clone();
-        renamed.points[0].browse_name = "Renamed".to_owned();
-        assert!(!history_only_change(&base, &renamed));
-
-        let mut extra_point = base.clone();
-        let mut extra = base.points[0].clone();
-        extra.id = "extra".to_owned();
-        extra_point.points.push(extra);
-        assert!(!history_only_change(&base, &extra_point));
-    }
-
     fn dtsp_points(dtsp_id: &str, access: &str, stale: &str) -> PointsConfig {
         toml::from_str(&format!(
             r#"[[objects]]
@@ -1980,12 +2093,165 @@ id = "{dtsp_id}"
         .expect("dtsp points config")
     }
 
+    fn simulation_points(stale_after_ms: u64) -> PointsConfig {
+        toml::from_str(&format!(
+            r#"[[objects]]
+id = "Plant"
+browse_name = "Plant"
+display_name = "Plant"
+
+[[points]]
+id = "temp"
+parent = "Plant"
+browse_name = "Temp"
+display_name = "Temp"
+data_type = "double"
+initial_value = 0.0
+access = "read_only"
+
+[points.simulation]
+enabled = false
+interval_ms = 1000
+mode = "increment"
+step = 1.0
+min = 0.0
+max = 100.0
+stale_after_ms = {stale_after_ms}
+"#
+        ))
+        .expect("simulation points config")
+    }
+
+    fn modbus_points(stale_after_ms: u64) -> PointsConfig {
+        toml::from_str(&format!(
+            r#"[[objects]]
+id = "Plant"
+browse_name = "Plant"
+display_name = "Plant"
+
+[[points]]
+id = "temp"
+parent = "Plant"
+browse_name = "Temp"
+display_name = "Temp"
+data_type = "double"
+initial_value = 0.0
+access = "read_only"
+
+[points.modbus]
+address = 0
+stale_after_ms = {stale_after_ms}
+"#
+        ))
+        .expect("modbus points config")
+    }
+
     #[test]
-    fn dtsp_mapping_only_change_accepts_mapping_id_and_presence_changes() {
+    fn hot_reload_plan_accepts_history_fields() {
+        let base = points_with("", "");
+        let mut global = base.clone();
+        global.history.capacity = 8;
+        global.history.enabled = false;
+        global.history.retention_secs = Some(60);
+        global.history.sample_interval_ms = Some(100);
+        global.history.sqlite_path = Some("history.sqlite".to_owned());
+        assert_eq!(
+            hot_reload_plan(&base, &global),
+            Some(HotReloadPlan {
+                history: true,
+                ..HotReloadPlan::default()
+            })
+        );
+
+        let mut point = base.clone();
+        point.points[0].history = false;
+        point.points[0].sample_interval_ms = Some(250);
+        point.points[0].deadband = Some(0.5);
+        assert_eq!(
+            hot_reload_plan(&base, &point),
+            Some(HotReloadPlan {
+                history: true,
+                ..HotReloadPlan::default()
+            })
+        );
+    }
+
+    #[test]
+    fn hot_reload_plan_accepts_point_and_source_stale_thresholds() {
+        let base = points_with("", "stale_after_ms = 1000");
+        let mut point = base.clone();
+        point.points[0].stale_after_ms = Some(2000);
+        assert_eq!(
+            hot_reload_plan(&base, &point),
+            Some(HotReloadPlan {
+                freshness: true,
+                ..HotReloadPlan::default()
+            })
+        );
+
+        let sim_base = simulation_points(1000);
+        let sim_changed = simulation_points(2500);
+        assert_eq!(
+            hot_reload_plan(&sim_base, &sim_changed),
+            Some(HotReloadPlan {
+                freshness: true,
+                ..HotReloadPlan::default()
+            })
+        );
+
+        let modbus_base = modbus_points(1000);
+        let modbus_changed = modbus_points(2500);
+        assert_eq!(
+            hot_reload_plan(&modbus_base, &modbus_changed),
+            Some(HotReloadPlan {
+                freshness: true,
+                ..HotReloadPlan::default()
+            })
+        );
+
+        // 历史字段与阈值同时变化：组合计划一次应用，不误判为需要重启。
+        let mut combined = point.clone();
+        combined.history.enabled = false;
+        assert_eq!(
+            hot_reload_plan(&base, &combined),
+            Some(HotReloadPlan {
+                history: true,
+                freshness: true,
+                dtsp_mapping: false,
+            })
+        );
+    }
+
+    #[test]
+    fn hot_reload_plan_accepts_dtsp_mapping_and_threshold_combinations() {
         let base = dtsp_points("line.old", "read_write", "");
         let remapped = dtsp_points("line.new", "read_write", "");
-        assert!(dtsp_mapping_only_change(&base, &remapped));
-        assert!(!history_only_change(&base, &remapped));
+        assert_eq!(
+            hot_reload_plan(&base, &remapped),
+            Some(HotReloadPlan {
+                dtsp_mapping: true,
+                ..HotReloadPlan::default()
+            })
+        );
+
+        let stale_only = dtsp_points("line.old", "read_write", "stale_after_ms = 3000");
+        assert_eq!(
+            hot_reload_plan(&base, &stale_only),
+            Some(HotReloadPlan {
+                freshness: true,
+                ..HotReloadPlan::default()
+            })
+        );
+
+        let remapped_and_stale = dtsp_points("line.new", "read_write", "stale_after_ms = 3000");
+        assert_eq!(
+            hot_reload_plan(&base, &remapped_and_stale),
+            Some(HotReloadPlan {
+                freshness: true,
+                dtsp_mapping: true,
+                history: false,
+            })
+        );
 
         let without_dtsp = points_with("", "");
         let mut with_dtsp = without_dtsp.clone();
@@ -1993,29 +2259,65 @@ id = "{dtsp_id}"
             id: "line.new".to_owned(),
             stale_after_ms: None,
         });
-        assert!(dtsp_mapping_only_change(&without_dtsp, &with_dtsp));
-        assert!(dtsp_mapping_only_change(&with_dtsp, &without_dtsp));
+        assert_eq!(
+            hot_reload_plan(&without_dtsp, &with_dtsp),
+            Some(HotReloadPlan {
+                dtsp_mapping: true,
+                ..HotReloadPlan::default()
+            })
+        );
+        assert_eq!(
+            hot_reload_plan(&with_dtsp, &without_dtsp),
+            Some(HotReloadPlan {
+                dtsp_mapping: true,
+                ..HotReloadPlan::default()
+            })
+        );
     }
 
     #[test]
-    fn dtsp_mapping_only_change_rejects_non_mapping_or_stale_changes() {
-        let base = dtsp_points("line.old", "read_write", "");
-        let access_changed = dtsp_points("line.new", "read_only", "");
-        assert!(!dtsp_mapping_only_change(&base, &access_changed));
+    fn hot_reload_plan_rejects_structural_or_access_changes() {
+        let base = points_with("", "");
+        let mut access = base.clone();
+        access.points[0].access = comm_points::PointAccess::ReadWrite;
+        assert_eq!(hot_reload_plan(&base, &access), None);
 
-        let stale_changed = dtsp_points("line.new", "read_write", "stale_after_ms = 3000");
-        assert!(!dtsp_mapping_only_change(&base, &stale_changed));
+        let mut data_type = base.clone();
+        data_type.points[0].data_type = comm_points::PointDataType::Int32;
+        assert_eq!(hot_reload_plan(&base, &data_type), None);
 
         let mut renamed = base.clone();
         renamed.points[0].browse_name = "Renamed".to_owned();
-        assert!(!dtsp_mapping_only_change(&base, &renamed));
+        assert_eq!(hot_reload_plan(&base, &renamed), None);
 
-        let mut added = base.clone();
+        let mut extra_point = base.clone();
         let mut extra = base.points[0].clone();
-        extra.id = "valve2".to_owned();
-        extra.dtsp = None;
-        added.points.push(extra);
-        assert!(!dtsp_mapping_only_change(&base, &added));
+        extra.id = "extra".to_owned();
+        extra_point.points.push(extra);
+        assert_eq!(hot_reload_plan(&base, &extra_point), None);
+
+        // 即便同时改阈值，夹带权限/结构变化仍必须重启。
+        let mut mixed = dtsp_points("line.new", "read_only", "stale_after_ms = 3000");
+        mixed.points[0].stale_after_ms = Some(2000);
+        assert_eq!(
+            hot_reload_plan(&dtsp_points("line.old", "read_write", ""), &mixed),
+            None
+        );
+
+        let mut sim_changed = simulation_points(2500);
+        sim_changed.points[0]
+            .simulation
+            .as_mut()
+            .unwrap()
+            .interval_ms = 500;
+        assert_eq!(
+            hot_reload_plan(&simulation_points(1000), &sim_changed),
+            None
+        );
+
+        let mut modbus_changed = modbus_points(2500);
+        modbus_changed.points[0].modbus.as_mut().unwrap().address = 4;
+        assert_eq!(hot_reload_plan(&modbus_points(1000), &modbus_changed), None);
     }
 
     fn unique_watch_path(tag: &str) -> (PathBuf, PathBuf) {
@@ -2068,10 +2370,13 @@ id = "{dtsp_id}"
         let history_text = serialize_watcher_points(false, 8);
         std::fs::write(&path, &history_text).unwrap();
         match watcher.poll(&path) {
-            PointsWatchOutcome::History(candidate) => {
+            PointsWatchOutcome::HotReload { plan, candidate } => {
+                assert!(plan.history);
+                assert!(!plan.freshness);
+                assert!(!plan.dtsp_mapping);
                 assert!(!candidate.points[0].history);
                 assert_eq!(candidate.history.capacity, 8);
-                watcher.apply(candidate);
+                watcher.apply(*candidate);
             }
             other => panic!("应识别为历史配置热更新: {other:?}"),
         }
@@ -2092,7 +2397,8 @@ id = "{dtsp_id}"
 
         std::fs::write(&path, &base_text).unwrap();
         match watcher.poll(&path) {
-            PointsWatchOutcome::History(candidate) => {
+            PointsWatchOutcome::HotReload { plan, candidate } => {
+                assert!(plan.history);
                 assert!(candidate.points[0].history);
                 assert_eq!(candidate.history.capacity, 4);
             }
@@ -2102,7 +2408,7 @@ id = "{dtsp_id}"
     }
 
     #[test]
-    fn points_watcher_routes_dtsp_mapping_and_restart_changes() {
+    fn points_watcher_routes_freshness_dtsp_and_restart_changes() {
         let (dir, path) = unique_watch_path("dtsp");
         let base_text = r#"[[objects]]
 id = "Plant"
@@ -2118,6 +2424,7 @@ point_kind = "setpoint"
 data_type = "double"
 initial_value = 0.0
 access = "read_write"
+stale_after_ms = 10000
 
 [points.dtsp]
 id = "line.old"
@@ -2126,14 +2433,51 @@ id = "line.old"
         let base = comm_points::load_points(&path).unwrap();
         let mut watcher = PointsFileWatcher::new(base.clone());
 
-        let remapped_text = base_text.replace("line.old", "line.new");
+        let stale_changed_text =
+            base_text.replace("stale_after_ms = 10000", "stale_after_ms = 3000");
+        std::fs::write(&path, &stale_changed_text).unwrap();
+        match watcher.poll(&path) {
+            PointsWatchOutcome::HotReload { plan, candidate } => {
+                assert_eq!(
+                    plan,
+                    HotReloadPlan {
+                        freshness: true,
+                        ..HotReloadPlan::default()
+                    }
+                );
+                assert_eq!(candidate.points[0].stale_after_ms, Some(3000));
+                watcher.apply(*candidate);
+            }
+            other => panic!("纯陈旧阈值变更应走 HotReload(freshness): {other:?}"),
+        }
+
+        // 非法阈值（0）在轮询校验阶段拒绝，保留已应用阈值。
+        let invalid_stale_text =
+            stale_changed_text.replace("stale_after_ms = 3000", "stale_after_ms = 0");
+        std::fs::write(&path, &invalid_stale_text).unwrap();
+        match watcher.poll(&path) {
+            PointsWatchOutcome::ParseFailed(Some(message)) => {
+                assert!(message.contains("stale_after_ms"), "{message}");
+            }
+            other => panic!("非法阈值应被校验拒绝: {other:?}"),
+        }
+        assert_eq!(watcher.applied.points[0].stale_after_ms, Some(3000));
+
+        let remapped_text = stale_changed_text.replace("line.old", "line.new");
         std::fs::write(&path, &remapped_text).unwrap();
         match watcher.poll(&path) {
-            PointsWatchOutcome::Dtsp(candidate) => {
+            PointsWatchOutcome::HotReload { plan, candidate } => {
+                assert_eq!(
+                    plan,
+                    HotReloadPlan {
+                        dtsp_mapping: true,
+                        ..HotReloadPlan::default()
+                    }
+                );
                 assert_eq!(candidate.points[0].dtsp.as_ref().unwrap().id, "line.new");
-                watcher.apply(candidate);
+                watcher.apply(*candidate);
             }
-            other => panic!("纯 DTSP 映射变更应走 Dtsp: {other:?}"),
+            other => panic!("纯 DTSP 映射变更应走 HotReload(dtsp_mapping): {other:?}"),
         }
 
         let access_changed_text =

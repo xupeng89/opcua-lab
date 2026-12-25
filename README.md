@@ -179,7 +179,7 @@ config/server-no-security.toml  8850 无安全档（独立完整配置，不继�
 config/lds.toml                 独立 LDS（opcua-lds）专用配置：应用标识、监听 0.0.0.0:4840、注册表 TTL/容量
 ```
 
-继承规则：子文件同名字段覆盖公共默认值；表逐层合并，数组（`users`）整体替换；只支持一层继承，公共配置里不能写 `[[connections]]`。当前 async-opcua 迁移版**仅自动热更新 `points.toml` 的 `[history]` 段、点位历史字段（`history`/`sample_interval_ms`/`deadband`）与纯 DTSP 映射变更**（每秒轮询，日志前缀 `[History]`/`[DTSP]`）；修改 server 配置（包括 `server_common.toml`）、`points.toml` 的非历史内容或证书后都需要重启 Server 生效。
+继承规则：子文件同名字段覆盖公共默认值；表逐层合并，数组（`users`）整体替换；只支持一层继承，公共配置里不能写 `[[connections]]`。当前 async-opcua 迁移版**自动热更新 `points.toml` 的 `[history]` 段、点位历史字段（`history`/`sample_interval_ms`/`deadband`）、点位/数据源陈旧阈值（`stale_after_ms`）与纯 DTSP 映射变更**（每秒轮询，支持组合应用，日志前缀 `[History]`/`[Freshness]`/`[DTSP]`）；修改 server 配置（包括 `server_common.toml`）、`points.toml` 的其他内容或证书后都需要重启 Server 生效。
 
 `no_security` 的业务端点使用 `8850`，与安全档的 `8840/8841` 错开。`lds_server.enabled` 必须保持 `false`，标准发现统一使用独立进程 `opcua-lds`（启动命令与行为见第 4 步）。
 
@@ -393,7 +393,7 @@ cargo run -p comm-opcua --example perf_smoke
 
 - **启动报端口被占 / Server TUI 子进程退出**：TUI 启动前已做端口预检，会直接告诉你「哪个端口、被哪个 PID 占着、用什么命令清掉」，按提示 `kill <PID>`（无效再 `kill -9`）或 `pkill -f target/debug/opcua-server` 即可。手动排查用 `lsof -nP -iTCP:8840 -sTCP:LISTEN`（8841 同理）。端口被占时后启动的实例会直接失败，必须清掉旧进程。子进程提前退出时 TUI 会附带最近 8 行服务端日志；若仍看不出原因，按提示直接运行 `cargo run -p opcua-server -- --config <server.toml> --points <points.toml>` 查看完整报错。
 - **LDS 起不来或发现不到 Server**：先确认 `config/lds.toml` 存在，再查 4840 是否被占（`lsof -nP -iTCP:4840 -sTCP:LISTEN`）；`cargo run -p opcua-lds -- --help` 可看用法。Server TUI 启动前报“配置启用了内置 LDS……但 async-opcua 0.20.1 服务端不提供内嵌 LDS Server”时，把对应配置的 `lds_server.enabled` 改为 `false`，再按第 4 步另起 `opcua-lds`；Server 与 Client 的 `discovery.lds.enabled` 保持 `true`、`url = "opc.tcp://127.0.0.1:4840"`。LDS 没启动时 Server 不会崩，只是注册失败日志；Client TUI 按 `l` 也会失败，可先用 `m`/`d`/`a`。
-- **改了 `points.toml`、`server_*.toml` 或证书不生效**：当前迁移版仅 `points.toml` 的 `[history]` 段、点位历史字段与纯 DTSP 映射自动热更新；其它点位/对象/类型/View 改动、入口配置和证书/安全材料变更都需重启 Server（Server TUI 退出重开，或单独重启 `opcua-server`）。T12 已统一 TUI 提示（历史字段提示约 1 秒自动热更新，其它字段/View/安全页提示需重启），T13 已统一证书轮换脚本与 `--trust` 行为；完整增量热更新与服务端证书运行时热轮换仍未实现。
+- **改了 `points.toml`、`server_*.toml` 或证书不生效**：当前迁移版自动热更新 `points.toml` 的 `[history]` 段、点位历史字段、点位/数据源陈旧阈值（`stale_after_ms`）与纯 DTSP 映射；其它点位/对象/类型/View 改动、入口配置和证书/安全材料变更都需重启 Server（Server TUI 退出重开，或单独重启 `opcua-server`）。T12 已统一 TUI 提示（历史字段提示约 1 秒自动热更新，其它字段/View/安全页提示需重启），T19 已恢复服务端逐点陈旧降级及陈旧阈值热更新，T13 已统一证书轮换脚本与 `--trust` 行为；完整增量热更新与服务端证书运行时热轮换仍未实现。
 - **终端直接关掉后仍占端口**：已做三层防护，正常情况下不会留下孤儿——
     1. TUI 退出时先发 `SIGTERM`，2 秒内不退才 `SIGKILL`（`request_graceful_shutdown`）；
     2. Server 侧监听 `SIGINT` / `SIGTERM` / `SIGHUP`（Ctrl-C、`kill`、终端关闭都能触发），置取消标志后关监听、注销 mDNS/LDS 注册；

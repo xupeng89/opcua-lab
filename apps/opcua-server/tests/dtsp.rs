@@ -958,3 +958,101 @@ async fn opcua_server_binary_accepts_dtsp_source() -> Result<()> {
     client.disconnect().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn dtsp_time_boundaries_drive_stale_with_long_publish_interval() -> Result<()> {
+    let _guard = TEST_LOCK.lock().await;
+    let points = DTSP_POINTS.replace(
+        "[points.dtsp]\nid = \"line1.reactor.temperature\"",
+        "[points.dtsp]\nid = \"line1.reactor.temperature\"\nstale_after_ms = 600",
+    );
+    assert!(
+        points.contains("stale_after_ms = 600"),
+        "测试点表应成功注入 DTSP 数据源级阈值"
+    );
+    let mut server = FakeDtspServer::start(&points, false)?;
+    let client = server.connect_client().await?;
+    server
+        .wait_stats("初始 DTSP 映射生效", |stats| {
+            stats.generation == 0 && stats.mapped == 2
+        })
+        .await?;
+
+    let ns = resolve_namespace(&client, NAMESPACE_URI).await?;
+    let temperature = browse_objects(&client, ns)
+        .await?
+        .remove("Process.Temperature")
+        .context("未发现 Process.Temperature")?;
+
+    // 设备采集时间早于本地很久（时钟偏移）：按本地接收时刻仍须判 Good，并原样保留 SourceTimestamp。
+    let past_ms = 1_700_000_123_456u64;
+    server.send_command(&format!("update|line1.reactor.temperature|31.5|{past_ms}"))?;
+    let past_expected = UNIX_EPOCH + Duration::from_millis(past_ms);
+    let good = wait_read_data_value(&client, &temperature, "旧 SourceTimestamp 仍 Good", |dv| {
+        is_good(dv) && double_of(dv) == Some(31.5)
+    })
+    .await?;
+    assert_eq!(source_time_of(&good), Some(past_expected));
+
+    // 发布间隔（900ms）大于陈旧阈值（600ms）：初始 Good 仍送达，随后下一次发布送达
+    // Uncertain，且值/SourceTimestamp 保持为最后一次样本。
+    let (tx, mut rx) = mpsc::channel(64);
+    let options = SubscriptionOptions {
+        publishing_interval: Duration::from_millis(900),
+        sampling_interval: Some(Duration::from_millis(50)),
+        queue_size: 10,
+        ..SubscriptionOptions::default()
+    };
+    let subscription = SubscriptionSession::start(
+        &client,
+        &[("Process.Temperature".into(), temperature.clone())],
+        tx,
+        options,
+    )
+    .await?;
+    let initial = wait_subscription_update(&mut rx, "初始 Good 订阅", |update| {
+        update.value.as_deref() == Some("31.5") && update.quality == PointQuality::Good
+    })
+    .await?;
+    assert_eq!(initial.source_time, Some(past_expected));
+    let stale = wait_subscription_update(&mut rx, "跨发布周期 Uncertain", |update| {
+        update.quality == PointQuality::Uncertain
+    })
+    .await?;
+    assert_eq!(stale.value.as_deref(), Some("31.5"));
+    assert_eq!(stale.source_time, Some(past_expected));
+    let read_stale = wait_read_data_value(&client, &temperature, "Read 陈旧", |dv| {
+        comm_opcua::mapping::status_to_quality(dv.status) == PointQuality::Uncertain
+            && double_of(dv) == Some(31.5)
+    })
+    .await?;
+    assert_eq!(source_time_of(&read_stale), Some(past_expected));
+
+    // 设备时钟超前本地一小时：新样本仍按本地接收时刻恢复 Good，并保留未来 SourceTimestamp。
+    let future_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .context("系统时间早于 UNIX_EPOCH")?
+        .as_millis() as u64
+        + 3_600_000;
+    let future_expected = UNIX_EPOCH + Duration::from_millis(future_ms);
+    server.send_command(&format!(
+        "update|line1.reactor.temperature|32.5|{future_ms}"
+    ))?;
+    let future = wait_read_data_value(
+        &client,
+        &temperature,
+        "未来 SourceTimestamp 仍 Good",
+        |dv| is_good(dv) && double_of(dv) == Some(32.5),
+    )
+    .await?;
+    assert_eq!(source_time_of(&future), Some(future_expected));
+    let recovered = wait_subscription_update(&mut rx, "恢复 Good 订阅", |update| {
+        update.value.as_deref() == Some("32.5") && update.quality == PointQuality::Good
+    })
+    .await?;
+    assert_eq!(recovered.source_time, Some(future_expected));
+
+    subscription.shutdown().await;
+    client.disconnect().await?;
+    Ok(())
+}

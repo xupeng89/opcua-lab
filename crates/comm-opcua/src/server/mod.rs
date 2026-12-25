@@ -4,6 +4,7 @@ pub mod auth;
 pub(crate) mod browse_acl;
 pub(crate) mod event_history;
 pub(crate) mod events;
+pub(crate) mod freshness;
 pub(crate) mod history;
 pub(crate) mod history_sqlite;
 pub mod lds_server;

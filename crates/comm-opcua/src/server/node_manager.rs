@@ -13,7 +13,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use comm_core::{PointError, PointStore, PointWriteRequest, WriteBackQueue};
+use comm_core::{FreshnessPolicy, PointError, PointStore, PointWriteRequest, WriteBackQueue};
 use comm_points::{PointAccess, PointDataType};
 use opcua::{
     core::sync::RwLock as UaRwLock,
@@ -43,6 +43,7 @@ use crate::mapping::{
     variant_to_point_value_with_codec,
 };
 use crate::server::event_history::{EventHistoryStore, compile_event_filter};
+use crate::server::freshness::FreshnessState;
 use crate::server::history::{
     AggregateKind, AggregateValue, HistorySample, HistoryStore, HistoryUpdateMode, ProcessedSample,
 };
@@ -104,6 +105,8 @@ pub struct ServerShared {
         Arc<RwLock<Option<Arc<crate::server::event_history::EventHistoryStore>>>>,
     /// 上层 OPC UA 写入落库后需要下发给设备侧的回写队列；未绑定数据源时为 `None`。
     pub(crate) write_back: Option<WriteBackQueue>,
+    /// 逐点陈旧策略与订阅上报质量跟踪（按 Server 实例共享，阈值热更新原地刷新）。
+    pub(crate) freshness: Arc<FreshnessState>,
     pub counters: Arc<ServerCounters>,
     pub started_at: Instant,
 }
@@ -122,6 +125,7 @@ impl ServerShared {
             history: Arc::new(RwLock::new(None)),
             event_history: Arc::new(RwLock::new(None)),
             write_back: None,
+            freshness: Arc::new(FreshnessState::new(FreshnessPolicy::DEFAULT)),
             counters: Arc::new(ServerCounters::default()),
             started_at: Instant::now(),
         }
@@ -130,6 +134,17 @@ impl ServerShared {
     /// 绑定设备侧回写队列；仅在 Server 启动装配阶段调用。
     pub(crate) fn set_write_back(&mut self, queue: WriteBackQueue) {
         self.write_back = Some(queue);
+    }
+
+    /// 启动装配阶段初始化逐点陈旧策略（点位级 > 数据源级 > 全局）。
+    pub(crate) fn configure_freshness(
+        &mut self,
+        points: &comm_points::PointsConfig,
+        global: FreshnessPolicy,
+    ) {
+        let freshness = Arc::new(FreshnessState::new(global));
+        freshness.refresh(points);
+        self.freshness = freshness;
     }
 
     /// 读取当前历史存储快照；后台记录与请求处理都通过该入口，热更新交换后可立即生效。
@@ -319,6 +334,7 @@ impl InMemoryNodeManagerImpl for LabNodeManagerImpl {
         timestamps_to_return: TimestampsToReturn,
     ) -> Vec<DataValue> {
         let now = DateTime::now();
+        let monotonic_now = Instant::now();
         let bindings = self
             .shared
             .bindings
@@ -346,12 +362,19 @@ impl InMemoryNodeManagerImpl for LabNodeManagerImpl {
                     continue;
                 }
                 match self.shared.point_store.get(&binding.point_id) {
-                    Ok(state) => results.push(point_data_value_with_codec(
-                        Some(&state.value),
-                        state.quality,
-                        Some(state.timestamp),
-                        binding.structure.as_deref(),
-                    )),
+                    Ok(state) => {
+                        let quality = self.shared.freshness.effective_quality(
+                            &binding.point_id,
+                            &state,
+                            monotonic_now,
+                        );
+                        results.push(point_data_value_with_codec(
+                            Some(&state.value),
+                            quality,
+                            Some(state.timestamp),
+                            binding.structure.as_deref(),
+                        ));
+                    }
                     Err(error) => {
                         results.push(bad_data_value(point_error_status(&error), now));
                     }
@@ -411,14 +434,21 @@ impl InMemoryNodeManagerImpl for LabNodeManagerImpl {
             .await;
         for (value, item) in values.into_iter().zip(items.iter_mut()) {
             let status = value.status.unwrap_or(StatusCode::Good);
-            if status == StatusCode::BadNodeIdUnknown {
-                item.set_status(StatusCode::BadNodeIdUnknown);
+            // 节点不存在/无读权限直接拒绝创建；点位存在但质量为 Uncertain（含初始即陈旧）
+            // 或 Bad 时，仍以 Good 状态创建监控项并携带真实初始 DataValue，后续由通知推送。
+            if matches!(
+                status,
+                StatusCode::BadNodeIdUnknown | StatusCode::BadUserAccessDenied
+            ) {
+                item.set_status(status);
                 continue;
             }
-            if status.is_good() {
+            if status.is_good() || value.value.is_some() {
                 item.set_initial_value(value);
+                item.set_status(StatusCode::Good);
+            } else {
+                item.set_status(status);
             }
-            item.set_status(status);
         }
     }
 
@@ -493,9 +523,17 @@ impl InMemoryNodeManagerImpl for LabNodeManagerImpl {
                                 value: state.value.clone(),
                             });
                         }
+                        let quality = self.shared.freshness.effective_quality(
+                            &binding.point_id,
+                            &state,
+                            Instant::now(),
+                        );
+                        self.shared
+                            .freshness
+                            .note_reported(&binding.point_id, quality);
                         let data_value = point_data_value_with_codec(
                             Some(&state.value),
-                            state.quality,
+                            quality,
                             Some(state.timestamp),
                             binding.structure.as_deref(),
                         );
@@ -1085,10 +1123,18 @@ impl InMemoryNodeManagerImpl for LabNodeManagerImpl {
                     method.set_outputs(outputs);
                     method.set_status(StatusCode::Good);
                     accepted += 1;
+                    let quality = self.shared.freshness.effective_quality(
+                        &binding.target,
+                        &state,
+                        Instant::now(),
+                    );
+                    self.shared
+                        .freshness
+                        .note_reported(&binding.target, quality);
                     let codec = self.shared.structure_codec_for_node(&binding.target_node);
                     let data_value = point_data_value_with_codec(
                         Some(&state.value),
-                        state.quality,
+                        quality,
                         Some(state.timestamp),
                         codec.as_deref(),
                     );

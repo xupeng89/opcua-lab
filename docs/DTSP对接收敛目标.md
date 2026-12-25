@@ -56,7 +56,7 @@ DTSP 对接只保留两处落点：
 - `apps/opcua-server` 已恢复 DTSP 运行期入口：`SourceKind::Dtsp`、`--source dtsp`、`build_source` 在启用 DTSP 时校验映射非空并构造 `comm_simulation::DtspSource`，与 `SimulationSource`、`StaticSource`、`ModbusSource` 并列；`apps/opcua-server-tui/src/main.rs` 帮助文案与参数提示已包含 `dtsp`，并将 `--source dtsp` 原样透传给子进程；
 - 当前仓库未内置真实 DTSP SDK：`apps/opcua-server/src/dtsp.rs` 使用占位 `DtspWriteHandler`，启动日志明确说明需在应用集成边界注入 `DtspHandle` 与 `DtspWriteHandler`，未接入时写回会被拒绝；真实 SDK 适配层留在应用/外部集成边界（回调线程调用 `DtspHandle`，DTSP 写接口实现 `DtspWriteHandler`）；
 - 服务端写回链路已恢复：`NodeManager` 在 `PointStore::write_external` 成功后将 `PointWriteRequest { point_id, value }` 投递到 `WriteBackQueue`，`run_server_with_source` 通过内部 `start_server_instance_impl` 将同一队列注入 Server，供 `DtspSource` 独立写回线程消费；
-- `run_server_with_source` 的 points 文件监听新增“仅 DTSP 映射变更”分类：仅允许新增/删除 `dtsp` 映射或修改 `dtsp.id`（其他点位字段与 `dtsp.stale_after_ms` 必须不变），将新配置写入共享 `points_config` 并递增 generation；完整点位结构/类型/访问级别等配置热重载仍属 T12；
+- `run_server_with_source` 的 points 文件监听新增“仅 DTSP 映射变更”分类：新增/删除 `dtsp` 映射或修改 `dtsp.id` 时把新配置写入共享 `points_config` 并递增 generation；T19 起该变更可与 `[history]`、点位/数据源陈旧阈值（`stale_after_ms`）组合一次热更新；完整点位结构/类型/访问级别等配置热重载仍属 T12；
 - 已删除 `crates/comm-dtsp-source`，并清理 `Cargo.toml`、`Cargo.lock`、CI 与活动文档引用。
 
 ## 4. 任务拆分

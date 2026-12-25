@@ -21,8 +21,8 @@ DTSP 适配器位于 `crates/comm-simulation/src/dtsp.rs`，由 `comm_simulation
 | `crates/comm-simulation/src/dtsp.rs` | `DtspSource`（实现 `PointValueSource`）、`DtspHandle`（回调线程发布句柄）、`DtspWriteHandler` / `DtspWriteError`、独立写回线程、generation 热重载、样本校验、诊断统计快照 |
 | `crates/comm-simulation/tests/dtsp.rs` | 11 个 DTSP 集成测试：迁移旧过渡实现的 9 个测试 + 嵌套结构/可选字段/字段数组与映射重建失败恢复 2 个测试 |
 | `apps/opcua-server/src/dtsp.rs` | 应用接线边界：校验 `DtspMapping` 非空、构造 `DtspSource`；未接入真实 SDK 时的占位 `DtspWriteHandler` 明确拒绝写入并说明日志 |
-| `apps/opcua-server/tests/dtsp.rs` | 4 个端到端测试（另 1 个 `#[ignore]` helper）：fake DTSP 子进程验证 Read/Subscription/Bad 恢复/Client Write 写回/generation 热重载，以及真实 `opcua-server --source dtsp` 启动冒烟 |
-| `crates/comm-opcua/src/server/node_manager.rs` / `lifecycle.rs` | OPC UA Write 成功后入队 `WriteBackQueue`，并把队列注入 Server 供数据源写回线程消费；points 文件监听支持仅 DTSP 映射变更的 generation 热更新 |
+| `apps/opcua-server/tests/dtsp.rs` | 5 个端到端测试（另 1 个 `#[ignore]` helper）：fake DTSP 子进程验证 Read/Subscription/Bad 恢复/Client Write 写回/generation 热重载/时钟偏移与跨发布间隔陈旧，以及真实 `opcua-server --source dtsp` 启动冒烟 |
+| `crates/comm-opcua/src/server/node_manager.rs` / `lifecycle.rs` | OPC UA Write 成功后入队 `WriteBackQueue`，并把队列注入 Server 供数据源写回线程消费；points 文件监听支持纯 DTSP 映射 generation 热更新，并可与 `[history]`、点位/数据源 `stale_after_ms` 阈值热更新组合应用 |
 
 公共 API：
 
@@ -86,7 +86,7 @@ impl DtspHandle {
 1. 适配器循环检测 `context.generation()` 变化。
 2. 在映射写锁内：丢弃 `CollectorSource` 中旧代次待转发样本（`discard_pending`），从新 `PointsConfig` 调用 `DtspMapping::from_points` 重建映射，清空并从 `PointStore` 当前值重置最近有效值缓存。回调线程在映射读锁上发布，因此不会出现旧样本在清空后混入新映射的窗口。
 3. 写回线程发现 generation 变化后先 drain 并丢弃旧代次写回队列，等待新映射生效后再处理后续请求；`point_id` 相同但 `dtsp_id` 改变时，旧请求不会发往新映射。
-   - 生产触发路径：`run_server_with_source` 每秒检查 `points.toml`，仅当变化属于“只修改/新增/删除 `[points.dtsp]` 映射（`dtsp.id`），其他点位字段与 `dtsp.stale_after_ms` 不变”时，更新共享 `points_config` 并递增 generation；完整点位结构/类型/访问级别等修改仍需重启 Server（T12 已修正 TUI/文档提示，完整增量热更新仍未实现）。
+   - 生产触发路径：`run_server_with_source` 每秒检查 `points.toml`；当变化涉及新增/删除 `[points.dtsp]` 映射或修改 `dtsp.id` 时，更新共享 `points_config` 并递增 generation。该变更可与 `[history]`、点位级 `stale_after_ms`、数据源级 `simulation`/`modbus`/`dtsp.stale_after_ms` 组合一次应用（阈值变化原地刷新服务端逐点策略，不重建 Server/会话/订阅）；完整点位结构/类型/访问级别等修改仍需重启 Server（T12 已修正 TUI/文档提示，完整增量热更新仍未实现）。
 4. 行为总结：
    - 新增点位：新映射生效后可发布；
    - 删除点位：旧 `dtsp_id` 样本计入 `dropped_unknown`，不再发布到旧点位；旧缓存清除；
@@ -109,16 +109,17 @@ impl DtspHandle {
 10. 嵌套 Structure / Structure 数组 / `optional` 字段缺省或 Null / 字段一维数值数组变长与非法值校验；
 11. 映射构建失败切换空映射，并在下一 generation 构建成功后恢复。
 
-`comm-core` 有 2 个单测覆盖完整样本合并与 `discard_pending`；`comm-points` 有 `dtsp_mapping.rs` 12 个契约测试；`comm-opcua` 的 `server::lifecycle` 有 2 个 DTSP 映射热更新分类单测。
+`comm-core` 有 2 个单测覆盖完整样本合并与 `discard_pending`；`comm-points` 有 `dtsp_mapping.rs` 12 个契约测试；`comm-opcua` 的 `server::lifecycle` 有 `HotReloadPlan` 分类单测，覆盖纯 DTSP 映射、历史、陈旧阈值及组合热更新，以及解析/校验失败（含 `stale_after_ms = 0`）保留旧配置。
 
 **端到端测试（T10.3 已恢复）**：`apps/opcua-server/tests/dtsp.rs` 使用子进程运行真实 `run_server_with_source` + `DtspSource` + fake DTSP producer/写回调（文件命令/状态/写日志/gate），父进程使用 async-opcua `ClientHandle` / `SubscriptionSession` 验证：
 
 - 正常更新、Read/Subscription 的 Good/Bad 质量与精确源时间戳、断开时保留最近有效值且质量降 `Bad`、新合法样本恢复 `Good`；
 - 真实 OPC UA Client 写入 `read_write` 设定值点位：`PointStore` 更新、写回队列触发写回调并收到正确 `dtsp_id` 与值、DTSP 再次发布权威值后 Read 值与源时间戳更新；
 - generation 热重载：改写 `points.toml` 中同一点位的 `dtsp.id` 后，旧代次待写回请求被丢弃、旧 DTSP ID 样本不再更新点位、新 DTSP ID 样本与写入路由到新映射；
+- 时间边界与陈旧降级（T19）：DTSP 源时间早于/超前本机 1 小时均按本地接收时刻判定新鲜度并保留原 SourceTimestamp；订阅发布间隔（900ms）大于点位/数据源阈值（600ms）时，初始 Good 仍送达，下一发布周期送达一次 Uncertain 且保留最后值与源时间，新 Good 样本恢复 Good；
 - 启动冒烟：真实 `opcua-server --config ... --points ... --source dtsp` 进程可启动、初始点位可读且日志提示真实 SDK 尚未注入。
 
-**未恢复的历史时间边界用例**：迁移前 `apps/opcua-server/tests/source.rs` 还包含服务端逐点陈旧降级/时钟偏移/发布间隔通知用例；当前 async-opcua 服务端尚未实现 T4.2 的服务端 Read/Subscription 逐点陈旧降级，因此这 2 个用例未纳入 T10.3，属于独立缺口（需单独立项恢复服务端陈旧降级后再补端到端回归）。
+**服务端陈旧降级与时间边界（T19 已恢复）**：async-opcua 服务端已恢复逐点/数据源/全局阈值优先级的 Read 与 Subscription 陈旧降级（仅 `Good → Uncertain`，保留值与 SourceTimestamp，后台 `100ms` 清扫仅在质量转换时推送）；上述 `dtsp_time_boundaries_drive_stale_with_long_publish_interval` 与 `comm-opcua/tests/stale_threshold.rs` 覆盖时钟偏移、跨发布间隔与阈值热更新，详见 `docs/时间语义与陈旧判定.md`。
 
 **已知类型边界**：`comm-simulation` 消费的 `comm-points::DtspMapping` 已支持嵌套结构、结构数组（`value_rank = 1`）、可选字段与字段数值数组，并明确 `Union` 不在当前配置类型模型与映射范围；服务端应用已接线（T10.3），真实 SDK 适配仍待 T10.4。
 

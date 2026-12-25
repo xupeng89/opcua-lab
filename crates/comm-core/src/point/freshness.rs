@@ -8,7 +8,7 @@
 //!
 //! 判据只依赖「更新时刻 + 当前时刻 + 策略」，不感知协议，Server 与 Client 可共用。
 
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use super::model::{PointQuality, PointState};
 
@@ -92,6 +92,15 @@ impl PointState {
     /// 对外上报时应使用的质量：把新鲜度折进原始质量。
     pub fn reported_quality(&self, now: SystemTime, policy: FreshnessPolicy) -> PointQuality {
         self.freshness(now, policy).degrade(self.quality)
+    }
+
+    /// 按本地单调接收时刻判定新鲜度。
+    ///
+    /// Server 端 Read / Subscription 与客户端均使用采集接收时刻而非设备时间戳；
+    /// `now` 早于接收时刻（单调时钟回拨/测试注入）按零耗时处理，不误判陈旧。
+    pub fn reported_quality_at(&self, now: Instant, policy: FreshnessPolicy) -> PointQuality {
+        let elapsed = now.saturating_duration_since(self.received_at_mono);
+        policy.classify_elapsed(elapsed).degrade(self.quality)
     }
 }
 
@@ -201,6 +210,41 @@ mod tests {
         assert_eq!(
             state(PointQuality::Bad, now - Duration::from_secs(30)).reported_quality(now, policy),
             PointQuality::Bad
+        );
+    }
+    #[test]
+    fn reported_quality_at_uses_monotonic_receive_time_and_degrades_only_good() {
+        let policy = FreshnessPolicy::from_millis(1_000).unwrap();
+        let received = Instant::now();
+        let mut point = state(PointQuality::Good, SystemTime::now());
+        point.received_at_mono = received;
+
+        // 设备时间戳即使比本地早一天，也按本地接收时刻判定为 Fresh。
+        point.timestamp = SystemTime::now() - Duration::from_secs(86_400);
+        assert_eq!(
+            point.reported_quality_at(received + Duration::from_millis(1_000), policy),
+            PointQuality::Good
+        );
+        assert_eq!(
+            point.reported_quality_at(received + Duration::from_millis(1_001), policy),
+            PointQuality::Uncertain
+        );
+        // 注入 now 早于接收时刻（时钟回拨）按 Fresh，不误判。
+        assert_eq!(
+            point.reported_quality_at(received - Duration::from_millis(50), policy),
+            PointQuality::Good
+        );
+
+        point.quality = PointQuality::Bad;
+        assert_eq!(
+            point.reported_quality_at(received + Duration::from_secs(5), policy),
+            PointQuality::Bad,
+            "Bad 不得被陈旧降级覆盖"
+        );
+        point.quality = PointQuality::Uncertain;
+        assert_eq!(
+            point.reported_quality_at(received + Duration::from_secs(5), policy),
+            PointQuality::Uncertain
         );
     }
 }
