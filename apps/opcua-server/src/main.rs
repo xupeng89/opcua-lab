@@ -839,7 +839,7 @@ fn trust_certificate_cli(
         promotion.info.sha256_fingerprint
     );
     comm_core::log_out!(
-        "[Security] 连接 {} 的信任目录约 1 秒内热重载；客户端重连即可（rejected 原文件保留）",
+        "[Security] 连接 {} 的信任目录已更新；请重启 Server 生效，客户端重连后按新信任目录校验（rejected 原文件保留）",
         connection.id
     );
     Ok(())

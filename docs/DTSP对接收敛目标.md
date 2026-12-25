@@ -73,4 +73,4 @@ DTSP 对接只保留两处落点：
 - 不在 `comm-points` 或 `comm-simulation` 中引入 OPC UA 类型或 async-opcua 依赖；
 - 不恢复同点位多源冗余仲裁/质量合成；
 - 不把真实 DTSP SDK 依赖带进协议层或 `comm-simulation`；
-- T10.3 不包含完整点位结构/类型/访问级别热重载（T12），也不包含真实 DTSP SDK 联调（T10.4）。
+- T10.3 仅支持纯 DTSP 映射变更自动热更新，不包含完整点位结构/类型/访问级别热重载，也不包含真实 DTSP SDK 联调（T10.4）。

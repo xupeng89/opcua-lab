@@ -1601,6 +1601,73 @@ fn dtsp_mapping_only_change(old: &PointsConfig, new: &PointsConfig) -> bool {
     normalized == *old
 }
 
+/// 一次 `points.toml` 轮询得到的处理结论。
+#[derive(Debug, PartialEq)]
+enum PointsWatchOutcome {
+    /// 文件未变、与上次已处理候选相同，或重复解析错误（不重复日志）。
+    Unchanged,
+    /// 仅历史相关配置变化，可调用 `RunningServer::reload_history`。
+    History(PointsConfig),
+    /// 仅纯 DTSP 映射变化，递增 generation 并刷新共享配置快照。
+    Dtsp(PointsConfig),
+    /// 包含需要重启服务端的结构/权限/类型等变化。
+    RequiresRestart,
+    /// 解析/校验失败：`Some` 为新错误，`None` 表示与上次相同的重复错误。
+    ParseFailed(Option<String>),
+}
+
+/// `points.toml` 轮询状态机：保留最后已应用配置、上次候选与错误去重状态。
+struct PointsFileWatcher {
+    applied: PointsConfig,
+    last_seen: Option<PointsConfig>,
+    last_error: Option<String>,
+}
+
+impl PointsFileWatcher {
+    fn new(applied: PointsConfig) -> Self {
+        Self {
+            applied,
+            last_seen: None,
+            last_error: None,
+        }
+    }
+
+    fn apply(&mut self, candidate: PointsConfig) {
+        self.applied = candidate;
+    }
+
+    fn poll(&mut self, path: &Path) -> PointsWatchOutcome {
+        match comm_points::load_points(path) {
+            Ok(candidate) => {
+                self.last_error = None;
+                if candidate == self.applied {
+                    self.last_seen = Some(candidate);
+                    return PointsWatchOutcome::Unchanged;
+                }
+                if self.last_seen.as_ref() == Some(&candidate) {
+                    return PointsWatchOutcome::Unchanged;
+                }
+                self.last_seen = Some(candidate.clone());
+                if history_only_change(&self.applied, &candidate) {
+                    return PointsWatchOutcome::History(candidate);
+                }
+                if dtsp_mapping_only_change(&self.applied, &candidate) {
+                    return PointsWatchOutcome::Dtsp(candidate);
+                }
+                PointsWatchOutcome::RequiresRestart
+            }
+            Err(error) => {
+                let message = format!("{error:#}");
+                if self.last_error.as_deref() == Some(message.as_str()) {
+                    return PointsWatchOutcome::ParseFailed(None);
+                }
+                self.last_error = Some(message.clone());
+                PointsWatchOutcome::ParseFailed(Some(message))
+            }
+        }
+    }
+}
+
 /// 同步阻塞入口（保留旧 server 应用调用方式）：启动配置中的全部 Server 实例与数据源。
 pub fn run_server_with_source(
     connections: &OpcuaConnections,
@@ -1698,9 +1765,7 @@ pub fn run_server_with_source(
                 );
                 servers.push(server);
             }
-            let mut applied_points = points.clone();
-            let mut last_seen_points: Option<PointsConfig> = None;
-            let mut last_watch_error: Option<String> = None;
+            let mut points_watcher = PointsFileWatcher::new(points.clone());
             let mut watch_interval = tokio::time::interval(Duration::from_secs(1));
             watch_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
@@ -1710,40 +1775,30 @@ pub fn run_server_with_source(
                         let Some(points_path) = points_path else {
                             continue;
                         };
-                        match comm_points::load_points(points_path) {
-                            Ok(candidate) => {
-                                last_watch_error = None;
-                                if candidate == applied_points {
-                                    last_seen_points = Some(candidate);
-                                    continue;
+                        match points_watcher.poll(points_path) {
+                            PointsWatchOutcome::Unchanged => {}
+                            PointsWatchOutcome::Dtsp(candidate) => {
+                                {
+                                    let mut guard = points_config
+                                        .write()
+                                        .unwrap_or_else(|error| error.into_inner());
+                                    *guard = candidate.clone();
                                 }
-                                if last_seen_points.as_ref() == Some(&candidate) {
-                                    continue;
-                                }
-                                last_seen_points = Some(candidate.clone());
-                                if !history_only_change(&applied_points, &candidate) {
-                                    if dtsp_mapping_only_change(&applied_points, &candidate) {
-                                        {
-                                            let mut guard = points_config
-                                                .write()
-                                                .unwrap_or_else(|error| error.into_inner());
-                                            *guard = candidate.clone();
-                                        }
-                                        let next_generation =
-                                            generation.fetch_add(1, Ordering::Relaxed) + 1;
-                                        applied_points = candidate;
-                                        comm_core::log_out!(
-                                            "[DTSP] 已从 {} 自动热更新 DTSP 映射配置（generation={next_generation}）",
-                                            points_path.display()
-                                        );
-                                        continue;
-                                    }
-                                    comm_core::log_err!(
-                                        "[History] 检测到 {} 包含非历史配置变更，当前仅自动热更新 [history] 与 DTSP 映射；请重启服务端应用完整配置",
-                                        points_path.display()
-                                    );
-                                    continue;
-                                }
+                                let next_generation =
+                                    generation.fetch_add(1, Ordering::Relaxed) + 1;
+                                points_watcher.apply(candidate);
+                                comm_core::log_out!(
+                                    "[DTSP] 已从 {} 自动热更新 DTSP 映射配置（generation={next_generation}）",
+                                    points_path.display()
+                                );
+                            }
+                            PointsWatchOutcome::RequiresRestart => {
+                                comm_core::log_err!(
+                                    "[History] 检测到 {} 包含非历史配置变更，当前仅自动热更新 [history] 与 DTSP 映射；请重启服务端应用完整配置",
+                                    points_path.display()
+                                );
+                            }
+                            PointsWatchOutcome::History(candidate) => {
                                 let mut failed = false;
                                 for server in &servers {
                                     if let Err(error) = server.reload_history(&candidate) {
@@ -1755,23 +1810,20 @@ pub fn run_server_with_source(
                                     }
                                 }
                                 if !failed {
-                                    applied_points = candidate;
+                                    points_watcher.apply(candidate);
                                     comm_core::log_out!(
                                         "[History] 已从 {} 自动热更新历史配置",
                                         points_path.display()
                                     );
                                 }
                             }
-                            Err(error) => {
-                                let message = format!("{error:#}");
-                                if last_watch_error.as_deref() != Some(message.as_str()) {
-                                    comm_core::log_err!(
-                                        "[History] 监听 {} 解析失败（保留当前配置）: {message}",
-                                        points_path.display()
-                                    );
-                                    last_watch_error = Some(message);
-                                }
+                            PointsWatchOutcome::ParseFailed(Some(message)) => {
+                                comm_core::log_err!(
+                                    "[History] 监听 {} 解析失败（保留当前配置）: {message}",
+                                    points_path.display()
+                                );
                             }
+                            PointsWatchOutcome::ParseFailed(None) => {}
                         }
                     }
                 }
@@ -1935,5 +1987,155 @@ id = "{dtsp_id}"
         extra.dtsp = None;
         added.points.push(extra);
         assert!(!dtsp_mapping_only_change(&base, &added));
+    }
+
+    fn unique_watch_path(tag: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "opcua-lab-points-watch-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("points.toml");
+        (dir, path)
+    }
+
+    fn serialize_watcher_points(history_point_enabled: bool, capacity: usize) -> String {
+        format!(
+            "[history]\nenabled = true\ncapacity = {capacity}\n\n\
+             [[objects]]\nid = \"Plant\"\nbrowse_name = \"Plant\"\ndisplay_name = \"Plant\"\n\n\
+             [[points]]\nid = \"temp\"\nparent = \"Plant\"\nbrowse_name = \"Temp\"\n\
+             display_name = \"Temp\"\ndata_type = \"double\"\ninitial_value = 0.0\n\
+             access = \"read_only\"\nhistory = {history_point_enabled}\n"
+        )
+    }
+
+    #[test]
+    fn points_watcher_retains_applied_config_on_parse_failure_and_recovers() {
+        let (dir, path) = unique_watch_path("parse");
+        let base_text = serialize_watcher_points(true, 4);
+        std::fs::write(&path, &base_text).unwrap();
+        let base = comm_points::load_points(&path).unwrap();
+        let mut watcher = PointsFileWatcher::new(base.clone());
+
+        std::fs::write(&path, "[history\nenabled = true\nbroken").unwrap();
+        let first = watcher.poll(&path);
+        assert!(
+            matches!(first, PointsWatchOutcome::ParseFailed(Some(_))),
+            "首次非法配置应报告解析错误: {first:?}"
+        );
+        assert_eq!(watcher.applied, base, "解析失败必须保留旧配置");
+        let repeated = watcher.poll(&path);
+        assert_eq!(
+            repeated,
+            PointsWatchOutcome::ParseFailed(None),
+            "相同解析错误应去重"
+        );
+        assert_eq!(watcher.applied, base);
+
+        let history_text = serialize_watcher_points(false, 8);
+        std::fs::write(&path, &history_text).unwrap();
+        match watcher.poll(&path) {
+            PointsWatchOutcome::History(candidate) => {
+                assert!(!candidate.points[0].history);
+                assert_eq!(candidate.history.capacity, 8);
+                watcher.apply(candidate);
+            }
+            other => panic!("应识别为历史配置热更新: {other:?}"),
+        }
+        assert_eq!(
+            watcher.poll(&path),
+            PointsWatchOutcome::Unchanged,
+            "已应用的候选不应重复触发"
+        );
+
+        // 再次写坏后恢复为旧配置：解析错误仍保留已应用的历史配置，恢复后按历史变更识别。
+        std::fs::write(&path, "not = valid = toml").unwrap();
+        assert!(matches!(
+            watcher.poll(&path),
+            PointsWatchOutcome::ParseFailed(Some(_))
+        ));
+        assert!(!watcher.applied.points[0].history);
+        assert_eq!(watcher.applied.history.capacity, 8);
+
+        std::fs::write(&path, &base_text).unwrap();
+        match watcher.poll(&path) {
+            PointsWatchOutcome::History(candidate) => {
+                assert!(candidate.points[0].history);
+                assert_eq!(candidate.history.capacity, 4);
+            }
+            other => panic!("恢复旧历史配置应识别为历史热更新: {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn points_watcher_routes_dtsp_mapping_and_restart_changes() {
+        let (dir, path) = unique_watch_path("dtsp");
+        let base_text = r#"[[objects]]
+id = "Plant"
+browse_name = "Plant"
+display_name = "Plant"
+
+[[points]]
+id = "valve"
+parent = "Plant"
+browse_name = "Valve"
+display_name = "Valve"
+point_kind = "setpoint"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[points.dtsp]
+id = "line.old"
+"#;
+        std::fs::write(&path, base_text).unwrap();
+        let base = comm_points::load_points(&path).unwrap();
+        let mut watcher = PointsFileWatcher::new(base.clone());
+
+        let remapped_text = base_text.replace("line.old", "line.new");
+        std::fs::write(&path, &remapped_text).unwrap();
+        match watcher.poll(&path) {
+            PointsWatchOutcome::Dtsp(candidate) => {
+                assert_eq!(candidate.points[0].dtsp.as_ref().unwrap().id, "line.new");
+                watcher.apply(candidate);
+            }
+            other => panic!("纯 DTSP 映射变更应走 Dtsp: {other:?}"),
+        }
+
+        let access_changed_text =
+            remapped_text.replace("access = \"read_write\"", "access = \"read_only\"");
+        std::fs::write(&path, &access_changed_text).unwrap();
+        assert_eq!(watcher.poll(&path), PointsWatchOutcome::RequiresRestart);
+        assert_eq!(
+            watcher.poll(&path),
+            PointsWatchOutcome::Unchanged,
+            "同一非热更新候选不应重复提示"
+        );
+        assert_eq!(
+            watcher.applied.points[0].dtsp.as_ref().unwrap().id,
+            "line.new",
+            "需要重启的候选不得改变已应用配置"
+        );
+
+        std::fs::write(&path, "[[points]\nid = [").unwrap();
+        assert!(matches!(
+            watcher.poll(&path),
+            PointsWatchOutcome::ParseFailed(Some(_))
+        ));
+        assert_eq!(
+            watcher.applied.points[0].dtsp.as_ref().unwrap().id,
+            "line.new"
+        );
+        assert_eq!(
+            watcher.applied.points[0].access,
+            comm_points::PointAccess::ReadWrite,
+            "解析失败与需要重启的候选都不得改变已应用配置"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

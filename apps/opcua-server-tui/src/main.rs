@@ -585,7 +585,7 @@ fn main() -> Result<()> {
     // 绿色只在出现外部客户端时显示；仅自身监控连接时为黄色。
     app.server_monitor = true;
     app.server_id = Some(connection_id.to_owned());
-    // 首页只读配置摘要：启动快照，运行期不可编辑（改配置走文件 + 热重载/重启）。
+    // 首页只读配置摘要：启动快照，运行期不可编辑（改配置走文件；历史/纯 DTSP 映射自动热更新，其余需重启）。
     let source_label = source_args
         .last()
         .map(String::as_str)

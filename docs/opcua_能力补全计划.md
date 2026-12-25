@@ -6,14 +6,14 @@
 >
 > 当前已落地主线：P0–P3 基础能力在 async-opcua 上重建；自定义 View、多 Server Workspace、Server TUI F1/F2/F3、订阅死区（含百分比）、`modify_intervals`、结构类型（嵌套结构、结构数组、可选字段、整值与字段读写、结构历史/SQLite）、37 个标准聚合、事件历史、独立标准 LDS 进程、mDNS、局域网扫描均已有代码与测试。
 >
-> 当前主要未完成/受限（详见 `TODO.md`）：DTSP 对接收敛（T10：T10.1–T10.3 已完成，`--source dtsp` 已接线且旧 `comm-dtsp-source` 已删除，仅剩 T10.4 真实 DTSP 环境手工验收）；完整配置热更新与 TUI/文档提示一致性（T12）；证书运行时热轮换与 CRL/OCSP/服务端 CA 链限制对齐（T13）；类型 `Union`/类型成员嵌套与可选成员（T5.2 续 / T14）；事件历史 `InView`/`RelatedTo`、`HistoryServerCapabilities` 标志、结构点 processed 聚合；Methods 结构体/多维数组/长任务；订阅动态改 deadband/filter 与 TransferSubscriptions 收口；迁移后性能/Soak/故障/Windows/CTT 与真实 DTSP 验证（T17）。
+> 当前主要未完成/受限（详见 `TODO.md`）：DTSP 对接收敛（T10：T10.1–T10.3 已完成，`--source dtsp` 已接线且旧 `comm-dtsp-source` 已删除，仅剩 T10.4 真实 DTSP 环境手工验收）；完整增量配置热更新仍未实现（T12 已先完成 UI/文档提示一致性修正，见 `TODO.md`）；证书运行时热轮换与 CRL/OCSP/服务端 CA 链限制对齐（T13）；类型 `Union`/类型成员嵌套与可选成员（T5.2 续 / T14）；事件历史 `InView`/`RelatedTo`、`HistoryServerCapabilities` 标志、结构点 processed 聚合；Methods 结构体/多维数组/长任务；订阅动态改 deadband/filter 与 TransferSubscriptions 收口；迁移后性能/Soak/故障/Windows/CTT 与真实 DTSP 验证（T17）。
 
 ## 1. 现状判定
 
 当前项目是 **“OPC UA 数据访问（DA）+ 常用服务集子集”的实现**，不是全服务集实现：
 
 - 已在 async-opcua 上具备：SecureChannel / Session / Read / Write / Browse（**已按会话角色裁剪受限节点**）/ Subscription（含客户端绝对/百分比死区、`modify_intervals`）/ GetEndpoints / 独立 LDS 进程 `opcua-lds` + 客户端查询 + Server 注册 / mDNS / 重连恢复 / 点位读写与历史角色校验 / 审计 / 自定义 View（服务端注册，只做地址空间组织）/ Methods / Events / History（raw、37 聚合、readAtTime、readModified、Update/Delete、事件历史、SQLite 持久化）/ 配置级枚举、ObjectType、VariableType、自定义 Structure DataType（嵌套、结构数组、可选字段）与标准 `EUInformation`/`EURange`
-- 仍缺/受限：`points.toml` 非历史配置、入口配置与证书自动热重载；服务端证书运行时热轮换、CRL/OCSP、服务端 CA 链完整校验（async-opcua 0.20.1 限制）；DTSP 运行期接入；PubSub、TransferSubscriptions 项目级入口、GDS、ECC 安全策略、X509 用户令牌
+- 仍缺/受限：`points.toml` 非历史配置、入口配置与证书自动热重载（T12 已修正 UI/文档提示，完整增量热更新未实现）；服务端证书运行时热轮换、CRL/OCSP、服务端 CA 链完整校验（async-opcua 0.20.1 限制）；DTSP 运行期接入；PubSub、TransferSubscriptions 项目级入口、GDS、ECC 安全策略、X509 用户令牌
 - 部分：类型系统（缺 `Union`；类型成员仅一级 Mandatory 变量成员，无嵌套对象/方法成员与可选成员；结构点 processed 聚合不支持；枚举字段读取为 Int32；结构点不能绑定 Modbus）；Methods（仅短动作同步写点位，不支持结构体参数、多维数组、长任务/异步回调）；事件历史（缺 `InView`/`RelatedTo`）；事件规则/类型仅启动建模
 
 成熟度自评 55%–65%（协议栈迁移后基础能力完整，但安全裁剪、热更新与工业验证需补齐；详见 `docs/成熟度与演进路线.md`）。“先正确性、再业务能力、最后交付级”的前三阶段在旧协议栈上已完成，当前处于 **async-opcua 迁移后的能力对齐与工业验证阶段**。
@@ -201,7 +201,7 @@
 服务端 TUI 以服务端身份和运行状态为主，分三个主页面（`F1`/`F2`/`F3` 切换，默认 F1 首页）；Client TUI 不分页、Watch View 行为保持不变。`App.server_monitor` / `App.server_id` 作为模式开关，`App.server_page` 记录当前页（`Overview` / `Views` / `ViewData`）：
 
 - **F1 Overview（首页，默认）**：顶部连接/运行摘要（实例/端点、连接状态、Sessions、Points、Browse 方式与质量统计，宽屏追加 Uptime、Sim updates、Writes、Rejects 和进程 CPU/RSS，终端高度不足 30 行进入 compact）；`Configuration (read-only)` 只读配置摘要；`Server instances` 主实例和其他启用实例；`Server log` 占满剩余高度、恒聚焦，方向键直接滚动，`Tab` 切 `UA events`，`e`/`Esc` 不退出焦点。首页不放节点树。
-- **F2 Views（组服务端 View）**：三列 Nodes / Views / `View details`。左侧完整 Objects 树用 `Space` 把选中对象/点位配置 ID 加入或移出当前草稿 View（对象在 F3 展开子树，Method/Group 不可加入）；中间 View 草稿列表 `n` 新建、`[`/`]` 切换、`x` 删除；右侧显示 ID/Display/Description/保存状态/错误提示和成员列表。`s` 通过 `comm_points::replace_views` 校验并增量写回 `points.toml` 的 `[[views]]`（保留注释、`.bak` 备份、原子替换、写后校验，失败不改文件），服务端约 1 秒热重载成标准 OPC UA View；`r` 从磁盘快照重新加载草稿。Server TUI 不使用 Client TUI 的 Watch View 分组。
+- **F2 Views（组服务端 View）**：三列 Nodes / Views / `View details`。左侧完整 Objects 树用 `Space` 把选中对象/点位配置 ID 加入或移出当前草稿 View（对象在 F3 展开子树，Method/Group 不可加入）；中间 View 草稿列表 `n` 新建、`[`/`]` 切换、`x` 删除；右侧显示 ID/Display/Description/保存状态/错误提示和成员列表。`s` 通过 `comm_points::replace_views` 校验并增量写回 `points.toml` 的 `[[views]]`（保留注释、`.bak` 备份、原子替换、写后校验，失败不改文件），写回后提示需重启服务端才会加载为标准 OPC UA View（当前 async-opcua 版本 Views 无自动热重载）；`r` 从磁盘快照重新加载草稿。Server TUI 不使用 Client TUI 的 Watch View 分组。
 - **F3 View Data（单 View 数据页）**：只展示当前选中的单个服务端 View；从完整 Objects 节点树按 View 配置 ID 合成子树（对象展开后代、按 NodeId 去重、层级归一化）。`[`/`]` 在已保存 View 间切换，切换前重建订阅范围、成功后更新 applied View，失败回滚；`Live values` 只订阅当前 View 下点位，保留 `r`/`R`/`b`/`w`/`c`/`i`/`/`/`p` 操作。没有配置任何服务端 View 时回退到 `All points (no View)` 全量树与全量订阅。`1/2/3`、`g`、`v`、`X`、`A`、`o`、`Backspace` 在 Server TUI F3 不生效。
 - `S` 安全页与 `i` Point page 仍是覆盖层；切页（`set_server_page`）会清空模态/输入态与日志滚动偏移。外部改动 `points.toml` 的 `views` 会同步草稿（草稿有未保存改动时保留草稿并记日志）、重算当前 View 范围并在会话循环中重建订阅。
 - Controls：首页单行（`F1-3 switch · ↑↓/jk scroll · Tab log/events · x clear · S security · q quit`），F2/F3 各两行；80 列下仍能完整显示 `Act` 行。
@@ -231,7 +231,7 @@
 | TransferSubscriptions | 部分（协议层已通，本端跨会话转移未启用） | 同用户转移 + `availableSequenceNumbers` 已封装并可调用；本端恢复已改用会话重激活，不再依赖本端挂载 | 有跨会话转移需求时 |
 | GDS | 未做 | 证书颁发、信任列表更新 | 对外多客户交付时 |
 | ECC 安全策略 | 未做 | 需换 OpenSSL 后端，影响打包 | 客户强制 ECC 时 |
-| 运行时 NodeManagement | 已完成 | 已实现 `points.toml` 增量热重载：在线增删改对象/点位/Methods/Views 与自定义类型（枚举、结构、ObjectType、VariableType、EventType），支持数据类型迁移、命名空间迁移与暴露状态切换；仅不兼容的显式类型定义或 VariableType 数据类型约束变更会被拒绝并保留旧配置（启动校验同步拦截），入口配置与证书变更仍整代重建 | 点位频繁变更场景 |
+| 运行时 NodeManagement | 迁移前已完成 / 当前未恢复 | 迁移前基于 open62541 实现 `points.toml` 增量热重载（在线增删改对象/点位/Methods/Views 与自定义类型）；迁移到 async-opcua 0.20.1 后当前未恢复完整增量热更新，仅自动热更新 `[history]` 段、点位历史字段与纯 DTSP 映射，其它变更需重启 Server（T12 已先修正 TUI/文档提示） | 点位在线增删改恢复 |
 
 ## 9. 里程碑
 

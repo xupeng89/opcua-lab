@@ -7,7 +7,7 @@
 //! Client TUI 没有本地点位配置，只展示运行时与 UA 元数据，字段全部只读。
 //!
 //! 边界：TUI 只做字段级编辑（低风险、可逆的调参）；点位的新增/删除属于工程操作，
-//! 走直接编辑 `points.toml` + 服务端热重载，不在监控界面提供入口
+//! 走直接编辑 `points.toml` + 重启服务端生效，不在监控界面提供入口
 //! （`comm_points::add_double_point` / `delete_point` 保留为库函数供测试/脚本使用）。
 
 use crate::state::{App, Entry};
@@ -33,7 +33,7 @@ use std::{
 pub struct PointsConfigSnapshot {
     pub path: PathBuf,
     pub config: PointsConfig,
-    /// 上次读取到的文件修改时间，用于检测外部编辑/热重载变化。
+    /// 上次读取到的文件修改时间，用于检测外部编辑变化。
     pub modified: Option<SystemTime>,
 }
 
@@ -1078,7 +1078,25 @@ pub fn commit_edit(app: &mut App) {
             store_snapshot(app, path, result.config);
             app.point_page.editing = None;
             let notice = if result.changed {
-                format!("已写回 {}.{}；服务端约 1 秒内热重载", point_id, field.key())
+                let history_hot_reload = matches!(
+                    &field,
+                    PointField::History(_)
+                        | PointField::SampleIntervalMs(_)
+                        | PointField::Deadband(_)
+                );
+                if history_hot_reload {
+                    format!(
+                        "已写回 {}.{}；历史配置约 1 秒内自动热更新",
+                        point_id,
+                        field.key()
+                    )
+                } else {
+                    format!(
+                        "已写回 {}.{}；请重启服务端使该变更生效",
+                        point_id,
+                        field.key()
+                    )
+                }
             } else {
                 format!("{}.{} 未变化", point_id, field.key())
             };
@@ -1147,7 +1165,7 @@ impl App {
         }
     }
 
-    /// 外部改动/热重载后刷新点位配置快照；未变化时不读盘。
+    /// 外部改动后刷新点位配置快照；未变化时不读盘。
     pub fn refresh_points_config_if_changed(&mut self) {
         let Some(snapshot) = &self.points_config else {
             return;
@@ -1677,11 +1695,12 @@ access = "read_write"
         app.point_page.editing.as_mut().unwrap().text = "炉温".into();
         handle_key(&mut app, key(KeyCode::Enter));
         assert!(app.point_page.editing.is_none());
+        let notice = app.point_page.message.as_ref().expect("保存提示");
+        assert!(notice.text.contains("已写回"));
         assert!(
-            app.point_page
-                .message
-                .as_ref()
-                .is_some_and(|notice| notice.text.contains("已写回"))
+            notice.text.contains("请重启服务端"),
+            "非历史字段写回应提示需重启服务端: {}",
+            notice.text
         );
         assert!(app.logs.iter().any(|line| line.contains("[PointEdit]")));
         let on_disk = fs::read_to_string(&path).unwrap();

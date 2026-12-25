@@ -86,7 +86,7 @@ impl DtspHandle {
 1. 适配器循环检测 `context.generation()` 变化。
 2. 在映射写锁内：丢弃 `CollectorSource` 中旧代次待转发样本（`discard_pending`），从新 `PointsConfig` 调用 `DtspMapping::from_points` 重建映射，清空并从 `PointStore` 当前值重置最近有效值缓存。回调线程在映射读锁上发布，因此不会出现旧样本在清空后混入新映射的窗口。
 3. 写回线程发现 generation 变化后先 drain 并丢弃旧代次写回队列，等待新映射生效后再处理后续请求；`point_id` 相同但 `dtsp_id` 改变时，旧请求不会发往新映射。
-   - 生产触发路径：`run_server_with_source` 每秒检查 `points.toml`，仅当变化属于“只修改/新增/删除 `[points.dtsp]` 映射（`dtsp.id`），其他点位字段与 `dtsp.stale_after_ms` 不变”时，更新共享 `points_config` 并递增 generation；完整点位结构/类型/访问级别等修改仍需重启（T12）。
+   - 生产触发路径：`run_server_with_source` 每秒检查 `points.toml`，仅当变化属于“只修改/新增/删除 `[points.dtsp]` 映射（`dtsp.id`），其他点位字段与 `dtsp.stale_after_ms` 不变”时，更新共享 `points_config` 并递增 generation；完整点位结构/类型/访问级别等修改仍需重启 Server（T12 已修正 TUI/文档提示，完整增量热更新仍未实现）。
 4. 行为总结：
    - 新增点位：新映射生效后可发布；
    - 删除点位：旧 `dtsp_id` 样本计入 `dropped_unknown`，不再发布到旧点位；旧缓存清除；

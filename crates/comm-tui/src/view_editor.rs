@@ -1,8 +1,8 @@
 //! Server TUI F2 组 View 与 F3 单 View 数据范围。
 //!
 //! F2 在内存里维护 `points.toml` 的 `[[views]]` 草稿：节点树用 `Space` 把对象/点位
-//! 配置 ID 加入或移出当前 View，`s` 校验并写回配置（保留注释、`.bak` 备份、原子替换），
-//! 服务端约 1 秒内热重载成标准 OPC UA View。
+//! 配置 ID 加入或移出当前 View，`s` 校验并写回配置（保留注释、`.bak` 备份、原子替换）；
+//! View 属于结构配置，写回后需重启服务端才会加载为标准 OPC UA View。
 //!
 //! F3 只展示当前选中的服务端 View：从 Objects 完整树按 View 节点链接取出子树作为
 //! 节点树，并把订阅范围收窄到该 View 下所有点位。未配置任何 View 时退回全量树。
@@ -48,7 +48,7 @@ impl App {
         self.saved_views().iter().find(|view| view.id == id)
     }
 
-    /// 用磁盘快照重置 F2 草稿（启动加载或外部热重载时调用）。
+    /// 用磁盘快照重置 F2 草稿（启动加载或外部修改文件后调用）。
     pub fn reset_view_editor_from_snapshot(&mut self) {
         self.view_editor.views = self.saved_views().to_vec();
         self.view_editor.selected = self
@@ -305,7 +305,7 @@ impl App {
         self.refresh_server_view_scope();
         let notice = if result.changed {
             format!(
-                "已写回 {} 个 View；服务端约 1 秒内热重载",
+                "已写回 {} 个 View；请重启服务端使 View 生效",
                 self.view_editor.views.len()
             )
         } else {
@@ -476,6 +476,14 @@ access = "read_only"
         let command = handle_key(&mut app, key(KeyCode::Char('s')));
         assert!(matches!(command, Some(Command::ApplyServerViewScope)));
         assert!(!app.views_dirty());
+        assert!(
+            app.view_editor
+                .message
+                .as_ref()
+                .is_some_and(|notice| notice.text.contains("请重启服务端")),
+            "View 写回应提示需重启服务端生效: {:?}",
+            app.view_editor.message
+        );
         assert_eq!(app.saved_views().len(), 1);
         assert_eq!(app.saved_views()[0].id, "DataAccess");
         assert_eq!(app.active_view.as_deref(), Some("DataAccess"));

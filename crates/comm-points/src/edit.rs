@@ -2,7 +2,8 @@
 //!
 //! 与 `comm-config` 的安全页写回同一套做法：用 `toml_edit` 就地改表，保留注释与
 //! 其他字段；写前校验、备份 `.bak`、原子替换，写后重新加载校验，失败回滚原文件。
-//! 服务端监听 `points.toml` 约 1 秒后热重载这些字段。
+//! 服务端监听 `points.toml` 时仅自动热更新 `[history]` 与点位历史字段（以及纯 DTSP 映射变更）；
+//! 其余字段写回后需重启服务端生效。
 
 use crate::{
     domain::{EngineeringRange, WriteLimits},
@@ -120,7 +121,7 @@ pub fn update_point_field(
 ///
 /// 库函数，供测试/工程脚本使用：新点位挂在 `parent` 下，
 /// `browse_name` / `display_name` 取 `id`，初值 0.0，可读写。
-/// 点位增删属于工程操作，TUI 监控界面不提供入口（走编辑文件 + 热重载）。
+/// 点位增删属于工程操作，TUI 监控界面不提供入口（走编辑文件 + 重启服务端）。
 pub fn add_double_point(
     path: &Path,
     id: &str,

@@ -125,7 +125,7 @@ fn parent_object_id(app: &App, name: &str) -> Option<NodeRef> {
         .map(|entry| entry.node_id.clone())
 }
 
-/// Server TUI F2：节点树选择并维护 View 草稿；`s` 写回 `points.toml` 后触发热重载。
+/// Server TUI F2：节点树选择并维护 View 草稿；`s` 写回 `points.toml`（需重启服务端生效）。
 fn handle_server_views_key(app: &mut App, key: event::KeyEvent) -> Option<Command> {
     match key.code {
         KeyCode::Char('q') => app.quit = true,

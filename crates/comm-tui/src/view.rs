@@ -847,7 +847,7 @@ fn draw_server_overview(
 }
 
 /// Server TUI F2：组服务端 View。左侧完整 Objects 节点树勾选对象/点位，中间是 View
-/// 草稿列表，右侧显示当前草稿的成员与保存状态；`s` 写回 points.toml 并热重载。
+/// 草稿列表，右侧显示当前草稿的成员与保存状态；`s` 写回 points.toml（需重启服务端生效）。
 fn draw_server_views_page(
     frame: &mut Frame,
     app: &App,
@@ -1064,7 +1064,7 @@ fn draw_server_views_page(
             "Select Object/Point in Nodes and press Space to add/remove.",
         ));
         details.push(Line::raw(
-            "Press s to write points.toml and hot reload the server.",
+            "Press s to write points.toml (restart the server to apply views).",
         ));
     }
     frame.render_widget(

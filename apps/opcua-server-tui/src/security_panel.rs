@@ -479,7 +479,7 @@ impl SecurityPanel {
                     message.push_str(&format!("；旧私钥备份 {}", backup.display()));
                 }
                 if summary.changed {
-                    message.push_str("；server.toml 已写回，约 1 秒后热重载");
+                    message.push_str("；server.toml 已写回，需重启 Server 后生效");
                 }
                 self.status = message;
             }
@@ -505,7 +505,7 @@ impl SecurityPanel {
                 self.security.rejected_dir = Some(rejected.clone());
                 let message = if summary.changed {
                     format!(
-                        "已写回 rejected_dir = {}（备份 {}）；约 1 秒后配置热重载",
+                        "已写回 rejected_dir = {}（备份 {}）；需重启 Server 后生效",
                         rejected.display(),
                         summary
                             .backup
@@ -575,7 +575,7 @@ impl SecurityPanel {
         match trust_certificate(&pending.source, trust_dir, pending.mode) {
             Ok(promotion) => {
                 let message = format!(
-                    "已信任{}: {} -> {}；rejected 原文件 {} 保留，约 1 秒后热重载",
+                    "已信任{}: {} -> {}；rejected 原文件 {} 保留，需重启 Server 后生效",
                     pending.mode.label(),
                     pending.file_name,
                     promotion.destination.display(),
@@ -612,7 +612,7 @@ impl SecurityPanel {
         match result {
             Ok(outcome) => {
                 let message = format!(
-                    "已轮换叶子证书（{}）：新 SHA256={}；备份 {} / {}；约 1 秒后热重载，客户端会短暂断线",
+                    "已轮换叶子证书（{}）：新 SHA256={}；备份 {} / {}；需重启 Server 后生效，客户端会短暂断线",
                     outcome.mode.label(),
                     outcome.new_info.sha256_fingerprint,
                     outcome.certificate_backup.display(),

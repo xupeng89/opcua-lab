@@ -7,14 +7,14 @@
 > 状态标记：`[ ]` 未开始 · `[x]` 已完成 · `[~]` 进行中 · `[?]` 需要业务/外部环境确认  
 > 优先级：`P0` 正确性/安全边界 · `P1` 业务集成 · `P2` 稳定性/性能 · `P3` 交付运维
 
-## 当前基线（2026-12-25，T11 后）
+## 当前基线（2026-12-25，T12 后）
 
-- 分支：`feat/reliability-hardening`；最新提交基线 HEAD `a7f9f02 feat: wire DTSP source in opcua-server and retire legacy crate`；工作区包含 T11 未提交改动（服务端 Browse/BrowseNext 按会话角色裁剪与文档同步）。
+- 分支：`feat/reliability-hardening`；最新提交基线 HEAD `3f16b92 feat: restore role-filtered browse ACL on async-opcua server`；工作区包含 T12 未提交改动（TUI/文档热更新承诺修正与 points.toml 监听状态机测试）。
 - 协议栈：`async-opcua = { version = "=0.20.1", features = ["all"] }`（lib 名 `opcua`）+ Tokio；`open62541`/`open62541-sys`/`crates/open62541` 已移除，无 vendored fork。
 - Workspace 成员：`crates/{comm-config,comm-points,comm-core,comm-simulation,comm-opcua,comm-mqtt,comm-modbus,comm-tui}`、`apps/{opcua-server,opcua-client,opcua-client-tui,opcua-server-tui,opcua-lds}`；`crates/comm-dtsp-source` 已删除。
-- 验证（含 T11 工作区改动）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --offline -- -D warnings` 通过；`PATH=/opt/homebrew/bin:$PATH cargo test --workspace --offline` 为 **663 passed / 0 failed / 3 ignored**（macOS 本机 debug 构建）。集成测试集中在 `crates/comm-opcua/tests/`、`crates/comm-points/tests/dtsp_mapping.rs`、`crates/comm-simulation/tests/dtsp.rs` 与恢复的 `apps/opcua-server/tests/dtsp.rs`（4 个端到端测试通过 + 1 个子进程 helper ignored）；T11 新增 2 个 `comm-opcua` 服务端 Browse ACL 安全端点单元测试。
-- 已落地能力：async-opcua Client/Server、多实例共享 `PointStore`、用户名认证/角色授权、绝对与百分比订阅死区、`modify_intervals`、重连恢复（managed 重建连接/订阅）、写入队列、独立标准 LDS `opcua-lds` + mDNS + 局域网扫描、Methods、Events、History（Raw/Modified/AtTime/processed 37 聚合/事件历史/SQLite）、LDS 查询与注册、Server/Client TUI（含 F1/F2/F3 与订阅管理）；类型体系已支持标量/数组/枚举/ObjectType/VariableType/结构（嵌套结构、结构数组、可选字段、整值与字段读写、结构历史）；`[history]` 与点位历史开关可自动热重载。
-- 当前真实缺口：DTSP 收敛仅剩 T10.4 真实 DTSP SDK/环境手工验收（`--source dtsp` 已接线，当前外部边界使用拒绝写入的占位写回调；fake 端到端测试已恢复）；**服务端 Read/Subscription 逐点/数据源陈旧降级未随 async-opcua 迁移恢复**（`comm-core` 新鲜度模型保留，2 个历史时间边界端到端用例待恢复）；`points.toml` 非历史配置、入口配置与证书/安全材料的运行期自动重载未迁回；服务端证书热轮换/CRL/OCSP/服务端 CA 链完整校验受 async-opcua 0.20.1 限制；类型 Union、类型成员嵌套/可选成员、事件历史 InView/RelatedTo、Methods 结构体/多维数组/长任务、订阅动态改 deadband/filter、TransferSubscriptions 项目级入口仍缺；迁移后的性能/Soak/故障/Windows 24h/CTT 未验证。
+- 验证（含 T12 工作区改动）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --offline -- -D warnings` 通过；`PATH=/opt/homebrew/bin:$PATH cargo test --workspace --offline` 为 **665 passed / 0 failed / 3 ignored**（macOS 本机 debug 构建）。集成测试集中在 `crates/comm-opcua/tests/`、`crates/comm-points/tests/dtsp_mapping.rs`、`crates/comm-simulation/tests/dtsp.rs` 与恢复的 `apps/opcua-server/tests/dtsp.rs`（4 个端到端测试通过 + 1 个子进程 helper ignored）；T11 新增 2 个 `comm-opcua` 服务端 Browse ACL 安全端点单元测试，T12 新增 2 个 `points.toml` 监听状态机测试。
+- 已落地能力：async-opcua Client/Server、多实例共享 `PointStore`、用户名认证/角色授权、绝对与百分比订阅死区、`modify_intervals`、重连恢复（managed 重建连接/订阅）、写入队列、独立标准 LDS `opcua-lds` + mDNS + 局域网扫描、Methods、Events、History（Raw/Modified/AtTime/processed 37 聚合/事件历史/SQLite）、LDS 查询与注册、Server/Client TUI（含 F1/F2/F3 与订阅管理）；类型体系已支持标量/数组/枚举/ObjectType/VariableType/结构（嵌套结构、结构数组、可选字段、整值与字段读写、结构历史）；`[history]` 段、点位历史字段与纯 DTSP 映射可自动热更新。
+- 当前真实缺口：DTSP 收敛仅剩 T10.4 真实 DTSP SDK/环境手工验收（`--source dtsp` 已接线，当前外部边界使用拒绝写入的占位写回调；fake 端到端测试已恢复）；**服务端 Read/Subscription 逐点/数据源陈旧降级未随 async-opcua 迁移恢复**（`comm-core` 新鲜度模型保留，2 个历史时间边界端到端用例待恢复）；`points.toml` 非历史配置、入口配置与证书/安全材料的运行期自动重载未迁回（T12 已按选项②先修正 TUI/文档承诺，完整增量热更新仍属缺口）；服务端证书热轮换/CRL/OCSP/服务端 CA 链完整校验受 async-opcua 0.20.1 限制；类型 Union、类型成员嵌套/可选成员、事件历史 InView/RelatedTo、Methods 结构体/多维数组/长任务、订阅动态改 deadband/filter、TransferSubscriptions 项目级入口仍缺；迁移后的性能/Soak/故障/Windows 24h/CTT 未验证。
 - 迁移前 852/501 等基线、旧 1k/10k 性能与 Soak/多客户端证据属于 open62541 时代，仅作历史参考，不能替代 async-opcua 正式验证。
 
 ## 当前剩余任务清单（2026-12-24 重排）
@@ -34,13 +34,15 @@
 - [x] **T11 恢复服务端 Browse/BrowseNext 按会话角色裁剪**
     - 结论（2026-12-25）：新增 `crates/comm-opcua/src/server/browse_acl.rs`，通过公开 `NodeManagerBuilder`/`NodeManager` 扩展点包装 `InMemoryNodeManager<LabNodeManagerImpl>`：`browse` 复用同一 `AddressSpace`，先以 `effective_user_access_level(token, CURRENT_READ, node_id)` 校验被浏览节点（拒绝时返回 `BadUserAccessDenied`），再逐条过滤目标引用，并用自定义 continuation point 队列输出过滤后的 `ReferenceDescription`，保证 BrowseNext 每页不泄露受限节点；同时恢复 `TranslateBrowsePathsToNodeIds` 的逐跳角色过滤（受限路径返回 `BadNoMatch`）。生命周期从包装层取出内部 `LabNodeManager` 继续填充地址空间与热更新属性。新增 2 个 `server::browse_acl::tests` 安全端点测试：viewer/operator/writer/admin 多角色每页 1 条分页、受限节点直接 Browse/Read Value/BrowseName 拒绝、允许节点正常访问、TranslateBrowsePaths 拒绝受限路径，以及无角色限制（`security.users` 为空）时不裁剪。`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --offline -- -D warnings`、全量 `cargo test --workspace --offline`（663 passed / 0 failed / 3 ignored）通过；已同步 `docs/安全配置与多实例.md` 与迁移报告。
 
-- [ ] **T12 恢复完整配置热更新或先修正 UI/文档承诺**
-    - 现状：`apps/opcua-server/src/main.rs` + `lifecycle.rs` 只对 `points.toml` 的 `[history]` 与点位 history 开关自动调用 `reload_history`；其它点位/对象/类型/角色/模拟参数/Methods/Events/Views 变更只记录日志“请重启服务端应用完整配置”；入口配置 `server_*.toml`、`active.toml`、`server_common.toml` 与证书/安全材料也无自动热重载。Server TUI View（`comm-tui/src/view_editor.rs`）、Point page 与安全页仍提示“约 1 秒热重载”。
-    - 动作（二选一或分步）：① 基于 async-opcua NodeManagement 公开能力恢复 `points.toml` 增量热更新（不重建 Server、保留会话与订阅；不支持项在线拒绝并保留旧配置，失败回退重建；Views/Methods/Events/类型等按能力边界明确）；② 在恢复前先修正 TUI 提示与操作文档，写回后提示需重启服务端，不制造“已生效”假象。
-    - 验收：明确列出当前支持热更新的配置项与不支持项；测试覆盖历史配置热更新/解析失败保留旧配置；若实现增量，补对象/点位/View/类型增删改、会话与订阅保持、拒绝/回退测试；`服务端操作说明.md`、`T8.2`、`TUI-使用与测试.md`、`点位配置说明.md`、`安全配置与多实例.md` 与实现一致。
+- [x] **T12 恢复配置热更新或先修正 UI/文档承诺**
+    - 结论（2026-12-25，选择选项②先完成 UI/文档一致性修正）：核实 async-opcua 0.20.1 的 `InMemoryNodeManager` 仅在 `InMemoryNodeManagerImpl` 基础上转发 NodeManagement 调用，当前 `LabNodeManagerImpl` 未实现节点增删、类型重挂等地址空间增量变更能力；完整 `points.toml` 增量热更新需另行在协议层设计与实现，本轮按 TODO 允许的选项②落地，不再对外承诺未具备的“约 1 秒热重载”。
+    - 当前自动热更新边界：① `points.toml` 的 `[history]` 段与点位 `history` / `sample_interval_ms` / `deadband`（`RunningServer::reload_history`，保留历史窗口、会话与订阅；成功日志 `[History] 已从 <路径> 自动热更新历史配置`）；② 纯 DTSP 映射变更（增删 `[points.dtsp]` 或修改 `dtsp.id`，且 `stale_after_ms` 不变；刷新共享配置快照并递增 `generation`；成功日志 `[DTSP] 已从 <路径> 自动热更新 DTSP 映射配置（generation=N）`）。`points.toml` 解析/校验失败时保留已应用旧配置并限频日志，文件恢复后重新分类处理；包含非历史字段变更的候选仅记录“请重启服务端应用完整配置”，不改变已应用配置。
+    - 当前仍需重启 Server 的变更：对象/点位增删改、类型定义（枚举/结构/ObjectType/VariableType/EventType）、`access`/`read_roles`/`write_roles`、模拟参数、engineering range/unit/limits、Methods、Events、Views、入口配置 `server_*.toml`/`active.toml`/`server_common.toml`、服务端证书/私钥/信任目录/CRL 等安全材料。
+    - UI/文档修正：Server TUI F2 View 写回提示“请重启服务端使 View 生效”；Point page 历史字段提示“历史配置约 1 秒内自动热更新”，其它字段提示“请重启服务端使该变更生效”；安全页写盘提示改为“需重启 Server 后生效”；CLI `--trust` 日志同步改为需重启提示；同步 `docs/服务端操作说明.md`、`docs/T8.2-升级与回滚指引.md`、`docs/TUI-使用与测试.md`、`docs/点位配置说明.md`、`docs/安全配置与多实例.md`、`docs/成熟度与演进路线.md` 与 `docs/opcua_能力补全计划.md`。
+    - 测试：将 `run_server_with_source` 的轮询判定收敛为 `PointsFileWatcher`/`PointsWatchOutcome`，新增 `server::lifecycle::history_reload_watch_tests::{points_watcher_retains_applied_config_on_parse_failure_and_recovers, points_watcher_routes_dtsp_mapping_and_restart_changes}` 覆盖解析失败保留旧配置、重复错误去重、恢复后历史变更识别、纯 DTSP 映射与需重启变更分类；现有 `crates/comm-opcua/tests/history.rs` 与 `events.rs` 的 `reload_history` 测试继续覆盖实际历史窗口替换/合并与事件历史；`comm-tui` 测试断言 View 与点位写回提示。验证：fmt/clippy 通过，全量 `665 passed / 0 failed / 3 ignored`。
 
 - [ ] **T13 安全运行时材料轮换与能力边界对齐**
-    - 现状：服务端证书/私钥运行时热轮换无接口；安全页轮换写盘后提示“约 1 秒热重载”但当前服务端无监听重建逻辑；CRL/OCSP 无上游校验注入点；服务端 CA 链完整校验受 async-opcua 0.20.1 限制；None 通道仅发现、匿名安全端点默认拒绝已覆盖。
+    - 现状：服务端证书/私钥运行时热轮换无接口；安全页写盘提示已在 T12 改为“需重启 Server 后生效”；CRL/OCSP 无上游校验注入点；服务端 CA 链完整校验受 async-opcua 0.20.1 限制；None 通道仅发现、匿名安全端点默认拒绝已覆盖。
     - 动作：核实现有安全页写回是否需配合重启/重启子进程；决定是否实现受控重建 Server 的轮换流程（明确会话/订阅中断窗口）或修正提示并文档化；把 CRL/OCSP、服务端 CA 链、热轮换限制写入验收矩阵，避免宣称已具备。
     - 验收：证书轮换脚本/安全页操作与实际行为一致；恢复证书/私钥/信任目录后 `--check-security` 通过并可连接；相关限制在 `docs/安全配置与多实例.md`、`docs/migration/04-security-migration.md` 与本文保持一致。
 
