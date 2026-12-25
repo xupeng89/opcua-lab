@@ -140,5 +140,6 @@ cargo clippy --workspace --all-targets --offline -- -D warnings
 - 只支持阈值上升沿触发（`above` / `below`），不支持死区、延时、结构体字段比较或事件级联。
 - 自定义 EventType 当前仅建模 ObjectType 与字段 Property 节点，不提供自定义事件类型的热更新、命名空间迁移或字段集合修改。
 - 事件源对象的 `EventNotifier` 只在启动建模时按配置写入；运行期动态新增事件源需要重启。
-- 事件队列容量与发布周期由客户端订阅参数控制。服务端 `max_monitored_item_queue_size` 已放宽到 1000（async-opcua 默认 10 会把客户端 `queue_size=400` 协商压到 10，导致单次 250 条事件突发仅送达 10 条）；`crates/comm-opcua/tests/events.rs::event_burst_1000_events_are_delivered_without_loss` 验证 250 规则 × 4 轮共 1000 条事件全部送达、EventId 不重复且洪泛后读取正常（T17 本地验证；持续 1000 条/秒长时压测与事件历史磁盘压力仍未做）。
+- 事件队列容量与发布周期由客户端订阅参数控制。服务端 `max_monitored_item_queue_size` 已放宽到 1000（async-opcua 默认 10 会把客户端 `queue_size=400` 协商压到 10，导致单次 250 条事件突发仅送达 10 条）；`crates/comm-opcua/tests/events.rs::event_burst_1000_events_are_delivered_without_loss` 验证 250 规则 × 4 轮共 1000 条事件全部送达、EventId 不重复且洪泛后读取正常（3.22s）。
+- 持续事件洪泛：`crates/comm-opcua/tests/events.rs::event_flood_1000_per_second_keeps_delivery_and_server_responsive` 用 1000 条阈值规则以 1s 周期持续触发 1000 条/秒（订阅 `queue_size=1000`），默认 5 轮共 5000 条，并另起客户端每 100ms 读点位验证服务端响应；可用 `EVENT_FLOOD_SECS` 延长轮数。默认 5s 连续 3 轮均 5000/5000、探测 0 错误；`EVENT_FLOOD_SECS=30` 实测 30000/30000、探测 291 次 0 错误、最大读延迟 21.20ms（T17 本地验证；小时级连续事件洪泛与事件历史磁盘压力仍未做）。
 - 项目级显式 `TransferSubscriptions` 跨会话入口已移除（由 async-opcua 会话重激活内部处理），无独立跨会话转移测试。

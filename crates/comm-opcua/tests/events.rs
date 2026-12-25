@@ -806,3 +806,191 @@ async fn event_burst_1000_events_are_delivered_without_loss() {
     client.disconnect().await.expect("disconnect");
     server.shutdown().await.expect("shutdown burst server");
 }
+
+/// 持续千条每秒事件压测：1000 条阈值规则以 1s 为周期（高/低各保持 500ms），
+/// 默认连续 5 轮共触发 5000 条事件（持续约 1000 条/秒），同时另一客户端每 100ms
+/// 读取一次点位，验证持续事件洪泛下订阅不丢事件且服务端仍能及时响应普通读。
+/// 可用 `EVENT_FLOOD_SECS` 延长轮数做长时事件洪泛验证。
+#[tokio::test]
+async fn event_flood_1000_per_second_keeps_delivery_and_server_responsive() {
+    const RULES: usize = 1000;
+    let cycles = std::env::var("EVENT_FLOOD_SECS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| *value >= 1)
+        .unwrap_or(5);
+    let expected = RULES * cycles;
+    let mut toml_text = String::from(
+        "[[objects]]\nid = \"plant\"\nbrowse_name = \"Plant\"\ndisplay_name = \"Plant\"\n",
+    );
+    for index in 0..RULES {
+        toml_text.push_str(&format!(
+            "\n[[points]]\nid = \"p{index}\"\nparent = \"plant\"\nbrowse_name = \"P{index}\"\ndisplay_name = \"P{index}\"\ndata_type = \"double\"\ninitial_value = 0.0\naccess = \"read_only\"\n"
+        ));
+    }
+    for index in 0..RULES {
+        toml_text.push_str(&format!(
+            "\n[[events]]\nid = \"Flood{index}\"\ndisplay_name = \"Flood {index}\"\nsource = \"plant\"\npoint = \"p{index}\"\ncondition = \"above\"\nthreshold = 10.0\nseverity = 600\nmessage = \"flood\"\n"
+        ));
+    }
+    let points: PointsConfig = toml::from_str(&toml_text).expect("parse flood points");
+    let store = PointStore::new(RULES * 2);
+    sync_points_to_store(&store, &points).expect("sync flood points");
+    let port = free_port();
+    let config = test_config(port);
+    let cancel = CancellationToken::new();
+    let server = start_server_instance(&config, &points, store.clone(), cancel.child_token())
+        .await
+        .expect("start flood server");
+    let security = SecuritySettings::from_config(&config).expect("security");
+    let client = ClientHandle::connect(&config, &security)
+        .await
+        .expect("connect flood client");
+    let ns = *server
+        .shared()
+        .namespaces
+        .read()
+        .unwrap()
+        .get("urn:opcua-lab:events")
+        .expect("namespace registered");
+    let plant = NodeRef::string(ns, "plant");
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let session = EventSession::start(
+        &client,
+        &plant,
+        tx,
+        EventOptions {
+            publishing_interval: Duration::from_millis(100),
+            queue_size: 1000,
+            ..EventOptions::default()
+        },
+    )
+    .await
+    .expect("start flood event session");
+
+    let probe_config = {
+        let mut probe_config = config.clone();
+        probe_config.application_uri = "urn:opcua-lab:events-flood-probe".to_owned();
+        probe_config
+    };
+    let probe_client = ClientHandle::connect(&probe_config, &security)
+        .await
+        .expect("connect flood probe client");
+    let probe_node = NodeRef::string(ns, "p0");
+    let flood_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let probe_done = flood_done.clone();
+    let probe = tokio::spawn(async move {
+        let mut samples = 0usize;
+        let mut errors = 0usize;
+        let mut max_latency = Duration::ZERO;
+        while !probe_done.load(std::sync::atomic::Ordering::Relaxed) {
+            let started = std::time::Instant::now();
+            match tokio::time::timeout(
+                Duration::from_secs(2),
+                comm_opcua::client::read_values(&probe_client, std::slice::from_ref(&probe_node)),
+            )
+            .await
+            {
+                Ok(Ok(items)) if items.len() == 1 && items[0].status.is_good() => {
+                    samples += 1;
+                    max_latency = max_latency.max(started.elapsed());
+                }
+                _ => errors += 1,
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        probe_client
+            .disconnect()
+            .await
+            .expect("disconnect flood probe client");
+        (samples, errors, max_latency)
+    });
+
+    let flood_store = store.clone();
+    let flood = tokio::spawn(async move {
+        let started = std::time::Instant::now();
+        for _ in 0..cycles {
+            for index in 0..RULES {
+                flood_store
+                    .update_with_quality_at(
+                        &format!("p{index}"),
+                        PointValue::Double(20.0),
+                        comm_core::PointQuality::Good,
+                        Some(SystemTime::now()),
+                    )
+                    .expect("update flood high");
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            for index in 0..RULES {
+                flood_store
+                    .update_with_quality_at(
+                        &format!("p{index}"),
+                        PointValue::Double(0.0),
+                        comm_core::PointQuality::Good,
+                        Some(SystemTime::now()),
+                    )
+                    .expect("update flood low");
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        started.elapsed()
+    });
+
+    let receive_started = std::time::Instant::now();
+    let mut received = 0usize;
+    let mut event_ids = std::collections::HashSet::with_capacity(expected);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs((cycles * 2 + 5) as u64);
+    while received < expected {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "等待持续事件洪泛超时: received {received}/{expected}"
+        );
+        let event = tokio::time::timeout(remaining, rx.recv())
+            .await
+            .unwrap_or_else(|_| panic!("等待持续事件洪泛超时: received {received}/{expected}"))
+            .expect("事件通道关闭");
+        assert_eq!(event.severity, 600);
+        assert_eq!(event.message, "flood");
+        assert!(
+            event_ids.insert(event.event_id_bytes.clone()),
+            "持续事件洪泛的 EventId 不应重复"
+        );
+        received += 1;
+    }
+    let receive_elapsed = receive_started.elapsed();
+    let flood_elapsed = flood.await.expect("flood task");
+    flood_done.store(true, std::sync::atomic::Ordering::Relaxed);
+    let (probe_samples, probe_errors, probe_max_latency) = probe.await.expect("probe task");
+
+    let triggers = server
+        .shared()
+        .counters
+        .event_triggers
+        .load(std::sync::atomic::Ordering::Relaxed);
+    println!(
+        "event flood: cycles={cycles}, flood_elapsed={flood_elapsed:?}, receive_elapsed={receive_elapsed:?}, received={received}/{expected}, probe_samples={probe_samples}, probe_errors={probe_errors}, probe_max_latency={probe_max_latency:?}, triggers={triggers}"
+    );
+    assert_eq!(received, expected);
+    assert!(
+        triggers >= expected as u64,
+        "EventTriggers 应至少为 {expected}，实际 {triggers}"
+    );
+    assert_eq!(probe_errors, 0, "事件洪泛期间普通读取不应失败");
+    assert!(
+        probe_samples >= 10,
+        "事件洪泛期间应完成至少 10 次普通读取，实际 {probe_samples}"
+    );
+    let reads = comm_opcua::client::read_values(&client, &[NodeRef::string(ns, "p0")])
+        .await
+        .expect("read after flood");
+    assert!(
+        reads[0].status.is_good(),
+        "洪泛后读取失败: {:?}",
+        reads[0].status
+    );
+
+    session.shutdown().await.expect("shutdown flood session");
+    client.disconnect().await.expect("disconnect flood client");
+    server.shutdown().await.expect("shutdown flood server");
+}
