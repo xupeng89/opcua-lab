@@ -399,3 +399,194 @@ async fn managed_connection_recovers_after_network_cut() {
     proxy.stop();
     server.shutdown().await.expect("shutdown server");
 }
+
+/// 长网络分区 + 连续短断链：分区 6s 超过会话恢复窗口，随后再做 2 轮 500ms 断链抖动，
+/// 验证 ManagedConnection 持续重连并恢复订阅推送。
+#[tokio::test]
+async fn managed_connection_survives_long_partition_and_reconnect_churn() {
+    let (server_port, proxy_port) = free_rewritable_ports();
+    let server_config = config(server_port);
+    let points = points();
+    let store = PointStore::new(64);
+    sync_points_to_store(&store, &points).unwrap();
+    let cancel = CancellationToken::new();
+    let server =
+        start_server_instance(&server_config, &points, store.clone(), cancel.child_token())
+            .await
+            .expect("start server");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let proxy = FaultyProxy::start(proxy_port, server_port).await;
+    let client_config = config(proxy_port);
+    let security = SecuritySettings::from_config(&client_config).unwrap();
+    let reliability = ReliabilitySettings {
+        connect_timeout: Duration::from_secs(1),
+        probe_timeout: Duration::from_millis(300),
+        heartbeat_interval: Duration::from_millis(200),
+        heartbeat_timeout: Duration::from_millis(300),
+        max_heartbeat_failures: 2,
+        stale_after: Default::default(),
+        session_recovery: Duration::from_secs(2),
+    };
+    let connection = ManagedConnection {
+        id: "long-partition".to_owned(),
+        endpoint: client_config.endpoint.clone(),
+        namespace_uris: client_config.namespace_uris.clone(),
+        namespace_aliases: HashMap::new(),
+        subscription: Default::default(),
+        reliability,
+        security,
+        discovery: None,
+    };
+    let (tx, mut rx) = mpsc::channel(1024);
+    let task = tokio::spawn(run_managed_connection(connection, tx));
+
+    let mut connected = 0u32;
+    let mut saw_loss = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while connected == 0 {
+        let event = tokio::time::timeout_at(deadline, rx.recv())
+            .await
+            .expect("等待首次 Connected 超时")
+            .expect("事件通道关闭");
+        if matches!(event, ConnectionEvent::Connected { .. }) {
+            connected += 1;
+        }
+    }
+    let _ = store.update_with_quality_at(
+        "temp",
+        PointValue::Double(22.5),
+        PointQuality::Good,
+        Some(std::time::SystemTime::now()),
+    );
+    wait_for_update(
+        &mut rx,
+        "22.5",
+        tokio::time::Instant::now() + Duration::from_secs(3),
+    )
+    .await;
+
+    // 阶段一：6s 网络分区（超过 session_recovery=2s），恢复后等待重新 Connected。
+    proxy.pause_and_cut();
+    tokio::time::sleep(Duration::from_millis(6000)).await;
+    proxy.resume();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while connected < 2 {
+        let event = tokio::time::timeout_at(deadline, rx.recv())
+            .await
+            .expect("等待长分区恢复后的 Connected 超时")
+            .expect("事件通道关闭");
+        match event {
+            ConnectionEvent::Connected { .. } => connected += 1,
+            ConnectionEvent::Disconnected { .. } | ConnectionEvent::Recovering { .. } => {
+                saw_loss = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_loss, "长分区应观察到 Disconnected/Recovering");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let update_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut recovered_push = false;
+    for attempt in 0..15u32 {
+        let value = 70.5 + f64::from(attempt) * 0.1;
+        let _ = store.update_with_quality_at(
+            "temp",
+            PointValue::Double(value),
+            PointQuality::Good,
+            Some(std::time::SystemTime::now()),
+        );
+        let step = (tokio::time::Instant::now() + Duration::from_millis(350)).min(update_deadline);
+        while tokio::time::Instant::now() < step {
+            match tokio::time::timeout_at(step, rx.recv()).await {
+                Ok(Some(ConnectionEvent::PointUpdate { update, .. }))
+                    if update.quality == PointQuality::Good
+                        && update
+                            .value
+                            .as_deref()
+                            .and_then(|raw| raw.parse::<f64>().ok())
+                            .is_some_and(|got| got >= 70.5) =>
+                {
+                    recovered_push = true;
+                    break;
+                }
+                Ok(Some(_)) => continue,
+                Ok(None) => panic!("事件通道关闭"),
+                Err(_) => break,
+            }
+        }
+        if recovered_push {
+            break;
+        }
+    }
+    assert!(recovered_push, "长分区恢复后等待订阅推送超时");
+
+    // 阶段二：连续短断链抖动（模拟高丢包/频繁链路重置），每轮恢复后订阅仍可推送。
+    for cycle in 0..2u32 {
+        let before = connected;
+        proxy.pause_and_cut();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        proxy.resume();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while connected <= before {
+            let event = tokio::time::timeout_at(deadline, rx.recv())
+                .await
+                .expect("等待断链抖动后的 Connected 超时")
+                .expect("事件通道关闭");
+            match event {
+                ConnectionEvent::Connected { .. } => connected += 1,
+                ConnectionEvent::Disconnected { .. } | ConnectionEvent::Recovering { .. } => {
+                    saw_loss = true;
+                }
+                _ => {}
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let expected = 91.5 + f64::from(cycle) * 10.0;
+        let cycle_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut cycle_push = false;
+        for attempt in 0..20u32 {
+            let value = expected + f64::from(attempt) * 0.1;
+            let _ = store.update_with_quality_at(
+                "temp",
+                PointValue::Double(value),
+                PointQuality::Good,
+                Some(std::time::SystemTime::now()),
+            );
+            let step =
+                (tokio::time::Instant::now() + Duration::from_millis(350)).min(cycle_deadline);
+            while tokio::time::Instant::now() < step {
+                match tokio::time::timeout_at(step, rx.recv()).await {
+                    Ok(Some(ConnectionEvent::PointUpdate { update, .. }))
+                        if update.quality == PointQuality::Good
+                            && update
+                                .value
+                                .as_deref()
+                                .and_then(|raw| raw.parse::<f64>().ok())
+                                .is_some_and(|got| got >= expected) =>
+                    {
+                        cycle_push = true;
+                        break;
+                    }
+                    Ok(Some(_)) => continue,
+                    Ok(None) => panic!("事件通道关闭"),
+                    Err(_) => break,
+                }
+            }
+            if cycle_push {
+                break;
+            }
+        }
+        assert!(cycle_push, "第 {cycle} 轮断链恢复后等待订阅推送超时");
+    }
+    assert!(saw_loss, "断链抖动应观察到 Disconnected/Recovering");
+    assert!(
+        connected >= 4,
+        "首次连接 + 长分区恢复 + 2 轮抖动应至少产生 4 次 Connected，实际 {connected}"
+    );
+
+    task.abort();
+    let _ = task.await;
+    proxy.stop();
+    server.shutdown().await.expect("shutdown server");
+}

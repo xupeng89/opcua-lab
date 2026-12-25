@@ -2,7 +2,7 @@
 
 > 状态（2026-12-25）：本文件保留作为 P0–P4 历史补全计划与设计记录；**当前真实能力与剩余任务以 `TODO.md` 顶部“当前剩余任务清单”与 `docs/成熟度与演进路线.md` 为准**。文中迁移前 open62541 实现细节、`apps/opcua-server/tests/*` 路径与“全部落地”表述已不代表当前代码。
 >
-> 当前协议栈：`async-opcua = "=0.20.1"` + Tokio；最新本地基线 **690 passed / 0 failed / 4 ignored**（2026-12-25，T17 本地性能基线后待提交），`cargo fmt`/`clippy -D warnings` 通过。
+> 当前协议栈：`async-opcua = "=0.20.1"` + Tokio；最新本地基线 **693 passed / 0 failed / 4 ignored**（2026-12-25，T17 本地故障/事件突发后待提交），`cargo fmt`/`clippy -D warnings` 通过。
 >
 > 当前已落地主线：P0–P3 基础能力在 async-opcua 上重建；自定义 View、多 Server Workspace、Server TUI F1/F2/F3、订阅死区（含百分比）、`modify_intervals`、`modify_deadband`/`modify_item_deadband`（运行期动态改过滤器与失败回滚）、结构类型（嵌套结构、结构数组、可选字段、整值与字段读写、结构历史/SQLite）、37 个标准聚合、事件历史、独立标准 LDS 进程、mDNS、局域网扫描均已有代码与测试。
 >
