@@ -33,7 +33,7 @@
 - 外部 CA 侧的 CSR 审批自动化：本地 CA 的审批/签发/回填已由目录式审批队列（`--approve-csrs`）自动完成；外部 CA 的真实审批/签发仍由外部系统完成（未对接 EST/ACME/CMP）；
 - UaExpert 手工验收：服务端证书、客户端证书、证书组切换、信任链与轮换后的重连（自动化联调已覆盖：`--init-ca → --csr → --approve-csrs → 启动 Server → 安全客户端读写` 见 `apps/opcua-server/tests/csr_approval.rs`）。
 
-> 说明：`--init-security` 优先使用现有 `pki/ca` 签发服务端叶子证书，无 CA 时回退自签名；`--init-ca` 才显式创建根 CA。`trust_list` 为空时服务端仍不能启动，需要放入客户端 CA 或临时 `accept_all`。完整开发 PKI 仍可用 `scripts/gen-dev-certs.sh`。
+> 说明：`--init-security` 优先使用现有 `pki/ca` 签发服务端叶子证书，无 CA 时回退自签名；`--init-ca` 才显式创建根 CA。`trust_list` 为空时服务端仍不能启动，需要放入客户端叶子证书（可同时放 CA）或临时 `accept_all`。完整开发 PKI 仍可用 `scripts/gen-dev-certs.sh`。
 
 ## 1. 结论与范围
 
@@ -80,7 +80,7 @@
 | 客户端证书加载 | `connection.rs` 建连时读取证书/私钥 | 同上 |
 | 开发证书 | `scripts/gen-dev-certs.sh` 用 OpenSSL 生成 CA、Server/Client 证书 | 依赖 bash/openssl，不是应用能力 |
 | 服务端信任 | `trust_list` + `rejected_dir`，`GetRejectedList` 不读取 rejected 目录 | 无 UI/命令查看和提升信任 |
-| 服务端轮换 | `scripts/rotate-server-cert.sh`，`reload.rs` 监听证书/信任目录并重建 UA_Server | 无应用内入口，生成与校验仍靠脚本 |
+| 服务端轮换 | `scripts/rotate-server-cert.sh` 与 Server TUI 安全页 `R` 写盘并备份；**需重启 Server 生效**（async-opcua 0.20.1 无运行时热轮换接口） | 无受控自动重启流程，重启期间会话/订阅中断后由客户端重连 |
 | 客户端文件监听 | `SecurityFileWatcher` 检测证书/私钥/信任目录变化并重连 | 只监听，不管理 |
 | 证书解析 | `open62541` 可选 `x509` feature 可把证书转 `X509Certificate` | 未启用，也没有统一信息模型 |
 
@@ -158,7 +158,7 @@ pub fn validate_endpoint_host(info: &CertificateInfo, endpoint: &str) -> Result<
 4. 写入 `config/pki/server.der`、`config/pki/server.key`；
 5. 创建 `config/pki/trust-server`；可选把生成时的根 CA 放入；
 6. 用 `toml_edit` 更新 `server.toml` 的 `[connections.opcua.security]` 路径，保留注释和其余配置；
-7. 不自动重启；提示用户重新启动或等待现有文件监听重载。
+7. 不自动重启；提示用户重新启动 Server 生效（无运行期文件监听重载）。
 
 #### 运行时安全页
 
@@ -173,8 +173,8 @@ pub fn validate_endpoint_host(info: &CertificateInfo, endpoint: &str) -> Result<
 #### 被拒证书
 
 - 读取 `rejected_dir` 的 DER 文件，展示 CN、指纹、签发者、有效期；
-- 允许把签发 CA 复制到 `trust_list`，或临时信任单张叶子证书；
-- 操作后复用 `reload.rs` 的文件监听，约 1 秒重建 UA_Server；
+- 服务端始终把叶子证书写入 `trust_list`；找到签发 CA 时同时复制 CA（async-opcua 服务端仅按叶子指纹匹配，仅放 CA 不放行）；
+- 写盘后提示需重启 Server 生效，无运行时热重载；重启后已信任项不再被 rejected 目录优先拒绝；
 - 不自动信任、不删除原文件，保留审计线索。
 
 ### 3.3 客户端流程
@@ -267,7 +267,7 @@ pub fn set_security_paths(
 
 - 读取 `rejected_dir`，展示 CN/指纹/签发者/有效期（TUI 安全页 `S`）；
 - 安全页按 `a` 用本地 CA 代签 CSR（输出 `<csr>.der`，请求方保留私钥），按 `i` 回填外部 CA 已签发的证书/私钥：校验有效期、Application URI、endpoint SAN、`CA:FALSE` 与密钥匹配，备份旧文件并写回 `certificate` / `private_key`；
-- 提升签发 CA 到 `trust_list`（找不到 CA 时只能信任叶子），复用约 1 秒的配置热重载；
+- 提升信任时写入叶子证书并附带签发 CA（找不到 CA 时只写叶子），写盘后按“需重启 Server 生效”处理（无配置热重载）；
 - 配置写回：CLI 初始化与 TUI 初始化/安全页 `c` 都通过 `toml_edit` 更新路径并留 `.bak`；
 - 叶子证书轮换 UI：安全页按 `R`，二次确认后调用 `rotation::rotate_server_leaf`；有 `pki/ca/ca.der` + `ca.key` 时用现有 CA 签发（客户端信任链不变），否则自签名并提示需重新信任；旧证书/私钥备份，写盘失败自动恢复；
 - 测试：配置写回保留注释/备份、rejected 列表与提升、预检通过/失败、自签名与 CA 签发轮换；C7 的 CA 轮换重连已由 `ca_signed_leaf_rotation_keeps_client_trust` 集成测试覆盖，真实 UaExpert 拒绝→信任→重连仍待手工验收。

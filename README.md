@@ -61,7 +61,7 @@ ppt-work/       演示说明的ppt
 - 8840 实例用 `server.der` / `server.key`，SAN = `IP:172.17.2.162` + `URI:urn:dtsp:opcua:server:main`（证书名 `server` 固定在 Rust 的 `security/{initialize,import,rotate,precheck}.rs` 里，不要改）；
 - 8841 实例用 `server_secondary.der` / `server_secondary.key`，SAN = `IP:172.17.2.162` + `URI:urn:dtsp:opcua:server:secondary`；
 - 服务端证书**不能带 `localhost` / `127.0.0.1`**（CTT 会判 `Using a localhost as Hostname ... is not allowed`）；endpoint 换 IP 时把新 IP 加进脚本 `default_servers` 的 SAN 重签；
-- 不带 `--keep-ca` 会重建 CA 并清空 `trust-client/`、`trust-server/`，已建立信任的客户端（CTT/UaExpert）要重新信任。
+- 不带 `--keep-ca` 会重建 CA 并清空 `trust-client/`、`trust-server/`，已建立信任的客户端（CTT/UaExpert）要重新信任；随后脚本把根 CA 放入 `trust-client/`，把根 CA + 客户端叶子证书放入 `trust-server/`（async-opcua 服务端按客户端叶子指纹匹配，仅放 CA 不放行）。
 
 也可以用应用内命令完成最小 PKI：先建本地根 CA，再由它签发服务端叶子（应用内命令一次只处理 profile 指向的那份实例配置：`secure_8840` 写回 `server_8840.toml`，`secure_8841` 写回 `server_8841.toml`；首次初始化建议直接用上面的脚本一次签两张）：
 
@@ -85,7 +85,7 @@ cargo run -p opcua-server -- --profile secure_8840 --trust config/pki/rejected/<
 ```
 
 `--approve-csrs` 只接受能匹配到配置（`server_8840.toml` / `server_8841.toml`，用 `--profile` 或 `--config` 指定）已登记安全连接（stem 等于连接 id 或 ApplicationURI 唯一匹配）的 CSR：校验自签、SAN/URI/endpoint 主机、禁止 `CA:TRUE` 请求、RSA ≥ 2048 / EC ≥ P-256、目标证书未过期（`--force` 可覆盖），通过即用本地 CA 签发到 `config/pki/csr-issued/<stem>.der`，原件归档到 `csr-processed/`，被拒的移到 `csr-rejected/` 并写 `.reason`；每次动作追加 `csr-audit.log`。签发结果若对应本机 `pki/<stem>.key`，会自动回填该连接的证书路径并写回配置（含备份）。
-初始化成功后会把证书/私钥/信任目录/`rejected_dir` 路径写回对应实例配置 `server_8840.toml` / `server_8841.toml`（只改目标连接的 security 段，原文件留 `.bak`）。外部 CA 签发后的 `--import-cert` 会校验 Application URI、endpoint SAN、有效期、证书/私钥匹配和 CA 标记，写入前备份旧证书/私钥，失败自动恢复。Server TUI 启动时也会做安全预检：证书缺失时停在预检页，按 `i` 调用同一初始化服务；运行中按 `S` 打开安全页，查看证书信息与信任证书到期摘要、按 `a` 用本地 CA 代签 CSR、按 `i` 回填外部 CA 已签发的证书/私钥（校验 URI/SAN/密钥匹配并备份旧文件）、把 rejected 目录里的被拒证书提升为信任 CA/叶子证书（两步确认，不删原文件），或按 `R` 轮换叶子证书（有根 CA 时信任链不变，旧证书/私钥自动备份）。
+初始化成功后会把证书/私钥/信任目录/`rejected_dir` 路径写回对应实例配置 `server_8840.toml` / `server_8841.toml`（只改目标连接的 security 段，原文件留 `.bak`）。外部 CA 签发后的 `--import-cert` 会校验 Application URI、endpoint SAN、有效期、证书/私钥匹配和 CA 标记，写入前备份旧证书/私钥，失败自动恢复。Server TUI 启动时也会做安全预检：证书缺失时停在预检页，按 `i` 调用同一初始化服务；运行中按 `S` 打开安全页，查看证书信息与信任证书到期摘要、按 `a` 用本地 CA 代签 CSR、按 `i` 回填外部 CA 已签发的证书/私钥（校验 URI/SAN/密钥匹配并备份旧文件）、把 rejected 目录里的被拒证书提升为服务端信任项（两步确认：始终写客户端叶子证书，找到签发 CA 时同时写 CA，不删原文件；重启 Server 后生效），或按 `R` 轮换叶子证书（有根 CA 时信任链不变，旧证书/私钥自动备份）。
 
 输出到 `config/pki/`（已被 `.gitignore` 忽略，不要入库）：
 
@@ -179,7 +179,7 @@ config/server-no-security.toml  8850 无安全档（独立完整配置，不继�
 config/lds.toml                 独立 LDS（opcua-lds）专用配置：应用标识、监听 0.0.0.0:4840、注册表 TTL/容量
 ```
 
-继承规则：子文件同名字段覆盖公共默认值；表逐层合并，数组（`users`）整体替换；只支持一层继承，公共配置里不能写 `[[connections]]`。当前 async-opcua 迁移版**仅自动热更新 `points.toml` 的 `[history]` 与点位历史开关**（每秒轮询，日志前缀 `[History]`）；修改 server 配置（包括 `server_common.toml`）、`points.toml` 的非历史内容或证书后都需要重启 Server 生效。
+继承规则：子文件同名字段覆盖公共默认值；表逐层合并，数组（`users`）整体替换；只支持一层继承，公共配置里不能写 `[[connections]]`。当前 async-opcua 迁移版**仅自动热更新 `points.toml` 的 `[history]` 段、点位历史字段（`history`/`sample_interval_ms`/`deadband`）与纯 DTSP 映射变更**（每秒轮询，日志前缀 `[History]`/`[DTSP]`）；修改 server 配置（包括 `server_common.toml`）、`points.toml` 的非历史内容或证书后都需要重启 Server 生效。
 
 `no_security` 的业务端点使用 `8850`，与安全档的 `8840/8841` 错开。`lds_server.enabled` 必须保持 `false`，标准发现统一使用独立进程 `opcua-lds`（启动命令与行为见第 4 步）。
 
@@ -393,7 +393,7 @@ cargo run -p comm-opcua --example perf_smoke
 
 - **启动报端口被占 / Server TUI 子进程退出**：TUI 启动前已做端口预检，会直接告诉你「哪个端口、被哪个 PID 占着、用什么命令清掉」，按提示 `kill <PID>`（无效再 `kill -9`）或 `pkill -f target/debug/opcua-server` 即可。手动排查用 `lsof -nP -iTCP:8840 -sTCP:LISTEN`（8841 同理）。端口被占时后启动的实例会直接失败，必须清掉旧进程。子进程提前退出时 TUI 会附带最近 8 行服务端日志；若仍看不出原因，按提示直接运行 `cargo run -p opcua-server -- --config <server.toml> --points <points.toml>` 查看完整报错。
 - **LDS 起不来或发现不到 Server**：先确认 `config/lds.toml` 存在，再查 4840 是否被占（`lsof -nP -iTCP:4840 -sTCP:LISTEN`）；`cargo run -p opcua-lds -- --help` 可看用法。Server TUI 启动前报“配置启用了内置 LDS……但 async-opcua 0.20.1 服务端不提供内嵌 LDS Server”时，把对应配置的 `lds_server.enabled` 改为 `false`，再按第 4 步另起 `opcua-lds`；Server 与 Client 的 `discovery.lds.enabled` 保持 `true`、`url = "opc.tcp://127.0.0.1:4840"`。LDS 没启动时 Server 不会崩，只是注册失败日志；Client TUI 按 `l` 也会失败，可先用 `m`/`d`/`a`。
-- **改了 `points.toml`、`server_*.toml` 或证书不生效**：当前迁移版仅 `points.toml` 的 `[history]` 与点位历史开关自动热更新；其它点位/对象/类型/View 改动、入口配置和证书/安全材料变更都需重启 Server（Server TUI 退出重开，或单独重启 `opcua-server`）。界面里“约 1 秒后热重载”的旧提示以本条为准；完整恢复见 `TODO.md` T12/T13。
+- **改了 `points.toml`、`server_*.toml` 或证书不生效**：当前迁移版仅 `points.toml` 的 `[history]` 段、点位历史字段与纯 DTSP 映射自动热更新；其它点位/对象/类型/View 改动、入口配置和证书/安全材料变更都需重启 Server（Server TUI 退出重开，或单独重启 `opcua-server`）。T12 已统一 TUI 提示（历史字段提示约 1 秒自动热更新，其它字段/View/安全页提示需重启），T13 已统一证书轮换脚本与 `--trust` 行为；完整增量热更新与服务端证书运行时热轮换仍未实现。
 - **终端直接关掉后仍占端口**：已做三层防护，正常情况下不会留下孤儿——
     1. TUI 退出时先发 `SIGTERM`，2 秒内不退才 `SIGKILL`（`request_graceful_shutdown`）；
     2. Server 侧监听 `SIGINT` / `SIGTERM` / `SIGHUP`（Ctrl-C、`kill`、终端关闭都能触发），置取消标志后关监听、注销 mDNS/LDS 注册；
@@ -411,8 +411,8 @@ cargo run -p comm-opcua --example perf_smoke
 - **Server**：同一配置内多实例共享 `PointStore`（拆成 `server_8840.toml` / `server_8841.toml` 后是两个进程、各自一份点位存储）、单端点多 Namespace（对象/点位/View 按 URI 归属，方法随父对象，诊断固定主 ns）、安全通道与角色授权、诊断节点、写入/会话审计；
 - **Events**：`points.toml` 的 `[[events]]` 阈值上升沿规则（`above` / `below`、持续越限不重复、回落复位），可选 `[[event_types]]` 自定义事件类型与字段模板；服务端只对被规则引用的对象打开 `EventNotifier`，客户端 `EventSession`（`min_severity` 服务端 WhereClause + 客户端过滤兜底、`extra_fields`）与 Client TUI `e` 事件面板。仅启动时加载，修改需重启；无死区/延时/事件历史；
 - **Methods**：`points.toml` 的 `[[methods]]` 在父对象下注册 Method 节点与 `InputArguments` / `OutputArguments`；支持固定值或单输入参数写目标点位（复用 `write_external` 的只读/类型/`write_limits` 校验并通知订阅），角色授权（`admin` 始终可调，其余匹配 `role`），Client TUI 选中 Method 节点按 `c` 调用并二次确认。仅启动时加载，不接 `WriteBackQueue`，不支持结构体/多维数组；
-- **History（内存）**：`[history]` 与点位 `history` / `sample_interval_ms` / `deadband` 控制进程内环形缓冲；支持 `HistoryRead` raw（时间范围、`returnBounds`、分页/continuation point、`TimestampsToReturn`）、`readAtTime`（保持值/线性插值）、`readModified`（INSERT/REPLACE/UPDATE 元信息）、`HistoryUpdate` 的 `updateData`（Insert/Replace/Update/Remove）与 `deleteRawModified`；`Historizing` 与 `AccessLevel`/`UserAccessLevel` 的 HistoryRead/HistoryWrite 位联动角色权限。不支持 `sqlite_path`（配置即报错）、`readProcessed` 聚合与事件历史；
-- **当前迁移版的已知收缩**：完整点位/配置热重载与 NodeManagement 热更新、服务端证书运行时热轮换、Browse/BrowseNext ACL 节点隐藏（无权节点 Browse 仍可能可见，仅 Read/Write/订阅数据被拒）、写入队列 JSON 持久化、CRL/OCSP 与部分上游安全校验受限；结构体嵌套/数组/可选字段与字段级写入已在后续提交补齐（仍缺 `Union`）。详见 [docs/成熟度与演进路线.md](docs/成熟度与演进路线.md)、[docs/migration/08-final-migration-report.md](docs/migration/08-final-migration-report.md) 与 [TODO.md](TODO.md)；
+- **History**：`[history]` 与点位 `history` / `sample_interval_ms` / `deadband` 控制历史记录；默认进程内内存窗口，配置 `sqlite_path` 后启用 SQLite 持久化（WAL + 有界队列后台批量落盘，启动按容量与保留期恢复；在线读取仍走内存窗口）；`retention_secs` 按服务端接收时间淘汰（实时采集的源时间戳超前接收时间超过 5 分钟容差时钳制为接收时间，`HistoryUpdate` 写超前源时间戳返回 `BadInvalidArgument`），每 60 秒后台清扫过期内存样本与 SQLite 行；支持 `HistoryRead` raw / `readAtTime` / `readModified` / `readProcessed`（37 个标准聚合）、事件历史，以及 `HistoryUpdate` 的 `updateData`（Insert/Replace/Update/Remove）与 `deleteRawModified`；`Historizing` 与 `AccessLevel`/`UserAccessLevel` 的 HistoryRead/HistoryWrite 位联动角色权限。详见 [docs/history_趋势.md](docs/history_趋势.md)；
+- **当前迁移版的已知收缩**：完整点位/配置热重载与 NodeManagement 热更新、服务端证书运行时热轮换（需重启 Server）、写入队列 JSON 持久化、CRL/OCSP 不生效、服务端 CA 链校验仅按叶子指纹匹配（运营工具已同时写入叶子与 CA，见 T13）；服务端 Browse/BrowseNext/TranslateBrowsePaths 已在 T11 恢复角色裁剪；结构体嵌套/数组/可选字段与字段级写入已补齐（仍缺 `Union`）。详见 [docs/成熟度与演进路线.md](docs/成熟度与演进路线.md)、[docs/migration/08-final-migration-report.md](docs/migration/08-final-migration-report.md) 与 [TODO.md](TODO.md)；
 - **可替换点位数据源**：`comm-core::source` 定义推送式 `PointValueSource`，数据源自己控制节奏，通过 `PointUpdateSink::send` 交给生命周期写入 `PointStore`；`comm-simulation` 提供默认 `SimulationSource`（内部按 20ms tick 检查、按点位 `interval_ms` 推送，默认 1s，可配 20ms）与不产数的 `StaticSource`，由 `apps/opcua-server` 启动时注入，入口已打通：`opcua-server --source simulation|static`（Server TUI 同名参数透传）；正式采集用 `CollectorSource` 适配器骨架（采集线程 `handle.publish`，按点位合并最新值后转发）或自实现 trait，经 `run_server_with_source` 注入，地址空间、订阅与诊断复用；
 - **Client**：连接状态机 + 心跳判活 + 指数退避、递归 Browse（多 Namespace 发现与别名前缀）、类型化读写、批处理、订阅重建；
 - **数据质量**：TUI 按 `reliability.stale_after_ms` 把陈旧值展示为 `Uncertain`，断线置 `Bad` 并清空值；当前迁移版服务端 Read/Subscription 尚未接入逐点/数据源陈旧降级；

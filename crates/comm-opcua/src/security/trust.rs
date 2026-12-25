@@ -244,6 +244,13 @@ pub struct TrustPromotion {
     pub already_trusted: bool,
 }
 
+/// 服务端信任提升结果：始终包含叶子证书，找到签发 CA 时额外包含 CA。
+#[derive(Clone, Debug)]
+pub struct ServerTrustPromotion {
+    pub leaf: TrustPromotion,
+    pub issuer: Option<TrustPromotion>,
+}
+
 /// 把 `source` 复制到 `trust_dir`，返回写入路径。
 ///
 /// `mode` 只影响文件名前缀和提示文案，不改变证书内容；调用方应在 `Issuer` 模式下
@@ -307,6 +314,25 @@ pub fn trust_certificate(
         info,
         mode,
         already_trusted: false,
+    })
+}
+
+/// 服务端信任提升：async-opcua 0.20.1 服务端只按叶子证书规范指纹文件匹配，
+/// 仅放签发 CA 不能放行客户端，因此必须把叶子证书写入 `trust_dir`；`issuer`
+/// 存在时同时写入 CA，便于审计与后续客户端链校验，但不能替代叶子证书。
+pub fn trust_server_certificate(
+    leaf: &Path,
+    trust_dir: &Path,
+    issuer: Option<&Path>,
+) -> Result<ServerTrustPromotion> {
+    let leaf_promotion = trust_certificate(leaf, trust_dir, TrustMode::Leaf)?;
+    let issuer_promotion = match issuer {
+        Some(issuer) => Some(trust_certificate(issuer, trust_dir, TrustMode::Issuer)?),
+        None => None,
+    };
+    Ok(ServerTrustPromotion {
+        leaf: leaf_promotion,
+        issuer: issuer_promotion,
     })
 }
 
@@ -511,6 +537,47 @@ mod tests {
         let again = trust_certificate(&rejected, &trust, TrustMode::Leaf).unwrap();
         assert!(again.already_trusted);
         assert_eq!(again.destination, promotion.destination);
+
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn server_trust_writes_leaf_and_optional_issuer() {
+        if std::process::Command::new("openssl")
+            .arg("version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let directory = temp_dir("server-promotion");
+        let pki = directory.join("pki");
+        let trust = directory.join("trust");
+        let ca = create_local_ca(&pki, "Server Trust CA", "DTSP", "CN", 365).unwrap();
+        let leaf = issue_leaf(&ca, &CertificateSpec::for_client("urn:test:server-client")).unwrap();
+        let leaf_path = directory.join("client.der");
+        fs::write(&leaf_path, &leaf.certificate_der).unwrap();
+
+        let promotion =
+            trust_server_certificate(&leaf_path, &trust, Some(&ca.certificate_path)).unwrap();
+        assert!(promotion.leaf.destination.is_file());
+        let issuer = promotion.issuer.as_ref().expect("应同时写入签发 CA");
+        assert!(issuer.destination.is_file());
+        assert_ne!(promotion.leaf.destination, issuer.destination);
+        assert!(
+            trust_certificate(&leaf_path, &trust, TrustMode::Leaf)
+                .unwrap()
+                .already_trusted
+        );
+        assert!(
+            trust_certificate(&ca.certificate_path, &trust, TrustMode::Issuer)
+                .unwrap()
+                .already_trusted
+        );
+
+        let leaf_only = trust_server_certificate(&leaf_path, &trust, None).unwrap();
+        assert!(leaf_only.leaf.already_trusted);
+        assert!(leaf_only.issuer.is_none());
 
         let _ = fs::remove_dir_all(directory);
     }

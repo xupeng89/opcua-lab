@@ -7,14 +7,14 @@
 > 状态标记：`[ ]` 未开始 · `[x]` 已完成 · `[~]` 进行中 · `[?]` 需要业务/外部环境确认  
 > 优先级：`P0` 正确性/安全边界 · `P1` 业务集成 · `P2` 稳定性/性能 · `P3` 交付运维
 
-## 当前基线（2026-12-25，T12 后）
+## 当前基线（2026-12-25，T13 后）
 
-- 分支：`feat/reliability-hardening`；最新提交基线 HEAD `3f16b92 feat: restore role-filtered browse ACL on async-opcua server`；工作区包含 T12 未提交改动（TUI/文档热更新承诺修正与 points.toml 监听状态机测试）。
+- 分支：`feat/reliability-hardening`；最新提交基线 HEAD `fix: align hot-reload prompts with server behavior`（T12 提交）；工作区包含 T13 未提交改动（服务端信任提升、安全材料轮换/恢复验收测试与文档边界对齐）。
 - 协议栈：`async-opcua = { version = "=0.20.1", features = ["all"] }`（lib 名 `opcua`）+ Tokio；`open62541`/`open62541-sys`/`crates/open62541` 已移除，无 vendored fork。
 - Workspace 成员：`crates/{comm-config,comm-points,comm-core,comm-simulation,comm-opcua,comm-mqtt,comm-modbus,comm-tui}`、`apps/{opcua-server,opcua-client,opcua-client-tui,opcua-server-tui,opcua-lds}`；`crates/comm-dtsp-source` 已删除。
-- 验证（含 T12 工作区改动）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --offline -- -D warnings` 通过；`PATH=/opt/homebrew/bin:$PATH cargo test --workspace --offline` 为 **665 passed / 0 failed / 3 ignored**（macOS 本机 debug 构建）。集成测试集中在 `crates/comm-opcua/tests/`、`crates/comm-points/tests/dtsp_mapping.rs`、`crates/comm-simulation/tests/dtsp.rs` 与恢复的 `apps/opcua-server/tests/dtsp.rs`（4 个端到端测试通过 + 1 个子进程 helper ignored）；T11 新增 2 个 `comm-opcua` 服务端 Browse ACL 安全端点单元测试，T12 新增 2 个 `points.toml` 监听状态机测试。
+- 验证（含 T13 工作区改动）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --offline -- -D warnings` 通过；`PATH=/opt/homebrew/bin:$PATH cargo test --workspace --offline` 为 **669 passed / 0 failed / 3 ignored**（macOS 本机 debug 构建）。集成测试集中在 `crates/comm-opcua/tests/`、`crates/comm-points/tests/dtsp_mapping.rs`、`crates/comm-simulation/tests/dtsp.rs`、`apps/opcua-server/tests/{dtsp,security_rotation}.rs`（`dtsp.rs` 4 个端到端测试通过 + 1 个子进程 helper ignored；`security_rotation.rs` 1 个通过）；T11 新增 2 个服务端 Browse ACL 单元测试，T12 新增 2 个 `points.toml` 监听状态机测试，T13 新增 2 个信任/PKI 单元测试、1 个 Server TUI 安全页单元测试与 1 个安全轮换/恢复端到端验收测试。
 - 已落地能力：async-opcua Client/Server、多实例共享 `PointStore`、用户名认证/角色授权、绝对与百分比订阅死区、`modify_intervals`、重连恢复（managed 重建连接/订阅）、写入队列、独立标准 LDS `opcua-lds` + mDNS + 局域网扫描、Methods、Events、History（Raw/Modified/AtTime/processed 37 聚合/事件历史/SQLite）、LDS 查询与注册、Server/Client TUI（含 F1/F2/F3 与订阅管理）；类型体系已支持标量/数组/枚举/ObjectType/VariableType/结构（嵌套结构、结构数组、可选字段、整值与字段读写、结构历史）；`[history]` 段、点位历史字段与纯 DTSP 映射可自动热更新。
-- 当前真实缺口：DTSP 收敛仅剩 T10.4 真实 DTSP SDK/环境手工验收（`--source dtsp` 已接线，当前外部边界使用拒绝写入的占位写回调；fake 端到端测试已恢复）；**服务端 Read/Subscription 逐点/数据源陈旧降级未随 async-opcua 迁移恢复**（`comm-core` 新鲜度模型保留，2 个历史时间边界端到端用例待恢复）；`points.toml` 非历史配置、入口配置与证书/安全材料的运行期自动重载未迁回（T12 已按选项②先修正 TUI/文档承诺，完整增量热更新仍属缺口）；服务端证书热轮换/CRL/OCSP/服务端 CA 链完整校验受 async-opcua 0.20.1 限制；类型 Union、类型成员嵌套/可选成员、事件历史 InView/RelatedTo、Methods 结构体/多维数组/长任务、订阅动态改 deadband/filter、TransferSubscriptions 项目级入口仍缺；迁移后的性能/Soak/故障/Windows 24h/CTT 未验证。
+- 当前真实缺口：DTSP 收敛仅剩 T10.4 真实 DTSP SDK/环境手工验收（`--source dtsp` 已接线，当前外部边界使用拒绝写入的占位写回调；fake 端到端测试已恢复）；**服务端 Read/Subscription 逐点/数据源陈旧降级未随 async-opcua 迁移恢复**（`comm-core` 新鲜度模型保留，2 个历史时间边界端到端用例待恢复）；`points.toml` 非历史配置、入口配置与证书/安全材料的运行期自动重载未迁回（T12 已按选项②先修正 TUI/文档承诺，完整增量热更新仍属缺口）；服务端证书热轮换/CRL/OCSP/服务端 CA 链完整校验受 async-opcua 0.20.1 限制（T13 已对齐重启边界、信任提升写入叶子+CA 与验收矩阵）；类型 Union、类型成员嵌套/可选成员、事件历史 InView/RelatedTo、Methods 结构体/多维数组/长任务、订阅动态改 deadband/filter、TransferSubscriptions 项目级入口仍缺；迁移后的性能/Soak/故障/Windows 24h/CTT 未验证。
 - 迁移前 852/501 等基线、旧 1k/10k 性能与 Soak/多客户端证据属于 open62541 时代，仅作历史参考，不能替代 async-opcua 正式验证。
 
 ## 当前剩余任务清单（2026-12-24 重排）
@@ -41,10 +41,14 @@
     - UI/文档修正：Server TUI F2 View 写回提示“请重启服务端使 View 生效”；Point page 历史字段提示“历史配置约 1 秒内自动热更新”，其它字段提示“请重启服务端使该变更生效”；安全页写盘提示改为“需重启 Server 后生效”；CLI `--trust` 日志同步改为需重启提示；同步 `docs/服务端操作说明.md`、`docs/T8.2-升级与回滚指引.md`、`docs/TUI-使用与测试.md`、`docs/点位配置说明.md`、`docs/安全配置与多实例.md`、`docs/成熟度与演进路线.md` 与 `docs/opcua_能力补全计划.md`。
     - 测试：将 `run_server_with_source` 的轮询判定收敛为 `PointsFileWatcher`/`PointsWatchOutcome`，新增 `server::lifecycle::history_reload_watch_tests::{points_watcher_retains_applied_config_on_parse_failure_and_recovers, points_watcher_routes_dtsp_mapping_and_restart_changes}` 覆盖解析失败保留旧配置、重复错误去重、恢复后历史变更识别、纯 DTSP 映射与需重启变更分类；现有 `crates/comm-opcua/tests/history.rs` 与 `events.rs` 的 `reload_history` 测试继续覆盖实际历史窗口替换/合并与事件历史；`comm-tui` 测试断言 View 与点位写回提示。验证：fmt/clippy 通过，全量 `665 passed / 0 failed / 3 ignored`。
 
-- [ ] **T13 安全运行时材料轮换与能力边界对齐**
-    - 现状：服务端证书/私钥运行时热轮换无接口；安全页写盘提示已在 T12 改为“需重启 Server 后生效”；CRL/OCSP 无上游校验注入点；服务端 CA 链完整校验受 async-opcua 0.20.1 限制；None 通道仅发现、匿名安全端点默认拒绝已覆盖。
-    - 动作：核实现有安全页写回是否需配合重启/重启子进程；决定是否实现受控重建 Server 的轮换流程（明确会话/订阅中断窗口）或修正提示并文档化；把 CRL/OCSP、服务端 CA 链、热轮换限制写入验收矩阵，避免宣称已具备。
-    - 验收：证书轮换脚本/安全页操作与实际行为一致；恢复证书/私钥/信任目录后 `--check-security` 通过并可连接；相关限制在 `docs/安全配置与多实例.md`、`docs/migration/04-security-migration.md` 与本文保持一致。
+- [x] **T13 安全运行时材料轮换与能力边界对齐**
+    - 结论（2026-12-25，采用“写盘 + 重启 Server”边界并对齐运营工具）：核实 async-opcua 0.20.1 服务端无证书运行时热替换/校验器公开注入点，未实现受控自动重启或整代重建；保留安全页/脚本写盘后明确“需重启 Server 生效”的边界，重启期间现有客户端会话与订阅中断，由客户端重连恢复并重新向 LDS 注册。
+    - 发现并修复服务端信任提升的实际断链：async-opcua 服务端 `CertificateStore` 仅按叶子证书规范指纹文件匹配，仅把签发 CA 放入 `trust_list` 不会放行 CA 签发的客户端；且原 rejected 文件按策略保留后会被 `PkiLayout` 带入临时 rejected 目录，在 async-opcua “rejected 优先”规则下导致已提升证书重启后仍被拒。
+        - 新增 `security::trust_server_certificate`：服务端提升始终写叶子证书，找到签发 CA 时额外写 CA（便于审计）；CLI `--trust` 与 Server TUI 安全页 `t` 统一改用它。
+        - `PkiLayout::prepare` 导入 rejected 目录时跳过已进入临时 trusted 集合的同一张证书；原 rejected 文件仍保留作审计，TUI rejected 列表隐藏已提升项；`gen-dev-certs.sh` 同时把 `client.der` 放入 `trust-server/`；`--init-ca` 输出提醒“仅放 CA 不放行”。
+        - 脚本与提示对齐：`scripts/rotate-server-cert.sh` 去掉“约 1 秒自动重建 UA_Server”旧文案，改为“写入后需重启 Server；重启期间会话/订阅中断，客户端自动重连”；`--trust`/安全页/R/导入写盘提示统一需重启。
+    - 验收测试：`apps/opcua-server/tests/security_rotation.rs::trust_promotion_rotation_and_restore_stay_checkable_and_connectable` 覆盖 `--trust`（写入 issuer + leaf、rejected 原文件保留）→ `--check-security` 通过 → 安全客户端读点位 → 本地 CA 轮换服务端叶子 → 重启后客户端凭 CA 信任重连 → 从备份恢复旧证书/私钥与信任目录 → `--check-security` 通过并再次重连；新增 `security::tests::prepare_pki_layout_skips_rejected_entry_already_trusted`、`security::trust::tests::server_trust_writes_leaf_and_optional_issuer` 与 `opcua-server-tui` `security_panel::tests::trust_promotion_writes_leaf_and_issuer_for_server`；现有 `rotate.rs`/`precheck.rs` 测试继续覆盖备份、CA/自签轮换与预检。
+    - 能力边界写入 `docs/安全配置与多实例.md`（T13 验收矩阵）与 `docs/migration/04-security-migration.md`：CRL/OCSP 不生效（无注入点）；服务端 CA 链完整校验受限（按叶子指纹匹配，运营工具已适配）；服务端证书/私钥/信任目录/CRL 变更需重启 Server，无运行时热轮换/自动重建；客户端 `SecurityFileWatcher` 仅覆盖本端文件变化重连。同步 README、`docs/服务端操作说明.md`、`docs/certificate_management_plan.md`、`docs/OPC-UA-客户端连接路线-工程使用说明.md`、`docs/TUI-使用与测试.md`、`docs/成熟度与演进路线.md`、`docs/opcua_能力补全计划.md`。验证：fmt/clippy 通过，全量 `669 passed / 0 failed / 3 ignored`。
 
 - [ ] **T19 恢复服务端 Read/Subscription 逐点陈旧降级与时间边界回归**
     - 现状：`comm-core` 的 `FreshnessPolicy` / `PointState::freshness` / `reported_quality` 仍保留并有单测，`comm-tui` 客户端用它展示；但 async-opcua 服务端 `read_values` 与 monitored item 通知未接入逐点/数据源/全局阈值（迁移前 T4.2 的服务端 `Good → Uncertain` 降级未迁回），导致迁移前 2 个服务端陈旧/时间边界 fake 端到端用例未在 T10.3 恢复。

@@ -8,7 +8,8 @@ use comm_opcua::security::{
     CertificateInfo, CertificateSpec, RejectedCertificate, SecuritySettings, TrustMode,
     TrustedCertificate, default_rejected_dir, format_unix_utc_date, import_signed_certificate,
     inspect_file, list_rejected_certificates, list_trusted_certificates, load_local_ca,
-    plan_server_rotation, rotate_server_leaf, sign_csr, suggested_trust_mode, trust_certificate,
+    plan_server_rotation, rotate_server_leaf, sign_csr, suggested_trust_mode,
+    trust_server_certificate,
 };
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
@@ -22,6 +23,9 @@ use std::path::{Path, PathBuf};
 
 #[derive(Clone)]
 struct PendingTrust {
+    /// 等待信任的原始叶子证书（rejected 目录内）。
+    certificate: PathBuf,
+    /// 选中的签发 CA；找不到 CA 时等于叶子证书。
     source: PathBuf,
     mode: TrustMode,
     file_name: String,
@@ -130,7 +134,22 @@ impl SecurityPanel {
         };
         match list_rejected_certificates(dir) {
             Ok(entries) => {
-                self.rejected = entries;
+                let trusted: std::collections::HashSet<&str> = self
+                    .trusts
+                    .iter()
+                    .filter_map(|entry| entry.info.as_ref())
+                    .map(|info| info.sha256_fingerprint.as_str())
+                    .collect();
+                // 提升信任后 rejected 原文件按设计保留作审计；列表中不再重复展示已信任项。
+                self.rejected = entries
+                    .into_iter()
+                    .filter(|entry| {
+                        entry
+                            .info
+                            .as_ref()
+                            .is_none_or(|info| !trusted.contains(info.sha256_fingerprint.as_str()))
+                    })
+                    .collect();
                 self.selected = self.selected.min(self.rejected.len().saturating_sub(1));
                 self.status = format!("已读取 {} 张被拒证书", self.rejected.len());
             }
@@ -479,8 +498,9 @@ impl SecurityPanel {
                     message.push_str(&format!("；旧私钥备份 {}", backup.display()));
                 }
                 if summary.changed {
-                    message.push_str("；server.toml 已写回，需重启 Server 后生效");
+                    message.push_str("；server.toml 已写回");
                 }
+                message.push_str("；证书/私钥已替换，需重启 Server 后生效");
                 self.status = message;
             }
             Err(error) => self.status = format!("写回配置失败: {error:#}"),
@@ -552,12 +572,13 @@ impl SecurityPanel {
             .map(|(path, _)| path)
             .unwrap_or_else(|| entry.path.clone());
         self.pending = Some(PendingTrust {
+            certificate: entry.path.clone(),
             source: source.clone(),
             mode,
             file_name: entry.file_name.clone(),
         });
         self.status = format!(
-            "将信任{}: {}；按 y 确认，按 n 取消（原文件保留）",
+            "将信任{}并把叶子证书写入 trust_list（服务端按叶子指纹匹配必需）: {}；按 y 确认，按 n 取消（原文件保留）",
             mode.label(),
             source.display()
         );
@@ -572,14 +593,22 @@ impl SecurityPanel {
             self.status = "未配置 trust_list".into();
             return;
         };
-        match trust_certificate(&pending.source, trust_dir, pending.mode) {
+        let issuer = (pending.mode == TrustMode::Issuer).then_some(pending.source.as_path());
+        match trust_server_certificate(&pending.certificate, trust_dir, issuer) {
             Ok(promotion) => {
+                let mut written = vec![format!(
+                    "叶子证书 -> {}",
+                    promotion.leaf.destination.display()
+                )];
+                if let Some(issuer) = &promotion.issuer {
+                    written.push(format!("签发 CA -> {}", issuer.destination.display()));
+                }
                 let message = format!(
-                    "已信任{}: {} -> {}；rejected 原文件 {} 保留，需重启 Server 后生效",
+                    "已信任{}: {}；写入 {}；rejected 原文件 {} 保留，需重启 Server 后生效",
                     pending.mode.label(),
                     pending.file_name,
-                    promotion.destination.display(),
-                    pending.source.display()
+                    written.join("，"),
+                    pending.certificate.display()
                 );
                 self.refresh();
                 self.status = message;
@@ -856,7 +885,7 @@ mod tests {
     use comm_config::ConnectionConfig;
     use comm_opcua::security::{
         SecurityMode, SecurityPolicy, create_local_ca, generate_csr, generate_self_signed,
-        write_generated,
+        issue_leaf, write_generated,
     };
     use crossterm::event::{KeyEvent, KeyModifiers};
 
@@ -963,6 +992,65 @@ mod tests {
         )
         .expect("复制公共配置失败");
         config_path
+    }
+
+    #[test]
+    fn trust_promotion_writes_leaf_and_issuer_for_server() {
+        if std::process::Command::new("openssl")
+            .arg("version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let directory = temp_dir("trust-both");
+        let config_path = directory.join("config/server.toml");
+        std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+        let pki = directory.join("config/pki");
+        let ca = create_local_ca(&pki, "Panel Trust CA", "DTSP", "CN", 365).unwrap();
+        let leaf = issue_leaf(&ca, &CertificateSpec::for_client("urn:test:client")).unwrap();
+        let trust = pki.join("trust-server");
+        let rejected = pki.join("rejected");
+        std::fs::create_dir_all(&trust).unwrap();
+        std::fs::create_dir_all(&rejected).unwrap();
+        std::fs::write(rejected.join("client.der"), &leaf.certificate_der).unwrap();
+
+        let security = SecuritySettings {
+            trust_list: Some(trust.clone()),
+            rejected_dir: Some(rejected),
+            ..SecuritySettings::default()
+        };
+        let mut panel = SecurityPanel::new(
+            &config_path,
+            "server-a",
+            "opc.tcp://127.0.0.1:8840",
+            "urn:test:server",
+            &security,
+        );
+        assert_eq!(panel.rejected.len(), 1);
+        assert!(panel.handle_key(key(KeyCode::Char('S'))));
+        assert!(panel.handle_key(key(KeyCode::Char('t'))));
+        assert!(panel.status.contains("叶子证书"), "{}", panel.status);
+        assert!(panel.handle_key(key(KeyCode::Char('y'))));
+        assert!(panel.status.contains("需重启 Server"), "{}", panel.status);
+        assert!(panel.status.contains("签发 CA"), "{}", panel.status);
+
+        let names = std::fs::read_dir(&trust)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert!(
+            names.iter().any(|name| name.starts_with("issuer-")),
+            "{names:?}"
+        );
+        assert!(
+            names.iter().any(|name| name.starts_with("trusted-")),
+            "{names:?}"
+        );
+        assert!(
+            comm_opcua::security::is_certificate_trusted(&leaf.certificate_der, &trust).unwrap()
+        );
+        let _ = std::fs::remove_dir_all(directory);
     }
 
     #[test]

@@ -6,7 +6,7 @@
 >
 > 当前已落地主线：P0–P3 基础能力在 async-opcua 上重建；自定义 View、多 Server Workspace、Server TUI F1/F2/F3、订阅死区（含百分比）、`modify_intervals`、结构类型（嵌套结构、结构数组、可选字段、整值与字段读写、结构历史/SQLite）、37 个标准聚合、事件历史、独立标准 LDS 进程、mDNS、局域网扫描均已有代码与测试。
 >
-> 当前主要未完成/受限（详见 `TODO.md`）：DTSP 对接收敛（T10：T10.1–T10.3 已完成，`--source dtsp` 已接线且旧 `comm-dtsp-source` 已删除，仅剩 T10.4 真实 DTSP 环境手工验收）；完整增量配置热更新仍未实现（T12 已先完成 UI/文档提示一致性修正，见 `TODO.md`）；证书运行时热轮换与 CRL/OCSP/服务端 CA 链限制对齐（T13）；类型 `Union`/类型成员嵌套与可选成员（T5.2 续 / T14）；事件历史 `InView`/`RelatedTo`、`HistoryServerCapabilities` 标志、结构点 processed 聚合；Methods 结构体/多维数组/长任务；订阅动态改 deadband/filter 与 TransferSubscriptions 收口；迁移后性能/Soak/故障/Windows/CTT 与真实 DTSP 验证（T17）。
+> 当前主要未完成/受限（详见 `TODO.md`）：DTSP 对接收敛（T10：T10.1–T10.3 已完成，`--source dtsp` 已接线且旧 `comm-dtsp-source` 已删除，仅剩 T10.4 真实 DTSP 环境手工验收）；完整增量配置热更新仍未实现（T12 已先完成 UI/文档提示一致性修正，见 `TODO.md`）；服务端证书运行时热轮换仍未实现（T13 已完成脚本/安全页/文档与信任提升行为对齐，CRL/OCSP 不生效、服务端 CA 链限制已写入验收矩阵）；类型 `Union`/类型成员嵌套与可选成员（T5.2 续 / T14）；事件历史 `InView`/`RelatedTo`、`HistoryServerCapabilities` 标志、结构点 processed 聚合；Methods 结构体/多维数组/长任务；订阅动态改 deadband/filter 与 TransferSubscriptions 收口；迁移后性能/Soak/故障/Windows/CTT 与真实 DTSP 验证（T17）。
 
 ## 1. 现状判定
 

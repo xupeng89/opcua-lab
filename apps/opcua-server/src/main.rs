@@ -12,7 +12,7 @@ use comm_opcua::{
         default_rejected_dir, ensure_dir_ready, find_issuer_certificate, format_unix_utc_date,
         generate_csr, import_signed_certificate, initialize_server_certificates, inspect_file,
         list_rejected_certificates, load_local_ca, sign_csr, startup_hint, suggested_trust_mode,
-        trust_certificate,
+        trust_server_certificate,
     },
 };
 use comm_points::{load_points, validate_points};
@@ -670,6 +670,9 @@ fn import_external_certificate(
                 .unwrap_or_default()
         );
     }
+    comm_core::log_out!(
+        "[Security] 证书/私钥已替换；请重启 Server 生效，重启期间现有会话/订阅中断，客户端重连恢复"
+    );
     Ok(())
 }
 
@@ -754,8 +757,9 @@ fn trust_candidate_dirs(trust_dir: &Path) -> Vec<PathBuf> {
 
 /// 把一个证书文件提升进 trust_list，供无 TUI 环境做外部 CA 联调。
 ///
-/// `auto` 优先信任签发 CA（在 trust_list/父目录/ca 中找），找不到才退回叶子证书；
-/// `issuer` 要求必须找到 CA；`leaf` 始终信任传入的证书本身。
+/// async-opcua 0.20.1 服务端只按叶子证书规范指纹文件匹配，因此无论哪种模式都会把
+/// 传入的叶子证书写入 trust_list；`auto`/`issuer` 找到签发 CA 时额外复制 CA（便于审计，
+/// 但不能替代叶子证书）。`auto` 找不到 CA 时只写叶子；`issuer` 必须找到 CA；`leaf` 只写叶子。
 fn trust_certificate_cli(
     connections: &OpcuaConnections,
     source: &Path,
@@ -780,16 +784,11 @@ fn trust_certificate_cli(
         std::fs::read(&source).with_context(|| format!("读取证书失败: {}", source.display()))?;
     let candidate_dirs = trust_candidate_dirs(&trust_dir);
 
-    let (mode, target) = match choice {
-        TrustChoice::Leaf => (TrustMode::Leaf, source.clone()),
+    let (mode, issuer_target) = match choice {
+        TrustChoice::Leaf => (TrustMode::Leaf, None),
         TrustChoice::Auto => {
-            let (mode, candidate) = suggested_trust_mode(&source_bytes, &candidate_dirs);
-            (
-                mode,
-                candidate
-                    .map(|(path, _)| path)
-                    .unwrap_or_else(|| source.clone()),
-            )
+            let (_, candidate) = suggested_trust_mode(&source_bytes, &candidate_dirs);
+            (TrustMode::Leaf, candidate.map(|(path, _)| path))
         }
         TrustChoice::Issuer => {
             let (path, _) = find_issuer_certificate(&source_bytes, &candidate_dirs).with_context(|| {
@@ -803,41 +802,53 @@ fn trust_certificate_cli(
                         .join(", ")
                 )
             })?;
-            (TrustMode::Issuer, path)
+            (TrustMode::Issuer, Some(path))
         }
     };
 
-    let promotion = trust_certificate(&target, &trust_dir, mode)?;
-    if promotion.already_trusted {
+    let promotion = trust_server_certificate(&source, &trust_dir, issuer_target.as_deref())?;
+    let mut promotions = Vec::new();
+    if let Some(issuer) = &promotion.issuer {
+        promotions.push(("签发 CA", issuer.source.as_path(), issuer));
+    }
+    promotions.push((
+        "叶子证书（服务端按指纹匹配必需）",
+        source.as_path(),
+        &promotion.leaf,
+    ));
+    for (label, origin, promotion) in promotions {
+        if promotion.already_trusted {
+            comm_core::log_out!(
+                "[Security] {} {} 已在信任目录，未重复写入: {}",
+                label,
+                mode.label(),
+                promotion.destination.display()
+            );
+            continue;
+        }
         comm_core::log_out!(
-            "[Security] {} 已在信任目录，未重复写入: {}",
+            "[Security] 已信任{}（{}）: {} -> {}",
+            label,
             mode.label(),
+            origin.display(),
             promotion.destination.display()
         );
-        return Ok(());
+        comm_core::log_out!(
+            "[Security]   CN={} 签发={} 到期={} SHA256={}",
+            promotion
+                .info
+                .subject_common_name
+                .as_deref()
+                .unwrap_or("<无>"),
+            promotion
+                .info
+                .issuer_common_name
+                .as_deref()
+                .unwrap_or("<无>"),
+            format_unix_utc_date(promotion.info.not_after_unix),
+            promotion.info.sha256_fingerprint
+        );
     }
-
-    comm_core::log_out!(
-        "[Security] 已信任{}: {} -> {}",
-        mode.label(),
-        target.display(),
-        promotion.destination.display()
-    );
-    comm_core::log_out!(
-        "[Security]   CN={} 签发={} 到期={} SHA256={}",
-        promotion
-            .info
-            .subject_common_name
-            .as_deref()
-            .unwrap_or("<无>"),
-        promotion
-            .info
-            .issuer_common_name
-            .as_deref()
-            .unwrap_or("<无>"),
-        format_unix_utc_date(promotion.info.not_after_unix),
-        promotion.info.sha256_fingerprint
-    );
     comm_core::log_out!(
         "[Security] 连接 {} 的信任目录已更新；请重启 Server 生效，客户端重连后按新信任目录校验（rejected 原文件保留）",
         connection.id
@@ -878,6 +889,9 @@ fn initialize_local_ca(server_path: &Path) -> Result<()> {
             comm_core::log_out!("[Security] 已信任本地 CA: {}", destination.display());
         }
     }
+    comm_core::log_out!(
+        "[Security] 注意: async-opcua 服务端按客户端叶子证书指纹匹配，trust-server 仅放 CA 不会放行客户端；请用 --trust 或手工加入客户端叶子证书"
+    );
     comm_core::log_out!("[Security] 下一步运行 --init-security，叶子证书会自动改用该 CA 签发");
     Ok(())
 }

@@ -7,6 +7,7 @@
 ## 1. 迁移结论
 
 - 安全策略、模式、证书解析、密钥匹配、X.509 摘要/SAN/有效期检查均改为 **async-opcua 0.20.1 纯 Rust 加密栈 + x509-parser**，不再调用 open62541 C API，也不需要 mbedTLS/CMake。
+- T13 对齐：服务端信任提升（`--trust` / TUI 安全页）始终写叶子证书，找到签发 CA 时额外写 CA；`PkiLayout` 在临时目录中跳过已信任的 rejected 项；安全页/脚本明确需重启 Server；`apps/opcua-server/tests/security_rotation.rs` 覆盖信任提升 → `--check-security` → 安全连接 → 轮换 → 重启连接 → 恢复证书/私钥/信任目录 → 预检与连接恢复。
 - 保留原有配置字段和运维工具（证书生成、CA 签发、CSR、导入、审批、轮换、预检、信任/拒绝目录）。
 - 端到端已验证：`Basic256Sha256` + `SignAndEncrypt` 双端证书、双向信任目录、用户名密码登录成功、错误密码被拒；多角色 `viewer`/`writer` 节点级读写与监控项权限限制已验证（viewer 可读 `temp`、不可写 `temp`、读/订阅 `secret` 被拒且 store 不变；writer 可读写）；安全端点匿名会话默认被拒，`allow_none_sessions=true` 可建立会话但角色权限为空（匿名读写均 `BadUserAccessDenied`）。
 
@@ -20,15 +21,15 @@
 | 已废弃 Basic128Rsa15 / Basic256 | 明确拒绝 | `SecurityPolicy::parse` 返回错误并提示改用 Basic256Sha256 |
 | 服务端证书/私钥 | 已验证 | `PkiLayout::prepare` 读取配置证书（DER/PEM 规范化为 DER）与私钥写入临时 PKI 目录 `own/cert.der`、`private/private.pem` |
 | 客户端证书/私钥 | 已验证 | `ClientHandle::connect` 在配置了 cert+key 时传入 `ClientBuilder`；安全端点测试通过 |
-| 信任目录（trust_list） | 已验证 | 按 async-opcua `CertificateStore::cert_file_name` 规范文件名复制到 PKI `trusted/`；客户端 `FileTrustValidator` 校验信任、rejected 优先、有效期、hostname、Application URI |
-| rejected 目录 | 已验证（单元测试） | `FileTrustValidator` 校验失败写规范名 DER；配置校验要求与 trust_list 同时配置且不能嵌套 |
+| 信任目录（trust_list） | 已验证 | 按 async-opcua `CertificateStore::cert_file_name` 规范文件名复制到 PKI `trusted/`；服务端按叶子指纹匹配，仅信任 CA 不能放行客户端，因此 `--trust` / TUI 提升时同时写入叶子证书与签发 CA；客户端 `FileTrustValidator` 校验信任、rejected 优先、有效期、hostname、Application URI |
+| rejected 目录 | 已验证 | `FileTrustValidator` 校验失败写规范名 DER；配置校验要求与 trust_list 同时配置且不能嵌套；`PkiLayout` 将 rejected 导入临时目录时跳过已进入信任集合的同一张证书，避免已提升证书仍被 rejected 优先拒绝（原 rejected 文件保留作审计） |
 | 用户名/密码 + 多用户角色 | 已验证 | `LabAuthManager` 实现 `AuthManager`；`authenticate_username_identity_token` 校验 endpoint 启用用户与密码；`effective_user_access_level` 按 `role`、`read_roles`/`write_roles` 返回节点级 AccessLevel；`admin` 全权限 |
 | 匿名访问 | 已验证 | None 端点默认允许匿名；安全端点默认不声明 `ANONYMOUS`，`allow_none_sessions=true` 时安全端点显式声明 `ANONYMOUS`（仅调试用），匿名会话连接成功但因 `effective_user_access_level` 对匿名令牌返回空权限，点位读/写/监控项均被拒 |
 | 证书生成/自签名/CA/CSR/审批/轮换/预检 | 已验证 | 保留原 API；密钥匹配 `validate_key_pair` 改用 `opcua::crypto::PrivateKey::sign_sha256` + 公钥验签，签名缓冲区按证书 RSA 公钥位数计算（修复了 2048 位密钥配 512 字节缓冲区导致的 panic） |
 | CRL（crl_list） | 未启用/不生效 | 配置字段与 `trust_crls()` 读取保留，但 async-opcua 0.20.1 未提供 CRL 校验注入点；服务端/客户端不会因 CRL 拒绝证书 |
-| CA 链完整校验 | 部分支持 | 客户端 `FileTrustValidator` 通过 `certificate_trusted_in_dir` 做签名/签发链校验；服务端 async-opcua 0.20.1 没有 `certificate_validator` 注入点，仅按 PKI `trusted/` 目录规范文件名匹配叶子证书（自签名或直接把叶子放入 trust_list 的情况可用；纯 CA 签发叶子且仅信任 CA 的场景需将叶子也放入服务端信任目录） |
-| OCSP / 自动续期 / 自动轮换 | 不支持 | 需外部运维脚本/手工流程；现有轮换工具保留但不会自动热加载服务端已有监听（重启生效） |
-| 热重载证书 | 不再依赖旧实现 | `SecurityFileWatcher` 保留客户端文件变化检测（供上层断开重连用）；服务端不宣称运行中热替换证书 |
+| CA 链完整校验 | 部分支持（运营流程已适配） | 客户端 `FileTrustValidator` 通过 `certificate_trusted_in_dir` 做签名/签发链校验；服务端 async-opcua 0.20.1 没有 `certificate_validator` 注入点，仅按 PKI `trusted/` 目录规范文件名匹配叶子证书。服务端信任提升工具已改为同时写入客户端叶子与签发 CA，解决“仅放 CA 不放行”问题；`gen-dev-certs.sh` 也把 `client.der` 复制进 `trust-server/` |
+| OCSP / 自动续期 / 自动轮换 | 不支持 | 需外部运维脚本/手工流程；`rotate-server-cert.sh` 与 TUI 安全页写盘后均明确提示需重启 Server，不会自动热加载服务端已有监听 |
+| 热重载证书 | 已明确边界 | `SecurityFileWatcher` 保留客户端文件变化检测（供上层断开重连用）；服务端不提供运行时热替换，重启期间客户端会话/订阅中断并由客户端重连恢复 |
 
 ## 3. 配置与 PKI 布局
 
@@ -60,11 +61,13 @@
 | `cargo test -p comm-opcua --offline --lib` | 87 passed / 0 failed（包含 safety/certificate/ca/trust/approval/rotate/precheck/initialize/import/rejected 等测试） |
 | `cargo test -p comm-opcua --offline --test security_username -- --nocapture` | 3 passed：① 自签名双端证书 + 双向 trust_list + Basic256Sha256/SignAndEncrypt 连接、读 20.5、写 63.5、共享 PointStore 更新、错误密码连接返回 Err；② 多用户 `viewer`/`writer` 角色 + 点位 `read_roles`/`write_roles`，viewer 可读 `temp` 但读/订阅 `secret` 被拒、写 `temp` 被拒且 store 不变，writer 可读写 `temp` 并读 `secret` 99.5；③ 安全端点默认拒绝匿名，`allow_none_sessions=true` 匿名可连接但读/写均 `BadUserAccessDenied` 且 store 不变 |
 | `cargo test -p comm-opcua --offline --test async_server_client` | 1 passed：None 端点读写、只读拒绝、元数据属性、订阅推送、诊断计数、关闭 |
+| `cargo test -p opcua-server --offline --test security_rotation -- --nocapture` | 1 passed（T13）：`--trust` 写入叶子 + CA 且保留 rejected 原文件 → `--check-security` 通过 → 安全客户端读点位 → CA 签发轮换服务端叶子 → 重启后凭 CA 信任重连 → 恢复旧证书/私钥与信任目录 → `--check-security` 通过并再次重连 |
 | `cargo test --workspace --offline` | 全部通过（详见 07-test-report.md） |
 
 ## 6. 明确限制与后续
 
 - CRL/OCSP 未生效：`crl_list` 目前仅为兼容读取路径，生产若需要吊销必须由外部网关/代理或未来上游能力补齐。
 - 服务端 CA 链校验限制如上；客户端侧 `FileTrustValidator` 已覆盖证书链、有效期、hostname、Application URI。
-- 服务端证书热加载/热轮换未实现，需要重启 Server 实例；轮换工具与审批工作流继续保留。
-- 安全测试覆盖自签名证书 + 双向 trust_list、单管理员用户、多角色节点级写权限与错误密码；CA 签发叶子仅 CLI/单元级工具测试覆盖，未加端到端安全会话用例；匿名安全端点未单独做端到端用例。
+- 服务端证书热加载/热轮换未实现，需要重启 Server 实例；轮换工具与审批工作流继续保留，且提示文案已统一为需重启 Server（T13）。
+- 服务端 CA 链限制通过运营工具适配：`--trust` / TUI 安全页同时写入叶子证书与 CA；若外部客户端手工只放 CA 进 `trust-server/` 仍会被拒。
+- 安全测试除自签名证书 + 双向 trust_list、单管理员/多角色/匿名端点用例外，T13 已增加 CA 签发叶子端到端安全会话、轮换与备份恢复用例；匿名安全端点仍有独立端到端用例覆盖（`security_username.rs`）。

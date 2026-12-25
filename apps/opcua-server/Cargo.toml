@@ -15,4 +15,5 @@ comm-simulation.workspace = true
 [dev-dependencies]
 async-opcua.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 toml.workspace = true

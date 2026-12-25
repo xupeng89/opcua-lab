@@ -166,30 +166,30 @@ sequenceDiagram
 
 **本工程的实际证书布局**
 
-`./scripts/gen-dev-certs.sh` 只建三个目录，并把同一份根 CA 同时放进服务端与客户端的信任目录：
+`./scripts/gen-dev-certs.sh` 创建 CA 与信任目录：客户端 `trust-client/` 放根 CA（校验服务端链）；服务端 `trust-server/` 放根 CA + 客户端叶子证书（async-opcua 服务端按叶子指纹匹配）：
 
 ```text
 config/pki/
 ├── ca/            ca.key + ca.der（本地根 CA，只用于签发开发证书）
 ├── server.der     server.key   服务端证书与私钥
 ├── client.der     client.key   客户端证书与私钥
-├── trust-server/  服务端信任的根 CA（放对端根 CA 的 DER）
-└── trust-client/  客户端信任的根 CA（放服务端根 CA 的 DER）
+├── trust-server/  服务端信任目录（根 CA + 客户端叶子证书；仅放 CA 不放行）
+└── trust-client/  客户端信任目录（根 CA）
 ```
 
 | 目录 / 文件 | 作用 | 由谁维护 |
 | --- | --- | --- |
 | `config/pki/ca/` | 本地根 CA（开发用），签发两端证书 | `gen-dev-certs.sh` |
 | `config/pki/*.der` / `*.key` | 本端证书与私钥 | `gen-dev-certs.sh`，也可用 `rotate-server-cert.sh` 换 |
-| `config/pki/trust-server/` | 服务端信任列表，内容是对端（客户端）的根 CA | 首次由脚本预置 |
+| `config/pki/trust-server/` | 服务端信任列表：客户端叶子证书必需，根 CA 可同时保留作审计 | 首次由脚本预置；被拒后可用 `--trust` 或安全页同时写入叶子与 CA |
 | `config/pki/trust-client/` | 客户端信任列表，内容是服务端的根 CA | 首次由脚本预置 |
 
-**所以首次连接不需要任何人工迁移证书**：两端信任的是同一个根 CA，脚本跑完就能直接连上。只有在接入**第三方 Server / 真实 PLC**时，才需要把对方的根 CA 用 `openssl x509 -outform der` 转成 DER，放进对应的信任目录：
+**所以首次连接不需要任何人工迁移证书**：脚本跑完即可连上。接入**第三方 Server / 真实 PLC**时：
 
-- 让本工程 Client 信任外部 Server → 放进 `config/pki/trust-client/`，客户端会自动重连（TUI 约 1 秒内，CLI 下一个心跳周期），无需重启；
-- 让本工程 Server 信任外部 Client → 放进 `config/pki/trust-server/`，服务端约 1 秒内热重载生效（`reload.rs` 监听该目录）。
+- 让本工程 Client 信任外部 Server → 把对方根 CA 的 DER 放进 `config/pki/trust-client/`，客户端在下一轮重连时重新读盘，无需重启；
+- 让本工程 Server 信任外部 Client → 把客户端叶子证书（以及可选的签发 CA）放进 `config/pki/trust-server/`，或用 `opcua-server --trust` / Server TUI 安全页 `t` 同时写入叶子与 CA，然后**重启 Server** 生效；当前无服务端证书/信任热重载。
 
-客户端用 mbedtls 的内存信任存储：建连时读 `trust_list` 目录里的 DER 到内存，不产生 `rejected/` 之类的落盘行为；会话运行中每 500ms 检查证书、私钥与信任目录的文件指纹，变化后主动断开重连，下一轮建连重新读盘。
+客户端读取 `trust_list` 目录里的 DER 做链校验；`SecurityFileWatcher` 在运行中检测证书/私钥/信任目录变化后主动断开重连，下一轮建连重新读盘。
 
 **配置项对照**（`[connections.opcua.security]`）
 
@@ -197,12 +197,12 @@ config/pki/
 | --- | --- | --- |
 | `certificate` / `private_key` | 本端证书与私钥，**必须是 DER**（PEM 会被拒绝，用 `openssl x509 -outform der` 转换） | 私钥权限收紧，禁止入库；`config/pki` 不入 git |
 | `certificate_groups` / `active_certificate_group` | 客户端多证书组；每组一对证书/私钥，配置后优先于单证书字段，缺省启用第一组 | 多环境/多身份切换时使用；TUI 证书页 `[` / `]` 切换并写回 |
-| `trust_list` | 信任的根 CA **目录**（服务端放对端根 CA，客户端放服务端根 CA） | 只放根 CA，不要散放对端叶子证书 |
-| `crl_list` | 服务端专用：DER CRL 目录（同时也在热重载监听范围内） | 有吊销需求时必配 |
+| `trust_list` | 信任目录：客户端放服务端根 CA；服务端按叶子指纹匹配，需放客户端叶子证书（可同时放 CA） | 服务端不要只放 CA；`--trust`/安全页会同时写入叶子与 CA |
+| `crl_list` | 服务端专用：DER CRL 目录（当前 async-opcua 0.20.1 无校验注入点，不生效） | 有吊销需求时不能仅依赖本配置 |
 | `accept_all` | 跳过客户端证书链校验 | **仅实验环境**。启用安全策略但没配 `trust_list` 时，启动会直接报错并要求显式设 `accept_all = true`；它不会“告警后放行” |
 | `username` / `password` | 单用户凭据，**兼容旧配置，角色固定为 `admin`** | 生产环境改用 `users` 显式分配 `role` |
 
-服务端的热重载对证书是**文件指纹驱动**的：`reload.rs` 的 `security_stamp` 记录证书/私钥/信任目录的 mtime + size，任一变化就整代重建 `UA_Server`（open62541 没有运行中换证书的 API）。所以**换证书不需要重启进程**，但会有一段重建窗口，客户端的重连逻辑必须能扛住这几百毫秒。
+服务端证书/私钥/信任目录变更**需重启 Server 生效**（async-opcua 0.20.1 无运行时热轮换接口）；`rotate-server-cert.sh` 与 Server TUI 安全页 `R` 都会备份旧文件并提示重启。重启期间现有客户端会话与订阅会中断，客户端按重连流程恢复。
 
 ---
 
@@ -368,8 +368,8 @@ sequenceDiagram
     Note over C: 步骤一/二：endpoint + security_policy 来自配置
     C->>S: 建立 TCP（opc.tcp://127.0.0.1:8840）
     C->>S: SecureChannel + Client 证书
-    S-->>C: BadCertificateUntrusted（根 CA 不在 trust-server）
-    Note over C,S: 把对方根 CA 的 DER 放进信任目录后重连
+    S-->>C: BadCertificateUntrusted（客户端叶子证书不在 trust-server）
+    Note over C,S: 用 --trust/安全页写入叶子+CA 后重启 Server 再重连
     C->>S: CreateSession
     S-->>C: SessionId + AuthenticationToken
     C->>S: ActivateSession（operator / 密码）
@@ -393,11 +393,11 @@ sequenceDiagram
 | 连另一台 Server | `client.toml` 的 `endpoint` | 端口要与对应实例配置一致（8840 / 8841 / 8850） |
 | 换命名空间 | `namespace_uri` | 不要写 `ns=` 索引 |
 | 关掉加密做调试 | `security_policy = "None"` + `security_mode = "None"` | 仅内网实验 |
-| 证书校验不通过 | 见步骤三：开发环境重跑 `gen-dev-certs.sh`；接第三方时把对方根 CA 的 DER 放进对应信任目录 | 不要用 `accept_all` 长期顶替 |
+| 证书校验不通过 | 见步骤三：开发环境重跑 `gen-dev-certs.sh`；客户端信任放根 CA 到 `trust-client/`，服务端信任放客户端叶子证书（可加 CA）到 `trust-server/` 并重启 Server | 不要用 `accept_all` 长期顶替 |
 | 数据更新太慢 | 先调 `sampling_interval_ms`，再调 `publishing_interval_ms` | 采样小于发布没有意义 |
 | 频繁误判断线 | 放宽 `max_heartbeat_failures` / 拉长 `heartbeat_timeout_ms` | 先确认网络抖动，不要靠重连掩盖 |
 | 写入被拒 | 查 `points.toml` 的 `access`、`limits`、`write_roles` | 业务拒绝是设计而非故障 |
-| 新增点位 | `points.toml` 加 `[[points]]` | 改后热重载，无需重启进程 |
+| 新增点位 | `points.toml` 加 `[[points]]` | 当前 async-opcua 迁移版需重启 Server 生效（仅历史字段与纯 DTSP 映射自动热更新） |
 | 重启后跳过首次点位发现 | `client.toml` 的 `[connections.opcua] mapping_cache_path = "cache/client_mapping.json"` | 缓存 `point.id→NodeId`，启动加载、发现后写回；复用前仍按新 ns 索引重映射并批量校验有效性，文件缺失/损坏自动回退重新发现；多实例各配独立路径 |
 | 让其他客户端发现本机 Server | Server 配置的 `[connections.opcua.lds_server]`（安全档公共项在 `server_common.toml` 的 `[defaults.opcua.lds_server]`，单实例覆盖写进 `server_8840.toml`） | 独立端口，不能与 `endpoint` 相同；配了 `discovery.lds` 则不再自动注入 |
 
@@ -407,7 +407,7 @@ sequenceDiagram
 
 | 现象 / 状态码 | 最可能的原因 | 处理 |
 | --- | --- | --- |
-| `BadCertificateUntrusted` | 对端证书链不被本端信任目录里的根 CA 认可 | 把对方根 CA 的 DER 放进 `config/pki/trust-client/`（客户端信任服务端，自动重连生效）或 `config/pki/trust-server/`（服务端信任客户端，热重载），双向都要配 |
+| `BadCertificateUntrusted` | 对端证书不被本端信任目录认可（服务端按客户端叶子指纹匹配，仅 CA 不够） | 客户端信任服务端：把根 CA 放进 `config/pki/trust-client/`；服务端信任客户端：把客户端叶子证书（可同时放 CA）放进 `config/pki/trust-server/` 或用 `--trust`/安全页提升，重启 Server 后重连 |
 | `BadSecurityPolicyRejected` | 客户端策略与服务端 Endpoint 不匹配 | 对齐 `security_policy` 与 `mode` |
 | `BadCertificateTimeInvalid` / `BadCertificateExpired` | 证书过期或设备时间不准 | 校时 + 重签 |
 | `BadIdentityTokenRejected` | 用户名密码错 / 服务端未启用该用户 | 核对 `security.users` 与 `role` |
@@ -428,7 +428,7 @@ sequenceDiagram
 | --- | --- | --- |
 | 一 发现 | `FindServers`（`lds.rs`，async-opcua Client；独立 `opcua-lds` 提供标准 LDS）/ `GetEndpoints` / 局域网扫描 / mDNS | `lds.rs`、`client/discovery.rs`、`client/scan.rs`、`mdns.rs`、`discovery_server/`、`apps/opcua-lds`；静态地址仍可直接配置 |
 | 二 选 Endpoint | `GetEndpoints` + 安全策略/模式筛选 | `client/discovery.rs`、`SecuritySettings::from_config` |
-| 三 证书 | SecureChannel 双向信任 | `security.rs`、`scripts/gen-dev-certs.sh`、`server/reload.rs::security_stamp` |
+| 三 证书 | SecureChannel 双向信任 | `security.rs`、`security/trust.rs`、`scripts/gen-dev-certs.sh`、`scripts/rotate-server-cert.sh`（服务端材料变更重启生效） |
 | 四 建连 | `CreateSession` / `ActivateSession` | `client/connection.rs::connect_checked`（建连后读 `i=2259` ServerState 探测一次）、`client/run.rs::heartbeat_loop`（持续判活） |
 | 五 找 Node | `GetNamespaceArray` / `Browse` | `resolve_namespace`、`browse_objects`、`browse_tree`、`node_mapping.rs` |
 | 六 通讯 | `Read` / `Write` / `Subscribe` / `Call` | `client/read.rs`、`client/write.rs`、`client/subscription.rs::start_mapped`；`Call` 未接入 |

@@ -133,10 +133,12 @@ for target in "${targets[@]}"; do
 done
 
 if ! $keep_ca; then
-  # 客户端与服务端信任目录都放根 CA：前者校验服务端证书，后者校验客户端证书。
+  # 客户端用根 CA 做链校验；async-opcua 服务端按客户端叶子证书规范指纹匹配，
+  # 因此 trust-server 必须同时放入客户端叶子证书（根 CA 仅作为辅助保留）。
   cp "$ca_der" "$pki/trust-client/"
   cp "$ca_der" "$pki/trust-server/"
-  echo "done: trust list contains root CA only"
+  cp "$pki/client.der" "$pki/trust-server/"
+  echo "done: trust-client 含根 CA；trust-server 含根 CA + 客户端叶子证书（服务端按叶子指纹匹配）"
 else
   echo "done: CA kept, trust list untouched"
 fi

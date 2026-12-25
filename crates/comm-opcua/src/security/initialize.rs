@@ -153,8 +153,8 @@ fn prepare_trust_dir(path: &Path, accept_all: bool) -> Result<()> {
             .is_none()
     {
         eprintln!(
-            "[Security] 警告: 信任目录为空: {}；服务端安全模式启动前需放入客户端 CA，\
-             或显式配置 accept_all = true（仅实验环境）",
+            "[Security] 警告: 信任目录为空: {}；服务端安全模式启动前需放入客户端叶子证书\
+             （async-opcua 服务端按叶子指纹匹配，仅放 CA 不够），或显式配置 accept_all = true（仅实验环境）",
             path.display()
         );
     }

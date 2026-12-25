@@ -1,7 +1,7 @@
 //! OPC UA 安全策略、证书与用户认证配置。
 //!
 //! 支持 Basic256Sha256（以及 Aes128/Aes256 变体）与用户名密码登录；
-//! 不含已废弃的 Basic128Rsa15/Basic256；服务端证书/私钥变更由 `server` 模块自动重载。
+//! 不含已废弃的 Basic128Rsa15/Basic256；服务端证书/私钥/信任目录变更需重启 Server 生效。
 
 use anyhow::{Context, Result};
 use comm_config::OpcuaConfig;
@@ -38,9 +38,10 @@ pub use precheck::{
 
 pub mod trust;
 pub use trust::{
-    RejectedCertificate, TrustMode, TrustPromotion, TrustedCertificate, count_certificate_files,
-    find_issuer_certificate, is_certificate_trusted, list_rejected_certificates,
-    list_trusted_certificates, suggested_trust_mode, trust_certificate,
+    RejectedCertificate, ServerTrustPromotion, TrustMode, TrustPromotion, TrustedCertificate,
+    count_certificate_files, find_issuer_certificate, is_certificate_trusted,
+    list_rejected_certificates, list_trusted_certificates, suggested_trust_mode, trust_certificate,
+    trust_server_certificate,
 };
 
 pub mod ca;
@@ -719,6 +720,7 @@ impl PkiLayout {
 
         let certificate_rel = PathBuf::from("own/cert.der");
         let private_key_rel = PathBuf::from("private/private.pem");
+        let mut trusted_names = HashSet::new();
         if let (Some(cert_path), Some(key_path)) = (
             security.certificate.as_deref(),
             security.private_key.as_deref(),
@@ -735,6 +737,7 @@ impl PkiLayout {
             };
             if trust_own_cert && let Ok(x509) = X509::from_der(&cert_der) {
                 let name = CertificateStore::cert_file_name(&x509);
+                trusted_names.insert(name.clone());
                 let _ = fs::write(root.join("trusted").join(name), &cert_der);
             }
             fs::write(root.join(&certificate_rel), cert_der)?;
@@ -765,11 +768,14 @@ impl PkiLayout {
                 };
                 if let Ok(der) = x509.to_der() {
                     let name = CertificateStore::cert_file_name(&x509);
+                    trusted_names.insert(name.clone());
                     let _ = fs::write(root.join("trusted").join(name), der);
                 }
             }
         }
-        // 外部 rejected 目录中的证书也按规范名放入 rejected/（拒绝优先）。
+        // 外部 rejected 目录中的证书也按规范名放入 rejected/；若同一张证书已被显式
+        // 提升进信任目录，则保留原 rejected 文件但不带入临时 rejected/，否则
+        // async-opcua 的“rejected 优先”会让刚提升的证书在重启后仍被拒绝。
         if let Some(rejected_dir) = &security.rejected_dir
             && let Ok(entries) = fs::read_dir(rejected_dir)
         {
@@ -791,6 +797,9 @@ impl PkiLayout {
                 };
                 if let Ok(der) = x509.to_der() {
                     let name = CertificateStore::cert_file_name(&x509);
+                    if trusted_names.contains(&name) {
+                        continue;
+                    }
                     let _ = fs::write(root.join("rejected").join(name), der);
                 }
             }
@@ -834,6 +843,48 @@ mod tests {
             lds_server: None,
             mapping_cache_path: None,
         }
+    }
+
+    #[test]
+    fn prepare_pki_layout_skips_rejected_entry_already_trusted() {
+        let root = std::env::temp_dir().join(format!(
+            "opcua-lab-pki-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let trust = root.join("trust");
+        let rejected = root.join("rejected");
+        fs::create_dir_all(&trust).unwrap();
+        fs::create_dir_all(&rejected).unwrap();
+        let trusted_cert = certificate::generate_self_signed(
+            &certificate::CertificateSpec::for_client("urn:test:trusted"),
+        )
+        .unwrap();
+        let rejected_cert = certificate::generate_self_signed(
+            &certificate::CertificateSpec::for_client("urn:test:rejected-only"),
+        )
+        .unwrap();
+        fs::write(trust.join("client.der"), &trusted_cert.certificate_der).unwrap();
+        fs::write(rejected.join("client.der"), &trusted_cert.certificate_der).unwrap();
+        fs::write(rejected.join("other.der"), &rejected_cert.certificate_der).unwrap();
+        let settings = SecuritySettings {
+            trust_list: Some(trust),
+            rejected_dir: Some(rejected),
+            ..SecuritySettings::default()
+        };
+        let layout = PkiLayout::prepare(&settings, "skip-rejected", false).unwrap();
+        let trusted_x509 = X509::from_der(&trusted_cert.certificate_der).unwrap();
+        let rejected_x509 = X509::from_der(&rejected_cert.certificate_der).unwrap();
+        let trusted_name = CertificateStore::cert_file_name(&trusted_x509);
+        let rejected_name = CertificateStore::cert_file_name(&rejected_x509);
+        assert!(layout.root.join("trusted").join(&trusted_name).is_file());
+        assert!(!layout.root.join("rejected").join(&trusted_name).exists());
+        assert!(layout.root.join("rejected").join(&rejected_name).is_file());
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
