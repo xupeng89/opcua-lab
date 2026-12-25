@@ -11,62 +11,26 @@
 //!
 //! 测试使用临时端口与临时配置目录，不占用 8840/8841，也不影响本地运行中的 server。
 
+mod common;
+
 use anyhow::{Context, Result, ensure};
 use comm_core::PointQuality;
-use comm_opcua::{
-    client::{
-        ClientHandle, NodeRef, SubscriptionOptions, SubscriptionSession, browse_objects,
-        connect_checked, read_values, resolve_namespace, write_values,
-    },
-    security::SecuritySettings,
+use comm_opcua::client::{
+    ClientHandle, NodeRef, SubscriptionOptions, SubscriptionSession, browse_objects, read_values,
+    resolve_namespace, write_values,
+};
+use common::{
+    NAMESPACE_URI, TempConfig, free_port, points_toml, server_toml, spawn_server, wait_connectable,
 };
 use opcua::types::{DataValue, Variant};
 use std::{
     collections::HashSet,
-    fs,
-    net::TcpListener,
-    path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
-    sync::atomic::{AtomicU64, Ordering},
+    process::Child,
     time::{Duration, Instant},
 };
-use tokio::{
-    sync::mpsc,
-    time::{sleep, timeout},
-};
+use tokio::{sync::mpsc, time::timeout};
 
 const READ_CHUNK: usize = 500;
-
-/// Soak 验证的是长时间读写稳定性而非陈旧判定，静态点位在默认 10s 阈值后会按
-/// 设计降为 Uncertain；显式放宽到配置上限 7 天，避免把正常陈旧语义当成读失败。
-const SOAK_STALE_AFTER_MS: u64 = 7 * 24 * 60 * 60 * 1000;
-
-/// 生成 `count` 个扁平点位，挂在同一个 Process 对象下。
-fn points_toml(count: usize) -> String {
-    let mut toml = String::from(
-        r#"[[objects]]
-id = "Process"
-browse_name = "Process"
-display_name = "Stress Process"
-
-"#,
-    );
-    for index in 0..count {
-        toml.push_str(&format!(
-            r#"[[points]]
-id = "P{index}"
-parent = "Process"
-browse_name = "P{index}"
-display_name = "Point {index}"
-data_type = "double"
-initial_value = 0.0
-access = "read_write"
-
-"#
-        ));
-    }
-    toml
-}
 
 /// 分块批量读取全部节点，返回成功读取的数量。
 async fn read_all(client: &ClientHandle, node_ids: &[NodeRef]) -> Result<usize> {
@@ -137,119 +101,6 @@ impl Drop for ServerProcess {
     }
 }
 
-fn temp_dir(label: &str) -> PathBuf {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let unique = NEXT.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!(
-        "opcua-lab-stress-{label}-{}-{unique}",
-        std::process::id()
-    ))
-}
-
-struct TempConfig(PathBuf);
-
-impl TempConfig {
-    fn write(server_toml: &str, points_toml: &str) -> Result<Self> {
-        let dir = temp_dir("server");
-        let config_dir = dir.join("config");
-        fs::create_dir_all(&config_dir).context("创建临时配置目录失败")?;
-        fs::write(config_dir.join("server.toml"), server_toml)?;
-        fs::write(config_dir.join("points.toml"), points_toml)?;
-        Ok(Self(dir))
-    }
-
-    fn dir(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempConfig {
-    fn drop(&mut self) {
-        if std::env::var_os("OPCUA_TEST_KEEP_CONFIG").is_some() {
-            return;
-        }
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn free_port() -> Result<u16> {
-    let listener = TcpListener::bind("127.0.0.1:0").context("绑定临时端口失败")?;
-    let port = listener.local_addr()?.port();
-    drop(listener);
-    Ok(port)
-}
-
-fn server_toml(port: u16) -> String {
-    format!(
-        r#"[application]
-name = "OPC UA stress test server"
-config_version = 1
-
-[[connections]]
-id = "opcua-main"
-protocol = "opcua"
-role = "server"
-enabled = true
-
-[connections.opcua]
-endpoint = "opc.tcp://127.0.0.1:{port}"
-application_uri = "urn:dtsp:opcua:server"
-namespace_uri = "urn:dtsp:opcua:lab"
-security_policy = "None"
-security_mode = "None"
-
-[connections.opcua.reliability]
-stale_after_ms = {SOAK_STALE_AFTER_MS}
-"#
-    )
-}
-
-fn spawn_server(cwd: &Path) -> Result<Child> {
-    let log_path = cwd.join("server.log");
-    let log = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
-        .with_context(|| format!("创建服务端日志文件失败: {}", log_path.display()))?;
-    let log_err = log.try_clone().context("复制服务端日志文件句柄失败")?;
-    Command::new(env!("CARGO_BIN_EXE_opcua-server"))
-        .current_dir(cwd)
-        .args([
-            "--config",
-            "config/server.toml",
-            "--points",
-            "config/points.toml",
-            "--source",
-            "static",
-        ])
-        .stdout(Stdio::from(log))
-        .stderr(Stdio::from(log_err))
-        .spawn()
-        .context("启动 opcua-server 失败")
-}
-
-async fn wait_connectable(endpoint: &str) -> Result<ClientHandle> {
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        match connect_checked(
-            endpoint,
-            Duration::from_secs(2),
-            &SecuritySettings::default(),
-        )
-        .await
-        {
-            Ok(client) => return Ok(client),
-            Err(_) if Instant::now() < deadline => {
-                sleep(Duration::from_millis(300)).await;
-            }
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("Server 在 60s 内未变为可连接: {endpoint}"));
-            }
-        }
-    }
-}
-
 /// 完整链路：启动、发现、批量读写、订阅初始值。
 ///
 /// `budget` 为 None 时只打印耗时（10,000 点手动测试用），否则对关键阶段做宽松上限断言。
@@ -260,7 +111,7 @@ async fn run_stress(
 ) -> Result<()> {
     let port = free_port()?;
     let endpoint = format!("opc.tcp://127.0.0.1:{port}");
-    let config = TempConfig::write(&server_toml(port), &points_toml(count))?;
+    let config = TempConfig::write(&server_toml(port), &points_toml(count, None))?;
 
     let started = Instant::now();
     let mut server = ServerProcess::new(spawn_server(config.dir())?);
@@ -269,7 +120,7 @@ async fn run_stress(
     println!("[{count}] 启动 + 可连接: {startup:?}");
 
     let started = Instant::now();
-    let ns = resolve_namespace(&client, "urn:dtsp:opcua:lab").await?;
+    let ns = resolve_namespace(&client, NAMESPACE_URI).await?;
     println!("[{count}] 解析 namespace: {:?}", started.elapsed());
 
     let started = Instant::now();
@@ -392,11 +243,11 @@ async fn soak_read_write() -> Result<()> {
 
     let port = free_port()?;
     let endpoint = format!("opc.tcp://127.0.0.1:{port}");
-    let config = TempConfig::write(&server_toml(port), &points_toml(count))?;
+    let config = TempConfig::write(&server_toml(port), &points_toml(count, None))?;
 
     let mut server = ServerProcess::new(spawn_server(config.dir())?);
     let client = wait_connectable(&endpoint).await?;
-    let ns = resolve_namespace(&client, "urn:dtsp:opcua:lab").await?;
+    let ns = resolve_namespace(&client, NAMESPACE_URI).await?;
     let mut discovered = browse_objects(&client, ns).await?;
     discovered.remove("ClientSessionCount");
     ensure!(

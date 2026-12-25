@@ -186,7 +186,9 @@ cargo test -p opcua-server --test stress stress_10000_points -- --ignored --noca
 STRESS_SOAK_SECS=3600 cargo test -p opcua-server --test stress soak_read_write -- --ignored --nocapture --test-threads=1
 ```
 
-参考基线（2026-12-25 本机 async-opcua debug 构建，仅供数量级对比）：1,000 点启动约 1.76s、发现约 1.05s、批量读写约 6–8ms、创建订阅约 12ms、初始值约 0.61s，测试总耗时约 3.5–4.3s；10,000 点发现约 39.9s、批量读约 76ms、写约 100ms、创建订阅约 143ms、初始值约 2.59s，测试总耗时 45.37s。已通过 30s Soak 冒烟（1000 点，30 轮读写，30.58s）；正式 1h Soak 基线尚未执行。
+参考基线（2026-12-25 本机 async-opcua debug 构建，仅供数量级对比）：1,000 点启动约 1.76s、发现约 1.05s、批量读写约 6–8ms、创建订阅约 12ms、初始值约 0.61s，测试总耗时约 3.5–4.3s；10,000 点发现约 39.9s、批量读约 76ms、写约 100ms、创建订阅约 143ms、初始值约 2.59s，测试总耗时 45.37s。已通过 30s Soak 冒烟（1000 点，30 轮读写，30.58s）与正式 1h Soak（1000 点，3603.36s、3540 轮、0 错误；CPU 平均 6.58%/峰值 13.93%，RSS 20 分钟后均值 29,572 KB 无持续增长；证据 `docs/T17-迁移后1小时Soak基线/`，报告 `docs/T17-迁移后1小时Soak基线.md`）。
+
+24 小时混合 Soak 已恢复在 `apps/opcua-server/tests/soak_24h.rs`（`soak_24h_mixed`，`#[ignore]`），支持 `SOAK24_*` 环境变量与网络冻结、配置热更新、Server 重启三类故障注入；Windows 运行与证据归档见 `docs/T6.2-Windows-24小时Soak运行计划.md` 及 `scripts/run_soak_24h.ps1`。**24h 正式测试不在 macOS 本机执行**；本机可用 `SOAK24_SECS=55 SOAK24_FAULT_INTERVAL_SECS=15 SOAK24_NETWORK_FAULT_SECS=5 SOAK24_READ_INTERVAL_SECS=1 SOAK24_WRITE_INTERVAL_SECS=2 cargo test -p opcua-server --test soak_24h soak_24h_mixed -- --ignored --nocapture --test-threads=1` 做短时冒烟（已通过，三类故障各 1 次，测试 62.22s）。
 
 ## 故障注入测试
 

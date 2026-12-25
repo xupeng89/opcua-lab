@@ -2,11 +2,11 @@
 
 > 状态（2026-12-25）：本文件保留作为 P0–P4 历史补全计划与设计记录；**当前真实能力与剩余任务以 `TODO.md` 顶部“当前剩余任务清单”与 `docs/成熟度与演进路线.md` 为准**。文中迁移前 open62541 实现细节、`apps/opcua-server/tests/*` 路径与“全部落地”表述已不代表当前代码。
 >
-> 当前协议栈：`async-opcua = "=0.20.1"` + Tokio；最新本地基线 **695 passed / 0 failed / 6 ignored**（2026-12-25，T17 Soak 测试恢复与冒烟后待提交），`cargo fmt`/`clippy -D warnings` 通过。
+> 当前协议栈：`async-opcua = "=0.20.1"` + Tokio；最新本地基线 **695 passed / 0 failed / 7 ignored**（2026-12-25，T17 24h Soak 恢复与 1h 正式 Soak 后待提交），`cargo fmt`/`clippy -D warnings` 通过；正式 1h Soak 与 CPU/RSS 曲线通过（`docs/T17-迁移后1小时Soak基线.md`）。
 >
 > 当前已落地主线：P0–P3 基础能力在 async-opcua 上重建；自定义 View、多 Server Workspace、Server TUI F1/F2/F3、订阅死区（含百分比）、`modify_intervals`、`modify_deadband`/`modify_item_deadband`（运行期动态改过滤器与失败回滚）、结构类型（嵌套结构、结构数组、可选字段、整值与字段读写、结构历史/SQLite）、37 个标准聚合、事件历史、独立标准 LDS 进程、mDNS、局域网扫描均已有代码与测试。
 >
-> 当前主要未完成/受限（详见 `TODO.md`）：DTSP 对接收敛（T10：T10.1–T10.3 已完成，`--source dtsp` 已接线且旧 `comm-dtsp-source` 已删除，仅剩 T10.4 真实 DTSP 环境手工验收）；完整增量配置热更新仍未实现（T12 已先完成 UI/文档提示一致性修正，T19 已恢复服务端逐点陈旧降级与 `points.toml` 陈旧阈值热更新，见 `TODO.md`）；服务端证书运行时热轮换仍未实现（T13 已完成脚本/安全页/文档与信任提升行为对齐，CRL/OCSP 不生效、服务端 CA 链限制已写入验收矩阵）；类型 `Union`/类型成员嵌套与可选成员（T5.2 续 / T14）；事件历史 `InView`/`RelatedTo`、`HistoryServerCapabilities` 标志、结构点 processed 聚合；Methods 结构体/多维数组/长任务；async-opcua 0.20.1 `ModifyMonitoredItems` 不刷新 EURange（非 Percent 创建后切 Percent 受服务端限制）；迁移后性能/Soak/故障/Windows/CTT 与真实 DTSP 验证（T17）。
+> 当前主要未完成/受限（详见 `TODO.md`）：DTSP 对接收敛（T10：T10.1–T10.3 已完成，`--source dtsp` 已接线且旧 `comm-dtsp-source` 已删除，仅剩 T10.4 真实 DTSP 环境手工验收）；完整增量配置热更新仍未实现（T12 已先完成 UI/文档提示一致性修正，T19 已恢复服务端逐点陈旧降级与 `points.toml` 陈旧阈值热更新，见 `TODO.md`）；服务端证书运行时热轮换仍未实现（T13 已完成脚本/安全页/文档与信任提升行为对齐，CRL/OCSP 不生效、服务端 CA 链限制已写入验收矩阵）；类型 `Union`/类型成员嵌套与可选成员（T5.2 续 / T14）；事件历史 `InView`/`RelatedTo`、`HistoryServerCapabilities` 标志、结构点 processed 聚合；Methods 结构体/多维数组/长任务；async-opcua 0.20.1 `ModifyMonitoredItems` 不刷新 EURange（非 Percent 创建后切 Percent 受服务端限制）；迁移后本地 1h Soak/资源曲线与故障已验证（`docs/T17-迁移后1小时Soak基线.md`），Windows 24h/CTT 与真实 DTSP 待验证（T17）。
 
 ## 1. 现状判定
 

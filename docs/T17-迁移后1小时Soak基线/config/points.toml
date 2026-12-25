@@ -1,0 +1,9005 @@
+[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Stress Process"
+
+[[points]]
+id = "P0"
+parent = "Process"
+browse_name = "P0"
+display_name = "Point 0"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P1"
+parent = "Process"
+browse_name = "P1"
+display_name = "Point 1"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P2"
+parent = "Process"
+browse_name = "P2"
+display_name = "Point 2"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P3"
+parent = "Process"
+browse_name = "P3"
+display_name = "Point 3"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P4"
+parent = "Process"
+browse_name = "P4"
+display_name = "Point 4"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P5"
+parent = "Process"
+browse_name = "P5"
+display_name = "Point 5"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P6"
+parent = "Process"
+browse_name = "P6"
+display_name = "Point 6"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P7"
+parent = "Process"
+browse_name = "P7"
+display_name = "Point 7"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P8"
+parent = "Process"
+browse_name = "P8"
+display_name = "Point 8"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P9"
+parent = "Process"
+browse_name = "P9"
+display_name = "Point 9"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P10"
+parent = "Process"
+browse_name = "P10"
+display_name = "Point 10"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P11"
+parent = "Process"
+browse_name = "P11"
+display_name = "Point 11"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P12"
+parent = "Process"
+browse_name = "P12"
+display_name = "Point 12"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P13"
+parent = "Process"
+browse_name = "P13"
+display_name = "Point 13"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P14"
+parent = "Process"
+browse_name = "P14"
+display_name = "Point 14"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P15"
+parent = "Process"
+browse_name = "P15"
+display_name = "Point 15"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P16"
+parent = "Process"
+browse_name = "P16"
+display_name = "Point 16"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P17"
+parent = "Process"
+browse_name = "P17"
+display_name = "Point 17"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P18"
+parent = "Process"
+browse_name = "P18"
+display_name = "Point 18"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P19"
+parent = "Process"
+browse_name = "P19"
+display_name = "Point 19"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P20"
+parent = "Process"
+browse_name = "P20"
+display_name = "Point 20"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P21"
+parent = "Process"
+browse_name = "P21"
+display_name = "Point 21"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P22"
+parent = "Process"
+browse_name = "P22"
+display_name = "Point 22"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P23"
+parent = "Process"
+browse_name = "P23"
+display_name = "Point 23"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P24"
+parent = "Process"
+browse_name = "P24"
+display_name = "Point 24"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P25"
+parent = "Process"
+browse_name = "P25"
+display_name = "Point 25"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P26"
+parent = "Process"
+browse_name = "P26"
+display_name = "Point 26"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P27"
+parent = "Process"
+browse_name = "P27"
+display_name = "Point 27"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P28"
+parent = "Process"
+browse_name = "P28"
+display_name = "Point 28"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P29"
+parent = "Process"
+browse_name = "P29"
+display_name = "Point 29"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P30"
+parent = "Process"
+browse_name = "P30"
+display_name = "Point 30"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P31"
+parent = "Process"
+browse_name = "P31"
+display_name = "Point 31"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P32"
+parent = "Process"
+browse_name = "P32"
+display_name = "Point 32"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P33"
+parent = "Process"
+browse_name = "P33"
+display_name = "Point 33"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P34"
+parent = "Process"
+browse_name = "P34"
+display_name = "Point 34"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P35"
+parent = "Process"
+browse_name = "P35"
+display_name = "Point 35"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P36"
+parent = "Process"
+browse_name = "P36"
+display_name = "Point 36"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P37"
+parent = "Process"
+browse_name = "P37"
+display_name = "Point 37"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P38"
+parent = "Process"
+browse_name = "P38"
+display_name = "Point 38"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P39"
+parent = "Process"
+browse_name = "P39"
+display_name = "Point 39"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P40"
+parent = "Process"
+browse_name = "P40"
+display_name = "Point 40"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P41"
+parent = "Process"
+browse_name = "P41"
+display_name = "Point 41"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P42"
+parent = "Process"
+browse_name = "P42"
+display_name = "Point 42"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P43"
+parent = "Process"
+browse_name = "P43"
+display_name = "Point 43"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P44"
+parent = "Process"
+browse_name = "P44"
+display_name = "Point 44"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P45"
+parent = "Process"
+browse_name = "P45"
+display_name = "Point 45"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P46"
+parent = "Process"
+browse_name = "P46"
+display_name = "Point 46"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P47"
+parent = "Process"
+browse_name = "P47"
+display_name = "Point 47"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P48"
+parent = "Process"
+browse_name = "P48"
+display_name = "Point 48"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P49"
+parent = "Process"
+browse_name = "P49"
+display_name = "Point 49"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P50"
+parent = "Process"
+browse_name = "P50"
+display_name = "Point 50"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P51"
+parent = "Process"
+browse_name = "P51"
+display_name = "Point 51"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P52"
+parent = "Process"
+browse_name = "P52"
+display_name = "Point 52"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P53"
+parent = "Process"
+browse_name = "P53"
+display_name = "Point 53"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P54"
+parent = "Process"
+browse_name = "P54"
+display_name = "Point 54"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P55"
+parent = "Process"
+browse_name = "P55"
+display_name = "Point 55"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P56"
+parent = "Process"
+browse_name = "P56"
+display_name = "Point 56"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P57"
+parent = "Process"
+browse_name = "P57"
+display_name = "Point 57"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P58"
+parent = "Process"
+browse_name = "P58"
+display_name = "Point 58"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P59"
+parent = "Process"
+browse_name = "P59"
+display_name = "Point 59"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P60"
+parent = "Process"
+browse_name = "P60"
+display_name = "Point 60"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P61"
+parent = "Process"
+browse_name = "P61"
+display_name = "Point 61"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P62"
+parent = "Process"
+browse_name = "P62"
+display_name = "Point 62"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P63"
+parent = "Process"
+browse_name = "P63"
+display_name = "Point 63"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P64"
+parent = "Process"
+browse_name = "P64"
+display_name = "Point 64"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P65"
+parent = "Process"
+browse_name = "P65"
+display_name = "Point 65"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P66"
+parent = "Process"
+browse_name = "P66"
+display_name = "Point 66"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P67"
+parent = "Process"
+browse_name = "P67"
+display_name = "Point 67"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P68"
+parent = "Process"
+browse_name = "P68"
+display_name = "Point 68"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P69"
+parent = "Process"
+browse_name = "P69"
+display_name = "Point 69"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P70"
+parent = "Process"
+browse_name = "P70"
+display_name = "Point 70"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P71"
+parent = "Process"
+browse_name = "P71"
+display_name = "Point 71"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P72"
+parent = "Process"
+browse_name = "P72"
+display_name = "Point 72"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P73"
+parent = "Process"
+browse_name = "P73"
+display_name = "Point 73"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P74"
+parent = "Process"
+browse_name = "P74"
+display_name = "Point 74"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P75"
+parent = "Process"
+browse_name = "P75"
+display_name = "Point 75"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P76"
+parent = "Process"
+browse_name = "P76"
+display_name = "Point 76"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P77"
+parent = "Process"
+browse_name = "P77"
+display_name = "Point 77"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P78"
+parent = "Process"
+browse_name = "P78"
+display_name = "Point 78"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P79"
+parent = "Process"
+browse_name = "P79"
+display_name = "Point 79"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P80"
+parent = "Process"
+browse_name = "P80"
+display_name = "Point 80"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P81"
+parent = "Process"
+browse_name = "P81"
+display_name = "Point 81"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P82"
+parent = "Process"
+browse_name = "P82"
+display_name = "Point 82"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P83"
+parent = "Process"
+browse_name = "P83"
+display_name = "Point 83"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P84"
+parent = "Process"
+browse_name = "P84"
+display_name = "Point 84"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P85"
+parent = "Process"
+browse_name = "P85"
+display_name = "Point 85"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P86"
+parent = "Process"
+browse_name = "P86"
+display_name = "Point 86"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P87"
+parent = "Process"
+browse_name = "P87"
+display_name = "Point 87"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P88"
+parent = "Process"
+browse_name = "P88"
+display_name = "Point 88"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P89"
+parent = "Process"
+browse_name = "P89"
+display_name = "Point 89"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P90"
+parent = "Process"
+browse_name = "P90"
+display_name = "Point 90"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P91"
+parent = "Process"
+browse_name = "P91"
+display_name = "Point 91"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P92"
+parent = "Process"
+browse_name = "P92"
+display_name = "Point 92"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P93"
+parent = "Process"
+browse_name = "P93"
+display_name = "Point 93"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P94"
+parent = "Process"
+browse_name = "P94"
+display_name = "Point 94"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P95"
+parent = "Process"
+browse_name = "P95"
+display_name = "Point 95"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P96"
+parent = "Process"
+browse_name = "P96"
+display_name = "Point 96"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P97"
+parent = "Process"
+browse_name = "P97"
+display_name = "Point 97"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P98"
+parent = "Process"
+browse_name = "P98"
+display_name = "Point 98"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P99"
+parent = "Process"
+browse_name = "P99"
+display_name = "Point 99"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P100"
+parent = "Process"
+browse_name = "P100"
+display_name = "Point 100"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P101"
+parent = "Process"
+browse_name = "P101"
+display_name = "Point 101"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P102"
+parent = "Process"
+browse_name = "P102"
+display_name = "Point 102"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P103"
+parent = "Process"
+browse_name = "P103"
+display_name = "Point 103"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P104"
+parent = "Process"
+browse_name = "P104"
+display_name = "Point 104"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P105"
+parent = "Process"
+browse_name = "P105"
+display_name = "Point 105"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P106"
+parent = "Process"
+browse_name = "P106"
+display_name = "Point 106"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P107"
+parent = "Process"
+browse_name = "P107"
+display_name = "Point 107"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P108"
+parent = "Process"
+browse_name = "P108"
+display_name = "Point 108"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P109"
+parent = "Process"
+browse_name = "P109"
+display_name = "Point 109"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P110"
+parent = "Process"
+browse_name = "P110"
+display_name = "Point 110"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P111"
+parent = "Process"
+browse_name = "P111"
+display_name = "Point 111"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P112"
+parent = "Process"
+browse_name = "P112"
+display_name = "Point 112"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P113"
+parent = "Process"
+browse_name = "P113"
+display_name = "Point 113"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P114"
+parent = "Process"
+browse_name = "P114"
+display_name = "Point 114"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P115"
+parent = "Process"
+browse_name = "P115"
+display_name = "Point 115"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P116"
+parent = "Process"
+browse_name = "P116"
+display_name = "Point 116"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P117"
+parent = "Process"
+browse_name = "P117"
+display_name = "Point 117"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P118"
+parent = "Process"
+browse_name = "P118"
+display_name = "Point 118"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P119"
+parent = "Process"
+browse_name = "P119"
+display_name = "Point 119"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P120"
+parent = "Process"
+browse_name = "P120"
+display_name = "Point 120"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P121"
+parent = "Process"
+browse_name = "P121"
+display_name = "Point 121"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P122"
+parent = "Process"
+browse_name = "P122"
+display_name = "Point 122"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P123"
+parent = "Process"
+browse_name = "P123"
+display_name = "Point 123"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P124"
+parent = "Process"
+browse_name = "P124"
+display_name = "Point 124"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P125"
+parent = "Process"
+browse_name = "P125"
+display_name = "Point 125"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P126"
+parent = "Process"
+browse_name = "P126"
+display_name = "Point 126"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P127"
+parent = "Process"
+browse_name = "P127"
+display_name = "Point 127"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P128"
+parent = "Process"
+browse_name = "P128"
+display_name = "Point 128"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P129"
+parent = "Process"
+browse_name = "P129"
+display_name = "Point 129"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P130"
+parent = "Process"
+browse_name = "P130"
+display_name = "Point 130"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P131"
+parent = "Process"
+browse_name = "P131"
+display_name = "Point 131"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P132"
+parent = "Process"
+browse_name = "P132"
+display_name = "Point 132"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P133"
+parent = "Process"
+browse_name = "P133"
+display_name = "Point 133"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P134"
+parent = "Process"
+browse_name = "P134"
+display_name = "Point 134"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P135"
+parent = "Process"
+browse_name = "P135"
+display_name = "Point 135"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P136"
+parent = "Process"
+browse_name = "P136"
+display_name = "Point 136"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P137"
+parent = "Process"
+browse_name = "P137"
+display_name = "Point 137"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P138"
+parent = "Process"
+browse_name = "P138"
+display_name = "Point 138"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P139"
+parent = "Process"
+browse_name = "P139"
+display_name = "Point 139"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P140"
+parent = "Process"
+browse_name = "P140"
+display_name = "Point 140"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P141"
+parent = "Process"
+browse_name = "P141"
+display_name = "Point 141"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P142"
+parent = "Process"
+browse_name = "P142"
+display_name = "Point 142"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P143"
+parent = "Process"
+browse_name = "P143"
+display_name = "Point 143"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P144"
+parent = "Process"
+browse_name = "P144"
+display_name = "Point 144"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P145"
+parent = "Process"
+browse_name = "P145"
+display_name = "Point 145"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P146"
+parent = "Process"
+browse_name = "P146"
+display_name = "Point 146"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P147"
+parent = "Process"
+browse_name = "P147"
+display_name = "Point 147"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P148"
+parent = "Process"
+browse_name = "P148"
+display_name = "Point 148"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P149"
+parent = "Process"
+browse_name = "P149"
+display_name = "Point 149"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P150"
+parent = "Process"
+browse_name = "P150"
+display_name = "Point 150"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P151"
+parent = "Process"
+browse_name = "P151"
+display_name = "Point 151"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P152"
+parent = "Process"
+browse_name = "P152"
+display_name = "Point 152"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P153"
+parent = "Process"
+browse_name = "P153"
+display_name = "Point 153"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P154"
+parent = "Process"
+browse_name = "P154"
+display_name = "Point 154"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P155"
+parent = "Process"
+browse_name = "P155"
+display_name = "Point 155"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P156"
+parent = "Process"
+browse_name = "P156"
+display_name = "Point 156"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P157"
+parent = "Process"
+browse_name = "P157"
+display_name = "Point 157"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P158"
+parent = "Process"
+browse_name = "P158"
+display_name = "Point 158"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P159"
+parent = "Process"
+browse_name = "P159"
+display_name = "Point 159"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P160"
+parent = "Process"
+browse_name = "P160"
+display_name = "Point 160"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P161"
+parent = "Process"
+browse_name = "P161"
+display_name = "Point 161"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P162"
+parent = "Process"
+browse_name = "P162"
+display_name = "Point 162"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P163"
+parent = "Process"
+browse_name = "P163"
+display_name = "Point 163"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P164"
+parent = "Process"
+browse_name = "P164"
+display_name = "Point 164"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P165"
+parent = "Process"
+browse_name = "P165"
+display_name = "Point 165"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P166"
+parent = "Process"
+browse_name = "P166"
+display_name = "Point 166"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P167"
+parent = "Process"
+browse_name = "P167"
+display_name = "Point 167"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P168"
+parent = "Process"
+browse_name = "P168"
+display_name = "Point 168"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P169"
+parent = "Process"
+browse_name = "P169"
+display_name = "Point 169"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P170"
+parent = "Process"
+browse_name = "P170"
+display_name = "Point 170"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P171"
+parent = "Process"
+browse_name = "P171"
+display_name = "Point 171"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P172"
+parent = "Process"
+browse_name = "P172"
+display_name = "Point 172"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P173"
+parent = "Process"
+browse_name = "P173"
+display_name = "Point 173"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P174"
+parent = "Process"
+browse_name = "P174"
+display_name = "Point 174"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P175"
+parent = "Process"
+browse_name = "P175"
+display_name = "Point 175"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P176"
+parent = "Process"
+browse_name = "P176"
+display_name = "Point 176"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P177"
+parent = "Process"
+browse_name = "P177"
+display_name = "Point 177"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P178"
+parent = "Process"
+browse_name = "P178"
+display_name = "Point 178"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P179"
+parent = "Process"
+browse_name = "P179"
+display_name = "Point 179"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P180"
+parent = "Process"
+browse_name = "P180"
+display_name = "Point 180"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P181"
+parent = "Process"
+browse_name = "P181"
+display_name = "Point 181"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P182"
+parent = "Process"
+browse_name = "P182"
+display_name = "Point 182"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P183"
+parent = "Process"
+browse_name = "P183"
+display_name = "Point 183"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P184"
+parent = "Process"
+browse_name = "P184"
+display_name = "Point 184"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P185"
+parent = "Process"
+browse_name = "P185"
+display_name = "Point 185"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P186"
+parent = "Process"
+browse_name = "P186"
+display_name = "Point 186"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P187"
+parent = "Process"
+browse_name = "P187"
+display_name = "Point 187"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P188"
+parent = "Process"
+browse_name = "P188"
+display_name = "Point 188"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P189"
+parent = "Process"
+browse_name = "P189"
+display_name = "Point 189"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P190"
+parent = "Process"
+browse_name = "P190"
+display_name = "Point 190"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P191"
+parent = "Process"
+browse_name = "P191"
+display_name = "Point 191"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P192"
+parent = "Process"
+browse_name = "P192"
+display_name = "Point 192"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P193"
+parent = "Process"
+browse_name = "P193"
+display_name = "Point 193"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P194"
+parent = "Process"
+browse_name = "P194"
+display_name = "Point 194"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P195"
+parent = "Process"
+browse_name = "P195"
+display_name = "Point 195"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P196"
+parent = "Process"
+browse_name = "P196"
+display_name = "Point 196"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P197"
+parent = "Process"
+browse_name = "P197"
+display_name = "Point 197"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P198"
+parent = "Process"
+browse_name = "P198"
+display_name = "Point 198"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P199"
+parent = "Process"
+browse_name = "P199"
+display_name = "Point 199"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P200"
+parent = "Process"
+browse_name = "P200"
+display_name = "Point 200"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P201"
+parent = "Process"
+browse_name = "P201"
+display_name = "Point 201"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P202"
+parent = "Process"
+browse_name = "P202"
+display_name = "Point 202"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P203"
+parent = "Process"
+browse_name = "P203"
+display_name = "Point 203"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P204"
+parent = "Process"
+browse_name = "P204"
+display_name = "Point 204"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P205"
+parent = "Process"
+browse_name = "P205"
+display_name = "Point 205"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P206"
+parent = "Process"
+browse_name = "P206"
+display_name = "Point 206"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P207"
+parent = "Process"
+browse_name = "P207"
+display_name = "Point 207"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P208"
+parent = "Process"
+browse_name = "P208"
+display_name = "Point 208"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P209"
+parent = "Process"
+browse_name = "P209"
+display_name = "Point 209"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P210"
+parent = "Process"
+browse_name = "P210"
+display_name = "Point 210"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P211"
+parent = "Process"
+browse_name = "P211"
+display_name = "Point 211"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P212"
+parent = "Process"
+browse_name = "P212"
+display_name = "Point 212"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P213"
+parent = "Process"
+browse_name = "P213"
+display_name = "Point 213"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P214"
+parent = "Process"
+browse_name = "P214"
+display_name = "Point 214"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P215"
+parent = "Process"
+browse_name = "P215"
+display_name = "Point 215"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P216"
+parent = "Process"
+browse_name = "P216"
+display_name = "Point 216"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P217"
+parent = "Process"
+browse_name = "P217"
+display_name = "Point 217"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P218"
+parent = "Process"
+browse_name = "P218"
+display_name = "Point 218"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P219"
+parent = "Process"
+browse_name = "P219"
+display_name = "Point 219"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P220"
+parent = "Process"
+browse_name = "P220"
+display_name = "Point 220"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P221"
+parent = "Process"
+browse_name = "P221"
+display_name = "Point 221"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P222"
+parent = "Process"
+browse_name = "P222"
+display_name = "Point 222"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P223"
+parent = "Process"
+browse_name = "P223"
+display_name = "Point 223"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P224"
+parent = "Process"
+browse_name = "P224"
+display_name = "Point 224"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P225"
+parent = "Process"
+browse_name = "P225"
+display_name = "Point 225"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P226"
+parent = "Process"
+browse_name = "P226"
+display_name = "Point 226"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P227"
+parent = "Process"
+browse_name = "P227"
+display_name = "Point 227"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P228"
+parent = "Process"
+browse_name = "P228"
+display_name = "Point 228"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P229"
+parent = "Process"
+browse_name = "P229"
+display_name = "Point 229"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P230"
+parent = "Process"
+browse_name = "P230"
+display_name = "Point 230"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P231"
+parent = "Process"
+browse_name = "P231"
+display_name = "Point 231"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P232"
+parent = "Process"
+browse_name = "P232"
+display_name = "Point 232"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P233"
+parent = "Process"
+browse_name = "P233"
+display_name = "Point 233"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P234"
+parent = "Process"
+browse_name = "P234"
+display_name = "Point 234"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P235"
+parent = "Process"
+browse_name = "P235"
+display_name = "Point 235"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P236"
+parent = "Process"
+browse_name = "P236"
+display_name = "Point 236"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P237"
+parent = "Process"
+browse_name = "P237"
+display_name = "Point 237"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P238"
+parent = "Process"
+browse_name = "P238"
+display_name = "Point 238"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P239"
+parent = "Process"
+browse_name = "P239"
+display_name = "Point 239"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P240"
+parent = "Process"
+browse_name = "P240"
+display_name = "Point 240"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P241"
+parent = "Process"
+browse_name = "P241"
+display_name = "Point 241"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P242"
+parent = "Process"
+browse_name = "P242"
+display_name = "Point 242"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P243"
+parent = "Process"
+browse_name = "P243"
+display_name = "Point 243"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P244"
+parent = "Process"
+browse_name = "P244"
+display_name = "Point 244"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P245"
+parent = "Process"
+browse_name = "P245"
+display_name = "Point 245"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P246"
+parent = "Process"
+browse_name = "P246"
+display_name = "Point 246"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P247"
+parent = "Process"
+browse_name = "P247"
+display_name = "Point 247"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P248"
+parent = "Process"
+browse_name = "P248"
+display_name = "Point 248"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P249"
+parent = "Process"
+browse_name = "P249"
+display_name = "Point 249"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P250"
+parent = "Process"
+browse_name = "P250"
+display_name = "Point 250"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P251"
+parent = "Process"
+browse_name = "P251"
+display_name = "Point 251"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P252"
+parent = "Process"
+browse_name = "P252"
+display_name = "Point 252"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P253"
+parent = "Process"
+browse_name = "P253"
+display_name = "Point 253"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P254"
+parent = "Process"
+browse_name = "P254"
+display_name = "Point 254"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P255"
+parent = "Process"
+browse_name = "P255"
+display_name = "Point 255"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P256"
+parent = "Process"
+browse_name = "P256"
+display_name = "Point 256"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P257"
+parent = "Process"
+browse_name = "P257"
+display_name = "Point 257"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P258"
+parent = "Process"
+browse_name = "P258"
+display_name = "Point 258"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P259"
+parent = "Process"
+browse_name = "P259"
+display_name = "Point 259"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P260"
+parent = "Process"
+browse_name = "P260"
+display_name = "Point 260"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P261"
+parent = "Process"
+browse_name = "P261"
+display_name = "Point 261"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P262"
+parent = "Process"
+browse_name = "P262"
+display_name = "Point 262"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P263"
+parent = "Process"
+browse_name = "P263"
+display_name = "Point 263"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P264"
+parent = "Process"
+browse_name = "P264"
+display_name = "Point 264"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P265"
+parent = "Process"
+browse_name = "P265"
+display_name = "Point 265"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P266"
+parent = "Process"
+browse_name = "P266"
+display_name = "Point 266"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P267"
+parent = "Process"
+browse_name = "P267"
+display_name = "Point 267"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P268"
+parent = "Process"
+browse_name = "P268"
+display_name = "Point 268"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P269"
+parent = "Process"
+browse_name = "P269"
+display_name = "Point 269"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P270"
+parent = "Process"
+browse_name = "P270"
+display_name = "Point 270"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P271"
+parent = "Process"
+browse_name = "P271"
+display_name = "Point 271"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P272"
+parent = "Process"
+browse_name = "P272"
+display_name = "Point 272"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P273"
+parent = "Process"
+browse_name = "P273"
+display_name = "Point 273"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P274"
+parent = "Process"
+browse_name = "P274"
+display_name = "Point 274"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P275"
+parent = "Process"
+browse_name = "P275"
+display_name = "Point 275"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P276"
+parent = "Process"
+browse_name = "P276"
+display_name = "Point 276"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P277"
+parent = "Process"
+browse_name = "P277"
+display_name = "Point 277"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P278"
+parent = "Process"
+browse_name = "P278"
+display_name = "Point 278"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P279"
+parent = "Process"
+browse_name = "P279"
+display_name = "Point 279"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P280"
+parent = "Process"
+browse_name = "P280"
+display_name = "Point 280"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P281"
+parent = "Process"
+browse_name = "P281"
+display_name = "Point 281"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P282"
+parent = "Process"
+browse_name = "P282"
+display_name = "Point 282"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P283"
+parent = "Process"
+browse_name = "P283"
+display_name = "Point 283"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P284"
+parent = "Process"
+browse_name = "P284"
+display_name = "Point 284"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P285"
+parent = "Process"
+browse_name = "P285"
+display_name = "Point 285"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P286"
+parent = "Process"
+browse_name = "P286"
+display_name = "Point 286"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P287"
+parent = "Process"
+browse_name = "P287"
+display_name = "Point 287"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P288"
+parent = "Process"
+browse_name = "P288"
+display_name = "Point 288"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P289"
+parent = "Process"
+browse_name = "P289"
+display_name = "Point 289"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P290"
+parent = "Process"
+browse_name = "P290"
+display_name = "Point 290"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P291"
+parent = "Process"
+browse_name = "P291"
+display_name = "Point 291"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P292"
+parent = "Process"
+browse_name = "P292"
+display_name = "Point 292"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P293"
+parent = "Process"
+browse_name = "P293"
+display_name = "Point 293"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P294"
+parent = "Process"
+browse_name = "P294"
+display_name = "Point 294"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P295"
+parent = "Process"
+browse_name = "P295"
+display_name = "Point 295"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P296"
+parent = "Process"
+browse_name = "P296"
+display_name = "Point 296"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P297"
+parent = "Process"
+browse_name = "P297"
+display_name = "Point 297"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P298"
+parent = "Process"
+browse_name = "P298"
+display_name = "Point 298"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P299"
+parent = "Process"
+browse_name = "P299"
+display_name = "Point 299"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P300"
+parent = "Process"
+browse_name = "P300"
+display_name = "Point 300"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P301"
+parent = "Process"
+browse_name = "P301"
+display_name = "Point 301"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P302"
+parent = "Process"
+browse_name = "P302"
+display_name = "Point 302"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P303"
+parent = "Process"
+browse_name = "P303"
+display_name = "Point 303"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P304"
+parent = "Process"
+browse_name = "P304"
+display_name = "Point 304"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P305"
+parent = "Process"
+browse_name = "P305"
+display_name = "Point 305"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P306"
+parent = "Process"
+browse_name = "P306"
+display_name = "Point 306"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P307"
+parent = "Process"
+browse_name = "P307"
+display_name = "Point 307"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P308"
+parent = "Process"
+browse_name = "P308"
+display_name = "Point 308"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P309"
+parent = "Process"
+browse_name = "P309"
+display_name = "Point 309"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P310"
+parent = "Process"
+browse_name = "P310"
+display_name = "Point 310"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P311"
+parent = "Process"
+browse_name = "P311"
+display_name = "Point 311"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P312"
+parent = "Process"
+browse_name = "P312"
+display_name = "Point 312"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P313"
+parent = "Process"
+browse_name = "P313"
+display_name = "Point 313"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P314"
+parent = "Process"
+browse_name = "P314"
+display_name = "Point 314"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P315"
+parent = "Process"
+browse_name = "P315"
+display_name = "Point 315"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P316"
+parent = "Process"
+browse_name = "P316"
+display_name = "Point 316"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P317"
+parent = "Process"
+browse_name = "P317"
+display_name = "Point 317"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P318"
+parent = "Process"
+browse_name = "P318"
+display_name = "Point 318"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P319"
+parent = "Process"
+browse_name = "P319"
+display_name = "Point 319"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P320"
+parent = "Process"
+browse_name = "P320"
+display_name = "Point 320"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P321"
+parent = "Process"
+browse_name = "P321"
+display_name = "Point 321"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P322"
+parent = "Process"
+browse_name = "P322"
+display_name = "Point 322"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P323"
+parent = "Process"
+browse_name = "P323"
+display_name = "Point 323"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P324"
+parent = "Process"
+browse_name = "P324"
+display_name = "Point 324"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P325"
+parent = "Process"
+browse_name = "P325"
+display_name = "Point 325"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P326"
+parent = "Process"
+browse_name = "P326"
+display_name = "Point 326"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P327"
+parent = "Process"
+browse_name = "P327"
+display_name = "Point 327"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P328"
+parent = "Process"
+browse_name = "P328"
+display_name = "Point 328"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P329"
+parent = "Process"
+browse_name = "P329"
+display_name = "Point 329"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P330"
+parent = "Process"
+browse_name = "P330"
+display_name = "Point 330"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P331"
+parent = "Process"
+browse_name = "P331"
+display_name = "Point 331"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P332"
+parent = "Process"
+browse_name = "P332"
+display_name = "Point 332"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P333"
+parent = "Process"
+browse_name = "P333"
+display_name = "Point 333"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P334"
+parent = "Process"
+browse_name = "P334"
+display_name = "Point 334"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P335"
+parent = "Process"
+browse_name = "P335"
+display_name = "Point 335"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P336"
+parent = "Process"
+browse_name = "P336"
+display_name = "Point 336"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P337"
+parent = "Process"
+browse_name = "P337"
+display_name = "Point 337"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P338"
+parent = "Process"
+browse_name = "P338"
+display_name = "Point 338"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P339"
+parent = "Process"
+browse_name = "P339"
+display_name = "Point 339"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P340"
+parent = "Process"
+browse_name = "P340"
+display_name = "Point 340"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P341"
+parent = "Process"
+browse_name = "P341"
+display_name = "Point 341"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P342"
+parent = "Process"
+browse_name = "P342"
+display_name = "Point 342"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P343"
+parent = "Process"
+browse_name = "P343"
+display_name = "Point 343"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P344"
+parent = "Process"
+browse_name = "P344"
+display_name = "Point 344"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P345"
+parent = "Process"
+browse_name = "P345"
+display_name = "Point 345"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P346"
+parent = "Process"
+browse_name = "P346"
+display_name = "Point 346"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P347"
+parent = "Process"
+browse_name = "P347"
+display_name = "Point 347"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P348"
+parent = "Process"
+browse_name = "P348"
+display_name = "Point 348"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P349"
+parent = "Process"
+browse_name = "P349"
+display_name = "Point 349"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P350"
+parent = "Process"
+browse_name = "P350"
+display_name = "Point 350"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P351"
+parent = "Process"
+browse_name = "P351"
+display_name = "Point 351"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P352"
+parent = "Process"
+browse_name = "P352"
+display_name = "Point 352"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P353"
+parent = "Process"
+browse_name = "P353"
+display_name = "Point 353"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P354"
+parent = "Process"
+browse_name = "P354"
+display_name = "Point 354"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P355"
+parent = "Process"
+browse_name = "P355"
+display_name = "Point 355"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P356"
+parent = "Process"
+browse_name = "P356"
+display_name = "Point 356"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P357"
+parent = "Process"
+browse_name = "P357"
+display_name = "Point 357"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P358"
+parent = "Process"
+browse_name = "P358"
+display_name = "Point 358"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P359"
+parent = "Process"
+browse_name = "P359"
+display_name = "Point 359"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P360"
+parent = "Process"
+browse_name = "P360"
+display_name = "Point 360"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P361"
+parent = "Process"
+browse_name = "P361"
+display_name = "Point 361"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P362"
+parent = "Process"
+browse_name = "P362"
+display_name = "Point 362"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P363"
+parent = "Process"
+browse_name = "P363"
+display_name = "Point 363"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P364"
+parent = "Process"
+browse_name = "P364"
+display_name = "Point 364"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P365"
+parent = "Process"
+browse_name = "P365"
+display_name = "Point 365"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P366"
+parent = "Process"
+browse_name = "P366"
+display_name = "Point 366"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P367"
+parent = "Process"
+browse_name = "P367"
+display_name = "Point 367"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P368"
+parent = "Process"
+browse_name = "P368"
+display_name = "Point 368"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P369"
+parent = "Process"
+browse_name = "P369"
+display_name = "Point 369"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P370"
+parent = "Process"
+browse_name = "P370"
+display_name = "Point 370"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P371"
+parent = "Process"
+browse_name = "P371"
+display_name = "Point 371"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P372"
+parent = "Process"
+browse_name = "P372"
+display_name = "Point 372"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P373"
+parent = "Process"
+browse_name = "P373"
+display_name = "Point 373"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P374"
+parent = "Process"
+browse_name = "P374"
+display_name = "Point 374"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P375"
+parent = "Process"
+browse_name = "P375"
+display_name = "Point 375"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P376"
+parent = "Process"
+browse_name = "P376"
+display_name = "Point 376"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P377"
+parent = "Process"
+browse_name = "P377"
+display_name = "Point 377"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P378"
+parent = "Process"
+browse_name = "P378"
+display_name = "Point 378"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P379"
+parent = "Process"
+browse_name = "P379"
+display_name = "Point 379"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P380"
+parent = "Process"
+browse_name = "P380"
+display_name = "Point 380"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P381"
+parent = "Process"
+browse_name = "P381"
+display_name = "Point 381"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P382"
+parent = "Process"
+browse_name = "P382"
+display_name = "Point 382"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P383"
+parent = "Process"
+browse_name = "P383"
+display_name = "Point 383"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P384"
+parent = "Process"
+browse_name = "P384"
+display_name = "Point 384"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P385"
+parent = "Process"
+browse_name = "P385"
+display_name = "Point 385"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P386"
+parent = "Process"
+browse_name = "P386"
+display_name = "Point 386"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P387"
+parent = "Process"
+browse_name = "P387"
+display_name = "Point 387"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P388"
+parent = "Process"
+browse_name = "P388"
+display_name = "Point 388"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P389"
+parent = "Process"
+browse_name = "P389"
+display_name = "Point 389"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P390"
+parent = "Process"
+browse_name = "P390"
+display_name = "Point 390"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P391"
+parent = "Process"
+browse_name = "P391"
+display_name = "Point 391"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P392"
+parent = "Process"
+browse_name = "P392"
+display_name = "Point 392"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P393"
+parent = "Process"
+browse_name = "P393"
+display_name = "Point 393"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P394"
+parent = "Process"
+browse_name = "P394"
+display_name = "Point 394"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P395"
+parent = "Process"
+browse_name = "P395"
+display_name = "Point 395"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P396"
+parent = "Process"
+browse_name = "P396"
+display_name = "Point 396"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P397"
+parent = "Process"
+browse_name = "P397"
+display_name = "Point 397"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P398"
+parent = "Process"
+browse_name = "P398"
+display_name = "Point 398"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P399"
+parent = "Process"
+browse_name = "P399"
+display_name = "Point 399"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P400"
+parent = "Process"
+browse_name = "P400"
+display_name = "Point 400"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P401"
+parent = "Process"
+browse_name = "P401"
+display_name = "Point 401"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P402"
+parent = "Process"
+browse_name = "P402"
+display_name = "Point 402"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P403"
+parent = "Process"
+browse_name = "P403"
+display_name = "Point 403"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P404"
+parent = "Process"
+browse_name = "P404"
+display_name = "Point 404"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P405"
+parent = "Process"
+browse_name = "P405"
+display_name = "Point 405"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P406"
+parent = "Process"
+browse_name = "P406"
+display_name = "Point 406"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P407"
+parent = "Process"
+browse_name = "P407"
+display_name = "Point 407"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P408"
+parent = "Process"
+browse_name = "P408"
+display_name = "Point 408"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P409"
+parent = "Process"
+browse_name = "P409"
+display_name = "Point 409"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P410"
+parent = "Process"
+browse_name = "P410"
+display_name = "Point 410"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P411"
+parent = "Process"
+browse_name = "P411"
+display_name = "Point 411"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P412"
+parent = "Process"
+browse_name = "P412"
+display_name = "Point 412"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P413"
+parent = "Process"
+browse_name = "P413"
+display_name = "Point 413"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P414"
+parent = "Process"
+browse_name = "P414"
+display_name = "Point 414"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P415"
+parent = "Process"
+browse_name = "P415"
+display_name = "Point 415"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P416"
+parent = "Process"
+browse_name = "P416"
+display_name = "Point 416"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P417"
+parent = "Process"
+browse_name = "P417"
+display_name = "Point 417"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P418"
+parent = "Process"
+browse_name = "P418"
+display_name = "Point 418"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P419"
+parent = "Process"
+browse_name = "P419"
+display_name = "Point 419"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P420"
+parent = "Process"
+browse_name = "P420"
+display_name = "Point 420"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P421"
+parent = "Process"
+browse_name = "P421"
+display_name = "Point 421"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P422"
+parent = "Process"
+browse_name = "P422"
+display_name = "Point 422"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P423"
+parent = "Process"
+browse_name = "P423"
+display_name = "Point 423"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P424"
+parent = "Process"
+browse_name = "P424"
+display_name = "Point 424"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P425"
+parent = "Process"
+browse_name = "P425"
+display_name = "Point 425"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P426"
+parent = "Process"
+browse_name = "P426"
+display_name = "Point 426"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P427"
+parent = "Process"
+browse_name = "P427"
+display_name = "Point 427"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P428"
+parent = "Process"
+browse_name = "P428"
+display_name = "Point 428"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P429"
+parent = "Process"
+browse_name = "P429"
+display_name = "Point 429"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P430"
+parent = "Process"
+browse_name = "P430"
+display_name = "Point 430"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P431"
+parent = "Process"
+browse_name = "P431"
+display_name = "Point 431"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P432"
+parent = "Process"
+browse_name = "P432"
+display_name = "Point 432"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P433"
+parent = "Process"
+browse_name = "P433"
+display_name = "Point 433"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P434"
+parent = "Process"
+browse_name = "P434"
+display_name = "Point 434"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P435"
+parent = "Process"
+browse_name = "P435"
+display_name = "Point 435"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P436"
+parent = "Process"
+browse_name = "P436"
+display_name = "Point 436"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P437"
+parent = "Process"
+browse_name = "P437"
+display_name = "Point 437"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P438"
+parent = "Process"
+browse_name = "P438"
+display_name = "Point 438"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P439"
+parent = "Process"
+browse_name = "P439"
+display_name = "Point 439"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P440"
+parent = "Process"
+browse_name = "P440"
+display_name = "Point 440"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P441"
+parent = "Process"
+browse_name = "P441"
+display_name = "Point 441"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P442"
+parent = "Process"
+browse_name = "P442"
+display_name = "Point 442"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P443"
+parent = "Process"
+browse_name = "P443"
+display_name = "Point 443"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P444"
+parent = "Process"
+browse_name = "P444"
+display_name = "Point 444"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P445"
+parent = "Process"
+browse_name = "P445"
+display_name = "Point 445"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P446"
+parent = "Process"
+browse_name = "P446"
+display_name = "Point 446"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P447"
+parent = "Process"
+browse_name = "P447"
+display_name = "Point 447"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P448"
+parent = "Process"
+browse_name = "P448"
+display_name = "Point 448"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P449"
+parent = "Process"
+browse_name = "P449"
+display_name = "Point 449"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P450"
+parent = "Process"
+browse_name = "P450"
+display_name = "Point 450"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P451"
+parent = "Process"
+browse_name = "P451"
+display_name = "Point 451"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P452"
+parent = "Process"
+browse_name = "P452"
+display_name = "Point 452"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P453"
+parent = "Process"
+browse_name = "P453"
+display_name = "Point 453"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P454"
+parent = "Process"
+browse_name = "P454"
+display_name = "Point 454"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P455"
+parent = "Process"
+browse_name = "P455"
+display_name = "Point 455"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P456"
+parent = "Process"
+browse_name = "P456"
+display_name = "Point 456"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P457"
+parent = "Process"
+browse_name = "P457"
+display_name = "Point 457"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P458"
+parent = "Process"
+browse_name = "P458"
+display_name = "Point 458"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P459"
+parent = "Process"
+browse_name = "P459"
+display_name = "Point 459"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P460"
+parent = "Process"
+browse_name = "P460"
+display_name = "Point 460"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P461"
+parent = "Process"
+browse_name = "P461"
+display_name = "Point 461"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P462"
+parent = "Process"
+browse_name = "P462"
+display_name = "Point 462"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P463"
+parent = "Process"
+browse_name = "P463"
+display_name = "Point 463"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P464"
+parent = "Process"
+browse_name = "P464"
+display_name = "Point 464"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P465"
+parent = "Process"
+browse_name = "P465"
+display_name = "Point 465"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P466"
+parent = "Process"
+browse_name = "P466"
+display_name = "Point 466"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P467"
+parent = "Process"
+browse_name = "P467"
+display_name = "Point 467"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P468"
+parent = "Process"
+browse_name = "P468"
+display_name = "Point 468"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P469"
+parent = "Process"
+browse_name = "P469"
+display_name = "Point 469"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P470"
+parent = "Process"
+browse_name = "P470"
+display_name = "Point 470"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P471"
+parent = "Process"
+browse_name = "P471"
+display_name = "Point 471"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P472"
+parent = "Process"
+browse_name = "P472"
+display_name = "Point 472"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P473"
+parent = "Process"
+browse_name = "P473"
+display_name = "Point 473"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P474"
+parent = "Process"
+browse_name = "P474"
+display_name = "Point 474"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P475"
+parent = "Process"
+browse_name = "P475"
+display_name = "Point 475"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P476"
+parent = "Process"
+browse_name = "P476"
+display_name = "Point 476"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P477"
+parent = "Process"
+browse_name = "P477"
+display_name = "Point 477"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P478"
+parent = "Process"
+browse_name = "P478"
+display_name = "Point 478"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P479"
+parent = "Process"
+browse_name = "P479"
+display_name = "Point 479"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P480"
+parent = "Process"
+browse_name = "P480"
+display_name = "Point 480"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P481"
+parent = "Process"
+browse_name = "P481"
+display_name = "Point 481"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P482"
+parent = "Process"
+browse_name = "P482"
+display_name = "Point 482"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P483"
+parent = "Process"
+browse_name = "P483"
+display_name = "Point 483"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P484"
+parent = "Process"
+browse_name = "P484"
+display_name = "Point 484"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P485"
+parent = "Process"
+browse_name = "P485"
+display_name = "Point 485"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P486"
+parent = "Process"
+browse_name = "P486"
+display_name = "Point 486"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P487"
+parent = "Process"
+browse_name = "P487"
+display_name = "Point 487"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P488"
+parent = "Process"
+browse_name = "P488"
+display_name = "Point 488"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P489"
+parent = "Process"
+browse_name = "P489"
+display_name = "Point 489"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P490"
+parent = "Process"
+browse_name = "P490"
+display_name = "Point 490"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P491"
+parent = "Process"
+browse_name = "P491"
+display_name = "Point 491"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P492"
+parent = "Process"
+browse_name = "P492"
+display_name = "Point 492"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P493"
+parent = "Process"
+browse_name = "P493"
+display_name = "Point 493"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P494"
+parent = "Process"
+browse_name = "P494"
+display_name = "Point 494"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P495"
+parent = "Process"
+browse_name = "P495"
+display_name = "Point 495"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P496"
+parent = "Process"
+browse_name = "P496"
+display_name = "Point 496"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P497"
+parent = "Process"
+browse_name = "P497"
+display_name = "Point 497"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P498"
+parent = "Process"
+browse_name = "P498"
+display_name = "Point 498"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P499"
+parent = "Process"
+browse_name = "P499"
+display_name = "Point 499"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P500"
+parent = "Process"
+browse_name = "P500"
+display_name = "Point 500"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P501"
+parent = "Process"
+browse_name = "P501"
+display_name = "Point 501"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P502"
+parent = "Process"
+browse_name = "P502"
+display_name = "Point 502"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P503"
+parent = "Process"
+browse_name = "P503"
+display_name = "Point 503"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P504"
+parent = "Process"
+browse_name = "P504"
+display_name = "Point 504"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P505"
+parent = "Process"
+browse_name = "P505"
+display_name = "Point 505"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P506"
+parent = "Process"
+browse_name = "P506"
+display_name = "Point 506"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P507"
+parent = "Process"
+browse_name = "P507"
+display_name = "Point 507"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P508"
+parent = "Process"
+browse_name = "P508"
+display_name = "Point 508"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P509"
+parent = "Process"
+browse_name = "P509"
+display_name = "Point 509"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P510"
+parent = "Process"
+browse_name = "P510"
+display_name = "Point 510"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P511"
+parent = "Process"
+browse_name = "P511"
+display_name = "Point 511"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P512"
+parent = "Process"
+browse_name = "P512"
+display_name = "Point 512"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P513"
+parent = "Process"
+browse_name = "P513"
+display_name = "Point 513"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P514"
+parent = "Process"
+browse_name = "P514"
+display_name = "Point 514"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P515"
+parent = "Process"
+browse_name = "P515"
+display_name = "Point 515"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P516"
+parent = "Process"
+browse_name = "P516"
+display_name = "Point 516"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P517"
+parent = "Process"
+browse_name = "P517"
+display_name = "Point 517"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P518"
+parent = "Process"
+browse_name = "P518"
+display_name = "Point 518"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P519"
+parent = "Process"
+browse_name = "P519"
+display_name = "Point 519"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P520"
+parent = "Process"
+browse_name = "P520"
+display_name = "Point 520"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P521"
+parent = "Process"
+browse_name = "P521"
+display_name = "Point 521"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P522"
+parent = "Process"
+browse_name = "P522"
+display_name = "Point 522"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P523"
+parent = "Process"
+browse_name = "P523"
+display_name = "Point 523"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P524"
+parent = "Process"
+browse_name = "P524"
+display_name = "Point 524"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P525"
+parent = "Process"
+browse_name = "P525"
+display_name = "Point 525"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P526"
+parent = "Process"
+browse_name = "P526"
+display_name = "Point 526"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P527"
+parent = "Process"
+browse_name = "P527"
+display_name = "Point 527"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P528"
+parent = "Process"
+browse_name = "P528"
+display_name = "Point 528"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P529"
+parent = "Process"
+browse_name = "P529"
+display_name = "Point 529"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P530"
+parent = "Process"
+browse_name = "P530"
+display_name = "Point 530"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P531"
+parent = "Process"
+browse_name = "P531"
+display_name = "Point 531"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P532"
+parent = "Process"
+browse_name = "P532"
+display_name = "Point 532"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P533"
+parent = "Process"
+browse_name = "P533"
+display_name = "Point 533"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P534"
+parent = "Process"
+browse_name = "P534"
+display_name = "Point 534"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P535"
+parent = "Process"
+browse_name = "P535"
+display_name = "Point 535"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P536"
+parent = "Process"
+browse_name = "P536"
+display_name = "Point 536"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P537"
+parent = "Process"
+browse_name = "P537"
+display_name = "Point 537"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P538"
+parent = "Process"
+browse_name = "P538"
+display_name = "Point 538"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P539"
+parent = "Process"
+browse_name = "P539"
+display_name = "Point 539"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P540"
+parent = "Process"
+browse_name = "P540"
+display_name = "Point 540"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P541"
+parent = "Process"
+browse_name = "P541"
+display_name = "Point 541"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P542"
+parent = "Process"
+browse_name = "P542"
+display_name = "Point 542"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P543"
+parent = "Process"
+browse_name = "P543"
+display_name = "Point 543"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P544"
+parent = "Process"
+browse_name = "P544"
+display_name = "Point 544"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P545"
+parent = "Process"
+browse_name = "P545"
+display_name = "Point 545"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P546"
+parent = "Process"
+browse_name = "P546"
+display_name = "Point 546"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P547"
+parent = "Process"
+browse_name = "P547"
+display_name = "Point 547"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P548"
+parent = "Process"
+browse_name = "P548"
+display_name = "Point 548"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P549"
+parent = "Process"
+browse_name = "P549"
+display_name = "Point 549"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P550"
+parent = "Process"
+browse_name = "P550"
+display_name = "Point 550"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P551"
+parent = "Process"
+browse_name = "P551"
+display_name = "Point 551"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P552"
+parent = "Process"
+browse_name = "P552"
+display_name = "Point 552"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P553"
+parent = "Process"
+browse_name = "P553"
+display_name = "Point 553"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P554"
+parent = "Process"
+browse_name = "P554"
+display_name = "Point 554"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P555"
+parent = "Process"
+browse_name = "P555"
+display_name = "Point 555"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P556"
+parent = "Process"
+browse_name = "P556"
+display_name = "Point 556"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P557"
+parent = "Process"
+browse_name = "P557"
+display_name = "Point 557"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P558"
+parent = "Process"
+browse_name = "P558"
+display_name = "Point 558"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P559"
+parent = "Process"
+browse_name = "P559"
+display_name = "Point 559"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P560"
+parent = "Process"
+browse_name = "P560"
+display_name = "Point 560"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P561"
+parent = "Process"
+browse_name = "P561"
+display_name = "Point 561"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P562"
+parent = "Process"
+browse_name = "P562"
+display_name = "Point 562"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P563"
+parent = "Process"
+browse_name = "P563"
+display_name = "Point 563"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P564"
+parent = "Process"
+browse_name = "P564"
+display_name = "Point 564"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P565"
+parent = "Process"
+browse_name = "P565"
+display_name = "Point 565"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P566"
+parent = "Process"
+browse_name = "P566"
+display_name = "Point 566"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P567"
+parent = "Process"
+browse_name = "P567"
+display_name = "Point 567"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P568"
+parent = "Process"
+browse_name = "P568"
+display_name = "Point 568"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P569"
+parent = "Process"
+browse_name = "P569"
+display_name = "Point 569"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P570"
+parent = "Process"
+browse_name = "P570"
+display_name = "Point 570"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P571"
+parent = "Process"
+browse_name = "P571"
+display_name = "Point 571"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P572"
+parent = "Process"
+browse_name = "P572"
+display_name = "Point 572"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P573"
+parent = "Process"
+browse_name = "P573"
+display_name = "Point 573"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P574"
+parent = "Process"
+browse_name = "P574"
+display_name = "Point 574"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P575"
+parent = "Process"
+browse_name = "P575"
+display_name = "Point 575"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P576"
+parent = "Process"
+browse_name = "P576"
+display_name = "Point 576"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P577"
+parent = "Process"
+browse_name = "P577"
+display_name = "Point 577"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P578"
+parent = "Process"
+browse_name = "P578"
+display_name = "Point 578"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P579"
+parent = "Process"
+browse_name = "P579"
+display_name = "Point 579"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P580"
+parent = "Process"
+browse_name = "P580"
+display_name = "Point 580"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P581"
+parent = "Process"
+browse_name = "P581"
+display_name = "Point 581"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P582"
+parent = "Process"
+browse_name = "P582"
+display_name = "Point 582"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P583"
+parent = "Process"
+browse_name = "P583"
+display_name = "Point 583"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P584"
+parent = "Process"
+browse_name = "P584"
+display_name = "Point 584"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P585"
+parent = "Process"
+browse_name = "P585"
+display_name = "Point 585"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P586"
+parent = "Process"
+browse_name = "P586"
+display_name = "Point 586"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P587"
+parent = "Process"
+browse_name = "P587"
+display_name = "Point 587"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P588"
+parent = "Process"
+browse_name = "P588"
+display_name = "Point 588"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P589"
+parent = "Process"
+browse_name = "P589"
+display_name = "Point 589"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P590"
+parent = "Process"
+browse_name = "P590"
+display_name = "Point 590"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P591"
+parent = "Process"
+browse_name = "P591"
+display_name = "Point 591"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P592"
+parent = "Process"
+browse_name = "P592"
+display_name = "Point 592"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P593"
+parent = "Process"
+browse_name = "P593"
+display_name = "Point 593"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P594"
+parent = "Process"
+browse_name = "P594"
+display_name = "Point 594"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P595"
+parent = "Process"
+browse_name = "P595"
+display_name = "Point 595"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P596"
+parent = "Process"
+browse_name = "P596"
+display_name = "Point 596"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P597"
+parent = "Process"
+browse_name = "P597"
+display_name = "Point 597"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P598"
+parent = "Process"
+browse_name = "P598"
+display_name = "Point 598"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P599"
+parent = "Process"
+browse_name = "P599"
+display_name = "Point 599"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P600"
+parent = "Process"
+browse_name = "P600"
+display_name = "Point 600"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P601"
+parent = "Process"
+browse_name = "P601"
+display_name = "Point 601"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P602"
+parent = "Process"
+browse_name = "P602"
+display_name = "Point 602"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P603"
+parent = "Process"
+browse_name = "P603"
+display_name = "Point 603"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P604"
+parent = "Process"
+browse_name = "P604"
+display_name = "Point 604"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P605"
+parent = "Process"
+browse_name = "P605"
+display_name = "Point 605"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P606"
+parent = "Process"
+browse_name = "P606"
+display_name = "Point 606"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P607"
+parent = "Process"
+browse_name = "P607"
+display_name = "Point 607"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P608"
+parent = "Process"
+browse_name = "P608"
+display_name = "Point 608"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P609"
+parent = "Process"
+browse_name = "P609"
+display_name = "Point 609"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P610"
+parent = "Process"
+browse_name = "P610"
+display_name = "Point 610"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P611"
+parent = "Process"
+browse_name = "P611"
+display_name = "Point 611"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P612"
+parent = "Process"
+browse_name = "P612"
+display_name = "Point 612"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P613"
+parent = "Process"
+browse_name = "P613"
+display_name = "Point 613"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P614"
+parent = "Process"
+browse_name = "P614"
+display_name = "Point 614"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P615"
+parent = "Process"
+browse_name = "P615"
+display_name = "Point 615"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P616"
+parent = "Process"
+browse_name = "P616"
+display_name = "Point 616"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P617"
+parent = "Process"
+browse_name = "P617"
+display_name = "Point 617"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P618"
+parent = "Process"
+browse_name = "P618"
+display_name = "Point 618"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P619"
+parent = "Process"
+browse_name = "P619"
+display_name = "Point 619"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P620"
+parent = "Process"
+browse_name = "P620"
+display_name = "Point 620"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P621"
+parent = "Process"
+browse_name = "P621"
+display_name = "Point 621"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P622"
+parent = "Process"
+browse_name = "P622"
+display_name = "Point 622"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P623"
+parent = "Process"
+browse_name = "P623"
+display_name = "Point 623"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P624"
+parent = "Process"
+browse_name = "P624"
+display_name = "Point 624"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P625"
+parent = "Process"
+browse_name = "P625"
+display_name = "Point 625"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P626"
+parent = "Process"
+browse_name = "P626"
+display_name = "Point 626"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P627"
+parent = "Process"
+browse_name = "P627"
+display_name = "Point 627"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P628"
+parent = "Process"
+browse_name = "P628"
+display_name = "Point 628"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P629"
+parent = "Process"
+browse_name = "P629"
+display_name = "Point 629"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P630"
+parent = "Process"
+browse_name = "P630"
+display_name = "Point 630"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P631"
+parent = "Process"
+browse_name = "P631"
+display_name = "Point 631"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P632"
+parent = "Process"
+browse_name = "P632"
+display_name = "Point 632"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P633"
+parent = "Process"
+browse_name = "P633"
+display_name = "Point 633"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P634"
+parent = "Process"
+browse_name = "P634"
+display_name = "Point 634"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P635"
+parent = "Process"
+browse_name = "P635"
+display_name = "Point 635"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P636"
+parent = "Process"
+browse_name = "P636"
+display_name = "Point 636"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P637"
+parent = "Process"
+browse_name = "P637"
+display_name = "Point 637"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P638"
+parent = "Process"
+browse_name = "P638"
+display_name = "Point 638"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P639"
+parent = "Process"
+browse_name = "P639"
+display_name = "Point 639"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P640"
+parent = "Process"
+browse_name = "P640"
+display_name = "Point 640"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P641"
+parent = "Process"
+browse_name = "P641"
+display_name = "Point 641"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P642"
+parent = "Process"
+browse_name = "P642"
+display_name = "Point 642"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P643"
+parent = "Process"
+browse_name = "P643"
+display_name = "Point 643"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P644"
+parent = "Process"
+browse_name = "P644"
+display_name = "Point 644"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P645"
+parent = "Process"
+browse_name = "P645"
+display_name = "Point 645"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P646"
+parent = "Process"
+browse_name = "P646"
+display_name = "Point 646"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P647"
+parent = "Process"
+browse_name = "P647"
+display_name = "Point 647"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P648"
+parent = "Process"
+browse_name = "P648"
+display_name = "Point 648"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P649"
+parent = "Process"
+browse_name = "P649"
+display_name = "Point 649"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P650"
+parent = "Process"
+browse_name = "P650"
+display_name = "Point 650"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P651"
+parent = "Process"
+browse_name = "P651"
+display_name = "Point 651"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P652"
+parent = "Process"
+browse_name = "P652"
+display_name = "Point 652"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P653"
+parent = "Process"
+browse_name = "P653"
+display_name = "Point 653"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P654"
+parent = "Process"
+browse_name = "P654"
+display_name = "Point 654"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P655"
+parent = "Process"
+browse_name = "P655"
+display_name = "Point 655"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P656"
+parent = "Process"
+browse_name = "P656"
+display_name = "Point 656"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P657"
+parent = "Process"
+browse_name = "P657"
+display_name = "Point 657"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P658"
+parent = "Process"
+browse_name = "P658"
+display_name = "Point 658"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P659"
+parent = "Process"
+browse_name = "P659"
+display_name = "Point 659"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P660"
+parent = "Process"
+browse_name = "P660"
+display_name = "Point 660"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P661"
+parent = "Process"
+browse_name = "P661"
+display_name = "Point 661"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P662"
+parent = "Process"
+browse_name = "P662"
+display_name = "Point 662"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P663"
+parent = "Process"
+browse_name = "P663"
+display_name = "Point 663"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P664"
+parent = "Process"
+browse_name = "P664"
+display_name = "Point 664"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P665"
+parent = "Process"
+browse_name = "P665"
+display_name = "Point 665"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P666"
+parent = "Process"
+browse_name = "P666"
+display_name = "Point 666"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P667"
+parent = "Process"
+browse_name = "P667"
+display_name = "Point 667"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P668"
+parent = "Process"
+browse_name = "P668"
+display_name = "Point 668"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P669"
+parent = "Process"
+browse_name = "P669"
+display_name = "Point 669"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P670"
+parent = "Process"
+browse_name = "P670"
+display_name = "Point 670"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P671"
+parent = "Process"
+browse_name = "P671"
+display_name = "Point 671"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P672"
+parent = "Process"
+browse_name = "P672"
+display_name = "Point 672"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P673"
+parent = "Process"
+browse_name = "P673"
+display_name = "Point 673"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P674"
+parent = "Process"
+browse_name = "P674"
+display_name = "Point 674"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P675"
+parent = "Process"
+browse_name = "P675"
+display_name = "Point 675"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P676"
+parent = "Process"
+browse_name = "P676"
+display_name = "Point 676"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P677"
+parent = "Process"
+browse_name = "P677"
+display_name = "Point 677"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P678"
+parent = "Process"
+browse_name = "P678"
+display_name = "Point 678"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P679"
+parent = "Process"
+browse_name = "P679"
+display_name = "Point 679"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P680"
+parent = "Process"
+browse_name = "P680"
+display_name = "Point 680"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P681"
+parent = "Process"
+browse_name = "P681"
+display_name = "Point 681"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P682"
+parent = "Process"
+browse_name = "P682"
+display_name = "Point 682"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P683"
+parent = "Process"
+browse_name = "P683"
+display_name = "Point 683"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P684"
+parent = "Process"
+browse_name = "P684"
+display_name = "Point 684"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P685"
+parent = "Process"
+browse_name = "P685"
+display_name = "Point 685"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P686"
+parent = "Process"
+browse_name = "P686"
+display_name = "Point 686"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P687"
+parent = "Process"
+browse_name = "P687"
+display_name = "Point 687"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P688"
+parent = "Process"
+browse_name = "P688"
+display_name = "Point 688"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P689"
+parent = "Process"
+browse_name = "P689"
+display_name = "Point 689"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P690"
+parent = "Process"
+browse_name = "P690"
+display_name = "Point 690"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P691"
+parent = "Process"
+browse_name = "P691"
+display_name = "Point 691"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P692"
+parent = "Process"
+browse_name = "P692"
+display_name = "Point 692"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P693"
+parent = "Process"
+browse_name = "P693"
+display_name = "Point 693"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P694"
+parent = "Process"
+browse_name = "P694"
+display_name = "Point 694"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P695"
+parent = "Process"
+browse_name = "P695"
+display_name = "Point 695"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P696"
+parent = "Process"
+browse_name = "P696"
+display_name = "Point 696"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P697"
+parent = "Process"
+browse_name = "P697"
+display_name = "Point 697"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P698"
+parent = "Process"
+browse_name = "P698"
+display_name = "Point 698"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P699"
+parent = "Process"
+browse_name = "P699"
+display_name = "Point 699"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P700"
+parent = "Process"
+browse_name = "P700"
+display_name = "Point 700"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P701"
+parent = "Process"
+browse_name = "P701"
+display_name = "Point 701"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P702"
+parent = "Process"
+browse_name = "P702"
+display_name = "Point 702"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P703"
+parent = "Process"
+browse_name = "P703"
+display_name = "Point 703"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P704"
+parent = "Process"
+browse_name = "P704"
+display_name = "Point 704"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P705"
+parent = "Process"
+browse_name = "P705"
+display_name = "Point 705"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P706"
+parent = "Process"
+browse_name = "P706"
+display_name = "Point 706"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P707"
+parent = "Process"
+browse_name = "P707"
+display_name = "Point 707"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P708"
+parent = "Process"
+browse_name = "P708"
+display_name = "Point 708"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P709"
+parent = "Process"
+browse_name = "P709"
+display_name = "Point 709"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P710"
+parent = "Process"
+browse_name = "P710"
+display_name = "Point 710"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P711"
+parent = "Process"
+browse_name = "P711"
+display_name = "Point 711"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P712"
+parent = "Process"
+browse_name = "P712"
+display_name = "Point 712"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P713"
+parent = "Process"
+browse_name = "P713"
+display_name = "Point 713"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P714"
+parent = "Process"
+browse_name = "P714"
+display_name = "Point 714"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P715"
+parent = "Process"
+browse_name = "P715"
+display_name = "Point 715"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P716"
+parent = "Process"
+browse_name = "P716"
+display_name = "Point 716"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P717"
+parent = "Process"
+browse_name = "P717"
+display_name = "Point 717"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P718"
+parent = "Process"
+browse_name = "P718"
+display_name = "Point 718"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P719"
+parent = "Process"
+browse_name = "P719"
+display_name = "Point 719"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P720"
+parent = "Process"
+browse_name = "P720"
+display_name = "Point 720"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P721"
+parent = "Process"
+browse_name = "P721"
+display_name = "Point 721"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P722"
+parent = "Process"
+browse_name = "P722"
+display_name = "Point 722"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P723"
+parent = "Process"
+browse_name = "P723"
+display_name = "Point 723"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P724"
+parent = "Process"
+browse_name = "P724"
+display_name = "Point 724"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P725"
+parent = "Process"
+browse_name = "P725"
+display_name = "Point 725"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P726"
+parent = "Process"
+browse_name = "P726"
+display_name = "Point 726"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P727"
+parent = "Process"
+browse_name = "P727"
+display_name = "Point 727"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P728"
+parent = "Process"
+browse_name = "P728"
+display_name = "Point 728"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P729"
+parent = "Process"
+browse_name = "P729"
+display_name = "Point 729"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P730"
+parent = "Process"
+browse_name = "P730"
+display_name = "Point 730"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P731"
+parent = "Process"
+browse_name = "P731"
+display_name = "Point 731"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P732"
+parent = "Process"
+browse_name = "P732"
+display_name = "Point 732"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P733"
+parent = "Process"
+browse_name = "P733"
+display_name = "Point 733"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P734"
+parent = "Process"
+browse_name = "P734"
+display_name = "Point 734"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P735"
+parent = "Process"
+browse_name = "P735"
+display_name = "Point 735"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P736"
+parent = "Process"
+browse_name = "P736"
+display_name = "Point 736"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P737"
+parent = "Process"
+browse_name = "P737"
+display_name = "Point 737"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P738"
+parent = "Process"
+browse_name = "P738"
+display_name = "Point 738"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P739"
+parent = "Process"
+browse_name = "P739"
+display_name = "Point 739"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P740"
+parent = "Process"
+browse_name = "P740"
+display_name = "Point 740"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P741"
+parent = "Process"
+browse_name = "P741"
+display_name = "Point 741"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P742"
+parent = "Process"
+browse_name = "P742"
+display_name = "Point 742"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P743"
+parent = "Process"
+browse_name = "P743"
+display_name = "Point 743"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P744"
+parent = "Process"
+browse_name = "P744"
+display_name = "Point 744"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P745"
+parent = "Process"
+browse_name = "P745"
+display_name = "Point 745"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P746"
+parent = "Process"
+browse_name = "P746"
+display_name = "Point 746"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P747"
+parent = "Process"
+browse_name = "P747"
+display_name = "Point 747"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P748"
+parent = "Process"
+browse_name = "P748"
+display_name = "Point 748"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P749"
+parent = "Process"
+browse_name = "P749"
+display_name = "Point 749"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P750"
+parent = "Process"
+browse_name = "P750"
+display_name = "Point 750"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P751"
+parent = "Process"
+browse_name = "P751"
+display_name = "Point 751"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P752"
+parent = "Process"
+browse_name = "P752"
+display_name = "Point 752"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P753"
+parent = "Process"
+browse_name = "P753"
+display_name = "Point 753"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P754"
+parent = "Process"
+browse_name = "P754"
+display_name = "Point 754"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P755"
+parent = "Process"
+browse_name = "P755"
+display_name = "Point 755"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P756"
+parent = "Process"
+browse_name = "P756"
+display_name = "Point 756"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P757"
+parent = "Process"
+browse_name = "P757"
+display_name = "Point 757"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P758"
+parent = "Process"
+browse_name = "P758"
+display_name = "Point 758"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P759"
+parent = "Process"
+browse_name = "P759"
+display_name = "Point 759"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P760"
+parent = "Process"
+browse_name = "P760"
+display_name = "Point 760"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P761"
+parent = "Process"
+browse_name = "P761"
+display_name = "Point 761"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P762"
+parent = "Process"
+browse_name = "P762"
+display_name = "Point 762"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P763"
+parent = "Process"
+browse_name = "P763"
+display_name = "Point 763"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P764"
+parent = "Process"
+browse_name = "P764"
+display_name = "Point 764"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P765"
+parent = "Process"
+browse_name = "P765"
+display_name = "Point 765"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P766"
+parent = "Process"
+browse_name = "P766"
+display_name = "Point 766"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P767"
+parent = "Process"
+browse_name = "P767"
+display_name = "Point 767"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P768"
+parent = "Process"
+browse_name = "P768"
+display_name = "Point 768"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P769"
+parent = "Process"
+browse_name = "P769"
+display_name = "Point 769"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P770"
+parent = "Process"
+browse_name = "P770"
+display_name = "Point 770"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P771"
+parent = "Process"
+browse_name = "P771"
+display_name = "Point 771"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P772"
+parent = "Process"
+browse_name = "P772"
+display_name = "Point 772"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P773"
+parent = "Process"
+browse_name = "P773"
+display_name = "Point 773"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P774"
+parent = "Process"
+browse_name = "P774"
+display_name = "Point 774"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P775"
+parent = "Process"
+browse_name = "P775"
+display_name = "Point 775"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P776"
+parent = "Process"
+browse_name = "P776"
+display_name = "Point 776"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P777"
+parent = "Process"
+browse_name = "P777"
+display_name = "Point 777"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P778"
+parent = "Process"
+browse_name = "P778"
+display_name = "Point 778"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P779"
+parent = "Process"
+browse_name = "P779"
+display_name = "Point 779"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P780"
+parent = "Process"
+browse_name = "P780"
+display_name = "Point 780"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P781"
+parent = "Process"
+browse_name = "P781"
+display_name = "Point 781"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P782"
+parent = "Process"
+browse_name = "P782"
+display_name = "Point 782"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P783"
+parent = "Process"
+browse_name = "P783"
+display_name = "Point 783"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P784"
+parent = "Process"
+browse_name = "P784"
+display_name = "Point 784"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P785"
+parent = "Process"
+browse_name = "P785"
+display_name = "Point 785"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P786"
+parent = "Process"
+browse_name = "P786"
+display_name = "Point 786"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P787"
+parent = "Process"
+browse_name = "P787"
+display_name = "Point 787"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P788"
+parent = "Process"
+browse_name = "P788"
+display_name = "Point 788"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P789"
+parent = "Process"
+browse_name = "P789"
+display_name = "Point 789"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P790"
+parent = "Process"
+browse_name = "P790"
+display_name = "Point 790"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P791"
+parent = "Process"
+browse_name = "P791"
+display_name = "Point 791"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P792"
+parent = "Process"
+browse_name = "P792"
+display_name = "Point 792"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P793"
+parent = "Process"
+browse_name = "P793"
+display_name = "Point 793"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P794"
+parent = "Process"
+browse_name = "P794"
+display_name = "Point 794"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P795"
+parent = "Process"
+browse_name = "P795"
+display_name = "Point 795"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P796"
+parent = "Process"
+browse_name = "P796"
+display_name = "Point 796"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P797"
+parent = "Process"
+browse_name = "P797"
+display_name = "Point 797"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P798"
+parent = "Process"
+browse_name = "P798"
+display_name = "Point 798"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P799"
+parent = "Process"
+browse_name = "P799"
+display_name = "Point 799"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P800"
+parent = "Process"
+browse_name = "P800"
+display_name = "Point 800"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P801"
+parent = "Process"
+browse_name = "P801"
+display_name = "Point 801"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P802"
+parent = "Process"
+browse_name = "P802"
+display_name = "Point 802"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P803"
+parent = "Process"
+browse_name = "P803"
+display_name = "Point 803"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P804"
+parent = "Process"
+browse_name = "P804"
+display_name = "Point 804"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P805"
+parent = "Process"
+browse_name = "P805"
+display_name = "Point 805"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P806"
+parent = "Process"
+browse_name = "P806"
+display_name = "Point 806"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P807"
+parent = "Process"
+browse_name = "P807"
+display_name = "Point 807"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P808"
+parent = "Process"
+browse_name = "P808"
+display_name = "Point 808"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P809"
+parent = "Process"
+browse_name = "P809"
+display_name = "Point 809"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P810"
+parent = "Process"
+browse_name = "P810"
+display_name = "Point 810"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P811"
+parent = "Process"
+browse_name = "P811"
+display_name = "Point 811"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P812"
+parent = "Process"
+browse_name = "P812"
+display_name = "Point 812"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P813"
+parent = "Process"
+browse_name = "P813"
+display_name = "Point 813"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P814"
+parent = "Process"
+browse_name = "P814"
+display_name = "Point 814"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P815"
+parent = "Process"
+browse_name = "P815"
+display_name = "Point 815"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P816"
+parent = "Process"
+browse_name = "P816"
+display_name = "Point 816"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P817"
+parent = "Process"
+browse_name = "P817"
+display_name = "Point 817"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P818"
+parent = "Process"
+browse_name = "P818"
+display_name = "Point 818"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P819"
+parent = "Process"
+browse_name = "P819"
+display_name = "Point 819"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P820"
+parent = "Process"
+browse_name = "P820"
+display_name = "Point 820"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P821"
+parent = "Process"
+browse_name = "P821"
+display_name = "Point 821"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P822"
+parent = "Process"
+browse_name = "P822"
+display_name = "Point 822"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P823"
+parent = "Process"
+browse_name = "P823"
+display_name = "Point 823"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P824"
+parent = "Process"
+browse_name = "P824"
+display_name = "Point 824"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P825"
+parent = "Process"
+browse_name = "P825"
+display_name = "Point 825"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P826"
+parent = "Process"
+browse_name = "P826"
+display_name = "Point 826"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P827"
+parent = "Process"
+browse_name = "P827"
+display_name = "Point 827"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P828"
+parent = "Process"
+browse_name = "P828"
+display_name = "Point 828"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P829"
+parent = "Process"
+browse_name = "P829"
+display_name = "Point 829"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P830"
+parent = "Process"
+browse_name = "P830"
+display_name = "Point 830"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P831"
+parent = "Process"
+browse_name = "P831"
+display_name = "Point 831"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P832"
+parent = "Process"
+browse_name = "P832"
+display_name = "Point 832"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P833"
+parent = "Process"
+browse_name = "P833"
+display_name = "Point 833"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P834"
+parent = "Process"
+browse_name = "P834"
+display_name = "Point 834"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P835"
+parent = "Process"
+browse_name = "P835"
+display_name = "Point 835"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P836"
+parent = "Process"
+browse_name = "P836"
+display_name = "Point 836"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P837"
+parent = "Process"
+browse_name = "P837"
+display_name = "Point 837"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P838"
+parent = "Process"
+browse_name = "P838"
+display_name = "Point 838"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P839"
+parent = "Process"
+browse_name = "P839"
+display_name = "Point 839"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P840"
+parent = "Process"
+browse_name = "P840"
+display_name = "Point 840"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P841"
+parent = "Process"
+browse_name = "P841"
+display_name = "Point 841"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P842"
+parent = "Process"
+browse_name = "P842"
+display_name = "Point 842"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P843"
+parent = "Process"
+browse_name = "P843"
+display_name = "Point 843"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P844"
+parent = "Process"
+browse_name = "P844"
+display_name = "Point 844"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P845"
+parent = "Process"
+browse_name = "P845"
+display_name = "Point 845"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P846"
+parent = "Process"
+browse_name = "P846"
+display_name = "Point 846"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P847"
+parent = "Process"
+browse_name = "P847"
+display_name = "Point 847"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P848"
+parent = "Process"
+browse_name = "P848"
+display_name = "Point 848"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P849"
+parent = "Process"
+browse_name = "P849"
+display_name = "Point 849"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P850"
+parent = "Process"
+browse_name = "P850"
+display_name = "Point 850"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P851"
+parent = "Process"
+browse_name = "P851"
+display_name = "Point 851"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P852"
+parent = "Process"
+browse_name = "P852"
+display_name = "Point 852"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P853"
+parent = "Process"
+browse_name = "P853"
+display_name = "Point 853"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P854"
+parent = "Process"
+browse_name = "P854"
+display_name = "Point 854"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P855"
+parent = "Process"
+browse_name = "P855"
+display_name = "Point 855"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P856"
+parent = "Process"
+browse_name = "P856"
+display_name = "Point 856"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P857"
+parent = "Process"
+browse_name = "P857"
+display_name = "Point 857"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P858"
+parent = "Process"
+browse_name = "P858"
+display_name = "Point 858"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P859"
+parent = "Process"
+browse_name = "P859"
+display_name = "Point 859"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P860"
+parent = "Process"
+browse_name = "P860"
+display_name = "Point 860"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P861"
+parent = "Process"
+browse_name = "P861"
+display_name = "Point 861"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P862"
+parent = "Process"
+browse_name = "P862"
+display_name = "Point 862"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P863"
+parent = "Process"
+browse_name = "P863"
+display_name = "Point 863"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P864"
+parent = "Process"
+browse_name = "P864"
+display_name = "Point 864"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P865"
+parent = "Process"
+browse_name = "P865"
+display_name = "Point 865"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P866"
+parent = "Process"
+browse_name = "P866"
+display_name = "Point 866"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P867"
+parent = "Process"
+browse_name = "P867"
+display_name = "Point 867"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P868"
+parent = "Process"
+browse_name = "P868"
+display_name = "Point 868"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P869"
+parent = "Process"
+browse_name = "P869"
+display_name = "Point 869"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P870"
+parent = "Process"
+browse_name = "P870"
+display_name = "Point 870"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P871"
+parent = "Process"
+browse_name = "P871"
+display_name = "Point 871"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P872"
+parent = "Process"
+browse_name = "P872"
+display_name = "Point 872"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P873"
+parent = "Process"
+browse_name = "P873"
+display_name = "Point 873"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P874"
+parent = "Process"
+browse_name = "P874"
+display_name = "Point 874"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P875"
+parent = "Process"
+browse_name = "P875"
+display_name = "Point 875"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P876"
+parent = "Process"
+browse_name = "P876"
+display_name = "Point 876"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P877"
+parent = "Process"
+browse_name = "P877"
+display_name = "Point 877"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P878"
+parent = "Process"
+browse_name = "P878"
+display_name = "Point 878"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P879"
+parent = "Process"
+browse_name = "P879"
+display_name = "Point 879"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P880"
+parent = "Process"
+browse_name = "P880"
+display_name = "Point 880"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P881"
+parent = "Process"
+browse_name = "P881"
+display_name = "Point 881"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P882"
+parent = "Process"
+browse_name = "P882"
+display_name = "Point 882"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P883"
+parent = "Process"
+browse_name = "P883"
+display_name = "Point 883"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P884"
+parent = "Process"
+browse_name = "P884"
+display_name = "Point 884"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P885"
+parent = "Process"
+browse_name = "P885"
+display_name = "Point 885"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P886"
+parent = "Process"
+browse_name = "P886"
+display_name = "Point 886"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P887"
+parent = "Process"
+browse_name = "P887"
+display_name = "Point 887"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P888"
+parent = "Process"
+browse_name = "P888"
+display_name = "Point 888"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P889"
+parent = "Process"
+browse_name = "P889"
+display_name = "Point 889"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P890"
+parent = "Process"
+browse_name = "P890"
+display_name = "Point 890"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P891"
+parent = "Process"
+browse_name = "P891"
+display_name = "Point 891"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P892"
+parent = "Process"
+browse_name = "P892"
+display_name = "Point 892"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P893"
+parent = "Process"
+browse_name = "P893"
+display_name = "Point 893"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P894"
+parent = "Process"
+browse_name = "P894"
+display_name = "Point 894"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P895"
+parent = "Process"
+browse_name = "P895"
+display_name = "Point 895"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P896"
+parent = "Process"
+browse_name = "P896"
+display_name = "Point 896"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P897"
+parent = "Process"
+browse_name = "P897"
+display_name = "Point 897"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P898"
+parent = "Process"
+browse_name = "P898"
+display_name = "Point 898"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P899"
+parent = "Process"
+browse_name = "P899"
+display_name = "Point 899"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P900"
+parent = "Process"
+browse_name = "P900"
+display_name = "Point 900"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P901"
+parent = "Process"
+browse_name = "P901"
+display_name = "Point 901"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P902"
+parent = "Process"
+browse_name = "P902"
+display_name = "Point 902"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P903"
+parent = "Process"
+browse_name = "P903"
+display_name = "Point 903"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P904"
+parent = "Process"
+browse_name = "P904"
+display_name = "Point 904"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P905"
+parent = "Process"
+browse_name = "P905"
+display_name = "Point 905"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P906"
+parent = "Process"
+browse_name = "P906"
+display_name = "Point 906"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P907"
+parent = "Process"
+browse_name = "P907"
+display_name = "Point 907"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P908"
+parent = "Process"
+browse_name = "P908"
+display_name = "Point 908"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P909"
+parent = "Process"
+browse_name = "P909"
+display_name = "Point 909"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P910"
+parent = "Process"
+browse_name = "P910"
+display_name = "Point 910"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P911"
+parent = "Process"
+browse_name = "P911"
+display_name = "Point 911"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P912"
+parent = "Process"
+browse_name = "P912"
+display_name = "Point 912"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P913"
+parent = "Process"
+browse_name = "P913"
+display_name = "Point 913"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P914"
+parent = "Process"
+browse_name = "P914"
+display_name = "Point 914"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P915"
+parent = "Process"
+browse_name = "P915"
+display_name = "Point 915"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P916"
+parent = "Process"
+browse_name = "P916"
+display_name = "Point 916"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P917"
+parent = "Process"
+browse_name = "P917"
+display_name = "Point 917"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P918"
+parent = "Process"
+browse_name = "P918"
+display_name = "Point 918"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P919"
+parent = "Process"
+browse_name = "P919"
+display_name = "Point 919"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P920"
+parent = "Process"
+browse_name = "P920"
+display_name = "Point 920"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P921"
+parent = "Process"
+browse_name = "P921"
+display_name = "Point 921"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P922"
+parent = "Process"
+browse_name = "P922"
+display_name = "Point 922"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P923"
+parent = "Process"
+browse_name = "P923"
+display_name = "Point 923"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P924"
+parent = "Process"
+browse_name = "P924"
+display_name = "Point 924"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P925"
+parent = "Process"
+browse_name = "P925"
+display_name = "Point 925"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P926"
+parent = "Process"
+browse_name = "P926"
+display_name = "Point 926"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P927"
+parent = "Process"
+browse_name = "P927"
+display_name = "Point 927"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P928"
+parent = "Process"
+browse_name = "P928"
+display_name = "Point 928"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P929"
+parent = "Process"
+browse_name = "P929"
+display_name = "Point 929"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P930"
+parent = "Process"
+browse_name = "P930"
+display_name = "Point 930"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P931"
+parent = "Process"
+browse_name = "P931"
+display_name = "Point 931"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P932"
+parent = "Process"
+browse_name = "P932"
+display_name = "Point 932"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P933"
+parent = "Process"
+browse_name = "P933"
+display_name = "Point 933"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P934"
+parent = "Process"
+browse_name = "P934"
+display_name = "Point 934"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P935"
+parent = "Process"
+browse_name = "P935"
+display_name = "Point 935"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P936"
+parent = "Process"
+browse_name = "P936"
+display_name = "Point 936"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P937"
+parent = "Process"
+browse_name = "P937"
+display_name = "Point 937"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P938"
+parent = "Process"
+browse_name = "P938"
+display_name = "Point 938"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P939"
+parent = "Process"
+browse_name = "P939"
+display_name = "Point 939"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P940"
+parent = "Process"
+browse_name = "P940"
+display_name = "Point 940"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P941"
+parent = "Process"
+browse_name = "P941"
+display_name = "Point 941"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P942"
+parent = "Process"
+browse_name = "P942"
+display_name = "Point 942"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P943"
+parent = "Process"
+browse_name = "P943"
+display_name = "Point 943"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P944"
+parent = "Process"
+browse_name = "P944"
+display_name = "Point 944"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P945"
+parent = "Process"
+browse_name = "P945"
+display_name = "Point 945"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P946"
+parent = "Process"
+browse_name = "P946"
+display_name = "Point 946"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P947"
+parent = "Process"
+browse_name = "P947"
+display_name = "Point 947"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P948"
+parent = "Process"
+browse_name = "P948"
+display_name = "Point 948"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P949"
+parent = "Process"
+browse_name = "P949"
+display_name = "Point 949"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P950"
+parent = "Process"
+browse_name = "P950"
+display_name = "Point 950"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P951"
+parent = "Process"
+browse_name = "P951"
+display_name = "Point 951"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P952"
+parent = "Process"
+browse_name = "P952"
+display_name = "Point 952"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P953"
+parent = "Process"
+browse_name = "P953"
+display_name = "Point 953"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P954"
+parent = "Process"
+browse_name = "P954"
+display_name = "Point 954"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P955"
+parent = "Process"
+browse_name = "P955"
+display_name = "Point 955"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P956"
+parent = "Process"
+browse_name = "P956"
+display_name = "Point 956"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P957"
+parent = "Process"
+browse_name = "P957"
+display_name = "Point 957"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P958"
+parent = "Process"
+browse_name = "P958"
+display_name = "Point 958"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P959"
+parent = "Process"
+browse_name = "P959"
+display_name = "Point 959"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P960"
+parent = "Process"
+browse_name = "P960"
+display_name = "Point 960"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P961"
+parent = "Process"
+browse_name = "P961"
+display_name = "Point 961"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P962"
+parent = "Process"
+browse_name = "P962"
+display_name = "Point 962"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P963"
+parent = "Process"
+browse_name = "P963"
+display_name = "Point 963"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P964"
+parent = "Process"
+browse_name = "P964"
+display_name = "Point 964"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P965"
+parent = "Process"
+browse_name = "P965"
+display_name = "Point 965"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P966"
+parent = "Process"
+browse_name = "P966"
+display_name = "Point 966"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P967"
+parent = "Process"
+browse_name = "P967"
+display_name = "Point 967"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P968"
+parent = "Process"
+browse_name = "P968"
+display_name = "Point 968"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P969"
+parent = "Process"
+browse_name = "P969"
+display_name = "Point 969"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P970"
+parent = "Process"
+browse_name = "P970"
+display_name = "Point 970"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P971"
+parent = "Process"
+browse_name = "P971"
+display_name = "Point 971"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P972"
+parent = "Process"
+browse_name = "P972"
+display_name = "Point 972"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P973"
+parent = "Process"
+browse_name = "P973"
+display_name = "Point 973"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P974"
+parent = "Process"
+browse_name = "P974"
+display_name = "Point 974"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P975"
+parent = "Process"
+browse_name = "P975"
+display_name = "Point 975"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P976"
+parent = "Process"
+browse_name = "P976"
+display_name = "Point 976"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P977"
+parent = "Process"
+browse_name = "P977"
+display_name = "Point 977"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P978"
+parent = "Process"
+browse_name = "P978"
+display_name = "Point 978"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P979"
+parent = "Process"
+browse_name = "P979"
+display_name = "Point 979"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P980"
+parent = "Process"
+browse_name = "P980"
+display_name = "Point 980"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P981"
+parent = "Process"
+browse_name = "P981"
+display_name = "Point 981"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P982"
+parent = "Process"
+browse_name = "P982"
+display_name = "Point 982"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P983"
+parent = "Process"
+browse_name = "P983"
+display_name = "Point 983"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P984"
+parent = "Process"
+browse_name = "P984"
+display_name = "Point 984"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P985"
+parent = "Process"
+browse_name = "P985"
+display_name = "Point 985"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P986"
+parent = "Process"
+browse_name = "P986"
+display_name = "Point 986"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P987"
+parent = "Process"
+browse_name = "P987"
+display_name = "Point 987"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P988"
+parent = "Process"
+browse_name = "P988"
+display_name = "Point 988"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P989"
+parent = "Process"
+browse_name = "P989"
+display_name = "Point 989"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P990"
+parent = "Process"
+browse_name = "P990"
+display_name = "Point 990"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P991"
+parent = "Process"
+browse_name = "P991"
+display_name = "Point 991"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P992"
+parent = "Process"
+browse_name = "P992"
+display_name = "Point 992"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P993"
+parent = "Process"
+browse_name = "P993"
+display_name = "Point 993"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P994"
+parent = "Process"
+browse_name = "P994"
+display_name = "Point 994"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P995"
+parent = "Process"
+browse_name = "P995"
+display_name = "Point 995"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P996"
+parent = "Process"
+browse_name = "P996"
+display_name = "Point 996"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P997"
+parent = "Process"
+browse_name = "P997"
+display_name = "Point 997"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P998"
+parent = "Process"
+browse_name = "P998"
+display_name = "Point 998"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+
+[[points]]
+id = "P999"
+parent = "Process"
+browse_name = "P999"
+display_name = "Point 999"
+data_type = "double"
+initial_value = 0.0
+access = "read_write"
+

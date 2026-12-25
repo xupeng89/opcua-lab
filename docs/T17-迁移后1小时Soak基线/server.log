@@ -1,0 +1,2 @@
+[Source] 数据源: Static
+[Server:opcua-main] 监听 opc.tcp://127.0.0.1:51645/（策略=None 模式=None）
