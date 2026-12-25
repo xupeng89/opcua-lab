@@ -1418,6 +1418,12 @@ async fn start_server_instance_impl(
             namespaces,
             primary_uri,
         )));
+    // async-opcua 默认单订阅最多 1000 个监控项、发布通知数不设上限（客户端请求 0 时
+    // 会把全部通知塞进一条 Publish 消息，1 万点位会超过 320KB 上限）。本服务端点位规模
+    // 由配置决定：解除单订阅监控项上限，并限制每次 Publish 最多 1000 条通知以分片发送。
+    let limits = builder.limits_mut();
+    limits.subscriptions.max_monitored_items_per_sub = 0;
+    limits.subscriptions.max_notifications_per_publish = 1000;
 
     for (username, password) in &credentials {
         builder = builder.add_user_token(

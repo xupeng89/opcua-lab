@@ -22,6 +22,11 @@ use tokio::sync::{Notify, mpsc};
 
 /// PointUpdate 通道推荐容量（有界队列，满时丢弃并计数）。
 pub const POINT_UPDATE_CHANNEL_CAPACITY: usize = 4096;
+/// 单个 CreateMonitoredItems 请求的最大监控项数量。
+///
+/// async-opcua 服务端默认 max_message_size 约 320KB，1 万点位一次创建会超过该上限
+/// （`BadRequestTooLarge`）；按 1000 项/请求分片可在默认服务端限制下创建大订阅。
+const CREATE_MONITORED_ITEMS_CHUNK_SIZE: usize = 1000;
 
 use crate::client::attributes::StructSchema;
 use crate::client::diagnostics::{
@@ -1056,10 +1061,22 @@ impl SubscriptionSession {
                 });
                 local_entries.push((client_handle, point_id.clone(), node_id.clone(), filter));
             }
-            let created = session
-                .create_monitored_items(subscription_id, TimestampsToReturn::Both, requests)
-                .await
-                .context("CreateMonitoredItems 失败")?;
+            let mut created = Vec::with_capacity(requests.len());
+            for start in (0..requests.len()).step_by(CREATE_MONITORED_ITEMS_CHUNK_SIZE) {
+                let end = (start + CREATE_MONITORED_ITEMS_CHUNK_SIZE).min(requests.len());
+                let batch = requests[start..end].to_vec();
+                let expected = batch.len();
+                let batch_created = session
+                    .create_monitored_items(subscription_id, TimestampsToReturn::Both, batch)
+                    .await
+                    .context("CreateMonitoredItems 失败")?;
+                anyhow::ensure!(
+                    batch_created.len() == expected,
+                    "CreateMonitoredItems 返回结果数量不匹配（请求 {expected}，响应 {}）",
+                    batch_created.len()
+                );
+                created.extend(batch_created);
+            }
             anyhow::ensure!(
                 created.len() == local_entries.len(),
                 "CreateMonitoredItems 返回结果数量不匹配"

@@ -1664,6 +1664,8 @@ dependencies = [
  "comm-opcua",
  "comm-points",
  "comm-simulation",
+ "serde",
+ "serde_json",
  "tokio",
  "tokio-util",
  "toml",

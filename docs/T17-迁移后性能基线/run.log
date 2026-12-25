@@ -1,0 +1,13 @@
+   Compiling comm-opcua v0.1.0 (/Users/xupeng/Documents/rustWorkspace/opcua-lab/crates/comm-opcua)
+   Compiling opcua-server v0.1.0 (/Users/xupeng/Documents/rustWorkspace/opcua-lab/apps/opcua-server)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 7.44s
+     Running tests/performance.rs (target/debug/build/opcua-server/af5afd8092a3b6e6/out/performance-af5afd8092a3b6e6)
+
+running 1 test
+test performance_baseline ... [perf] points=1000 clients=5 startup=2574.646ms browse=1058.374ms single_read_avg=0.207ms single_write_avg=0.211ms batch_read_avg=6.197ms(161375 pts/s) batch_write_avg=7.867ms(127116 pts/s) sub_first=185.756ms sub_change_avg=97.281ms load_read_ops/s=2110.9 load_write_ops/s=2110.9 load_error_rate=0.000000
+[perf] points=10000 clients=5 startup=2326.328ms browse=30749.375ms single_read_avg=1.007ms single_write_avg=1.046ms batch_read_avg=78.006ms(128194 pts/s) batch_write_avg=106.015ms(94326 pts/s) sub_first=2407.552ms sub_change_avg=93.649ms load_read_ops/s=829.6 load_write_ops/s=829.6 load_error_rate=0.000000
+[perf] 已写出 /Users/xupeng/Documents/rustWorkspace/opcua-lab/docs/T17-迁移后性能基线/performance.json 与 /Users/xupeng/Documents/rustWorkspace/opcua-lab/docs/T17-迁移后性能基线/performance.csv
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 49.75s
+

@@ -7,12 +7,12 @@
 > 状态标记：`[ ]` 未开始 · `[x]` 已完成 · `[~]` 进行中 · `[?]` 需要业务/外部环境确认  
 > 优先级：`P0` 正确性/安全边界 · `P1` 业务集成 · `P2` 稳定性/性能 · `P3` 交付运维
 
-## 当前基线（2026-12-25，T16 完成待提交）
+## 当前基线（2026-12-25，T17 性能基线完成待提交）
 
-- 分支：`feat/reliability-hardening`；已提交基线 HEAD `84b1871 feat: restore per-point stale degradation and threshold hot reload`；工作区包含 T16 未提交改动（订阅运行期动态死区/过滤器调整与失败回滚、`transfer_subscriptions` 占位移除、测试与文档同步）；`config/points.toml` 为用户未提交改动，不纳入 T16。
+- 分支：`feat/reliability-hardening`；已提交基线 HEAD `b8d5bb2 feat: support runtime subscription filter adjustments`；工作区包含 T17 性能基线未提交改动（恢复 async-opcua 端到端性能测试、大订阅 `CreateMonitoredItems` 分片、服务端监控项/发布通知上限配置、7000 点位大订阅回归测试、1k/10k 性能产物与文档同步）；`config/points.toml` 为用户未提交改动，不纳入 T17。
 - 协议栈：`async-opcua = { version = "=0.20.1", features = ["all"] }`（lib 名 `opcua`）+ Tokio；`open62541`/`open62541-sys`/`crates/open62541` 已移除，无 vendored fork。
 - Workspace 成员：`crates/{comm-config,comm-points,comm-core,comm-simulation,comm-opcua,comm-mqtt,comm-modbus,comm-tui}`、`apps/{opcua-server,opcua-client,opcua-client-tui,opcua-server-tui,opcua-lds}`；`crates/comm-dtsp-source` 已删除。
-- 验证（含 T16 工作区改动）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --offline -- -D warnings` 通过；`PATH=/opt/homebrew/bin:$PATH cargo test --workspace --offline` 为 **688 passed / 0 failed / 3 ignored**（macOS 本机 debug 构建；日志 `/tmp/opcua_t16_workspace.log`）。集成测试集中在 `crates/comm-opcua/tests/`、`crates/comm-points/tests/dtsp_mapping.rs`、`crates/comm-simulation/tests/dtsp.rs`、`apps/opcua-server/tests/{dtsp,security_rotation,stale_threshold}.rs`（`dtsp.rs` 5 个端到端测试通过 + 1 个子进程 helper ignored；`stale_threshold.rs` 1 个进程级热更新/非法阈值拒绝测试通过；`crates/comm-opcua/tests/stale_threshold.rs` 3 个通过；T16 新增 `crates/comm-opcua/tests/subscription_adjust.rs` 2 个端到端测试与 `client::subscription::tests` 3 个单测）；T11 新增 2 个服务端 Browse ACL 单元测试，T12 监听状态机测试扩展为 `HotReloadPlan` 组合分类，T13 新增 2 个信任/PKI 单元测试、1 个 Server TUI 安全页单元测试与 1 个安全轮换/恢复端到端验收测试，T19 新增服务端新鲜度模块单测、生命周期 watcher 分类测试与上述端到端测试。
+- 验证（含 T17 工作区改动）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --offline -- -D warnings` 通过；`PATH=/opt/homebrew/bin:$PATH cargo test --workspace --offline` 为 **690 passed / 0 failed / 4 ignored**（macOS 本机 debug 构建；日志 `/tmp/opcua_t17_workspace.log`）。集成测试集中在 `crates/comm-opcua/tests/`、`crates/comm-points/tests/dtsp_mapping.rs`、`crates/comm-simulation/tests/dtsp.rs`、`apps/opcua-server/tests/{dtsp,security_rotation,stale_threshold}.rs`（`dtsp.rs` 5 个端到端测试通过 + 1 个子进程 helper ignored；`stale_threshold.rs` 1 个进程级热更新/非法阈值拒绝测试通过；`crates/comm-opcua/tests/stale_threshold.rs` 3 个通过；T16 新增 `crates/comm-opcua/tests/subscription_adjust.rs` 2 个端到端测试与 `client::subscription::tests` 3 个单测）；T17 新增 `crates/comm-opcua/tests/subscription_large.rs`（7000 点位大订阅 1 个测试，2.28s）并恢复 `apps/opcua-server/tests/performance.rs`（冒烟 1 个通过；`performance_baseline` 1 个 ignored，产物 `docs/T17-迁移后性能基线/`）；T11 新增 2 个服务端 Browse ACL 单元测试，T12 监听状态机测试扩展为 `HotReloadPlan` 组合分类，T13 新增 2 个信任/PKI 单元测试、1 个 Server TUI 安全页单元测试与 1 个安全轮换/恢复端到端验收测试，T19 新增服务端新鲜度模块单测、生命周期 watcher 分类测试与上述端到端测试。
 - 已落地能力：async-opcua Client/Server、多实例共享 `PointStore`、用户名认证/角色授权、绝对与百分比订阅死区、`modify_intervals`、`modify_deadband`/`modify_item_deadband`（运行期改/清 DataChangeFilter 与失败回滚）、重连恢复（managed 重建连接/订阅）、写入队列、独立标准 LDS `opcua-lds` + mDNS + 局域网扫描、Methods、Events、History（Raw/Modified/AtTime/processed 37 聚合/事件历史/SQLite）、LDS 查询与注册、Server/Client TUI（含 F1/F2/F3 与订阅管理）；类型体系已支持标量/数组/枚举/ObjectType/VariableType/结构（嵌套结构、结构数组、可选字段、整值与字段读写、结构历史）；`[history]` 段、点位历史字段、点位/数据源陈旧阈值与纯 DTSP 映射可自动热更新（支持组合应用）。
 - 当前真实缺口：DTSP 收敛仅剩 T10.4 真实 DTSP SDK/环境手工验收（`--source dtsp` 已接线，当前外部边界使用拒绝写入的占位写回调；fake 端到端测试已恢复）；服务端 Read/Subscription 逐点/数据源陈旧降级与阈值热更新已恢复（T19），Client TUI 仍用客户端全局阈值展示陈旧（T18 待业务确认是否感知服务端逐点阈值）；`points.toml` 非历史配置、入口配置与证书/安全材料的运行期自动重载未迁回（T12 已按选项②先修正 TUI/文档承诺，完整增量热更新仍属缺口）；服务端证书热轮换/CRL/OCSP/服务端 CA 链完整校验受 async-opcua 0.20.1 限制（T13 已对齐重启边界、信任提升写入叶子+CA 与验收矩阵）；类型 Union、类型成员嵌套/可选成员、事件历史 InView/RelatedTo、Methods 结构体/多维数组/长任务仍缺；订阅运行期切 Percent 死区受 async-opcua 0.20.1 `ModifyMonitoredItems` 不刷新 EURange 限制（非 Percent 创建后切换会被服务端拒绝并回滚，T16 已文档化）；迁移后的性能/Soak/故障/Windows 24h/CTT 未验证。
 - 迁移前 852/501 等基线、旧 1k/10k 性能与 Soak/多客户端证据属于 open62541 时代，仅作历史参考，不能替代 async-opcua 正式验证。
@@ -78,10 +78,10 @@
 
 ### P2 — 迁移后验证与交付
 
-- [ ] **T17 迁移后工业验证**
-    - 性能：在 async-opcua 上重跑正式 1k/10k 点位基线（`examples/perf_smoke.rs` 仅冒烟；旧 `docs/T6.4-*` 为迁移前证据），补齐启动/Browse/单点与批量读写/订阅通知/多客户端吞吐与错误率 CSV/JSON。
-    - 稳定性与故障：重跑 Soak、复杂故障注入（高丢包、长网络分区、慢消费者、服务端重启）、事件洪泛压测；确认 `crates/comm-opcua/tests/{reconnect_recovery,network_recovery,multi_client_concurrent,write_queue_replay}.rs` 在迁移后主干上持续通过。
-    - 外部环境：Windows 24h Soak 实测；GitHub Actions `windows`（MSVC）与 `release`（ubuntu-22.04 / glibc 2.35）job 实跑与发布冒烟；UaExpert / CTT Lite 手工互操作；真实 DTSP 联调（T10.4）。
+- [~] **T17 迁移后工业验证（本地性能基线已完成，其余待做）**
+    - 性能（已完成 2026-12-25，待审核/提交）：恢复并适配 `apps/opcua-server/tests/performance.rs` 到 async-opcua，采集 1k/10k 点位 + 5 客户端端到端基线，产物 `docs/T17-迁移后性能基线/{performance.json,performance.csv,run.log}`，报告 `docs/T17-迁移后性能指标与基线.md`。两场景均 0 错误；对比脚本自检与 T6.4 对比退出码 0。关键发现与修复：① 10k 一次 CreateMonitoredItems 超过服务端默认 327675 字节上限（`BadRequestTooLarge`），客户端改为 1000 项/请求分片；② 服务端默认单订阅 1000 监控项拒绝 10k（`BadTooManyMonitoredItems`），改为不设监控项上限；③ 发布通知不限条数时 10k 初始通知塞入单条 Publish 超限导致超时，改为每次 Publish 最多 1000 条；新增 `crates/comm-opcua/tests/subscription_large.rs`（7000 点位，2.28s）回归。移除 bench workflow 中已不存在的 `--test stress` 步骤。指标观察：10k Browse 发现 30.7s 明显慢于迁移前 2.45s，原因是 `browse_tree_scoped` 逐变量串行 5 次属性 Read（约 5 万 RTT），本次仅记录未优化。验证：fmt/clippy 通过，全量 **690 passed / 0 failed / 4 ignored**（`/tmp/opcua_t17_workspace.log`）。
+    - 稳定性与故障（未完成）：重跑 Soak、复杂故障注入（高丢包、长网络分区、慢消费者、服务端重启）、事件洪泛压测；现有 `crates/comm-opcua/tests/{reconnect_recovery,network_recovery,multi_client_concurrent,write_queue_replay}.rs` 在本轮全量测试中通过，但未单独做长时/故障注入。
+    - 外部环境（未完成）：Windows 24h Soak 实测；GitHub Actions `windows`（MSVC）与 `release`（ubuntu-22.04 / glibc 2.35）以及 `bench` job 实跑与发布冒烟；UaExpert / CTT Lite 手工互操作；真实 DTSP 联调（T10.4）。
     - 验收：留存 commit SHA、机器规格、配置副本、日志与指标；未执行项保持未完成，不以迁移前数字冒充。
 
 ## 外部依赖与待确认项（`[?]`）
