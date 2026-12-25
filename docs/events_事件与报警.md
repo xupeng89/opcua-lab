@@ -140,4 +140,4 @@ cargo clippy --workspace --all-targets --offline -- -D warnings
 - 只支持阈值上升沿触发（`above` / `below`），不支持死区、延时、结构体字段比较或事件级联。
 - 自定义 EventType 当前仅建模 ObjectType 与字段 Property 节点，不提供自定义事件类型的热更新、命名空间迁移或字段集合修改。
 - 事件源对象的 `EventNotifier` 只在启动建模时按配置写入；运行期动态新增事件源需要重启。
-- 事件队列容量与发布周期由客户端订阅参数控制；当前未接入事件洪泛压测与 `TransferSubscriptions` 跨会话转移测试。
+- 事件队列容量与发布周期由客户端订阅参数控制；当前未接入事件洪泛压测；项目级显式 `TransferSubscriptions` 跨会话入口已移除（由 async-opcua 会话重激活内部处理），无独立跨会话转移测试。

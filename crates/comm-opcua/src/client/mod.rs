@@ -74,8 +74,7 @@ pub use scan::{DiscoveredServer, ScanReport, local_ipv4, scan_lan, scan_target_c
 pub use structure::{prepare_struct_field_write, struct_field_display_from_json};
 pub use subscription::{
     POINT_UPDATE_CHANNEL_CAPACITY, PointUpdate, SubscriptionCleanupReport, SubscriptionOptions,
-    SubscriptionSession, SubscriptionStatsSnapshot, TransferResult, transfer_subscriptions,
-    unavailable_updates,
+    SubscriptionSession, SubscriptionStatsSnapshot, unavailable_updates,
 };
 pub use write::{
     BatchWriteItem, PreparedWrite, WriteFailureKind, classify_write_error, prepare_typed_write,

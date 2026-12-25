@@ -537,7 +537,7 @@ flowchart TB
 | comm-opcua / server | 地址空间、权限、安全、诊断、热重载、推送式数据源（`server/` 9 个模块文件 + 集成测试） | 更细粒度的热更新（不重建 UA_Server）；多数据源并行注入 |
 | comm-opcua / data_source | 读写桥接、质量与时间戳映射；`PointValueSource` 推送入口；服务端按点位/数据源/全局阈值以本地单调接收时间判定陈旧（`FreshnessPolicy` + 共享策略表，Read/Subscription 生效） | 断线期间 Bad/Stale 语义细化；高频源批量合并 |
 | comm-opcua / client | 连接、浏览、批量读写、映射订阅、`GetEndpoints`、局域网扫描、mDNS 浏览（`client/` 7 个文件）、LDS 查询与注册（`lds.rs`） | — |
-| Subscription | `SubscriptionOptions` 全参数暴露、`start_mapped` | `TransferSubscriptions` 续传、运行中订阅统计 |
+| Subscription | `SubscriptionOptions` 全参数暴露、`start_mapped`、`modify_intervals`、`modify_deadband`/`modify_item_deadband`（运行期改/清 DataChangeFilter 与失败回滚）、运行中诊断统计 | 项目级显式跨会话 `TransferSubscriptions` 入口已移除（由 async-opcua 内部会话重激活处理）；`ModifyMonitoredItems` 不刷新 EURange，非 Percent 创建后切 Percent 受上游限制 |
 | reliability | 状态机、心跳、退避重连（`managed.rs` + `client/run.rs`） | 重连期间的写入队列策略 |
 | Communication Router | **未实现** | 多协议统一数据路由 |
 | Point Registry | 映射表基座已下沉到 `comm-core::PointRegistry` | 元数据/当前值/持久化、跨协议接线 |

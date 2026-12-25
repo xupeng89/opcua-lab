@@ -20,7 +20,7 @@
 | `client::discovery`（GetEndpoints） | ✅ 已完成 | `crates/comm-opcua/src/client/discovery.rs` |
 | LDS 发现（`FindServers` / `FindServersOnNetwork` / `RegisterServer`） | ✅ 已完成（async-opcua Client；`LdsRegistration` 周期注册/停服注销） | `crates/comm-opcua/src/lds.rs` |
 | 独立标准 LDS 服务端 | ✅ 已完成（独立进程 `opcua-lds`，`config/lds.toml`，`DiscoveryServer`，None/匿名） | `crates/comm-opcua/src/discovery_server/`、`apps/opcua-lds/`（旧内置入口 `server/lds_server.rs` 仅返回 Unsupported） |
-| 订阅恢复 | ✅ 已完成（当前为 async-opcua managed 重建；历史为会话重激活） | 当前 `managed.rs` 断线/心跳恢复失败后由外层循环重新建连、重新解析命名空间并重建订阅；`TransferSubscriptions` 项目级入口仍为占位。迁移前 open62541 会话重激活细节仅作历史记录 |
+| 订阅恢复 | ✅ 已完成（当前为 async-opcua managed 重建；历史为会话重激活） | 当前 `managed.rs` 断线/心跳恢复失败后由外层循环重新建连、重新解析命名空间并重建订阅；项目级显式 `TransferSubscriptions` 占位已移除（async-opcua 内部会话重激活负责 TransferSubscriptions/重建，项目层无挂载旧回调的公开入口）。迁移前 open62541 会话重激活细节仅作历史记录 |
 | `comm-mqtt` 接入 workspace | ✅ 已完成 | `crates/comm-mqtt/`：topic/payload/config/bridge + 4 个端到端测试，见 `docs/MQTT-桥接.md` |
 | 诊断指标读取聚合 | ✅ 已完成 | `comm-opcua/src/client/diagnostics.rs`：`ServerMetrics` + `read_server_metrics` |
 | 客户端安全文件热重载 | ✅ 已完成 | `security::SecurityFileWatcher`；CLI/TUI 会话检出变化后重连并重新读盘 |
@@ -126,7 +126,7 @@
 5. **标准 LDS 使用独立进程**：当前由 `apps/opcua-lds` 提供独立 DiscoveryServer（None/匿名，独立 `config/lds.toml`），主 Server 通过 `LdsRegistration` 周期注册；内嵌 `LdsServer::start` 当前返回 Unsupported。（迁移前 open62541 的 `UA_Server` 实例限制为历史背景。）
 6. **外部写入 → 设备回写走 `comm-core::WriteBackQueue`**：UA/MQTT 只负责把写入落到 `PointStore`，成功后再入队；由设备侧数据源（当前是 `ModbusSource`，目标 DTSP 值源在 `comm-simulation`）自己 drain、编码、下发。这样协议层不反向依赖 `comm-modbus`。队列有界（256，满丢最旧）且只在 `run_server_with_source` 创建一次。
 
-7. **订阅恢复策略（当前实现）**：`managed.rs` 在心跳失败达到阈值后先尝试在 `session_recovery` 窗口内等待原会话 token 恢复；token 不一致或超时则结束当前会话，由外层循环重新建连、重新发现并重建订阅。`client::transfer_subscriptions` 项目级入口仍为占位（Unsupported）。迁移前 open62541 会话重激活与回归测试属于历史记录。
+7. **订阅恢复策略（当前实现）**：`managed.rs` 在心跳失败达到阈值后先尝试在 `session_recovery` 窗口内等待原会话 token 恢复；token 不一致或超时则结束当前会话，由外层循环重新建连、重新发现并重建订阅。项目级显式 `client::transfer_subscriptions` 占位已移除（避免调用方误以为可跨会话续传）。订阅运行期新增 `modify_deadband`/`modify_item_deadband` 动态过滤器 API 与失败回滚。迁移前 open62541 会话重激活与回归测试属于历史记录。
 
 8. **vendored fork 已退役**：`crates/open62541`、根 `Cargo.toml` 的 `[patch.crates-io]` 与 `open62541`/`open62541-sys` 依赖均已随 async-opcua 迁移移除；当前只依赖统一入口 `async-opcua = "=0.20.1"`。
 
