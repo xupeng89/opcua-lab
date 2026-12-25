@@ -25,8 +25,7 @@ use opcua::{
             HistoryNode, HistoryUpdateDetails, HistoryUpdateNode, MethodCall, NodeManagersRef,
             ParsedReadValueId, RequestContext, ServerContext, WriteNode,
             memory::{
-                InMemoryNodeManager, InMemoryNodeManagerBuilder, InMemoryNodeManagerImpl,
-                InMemoryNodeManagerImplBuilder,
+                InMemoryNodeManager, InMemoryNodeManagerImpl, InMemoryNodeManagerImplBuilder,
             },
         },
     },
@@ -1160,11 +1159,11 @@ fn bad_data_value(status: StatusCode, now: DateTime) -> DataValue {
     }
 }
 
-/// 给生命周期装配使用的 builder 包装（`InMemoryNodeManagerBuilder` 可泛型推断）。
-pub fn node_manager_builder(
+/// 给生命周期装配使用的 builder 包装：在 `InMemoryNodeManager` 外层叠加 Browse 角色裁剪。
+pub(crate) fn node_manager_builder(
     builder: LabNodeManagerBuilder,
-) -> InMemoryNodeManagerBuilder<LabNodeManagerBuilder> {
-    InMemoryNodeManagerBuilder::new(builder)
+) -> crate::server::browse_acl::RoleFilteredNodeManagerBuilder {
+    crate::server::browse_acl::RoleFilteredNodeManagerBuilder::new(builder)
 }
 
 fn history_sample_from_value(

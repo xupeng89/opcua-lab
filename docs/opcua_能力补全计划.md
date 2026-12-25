@@ -1,19 +1,19 @@
 # OPC UA 能力补全计划（v2）
 
-> 状态（2026-12-24）：本文件保留作为 P0–P4 历史补全计划与设计记录；**当前真实能力与剩余任务以 `TODO.md` 顶部“当前剩余任务清单”与 `docs/成熟度与演进路线.md` 为准**。文中迁移前 open62541 实现细节、`apps/opcua-server/tests/*` 路径与“全部落地”表述已不代表当前代码。
+> 状态（2026-12-25）：本文件保留作为 P0–P4 历史补全计划与设计记录；**当前真实能力与剩余任务以 `TODO.md` 顶部“当前剩余任务清单”与 `docs/成熟度与演进路线.md` 为准**。文中迁移前 open62541 实现细节、`apps/opcua-server/tests/*` 路径与“全部落地”表述已不代表当前代码。
 >
 > 当前协议栈：`async-opcua = "=0.20.1"` + Tokio；最新本地基线 **639 passed / 0 failed / 2 ignored**（2026-12-24，HEAD `3e12b8c`），`cargo fmt`/`clippy -D warnings` 通过。
 >
 > 当前已落地主线：P0–P3 基础能力在 async-opcua 上重建；自定义 View、多 Server Workspace、Server TUI F1/F2/F3、订阅死区（含百分比）、`modify_intervals`、结构类型（嵌套结构、结构数组、可选字段、整值与字段读写、结构历史/SQLite）、37 个标准聚合、事件历史、独立标准 LDS 进程、mDNS、局域网扫描均已有代码与测试。
 >
-> 当前主要未完成/受限（详见 `TODO.md`）：DTSP 对接收敛（T10：T10.1–T10.3 已完成，`--source dtsp` 已接线且旧 `comm-dtsp-source` 已删除，仅剩 T10.4 真实 DTSP 环境手工验收）；服务端 Browse/BrowseNext 角色裁剪恢复（T11）；完整配置热更新与 TUI/文档提示一致性（T12）；证书运行时热轮换与 CRL/OCSP/服务端 CA 链限制对齐（T13）；类型 `Union`/类型成员嵌套与可选成员（T5.2 续 / T14）；事件历史 `InView`/`RelatedTo`、`HistoryServerCapabilities` 标志、结构点 processed 聚合；Methods 结构体/多维数组/长任务；订阅动态改 deadband/filter 与 TransferSubscriptions 收口；迁移后性能/Soak/故障/Windows/CTT 与真实 DTSP 验证（T17）。
+> 当前主要未完成/受限（详见 `TODO.md`）：DTSP 对接收敛（T10：T10.1–T10.3 已完成，`--source dtsp` 已接线且旧 `comm-dtsp-source` 已删除，仅剩 T10.4 真实 DTSP 环境手工验收）；完整配置热更新与 TUI/文档提示一致性（T12）；证书运行时热轮换与 CRL/OCSP/服务端 CA 链限制对齐（T13）；类型 `Union`/类型成员嵌套与可选成员（T5.2 续 / T14）；事件历史 `InView`/`RelatedTo`、`HistoryServerCapabilities` 标志、结构点 processed 聚合；Methods 结构体/多维数组/长任务；订阅动态改 deadband/filter 与 TransferSubscriptions 收口；迁移后性能/Soak/故障/Windows/CTT 与真实 DTSP 验证（T17）。
 
 ## 1. 现状判定
 
 当前项目是 **“OPC UA 数据访问（DA）+ 常用服务集子集”的实现**，不是全服务集实现：
 
-- 已在 async-opcua 上具备：SecureChannel / Session / Read / Write / Browse（**权限裁剪待恢复**）/ Subscription（含客户端绝对/百分比死区、`modify_intervals`）/ GetEndpoints / 独立 LDS 进程 `opcua-lds` + 客户端查询 + Server 注册 / mDNS / 重连恢复 / 点位读写与历史角色校验 / 审计 / 自定义 View（服务端注册，只做地址空间组织）/ Methods / Events / History（raw、37 聚合、readAtTime、readModified、Update/Delete、事件历史、SQLite 持久化）/ 配置级枚举、ObjectType、VariableType、自定义 Structure DataType（嵌套、结构数组、可选字段）与标准 `EUInformation`/`EURange`
-- 仍缺/受限：服务端 Browse/BrowseNext 角色裁剪；`points.toml` 非历史配置、入口配置与证书自动热重载；服务端证书运行时热轮换、CRL/OCSP、服务端 CA 链完整校验（async-opcua 0.20.1 限制）；DTSP 运行期接入；PubSub、TransferSubscriptions 项目级入口、GDS、ECC 安全策略、X509 用户令牌
+- 已在 async-opcua 上具备：SecureChannel / Session / Read / Write / Browse（**已按会话角色裁剪受限节点**）/ Subscription（含客户端绝对/百分比死区、`modify_intervals`）/ GetEndpoints / 独立 LDS 进程 `opcua-lds` + 客户端查询 + Server 注册 / mDNS / 重连恢复 / 点位读写与历史角色校验 / 审计 / 自定义 View（服务端注册，只做地址空间组织）/ Methods / Events / History（raw、37 聚合、readAtTime、readModified、Update/Delete、事件历史、SQLite 持久化）/ 配置级枚举、ObjectType、VariableType、自定义 Structure DataType（嵌套、结构数组、可选字段）与标准 `EUInformation`/`EURange`
+- 仍缺/受限：`points.toml` 非历史配置、入口配置与证书自动热重载；服务端证书运行时热轮换、CRL/OCSP、服务端 CA 链完整校验（async-opcua 0.20.1 限制）；DTSP 运行期接入；PubSub、TransferSubscriptions 项目级入口、GDS、ECC 安全策略、X509 用户令牌
 - 部分：类型系统（缺 `Union`；类型成员仅一级 Mandatory 变量成员，无嵌套对象/方法成员与可选成员；结构点 processed 聚合不支持；枚举字段读取为 Int32；结构点不能绑定 Modbus）；Methods（仅短动作同步写点位，不支持结构体参数、多维数组、长任务/异步回调）；事件历史（缺 `InView`/`RelatedTo`）；事件规则/类型仅启动建模
 
 成熟度自评 55%–65%（协议栈迁移后基础能力完整，但安全裁剪、热更新与工业验证需补齐；详见 `docs/成熟度与演进路线.md`）。“先正确性、再业务能力、最后交付级”的前三阶段在旧协议栈上已完成，当前处于 **async-opcua 迁移后的能力对齐与工业验证阶段**。

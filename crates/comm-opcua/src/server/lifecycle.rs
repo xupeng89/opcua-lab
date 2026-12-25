@@ -1431,10 +1431,11 @@ async fn start_server_instance_impl(
     let (server, handle) = builder
         .build()
         .map_err(|error| OpcuaError::Configuration(format!("构建 OPC UA Server 失败: {error}")))?;
-    let node_manager = handle
+    let filtered_node_manager = handle
         .node_managers()
-        .get_of_type::<LabNodeManager>()
+        .get_of_type::<crate::server::browse_acl::RoleFilteredNodeManager>()
         .ok_or_else(|| OpcuaError::Internal("未找到 opcua-lab NodeManager".to_owned()))?;
+    let node_manager = filtered_node_manager.in_memory();
     let struct_codecs = populate_address_space(&node_manager, &shared, &auth, opcua, points)?;
     for codec in struct_codecs.values() {
         handle
