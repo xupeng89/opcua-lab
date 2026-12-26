@@ -1664,6 +1664,7 @@ dependencies = [
  "comm-opcua",
  "comm-points",
  "comm-simulation",
+ "rusqlite",
  "serde",
  "serde_json",
  "tokio",
