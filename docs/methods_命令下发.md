@@ -68,7 +68,7 @@ output_args = [{ name = "Current", type = "structure", struct_type = "Controller
 1. 有固定 `value`：不接受输入参数，把固定值写入 `target`；
 2. 无固定 `value`：必须配置一个输入参数，把参数写入 `target`；
 3. 配置输出参数：先检查目标值能否用输出类型表示，再写入，最后返回写入后的值；
-4. 写入复用 `PointStore::write_external`：校验点位 `access = read_write`、类型与 `limits` 范围，成功后更新当前值并通知订阅数据变化（`PointStore` 广播可被 `point_store_watcher` 采集为历史样本）；当前实现不接入 `WriteBackQueue`；
+4. 写入复用 `PointStore::write_external`：校验点位 `access = read_write`、类型与 `limits` 范围，成功后更新当前值并通知订阅数据变化（`PointStore` 广播可被 `point_store_watcher` 采集为历史样本），并把 `PointWriteRequest` 推入共享 `WriteBackQueue`（与 Client Write 同一路径；由 DTSP 等数据源的写回线程按当前映射下发，不等待设备执行结果）；
 5. 成功计数 `MethodCalls` / `ExternalWrites`，执行器拒绝计数 `MethodRejects`（上游 `validate_method_calls` 预检拒绝，例如参数个数超过签名，不进入执行器计数）；
 6. 失败状态码：目标只读 → `BadNotWritable`，目标点位不存在 → `BadNodeIdUnknown`，超出 `limits` → `BadOutOfRange`，类型不符 → `BadTypeMismatch`，非法值（如未知枚举标签）→ `BadInvalidArgument`，缺少输入 → `BadArgumentsMissing`。
 
@@ -144,7 +144,7 @@ cargo test -p comm-tui
 ## 7. 已知边界
 
 - 当前方法节点仅在服务端启动时按配置注册，不随 `points.toml` 热更新增量增删改；修改配置后需重启服务端；
-- 方法写入与当前 OPC UA Write 路径一致，只更新 `PointStore` 并通知订阅，不接入 `WriteBackQueue`；`[history].enabled` 开启且目标点位启用历史时，经 `PointStore` watcher 进入内存历史（不写 SQLite，当前版本无历史库）；
+- 方法写入与当前 OPC UA Write 路径一致：更新 `PointStore`、通知订阅并推入 `WriteBackQueue`（`--source dtsp` 时由 DTSP 写回线程消费；其他数据源下队列入队但不消费，与 Client Write 行为一致）；`[history].enabled` 开启且目标点位启用历史时，经 `PointStore` watcher 进入历史存储（配置 `sqlite_path` 时同步落盘）；
 - 不支持方法级自定义属性、多维数组、长任务与异步任务编排；
 - 结构体参数在 TUI 中无文本输入格式（客户端 API 直接传 `ExtensionObject`）；
 - 枚举点位的输出参数只支持 `Int32`（不支持返回枚举标签字符串）；

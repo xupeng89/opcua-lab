@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 
 use anyhow::{Context, Result, bail};
-use comm_core::{PointError, PointState, PointValue};
+use comm_core::{PointError, PointState, PointValue, PointWriteRequest};
 use comm_points::{
     EnumConfig, MethodArgConfig, MethodArgType, MethodConfig, PointConfig, PointDataType,
     PointsConfig,
@@ -525,6 +525,14 @@ pub(crate) fn execute_method(
         .point_store
         .write_external(&binding.target, value)
         .map_err(|error| (point_error_status(&error), "point-write"))?;
+    // 与 Client Write 路径一致：写入成功落库后进入共享 WriteBackQueue，
+    // 由数据源（如 DTSP）的写回线程按当前映射下发。
+    if let Some(queue) = &shared.write_back {
+        queue.push(PointWriteRequest {
+            point_id: binding.target.clone(),
+            value: state.value.clone(),
+        });
+    }
     Ok((state, outputs))
 }
 

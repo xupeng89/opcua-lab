@@ -6,8 +6,9 @@ use anyhow::{Context, Result, bail};
 use comm_core::{PointQuality, PointValue};
 use comm_opcua::{
     client::{
-        ClientHandle, PointUpdate, SubscriptionOptions, SubscriptionSession, browse_objects,
-        connect_checked, resolve_namespace, write_typed_value,
+        ClientHandle, NodeRef, PointUpdate, SubscriptionOptions, SubscriptionSession,
+        browse_objects, call_method_with_default_timeout, connect_checked, resolve_namespace,
+        write_typed_value,
     },
     mapping::datetime_to_system_time,
     security::SecuritySettings,
@@ -68,6 +69,16 @@ max = 100.0
 
 [points.dtsp]
 id = "line1.valve.opening"
+
+[[methods]]
+id = "SetValveOpening"
+display_name = "Set Valve Opening"
+parent = "Process"
+role = "operator"
+target = "ValveOpening"
+input_args = [{ name = "Opening", type = "double" }]
+output_args = [{ name = "Current", type = "double" }]
+idempotent = true
 "#;
 
 /// 与 [`DTSP_POINTS`] 保持完全相同的点位/类型/访问级别，仅替换阀门点的 DTSP ID；
@@ -903,6 +914,48 @@ async fn dtsp_hot_reload_drops_stale_writeback_and_stops_old_mapping() -> Result
     assert!(
         !final_log.contains("Double(77.0)"),
         "旧代次写回 77 在后续流程中也不应出现: {final_log:?}"
+    );
+
+    client.disconnect().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn dtsp_method_write_is_forwarded_to_write_back() -> Result<()> {
+    let _guard = TEST_LOCK.lock().await;
+    let mut server = FakeDtspServer::start(DTSP_POINTS, false)?;
+    let client = server.connect_client().await?;
+    server
+        .wait_stats("初始 DTSP 映射生效", |stats| {
+            stats.generation == 0 && stats.mapped == 2
+        })
+        .await?;
+
+    let ns = resolve_namespace(&client, NAMESPACE_URI).await?;
+    let process = NodeRef::string(ns, "Process");
+    let method = NodeRef::string(ns, "SetValveOpening");
+    let valve = NodeRef::string(ns, "ValveOpening");
+
+    let out = call_method_with_default_timeout(&client, process, method, &[Variant::Double(66.5)])
+        .await
+        .context("调用 SetValveOpening 失败")?;
+    assert_eq!(out.as_ref(), &[Variant::Double(66.5)]);
+    assert_eq!(
+        comm_opcua::client::read_typed_value(&client, valve).await?,
+        "66.5"
+    );
+    server
+        .wait_write_line("write|line1.valve.opening|Double(66.5)")
+        .await?;
+    server
+        .wait_stats("方法触发写回调成功", |stats| {
+            stats.write_applied >= 1
+        })
+        .await?;
+    let log = server.read_write_log()?;
+    assert!(
+        log.contains("write|line1.valve.opening|Double(66.5)"),
+        "方法写入应进入 DTSP 写回队列: {log:?}"
     );
 
     client.disconnect().await?;
