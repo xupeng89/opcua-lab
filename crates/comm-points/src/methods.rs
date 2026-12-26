@@ -13,10 +13,11 @@ const UA_NS0ID_UINT32: u32 = 7;
 const UA_NS0ID_INT64: u32 = 8;
 const UA_NS0ID_DOUBLE: u32 = 11;
 const UA_NS0ID_STRING: u32 = 12;
+const UA_NS0ID_STRUCTURE: u32 = 22;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 
-/// 方法参数类型；覆盖内置标量与一维 Double[] / Int32[] 数组。
+/// 方法参数类型；覆盖内置标量、一维 Double[] / Int32[] 数组与配置内自定义结构。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MethodArgType {
@@ -29,6 +30,8 @@ pub enum MethodArgType {
     String,
     DoubleArray,
     Int32Array,
+    /// 自定义结构类型，需在参数上同时配置 `struct_type`。
+    Structure,
 }
 
 impl MethodArgType {
@@ -42,6 +45,8 @@ impl MethodArgType {
             Self::Double | Self::DoubleArray => UA_NS0ID_DOUBLE,
             Self::String => UA_NS0ID_STRING,
             Self::Int32Array => UA_NS0ID_INT32,
+            // 结构参数的 Method 签名使用实际结构 DataType NodeId；此处仅作为标准基类型占位。
+            Self::Structure => UA_NS0ID_STRUCTURE,
         }
     }
 
@@ -66,6 +71,7 @@ impl MethodArgType {
             Self::String => "String",
             Self::DoubleArray => "Double[]",
             Self::Int32Array => "Int32[]",
+            Self::Structure => "Structure",
         }
     }
 
@@ -86,6 +92,7 @@ impl MethodArgType {
                 | (Self::String, PointDataType::Enum)
                 | (Self::DoubleArray, PointDataType::DoubleArray)
                 | (Self::Int32Array, PointDataType::Int32Array)
+                | (Self::Structure, PointDataType::Structure)
         )
     }
 
@@ -102,6 +109,7 @@ impl MethodArgType {
                 | (PointDataType::String, Self::String)
                 | (PointDataType::DoubleArray, Self::DoubleArray)
                 | (PointDataType::Int32Array, Self::Int32Array)
+                | (PointDataType::Structure, Self::Structure)
         )
     }
 }
@@ -113,6 +121,9 @@ pub struct MethodArgConfig {
     pub name: String,
     #[serde(rename = "type")]
     pub data_type: MethodArgType,
+    /// `type = "structure"` 时必填，指向 `[[struct_types]]` 的 ID。
+    #[serde(default)]
+    pub struct_type: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
 }
@@ -258,9 +269,9 @@ pub fn validate_methods(config: &PointsConfig) -> anyhow::Result<()> {
                 method.target
             );
         }
-        if target.data_type == PointDataType::Structure {
+        if target.data_type == PointDataType::Structure && method.value.is_some() {
             anyhow::bail!(
-                "方法 {} 的目标点位 {} 是结构类型，v1 不支持 Methods 写结构体",
+                "方法 {} 的目标点位 {} 是结构类型，不支持固定 value；请使用 type = \"structure\" 的输入参数",
                 method.id,
                 method.target
             );
@@ -275,9 +286,10 @@ pub fn validate_methods(config: &PointsConfig) -> anyhow::Result<()> {
                 | PointDataType::Enum
                 | PointDataType::DoubleArray
                 | PointDataType::Int32Array
+                | PointDataType::Structure
         ) {
             anyhow::bail!(
-                "方法 {} 的目标点位 {} 必须是标量或一维数组（Boolean/Int32/Int64/Double/String/Enum/Double[]/Int32[]）",
+                "方法 {} 的目标点位 {} 必须是标量、一维数组或结构（Boolean/Int32/Int64/Double/String/Enum/Double[]/Int32[]/Structure）",
                 method.id,
                 method.target
             );
@@ -298,6 +310,37 @@ pub fn validate_methods(config: &PointsConfig) -> anyhow::Result<()> {
             }
             if !arg_names.insert(arg.name.as_str()) {
                 anyhow::bail!("{}: 参数名重复 {}", method.id, arg.name);
+            }
+            match arg.data_type {
+                MethodArgType::Structure => {
+                    let Some(struct_name) = arg.struct_type.as_deref() else {
+                        anyhow::bail!(
+                            "{}: 参数 {} 为 structure 类型，必须配置 struct_type",
+                            method.id,
+                            arg.name
+                        );
+                    };
+                    if struct_name.trim().is_empty() {
+                        anyhow::bail!("{}: 参数 {} 的 struct_type 不能为空白", method.id, arg.name);
+                    }
+                    if !config
+                        .struct_types
+                        .iter()
+                        .any(|item| item.id == struct_name)
+                    {
+                        anyhow::bail!(
+                            "{}: 参数 {} 引用了不存在的结构类型 {struct_name}",
+                            method.id,
+                            arg.name
+                        );
+                    }
+                }
+                _ if arg.struct_type.is_some() => anyhow::bail!(
+                    "{}: 参数 {} 只有 type = \"structure\" 才能配置 struct_type",
+                    method.id,
+                    arg.name
+                ),
+                _ => {}
             }
             if let Some(description) = arg.description.as_deref() {
                 let trimmed = description.trim();
@@ -330,6 +373,19 @@ pub fn validate_methods(config: &PointsConfig) -> anyhow::Result<()> {
                 method.target,
                 point_type_label(target.data_type)
             ),
+            (None, Some(arg))
+                if arg.data_type == MethodArgType::Structure
+                    && arg.struct_type.as_deref() != target.struct_type.as_deref() =>
+            {
+                anyhow::bail!(
+                    "{}: 输入参数 {} 的结构类型 {} 与目标点位 {} 的 struct_type {} 不一致",
+                    method.id,
+                    arg.name,
+                    arg.struct_type.as_deref().unwrap_or("<missing>"),
+                    method.target,
+                    target.struct_type.as_deref().unwrap_or("<missing>")
+                );
+            }
             _ => {}
         }
 
@@ -337,17 +393,29 @@ pub fn validate_methods(config: &PointsConfig) -> anyhow::Result<()> {
             validate_fixed_value(method, target, value, config)?;
         }
 
-        if let Some(arg) = method.output_arg()
-            && !arg.data_type.can_read(target.data_type)
-        {
-            anyhow::bail!(
-                "{}: 输出参数 {} 类型 {} 无法返回目标点位 {}（{}）",
-                method.id,
-                arg.name,
-                arg.data_type.label(),
-                method.target,
-                point_type_label(target.data_type)
-            );
+        if let Some(arg) = method.output_arg() {
+            if !arg.data_type.can_read(target.data_type) {
+                anyhow::bail!(
+                    "{}: 输出参数 {} 类型 {} 无法返回目标点位 {}（{}）",
+                    method.id,
+                    arg.name,
+                    arg.data_type.label(),
+                    method.target,
+                    point_type_label(target.data_type)
+                );
+            }
+            if arg.data_type == MethodArgType::Structure
+                && arg.struct_type.as_deref() != target.struct_type.as_deref()
+            {
+                anyhow::bail!(
+                    "{}: 输出参数 {} 的结构类型 {} 与目标点位 {} 的 struct_type {} 不一致",
+                    method.id,
+                    arg.name,
+                    arg.struct_type.as_deref().unwrap_or("<missing>"),
+                    method.target,
+                    target.struct_type.as_deref().unwrap_or("<missing>")
+                );
+            }
         }
     }
 
@@ -976,5 +1044,172 @@ value = [1, 3000000000]
         .expect("解析方法配置失败");
         let error = validate_points(&bad_fixed).expect_err("超出 Int32 范围的固定数组应报错");
         assert!(error.to_string().contains("value 与目标点位"), "{error}");
+    }
+
+    const STRUCT_METHOD_POINTS: &str = r#"[[objects]]
+id = "Process"
+browse_name = "Process"
+display_name = "Process"
+
+[[struct_types]]
+id = "Config"
+display_name = "Config"
+fields = [
+  { name = "Gain", data_type = "double" },
+]
+
+[[struct_types]]
+id = "OtherConfig"
+display_name = "Other Config"
+fields = [
+  { name = "Gain", data_type = "double" },
+]
+
+[[points]]
+id = "Settings"
+parent = "Process"
+browse_name = "Settings"
+display_name = "Settings"
+data_type = "structure"
+struct_type = "Config"
+initial_value = { Gain = 1.0 }
+access = "read_write"
+"#;
+
+    fn parse_struct(methods: &str) -> Result<PointsConfig, toml::de::Error> {
+        toml::from_str(&format!("{STRUCT_METHOD_POINTS}{methods}"))
+    }
+
+    #[test]
+    fn structure_method_accepts_matching_input_and_output() {
+        let config = parse_struct(
+            r#"
+[[methods]]
+id = "SetSettings"
+display_name = "Set Settings"
+parent = "Process"
+role = "operator"
+target = "Settings"
+input_args = [{ name = "Value", type = "structure", struct_type = "Config" }]
+output_args = [{ name = "Current", type = "structure", struct_type = "Config" }]
+"#,
+        )
+        .expect("解析结构方法配置失败");
+        validate_points(&config).expect("结构输入/输出与目标 struct_type 一致应通过");
+        assert_eq!(MethodArgType::Structure.ua_data_type_id(), 22);
+        assert_eq!(MethodArgType::Structure.value_rank(), -1);
+        assert_eq!(MethodArgType::Structure.label(), "Structure");
+        assert!(!MethodArgType::Structure.is_array());
+    }
+
+    #[test]
+    fn structure_method_rejects_invalid_configuration() {
+        let missing_struct_type = parse_struct(
+            r#"
+[[methods]]
+id = "SetSettings"
+display_name = "Set Settings"
+parent = "Process"
+role = "operator"
+target = "Settings"
+input_args = [{ name = "Value", type = "structure" }]
+"#,
+        )
+        .expect("解析方法配置失败");
+        let error =
+            validate_points(&missing_struct_type).expect_err("结构参数缺少 struct_type 应报错");
+        assert!(
+            error.to_string().contains("必须配置 struct_type"),
+            "{error}"
+        );
+
+        let unknown_struct_type = parse_struct(
+            r#"
+[[methods]]
+id = "SetSettings"
+display_name = "Set Settings"
+parent = "Process"
+role = "operator"
+target = "Settings"
+input_args = [{ name = "Value", type = "structure", struct_type = "Missing" }]
+"#,
+        )
+        .expect("解析方法配置失败");
+        let error = validate_points(&unknown_struct_type).expect_err("未知结构类型应报错");
+        assert!(
+            error.to_string().contains("不存在的结构类型 Missing"),
+            "{error}"
+        );
+
+        let mismatched_input = parse_struct(
+            r#"
+[[methods]]
+id = "SetSettings"
+display_name = "Set Settings"
+parent = "Process"
+role = "operator"
+target = "Settings"
+input_args = [{ name = "Value", type = "structure", struct_type = "OtherConfig" }]
+"#,
+        )
+        .expect("解析方法配置失败");
+        let error = validate_points(&mismatched_input).expect_err("输入结构类型不一致应报错");
+        assert!(
+            error.to_string().contains("struct_type") && error.to_string().contains("不一致"),
+            "{error}"
+        );
+
+        let mismatched_output = parse_struct(
+            r#"
+[[methods]]
+id = "SetSettings"
+display_name = "Set Settings"
+parent = "Process"
+role = "operator"
+target = "Settings"
+input_args = [{ name = "Value", type = "structure", struct_type = "Config" }]
+output_args = [{ name = "Current", type = "structure", struct_type = "OtherConfig" }]
+"#,
+        )
+        .expect("解析方法配置失败");
+        let error = validate_points(&mismatched_output).expect_err("输出结构类型不一致应报错");
+        assert!(
+            error.to_string().contains("struct_type") && error.to_string().contains("不一致"),
+            "{error}"
+        );
+
+        let scalar_with_struct_type = parse_struct(
+            r#"
+[[methods]]
+id = "SetSettings"
+display_name = "Set Settings"
+parent = "Process"
+role = "operator"
+target = "Settings"
+input_args = [{ name = "Value", type = "double", struct_type = "Config" }]
+"#,
+        )
+        .expect("解析方法配置失败");
+        let error = validate_points(&scalar_with_struct_type)
+            .expect_err("非 structure 参数配置 struct_type 应报错");
+        assert!(
+            error.to_string().contains("只有 type = \"structure\""),
+            "{error}"
+        );
+
+        let fixed_structure = parse_struct(
+            r#"
+[[methods]]
+id = "SetSettings"
+display_name = "Set Settings"
+parent = "Process"
+role = "operator"
+target = "Settings"
+value = { Gain = 2.0 }
+"#,
+        )
+        .expect("解析方法配置失败");
+        let error = validate_points(&fixed_structure).expect_err("结构目标不支持固定 value");
+        assert!(error.to_string().contains("固定 value"), "{error}");
     }
 }

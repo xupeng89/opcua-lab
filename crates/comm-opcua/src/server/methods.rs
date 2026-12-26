@@ -18,9 +18,10 @@ use opcua::types::{
     Argument, DataTypeId, LocalizedText, NodeId, QualifiedName, StatusCode, Variant,
 };
 
-use crate::mapping::variant_to_string;
+use crate::mapping::{point_value_to_variant_with_codec, variant_to_string};
 use crate::server::auth::LabAuthManager;
-use crate::server::node_manager::ServerShared;
+use crate::server::node_manager::{ServerShared, validate_structure_sample};
+use crate::structure::CompiledStruct;
 
 /// 枚举点位在 Methods 侧的可选值：数值 + 名称 + 展示名。
 #[derive(Debug, Clone)]
@@ -183,22 +184,40 @@ fn data_type_id(kind: MethodArgType) -> DataTypeId {
         MethodArgType::Int64 => DataTypeId::Int64,
         MethodArgType::Double | MethodArgType::DoubleArray => DataTypeId::Double,
         MethodArgType::String => DataTypeId::String,
+        MethodArgType::Structure => DataTypeId::Structure,
     }
 }
 
-fn build_arguments(args: &[MethodArgConfig]) -> Vec<Argument> {
+fn build_arguments(
+    args: &[MethodArgConfig],
+    struct_nodes: &HashMap<String, NodeId>,
+) -> Result<Vec<Argument>> {
     args.iter()
-        .map(|arg| Argument {
-            name: arg.name.as_str().into(),
-            data_type: data_type_id(arg.data_type).into(),
-            value_rank: arg.data_type.value_rank(),
-            // value_rank > 0 时 OPC UA 二进制编码要求 array_dimensions 至少包含 rank 个维度；
-            // 0 表示该维度长度未知（与 UA 规范一致）。
-            array_dimensions: arg.data_type.is_array().then(|| vec![0]),
-            description: arg
-                .description
-                .as_deref()
-                .map_or_else(LocalizedText::null, LocalizedText::from),
+        .map(|arg| {
+            let data_type = match arg.data_type {
+                MethodArgType::Structure => {
+                    let struct_name = arg
+                        .struct_type
+                        .as_deref()
+                        .with_context(|| format!("参数 {} 缺少 struct_type", arg.name))?;
+                    struct_nodes.get(struct_name).cloned().with_context(|| {
+                        format!("参数 {} 引用的结构类型 {struct_name} 未注册", arg.name)
+                    })?
+                }
+                kind => data_type_id(kind).into(),
+            };
+            Ok(Argument {
+                name: arg.name.as_str().into(),
+                data_type,
+                value_rank: arg.data_type.value_rank(),
+                // value_rank > 0 时 OPC UA 二进制编码要求 array_dimensions 至少包含 rank 个维度；
+                // 0 表示该维度长度未知（与 UA 规范一致）。
+                array_dimensions: arg.data_type.is_array().then(|| vec![0]),
+                description: arg
+                    .description
+                    .as_deref()
+                    .map_or_else(LocalizedText::null, LocalizedText::from),
+            })
         })
         .collect()
 }
@@ -210,6 +229,7 @@ pub(crate) fn register_methods(
     auth: &LabAuthManager,
     points: &PointsConfig,
     object_nodes: &HashMap<String, NodeId>,
+    struct_nodes: &HashMap<String, NodeId>,
 ) -> Result<()> {
     let points_by_id: HashMap<&str, &PointConfig> = points
         .points
@@ -240,8 +260,8 @@ pub(crate) fn register_methods(
             method.target
         );
 
-        let input_arguments = build_arguments(&method.input_args);
-        let output_arguments = build_arguments(&method.output_args);
+        let input_arguments = build_arguments(&method.input_args, struct_nodes)?;
+        let output_arguments = build_arguments(&method.output_args, struct_nodes)?;
         let enum_choices = if target.data_type == PointDataType::Enum {
             Some(enum_choices(target, &points.enums)?)
         } else {
@@ -305,6 +325,7 @@ fn input_point_value(
     variant: &Variant,
     target_type: PointDataType,
     enum_choices: Option<&[EnumChoice]>,
+    structure: Option<&CompiledStruct>,
 ) -> Result<PointValue, StatusCode> {
     match arg.data_type {
         MethodArgType::Boolean => match variant {
@@ -394,11 +415,25 @@ fn input_point_value(
             }
             Ok(PointValue::Int32Array(numbers))
         }
+        MethodArgType::Structure => {
+            let codec = structure.ok_or(StatusCode::BadTypeMismatch)?;
+            let value = codec
+                .decode_point_value(variant)
+                .ok_or(StatusCode::BadTypeMismatch)?;
+            if let PointValue::Structure(struct_value) = &value {
+                validate_structure_sample(struct_value)?;
+            }
+            Ok(value)
+        }
     }
 }
 
 /// 目标点位的新值转换为声明输出类型；UInt32 由 Int64 做范围收窄。
-fn output_variant(arg: &MethodArgConfig, value: &PointValue) -> Result<Variant, StatusCode> {
+fn output_variant(
+    arg: &MethodArgConfig,
+    value: &PointValue,
+    structure: Option<&CompiledStruct>,
+) -> Result<Variant, StatusCode> {
     match (arg.data_type, value) {
         (MethodArgType::Boolean, PointValue::Boolean(value)) => Ok(Variant::Boolean(*value)),
         (MethodArgType::Int32, PointValue::Int32(value)) => Ok(Variant::Int32(*value)),
@@ -416,6 +451,13 @@ fn output_variant(arg: &MethodArgConfig, value: &PointValue) -> Result<Variant, 
         }
         (MethodArgType::Int32Array, PointValue::Int32Array(values)) => {
             Ok(Variant::from(values.clone()))
+        }
+        (MethodArgType::Structure, PointValue::Structure(_)) => {
+            let codec = structure.ok_or(StatusCode::BadInternalError)?;
+            match point_value_to_variant_with_codec(value, Some(codec)) {
+                Variant::Empty => Err(StatusCode::BadInternalError),
+                variant => Ok(variant),
+            }
         }
         _ => Err(StatusCode::BadTypeMismatch),
     }
@@ -440,6 +482,7 @@ pub(crate) fn execute_method(
     binding: &MethodBinding,
     arguments: &[Variant],
 ) -> Result<(PointState, Vec<Variant>), (StatusCode, &'static str)> {
+    let structure = shared.structure_codec_for_node(&binding.target_node);
     let value = match (&binding.input_arg, &binding.fixed_value) {
         (Some(arg), _) => {
             let Some(input) = arguments.first() else {
@@ -453,6 +496,7 @@ pub(crate) fn execute_method(
                 input,
                 binding.target_type,
                 binding.enum_choices.as_deref(),
+                structure.as_deref(),
             )
             .map_err(|status| (status, "input-argument"))?
         }
@@ -469,7 +513,10 @@ pub(crate) fn execute_method(
     // 让调用方误以为方法整体失败。
     let outputs = match &binding.output_arg {
         Some(arg) => {
-            vec![output_variant(arg, &value).map_err(|status| (status, "output-argument"))?]
+            vec![
+                output_variant(arg, &value, structure.as_deref())
+                    .map_err(|status| (status, "output-argument"))?,
+            ]
         }
         None => Vec::new(),
     };
@@ -508,6 +555,7 @@ mod tests {
         MethodArgConfig {
             name: "Value".into(),
             data_type: kind,
+            struct_type: None,
             description: None,
         }
     }
@@ -520,6 +568,7 @@ mod tests {
                 &arg(MethodArgType::String),
                 &variant,
                 PointDataType::String,
+                None,
                 None
             ),
             Err(StatusCode::BadInvalidArgument)
@@ -534,6 +583,7 @@ mod tests {
                     &arg(MethodArgType::Double),
                     &Variant::Double(value),
                     PointDataType::Double,
+                    None,
                     None
                 ),
                 Err(StatusCode::BadOutOfRange)
@@ -548,6 +598,7 @@ mod tests {
                 &arg(MethodArgType::UInt32),
                 &Variant::UInt32(42),
                 PointDataType::Int64,
+                None,
                 None
             ),
             Ok(PointValue::Int64(42))
@@ -566,6 +617,7 @@ mod tests {
                 &arg(MethodArgType::DoubleArray),
                 &Variant::Array(Box::new(array)),
                 PointDataType::DoubleArray,
+                None,
                 None
             ),
             Err(StatusCode::BadTypeMismatch)
@@ -576,11 +628,11 @@ mod tests {
     fn output_uint32_checks_range() {
         let arg = arg(MethodArgType::UInt32);
         assert_eq!(
-            output_variant(&arg, &PointValue::Int64(42)),
+            output_variant(&arg, &PointValue::Int64(42), None),
             Ok(Variant::UInt32(42))
         );
         assert_eq!(
-            output_variant(&arg, &PointValue::Int64(i64::from(u32::MAX) + 1)),
+            output_variant(&arg, &PointValue::Int64(i64::from(u32::MAX) + 1), None),
             Err(StatusCode::BadOutOfRange)
         );
     }

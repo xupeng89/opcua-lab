@@ -1,7 +1,7 @@
 # Methods 命令下发（P1）
 
 > 状态：服务端建模/调用、客户端调用封装与 Client TUI 调用入口均已迁移到 async-opcua 0.20.1。
-> 范围：只做“同步短动作 + 写点位”，不做长任务、异步回调与结构体参数；数组仅支持一维 `Double[]` / `Int32[]`。
+> 范围：只做“同步短动作 + 写点位”，不做长任务、异步回调与多维数组；参数支持内置标量、一维 `Double[]` / `Int32[]` 与配置内自定义结构体（`type = "structure"` + `struct_type`，含嵌套结构/结构数组/可选字段）。
 
 ## 1. 配置契约
 
@@ -38,7 +38,24 @@ idempotent = true
 
 ### 参数类型
 
-`Boolean`、`Int32`、`UInt32`、`Int64`、`Double`、`String`、`Double[]`（`double_array`）、`Int32[]`（`int32_array`）。最多一个输入参数、一个输出参数；结构体与嵌套/多维数组不支持。
+`Boolean`、`Int32`、`UInt32`、`Int64`、`Double`、`String`、`Double[]`（`double_array`）、`Int32[]`（`int32_array`）以及自定义结构 `Structure`（`type = "structure"`，并配置 `struct_type` 指向 `[[struct_types]]` 的 ID）。最多一个输入参数、一个输出参数；嵌套/多维数组不支持。
+
+结构体参数示例（目标点位为 `data_type = "structure"` 且 `access = "read_write"`）：
+
+```toml
+[[methods]]
+id = "SetController"
+display_name = "Set Controller"
+parent = "Process"
+role = "operator"
+target = "Controller"          # 结构点位，struct_type = "ControllerConfig"
+input_args = [{ name = "Config", type = "structure", struct_type = "ControllerConfig" }]
+output_args = [{ name = "Current", type = "structure", struct_type = "ControllerConfig" }]
+```
+
+- 结构体输入参数在线上是 `ExtensionObject`（默认二进制编码），服务端按目标点位的结构 codec 校验字段类型/长度/可选字段并拒绝 NaN/Infinity、内嵌 NUL（`BadTypeMismatch`/`BadInvalidArgument`）；
+- 输出参数返回写入后的结构 `ExtensionObject`，结构体类型只需与目标点位的 `struct_type` 一致即可（配置校验会拒绝指向不存在或不一致的结构类型）；
+- 结构类型目标点位不支持固定 `value`（配置校验拒绝）；客户端 TUI 文本输入暂不支持结构体参数，需通过客户端 API 传入 `ExtensionObject`（`parse_method_arguments` 会给出明确提示）。
 
 `UInt32` 没有对应的 `PointValue` 变体，落库时映射到 `Int64` 目标点位，并在输出时做 `0..=u32::MAX` 收窄。其他参数类型必须与目标点位类型一致；数组参数只能写同类型的一维数组点位，`Double[]` 元素拒绝 NaN/Infinity。
 
@@ -55,7 +72,7 @@ idempotent = true
 5. 成功计数 `MethodCalls` / `ExternalWrites`，执行器拒绝计数 `MethodRejects`（上游 `validate_method_calls` 预检拒绝，例如参数个数超过签名，不进入执行器计数）；
 6. 失败状态码：目标只读 → `BadNotWritable`，目标点位不存在 → `BadNodeIdUnknown`，超出 `limits` → `BadOutOfRange`，类型不符 → `BadTypeMismatch`，非法值（如未知枚举标签）→ `BadInvalidArgument`，缺少输入 → `BadArgumentsMissing`。
 
-固定值与输入参数不能同时存在；`target` 必须是 `access = read_write` 的标量或一维数组点位（Boolean/Int32/Int64/Double/String/Enum/Double[]/Int32[]），只读或类型不匹配会在配置校验期直接报错。
+固定值与输入参数不能同时存在；`target` 必须是 `access = read_write` 的标量、一维数组或结构点位（Boolean/Int32/Int64/Double/String/Enum/Double[]/Int32[]/Structure），只读或类型不匹配会在配置校验期直接报错；结构体输入/输出参数的 `struct_type` 必须存在且与目标点位一致。
 
 ## 2. 服务端建模与权限
 
@@ -122,12 +139,13 @@ cargo test -p comm-opcua --test methods
 cargo test -p comm-tui
 ```
 
-`crates/comm-opcua/tests/methods.rs` 端到端覆盖：方法签名 `InputArguments` 读取与类型/维度、固定值调用、`UInt32` 输入与输出收窄、写入后 `PointStore` 与客户端读回、订阅收到方法写入通知、类型不匹配/参数过多/缺参/越界拒绝且不落库、枚举标签匹配与未知标签拒绝、`Int32[]` 输入输出、诊断计数。`server::auth` 单测覆盖方法角色策略（未启用角色认证、匿名/未知用户拒绝、operator 允许、viewer 拒绝、admin 覆盖、未登记方法默认放行）。
+`crates/comm-opcua/tests/methods.rs` 端到端覆盖：方法签名 `InputArguments` 读取与类型/维度、固定值调用、`UInt32` 输入与输出收窄、写入后 `PointStore` 与客户端读回、订阅收到方法写入通知、类型不匹配/参数过多/缺参/越界拒绝且不落库、枚举标签匹配与未知标签拒绝、`Int32[]` 输入输出、结构体输入/输出（`InputArguments` 指向配置结构类型节点、`DynamicStructure` 编解码、失败不落库）、诊断计数；`comm-points` 结构方法配置校验覆盖缺失/未知/不一致 `struct_type`、非结构参数携带 `struct_type` 与结构目标固定值拒绝。`server::auth` 单测覆盖方法角色策略（未启用角色认证、匿名/未知用户拒绝、operator 允许、viewer 拒绝、admin 覆盖、未登记方法默认放行）。
 
 ## 7. 已知边界
 
 - 当前方法节点仅在服务端启动时按配置注册，不随 `points.toml` 热更新增量增删改；修改配置后需重启服务端；
 - 方法写入与当前 OPC UA Write 路径一致，只更新 `PointStore` 并通知订阅，不接入 `WriteBackQueue`；`[history].enabled` 开启且目标点位启用历史时，经 `PointStore` watcher 进入内存历史（不写 SQLite，当前版本无历史库）；
-- 不支持方法级自定义属性、结构体参数、嵌套/多维数组、长任务与异步任务编排；
+- 不支持方法级自定义属性、多维数组、长任务与异步任务编排；
+- 结构体参数在 TUI 中无文本输入格式（客户端 API 直接传 `ExtensionObject`）；
 - 枚举点位的输出参数只支持 `Int32`（不支持返回枚举标签字符串）；
 - `MethodCalls` 统计执行器接受的调用次数，`MethodRejects` 统计执行器内拒绝次数；上游预检（如参数个数超过签名）直接拒绝的调用不进入这两个执行器计数（`MethodRejects` 不包含）。

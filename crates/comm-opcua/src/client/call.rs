@@ -230,6 +230,15 @@ fn argument_point_type(data_type: &NodeRef) -> PointDataType {
 
 fn parse_argument_value(argument: &MethodArgument, raw: &str) -> Result<Variant> {
     let type_name = data_type_name(argument.data_type.as_ua_node_id());
+    if crate::mapping::builtin_data_type_name(argument.data_type.as_ua_node_id()).is_none()
+        || type_name == "Structure"
+    {
+        bail!(
+            "参数 {} 的类型 {} 是结构体，TUI 暂不支持文本输入结构体方法参数；请在客户端 API 直接传入 ExtensionObject",
+            argument.name,
+            type_name
+        );
+    }
     let text = raw.trim();
     if type_name == "UInt32" && argument.value_rank != 1 {
         return text

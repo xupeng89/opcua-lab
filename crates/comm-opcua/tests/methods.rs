@@ -9,14 +9,14 @@ use comm_opcua::{
     client::{
         ClientHandle, MethodCallError, MethodCallFailure, NodeRef, SubscriptionOptions,
         SubscriptionSession, call_method_with_default_timeout, prepare_struct_field_write,
-        read_method_arguments, read_point_metadata, read_struct_schema,
+        prepare_typed_write, read_method_arguments, read_point_metadata, read_struct_schema,
         read_typed_value_with_schema, write_prepared, write_typed_value,
     },
     security::SecuritySettings,
     server::{start_server_instance, sync_points_to_store},
 };
 use comm_points::PointsConfig;
-use opcua::types::{DataTypeId, NodeId, StatusCode, Variant};
+use opcua::types::{DataTypeId, NodeId, StatusCode, Variant, custom::DynamicStructure};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -142,6 +142,15 @@ role = "operator"
 target = "batch"
 input_args = [{ name = "Values", type = "int32_array" }]
 output_args = [{ name = "Current", type = "int32_array" }]
+
+[[methods]]
+id = "SetController"
+display_name = "Set Controller"
+parent = "plant"
+role = "operator"
+target = "controller"
+input_args = [{ name = "Config", type = "structure", struct_type = "ControllerConfig" }]
+output_args = [{ name = "Current", type = "structure", struct_type = "ControllerConfig" }]
 "#;
 
 fn free_port() -> u16 {
@@ -560,6 +569,158 @@ async fn server_methods_call_write_read_and_audit() {
     assert_eq!(rejects.value, Some(Variant::Int64(4)));
 
     subscription.shutdown().await;
+    client.disconnect().await.expect("disconnect");
+    server.shutdown().await.expect("server shutdown");
+}
+
+#[tokio::test]
+async fn methods_support_structure_input_output_and_reject_invalid() {
+    let port = free_port();
+    let config = test_config(port);
+    let points: PointsConfig = toml::from_str(POINTS).unwrap();
+    comm_points::validate_points(&points).expect("结构方法配置应通过校验");
+    let store = PointStore::new(256);
+    sync_points_to_store(&store, &points).unwrap();
+    let cancel = CancellationToken::new();
+    let server = start_server_instance(&config, &points, store.clone(), cancel.child_token())
+        .await
+        .expect("start server");
+    let security = SecuritySettings::from_config(&config).unwrap();
+    let client = ClientHandle::connect(&config, &security)
+        .await
+        .expect("connect client");
+    let ns = *server
+        .shared()
+        .namespaces
+        .read()
+        .unwrap()
+        .get("urn:opcua-lab:methods")
+        .expect("primary namespace registered");
+    let plant = NodeRef::string(ns, "plant");
+    let controller_node = NodeRef::string(ns, "controller");
+    let set_controller = NodeRef::string(ns, "SetController");
+
+    // 方法签名的结构参数 DataType 指向配置内结构类型节点，ValueRank 为 -1。
+    let signature = read_method_arguments(&client, &set_controller)
+        .await
+        .expect("read structure method signature");
+    assert_eq!(signature.len(), 1);
+    assert_eq!(signature[0].name, "Config");
+    assert_eq!(signature[0].value_rank, -1);
+    assert_eq!(
+        signature[0].data_type.as_ua_node_id(),
+        &NodeId::new(ns, "ControllerConfig")
+    );
+
+    // 用结构点位元数据生成带 DynamicStructure 的 ExtensionObject 参数。
+    let prepared = prepare_typed_write(
+        &client,
+        controller_node.clone(),
+        r#"{"Enabled":false,"Gain":9.5,"Mode":"运行","Label":"via-method","Count":99}"#,
+    )
+    .await
+    .expect("prepare structure argument");
+    let structure_argument = prepared
+        .variant()
+        .cloned()
+        .expect("prepared structure variant");
+    assert!(matches!(structure_argument, Variant::ExtensionObject(_)));
+
+    let out = call_method_with_default_timeout(
+        &client,
+        &plant,
+        &set_controller,
+        std::slice::from_ref(&structure_argument),
+    )
+    .await
+    .expect("call SetController");
+    assert_eq!(out.len(), 1);
+    let Variant::ExtensionObject(output_object) = &out[0] else {
+        panic!("结构输出应为 ExtensionObject，实际 {:?}", out[0]);
+    };
+    let output = output_object
+        .inner_as::<DynamicStructure>()
+        .expect("输出结构应可解码为 DynamicStructure");
+    assert_eq!(
+        output.values(),
+        [
+            Variant::Boolean(false),
+            Variant::Double(9.5),
+            Variant::Int32(10),
+            Variant::String("via-method".into()),
+            Variant::Int64(99),
+        ]
+    );
+
+    let stored = store.get("controller").expect("controller stored").value;
+    let PointValue::Structure(structure) = stored else {
+        panic!("controller 应保持结构值");
+    };
+    assert_eq!(
+        structure.field("Enabled"),
+        Some(&StructureFieldValue::Boolean(false))
+    );
+    assert_eq!(
+        structure.field("Gain"),
+        Some(&StructureFieldValue::Double(9.5))
+    );
+    assert_eq!(
+        structure.field("Mode"),
+        Some(&StructureFieldValue::Int32(10))
+    );
+    assert_eq!(
+        structure.field("Label"),
+        Some(&StructureFieldValue::String("via-method".to_owned()))
+    );
+    assert_eq!(
+        structure.field("Count"),
+        Some(&StructureFieldValue::Int64(99))
+    );
+
+    // 失败语义：非 ExtensionObject 类型不符、空 ExtensionObject 无法解码为结构、
+    // 缺少参数与参数过多均拒绝且不改变已写入值。
+    let (status, failure, _) = rejected(
+        call_method_with_default_timeout(&client, &plant, &set_controller, &[Variant::Int32(1)])
+            .await
+            .expect_err("scalar for structure arg"),
+    );
+    assert!(status.starts_with("BadTypeMismatch"), "{status}");
+    assert_eq!(failure, MethodCallFailure::TypeMismatch);
+    let (status, _, _) = rejected(
+        call_method_with_default_timeout(
+            &client,
+            &plant,
+            &set_controller,
+            &[Variant::ExtensionObject(
+                opcua::types::ExtensionObject::null(),
+            )],
+        )
+        .await
+        .expect_err("null extension object"),
+    );
+    assert!(status.starts_with("BadTypeMismatch"), "{status}");
+    let (status, _, _) = rejected(
+        call_method_with_default_timeout(&client, &plant, &set_controller, &[])
+            .await
+            .expect_err("missing structure arg"),
+    );
+    assert!(status.starts_with("Bad"), "{status}");
+    let (status, _, _) = rejected(
+        call_method_with_default_timeout(
+            &client,
+            &plant,
+            &set_controller,
+            &[structure_argument.clone(), structure_argument],
+        )
+        .await
+        .expect_err("too many arguments"),
+    );
+    assert!(status.starts_with("BadTooManyArguments"), "{status}");
+    assert_eq!(
+        store.get("controller").expect("controller stored").value,
+        PointValue::Structure(structure)
+    );
+
     client.disconnect().await.expect("disconnect");
     server.shutdown().await.expect("server shutdown");
 }

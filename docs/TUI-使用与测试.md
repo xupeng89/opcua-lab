@@ -200,7 +200,7 @@ cargo test -p opcua-server --test fault -- --nocapture
 
 覆盖：服务端晚于客户端启动（持续重试而非放弃）、运行中崩溃后自动重连并重建订阅、端口可连但不完成 OPC UA 握手时的超时与退避、半开连接（TCP 仍连着但不再转发）靠心跳发现并在解冻后恢复、两个客户端并发写共享点位与共享 `PointStore` 的一致性、约 6s 长时断线期间退避递增且重启后恢复订阅。整套用例约 70s。
 
-连接层另有 `apps/opcua-server/tests/reconnect.rs`（重连状态机）与 `apps/opcua-server/tests/metrics.rs`（诊断节点指标）两个独立测试目标。
+连接层另有 `apps/opcua-server/tests/reconnect.rs`（重连状态机）与 `crates/comm-opcua/tests/server_diagnostics.rs`（诊断节点指标与会话计数，覆盖无客户端 0 → 单客户端 1 → 双客户端 2 → 断开回落 1 → 全部断开 0）两个独立测试目标。
 
 ## LDS 发现端到端测试
 
@@ -244,7 +244,7 @@ ASYNCUA_PYTHON=/tmp/opcua-lab-asyncua/bin/python \
 
 服务端 TUI 通过**本地 OPC UA 监控客户端**访问 Server，读写均走正常 OPC UA 路径和权限校验；不是直接调用服务端 `PointStore`。Server TUI 顶部 Connected 表示**监控连接正常**。
 
-服务端在 `urn:dtsp:opcua:lab` 命名空间下创建 `ServerDiagnostics` 对象（NodeId `server_diagnostics`），其下发布诊断变量：`server_session_count`（当前会话数）、`server_uptime_seconds`、`server_point_count`（业务点位数）、`server_simulation_updates`、`server_external_writes`、`server_write_rejects`、`server_method_calls`（成功执行的方法回调数）、`server_method_rejects`（被拒绝的方法回调数）、`server_event_triggers`（成功触发的事件数），每秒刷新（点位数在增量增删点位时同步刷新）。该对象子树不参与业务点位发现和订阅，需按固定 NodeId 读取。
+服务端在 `urn:dtsp:opcua:lab` 命名空间下创建 `ServerDiagnostics` 对象（NodeId `server_diagnostics`），其下发布诊断变量：`server_session_count`（当前活跃会话总数，**包含读取端自身**；由 `ServerBuilder::diagnostics_enabled(true)` 启用并读取 async-opcua `ServerDiagnosticsSummary.CurrentSessionCount`，Server TUI 展示时再扣除本端监控连接）、`server_uptime_seconds`、`server_point_count`（业务点位数）、`server_simulation_updates`、`server_external_writes`、`server_write_rejects`、`server_method_calls`（成功执行的方法回调数）、`server_method_rejects`（被拒绝的方法回调数）、`server_event_triggers`（成功触发的事件数），按读取时的实时值返回（点位数随点位注册同步更新）。该对象子树不参与业务点位发现和订阅，需按固定 NodeId 读取。
 
 Server TUI 三页顶部都是连接/运行摘要（F1 标题 `Server · Overview [F1]`，F2 标题 `Server · Views [F2]`，F3 标题 `Server · View Data [F3]`）：第一行显示实例 ID 与 endpoint，第二行是连接状态、`Sessions`、`Points` 与当前 Browse 方式，第三行是 Good/Uncertain/Bad/Stale 与最近更新时间。宽屏再追加 Uptime、Sim updates、Writes、Rejects 以及进程 CPU/RSS；终端高度不足 30 行时进入 compact，只保留前三行。`Sessions` 已扣除本 TUI 自身的监控连接，表示**其他客户端数量**；连接状态绿色表示存在外部客户端，仅有自身监控连接时为黄色。
 

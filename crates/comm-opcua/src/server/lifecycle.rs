@@ -1078,7 +1078,14 @@ fn populate_address_space(
     }
 
     // 2.5 Methods → Method 节点 + InputArguments/OutputArguments 属性 + 执行绑定。
-    crate::server::methods::register_methods(&mut space, shared, auth, points, &object_nodes)?;
+    crate::server::methods::register_methods(
+        &mut space,
+        shared,
+        auth,
+        points,
+        &object_nodes,
+        &struct_nodes,
+    )?;
 
     // 3. 诊断对象与计数变量。
     let primary_ns = shared
@@ -1441,6 +1448,7 @@ async fn start_server_instance_impl(
         .trust_client_certs(security.accept_all)
         .check_cert_time(true)
         .with_authenticator(auth.clone())
+        .diagnostics_enabled(true)
         .discovery_urls(vec![opcua.endpoint.clone()])
         .token(cancel.clone())
         .with_node_manager(node_manager_builder(LabNodeManagerBuilder::new(

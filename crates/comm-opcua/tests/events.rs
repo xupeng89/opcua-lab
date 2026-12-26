@@ -418,6 +418,52 @@ async fn event_history_read_filter_paginate_and_delete() {
             .expect("read is-null message event history");
     assert!(non_null.is_empty(), "Message 非空不应匹配 IsNull");
 
+    // InView / RelatedTo：当前事件模型无 View 节点与事件关联关系，保持明确不支持。
+    let in_view = single_filter(
+        opcua::types::FilterOperator::InView,
+        vec![opcua::types::ExtensionObject::from_message(
+            opcua::types::LiteralOperand {
+                value: opcua::types::Variant::NodeId(Box::new(plant.as_ua_node_id().clone())),
+            },
+        )],
+    );
+    let related_to = single_filter(
+        opcua::types::FilterOperator::RelatedTo,
+        vec![
+            field_operand("SourceNode"),
+            opcua::types::ExtensionObject::from_message(opcua::types::LiteralOperand {
+                value: opcua::types::Variant::String(opcua::types::UAString::from("related")),
+            }),
+            opcua::types::ExtensionObject::from_message(opcua::types::LiteralOperand {
+                value: opcua::types::Variant::String(opcua::types::UAString::from("source")),
+            }),
+            opcua::types::ExtensionObject::from_message(opcua::types::LiteralOperand {
+                value: opcua::types::Variant::String(opcua::types::UAString::from("field")),
+            }),
+            opcua::types::ExtensionObject::from_message(opcua::types::LiteralOperand {
+                value: opcua::types::Variant::String(opcua::types::UAString::from("x")),
+            }),
+            opcua::types::ExtensionObject::from_message(opcua::types::LiteralOperand {
+                value: opcua::types::Variant::String(opcua::types::UAString::from("y")),
+            }),
+        ],
+    );
+    for (label, filter) in [("InView", &in_view), ("RelatedTo", &related_to)] {
+        let rejected = read_event_history_with_filter(&client, &plant, start, end, 10, filter, &[])
+            .await
+            .expect_err("InView/RelatedTo 应明确返回不支持");
+        assert!(
+            matches!(
+                rejected,
+                comm_opcua::client::HistoryReadError::Rejected {
+                    ref status_name,
+                    ..
+                } if status_name.contains("BadHistoryOperationUnsupported")
+            ),
+            "{label} 应返回 BadHistoryOperationUnsupported，实际: {rejected:?}"
+        );
+    }
+
     // Cast：Severity(UInt16, 600) -> Double 后与 600.0 比较。
     let mut cast_filter = event_filter_with_min_severity(0);
     cast_filter.where_clause = opcua::types::ContentFilter {

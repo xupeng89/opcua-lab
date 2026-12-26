@@ -487,17 +487,27 @@ stale_after_ms = 200
         .unwrap()
         .get(NAMESPACE_URI)
         .expect("命名空间已注册");
-    let (sub, mut rx) = subscription(&client, ns, &["temp"]).await;
     let temp_node = NodeRef::string(ns, "temp");
 
+    // 先以明确源时间戳写入再创建订阅，避免“创建订阅时点位初值通知”和“随后
+    // 显式更新通知”同为 42.0/Good 导致的源时间戳竞态；订阅端只等待陈旧转换。
+    let updated_at = UNIX_EPOCH + Duration::from_secs(1_700_200_000);
     store
-        .update_with_quality("temp", PointValue::Double(42.0), PointQuality::Good)
+        .update_with_quality_at(
+            "temp",
+            PointValue::Double(42.0),
+            PointQuality::Good,
+            Some(updated_at),
+        )
         .unwrap();
-    let good = wait_update(&mut rx, "temp", "发布周期内 Good", |update| {
-        update.quality == PointQuality::Good && update.value.as_deref() == Some("42")
+    let (sub, mut rx) = subscription(&client, ns, &["temp"]).await;
+    let good_read = wait_read(&client, &temp_node, "发布周期内 Good", |value| {
+        quality_of(value) == Some(PointQuality::Good)
+            && double_of(value) == Some(42.0)
+            && source_time_of(value) == Some(updated_at)
     })
     .await;
-    let good_time = good.source_time;
+    assert_eq!(source_time_of(&good_read), Some(updated_at));
 
     // 发布间隔（600ms）大于陈旧阈值（200ms）：陈旧事件必须在下一次发布送达，
     // 且同一质量状态不重复刷屏。
@@ -506,7 +516,7 @@ stale_after_ms = 200
     })
     .await;
     assert_eq!(stale.value.as_deref(), Some("42"));
-    assert_eq!(stale.source_time, good_time);
+    assert_eq!(stale.source_time, Some(updated_at));
     let duplicate = tokio::time::timeout(Duration::from_millis(800), rx.recv()).await;
     assert!(
         duplicate.is_err(),
@@ -519,7 +529,7 @@ stale_after_ms = 200
     })
     .await;
     assert_eq!(double_of(&read_stale), Some(42.0));
-    assert_eq!(source_time_of(&read_stale), good_time);
+    assert_eq!(source_time_of(&read_stale), Some(updated_at));
 
     sub.shutdown().await;
     client.disconnect().await.unwrap();

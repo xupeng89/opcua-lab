@@ -33,7 +33,7 @@ use opcua::{
         AttributeId, DataValue, DateTime, HistoryData, HistoryModifiedData, HistoryUpdateType,
         ModificationInfo, NodeId, ObjectId, PerformUpdateType, ReadAtTimeDetails, ReadEventDetails,
         ReadProcessedDetails, ReadRawModifiedDetails, StatusCode, StatusCodeInfoType,
-        StatusCodeValueType, TimestampsToReturn, UAString, Variant,
+        StatusCodeValueType, TimestampsToReturn, UAString, VariableId, Variant,
     },
 };
 
@@ -198,9 +198,18 @@ impl ServerShared {
             .insert(node_id, binding);
     }
 
-    fn diagnostic_value(&self, kind: DiagnosticKind) -> i64 {
+    fn diagnostic_value(&self, kind: DiagnosticKind, context: &RequestContext) -> i64 {
         let value = match kind {
-            DiagnosticKind::SessionCount => 0,
+            DiagnosticKind::SessionCount => context
+                .info
+                .diagnostics
+                .get(VariableId::Server_ServerDiagnostics_ServerDiagnosticsSummary_CurrentSessionCount)
+                .and_then(|value| value.value)
+                .and_then(|variant| match variant {
+                    Variant::UInt32(count) => Some(u64::from(count)),
+                    _ => None,
+                })
+                .unwrap_or(0),
             DiagnosticKind::UptimeSeconds => self.started_at.elapsed().as_secs(),
             DiagnosticKind::PointCount => self
                 .bindings
@@ -399,7 +408,7 @@ impl InMemoryNodeManagerImpl for LabNodeManagerImpl {
                         results.push(bad_data_value(StatusCode::BadUserAccessDenied, now));
                         continue;
                     }
-                    let value = self.shared.diagnostic_value(kind);
+                    let value = self.shared.diagnostic_value(kind, context);
                     results.push(DataValue {
                         value: Some(Variant::Int64(value)),
                         status: Some(StatusCode::Good),
@@ -1249,7 +1258,9 @@ fn history_sample_from_value(
     })
 }
 
-fn validate_structure_sample(structure: &comm_core::StructureValue) -> Result<(), StatusCode> {
+pub(crate) fn validate_structure_sample(
+    structure: &comm_core::StructureValue,
+) -> Result<(), StatusCode> {
     for field in &structure.fields {
         match &field.value {
             comm_core::StructureFieldValue::Double(number) if !number.is_finite() => {

@@ -5117,14 +5117,17 @@ fields = [{ name = "Self", data_type = "structure", struct_type = "Self" }]
         .expect_err("跨命名空间引用结构类型应报错");
         assert!(error.to_string().contains("结构类型"), "{error}");
 
-        let method_target = format!(
+        let method_fixed = format!(
             "{STRUCTURE_POINTS}\n[[methods]]\nid = \"SetPid\"\ndisplay_name = \"SetPid\"\nparent = \"Process\"\nrole = \"operator\"\ntarget = \"Pid\"\nvalue = 1\n"
         );
-        let error = validate_points(&parse(&method_target)).expect_err("方法写结构点位应报错");
-        assert!(
-            error.to_string().contains("不支持 Methods 写结构体"),
-            "{error}"
+        let error =
+            validate_points(&parse(&method_fixed)).expect_err("结构目标点位不支持固定 value");
+        assert!(error.to_string().contains("固定 value"), "{error}");
+
+        let method_structure = format!(
+            "{STRUCTURE_POINTS}\n[[methods]]\nid = \"SetPid\"\ndisplay_name = \"SetPid\"\nparent = \"Process\"\nrole = \"operator\"\ntarget = \"Pid\"\ninput_args = [{{ name = \"Value\", type = \"structure\", struct_type = \"PidParam\" }}]\noutput_args = [{{ name = \"Current\", type = \"structure\", struct_type = \"PidParam\" }}]\n"
         );
+        validate_points(&parse(&method_structure)).expect("结构体输入/输出方法应通过校验");
     }
 
     fn event_points(event_extra: &str) -> String {
