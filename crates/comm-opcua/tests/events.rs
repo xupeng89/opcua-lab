@@ -874,7 +874,7 @@ async fn event_flood_1000_per_second_keeps_delivery_and_server_responsive() {
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(100_000);
-    run_event_flood_1000_per_second(cycles, history_sqlite.as_deref(), history_capacity).await;
+    run_event_flood_1000_per_second(cycles, history_sqlite.as_deref(), history_capacity, 1).await;
 }
 
 /// 回归：`[history]` 开启 SQLite 持久化时，点位样本与事件历史必须共用同一写线程/连接，
@@ -891,14 +891,20 @@ async fn event_flood_with_sqlite_history_shares_writer_between_samples_and_event
     ));
     std::fs::create_dir_all(&dir).expect("create history temp dir");
     let db = dir.join("events.sqlite3");
-    run_event_flood_1000_per_second(2, Some(db.to_str().unwrap()), 100_000).await;
+    run_event_flood_1000_per_second(2, Some(db.to_str().unwrap()), 100_000, 1).await;
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn event_flood_is_delivered_to_multiple_subscribers() {
+    run_event_flood_1000_per_second(2, None, 100_000, 2).await;
 }
 
 async fn run_event_flood_1000_per_second(
     cycles: usize,
     history_sqlite: Option<&str>,
     history_capacity: usize,
+    subscriber_count: usize,
 ) {
     const RULES: usize = 1000;
     let expected = RULES * cycles;
@@ -931,9 +937,6 @@ async fn run_event_flood_1000_per_second(
         .await
         .expect("start flood server");
     let security = SecuritySettings::from_config(&config).expect("security");
-    let client = ClientHandle::connect(&config, &security)
-        .await
-        .expect("connect flood client");
     let ns = *server
         .shared()
         .namespaces
@@ -942,19 +945,29 @@ async fn run_event_flood_1000_per_second(
         .get("urn:opcua-lab:events")
         .expect("namespace registered");
     let plant = NodeRef::string(ns, "plant");
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    let session = EventSession::start(
-        &client,
-        &plant,
-        tx,
-        EventOptions {
-            publishing_interval: Duration::from_millis(100),
-            queue_size: 1000,
-            ..EventOptions::default()
-        },
-    )
-    .await
-    .expect("start flood event session");
+    let mut subscribers = Vec::with_capacity(subscriber_count);
+    for index in 0..subscriber_count {
+        let mut subscriber_config = config.clone();
+        subscriber_config.application_uri =
+            format!("urn:opcua-lab:events-flood-subscriber-{index}");
+        let client = ClientHandle::connect(&subscriber_config, &security)
+            .await
+            .expect("connect flood client");
+        let (tx, rx) = mpsc::unbounded_channel();
+        let session = EventSession::start(
+            &client,
+            &plant,
+            tx,
+            EventOptions {
+                publishing_interval: Duration::from_millis(100),
+                queue_size: 1000,
+                ..EventOptions::default()
+            },
+        )
+        .await
+        .expect("start flood event session");
+        subscribers.push((client, session, rx));
+    }
 
     let probe_config = {
         let mut probe_config = config.clone();
@@ -1025,26 +1038,40 @@ async fn run_event_flood_1000_per_second(
     });
 
     let receive_started = std::time::Instant::now();
-    let mut received = 0usize;
-    let mut event_ids = std::collections::HashSet::with_capacity(expected);
+    let mut received = vec![0usize; subscriber_count];
+    let mut event_ids: Vec<std::collections::HashSet<Vec<u8>>> = (0..subscriber_count)
+        .map(|_| std::collections::HashSet::with_capacity(expected))
+        .collect();
     let deadline = tokio::time::Instant::now() + Duration::from_secs((cycles * 2 + 5) as u64);
-    while received < expected {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        assert!(
-            !remaining.is_zero(),
-            "等待持续事件洪泛超时: received {received}/{expected}"
-        );
-        let event = tokio::time::timeout(remaining, rx.recv())
-            .await
-            .unwrap_or_else(|_| panic!("等待持续事件洪泛超时: received {received}/{expected}"))
-            .expect("事件通道关闭");
-        assert_eq!(event.severity, 600);
-        assert_eq!(event.message, "flood");
-        assert!(
-            event_ids.insert(event.event_id_bytes.clone()),
-            "持续事件洪泛的 EventId 不应重复"
-        );
-        received += 1;
+    while received.iter().any(|&count| count < expected) {
+        let mut progressed = false;
+        for (index, (_, _, rx)) in subscribers.iter_mut().enumerate() {
+            while received[index] < expected {
+                match rx.try_recv() {
+                    Ok(event) => {
+                        assert_eq!(event.severity, 600);
+                        assert_eq!(event.message, "flood");
+                        assert!(
+                            event_ids[index].insert(event.event_id_bytes.clone()),
+                            "持续事件洪泛的 EventId 不应重复"
+                        );
+                        received[index] += 1;
+                        progressed = true;
+                    }
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                        panic!("事件通道在 subscriber {index} 关闭")
+                    }
+                }
+            }
+        }
+        if !progressed {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "等待持续事件洪泛超时: received={received:?}/{expected}"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
     let receive_elapsed = receive_started.elapsed();
     let flood_elapsed = flood.await.expect("flood task");
@@ -1057,9 +1084,12 @@ async fn run_event_flood_1000_per_second(
         .event_triggers
         .load(std::sync::atomic::Ordering::Relaxed);
     println!(
-        "event flood: cycles={cycles}, flood_elapsed={flood_elapsed:?}, receive_elapsed={receive_elapsed:?}, received={received}/{expected}, probe_samples={probe_samples}, probe_errors={probe_errors}, probe_max_latency={probe_max_latency:?}, triggers={triggers}"
+        "event flood: cycles={cycles}, subscribers={subscriber_count}, flood_elapsed={flood_elapsed:?}, receive_elapsed={receive_elapsed:?}, received={received:?}/{expected}, probe_samples={probe_samples}, probe_errors={probe_errors}, probe_max_latency={probe_max_latency:?}, triggers={triggers}"
     );
-    assert_eq!(received, expected);
+    assert!(
+        received.iter().all(|&count| count == expected),
+        "每个订阅端都应收到完整事件: {received:?}/{expected}"
+    );
     assert!(
         triggers >= expected as u64,
         "EventTriggers 应至少为 {expected}，实际 {triggers}"
@@ -1069,7 +1099,7 @@ async fn run_event_flood_1000_per_second(
         probe_samples >= 10,
         "事件洪泛期间应完成至少 10 次普通读取，实际 {probe_samples}"
     );
-    let reads = comm_opcua::client::read_values(&client, &[NodeRef::string(ns, "p0")])
+    let reads = comm_opcua::client::read_values(&subscribers[0].0, &[NodeRef::string(ns, "p0")])
         .await
         .expect("read after flood");
     assert!(
@@ -1078,8 +1108,10 @@ async fn run_event_flood_1000_per_second(
         reads[0].status
     );
 
-    session.shutdown().await.expect("shutdown flood session");
-    client.disconnect().await.expect("disconnect flood client");
+    for (client, session, _) in subscribers {
+        session.shutdown().await.expect("shutdown flood session");
+        client.disconnect().await.expect("disconnect flood client");
+    }
     server.shutdown().await.expect("shutdown flood server");
 
     if let Some(path) = history_sqlite {
