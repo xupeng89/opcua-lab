@@ -2,9 +2,9 @@
 [history]
 enabled = true
 capacity = 1024
-# retention_secs = 86400
-# sample_interval_ms = 500
-# sqlite_path = "data/point_history.db"
+retention_secs = 86400
+sample_interval_ms = 500
+sqlite_path = "data/point_history.db"
 
 [[objects]]
 id = "Process"

@@ -5,3 +5,4 @@
 
 # 原型验证工程构建产物
 prototypes/*/target/
+config/data/

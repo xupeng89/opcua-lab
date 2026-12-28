@@ -2,9 +2,9 @@
 [history]
 enabled = true
 capacity = 1024
-# retention_secs = 86400
-# sample_interval_ms = 500
-# sqlite_path = "data/history.sqlite3"
+retention_secs = 86400
+sample_interval_ms = 500
+sqlite_path = "data/point_history.db"
 
 [[objects]]
 id = "Process"
@@ -245,16 +245,16 @@ browse_name = "DataAccess"
 display_name = "Data Access"
 description = "Process 下的数据点集合"
 nodes = [
-  "Temperature",
-  "Pressure",
-  "FlowRate",
-  "ValveOpening",
-  "PumpRunning",
-  "BatchCount",
-  "ProductName",
-  "TemperatureTrend",
-  "BatchSetpoints",
-  "Motor.Speed",
-  "Motor.Current",
-  "Motor.Running",
+    "Temperature",
+    "Pressure",
+    "FlowRate",
+    "ValveOpening",
+    "PumpRunning",
+    "BatchCount",
+    "ProductName",
+    "TemperatureTrend",
+    "BatchSetpoints",
+    "Motor.Speed",
+    "Motor.Current",
+    "Motor.Running",
 ]
