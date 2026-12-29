@@ -302,6 +302,27 @@ pub struct LiveValue {
     pub source_time: Option<SystemTime>,
 }
 
+/// 收集节点树里服务端暴露的逐点陈旧阈值；键为订阅点位路径名（缺失时退回树内名字）。
+fn collect_point_freshness(
+    entries: &[Entry],
+    point_names: &HashMap<NodeRef, String>,
+    policies: &mut HashMap<String, FreshnessPolicy>,
+) {
+    for entry in entries {
+        let Some(stale_after_ms) = entry.metadata.stale_after_ms else {
+            continue;
+        };
+        let Some(policy) = FreshnessPolicy::from_millis(stale_after_ms) else {
+            continue;
+        };
+        let key = point_names
+            .get(&entry.node_id)
+            .cloned()
+            .unwrap_or_else(|| entry.name.clone());
+        policies.insert(key, policy);
+    }
+}
+
 /// 超过该时长没有新数据即视为 Stale（订阅周期 1s、心跳 6–8s 判断线，10s 覆盖两者）。
 ///
 /// 判据本身在 [`comm_core::FreshnessPolicy`]，这里只保留一个默认值供界面侧使用。
@@ -387,8 +408,11 @@ pub struct App {
     pub subscription_diagnostics: Option<SubscriptionDiagnosticsSnapshot>,
     /// 订阅管理视图状态（T7.2）：过滤、选中键与临时提示。
     pub subscription_panel: SubscriptionPanelState,
-    /// 陈旧判定策略；由调用方按配置注入，默认 10s。
+    /// 客户端全局陈旧判定策略；由调用方按配置注入，默认 10s。
+    /// 服务端通过点位 `StaleAfterMs` 元数据暴露逐点阈值时，以逐点策略优先。
     pub freshness: FreshnessPolicy,
+    /// 服务端逐点陈旧策略表（订阅点位路径名 → 策略）；缺失点位回退 `freshness`。
+    pub point_freshness: HashMap<String, FreshnessPolicy>,
     pub entries: Vec<Entry>,
     /// Browse 得到的完整节点树；分组视图切换时从这里重建。
     pub browse_entries: Vec<Entry>,
@@ -525,6 +549,7 @@ impl App {
             subscription_diagnostics: None,
             subscription_panel: SubscriptionPanelState::default(),
             freshness: FreshnessPolicy::DEFAULT,
+            point_freshness: HashMap::new(),
             entries: vec![],
             browse_entries: vec![],
             browse_root: BrowseRoot::Standard(85),
@@ -814,6 +839,44 @@ impl App {
         self.scan_running || self.mdns_running || self.lds_running
     }
 
+    /// 按节点树中的 `StaleAfterMs` 元数据重建服务端逐点陈旧策略表。
+    ///
+    /// 连接/重连时调用；没有该属性的点位（如外部 Server）不在表中，展示时回退客户端全局阈值。
+    pub fn refresh_point_freshness(&mut self) {
+        let mut policies = HashMap::new();
+        collect_point_freshness(&self.browse_entries, &self.point_names, &mut policies);
+        collect_point_freshness(&self.objects_entries, &self.point_names, &mut policies);
+        self.point_freshness = policies;
+    }
+
+    /// 把当前节点树里新读到的 `StaleAfterMs` 合并进策略表（换浏览根/新 Browse 后调用，保留已有条目）。
+    pub fn merge_point_freshness(&mut self) {
+        let mut policies = std::mem::take(&mut self.point_freshness);
+        collect_point_freshness(&self.browse_entries, &self.point_names, &mut policies);
+        collect_point_freshness(&self.objects_entries, &self.point_names, &mut policies);
+        collect_point_freshness(&self.entries, &self.point_names, &mut policies);
+        self.point_freshness = policies;
+    }
+
+    /// 点位生效的陈旧策略：优先使用服务端逐点阈值，缺失时回退客户端全局阈值。
+    #[must_use]
+    pub fn freshness_for_point(&self, point_name: &str) -> FreshnessPolicy {
+        self.point_freshness
+            .get(point_name)
+            .copied()
+            .unwrap_or(self.freshness)
+    }
+
+    /// 节点条目的生效陈旧策略：条目自带服务端 `StaleAfterMs` 元数据时优先，否则回退全局策略。
+    #[must_use]
+    pub fn freshness_for_entry(&self, entry: &Entry) -> FreshnessPolicy {
+        entry
+            .metadata
+            .stale_after_ms
+            .and_then(FreshnessPolicy::from_millis)
+            .unwrap_or(self.freshness)
+    }
+
     /// 订阅/展示用的点位路径名。
     ///
     /// 当前树的名字随浏览根变化（`Process.Motor.Speed` 换根后只剩 `Speed`），
@@ -845,6 +908,7 @@ impl App {
         self.collapsed.clear();
         self.selected = 0;
         self.refresh_visible();
+        self.merge_point_freshness();
     }
 
     /// 按分组重建节点树：每个启用分组变成顶层 `[组名]`，下面只挂组内点位。
@@ -1354,6 +1418,57 @@ mod tests {
             temperature.reported_quality(now, policy),
             PointQuality::Bad,
             "陈旧判定不能把断线 Bad 改回 Uncertain"
+        );
+    }
+
+    #[test]
+    fn server_point_stale_threshold_overrides_client_global_policy() {
+        let mut app = App::new();
+        app.freshness = FreshnessPolicy::from_millis(10_000).unwrap();
+        let fast_node = NodeRef::string(2, "fast");
+        let fallback_node = NodeRef::string(2, "fallback");
+        let mut fast = entry("Fast", 0, "Double");
+        fast.node_id = fast_node.clone();
+        fast.metadata.stale_after_ms = Some(200);
+        let mut fallback = entry("Fallback", 0, "Double");
+        fallback.node_id = fallback_node.clone();
+        app.entries = vec![fast.clone(), fallback.clone()];
+        app.browse_entries = app.entries.clone();
+        app.point_names
+            .insert(fast_node.clone(), "Plant.Fast".into());
+        app.point_names
+            .insert(fallback_node.clone(), "Plant.Fallback".into());
+        app.refresh_point_freshness();
+
+        let fast_policy = app.freshness_for_entry(&fast);
+        assert_eq!(fast_policy.stale_after(), Duration::from_millis(200));
+        assert_eq!(app.freshness_for_point("Plant.Fast"), fast_policy);
+        assert_eq!(
+            app.freshness_for_entry(&fallback),
+            app.freshness,
+            "服务端未暴露 StaleAfterMs 的点位回退客户端全局策略"
+        );
+        assert_eq!(
+            app.freshness_for_point("Plant.Unknown"),
+            app.freshness,
+            "未知点位同样回退客户端全局策略"
+        );
+
+        let now = Instant::now();
+        let mut value = LiveValue::new(Some("1.0".into()), PointQuality::Good);
+        value.updated_at = now - Duration::from_millis(500);
+        assert!(
+            value.is_stale(now, fast_policy),
+            "服务端逐点 200ms 阈值应判陈旧"
+        );
+        assert_eq!(
+            value.reported_quality(now, fast_policy),
+            PointQuality::Uncertain
+        );
+        assert_eq!(
+            value.reported_quality(now, app.freshness),
+            PointQuality::Good,
+            "对照组：客户端全局 10s 阈值此时仍应判新鲜"
         );
     }
 

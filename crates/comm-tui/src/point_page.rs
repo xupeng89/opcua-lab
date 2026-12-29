@@ -248,6 +248,13 @@ fn metadata_rows(rows: &mut Vec<PointPageRow>, metadata: &PointMetadata) {
         "Description",
         metadata.description.as_deref().unwrap_or("-"),
     ));
+    rows.push(read_only(
+        "Metadata",
+        "Stale after",
+        metadata
+            .stale_after_ms
+            .map_or_else(|| "-".into(), |ms| format!("{ms} ms")),
+    ));
     if let Some(values) = &metadata.enum_values {
         let labels = values
             .iter()
@@ -271,10 +278,11 @@ pub fn build_rows(app: &App, entry: &Entry, value_key: &str, now: Instant) -> Ve
                 .unwrap_or("--"),
         ),
     ));
+    let policy = app.freshness_for_entry(entry);
     rows.push(read_only(
         "Runtime",
         "Quality",
-        live.map(|value| format!("{:?}", value.reported_quality(now, app.freshness)))
+        live.map(|value| format!("{:?}", value.reported_quality(now, policy)))
             .unwrap_or_else(|| "-".into()),
     ));
     rows.push(read_only(
@@ -1559,6 +1567,31 @@ access = "read_write"
         assert_eq!(io_type.value, "AI");
         let config = rows.iter().find(|row| row.label == "Config").unwrap();
         assert!(config.value.contains("read-only"), "{}", config.value);
+    }
+
+    #[test]
+    fn client_point_page_uses_server_stale_threshold() {
+        let mut app = App::new();
+        app.freshness = comm_core::FreshnessPolicy::from_millis(10_000).unwrap();
+        let mut entry = point_entry("Temperature");
+        entry.metadata.stale_after_ms = Some(200);
+        app.entries = vec![entry];
+        app.browse_entries = app.entries.clone();
+        app.refresh_visible();
+
+        let now = Instant::now();
+        let mut live = LiveValue::new(Some("25.5".into()), PointQuality::Good);
+        live.updated_at = now - std::time::Duration::from_millis(500);
+        app.values.insert("Temperature".into(), live);
+
+        let rows = build_rows(&app, app.selected_entry().unwrap(), "Temperature", now);
+        let quality = rows.iter().find(|row| row.label == "Quality").unwrap();
+        assert_eq!(
+            quality.value, "Uncertain",
+            "应按服务端 200ms 逐点阈值把 500ms 前的 Good 值降级"
+        );
+        let stale_after = rows.iter().find(|row| row.label == "Stale after").unwrap();
+        assert_eq!(stale_after.value, "200 ms");
     }
 
     #[test]

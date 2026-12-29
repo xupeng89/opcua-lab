@@ -251,6 +251,22 @@ async fn stale_priority_degrades_read_and_subscription_without_losing_value_or_t
     let source_node = NodeRef::string(ns, "source_override");
     let global_node = NodeRef::string(ns, "global_only");
 
+    // 服务端通过点位 StaleAfterMs 属性暴露解析后的有效阈值（点位 > 数据源 > 全局）。
+    for (node, expected_ms, label) in [
+        (&point_node, 1_000u64, "point_override"),
+        (&source_node, 200u64, "source_override"),
+        (&global_node, 1_800u64, "global_only"),
+    ] {
+        let metadata = comm_opcua::client::read_point_metadata(&client, node.clone())
+            .await
+            .unwrap_or_else(|error| panic!("读取 {label} 元数据失败: {error}"));
+        assert_eq!(
+            metadata.stale_after_ms,
+            Some(expected_ms),
+            "{label} 的 StaleAfterMs 应暴露服务端有效阈值"
+        );
+    }
+
     // 数据源级 200ms 先于点位级 1000ms 与全局 1800ms 生效。
     let source_initial_time = initial_times["source_override"];
     let source_stale = wait_read(&client, &source_node, "source_override 陈旧", |value| {
@@ -389,6 +405,11 @@ async fn stale_threshold_hot_reload_keeps_session_and_notifies_both_directions()
     let initial_time = initial.source_time;
     let session_before = client.session_token_fingerprint();
 
+    let initial_metadata = comm_opcua::client::read_point_metadata(&client, point_node.clone())
+        .await
+        .expect("读取初始元数据失败");
+    assert_eq!(initial_metadata.stale_after_ms, Some(60_000));
+
     // 收紧阈值到 150ms：无需重建 Server / 重连，Read 与既有订阅都转为 Uncertain。
     let mut tightened = initial_points.clone();
     for point in &mut tightened.points {
@@ -397,6 +418,14 @@ async fn stale_threshold_hot_reload_keeps_session_and_notifies_both_directions()
         }
     }
     server.reload_freshness(&tightened).expect("热更新阈值失败");
+    let tightened_metadata = comm_opcua::client::read_point_metadata(&client, point_node.clone())
+        .await
+        .expect("读取收紧后元数据失败");
+    assert_eq!(
+        tightened_metadata.stale_after_ms,
+        Some(150),
+        "热更新收紧后 StaleAfterMs 属性应同步刷新"
+    );
     let stale = wait_read(&client, &point_node, "收紧后 Uncertain", |value| {
         quality_of(value) == Some(PointQuality::Uncertain)
     })
@@ -417,6 +446,14 @@ async fn stale_threshold_hot_reload_keeps_session_and_notifies_both_directions()
     server
         .reload_freshness(&initial_points)
         .expect("放宽阈值失败");
+    let relaxed_metadata = comm_opcua::client::read_point_metadata(&client, point_node.clone())
+        .await
+        .expect("读取放宽后元数据失败");
+    assert_eq!(
+        relaxed_metadata.stale_after_ms,
+        Some(60_000),
+        "热更新放宽后 StaleAfterMs 属性应同步刷新"
+    );
     let fresh = wait_read(&client, &point_node, "放宽后 Good", |value| {
         quality_of(value) == Some(PointQuality::Good)
     })
@@ -441,6 +478,14 @@ async fn stale_threshold_hot_reload_keeps_session_and_notifies_both_directions()
         .reload_freshness(&invalid)
         .expect_err("0 阈值必须被拒绝");
     assert!(format!("{error:#}").contains("stale_after_ms"), "{error:#}");
+    let invalid_metadata = comm_opcua::client::read_point_metadata(&client, point_node.clone())
+        .await
+        .expect("读取非法重载后元数据失败");
+    assert_eq!(
+        invalid_metadata.stale_after_ms,
+        Some(60_000),
+        "非法阈值重载被拒绝后 StaleAfterMs 属性保持旧值"
+    );
     let still_good = wait_read(&client, &point_node, "非法重载后仍 Good", |value| {
         quality_of(value) == Some(PointQuality::Good)
     })

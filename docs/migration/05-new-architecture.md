@@ -69,7 +69,7 @@ crates/comm-points ← 统一工业点位模型（PointConfig、AccessLevel、Da
 - `populate_address_space`：
   - Objects 下创建对象层级（Organizes 引用）；
   - 每个点位创建 Variable 节点（`VariableBuilder`，初始值、DataType、ValueRank、AccessLevel、ComponentOf），绑定到 PointStore；
-  - 元数据属性节点 `<id>.__meta.Description/EngineeringUnits/PointKind/IoType`（HasProperty/PropertyType）；
+  - 元数据属性节点 `<id>.__meta.Description/EngineeringUnits/PointKind/IoType/StaleAfterMs`（HasProperty/PropertyType）；
   - 诊断对象 `server_diagnostics` 与固定 Int64 诊断节点（session_count、uptime_seconds、point_count、simulation_updates、external_writes、write_rejects、method_calls、method_rejects、event_triggers）。
 - 多实例：多个 `start_server_instance` 可共享同一个 `PointStore`（测试 `multi_instance_shared_store.rs` 验证：A 写入 → store 更新 → B 读新值且 B 订阅收到推送；外部 store 更新也会通过各自 watcher 推送）。
 

@@ -377,6 +377,8 @@ async fn connect(
         app.collapsed.clear();
         app.refresh_visible();
     }
+    // 服务端暴露 StaleAfterMs 的点位按逐点阈值展示陈旧；未暴露的点位回退客户端全局阈值。
+    app.refresh_point_freshness();
     app.log(format!(
         "Discovered {} points, namespace {}",
         points.len(),

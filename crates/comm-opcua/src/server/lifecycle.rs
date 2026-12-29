@@ -242,6 +242,48 @@ impl RunningServer {
             OpcuaError::Configuration(format!("重载陈旧阈值配置失败: {error:#}"))
         })?;
         self.shared.freshness.refresh(points);
+        // 同步刷新点位 `StaleAfterMs` 属性，保证已连接客户端重新 Browse/读取元数据时
+        // 看到热更新后的阈值；不在点位表内的历史/孤立属性节点不受影响。
+        let updates: Vec<(NodeId, AttributeId, Variant)> = {
+            let bindings = self
+                .shared
+                .bindings
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            bindings
+                .iter()
+                .map(|(node_id, binding)| {
+                    let property_id = NodeId::new(
+                        node_id.namespace,
+                        format!(
+                            "{}.__meta.{}",
+                            binding.point_id,
+                            crate::PROPERTY_STALE_AFTER_MS
+                        )
+                        .as_str(),
+                    );
+                    (
+                        property_id,
+                        AttributeId::Value,
+                        Variant::UInt64(
+                            self.shared.freshness.stale_after_ms_for(&binding.point_id),
+                        ),
+                    )
+                })
+                .collect()
+        };
+        if !updates.is_empty() {
+            self.node_manager
+                .set_attributes(
+                    self.handle.subscriptions(),
+                    updates
+                        .iter()
+                        .map(|(node_id, attribute, value)| (node_id, *attribute, value.clone())),
+                )
+                .map_err(|status| {
+                    OpcuaError::Internal(format!("更新逐点陈旧阈值属性失败: {status:?}"))
+                })?;
+        }
         Ok(())
     }
 
@@ -1064,6 +1106,17 @@ fn populate_address_space(
                 io_type.label().to_owned(),
             );
         }
+        // 暴露服务端解析后的逐点有效陈旧阈值（点位 > 数据源 > 全局 > 默认），
+        // 供客户端（Client TUI）展示陈旧状态时与服务端判定保持一致。
+        add_property_value(
+            &mut space,
+            &node_id,
+            ns,
+            &point.id,
+            crate::PROPERTY_STALE_AFTER_MS,
+            Variant::UInt64(shared.freshness.stale_after_ms_for(&point.id)),
+            DataTypeId::UInt64,
+        );
         shared.register_point(
             node_id.clone(),
             PointBinding {

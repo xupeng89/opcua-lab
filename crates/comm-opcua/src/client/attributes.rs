@@ -78,6 +78,8 @@ pub struct PointMetadata {
     pub engineering_range: Option<EngineeringRange>,
     pub point_kind: Option<String>,
     pub io_type: Option<String>,
+    /// 服务端暴露的逐点有效陈旧阈值（毫秒）；未暴露时为 None，由客户端回退本地全局策略。
+    pub stale_after_ms: Option<u64>,
     pub enum_values: Option<Vec<EnumValue>>,
     pub struct_schema: Option<StructSchema>,
     pub namespace_index: u16,
@@ -269,19 +271,40 @@ pub async fn read_point_metadata_with_data_type(
         .and_then(|result| result.references.as_ref())
         .cloned()
         .unwrap_or_default();
-    for reference in references {
-        let property_name = reference.browse_name.name.to_string();
-        if !matches!(
-            property_name.as_str(),
-            "Description" | "EngineeringUnits" | "EURange" | "PointKind" | "IoType"
-        ) {
+    // 元数据属性节点一次性批量 Read，避免逐属性串行 RTT（万级点位浏览时尤其明显）。
+    let matched: Vec<(String, NodeId)> = references
+        .into_iter()
+        .filter_map(|reference| {
+            let property_name = reference.browse_name.name.to_string();
+            let known = matches!(
+                property_name.as_str(),
+                "Description" | "EngineeringUnits" | "EURange" | "PointKind" | "IoType"
+            ) || property_name == crate::PROPERTY_STALE_AFTER_MS;
+            known.then_some((property_name, reference.node_id.node_id))
+        })
+        .collect();
+    if matched.is_empty() {
+        return Ok(metadata);
+    }
+    let read_ids: Vec<ReadValueId> = matched
+        .iter()
+        .map(|(_, property_node_id)| ReadValueId {
+            node_id: property_node_id.clone(),
+            attribute_id: AttributeId::Value as u32,
+            ..Default::default()
+        })
+        .collect();
+    let Ok(values) = client
+        .session()
+        .read(&read_ids, TimestampsToReturn::Both, 0.0)
+        .await
+    else {
+        return Ok(metadata);
+    };
+    for ((property_name, _), value) in matched.into_iter().zip(values) {
+        if value.status.is_some_and(|status| status.is_bad()) {
             continue;
         }
-        let Ok(value) =
-            read_attribute(client, &reference.node_id.node_id, AttributeId::Value).await
-        else {
-            continue;
-        };
         let Some(variant) = value.value else { continue };
         match property_name.as_str() {
             "Description" => metadata.description = Some(variant_to_string(&variant)),
@@ -307,10 +330,24 @@ pub async fn read_point_metadata_with_data_type(
             }
             "PointKind" => metadata.point_kind = Some(variant_to_string(&variant)),
             "IoType" => metadata.io_type = Some(variant_to_string(&variant)),
+            name if name == crate::PROPERTY_STALE_AFTER_MS => {
+                metadata.stale_after_ms = stale_after_ms_from_variant(&variant);
+            }
             _ => {}
         }
     }
     Ok(metadata)
+}
+
+/// 解析服务端 `StaleAfterMs` 属性（标准输出为 `UInt64`，兼容常见整数变体）。
+fn stale_after_ms_from_variant(variant: &Variant) -> Option<u64> {
+    match variant {
+        Variant::UInt64(value) => Some(*value),
+        Variant::UInt32(value) => Some(u64::from(*value)),
+        Variant::Int64(value) => u64::try_from(*value).ok(),
+        Variant::Int32(value) => u64::try_from(*value).ok(),
+        _ => None,
+    }
 }
 
 /// 读取自定义枚举 DataType 的取值与标签。
@@ -576,6 +613,27 @@ pub fn node_class_is_variable(class: UaNodeClass) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_stale_after_ms_integer_variants() {
+        assert_eq!(
+            stale_after_ms_from_variant(&Variant::UInt64(1_500)),
+            Some(1_500)
+        );
+        assert_eq!(
+            stale_after_ms_from_variant(&Variant::UInt32(250)),
+            Some(250)
+        );
+        assert_eq!(
+            stale_after_ms_from_variant(&Variant::Int64(60_000)),
+            Some(60_000)
+        );
+        assert_eq!(stale_after_ms_from_variant(&Variant::Int64(-1)), None);
+        assert_eq!(
+            stale_after_ms_from_variant(&Variant::String("invalid".into())),
+            None
+        );
+    }
 
     #[test]
     fn decodes_enum_values_and_enum_strings_arrays() {

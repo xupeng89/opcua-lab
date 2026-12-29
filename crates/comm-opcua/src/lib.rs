@@ -39,12 +39,14 @@ pub use server::{LdsServer, run_server_with_source, start_server_instance, sync_
 
 pub use comm_config::{DiscoveryConfig, DiscoveryScanConfig, MdnsConfig};
 
-/// 点位元数据属性：`Description` / `EngineeringUnits` / `PointKind` / `IoType`，以及 `EURange`。
+/// 点位元数据属性：`Description` / `EngineeringUnits` / `PointKind` / `IoType` / `StaleAfterMs`，以及 `EURange`。
 pub const PROPERTY_DESCRIPTION: &str = "Description";
 pub const PROPERTY_ENGINEERING_UNITS: &str = "EngineeringUnits";
 pub const PROPERTY_POINT_KIND: &str = "PointKind";
 pub const PROPERTY_IO_TYPE: &str = "IoType";
 pub const PROPERTY_EURANGE: &str = "EURange";
+/// 服务端解析后的逐点有效陈旧阈值（毫秒，`UInt64`）：点位 > 数据源 > 全局 > 默认。
+pub const PROPERTY_STALE_AFTER_MS: &str = "StaleAfterMs";
 
 /// UNECE CEFACT 单位码命名空间：`EUInformation.namespaceUri` 使用该 URI。
 pub const ENGINEERING_UNIT_NAMESPACE_URI: &str = "http://www.opcfoundation.org/UA/units/un/cefact";

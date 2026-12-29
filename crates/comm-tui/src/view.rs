@@ -104,14 +104,15 @@ fn metrics(app: &App, now: Instant) -> Metrics {
         last_update: None,
     };
 
-    for value in app.values.values() {
+    for (name, value) in &app.values {
         metrics.live += 1;
-        match value.reported_quality(now, app.freshness) {
+        let policy = app.freshness_for_point(name);
+        match value.reported_quality(now, policy) {
             PointQuality::Good => metrics.good += 1,
             PointQuality::Uncertain => metrics.uncertain += 1,
             PointQuality::Bad => metrics.bad += 1,
         }
-        if value.is_stale(now, app.freshness) {
+        if value.is_stale(now, policy) {
             metrics.stale += 1;
         }
         if metrics
@@ -385,8 +386,9 @@ fn point_detail(app: &App, now: Instant) -> String {
         .and_then(|v| v.value.clone())
         .unwrap_or_else(|| "--".into());
     let value = e.metadata.format_value(&raw_value);
+    let policy = app.freshness_for_entry(e);
     let quality = live
-        .map(|v| format!("{:?}", v.quality))
+        .map(|v| format!("{:?}", v.reported_quality(now, policy)))
         .unwrap_or_else(|| "-".into());
     let updated = live
         .map(|v| format!("{:.1}s ago", now.duration_since(v.updated_at).as_secs_f32()))
@@ -405,13 +407,18 @@ fn point_detail(app: &App, now: Instant) -> String {
     let point_kind = e.metadata.point_kind.as_deref().unwrap_or("-");
     let io_type = e.metadata.io_type.as_deref().unwrap_or("-");
     let engineering_unit = e.metadata.engineering_unit.as_deref().unwrap_or("-");
+    let stale_after = e.metadata.stale_after_ms.map_or_else(
+        || format!("{} ms (client)", app.freshness.stale_after().as_millis()),
+        |ms| format!("{ms} ms (server)"),
+    );
     format!(
-        "Name: {}\nType: {}\nKind: {}\nIoType: {}\nUnit: {}\nDescription: {}\nAccess: {}\nNamespace: {}\nNode: {:?}\nValue: {}\nQuality: {}\nUpdated: {}\nSource: {}\n[i] Point page",
+        "Name: {}\nType: {}\nKind: {}\nIoType: {}\nUnit: {}\nStaleAfter: {}\nDescription: {}\nAccess: {}\nNamespace: {}\nNode: {:?}\nValue: {}\nQuality: {}\nUpdated: {}\nSource: {}\n[i] Point page",
         e.name,
         e.data_type,
         point_kind,
         io_type,
         engineering_unit,
+        stale_after,
         description,
         if e.writable { "RW" } else { "R" },
         e.metadata.namespace_index,
@@ -425,8 +432,9 @@ fn point_detail(app: &App, now: Instant) -> String {
 
 fn point_row(app: &App, entry: &Entry, now: Instant) -> Row<'static> {
     let live = app.values.get(app.point_name(entry));
-    let quality = live.map(|v| v.reported_quality(now, app.freshness));
-    let stale = live.is_some_and(|v| v.is_stale(now, app.freshness));
+    let policy = app.freshness_for_entry(entry);
+    let quality = live.map(|v| v.reported_quality(now, policy));
+    let stale = live.is_some_and(|v| v.is_stale(now, policy));
     let raw_value = live
         .and_then(|v| v.value.clone())
         .unwrap_or_else(|| "--".into());

@@ -15,9 +15,14 @@ use std::{collections::HashMap, sync::RwLock, time::Instant};
 use comm_core::{FreshnessPolicy, PointQuality, PointState};
 use comm_points::{PointConfig, PointsConfig};
 
+/// 策略的毫秒表示；与 `FreshnessPolicy` 的毫秒配置语义一致。
+pub(crate) fn policy_stale_after_ms(policy: FreshnessPolicy) -> u64 {
+    u64::try_from(policy.stale_after().as_millis()).unwrap_or(u64::MAX)
+}
+
 /// 计算单个点位的有效策略；点位级阈值优先于数据源级，再回退全局阈值。
 pub(crate) fn policy_for_point(point: &PointConfig, global: FreshnessPolicy) -> FreshnessPolicy {
-    let global_ms = u64::try_from(global.stale_after().as_millis()).unwrap_or(u64::MAX);
+    let global_ms = policy_stale_after_ms(global);
     let stale_after_ms = point.resolve_stale_after_ms(Some(global_ms));
     FreshnessPolicy::from_millis(stale_after_ms).unwrap_or(global)
 }
@@ -64,6 +69,11 @@ impl FreshnessState {
             .get(point_id)
             .copied()
             .unwrap_or(self.global)
+    }
+
+    /// 当前解析后的逐点有效陈旧阈值（毫秒），供地址空间 `StaleAfterMs` 属性与热更新使用。
+    pub(crate) fn stale_after_ms_for(&self, point_id: &str) -> u64 {
+        policy_stale_after_ms(self.policy_for(point_id))
     }
 
     /// 按本地单调接收时刻计算点位当前应上报的质量（仅 `Good → Uncertain`）。
